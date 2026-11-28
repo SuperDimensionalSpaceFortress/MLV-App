@@ -7080,6 +7080,25 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "no second lease is opened while a child may still be running\n" + out)
         self.assertEqual([x["status"] for x in res["legs"]], ["LEASE_EXPIRED", "NOT_RUN"], out)
 
+    # r16 (Grok G23(c)): the KNOWN GAP row. A leg that printed and flushed its job id (the fake leg does, before it sleeps) and is STILL RUNNING when the one cleanup budget is spent (-BoundedChildKillFails: the kill is
+    # not made; the fake leg's `hang` mode keeps its stdout open) loses that id: the module's stdout read is incomplete, stdout comes back '', and the cancel is UNKNOWN (no request is written). The cleanup budget is
+    # shortened to 2 s in a copy of the runner so the row does not spend the 15 s default. TODAY'S behaviour is pinned; the successor VENUE-BOUNDED-CHILD-KILLFAIL-RUNNING-LEG-JOBID-1 flips this row (the id is kept and the cancel is REQUESTED).
+    def test_legspec_committed_r16_g23c_known_gap_a_leg_still_running_after_the_cleanup_budget_loses_its_printed_job_id_and_the_cancel_is_unknown(self) -> None:
+        """KNOWN GAP row (Grok G23(c)): asserts today's UNKNOWN cancel outcome for a leg that printed its job id and is still running when the cleanup budget ends. The successor
+        VENUE-BOUNDED-CHILD-KILLFAIL-RUNNING-LEG-JOBID-1 flips it: the row then carries the printed id and the cancel is REQUESTED."""
+        self.addCleanup(self._kill_fake_leg_pids)
+        self._reset_committed_case()
+        self.runner = self._patched_runner("[int]$CleanupWaitMs = 15000, [double]$CapSec = 86400", "[int]$CleanupWaitMs = 2000, [double]$CapSec = 86400")
+        r = self.run_batch(self.specs[:1], "-BoundedChildKillFails", FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        out = r.stdout[-2500:] + r.stderr[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (7, "LEG_KILL_UNCONFIRMED"), out)
+        [row] = self.batches()[0]["legs"]
+        self.assertEqual((row["status"], row["killConfirmed"] if "killConfirmed" in row else False), ("LEASE_EXPIRED", False), out)
+        self.assertFalse(row["jobId"], "KNOWN GAP: the printed id is lost today (stdout read incomplete -> ''); if this now holds an id the successor landed: flip this row\n" + out)
+        self.assertEqual(row["cancel"], "UNKNOWN", "KNOWN GAP: no job id, so the cancel is UNKNOWN today\n" + out)
+        self.assertEqual(sorted(p.name for p in (self.share / "cancel").glob("*.cancel")), [], "a cancel request was written although no job id was read\n" + out)
+
     def test_legspec_committed_r6_g10_every_not_started_caller_reads_killed_at_start_and_the_module_returns_it(self) -> None:
         text = RUNNER.read_text(encoding="utf-8")
         code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
@@ -11099,19 +11118,174 @@ class VenueLeaseBatchLegPlanEarlyRoundTests(VenueLeaseBatchLegPlanTests):
     """The LegPlan cases named test_r1_* through test_r8_* (letter suffixes included)."""
 
 
+# VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r16 (hosted CI on b6d5fa62, heavy 3/14 job 141082819068, CANCELLED at the 50 min job cap): the PR's own rows made VenueLeaseBatchLegPlanTests
+# the long pole of that part. Its 113 completed tests had spent 2546 s of the 3000 s cap and the class had not finished (the weight table said 634 s); the test_legspec_committed_* rows alone
+# were about 2000 s of that (r6 653 s, r9 286 s, r12 226 s, r7 213 s, no-round 168 s, r5 166 s ...) and a whole class is never split by the partitioner. So they move, unchanged, into four more sibling
+# classes on the same fixtures (each case still runs once), and the test_r9_* .. test_r11_* cases into a fifth; ci_unittest_shard_weights.json and ci_unittest_heavy_set.json carry the new classes.
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR1ToR5Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_* with no round number, or r2 through r5 (letter suffixes included)."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR6Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_r6_*."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR7ToR9Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_r7_* through test_legspec_committed_r9_*."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR10PlusTests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_r10_* and later."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegPlanR9ToR11Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_r9_* through test_r11_* (letter suffixes included)."""
+
+
+_LEG_PLAN_CLASSES = (VenueLeaseBatchLegPlanTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchLegPlanEarlyRoundTests, VenueLeaseBatchLegSpecCommittedR1ToR5Tests,
+                     VenueLeaseBatchLegSpecCommittedR6Tests, VenueLeaseBatchLegSpecCommittedR7ToR9Tests, VenueLeaseBatchLegSpecCommittedR10PlusTests, VenueLeaseBatchLegPlanR9ToR11Tests)
+
+
 def _leg_plan_home(name: str) -> type:
     if name.startswith("test_artifact_preflight_"):
         return VenueLeaseBatchArtifactPreflightTests
     lettered = re.match(r"test_r(\d+)", name)
     if lettered and int(lettered.group(1)) <= 8:
         return VenueLeaseBatchLegPlanEarlyRoundTests
+    committed = re.match(r"test_legspec_committed(?:_r(\d+))?", name)
+    if committed:
+        rnd = None if committed.group(1) is None else int(committed.group(1))
+        if rnd is None or rnd <= 5:
+            return VenueLeaseBatchLegSpecCommittedR1ToR5Tests
+        if rnd == 6:
+            return VenueLeaseBatchLegSpecCommittedR6Tests
+        return VenueLeaseBatchLegSpecCommittedR7ToR9Tests if rnd <= 9 else VenueLeaseBatchLegSpecCommittedR10PlusTests
+    if lettered and int(lettered.group(1)) <= 11:
+        return VenueLeaseBatchLegPlanR9ToR11Tests
     return VenueLeaseBatchLegPlanTests
 
 
 for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchLegPlanTests).items() if n.startswith("test_") and callable(f)]:
-    for _cls in (VenueLeaseBatchLegPlanTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchLegPlanEarlyRoundTests):
+    for _cls in _LEG_PLAN_CLASSES:
         setattr(_cls, _name, _case if _cls is _leg_plan_home(_name) else None)
 del _name, _case, _cls
+
+
+# VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r16 (Grok G24; the class behind hosted CI shard 5/8 on b6d5fa62 and two earlier rounds): a source-pin test names a literal, the module's source is edited, and the
+# pin goes stale -- found only by the hosted run. g24_sweep reads every `self.assertIn("<literal>", <text>)` in the given test files whose <text> is traced (through the function's own plain assignments, up to
+# four deep) to a .ps1/.psm1 file named by a module-level Path constant or a `<constant> / "<leaf>"` expression, and reports each literal that no longer occurs in ANY file it is checked against (raw text, or
+# with every run of whitespace collapsed, since some pins read a whitespace-normalised copy). assertNotIn literals are counted as checked but never stale (an absent literal is what they ask for). A second
+# argument that cannot be traced to a source file (a subprocess result, a parsed JSON) is not checked: the sweep is a floor, not an oracle for those.
+G24_SOURCE_SUFFIXES = (".ps1", ".psm1")
+G24_TEST_FILES = tuple(Path(__file__).resolve().with_name(n) for n in ("test_venue_lease_batch.py", "test_venue_bounded_child_r11_findings.py", "test_dual_venue_export_leg.py"))
+
+
+def _g24_constants(tree: ast.Module, test_file: Path, depth: int = 0) -> dict[str, Path]:
+    consts: dict[str, Path] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("tools.repo_hygiene.") and depth < 2:
+            # (test_dual_venue_export_leg.py takes DV and ROOT from test_dual_venue_evidence: read the Path constants of the module a name is imported from)
+            sibling = test_file.with_name(node.module.rsplit(".", 1)[-1] + ".py")
+            if sibling.is_file():
+                imported = _g24_constants(ast.parse(sibling.read_text(encoding="utf-8")), sibling, depth + 1)
+                for alias in node.names:
+                    if alias.name in imported:
+                        consts[alias.asname or alias.name] = imported[alias.name]
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                value = eval(compile(ast.Expression(node.value), str(test_file), "eval"), {"__builtins__": {}, "Path": Path, "__file__": str(test_file), **consts})   # noqa: S307 (module-level Path arithmetic of this repo's own test files)
+            except Exception:
+                continue
+            if isinstance(value, Path):
+                consts[node.targets[0].id] = value
+    return consts
+
+
+def _g24_files(node: ast.AST, assigns: dict[str, list[ast.AST]], consts: dict[str, Path], depth: int = 0) -> set[Path]:
+    """The source files an expression's TEXT comes from: a `<path expression>.read_text(...)` / `.read_bytes(...)` call, reached through the function's own plain assignments (a Name that merely appears
+    inside a subprocess call, an f-string or a Path argument is not a read of that file, so the output of a script that imports the module is never traced to it)."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "read_bytes"):
+        try:
+            value = eval(compile(ast.Expression(node.func.value), "<g24>", "eval"), {"__builtins__": {}, "Path": Path, **consts})   # noqa: S307 (Path arithmetic over this repo's own constants)
+        except Exception:
+            return set()
+        return {value} if isinstance(value, Path) and value.is_file() and value.suffix in G24_SOURCE_SUFFIXES else set()
+    if isinstance(node, ast.Name):
+        found: set[Path] = set()
+        if depth < 4 and node.id in assigns:
+            rest = {k: v for k, v in assigns.items() if k != node.id}
+            for value in assigns[node.id]:
+                found |= _g24_files(value, rest, consts, depth + 1)
+        return found
+    found = set()
+    for child in ast.iter_child_nodes(node):
+        found |= _g24_files(child, assigns, consts, depth)
+    return found
+
+
+def g24_pins(test_file: Path) -> list[tuple[str, int, str, tuple[Path, ...]]]:
+    """Every assertIn / assertNotIn in `test_file` whose first argument is a string literal and whose second traces to a PowerShell source file: (method, line, literal, files)."""
+    tree = ast.parse(test_file.read_text(encoding="utf-8"))
+    consts = _g24_constants(tree, test_file)
+    pins: list[tuple[str, int, str, tuple[Path, ...]]] = []
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        assigns: dict[str, list[ast.AST]] = {}
+        for sub in ast.walk(func):
+            if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                assigns.setdefault(sub.targets[0].id, []).append(sub.value)
+        for sub in ast.walk(func):
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in ("assertIn", "assertNotIn") and len(sub.args) >= 2
+                    and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str)):
+                files = _g24_files(sub.args[1], assigns, consts)
+                if files:
+                    pins.append((sub.func.attr, sub.lineno, sub.args[0].value, tuple(sorted(files))))
+    return sorted(set(pins), key=lambda p: (p[1], p[0], p[2]))
+
+
+def g24_sweep(test_files: tuple[Path, ...] = G24_TEST_FILES) -> tuple[int, list[str]]:
+    """(pins checked, one line per assertIn literal that occurs in none of the source files it is checked against)."""
+    texts: dict[Path, tuple[str, str]] = {}
+    checked, stale = 0, []
+    for test_file in test_files:
+        for method, line, literal, files in g24_pins(test_file):
+            checked += 1
+            if method != "assertIn":
+                continue
+            for f in files:
+                if f not in texts:
+                    raw = f.read_text(encoding="utf-8")
+                    texts[f] = (raw, " ".join(raw.split()))
+            if not any(literal in texts[f][0] or " ".join(literal.split()) in texts[f][1] for f in files):
+                stale.append(f"{test_file.name}:{line} {literal!r} is in none of {[f.name for f in files]}")
+    return checked, stale
+
+
+class SourcePinLiteralSweepTests(unittest.TestCase):
+    """VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r16 (Grok G24): no assertIn literal pinned against a PowerShell source file is absent from it (the meta-row), and the sweep itself sees one that is."""
+
+    def test_no_pinned_source_literal_is_absent_from_the_module_it_is_checked_against(self) -> None:
+        checked, stale = g24_sweep()
+        self.assertGreater(checked, 100, "the sweep found no pins: the tracing broke, not the pins")
+        self.assertEqual(stale, [], "G24_SWEEP: a pinned literal no longer occurs in its module (rename or reword it in the pin, keeping the behaviour the pin protects):\n" + "\n".join(stale))
+
+    def test_the_sweep_reports_a_literal_that_a_renamed_source_variable_left_behind(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "m.psm1"
+            src.write_text("function F { $scanBudgetMs = 1 }\n", encoding="utf-8")
+            pin = Path(d) / "test_pin.py"
+            pin.write_text("import unittest\nfrom pathlib import Path\nMOD = Path(__file__).with_name('m.psm1')\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                           "        text = MOD.read_text(encoding='utf-8')\n        self.assertIn('$scanBudgetMs = 1', text)\n        self.assertIn('$censusBudgetMs = 1', text)\n        self.assertNotIn('$gone', text)\n", encoding="utf-8")
+            checked, stale = g24_sweep((pin,))
+            self.assertEqual(checked, 3)
+            self.assertEqual(len(stale), 1, stale)
+            self.assertIn("$censusBudgetMs = 1", stale[0])
 
 
 # 2026-10-25 LEASE-BATCH-LEASE-END-TZ-1: the agent's result reaches the runner through ConvertFrom-Json, which on PowerShell 7 turns "endedUtc": "...Z" into a

@@ -2789,6 +2789,8 @@ function Invoke-VenueBoundedProcess {
         # that returns past the one cleanup allowance is late evidence and confirms nothing.
         if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }
     }
+    # KNOWN GAP (r16, Grok G23(b); successor VENUE-BOUNDED-CHILD-KILLFAIL-RUNNING-LEG-JOBID-1): a leg still running after the cleanup budget loses its printed job id (stdout read incomplete -> '' -> cancel UNKNOWN);
+    # the two Wait calls below are bounded by what is left of the ONE cleanup budget, so a still-running leg (a kill that failed, -BoundedChildKillFails) leaves $outTask incomplete and stdout comes back ''.
     [void]$outTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds))); [void]$errTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
     [pscustomobject]@{ exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; started = $true; killScope = $(if (-not $timedOut) { 'none' } elseif ($rootExitedBeforeKill) { 'root-only' } else { 'tree' }); killConfirmed = $(if ($timedOut) { (-not $killErrored) -and (-not $rootExitedBeforeKill) -and [bool]$p.HasExited -and $treeGone } else { $true })
         stdout = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); stderr = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' }); notStarted = $lateStart; reason = $(if ($lateStart) { 'KILLED_AT_START' } else { '' }); lateKind = $lateKind; childPid = $p.Id; process = $p }   # (r9 G13: the Process, so a caller that judges the answer late AFTER this return can kill the tree of a root that answered)
