@@ -87,6 +87,19 @@ class UnpacedCpuStartHeatModuleTests(unittest.TestCase):
         self.assertEqual(got, ["hot", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown",
                                "unknown", "unknown", "unknown", "unknown"])
 
+    def test_adversary_a2_a_negative_temperature_is_a_sensor_error_value_unknown_never_clear(self) -> None:
+        # adversary-9c232bf4.json A2: the feed parser accepts signed temperatures (a sensor's -1 error value), and the agent's rule calls such a mean clear; for an unpaced CPU leg it is unknown
+        got = verdicts([("'clear'", "-1.0", "0"), ("'clear'", "-40", "0"), ("'clear'", "'-0.5'", "0"), ("'clear'", "0", "0"), ("'clear'", "-1.0", "1")])
+        self.assertEqual(got, ["unknown", "unknown", "unknown", "clear", "warm"], "(a throttled row is still counted first; a mean of exactly 0 is a reading, not an error value)")
+        # the adversary's own input, through the parser: the probe's tele line with a mean of -1.0 C
+        line = "'  tele heat source=feed mean=-1.0C throttled=0/60 W=60'"
+        self.assertEqual(ps_json(f"$h = ConvertFrom-VenueProbeHeatLine -Lines @({line}); [string[]]@($h.heat, (Get-VenueUnpacedCpuStartHeat -Heat $h.heat -MeanC $h.meanC -Throttled $h.throttled))"),
+                         ["clear", "unknown"], "the agent's reading is clear (unchanged), the unpaced-CPU verdict is unknown")
+
+    def test_adversary_a3_a_busy_probe_is_never_admitted_even_by_a_clear_run_step(self) -> None:
+        got = ps_json("@((Get-VenueStartHeatDecision -Verdict 'clear' -Step 'RUN' -Quiet $false -WaitSec 0), (Get-VenueStartHeatDecision -Verdict 'clear' -Step 'RUN' -Quiet $false -WaitSec 9))")
+        self.assertEqual([(g["decision"], g["admit"]) for g in got], [("SKIP", False), ("SKIP", False)])
+
     def test_the_throttled_count_is_judged_before_the_mean_and_infinity_is_warm(self) -> None:
         got = verdicts([("'clear'", "[double]::NaN", "1"), ("'clear'", "$null", "3"), ("'clear'", "[double]::PositiveInfinity", "0")])
         self.assertEqual(got, ["warm", "warm", "warm"], "a throttled row is warm whatever the mean reads; a +Infinity mean is above any ceiling")
@@ -148,13 +161,15 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         (cls.tmp / "fake-quiet.ps1").write_text(FAKE_QUIET_MEAN, encoding="utf-8")
         cls.unpaced = cls._spec("up-a", {"unpaced": True, "swapInterval": 0})
         cls.unpaced_b = cls._spec("up-b", {"unpaced": True, "swapInterval": 0})
+        cls.cpu_only = cls._spec("cpu-only", {"unpaced": True}, backends=["cpu"])
+        cls.cuda_first = cls._spec("cuda-first", {"unpaced": True}, backends=["cuda", "cpu"])
         cls.paced = cls._spec("pa-a", {"swapInterval": 1})
         cls.paced_false = cls._spec("pf-a", {"unpaced": False})
 
     @classmethod
-    def _spec(cls, name: str, generator_args: dict) -> Path:
+    def _spec(cls, name: str, generator_args: dict, backends: list[str] | None = None) -> Path:
         p = cls.tmp / f"{name}.json"
-        p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": ["cpu", "cuda"], "scaleFactor": 1,
+        p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": backends or ["cpu", "cuda"], "scaleFactor": 1,
                                  "generatorArgs": generator_args}), encoding="utf-8")
         return p
 
@@ -162,8 +177,10 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         tvlb.VenueLeaseBatchRunnerTests.tearDownClass.__func__(cls)
 
+    omit_backend = False   # a case that calls the scalar route with NO -Backend (the leg then runs the first backend its spec lists)
+
     def run_batch(self, specs, *extra: str, **env: str) -> subprocess.CompletedProcess:
-        args, e = self.batch_cmd(specs, *(() if "-ThermalPollSec" in extra else ("-ThermalPollSec", "1")), *(() if "-Backend" in extra else ("-Backend", "cpu")), *extra, **env)
+        args, e = self.batch_cmd(specs, *(() if "-ThermalPollSec" in extra else ("-ThermalPollSec", "1")), *(() if "-Backend" in extra or self.omit_backend else ("-Backend", "cpu")), *extra, **env)
         return subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
 
     def log(self) -> str:
@@ -301,6 +318,28 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
                 r = self.run_batch([self.unpaced], *extra, **env)
                 b, row = self.one_row(r)
                 self.assertEqual((row["startHeatGate"], row[want[0]], b["thermalWaits"]), ("ADMITTED", want[1], 0), row)
+
+    def test_adversary_a1_a_scalar_call_with_no_backend_is_gated_by_the_backend_the_leg_will_run(self) -> None:
+        # adversary-9c232bf4.json A1: -LegSpec with no -Backend plans backend '', and Invoke-VenueLeg then runs the FIRST backend its spec lists (:326). A cpu-only unpaced spec (the shape of
+        # m16-1243-headroom-stage-cpu-fullscreen-s1.json) is an unpaced CPU leg: it is gated. A spec whose first backend is cuda is not.
+        self.omit_backend = True
+        try:
+            for spec, gated in ((self.cpu_only, True), (self.unpaced, True), (self.cuda_first, False)):
+                with self.subTest(spec=spec.name, gated=gated):
+                    tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                    r = self.run_batch([spec], "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="75.4,60.0")
+                    b, row = self.one_row(r)
+                    if gated:
+                        self.assertEqual((row["startHeatGate"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", 1), row)
+                    else:
+                        self.assertEqual((row["status"], b["thermalWaits"], [k for k in row if k.startswith("startHeat")]), ("RAN", 0, []), row)
+        finally:
+            self.omit_backend = False
+
+    def test_adversary_a2_a_negative_mean_in_the_runner_waits_and_is_tagged_never_counted_quiet(self) -> None:
+        r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "3", FAKE_HEAT="0", FAKE_MEAN="-1.0")
+        _b, row = self.one_row(r)
+        self.assertEqual((row["startHeatGate"], row["startHeatVerdict"], row["class"], row["counted"]), ("CAP_HIT_UNKNOWN", "unknown", "THERMAL_WARM_UNMET", False), row)
 
     def test_a_second_leg_gets_its_own_decision(self) -> None:
         # leg 1 cool, leg 2 warm then cool: each row carries its own decision (r1's order effect is per leg)

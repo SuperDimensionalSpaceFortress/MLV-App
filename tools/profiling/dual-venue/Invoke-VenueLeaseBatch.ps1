@@ -325,6 +325,7 @@ $script:SpecBudgetSha256 = [Collections.Hashtable]::new([StringComparer]::Ordina
 $script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
 $script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
 $script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
+$script:SpecFirstBackend = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and the first backend those bytes list: the one a leg planned with no backend runs)
 # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): the key those two maps are read and written under, resolved ONCE per spelled path (Get-SpecDigestKey), and the offline delay seam's state
 $script:SpecDigestKeyMemo = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecDigestKeyCalls = 0
@@ -1630,6 +1631,9 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: whether the leg is unpaced is read from THESE judged bytes (never a second read at gate time): only the JSON boolean true counts
     $unpacedArg = Get-DvProp (Get-DvProp $spec 'generatorArgs') 'unpaced'
     $script:SpecUnpaced[$digestKey] = ($unpacedArg -is [bool] -and $unpacedArg)
+    # adversary-9c232bf4.json A1: a scalar call with no -Backend plans backend '' and Invoke-VenueLeg then runs the FIRST backend the spec lists (Invoke-VenueLeg.ps1:326, the same expression)
+    $specBackends = Get-DvProp $spec 'backends'   # (assigned first: Get-DvProp returns `, $value`, and @(Get-DvProp ...) would hold the whole array as ONE element)
+    $script:SpecFirstBackend[$digestKey] = [string]@($specBackends)[0]
     if ([string](Get-DvProp $spec 'legType') -cne 'export') { return '', '' }
     $export = Get-DvProp $spec 'export'
     $clipId = [string](Get-DvProp $spec 'clipId'); $format = [string](Get-DvProp $export 'format'); $frames = Get-DvProp $export 'maxFrames'
@@ -2216,7 +2220,9 @@ $legThermal = @{}
 # item 11: is this leg an UNPACED CPU leg? Its backend as planned, and the preflight's judged spec bytes (never a second read here); a leg the preflight did not record is not unpaced
 function Test-LegUnpacedCpu($Leg) {
     $k = Get-SpecDigestKey ([string]$Leg.spec)
-    Test-VenueUnpacedCpuLeg -Backend $Leg.backend -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
+    # the backend the leg RUNS: the planned one, else (a scalar call with no -Backend) the first its spec lists, as Invoke-VenueLeg resolves it
+    $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
+    Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {

@@ -174,14 +174,16 @@ function Get-VenueUnpacedCpuStartHeat {
     if ($t -gt $MaxThrottledRows) { return 'warm' }
     if ($null -eq $MeanC) { return 'unknown' }
     if (-not (ConvertTo-VenueDouble $MeanC ([ref]$m))) { return 'unknown' }
-    if ([double]::IsNaN($m) -or [double]::IsNegativeInfinity($m)) { return 'unknown' }
+    # adversary-9c232bf4.json A2: the feed parser accepts signed temperatures (a sensor's -1 error value) and the agent's rule reads such a mean clear; a package mean below 0 C is no
+    # temperature, so for this class it is unknown (-Infinity included), never clear. A mean of exactly 0 is a reading.
+    if ([double]::IsNaN($m) -or $m -lt 0) { return 'unknown' }
     if ($m -gt $MaxMeanC) { 'warm' } else { 'clear' }
 }
 
 function Get-VenueStartHeatDecision {
     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the typed gate decision for an unpaced CPU leg, from the start-heat verdict (Get-VenueUnpacedCpuStartHeat) and the gate step
     # (Get-VenueThermalGateStep run over 'hot' for every verdict but clear). -Quiet is whether the probe that made the reading was a QUIET one: a leg is never launched on a busy probe.
-    #   RUN  + clear                 -> ADMITTED (no wait) or ADMITTED_AFTER_WAIT (waited -WaitSec): admit, counted as far as the other classes say
+    #   RUN  + clear + -Quiet        -> ADMITTED (no wait) or ADMITTED_AFTER_WAIT (waited -WaitSec): admit, counted as far as the other classes say
     #   WAIT                         -> WAIT: re-probe
     #   SKIP + hot, or not -Quiet    -> SKIP: the existing THERMAL_HOT_SKIPPED path (never run hot, never run on a busy probe)
     #   SKIP + warm  (and -Quiet)    -> CAP_HIT_WARM: the cap ran out while the leg was still above the ceiling: admit, TAGGED (uncounted class THERMAL_WARM_UNMET), never as a quiet leg
@@ -194,7 +196,7 @@ function Get-VenueStartHeatDecision {
         [ValidateRange(0, [int]::MaxValue)][int]$WaitSec = 0
     )
     $d = $(if ($Step -ceq 'WAIT') { 'WAIT' }
-        elseif ($Step -ceq 'RUN') { if ($Verdict -cne 'clear') { 'SKIP' } elseif ($WaitSec -gt 0) { 'ADMITTED_AFTER_WAIT' } else { 'ADMITTED' } }
+        elseif ($Step -ceq 'RUN') { if ($Verdict -cne 'clear' -or -not $Quiet) { 'SKIP' } elseif ($WaitSec -gt 0) { 'ADMITTED_AFTER_WAIT' } else { 'ADMITTED' } }   # adversary A3: a busy probe is never admitted, on any step
         elseif ($Verdict -ceq 'hot' -or -not $Quiet) { 'SKIP' }
         elseif ($Verdict -ceq 'warm') { 'CAP_HIT_WARM' }
         elseif ($Verdict -ceq 'unknown') { 'CAP_HIT_UNKNOWN' }
