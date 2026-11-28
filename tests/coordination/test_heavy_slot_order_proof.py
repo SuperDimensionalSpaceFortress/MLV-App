@@ -2,7 +2,8 @@
 
 heavy-slot's ledger admit line carries the class a ticket asked for and the wait, not the order it got, so the old "the admit line proves the
 order" text read the same on success and on failure. tools/coordination/heavy-slot-order-proof.ps1 reads a ledger FILE (here a fixture under
-tmp_path; nothing under C:\\ProgramData\\HeavySlot is touched) and prints HEAVY_SLOT_ORDER_PROOF verdict=<ahead|not-ahead|ORDER_UNOBSERVED|unknown>.
+tmp_path; nothing under C:\\ProgramData\\HeavySlot is touched) and prints HEAVY_SLOT_ORDER_PROOF verdict=<ahead|ORDER_UNOBSERVED|unknown>
+(`not-ahead` is retired, r9 fix 2).
 Each verdict has a fixture, and a mutant that maps a verdict wrongly is red (HEAVY_SLOT_ORDER_PROOF_SCRIPT points the file at a mutant).
 
 The wording rows below are a supplement: they pin that the three sites no longer say "for good" without the WaitForExit-timeout condition and
@@ -41,10 +42,19 @@ def _admit(enq: datetime, at: datetime, suffix: str, klass: str, label: str = SH
     return ticket, json.dumps(line, separators=(",", ":"))
 
 
-def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None) -> tuple:
+def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: dict = None, receipts: bool = True) -> tuple:
     path = ledger or tmp_path / "ledger.jsonl"
     if ledger is None:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if receipts:  # heavy-slot's own receipt beside the ledger names the slot set each ticket competed for (pass 11 A3)
+            (tmp_path / "receipts").mkdir(exist_ok=True)
+            for line in lines:
+                try:
+                    t = json.loads(line)["ticket"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
+                (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body), encoding="utf-8")
     done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
                            "-LedgerPath", str(path), "-TicketId", ticket], capture_output=True, text=True, timeout=120, check=False)
     found = [ln for ln in done.stdout.splitlines() if ln.startswith("HEAVY_SLOT_ORDER_PROOF ")]
@@ -66,10 +76,13 @@ def test_ahead_when_an_older_young_shared_ticket_was_still_queued_at_the_stage_a
 
 
 @needs_pwsh
-def test_not_ahead_when_an_older_young_shared_ticket_was_admitted_first_while_the_stage_waited(tmp_path) -> None:
+def test_an_older_young_shared_ticket_admitted_first_is_unknown_since_the_ledger_cannot_show_it_was_queued(tmp_path) -> None:
+    # `not-ahead` is retired (pass 11 A1): nothing in the admit line bounds the shared ticket's acquire from below, so "it was still queued when
+    # the stage enqueued" cannot be shown; the case is as much a failure as not-ahead was, with its true reason.
     stage, stage_line = _stage(0, 3)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
-    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("not-ahead", 1)
+    verdict, code, fields = _run(tmp_path, [older_line, stage_line], stage)
+    assert (verdict, code) == ("unknown", 4) and "queue-state-unprovable" in fields["reason"]
 
 
 @needs_pwsh
@@ -248,6 +261,64 @@ def test_pass10_sibling_bounds_that_hold_still_prove_the_ordinary_cases_both_way
     stage, stage_line = _stage(0, 1)
     _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     assert _run(tmp_path, [stage_line, later], stage)[:2] == ("ahead", 0)
+
+
+# ---- r9 fix 2: pass 11 A1-A3 (DEFECT_CLASS: a bound or a domain taken on trust) ----
+# The inputs are the pass 11 json's exact `input` lines (lane-...-r9-20261128T1940Z/adversary-4fdac96b.json).
+
+S11_STAGE_ID = "20261128T120000000Z-100-aabbcc"
+
+
+@needs_pwsh
+def test_pass11_a1_a_holder_whose_waited_ms_ran_past_its_acquire_is_not_not_ahead(tmp_path) -> None:
+    # waitedMs is read after the acquire (the shared run was descheduled until 12:00:04), so it is no lower bound on the acquire.
+    lines = [_raw("2026-11-28T12:00:05.0000000Z", P9_SHARED_ID, "shared", waitedMs=604000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:03:00.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=179000, settleMs=0, samples=1)]
+    verdict, code, _ = _run(tmp_path, lines, S11_STAGE_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_pass11_a2_a_subsecond_crossing_of_the_bounds_cannot_prove_ahead(tmp_path) -> None:
+    lines = [_raw("2026-11-28T12:00:01.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=500, settleMs=0, samples=1),
+             _raw("2026-11-28T12:00:02.0000000Z", "20261128T120000200Z-200-aabbcc", "shared", waitedMs=2500, settleMs=0, samples=1)]
+    verdict, code, _ = _run(tmp_path, lines, S11_STAGE_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_pass11_a3_a_shared_ticket_in_a_two_slot_set_cannot_be_called_queued_behind_the_stage(tmp_path) -> None:
+    # The shared ticket ran under HEAVY_SLOT_COUNT=2 (slot 1) beside the stage's slot 0: not queued, so not ahead of it.
+    shared = "20261128T115000000Z-200-aabbcc"
+    lines = [_raw("2026-11-28T12:01:01.0000000Z", S11_STAGE_ID, "exclusive-short", waitedMs=5000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:01:10.0000000Z", shared, "shared", waitedMs=650000, settleMs=0, samples=1)]
+    verdict, code, fields = _run(tmp_path, lines, S11_STAGE_ID, counts={shared: 2})
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-mixed")
+
+
+@needs_pwsh
+def test_pass11_a3_sibling_without_receipts_the_domain_is_unverified_and_ahead_is_never_printed(tmp_path) -> None:
+    stage, stage_line = _stage(0, 1)
+    _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
+    verdict, code, fields = _run(tmp_path, [stage_line, later], stage, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-unverified")
+
+
+@needs_pwsh
+def test_pass11_a3_sibling_a_stage_in_a_multi_slot_set_is_mixed_too(tmp_path) -> None:
+    stage, stage_line = _stage(0, 1)
+    _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
+    verdict, code, fields = _run(tmp_path, [stage_line, later], stage, counts={stage: 2})
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-mixed")
+
+
+@needs_pwsh
+def test_pass11_sibling_a_receipt_with_a_hostile_ticket_id_is_never_read_outside_the_receipts_directory(tmp_path) -> None:
+    stage, stage_line = _stage(0, 1)
+    evil = "20261128T115000000Z-200-..\\..\\x"
+    later = _raw("2026-11-28T12:05:00.0000000Z", evil, "shared", waitedMs=600000, settleMs=0, samples=1)
+    verdict, code, fields = _run(tmp_path, [stage_line, later], stage)
+    assert (verdict, code) == ("unknown", 4) and fields["reason"] == "slot-domain-unverified"
 
 
 @needs_pwsh

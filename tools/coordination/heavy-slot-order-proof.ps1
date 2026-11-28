@@ -7,36 +7,41 @@
   ticket as shared (heavy-slot.ps1:723-724 vs :599, :301-306), so that line reads the same whether or not the stage was promoted. This script reads a
   ledger file (never writes, takes no lock, shares DELETE so heavy-slot's own replace is never blocked) and prints ONE line:
 
-    HEAVY_SLOT_ORDER_PROOF verdict=<ahead|not-ahead|ORDER_UNOBSERVED|unknown> ticket=<id> older_shared_queued=<n> reason=<why>
+    HEAVY_SLOT_ORDER_PROOF verdict=<ahead|ORDER_UNOBSERVED|unknown> ticket=<id> older_shared_queued=<n> reason=<why>
 
   The ledger has NO enqueue event, so precedence is judged from two clocks that are kept apart (r9, pass 9 A1-A3, pass 10 A1-A3):
     ORDER  = the physical append order of the admit lines (a line is appended at the moment its ticket is admitted);
     TIME   = bounds on each ticket's enqueue and slot-acquire instants. Only bounds that follow from heavy-slot's own code are used (no
-             assumed duration for sampling or settling, which the line does not record): heavy-slot creates the id, THEN enqueues, THEN
-             starts its wait clock, then acquires, settles and samples, so
+             assumed duration for sampling or settling, and not waitedMs as a LOWER bound: heavy-slot reads it after the acquire, so it can
+             include time after the acquire, pass 11 A1). heavy-slot creates the id, THEN enqueues, then acquires, settles and samples, so
                enqueue >= the stamp at the start of the id (yyyyMMddTHHmmssfffZ-...)        [a lower bound, never the enqueue itself]
-               acquire >= id stamp + waitedMs        (the wait clock starts after the enqueue)
+               acquire >= enqueue >= id stamp
                acquire <= at - settleMs              (sampling and the ledger write come after the acquire)
-               enqueue <= at - settleMs - waitedMs   (the enqueue is before the wait clock)
-             A line without both waitedMs and settleMs (or with one that is not a number of 0 .. 31 days), has only enqueue <= at and
-             acquire <= at, so whatever depends on it is unknown.
+               enqueue <= at - settleMs - waitedMs   (the wait clock starts after the enqueue and is read before the settle)
+             Every bound taken from an `at` stamp is widened by 1 s, the tolerance for a wall clock stepped between two readings, so a
+             crossing of up to that size cannot decide a verdict (pass 11 A2). A line without both waitedMs and settleMs (or with one that
+             is not a number of 0 .. 31 days) has only enqueue <= at and acquire <= at, so whatever depends on it is unknown.
   A shared ticket under 60 min old (by id stamp, which can only overstate its age) at the stage's admit is a COMPETITOR. It is OLDER when its
   enqueue upper bound is before the stage's id stamp, and YOUNGER when its id stamp is after the stage's enqueue upper bound; any other pair
   is UNORDERED. Bounds that contradict each other (an `at` before the ticket's own id, a lower bound above an upper bound) are unknown.
+  SLOT DOMAIN (pass 11 A3): a ticket under HEAVY_SLOT_COUNT > 1 can hold another slot beside an exclusive-short ticket, and the admit line
+  carries no slot count. `ahead` therefore also needs the stage's and the competitor's own receipt (<ledger dir>\receipts\<ticket>.json, or
+  held\<ticket>.json while it runs) to name the same slotName with slotCount 1; without them the verdict is unknown.
 
-  ahead            exit 0: a competitor PROVED older was appended AFTER the stage's admit line, so it was still queued when the stage was
-                   admitted (an exclusive-short ticket takes the whole machine, so a holder cannot overlap it).
-  not-ahead        exit 1: a competitor PROVED older, and PROVED still queued when the stage enqueued (its acquire lower bound is after the
-                   stage's enqueue upper bound), was appended BEFORE the stage's admit line. A shared ticket proved to hold the slot already
-                   (acquire upper bound at or before the stage's id stamp) is a wait for an existing holder, never not-ahead (A2); one that may
-                   have been either is unknown.
-  ORDER_UNOBSERVED exit 3: every competitor was proved younger, or proved to hold the slot already, or there is none. Never a success.
+  ahead            exit 0: a competitor PROVED older, in the stage's one-slot domain, was appended AFTER the stage's admit line, so it was
+                   still queued when the stage was admitted.
+  ORDER_UNOBSERVED exit 3: every competitor was proved younger, or proved to hold the slot already (acquire upper bound at or before the
+                   stage's id stamp), or there is none. Never a success.
   unknown          exit 4: ledger missing or unreadable or holding unusable numbers, no admit line for the ticket, a duplicate admit line, an
-                   admit class other than exclusive-short, an unordered competitor, contradicting evidence, contradictory timing on a line, or
-                   a competitor whose `at` stamp disagrees with its physical order against the stage's (a clock stepped back: reason
-                   contradictory-chronology, A3). Never read as ahead.
+                   admit class other than exclusive-short, an unordered competitor, contradictory timing on a line, a competitor whose `at`
+                   stamp disagrees with its physical order against the stage's (a clock stepped back: contradictory-chronology), a domain
+                   that is unverified or mixed, or an older shared ticket appended BEFORE the stage. Never read as ahead.
+  `not-ahead` is retired (pass 11 A1): to prove an older shared ticket was still QUEUED when the stage enqueued, the ledger would need its
+  acquire time from below, and the admit line has none (waitedMs is read after the acquire). That case now prints unknown
+  reason=older-shared-admitted-first-queue-state-unprovable, exit 4, which is as much a failure as not-ahead was.
   Everything above is a PROOF from bounds, so a real ledger with few usable fields reads unknown more often than a guess would; the exact
-  enqueue event that would tighten it is HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 (QUEUED, P2), which is the successor for a pair these bounds cannot order.
+  enqueue and acquire instants that would tighten it (they are in heavy-slot's own receipts) are HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1
+  (QUEUED, P2), which is the successor for a pair these bounds cannot order.
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$LedgerPath, [Parameter(Mandatory)][string]$TicketId)
@@ -63,6 +68,22 @@ function Get-Num($Rec, [string]$Name) {
     return $null
 }
 $clockTolerance = [TimeSpan]::FromSeconds(1)
+function Get-Domain([string]$Ticket) {
+    # "<slotName>|<slotCount>" from the ticket's own receipt (finished) or held record (running), beside the ledger; $null when neither says.
+    if ($Ticket -cnotmatch '^[0-9A-Za-z._-]+$') { return $null }
+    $dir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($LedgerPath))
+    foreach ($sub in 'receipts', 'held') {
+        $f = [IO.Path]::Combine($dir, $sub, $Ticket + '.json')
+        if (-not [IO.File]::Exists($f)) { continue }
+        try {
+            $fs = [IO.File]::Open($f, 'Open', 'Read', [IO.FileShare]'ReadWrite,Delete')
+            try { $j = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json -ErrorAction Stop } finally { $fs.Dispose() }
+        } catch { continue }
+        $n = $j.PSObject.Properties['slotCount']; $name = $j.PSObject.Properties['slotName']
+        if ($n -and $name -and ($n.Value -is [int] -or $n.Value -is [long]) -and $name.Value -is [string] -and $name.Value) { return ('{0}|{1}' -f $name.Value, $n.Value) }
+    }
+    return $null
+}
 try {
 $idx = 0
 $admits = foreach ($line in ($text -split "`n")) {
@@ -78,11 +99,13 @@ $admits = foreach ($line in ($text -split "`n")) {
     $acqHi = $at; $acqLo = $enq; $enqHi = $at; $enqLo = $enq
     if ($null -ne $w -and $null -ne $s) {
         $acqHi = $at - [TimeSpan]::FromMilliseconds($s)
-        $acqLo = $enq + [TimeSpan]::FromMilliseconds($w)
         $enqHi = $acqHi - [TimeSpan]::FromMilliseconds($w)
     }
     # Pass 10 A2: bounds that cross, or an `at` before the ticket's own id, cannot all be true.
     $bad = (($enq - $at) -gt $clockTolerance) -or (($enqLo - $enqHi) -gt $clockTolerance) -or (($acqLo - $acqHi) -gt $clockTolerance)
+    # Pass 11 A2: a crossing inside the tolerance is not "contradictory", but it must not decide a verdict either, so every bound taken
+    # from an `at` stamp is widened by the tolerance before any comparison.
+    $acqHi = $acqHi + $clockTolerance; $enqHi = $enqHi + $clockTolerance
     [pscustomobject]@{ Ticket = [string]$r.ticket; Class = [string]$r.class; Enq = $enq; At = $at; Idx = $idx; AcqHi = $acqHi; AcqLo = $acqLo; EnqHi = $enqHi; EnqLo = $enqLo; Bad = $bad }
 }
 $stageLines = @($admits | Where-Object { $_.Ticket -ceq $TicketId })
@@ -100,10 +123,10 @@ foreach ($c in $rivals) { if ($c.Bad) { Out-Proof 'unknown' 4 'contradictory-tim
 # clock, and nothing is proved from either clock then.
 foreach ($c in $rivals) {
     $first = $c.Idx -lt $stage.Idx
-    if (($first -and ($c.At - $stage.At) -gt $clockTolerance) -or (-not $first -and ($stage.At - $c.At) -gt $clockTolerance)) { Out-Proof 'unknown' 4 'contradictory-chronology' }
+    # Any disagreement counts, however small: two writers racing inside the tolerance cannot say who was admitted first.
+    if (($first -and $c.At -gt $stage.At) -or (-not $first -and $c.At -lt $stage.At)) { Out-Proof 'unknown' 4 'contradictory-chronology' }
 }
 $aheadBy = New-Object System.Collections.Generic.List[string]
-$notAheadBy = New-Object System.Collections.Generic.List[string]
 $unordered = New-Object System.Collections.Generic.List[string]
 foreach ($c in $rivals) {
     $isOlder = $c.EnqHi -lt $stage.EnqLo       # A1: enqueued before the stage could have, by the line's own bounds, not by the id stamp
@@ -113,18 +136,27 @@ foreach ($c in $rivals) {
         # Appended after the stage's admit: still queued when the stage was admitted, provided it enqueued before the stage did.
         if ($isOlder) { $aheadBy.Add($c.Ticket) } elseif (-not $isYounger) { $unordered.Add($c.Ticket) }
     } elseif ($isOlder) {
-        # Admitted first. It only beat the stage out of the queue if it was still queued when the stage enqueued; a ticket that already
-        # held the slot then is the existing holder the stage waits for (A2).
+        # Admitted first. A ticket that already held the slot when the stage enqueued is the existing holder the stage waits for (A2); any
+        # other is a ticket the ledger cannot show was queued then (pass 11 A1: no lower bound on its acquire), so it is unknown, never not-ahead.
         if ($c.AcqHi -le $stage.EnqLo) { continue }
-        if ($c.AcqLo -gt $stage.EnqHi) { $notAheadBy.Add($c.Ticket) } else { $unordered.Add($c.Ticket) }
+        $unordered.Add($c.Ticket)
     } elseif (-not $isYounger) {
         $unordered.Add($c.Ticket)
     }
 }
-if ($aheadBy.Count -gt 0 -and $notAheadBy.Count -gt 0) { Out-Proof 'unknown' 4 'contradicting-evidence' $aheadBy.Count }
-if ($unordered.Count -gt 0) { Out-Proof 'unknown' 4 'competitor-order-unprovable' $aheadBy.Count }
-if ($aheadBy.Count -gt 0) { Out-Proof 'ahead' 0 'admitted-before-an-older-young-shared-ticket-that-was-queued' $aheadBy.Count }
-if ($notAheadBy.Count -gt 0) { Out-Proof 'not-ahead' 1 'an-older-young-shared-ticket-queued-at-enqueue-was-admitted-first' 0 }
+if ($unordered.Count -gt 0) { Out-Proof 'unknown' 4 'older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable' $aheadBy.Count }
+if ($aheadBy.Count -gt 0) {
+    # Pass 11 A3: the admit line has no slot count, so the witnesses and the stage must show one shared one-slot domain in their own records.
+    $dom = Get-Domain $TicketId
+    if (-not $dom) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
+    if (-not $dom.EndsWith('|1')) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
+    foreach ($t in $aheadBy) {
+        $d = Get-Domain $t
+        if (-not $d) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
+        if ($d -cne $dom) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
+    }
+    Out-Proof 'ahead' 0 'admitted-before-an-older-young-shared-ticket-that-was-queued' $aheadBy.Count
+}
 Out-Proof 'ORDER_UNOBSERVED' 3 'no-older-young-shared-ticket-was-queued-at-admit' 0
 } catch {
     # A value the arithmetic cannot take must still end in ONE typed verdict, never a bare error and a silent exit (pass 10 A3).
