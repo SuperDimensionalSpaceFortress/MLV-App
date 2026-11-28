@@ -985,6 +985,25 @@ class RawUint16PerFrameKeysTests(unittest.TestCase):
         self.assertIn('envValueForLog( "MLVAPP_RAW_UINT16_PREFETCH_DECODERS" )', statement)
 
 
+def _c_compiler_or_skip(case: unittest.TestCase, which=None, environ=None) -> str:
+    """LJ92-PRED1-DECODER-TEST-HARDENING-1 (Grok #870 G6): the C compiler these tests build lj92.c with, or no test.
+
+    Off CI a missing compiler skips the test, as before. With the CI environment variable set to any non-empty value
+    (GitHub Actions sets CI=true in every job) a missing compiler FAILS it: a hosted job whose image lost gcc must go red,
+    never report the compile and decode checks as skipped-and-green. `which` and `environ` are seams for the unit test
+    below; callers pass neither, so the live shutil.which and os.environ are read at call time."""
+    which = shutil.which if which is None else which
+    environ = os.environ if environ is None else environ
+    compiler = which("gcc") or which("cc")
+    if compiler is not None:
+        return compiler
+    if environ.get("CI", ""):
+        case.fail("no C compiler on PATH (looked for gcc, cc) and CI is set (CI=%r): a CI job must compile lj92.c "
+                  "here, not skip" % environ.get("CI"))
+    case.skipTest("no C compiler on PATH")
+    raise AssertionError("unreachable: skipTest raises")
+
+
 class Lj92SlowHuffConfigurationTests(unittest.TestCase):
     """LJ92-PRED1-FAST-PATH-1 r11 (adversary A1, introduced major): the u64 predictor-1 reader read self->hufflut and
     self->huffbits unconditionally, but a -DSLOW_HUFF build compiles the ljp struct without those two members, so
@@ -992,9 +1011,7 @@ class Lj92SlowHuffConfigurationTests(unittest.TestCase):
     which master still compiled. The legacy configuration stays a compilable one."""
 
     def _syntax_check(self, *defines: str) -> "subprocess.CompletedProcess[str]":
-        compiler = shutil.which("gcc") or shutil.which("cc")
-        if compiler is None:
-            self.skipTest("no C compiler on PATH")
+        compiler = _c_compiler_or_skip(self)
         return subprocess.run(
             [compiler, "-std=c99", "-fopenmp", "-fsyntax-only", *defines, "-I", str(ROOT / "src"),
              str(ROOT / "src/mlv/liblj92/lj92.c")],
@@ -1033,9 +1050,7 @@ int main(void)
 """
 
     def _build_and_run_slow_huff_driver(self, *defines: str) -> "subprocess.CompletedProcess[str]":
-        compiler = shutil.which("gcc") or shutil.which("cc")
-        if compiler is None:
-            self.skipTest("no C compiler on PATH")
+        compiler = _c_compiler_or_skip(self)
         with tempfile.TemporaryDirectory() as scratch:
             driver = Path(scratch) / "slow_huff_driver.c"
             driver.write_text(self._SLOW_HUFF_DRIVER, encoding="utf-8")
@@ -1056,6 +1071,45 @@ int main(void)
         the DHT names a maximum symbol; the scan is stamped in both ljp variants."""
         result = self._build_and_run_slow_huff_driver("-DSLOW_HUFF")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    # LJ92-PRED1-DECODER-TEST-HARDENING-1 (Grok #870 G6). The compiler lookup and the environment are stubbed through the
+    # helper's seams; no test here edits os.environ or PATH.
+    @staticmethod
+    def _which(found: "dict[str, str]"):
+        return lambda name: found.get(name)
+
+    def test_missing_compiler_fails_when_ci_is_set(self) -> None:
+        for value in ("true", "1", "yes", "false"):
+            with self.subTest(CI=value):
+                with self.assertRaises(self.failureException) as raised:
+                    _c_compiler_or_skip(self, which=self._which({}), environ={"CI": value})
+                self.assertNotIsInstance(raised.exception, unittest.SkipTest)
+                self.assertIn("no C compiler on PATH", str(raised.exception))
+                self.assertIn("CI is set", str(raised.exception))
+
+    def test_missing_compiler_skips_when_ci_is_unset_or_empty(self) -> None:
+        for environ in ({}, {"CI": ""}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(environ=environ):
+                with self.assertRaises(unittest.SkipTest) as raised:
+                    _c_compiler_or_skip(self, which=self._which({}), environ=environ)
+                self.assertEqual(str(raised.exception), "no C compiler on PATH")
+
+    def test_a_found_compiler_is_returned_with_or_without_ci(self) -> None:
+        for environ in ({}, {"CI": "true"}):
+            with self.subTest(environ=environ):
+                self.assertEqual(_c_compiler_or_skip(self, which=self._which({"gcc": "/x/gcc", "cc": "/x/cc"}),
+                                                     environ=environ), "/x/gcc")
+                self.assertEqual(_c_compiler_or_skip(self, which=self._which({"cc": "/x/cc"}), environ=environ),
+                                 "/x/cc")
+
+    def test_both_compiler_sites_go_through_the_ci_rule(self) -> None:
+        for site in (self._syntax_check, self._build_and_run_slow_huff_driver):
+            with self.subTest(site=site.__name__):
+                stub = mock.Mock(side_effect=self.failureException("stub: CI set, no compiler"))
+                with mock.patch.dict(globals(), {"_c_compiler_or_skip": stub}):
+                    with self.assertRaises(self.failureException):
+                        site()
+                stub.assert_called_once_with(self)
 
     @staticmethod
     def _platform_scopes(pro_text: str) -> "dict[str, str]":
