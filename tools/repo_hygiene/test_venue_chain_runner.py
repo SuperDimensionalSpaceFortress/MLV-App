@@ -1635,7 +1635,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         Both are now a child that is KILLED_AT_START (lateKind ROOM) and a timedOut answer; a run deadline that passed is lateKind DEADLINE; a plain timeout carries no lateKind."""
         lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking; $c = [Diagnostics.Stopwatch]::StartNew(); "   # (r7: the seams are honoured only in a process that says it is a test)
         tail = "; \"$($r.notStarted) $($r.reason) [$($r.lateKind)] $($r.timedOut) $($r.exit) $($r.killConfirmed) $($r.childPid -gt 0)\"; if ($r.childPid) { Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }; exit 0"
-        room = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 2 -Clock $c -EndSec 2 -StartBeforeUtc ([DateTime]::UtcNow.AddHours(1)) -TestStartDelayMs 3000 -CleanupWaitMs 3000" + tail)
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs the tree recorded and seen gone; the listing is injected as in master's clean-kill control
+        room = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -Clock $c -EndSec 6 -StartBeforeUtc ([DateTime]::UtcNow.AddHours(1)) -TestStartDelayMs 8000 -CleanupWaitMs 3000" + tail)   # r11 (merge): a grant under 5 s records no process tree, so its kill is never confirmed (fork/master's EXPORT-KILL-DESCENDANT-CONFIRM-1); 6 s does
         self.assertEqual(room, "True KILLED_AT_START [ROOM] True  True True", "a child started after the sampled end was used up is KILLED_AT_START with lateKind ROOM")
         late = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -StartBeforeUtc ([DateTime]::UtcNow.AddSeconds(1)) -TestStartDelayMs 2000 -CleanupWaitMs 3000" + tail)
         self.assertEqual(late, "True KILLED_AT_START [DEADLINE] True  True True")
@@ -1659,10 +1660,11 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         defaults = ("$PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestStartDelayMs'] = 4000; $PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestAfterStartDelayMs'] = 4000; "
                     "$PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestBeforeWaitDelayMs'] = 4000; $PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestBeforeDrainDelayMs'] = 4000; $PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestKillThrows'] = $true; ")
         fast = f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Write-Output answer; exit 0') -TimeoutSec 60 -Clock $c -EndSec 8 -CleanupWaitMs 3000; \"$($r.notStarted) $($r.timedOut) [$($r.exit)] $($r.killConfirmed)\""
-        hang = f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs 3000; \"$($r.timedOut) $($r.killConfirmed)\"; if ($r.childPid) {{ Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }}; exit 0"
+        hang = f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 3000; \"$($r.timedOut) $($r.killConfirmed)\"; if ($r.childPid) {{ Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }}; exit 0"
         clean =f"Remove-Item Env:MLV_VENUE_BOUNDED_TEST_SEAMS -ErrorAction SilentlyContinue; Import-Module '{MODULE}' -Force -DisableNameChecking; $c = [Diagnostics.Stopwatch]::StartNew(); " + defaults
         self.assertEqual(pwsh_text(clean + fast), "False False [0] True", "an injected delay held a production child past the sampled end")
-        self.assertEqual(pwsh_text(clean + hang), "True True", "an injected failing kill read as an unconfirmed kill in a production child")
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs the tree recorded and seen gone; the listing is injected as in master's clean-kill control
+        self.assertEqual(pwsh_text(clean + PROCESS_LISTING_FIXTURE + hang), "True True", "an injected failing kill read as an unconfirmed kill in a production child")
         seams_on = "$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; " + clean[clean.index("Import-Module"):]
         self.assertEqual(pwsh_text(seams_on + fast), "False True [] False", "with the offline switch the very same entries do hold the child past its end (the seams still work)")
         self.assertEqual(pwsh_text(seams_on + hang), "True False", "with the offline switch the failing kill is honoured")
@@ -1687,9 +1689,10 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def test_r8_a1_a_wait_begun_after_a_pause_is_sized_from_what_is_left_of_the_end_at_that_moment(self) -> None:
         """r8 (adversary r8 pass 18 A1): the wait was sized ONCE, then the parent paused (the offline seam stands in for a descheduled parent) and WaitForExit began with that stale size, so a child still running at the
         sampled end was not killed until the stale wait ran out (EndSec 4, a 6 s pause, a 3.75 s wait: killed at about 10 s). The wait with a clock is taken in short slices, each sized from the end AT THAT MOMENT."""
-        lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking; $c = [Diagnostics.Stopwatch]::StartNew(); "
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs the tree recorded and seen gone; the listing is injected as in master's clean-kill control
+        lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + "$c = [Diagnostics.Stopwatch]::StartNew(); "
         tail = "; \"$($r.timedOut) [$($r.exit)] $($r.killConfirmed) $([int][Math]::Floor($c.Elapsed.TotalSeconds))\"; exit 0"
-        paused = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 4 -TestBeforeWaitDelayMs 6000 -CleanupWaitMs 3000" + tail).split()
+        paused =pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 4 -TestBeforeWaitDelayMs 6000 -CleanupWaitMs 3000" + tail).split()
         self.assertEqual(paused[:3], ["True", "[]", "True"], paused)
         self.assertLess(int(paused[3]), 9, "a child still running at the sampled end was held on past it by a wait sized before the pause: " + " ".join(paused))
         plain = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 3 -CleanupWaitMs 3000" + tail).split()
@@ -1745,15 +1748,17 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         kids = ("$kids = @(Get-CimInstance Win32_Process -Filter \"ParentProcessId=$($r.childPid)\" | Where-Object { $_.Name -like 'pwsh*' }); "
                 "\"$($r.timedOut) [$($r.exit)] $($r.killConfirmed) kids=$($kids.Count)\"; $kids | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; exit 0")
         spawn = "Start-Process -FilePath pwsh -ArgumentList ''-NoProfile'',''-Command'',''Start-Sleep 60'' -NoNewWindow; "
-        expired = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','{spawn}Start-Sleep 60') -TimeoutSec 4 -Clock $c -EndSec 600 -CleanupWaitMs 3000; " + kids)
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs 5 s or more granted and a process listing (injected, as in master's clean-kill control)
+        expired = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','{spawn}Start-Sleep 60') -TimeoutSec 6 -Clock $c -EndSec 600 -CleanupWaitMs 3000; " + kids)
         self.assertEqual(expired, "True [] True kids=0", "the wait that expired on a running root left a descendant")
         after_end = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','{spawn}exit 0') -TimeoutSec 60 -Clock $c -EndSec 4 -TestBeforeWaitDelayMs 6000 -CleanupWaitMs 3000; " + kids)
         self.assertEqual(after_end, "True [] False kids=0", "an answer observed after the sampled end left a descendant of the exited root, or its kill was reported confirmed (r10 G14: root-only)")
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
-        self.assertEqual(len(re.findall(r"if \(\$timedOut\) \{ if \(\$TestKillThrows\)", code)), 1, "there is exactly one kill, behind every site")
-        kill_at = code.index("if ($timedOut) { if ($TestKillThrows)")
+        self.assertEqual(len(re.findall(r"if \(\$TestKillThrows\) \{ \$killErrored = \$true \} else \{ try \{ \$p\.Kill\(\$true\) \}", code)), 1, "there is exactly one kill, behind every site")
+        self.assertEqual(len(re.findall(r"\$p\.Kill\(\$true\)", code)), 1, "no second kill call anywhere in the module function")
+        kill_at = code.index("if ($TestKillThrows) { $killErrored = $true } else { try { $p.Kill($true) }")
         for m in re.finditer(r"\$timedOut = \$true", code):
             self.assertLess(m.start(), kill_at, "a site sets $timedOut after the one kill: it would time out without killing")
 
@@ -1772,7 +1777,10 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertTrue(pid_file.exists(), "the fixture's grandchild never started: the test proves nothing")
         self.assertTrue(pid_is_alive(grandchild_pid(pid_file)), "the fixture's grandchild is gone, so the case under test (an orphan alive after the kill) was not built")
         self.assertEqual(orphan, "True [] False root-only", "a kill after the root and its intermediate parent exited was confirmed from the root alone, with an orphaned grandchild alive")
-        running = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs 3000" + tail)
+        # r11 (merge of EXPORT-KILL-DESCENDANT-CONFIRM-1): a kill is confirmed only when the tree was recorded and seen gone, which needs 5 s or more granted and a process listing; the listing is injected (the same route as
+        # master's clean-kill control), so a busy host cannot read the control as unconfirmed. The module's proof is not widened.
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
+        running = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 3000" + tail)
         self.assertEqual(running, "True [] True tree", "a kill of a root that was still running is a checked tree kill")
         plain = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','exit 0') -TimeoutSec 60" + tail)
         self.assertEqual(plain, "False [0] True none", "no timeout is no kill")
@@ -1792,13 +1800,20 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         parts = got.split()
         self.assertEqual(parts[:3], ["False", "0", "True"], got)
         self.assertLess(int(parts[3]), 10, f"the cleanup waits are one 1 s budget, not 15 s each: {got}")
-        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs 5000; "
-                           "\"$($r.timedOut) $($r.killConfirmed)\"")
-        self.assertEqual(killed, "True True")
+        # A1-CLOCK-FREE-ANCESTRY-1 r2 residue (A5): the strict ancestry proof leaves an unrelated process that started after the root unproven (correct, fail closed), so on a busy host the
+        # clean-kill control read `True False`. Same route as r15's real-tree control: the real root runs, but the process LISTING is injected (the listing before the root, plus what descends
+        # from this harness); the module's proof is not widened.
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
+        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + f"$r =Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
+                           "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
+        parts = killed.split()
+        self.assertEqual(parts[:2], ["True", "True"], killed)
+        self.assertGreaterEqual(int(parts[2]), 3, f"the injected listing served the baseline, the snapshot and the wait: {killed}")
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("try { $p.Kill($true) } catch { $killErrored = $true }", body, "a tree kill that threw is recorded, not swallowed")
-        self.assertIn("killConfirmed = $(if ($timedOut) { (-not $killErrored) -and (-not $rootExitedBeforeKill) -and [bool]$p.HasExited } else { $true })", body)
+        # r11 (merge of EXPORT-KILL-DESCENDANT-CONFIRM-1): the confirmation needs no kill error, a root that was still running at the kill (r10 Grok G14), the root gone AND every recorded descendant seen gone
+        self.assertIn("killConfirmed = $(if ($timedOut) { (-not $killErrored) -and (-not $rootExitedBeforeKill) -and [bool]$p.HasExited -and $treeGone } else { $true })", body)
 
     def test_staged_manifest_states(self) -> None:
         q = f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueStagedBuildManifest -AgentShare '{{}}' -SourceCommit '{SHA}' -TimeoutSec 20; \"$($r.state) $($r.sha256)\""

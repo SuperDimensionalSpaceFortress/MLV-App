@@ -11,6 +11,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from tools.repo_hygiene import hidden_spawn
+
 
 def _ps_quote(path: Path) -> str:
     return str(path).replace("'", "''")
@@ -56,9 +58,9 @@ def grandchild_pid(pid_file: Path) -> int:
 
 
 def pid_is_alive(pid: int) -> bool:
-    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, creationflags=hidden_spawn.no_window_flags()).stdout
     return f'"{pid}"' in out
 
 
 def kill_tree(pid: int) -> None:
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, creationflags=hidden_spawn.no_window_flags())

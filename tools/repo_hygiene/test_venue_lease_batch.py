@@ -6177,7 +6177,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         rows = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
         self.assertTrue(rows, "the preflight child ran (the gate is on with no seam and no switch): " + r.stdout[-1500:] + r.stderr[-1500:])
         first = dict(kv.split("=", 1) for kv in rows[0].split("|"))
-        self.assertEqual(first["LegScript"].lower(), str(self.tmp / "fake-leg.ps1").lower(), rows[0])
+        self.assertEqual(os.path.normcase(os.path.realpath(first["LegScript"])), os.path.normcase(os.path.realpath(self.tmp / "fake-leg.ps1")), rows[0])   # r11 sweep: one file, compared as canonical paths (an 8.3 spelling is the same file)
         self.assertEqual(first["RepoRoot"], "", "no seam: the child resolves the root itself: " + rows[0])
         self.assertRegex(first["Sha"], r"^[0-9a-f]{64}$")
         spelled = str(ROOT) + "\\tools\\.."   # a spelling Resolve-Path would normalise: the child must get it as written
@@ -6187,7 +6187,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         first = dict(kv.split("=", 1) for kv in log.read_text(encoding="utf-8").splitlines()[0].split("|"))
         self.assertEqual(first["RepoRoot"], spelled, "the seam value reaches the child as spelled, unresolved by the parent")
-        self.assertEqual(first["LegScript"].lower(), str(self.tmp / "fake-leg.ps1").lower())
+        self.assertEqual(os.path.normcase(os.path.realpath(first["LegScript"])), os.path.normcase(os.path.realpath(self.tmp / "fake-leg.ps1")))   # r11 sweep: canonical paths
 
     # adversary r2 pass 4 A1: the "real um-run.ps1" classification must not be defeated by line endings either, or the offline seams (the new skip switch among them) are accepted from a second
     # checkout's production um-run. (Hermetic: the spec does not exist, so the run ends at its usage checks and never reaches a um-run.)
@@ -6231,7 +6231,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertNotIn("Invoke-VenueLeaseBatch.ps1:", r.stderr, r.stderr[-1500:])   # (no PowerShell error from the script itself)
         self.assertTrue(self.kinds(), "the batch ran its lease and legs through the relative um-run: " + r.stdout[-2500:] + r.stderr[-1500:])
         # the preflight child ran (the gate is on) and was handed the leg script PowerShell resolved
-        self.assertEqual(log.read_text(encoding="utf-8").splitlines()[0].split("=", 1)[1].lower(), str(self.tmp / "fake-leg.ps1").lower())
+        self.assertEqual(os.path.normcase(os.path.realpath(log.read_text(encoding="utf-8").splitlines()[0].split("=", 1)[1])), os.path.normcase(os.path.realpath(self.tmp / "fake-leg.ps1")))   # r11 sweep: canonical paths
 
     # ---- r3 (adversary r2 pass 6 A1, the 4th run of one class: raw bytes -> line-ending-normalised hash -> BOM -> ...) ----
     # ANY byte test of "is this the real um-run" is defeated by one more byte-level change, so -SkipCommittedSpecPreflight is no longer decided by bytes: it is accepted only when the stand-in is a
@@ -6484,8 +6484,46 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                               f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking; $here = '{psq(leg_dir)}'; $RepoRoot = ''\n{line}\n$RepoRoot"],
                              capture_output=True, text=True, timeout=180)
         self.assertEqual(leg.returncode, 0, leg.stdout + leg.stderr)
-        self.assertEqual(found.group(1).strip().lower(), str(bracketed).lower(), pre.stdout)
+        # r11 (hosted CI on b11b1e7a, windows heavy 3/14): the test's own spelling of the directory (str(bracketed), which on the hosted runner is reached through RUNNER~1) is one spelling and the preflight's printed
+        # root another; both name ONE directory. The contract is the canonical path (every 8.3 component expanded), so that is what the test compares, and the next row holds the product to it (the 8.3 row below).
+        canonical = os.path.realpath(bracketed)
+        self.assertEqual(found.group(1).strip().lower(), canonical.lower(), pre.stdout)
         self.assertEqual(leg.stdout.strip().lower(), found.group(1).strip().lower(), "the leg ran in another repo than the one the preflight read")
+
+    # r11 item 4 (DEFECT_CLASS: one directory, two spellings): a directory reached through its 8.3 alias. The preflight takes the leg script through [IO.Path]::GetFullPath, which expands every 8.3 component, while the leg took
+    # its own directory as spelled, so for one leg script the two named the SAME directory in two spellings (the hosted runner's RUNNER~1 against runneradmin). Both are now the one canonical long path.
+    def test_legspec_committed_r11_the_preflight_and_the_leg_name_one_canonical_path_for_a_directory_reached_through_its_8dot3_alias(self) -> None:
+        if os.name != "nt":
+            self.skipTest("8.3 short names are a Windows file-system feature")
+        import ctypes
+        long_dir = self.case / "r11-a-directory-with-a-long-name"
+        long_repo = long_dir / "repo[1]"
+        (long_repo / "tools" / "profiling" / "dual-venue").mkdir(parents=True)
+        buf = ctypes.create_unicode_buffer(32768)
+        wrote = ctypes.windll.kernel32.GetShortPathNameW(str(long_dir), buf, len(buf))
+        short_dir = Path(buf.value) if wrote else long_dir
+        if short_dir.name.lower() == long_dir.name.lower():
+            self.skipTest("this volume has no 8.3 alias for the directory (short-name generation is off)")
+        leg_dir = short_dir / "repo[1]" / "tools" / "profiling" / "dual-venue"
+        self.assertNotIn("r11-a-directory-with-a-long-name", str(leg_dir).lower(), "the case did not build an 8.3 spelling")
+        pre = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(DV / "Test-LegSpecCommitted.ps1"), "-LegSpecSha256", "0" * 64,
+                              "-LegScript", str(leg_dir / "Invoke-VenueLeg.ps1")], capture_output=True, text=True, timeout=180)
+        found = re.search(r"root=(.*)$", pre.stdout.strip(), re.M)
+        self.assertIsNotNone(found, pre.stdout + pre.stderr)
+        line = next(x for x in LEG.read_text(encoding="utf-8").splitlines() if x.startswith("if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = "))
+        leg = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                              f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking; $here = '{psq(leg_dir)}'; $RepoRoot = ''\n{line}\n$RepoRoot"],
+                             capture_output=True, text=True, timeout=180)
+        self.assertEqual(leg.returncode, 0, leg.stdout + leg.stderr)
+        canonical = os.path.realpath(long_repo)
+        self.assertNotIn("~", canonical, "the reference spelling is itself not canonical")
+        self.assertEqual(found.group(1).strip().lower(), canonical.lower(), "the preflight must print the canonical long path")
+        self.assertEqual(leg.stdout.strip().lower(), canonical.lower(), "the leg must resolve the canonical long path too, not the 8.3 spelling it was reached through")
+        # the resolver itself (the one both callers share) is canonical for a short spelling and unchanged for a long one
+        direct = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                 f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking; Resolve-DvLegRepoRoot -ScriptDirectory '{psq(leg_dir)}'; Resolve-DvLegRepoRoot -ScriptDirectory '{psq(long_repo / 'tools' / 'profiling' / 'dual-venue')}'"],
+                                capture_output=True, text=True, timeout=180)
+        self.assertEqual([x.strip().lower() for x in direct.stdout.strip().splitlines()], [canonical.lower(), canonical.lower()], direct.stdout + direct.stderr)
 
     # G4: a seam path is judged as the PowerShell the batch runs in resolves it, and some spellings resolve elsewhere in the bounded child: a drive-relative C:rel (that drive's own current directory), ~
     # (the PowerShell home, a literal directory name to .NET), a PSDrive (Env:\x, Temp:\x) or a provider-qualified path. Each is refused with its own typed reason, before anything is claimed.

@@ -37,6 +37,26 @@
       ]
     },
     {
+      "path": "platform/qt/VisualCaptureSourceDifference.h",
+      "anchor": "if ( cutoffMs < 0 ) return true ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-R6-BURST-CUTOFF-RESIDUE-1 r2/r4: captureMayStartBeforeCutoff. cutoffMs < 0 is the 'no cutoff' sentinel every --visual-capture-dir capture outside the early burst passes (-1), so such a capture always starts. A capture-admission decision on a config sentinel, never whether any stage ran.",
+      "lines": [
+        106
+      ]
+    },
+    {
+      "path": "platform/qt/VisualCaptureSourceDifference.h",
+      "anchor": "if ( nowMs < 0 || reserveMs < 0 ) return false ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A13 on 560c9642): captureMayStartBeforeCutoff refuses a negative tail-clock read or reserve, so the margin arithmetic that follows never overflows qint64. A capture-admission refusal on malformed inputs, never whether any stage ran.",
+      "lines": [
+        107
+      ]
+    },
+    {
       "path": "platform/qt/ViewerIdlePolicy.h",
       "anchor": "if ( tick != Tick :: None && rearmMs && pollMs > 0 && * rearmMs > pollMs ) * rearmMs = pollMs ;",
       "class": "value_fallback_select",
@@ -2758,6 +2778,48 @@
       "justification": "CPU-S1-1457-HEAVY-SPEC-AND-STALE-FIELDS-1: the entry's own debayered-frame record is nonzero (retried above for a coarse clock); the entry ran is proved by its return value in the lambda, and the record is told apart from the stale one by the != poison assert above.",
       "lines": [
         1539
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_debayered16_honour_scale.cpp",
+      "anchor": "ASSERT_TRUE ( poisonMs > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: premise of each of the three tests (the thread's previous-frame debayered-frame record, published by a scaled Processed8/Processed16 render, is nonzero before the call under test); proves nothing about the call under test.",
+      "lines": [
+        1614,
+        1635,
+        1651
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_debayered16_honour_scale.cpp",
+      "anchor": "ASSERT_TRUE ( servedMs == 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: negative-lane check that a renderDebayered16FromSlot call served from the current-frame copy (the same frame again, so getMlvRawFrameDebayered memcpys and returns) reports no debayer, instead of the previous call's record; the record's reset is the contract under test, and the first call's run is proved by its outcome (NotReconned, the full fallback) and the ownMs <= renderMs bound, not by a duration.",
+      "lines": [
+        1617
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_debayered16_honour_scale.cpp",
+      "anchor": "ASSERT_TRUE ( frameMs == 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: negative-lane check that getMlvRawFrameDebayered refusing a frame index past the clip (it renders nothing) reports no debayer instead of the poisoned previous-frame record; the reset is the contract under test, not a run-proof.",
+      "lines": [
+        1636
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_debayered16_honour_scale.cpp",
+      "anchor": "ASSERT_TRUE ( processingMs == 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: the same negative-lane check for the processing record of the refused frame (no processing stage runs on this route, and none ran for a refused frame).",
+      "lines": [
+        1637
       ]
     },
     {
