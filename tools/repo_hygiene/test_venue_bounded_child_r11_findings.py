@@ -176,6 +176,54 @@ class BoundedChildR11FindingTests(unittest.TestCase):
         printers = [m.start() for m in re.finditer(r"\.leftSec", text)]
         self.assertEqual(len(printers), 4, "every printer of leftSec is one of the four refusal texts swept in r12 (preflights x3, leg launch): " + repr(len(printers)))
 
+    # r16 rows (adversary r16 pass 26 on e373a625: A1, A2) -----------------------------------------------------------------------------------------------------------
+    # A1 sibling: the module honours the offline seams in a process that says it is an offline test (MLV_VENUE_BOUNDED_TEST_SEAMS=1; the r7 contract, pinned by test_r7_a1_... in test_venue_chain_runner.py,
+    # which also pins that $PSDefaultParameterValues entries work when it does). The lease batch sets or drops that switch itself; Invoke-VenueChain.ps1, the other production caller, passed none of the seams
+    # and did not drop a switch it inherited, so a parent shell's value plus a $PSDefaultParameterValues entry reached its supplementary child. Every production caller now drops it.
+    def test_r16_a1_every_production_caller_of_the_bounded_process_other_than_the_batch_drops_an_inherited_offline_switch_and_passes_no_seam(self) -> None:
+        callers = []
+        for p in sorted((ROOT / "tools").rglob("*")):
+            if p.suffix in (".ps1", ".psm1") and p.name != MODULE.name and ".claude-state" not in p.parts:
+                text = p.read_text(encoding="utf-8", errors="replace")
+                if re.search(r"Invoke-VenueBoundedProcess\s+-FilePath", text):
+                    callers.append((p, text))
+        names = sorted(p.name for p, _ in callers)
+        self.assertEqual(names, ["Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"], "a new production caller of Invoke-VenueBoundedProcess: it must drop the inherited offline switch (or set it for its own seams) and be listed here: " + repr(names))
+        for p, text in callers:
+            for line in [l for l in text.splitlines() if re.search(r"Invoke-VenueBoundedProcess\s+-FilePath", l) and not l.lstrip().startswith("#")]:
+                if p.name != BATCH.name:
+                    self.assertNotRegex(line, r"-Test(StartDelayMs|KillThrows|AfterStartDelayMs|BeforeWaitDelayMs|BeforeDrainDelayMs)", f"{p.name} passes an offline seam to a production child: {line.strip()}")
+            if p.name != BATCH.name:
+                self.assertIn("Remove-Item Env:MLV_VENUE_BOUNDED_TEST_SEAMS -ErrorAction SilentlyContinue", text, f"{p.name} launches bounded children and inherits the offline-seam switch")
+            else:
+                self.assertIn("$env:MLV_VENUE_BOUNDED_TEST_SEAMS = $(if ($BoundedChildStartDelaySec -gt 0 -or $BoundedChildKillFails) { '1' } else { $null })", text)
+
+    # A2: the call's own -TimeoutSec binds the stream drain too. The root answers at about 2 s; a descendant it started keeps the stdout pipe open to about 10 s, past a 5 s bound (the caller's end and the
+    # cleanup budget are far away, so only -TimeoutSec can end the drain). Drained without that bound it came back exit 0, timedOut False, killScope none, killConfirmed True after 10 s.
+    def _g16_a2_run(self, hold_sec: int, bound_sec: int) -> dict:
+        script = (f"Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+                  "$c = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"$root = \"Start-Process -FilePath '{PWSH}' -ArgumentList '-NoProfile','-Command','Start-Sleep {hold_sec}' -NoNewWindow; Start-Sleep 1\"\n"
+                  f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command',$root) -TimeoutSec {bound_sec} -Clock $c -EndSec 60 -CleanupWaitMs 15000\n"
+                  "[ordered]@{ timedOut = $r.timedOut; exit = $r.exit; started = $r.started; killScope = $r.killScope } | ConvertTo-Json -Compress")
+        r = run_pwsh(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_r16_a2_a_descendant_that_holds_the_pipe_past_the_calls_own_timeout_makes_the_answer_a_timeout(self) -> None:
+        got = self._g16_a2_run(hold_sec=10, bound_sec=5)
+        self.assertEqual((got["started"], got["timedOut"], got["exit"]), (True, True, None), f"the drain ran past -TimeoutSec 5 and the call answered exit 0: {got}")
+
+    def test_r16_a2_control_a_descendant_that_closes_the_pipe_inside_the_bound_is_still_an_answer(self) -> None:
+        got = self._g16_a2_run(hold_sec=3, bound_sec=8)
+        self.assertEqual((got["started"], got["timedOut"], got["exit"], got["killScope"]), (True, False, 0, "none"), f"a descendant that closed inside the bound made the call a timeout: {got}")
+
+    def test_r16_a2_the_drain_slice_is_sized_from_the_calls_own_timeout_and_a_late_answer_is_a_timeout(self) -> None:
+        code = "\n".join(l for l in bounded_body().splitlines() if not l.lstrip().startswith("#"))
+        drain = code[code.index("$drainPaused = $false"):code.index("$drainPaused = $false") + 900]   # (the drain loop is about 600 characters)
+        self.assertIn("$TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds", drain, "the drain slice must be bounded by what is left of -TimeoutSec")
+        self.assertIn("if (-not (($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds) -gt 0)) { $timedOut = $true }", code, "an answer only in hand after the call's own bound is a timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

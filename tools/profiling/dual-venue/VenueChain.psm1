@@ -2751,6 +2751,8 @@ function Invoke-VenueBoundedProcess {
         foreach ($stream in @($outTask, $errTask)) {
             while (-not $stream.IsCompleted) {
                 $m = [double]($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)
+                # (r16, adversary r16 pass 26 A2: the call's own -TimeoutSec binds the drain too: a root that answered at 2 s with a descendant holding the pipe past a 5 s bound is a TIMEOUT, not an exit 0 read after the bound)
+                $m = [Math]::Min([double]$m, $TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds)
                 if ($null -ne $Clock) { $m = [Math]::Min([double]$m, ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0) }
                 if (-not ($m -gt 0)) { break }
                 if ($TestBeforeDrainDelayMs -gt 0 -and -not $drainPaused) { $drainPaused = $true; [Threading.Thread]::Sleep($TestBeforeDrainDelayMs) }
@@ -2758,6 +2760,7 @@ function Invoke-VenueBoundedProcess {
             }
         }
         if ($null -ne $Clock -and -not (($EndSec - $Clock.Elapsed.TotalSeconds) -gt 0)) { $timedOut = $true }
+        if (-not (($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds) -gt 0)) { $timedOut = $true }   # (r16 A2: an answer whose streams were only in hand after the call's own bound is a timeout, written as "not greater" so a NaN is no room)
     }
     # r8 (adversary r8 pass 18 A3): the tree is killed on EVERY timeout, also when the root had already exited (a descendant that outlived it keeps running: Kill($true) of an exited root takes its surviving descendants and does not
     # throw, measured), so killConfirmed never reads a root that merely exited as a tree that is gone. (-TestKillThrows: the kill is not made and reads as failed.)
