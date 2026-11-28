@@ -141,6 +141,14 @@
 #      heatAtGrant; a skipped row records thermalWaitSec and thermalWaitOvershootSec; the batch receipt counts thermalWaits and thermalSkips. b. SPREAD: -PlanOrder ThermalSpread -HeatFrom <earlier run dirs> measures heavy leg keys from those
 #      receipts (a key whose next leg on the same lease read hot) and orders the plan so no two heavy legs are adjacent (leg-plan.json thermalSpread).
 #      The inter-lease cooldown (CAPS b) is untouched.
+#  11. START-HEAT CEILING FOR UNPACED CPU LEGS (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, VenueThermalGate.psm1 Get-VenueUnpacedCpuStartHeat). In BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1 r1 the
+#      agent's rule (mean >= 88 C or > 6 throttled rows) never held a leg while six unpaced CPU legs lost 24 % of their fps (23.5 -> 18.0) across the sitting; legs that started at 70.2-77 C lost 8.7-24 %
+#      against the two cooler ones. A leg whose spec says generatorArgs.unpaced = true on backend cpu (and only that class: paced and CUDA legs keep item 10's rule alone) now also waits, inside
+#      -ThermalWaitCapSec and by the same poll / cap machinery, until its before-leg reading is at or below -UnpacedCpuStartMaxMeanC (66 C) with at most -UnpacedCpuStartMaxThrottledRows (0)
+#      throttled rows of the window. An unreadable reading is UNKNOWN, never cool: it waits too. A wait that ends at the cap still WARM or UNKNOWN does not skip the leg: it runs TAGGED, class
+#      THERMAL_WARM_UNMET (uncounted, like COOLDOWN_UNMET), so its fps is never taken for a quiet leg; a HOT reading (the agent's rule) or a busy probe still skips as item 10 says. Each such RAN row carries
+#      startHeatGate (ADMITTED | ADMITTED_AFTER_WAIT | CAP_HIT_WARM | CAP_HIT_UNKNOWN), startHeatVerdict, startHeatMeanC, startHeatThrottled, startHeatMaxMeanC, startHeatMaxThrottledRows and
+#      startHeatWaitSec, and the log one START_HEAT_GATE line. -ThermalWaitCapSec 0 turns the gate off, this ceiling included. The wait costs bench time: cooling to 66 C inside the cap is UNMEASURED (see the card).
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -194,6 +202,11 @@ param(
     [ValidateRange(0, 1800)][int]$ThermalWaitCapSec = 180,
     [ValidateRange(1, 600)][int]$ThermalPollSec = 30,
     [ValidateRange(0, 5)][int]$ThermalRequeueMax = 1,
+    # item 11 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1): the start-heat ceiling for UNPACED CPU legs only (spec generatorArgs.unpaced = true on backend cpu). Such a leg waits, inside
+    # -ThermalWaitCapSec, until the before-leg reading is at or below this mean and has at most this many throttled rows of its window; past the cap it runs TAGGED (class
+    # THERMAL_WARM_UNMET, uncounted), never as a quiet leg. The defaults are VenueThermalGate.psm1's (test_venue_thermal_gate.py holds them equal). -ThermalWaitCapSec 0 turns this off too.
+    [ValidateRange(0, 120)][double]$UnpacedCpuStartMaxMeanC = 66.0,
+    [ValidateRange(0, 60)][int]$UnpacedCpuStartMaxThrottledRows = 0,
     [string]$Purpose = '',
     [string]$SheetCopyDir = '',
     # LEASE-BATCH-RECEIPT-ROOT-1: where every leg's receipt (and the evidence directory beside it) goes. Empty (the default) forwards NOTHING and the leg writes to its own
@@ -311,6 +324,7 @@ $script:ExportBudgetPreflightCleanupMs = 1500   # (adversary r11 A6: the one bud
 $script:SpecBudgetSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
 $script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
+$script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
 # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): the key those two maps are read and written under, resolved ONCE per spelled path (Get-SpecDigestKey), and the offline delay seam's state
 $script:SpecDigestKeyMemo = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecDigestKeyCalls = 0
@@ -1613,6 +1627,9 @@ function Get-ExportBudgetRefusal([string]$Path) {
     try { $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
     catch { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the leg spec no longer parses on the export budget preflight's read ($($_.Exception.Message -replace '\s+', ' ')), so its job budget is unchecked; no claim or lease is taken on it" }
     if ($spec -isnot [System.Management.Automation.PSCustomObject]) { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the leg spec is no longer one JSON object on the export budget preflight's read, so its job budget is unchecked; no claim or lease is taken on it" }
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: whether the leg is unpaced is read from THESE judged bytes (never a second read at gate time): only the JSON boolean true counts
+    $unpacedArg = Get-DvProp (Get-DvProp $spec 'generatorArgs') 'unpaced'
+    $script:SpecUnpaced[$digestKey] = ($unpacedArg -is [bool] -and $unpacedArg)
     if ([string](Get-DvProp $spec 'legType') -cne 'export') { return '', '' }
     $export = Get-DvProp $spec 'export'
     $clipId = [string](Get-DvProp $spec 'clipId'); $format = [string](Get-DvProp $export 'format'); $frames = Get-DvProp $export 'maxFrames'
@@ -1966,6 +1983,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     $ht = ConvertFrom-VenueProbeHeatLine -Lines $lines
     [pscustomobject]@{ verdict = $verdict; code = $code; mean = $mean; reason = $reason; foreignFloor = [bool]$ff; foreignFloorLine = [string]$ff; heat = $ht.heat; heatText = $ht.text
         thresholdsSource = $ht.thresholdsSource; heatReason = $ht.reason
+        heatMeanC = $(if ($ht.PSObject.Properties['meanC']) { $ht.meanC } else { $null }); heatThrottled = $(if ($ht.PSObject.Properties['throttled']) { $ht.throttled } else { $null })   # item 11: the numbers the unpaced-CPU start-heat ceiling is judged on
         endTs = $endTs; endUtc = $endUtc; startTs = $startTs; maxWaitSec = $wait }
 }
 
@@ -2195,6 +2213,11 @@ foreach ($p in $plan) { $pending.Add($p) }
 $legForeign = @{}
 # item 10: leg name -> its thermal gate state (first heat read, first hot reading in this batch, the wait, skips so far)
 $legThermal = @{}
+# item 11: is this leg an UNPACED CPU leg? Its backend as planned, and the preflight's judged spec bytes (never a second read here); a leg the preflight did not record is not unpaced
+function Test-LegUnpacedCpu($Leg) {
+    $k = Get-SpecDigestKey ([string]$Leg.spec)
+    Test-VenueUnpacedCpuLeg -Backend $Leg.backend -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
+}
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     if ($null -eq $Th.firstHotUtc) { return 0 }
@@ -2906,7 +2929,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # adversary r2b A3: the leg's thermal state is made here, so the first KNOWN heat reading counts even from a busy (COOLDOWN_UNMET) probe: heatAtProbe is
                 # the leg's reading right after its predecessor, which the spread measures heavy keys from
                 $th = $legThermal[$leg.name]
-                if ($null -eq $th) { $th = [ordered]@{ firstHeat = $null; firstHeatText = $null; firstHotUtc = $null; firstHotTs = 0L; batch = $batchNo; waitSec = 0; slowProbeSec = 0; reprobePending = $false; doneWaitSec = 0; doneOvershootSec = 0; polls = 0; skips = 0 }; $legThermal[$leg.name] = $th }
+                if ($null -eq $th) { $th = [ordered]@{ firstHeat = $null; firstHeatText = $null; firstHotUtc = $null; firstHotTs = 0L; batch = $batchNo; waitSec = 0; slowProbeSec = 0; reprobePending = $false; doneWaitSec = 0; doneOvershootSec = 0; polls = 0; skips = 0; startGate = $null }; $legThermal[$leg.name] = $th }
                 # adversary r1 A6: the first reading belongs to the leg's CURRENT predecessor, so it is taken again after a re-queue or in a new batch
                 if ($th.batch -ne $batchNo) { $th.firstHotUtc = $null; $th.firstHeat = $null; $th.slowProbeSec = 0; $th.doneWaitSec = 0; $th.doneOvershootSec = 0; $th.batch = $batchNo }
                 # r9 (sol r8 B1): the first KNOWN reading is kept: an unknown first reading (its leg then returned VENUE_NOT_QUIESCENT, never played) is replaced by the retry's known
@@ -2949,6 +2972,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # hot -> re-probe every -ThermalPollSec up to -ThermalWaitCapSec from the first hot reading in this batch; still hot then -> THERMAL_HOT_SKIPPED and
                 # re-queued at the end (at most -ThermalRequeueMax times, then the leg is THERMAL_HOT_SKIPPED for good), never run and discarded. Unknown heat runs.
                 $gateHeat = $(if ($q.verdict -cne 'QUIET') { 'hot' } else { $q.heat })   # a busy probe reaches here only on the hot / cap-ran-out route above
+                # item 11 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1): an UNPACED CPU leg is held to the tighter start-heat ceiling too. Its verdict is clear | warm | hot | unknown
+                # (VenueThermalGate.psm1 Get-VenueUnpacedCpuStartHeat); every verdict but clear feeds the SAME wait / cap machinery as hot, so the cap, the poll and the idle allowance
+                # govern it unchanged. Unknown heat is NEVER clear here. Other legs keep the agent's rule alone ($startVerdict stays $null and no field is written).
+                $startVerdict = $null
+                if ($ThermalWaitCapSec -gt 0 -and (Test-LegUnpacedCpu $leg)) {
+                    $startVerdict = $(if ($q.verdict -cne 'QUIET') { 'hot' } else { Get-VenueUnpacedCpuStartHeat -Heat $q.heat -MeanC $q.heatMeanC -Throttled $q.heatThrottled -MaxMeanC $UnpacedCpuStartMaxMeanC -MaxThrottledRows $UnpacedCpuStartMaxThrottledRows })
+                    $gateHeat = $(if ($startVerdict -ceq 'clear') { 'clear' } else { 'hot' })
+                }
                 # adversary r4 A2: a first hot reading is anchored at the probe's return ($probeEndUtc / $probeEndTs), and the gate is asked with the monotonic time since it, so whatever the
                 # runner spent between the probe and here (a stalled log append) is already part of the wait
                 $gFirstUtc = $th.firstHotUtc; $gFirstTs = $th.firstHotTs
@@ -2984,7 +3015,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
                     continue
                 }
-                if ($gs.step -ceq 'SKIP') {
+                # item 11: the typed start-heat decision of an unpaced CPU leg. A wait that ran out while the leg was still WARM (above the ceiling, not hot by the agent's rule) or UNKNOWN does not
+                # skip the leg: it is admitted TAGGED (class THERMAL_WARM_UNMET, uncounted), never as a quiet leg. A hot reading, or a busy probe, still skips exactly as before.
+                $startDec = $null
+                if ($null -ne $startVerdict -and $gs.step -cne 'WAIT') { $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step $gs.step -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec) }
+                if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec -and $startDec.admit)) {
                     $th.skips++; $requeue = ($th.skips -le $ThermalRequeueMax); $th.firstHotUtc = $null; $th.slowProbeSec = 0
                     $skipFirstHeat = $th.firstHeat; $skipFirstHeatText = $th.firstHeatText; $th.firstHeat = $null; $th.firstHeatText = $null
                     $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'THERMAL_HOT_SKIPPED'; outcome = 'NOT_RUN'; class = 'THERMAL_HOT_SKIPPED'; counted = $false
@@ -3000,6 +3035,13 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # adversary r4 pass 2 A5: what that wait cost stays in the leg's receipt totals (a retry's fresh gate overwrote waitSec with 0 and the receipt lost it)
                 $th.doneWaitSec = [int]($th.doneWaitSec + $th.waitSec); $th.doneOvershootSec = [int]($th.doneOvershootSec + [Math]::Max(0, $th.waitSec - $ThermalWaitCapSec)); $th.waitSec = 0
                 $th.firstHotUtc = $null; $th.slowProbeSec = 0; $th.reprobePending = $false
+                # item 11: the gate's decision for this leg, on its receipt row (startHeat*) and as one log line; a leg that is not an unpaced CPU leg carries none
+                $th.startGate = $null
+                if ($null -ne $startDec) {
+                    $th.startGate = [pscustomobject]@{ decision = $startDec.decision; uncounted = $startDec.uncounted; verdict = $startVerdict; meanC = $q.heatMeanC; throttled = $q.heatThrottled; waitSec = [int]$th.doneWaitSec }
+                    $sgMean = $(if ($q.heatMeanC -is [double] -and -not [double]::IsNaN($q.heatMeanC) -and -not [double]::IsInfinity($q.heatMeanC)) { $q.heatMeanC.ToString('0.0##', [Globalization.CultureInfo]::InvariantCulture) } else { 'unreadable' })
+                    L "START_HEAT_GATE leg=$($leg.name) batch=$batchNo decision=$($startDec.decision) verdict=$startVerdict meanC=$sgMean throttled=$(if ($null -ne $q.heatThrottled) { $q.heatThrottled } else { 'unreadable' }) maxMeanC=$UnpacedCpuStartMaxMeanC maxThrottledRows=$UnpacedCpuStartMaxThrottledRows waitSec=$([int]$th.doneWaitSec) capSec=$ThermalWaitCapSec uncounted=$($startDec.uncounted)"
+                }
                 # QUIET under the lease: the leg, on the same lease (r5b, Grok G1: while the claim is still this run's).
                 $cl = Get-VenueClaimKeeperLoss -Keeper $claimKeeper -ClaimExpiresUtc $claim.expiresUtc
                 if ($cl) { $b.endReason = 'CLAIM_LOST'; $b.endDetail = "before leg $($leg.name): $($cl.detail)"; L "CLAIM_LOST batch=$batchNo leg=$($leg.name) phase=leg $($cl.detail)"; break }
@@ -3157,7 +3199,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
                 $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline
                 $hlRefusal = Get-VenueReferenceHostLoadRefusal -LegId $(if ($receipt) { [IO.Path]::GetFileNameWithoutExtension($receipt) } else { "leg:$($leg.name)" }) -Standing $hl
-                $class = $(if ($leaseClass) { $leaseClass } elseif ($legFF) { 'COOLDOWN_UNMET' } elseif ($null -eq $preLoad) { 'QUIET_PRELOAD_UNKNOWN' } elseif ($preLoad -le 30.0) { $(if ($hlRefusal) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_OK' }) } else { 'QUIET_PRELOAD_HIGH' })
+                $class = $(if ($leaseClass) { $leaseClass } elseif ($legFF) { 'COOLDOWN_UNMET' } elseif ($th.startGate -and $th.startGate.uncounted) { 'THERMAL_WARM_UNMET' } elseif ($null -eq $preLoad) { 'QUIET_PRELOAD_UNKNOWN' } elseif ($preLoad -le 30.0) { $(if ($hlRefusal) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_OK' }) } else { 'QUIET_PRELOAD_HIGH' })
                 $counted = ($class -ceq 'QUIET_PRELOAD_OK')
                 $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'RAN'; outcome = $outcome; class = $class; counted = $counted; quietVerdict = $q.verdict; quietMean = $q.mean; preLoadMean = $preLoad
                     hostLoadState = [string]$hl.state; hostLoadProvisional = [bool]$hl.provisional
@@ -3170,6 +3212,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # published: an agent that predates it) or 'invalid' (published but unusable: heat is unknown, heatReasonAtLaunch is THERMAL_THRESHOLDS_INVALID)
                 $row['thresholds_source'] = $(if ($q.PSObject.Properties['thresholdsSource'] -and $q.thresholdsSource) { [string]$q.thresholdsSource } else { 'default' })
                 if ($q.PSObject.Properties['heatReason'] -and $q.heatReason) { $row['heatReasonAtLaunch'] = [string]$q.heatReason }
+                # item 11 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1): the unpaced-CPU start-heat gate's typed decision and the reading it judged. Absent on every other leg.
+                if ($null -ne $th.startGate) {
+                    $row['startHeatGate'] = $th.startGate.decision; $row['startHeatVerdict'] = $th.startGate.verdict; $row['startHeatMeanC'] = $th.startGate.meanC; $row['startHeatThrottled'] = $th.startGate.throttled
+                    $row['startHeatMaxMeanC'] = $UnpacedCpuStartMaxMeanC; $row['startHeatMaxThrottledRows'] = $UnpacedCpuStartMaxThrottledRows; $row['startHeatWaitSec'] = $th.startGate.waitSec
+                }
                 $row['heatAtGrant'] = $(if ($null -ne $ja -and $ja.PSObject.Properties['heat'] -and $ja.heat) { [string]$ja.heat } else { 'unknown' })
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
