@@ -93,16 +93,25 @@
 #     after the deadline and BEFORE the shim is looked for, so a host without heavy-slot (a fail-open build) refuses it too; Command mode's
 #     -HeavySlotEtaMinutes and -HeavySlotWaitMinutes are [double], so 15.49 is never rounded to 15. heavy-slot then admits the
 #     ticket at the next job boundary ahead of shared tickets younger than 60 min (it never preempts the running holder). The label is
-#     mlv:venue-stage:<lane>, so the one demotion key is mlv:venue-stage: a unit that runs past 15 min loses promotion for good for that
-#     key, and cannot touch mlv:<lane>:build or mlv:hub:*. Clearing a demotion is the OWNER's (heavy-slot's demoted.json, never edited
+#     mlv:venue-stage:<lane>, so the one demotion key is mlv:venue-stage, and it cannot touch mlv:<lane>:build or mlv:hub:*. heavy-slot
+#     demotes that key only when its overrun check runs: the check sits on the WaitForExit-TIMEOUT path (installed heavy-slot.ps1:732-737,
+#     a 15 s heartbeat), so a unit that is still running when a heartbeat wait times out past 15 min is demoted, and a holder that exits
+#     inside heavy-slot's LAST 15 s wait (the one in which it would have crossed 15 min) is never checked and never demoted, however
+#     long it ran (pass 8 A1). Clearing a demotion is the OWNER's (heavy-slot's demoted.json, never edited
 #     here); until then the stage orders as shared again, which is today's behaviour (fail safe), and the guard says so: it reads
 #     heavy-slot's demoted.json read-only before the launch (r2, Grok G1) and prints
 #     BUILD_HEAVY_SLOT_CLASS label=<heavy label> class=<class> eta=<n>m demoted=<true|false|unknown|na> utc=<o> on stdout after it starts
 #     heavy-slot, for both classes (na: a shared ticket, which no demotion reorders; unknown: state unreadable or absent, never false),
 #     and, when demoted=true, BUILD_HEAVY_SLOT_DEMOTED key=mlv:venue-stage label=<heavy label> class=<class> record=names-key utc=<o>.
 #     demoted=true reports what the RECORD holds, not heavy-slot's effective order: heavy-slot ignores demoted.json while its own state
-#     dir is not writable (it disables its state after a failed write probe, and the guard never writes there to find out), so the
-#     ledger admit line (class, waitedMs) stays the proof of the order the ticket really got (r3 adversary A1).
+#     dir is not writable (it disables its state after a failed write probe, and the guard never writes there to find out) (r3 adversary
+#     A1). The ledger admit line does NOT settle that either: its "class" is the class the ticket ASKED for (heavy-slot.ps1:723-724 writes
+#     $o.class even when :599 sets promotable=false and :301-306 orders the ticket as shared) and "waitedMs" is elapsed wait, not order
+#     (pass 8 A2). The live proof that CAN FAIL needs BOTH: this BUILD_HEAVY_SLOT_CLASS line with demoted=false for the build, AND an
+#     order check over the ledger: tools/coordination/heavy-slot-order-proof.ps1 -LedgerPath <ledger.jsonl> -TicketId <the id on the
+#     "HEAVY-SLOT TICKET <id> <nonce>" line of the build's heavy-slot log> prints HEAVY_SLOT_ORDER_PROOF verdict=ahead only when the stage
+#     ticket was admitted ahead of at least one OLDER shared ticket (under 60 min old) that was still queued at its admit time. With no
+#     such ticket it prints ORDER_UNOBSERVED (exit 3), which is never a success; not-ahead and unknown are failures too.
 #   - A heavy-slot call inside a build action does not pass through (the holder is a child of this guard,
 #     not an ancestor of the action), so it would wait for its own guard: do not nest one there.
 #   - heavy-slot's output goes to a log file beside the lock, never a pipe, so it can never block while it
@@ -1275,8 +1284,8 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # (a test reads the syntax tree).
     # Every argument is made a [string] here too, before the sample: an object whose ToString is slow (a caller's) would otherwise run that
     # conversion after it (adversary 9b7006d5-A2).
-    # An exclusive-short ticket is labelled mlv:venue-stage:<lane>: heavy-slot demotes the label's first two segments after a unit that
-    # runs past 15 min, so the single stable key mlv:venue-stage is the only one a demotion can reach (never mlv:<lane>:build or
+    # An exclusive-short ticket is labelled mlv:venue-stage:<lane>: heavy-slot demotes the label's first two segments when its overrun check
+    # (only on its WaitForExit-timeout path) sees a unit past 15 min, so the single stable key mlv:venue-stage is the only one a demotion can reach (never mlv:<lane>:build or
     # mlv:hub:*). The class and the label are final here, before the deadline sample below.
     $demotion = @{ State = 'na'; Why = ''; Key = '' }
     if ($classArg -ceq 'exclusive-short') {
@@ -1318,10 +1327,11 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         # The wait printed is the one heavy-slot was given, never the raw option (fable r6b note).
         Write-BuildGuardLog ('heavy-slot: waiting label={0} wait={1} exit-file={2} shim={3}' -f $lease.Label, $waitArg, $lease.ExitFile, $cmd)
         if ($heldDropped) { Write-BuildGuardLog $heldDropped }
-        # The class actually asked of heavy-slot, named once per guarded call (both classes): the first staged build after the change
-        # is read from this line and from the ledger's admit line (class exclusive-short, waitedMs).
+        # The class ASKED of heavy-slot, named once per guarded call (both classes). It is not the effective order: the first staged build
+        # after the change is proved by this line with demoted=false PLUS heavy-slot-order-proof.ps1's verdict=ahead over the ledger (the admit
+        # line's class and waitedMs are the ask and the wait, and prove nothing about order).
         # demoted= is the state of the label's demotion key in the RECORD, read before the launch: true (the record names the key; heavy-slot
-        # orders the ticket as shared while its state dir is writable, so the ledger admit line stays the proof), false, unknown
+        # orders the ticket as shared while its state dir is writable), false, unknown
         # (state unreadable or absent: never read as false), or na for a shared ticket, which a demotion never reorders.
         Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_CLASS label={0} class={1} eta={2} demoted={3} utc={4}' -f $lease.Label, $classArg, $etaArg, $demotion.State, [DateTime]::UtcNow.ToString('o'))
         if ($demotion.State -ceq 'true') {
