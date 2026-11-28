@@ -13,6 +13,8 @@
 #define LJ92_PRED1_READER_TOOL_NO_MAIN 1
 #include "../console/lj92_pred1_reader_tool.cpp"
 
+#include <iterator>
+
 TEST(Lj92Pred1Reader, U64ReaderMatchesLegacyReaderOnFixturesAndSyntheticStreams)
 {
     const QString root = find_repo_root();
@@ -130,7 +132,7 @@ void model_u64_refills(std::vector<int> & entry_bits, std::vector<int> & refill_
     }
 }
 
-Bytes hand_stream() { return Bytes(kHandBoundaryStream, kHandBoundaryStream + sizeof(kHandBoundaryStream)); }
+Bytes hand_stream() { return Bytes(std::begin(kHandBoundaryStream), std::end(kHandBoundaryStream)); }
 
 } // namespace
 
