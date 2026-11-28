@@ -28,8 +28,10 @@
   carries no slot count. `ahead` therefore also needs the stage's and the competitor's own receipt (<ledger dir>\receipts\<ticket>.json, or
   held\<ticket>.json while it runs) to name the same slotName with slotCount 1; without them the verdict is unknown.
 
-  ahead            exit 0: a competitor PROVED older, in the stage's one-slot domain, was appended AFTER the stage's admit line, so it was
-                   still queued when the stage was admitted.
+  ahead            exit 0: a competitor the bounds INDICATE older, in the stage's one-slot domain, was appended AFTER the stage's admit line, so
+                   it was probably still queued when the stage was admitted. ahead is HEURISTIC, not a proof, until
+                   HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 lands: pass 12 A1 is a false ahead when the shared rival enqueued after the
+                   stage's admit (the ledger carries no exact enqueue stamp).
   ORDER_UNOBSERVED exit 3: every competitor was proved younger, or proved to hold the slot already (acquire upper bound at or before the
                    stage's id stamp), or there is none. Never a success.
   unknown          exit 4: ledger missing or unreadable or holding unusable numbers, no admit line for the ticket, a duplicate admit line, an
@@ -39,7 +41,7 @@
   `not-ahead` is retired (pass 11 A1): to prove an older shared ticket was still QUEUED when the stage enqueued, the ledger would need its
   acquire time from below, and the admit line has none (waitedMs is read after the acquire). That case now prints unknown
   reason=older-shared-admitted-first-queue-state-unprovable, exit 4, which is as much a failure as not-ahead was.
-  Everything above is a PROOF from bounds, so a real ledger with few usable fields reads unknown more often than a guess would; the exact
+  Everything above is a HEURISTIC read of bounds (not a proof: pass 12 A1), so a real ledger with few usable fields reads unknown more often than a guess would; the exact
   enqueue and acquire instants that would tighten it (they are in heavy-slot's own receipts) are HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1
   (QUEUED, P2), which is the successor for a pair these bounds cannot order.
 #>

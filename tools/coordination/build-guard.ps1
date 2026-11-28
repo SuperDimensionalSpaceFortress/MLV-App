@@ -113,7 +113,9 @@
 #     event, so the script bounds each ticket's enqueue and acquire times from its own admit line (only bounds that follow from heavy-slot's code:
 #     the id stamp is the only lower bound, `at` less settleMs and waitedMs the upper bounds, each widened by a 1 s clock tolerance; no assumed
 #     sampling time, and a number outside 0..31 days reads as absent) and takes the ORDER from the append order of the lines. It prints
-#     verdict=ahead only when a shared ticket under 60 min old PROVED older than the stage was appended after the stage's admit line AND the
+#     verdict=ahead (a HEURISTIC, not a proof, until HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 lands: pass 12 A1 shows a false ahead when the
+#     shared rival enqueued after the stage's admit, because the ledger carries no exact enqueue stamp) only when a shared ticket under 60 min
+#     old that the bounds INDICATE older than the stage was appended after the stage's admit line AND the
 #     stage's and that ticket's heavy-slot receipts (<ledger dir>\receipts|held\<ticket>.json) both name one slotName with slotCount 1.
 #     `not-ahead` is retired (r9 fix 2): the admit line cannot show an older shared ticket was still queued at the stage's enqueue, so that case
 #     prints unknown (exit 4). A competitor the bounds cannot order, a duplicate or early stage line, a missing or mixed slot domain, and an
@@ -1335,11 +1337,12 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         Write-BuildGuardLog ('heavy-slot: waiting label={0} wait={1} exit-file={2} shim={3}' -f $lease.Label, $waitArg, $lease.ExitFile, $cmd)
         if ($heldDropped) { Write-BuildGuardLog $heldDropped }
         # The class ASKED of heavy-slot, named once per guarded call (both classes). It is not the effective order: the first staged build
-        # after the change is proved by this line with demoted=false PLUS heavy-slot-order-proof.ps1's verdict=ahead over the ledger, run with
+        # after the change is evidenced (a heuristic indication, not a proof, until HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 lands; pass 12 A1)
+        # by this line with demoted=false PLUS heavy-slot-order-proof.ps1's verdict=ahead over the ledger, run with
         # -TicketId taken from the BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class> line printed at admission (the admit line's class and
         # waitedMs are the ask and the wait; the script judges order from the append order plus the bounds those fields give, never from
         # an id stamp alone. Only ahead is a success and it needs heavy-slot's receipts to show one slot; `not-ahead` is retired, and every
-        # pair it cannot prove prints unknown.)
+        # pair the bounds cannot order prints unknown.)
         # demoted= is the state of the label's demotion key in the RECORD, read before the launch: true (the record names the key; heavy-slot
         # orders the ticket as shared while its state dir is writable), false, unknown
         # (state unreadable or absent: never read as false), or na for a shared ticket, which a demotion never reorders.
