@@ -110,8 +110,8 @@
 #     (pass 8 A2). The live proof that CAN FAIL needs BOTH: this BUILD_HEAVY_SLOT_CLASS line with demoted=false for the build, AND an
 #     order check over the ledger: tools/coordination/heavy-slot-order-proof.ps1 -LedgerPath <ledger.jsonl> -TicketId <the ticket= value of
 #     the BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class> line this guard prints on stdout at admission (r9, G6)>. The ledger has no enqueue
-#     event, so the script bounds each ticket's enqueue and acquire times from its own admit line (waitedMs, settleMs, samples; the id stamp
-#     is only a lower bound) and takes the ORDER from the append order of the lines. It prints verdict=ahead only when a shared ticket under
+#     event, so the script bounds each ticket's enqueue and acquire times from its own admit line (only bounds that follow from heavy-slot's code:
+#     the id stamp is a lower bound, plus waitedMs and settleMs; no assumed sampling time, and a number outside 0..31 days reads as absent) and takes the ORDER from the append order of the lines. It prints verdict=ahead only when a shared ticket under
 #     60 min old PROVED older than the stage was appended after the stage's admit line; not-ahead only when one PROVED older and PROVED
 #     still queued at the stage's enqueue was appended before it (a shared ticket that already held the slot is a wait, not not-ahead).
 #     A competitor the bounds cannot order, a duplicate or early stage line, and an append order that contradicts the `at` stamps all print

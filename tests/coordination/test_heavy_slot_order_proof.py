@@ -147,12 +147,13 @@ def test_pass9_a1_a_young_id_is_not_an_enqueue_so_ahead_is_never_read_from_it(tm
 
 @needs_pwsh
 def test_pass9_a1_a_shared_ticket_that_enqueued_after_the_stage_is_not_an_older_queued_ticket(tmp_path) -> None:
-    # Same schedule with the fields heavy-slot writes: the shared ticket enqueued at 12:02 (admitted 12:05 after waiting 180 s).
+    # Same schedule with the fields heavy-slot writes: the shared ticket enqueued at 12:02 (admitted 12:05 after waiting 180 s). Its id stamp
+    # (11:50) cannot show it was YOUNGER, so the pair is unordered: unknown, never ahead.
     timed = {"waitedMs": 180000, "settleMs": 0, "samples": 1}
     lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
              _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared", **timed)]
     verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
-    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)
+    assert (verdict, code) == ("unknown", 4)
 
 
 @needs_pwsh
@@ -186,6 +187,67 @@ def test_pass9_a3_sibling_the_same_contradiction_with_full_fields_is_still_unkno
     stage, stage_line = _stage(0, 1)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("unknown", 4)
+
+
+# ---- r9 fix 1: pass 10 A1-A3 (DEFECT_CLASS: a bound built from an assumed writer timing, and numbers taken on trust) ----
+# The inputs are the pass 10 json's exact `input` lines (lane-...-r9-20261128T1940Z/adversary-1f4ff602.json).
+
+P10_STAGE_ID = "20261128T120000000Z-100-aabbcc"
+
+
+@needs_pwsh
+def test_pass10_a1_a_younger_rival_does_not_prove_ahead_when_the_stage_sampled_for_a_minute(tmp_path) -> None:
+    # Stage enqueued 12:00:00, acquired 12:01:00 and sampled 60 s with samples=1; the rival enqueued 12:00:20. No sampling-duration assumption
+    # may raise the stage's enqueue lower bound above its id stamp: the pair is unordered, never ahead.
+    lines = [_raw("2026-11-28T12:02:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:03:01.0000000Z", "20261128T120020000Z-200-aabbcc", "shared", waitedMs=160000, settleMs=0, samples=1)]
+    verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_pass10_a1_sibling_a_holder_that_sampled_for_40_seconds_is_not_not_ahead(tmp_path) -> None:
+    # The sibling holder case, in append order: the shared ticket held the slot from 11:59:50 (sampled 40 s, admit line at 12:00:30).
+    lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared", waitedMs=590000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:03:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=179000, settleMs=0, samples=1)]
+    verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_pass10_a2_a_rival_stamped_before_its_own_id_with_crossed_bounds_is_unknown(tmp_path) -> None:
+    lines = [_raw("2026-11-28T12:01:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:05:00.0000000Z", "20261128T121000000Z-200-aabbcc", "shared", waitedMs=900000, settleMs=0, samples=1)]
+    verdict, code, fields = _run(tmp_path, lines, P10_STAGE_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing")
+
+
+@needs_pwsh
+def test_pass10_a2_sibling_a_rival_whose_lower_bound_is_above_its_upper_bound_is_unknown(tmp_path) -> None:
+    # The `at` is after the id, but waitedMs is longer than the time between them: the enqueue upper bound is before the id stamp.
+    lines = [_raw("2026-11-28T12:01:00.0000000Z", P10_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:05:00.0000000Z", "20261128T115900000Z-200-aabbcc", "shared", waitedMs=900000, settleMs=0, samples=1)]
+    assert _run(tmp_path, lines, P10_STAGE_ID)[:2] == ("unknown", 4)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("field", ["samples", "settleMs", "waitedMs"])
+def test_pass10_a3_a_number_the_arithmetic_cannot_take_still_ends_in_one_typed_verdict(tmp_path, field) -> None:
+    fields = {"waitedMs": 60000, "settleMs": 0, "samples": 1, field: 1e100}  # json.dumps writes 1e+100: a valid JSON number, a double
+    lines = [_raw("2026-11-28T12:01:00.0000000Z", P10_STAGE_ID, "exclusive-short", **fields)]  # the pass 10 A3 input is this one line
+    verdict, code, _ = _run(tmp_path, lines, P10_STAGE_ID)
+    assert verdict in ("ORDER_UNOBSERVED", "unknown") and code in (3, 4), (verdict, code)  # one typed line, never ahead, never a bare error
+
+
+@needs_pwsh
+def test_pass10_sibling_bounds_that_hold_still_prove_the_ordinary_cases_both_ways(tmp_path) -> None:
+    # Control rows: the sound bounds (id stamp, id stamp + waitedMs, at - settleMs) keep ahead and not-ahead reachable.
+    stage, stage_line = _stage(0, 3)
+    _, older = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
+    assert _run(tmp_path, [older, stage_line], stage)[:2] == ("not-ahead", 1)
+    stage, stage_line = _stage(0, 1)
+    _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
+    assert _run(tmp_path, [stage_line, later], stage)[:2] == ("ahead", 0)
 
 
 @needs_pwsh
