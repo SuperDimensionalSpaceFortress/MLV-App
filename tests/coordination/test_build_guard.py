@@ -2230,9 +2230,10 @@ def test_a_stop_file_that_cannot_be_written_still_ends_the_holder(box) -> None:
     )
     assert "holder-ended=True" in done.stdout, done.stdout + done.stderr
     assert "stop file not written" in done.stderr, done.stderr
-    # The informational BUILD_HEAVY_SLOT_CLASS line (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1) is printed on every admission; any OTHER
-    # BUILD_HEAVY_SLOT_ line is a refusal or a requeue.
-    typed = [l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_") and not l.startswith("BUILD_HEAVY_SLOT_CLASS ")]
+    # The informational BUILD_HEAVY_SLOT_CLASS and BUILD_HEAVY_SLOT_TICKET lines (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1) are printed
+    # on every admission; any OTHER BUILD_HEAVY_SLOT_ line is a refusal or a requeue.
+    typed = [l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_")
+             and not l.startswith(("BUILD_HEAVY_SLOT_CLASS ", "BUILD_HEAVY_SLOT_TICKET "))]
     assert typed == [], "admitted and built, never refused: " + repr(typed)
 
 
@@ -4592,6 +4593,32 @@ def test_the_default_class_is_shared_and_the_class_line_says_so(box) -> None:
     assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
     [call] = _stub_calls(box)
     assert _argv_head(call) == ["run", "--class", "shared", "--label", "mlv:CARD-HS-1:build", "--eta", "20m", "--wait", "60m"]
+
+
+TICKET_LINE = re.compile(r"^BUILD_HEAVY_SLOT_TICKET ticket=(\S+) class=(shared|exclusive-short)$")
+
+
+@pytest.mark.parametrize("klass_opts, klass", [("", "shared"), ("$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n", "exclusive-short")])
+def test_the_admit_path_prints_the_ticket_id_the_order_proof_takes_as_ticketid(box, klass_opts, klass) -> None:
+    # G6 (Grok, r9): heavy-slot-order-proof.ps1 -TicketId needs the id, and the build's stdout is the one place cleanup never reaches (the
+    # lease .log / .ready / .stop / .exit.json files are deleted; stdout is not). One line, the id heavy-slot itself logged, the class asked.
+    done = _class_attempt(box, klass_opts)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists(), "the build ran after the line"
+    lines = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_TICKET ")]
+    assert len(lines) == 1, done.stdout
+    found = TICKET_LINE.match(lines[0])
+    assert found and found.group(2) == klass, lines[0]
+    assert f"HEAVY-SLOT TICKET {found.group(1)} " in done.stderr, "the id is the one on heavy-slot's own HEAVY-SLOT TICKET line"
+    assert found.group(1).startswith("stub-"), found.group(1)
+    leftovers = [p.name for p in box["dir"].rglob("*") if p.is_file() and p.name.endswith((".ready", ".stop", ".exit.json"))]
+    assert leftovers == [], f"cleanup removed the lease files, and the line is still on stdout: {leftovers}"
+
+
+def test_a_requeue_or_a_refusal_before_admission_prints_no_ticket_line(box) -> None:
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 16\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_TICKET" not in done.stdout
 
 
 def test_exclusive_short_with_a_12_minute_eta_is_the_venue_stage_key(box) -> None:

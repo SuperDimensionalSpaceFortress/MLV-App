@@ -61,7 +61,7 @@ def _stage(enq_min: float = 0, admit_min: float = 1) -> tuple:
 def test_ahead_when_an_older_young_shared_ticket_was_still_queued_at_the_stage_admit(tmp_path) -> None:
     stage, stage_line = _stage(0, 1)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
-    verdict, code, fields = _run(tmp_path, [older_line, stage_line], stage)
+    verdict, code, fields = _run(tmp_path, [stage_line, older_line], stage)  # physical order = admit order: the stage first
     assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1")
 
 
@@ -89,7 +89,8 @@ def test_order_unobserved_when_nothing_older_was_queued_and_it_is_never_a_succes
 def test_tickets_that_do_not_prove_an_order_stay_order_unobserved(tmp_path, name, enq_min, admit_min, klass) -> None:
     stage, stage_line = _stage(0, 1)
     _, other = _admit(T0 + timedelta(minutes=enq_min), T0 + timedelta(minutes=admit_min), "200", klass)
-    assert _run(tmp_path, [other, stage_line], stage)[:2] == ("ORDER_UNOBSERVED", 3), name
+    lines = [stage_line, other] if admit_min > 1 else [other, stage_line]  # physical order = admit order
+    assert _run(tmp_path, lines, stage)[:2] == ("ORDER_UNOBSERVED", 3), name
 
 
 @needs_pwsh
@@ -112,14 +113,99 @@ def test_unknown_when_the_ledger_contradicts_itself(tmp_path) -> None:
     stage, stage_line = _stage(0, 3)
     _, queued = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     _, first = _admit(T0 - timedelta(minutes=9), T0 + timedelta(minutes=1), "300", "shared")
-    assert _run(tmp_path, [queued, first, stage_line], stage)[:2] == ("unknown", 4)
+    verdict, code, fields = _run(tmp_path, [first, stage_line, queued], stage)  # one admitted first AND one queued behind it
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradicting-evidence")
 
 
 @needs_pwsh
 def test_the_proof_tolerates_garbage_lines_and_a_blank_tail(tmp_path) -> None:
     stage, stage_line = _stage(0, 1)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
-    assert _run(tmp_path, ["", "{broken", older_line, '{"event":"admit","ticket":"x"}', stage_line, ""], stage)[:2] == ("ahead", 0)
+    assert _run(tmp_path, ["", "{broken", stage_line, '{"event":"admit","ticket":"x"}', older_line, ""], stage)[:2] == ("ahead", 0)
+
+
+# ---- r9: pass 9 A1-A3 (DEFECT_CLASS: precedence judged from the wrong clock) ----
+# The inputs below are the pass 9 json's exact `input` lines (review-adversary-...-r8-c914a560/adversary-c914a560.json). The ledger has no
+# enqueue event, so enqueue and acquire times are BOUNDED from the admit line's own waitedMs / settleMs / samples; a ticket id's stamp is only
+# the earliest the enqueue can have been (heavy-slot creates the id, then samples enqueuedAt, then writes the queue).
+
+P9_STAGE_ID = "20261128T120000000Z-100-aabbcc"
+P9_SHARED_ID = "20261128T115000000Z-200-aabbcc"
+
+
+def _raw(at: str, ticket: str, klass: str, **extra) -> str:
+    return json.dumps({"at": at, "event": "admit", "ticket": ticket, "class": klass, **extra}, separators=(",", ":"))
+
+
+@needs_pwsh
+def test_pass9_a1_a_young_id_is_not_an_enqueue_so_ahead_is_never_read_from_it(tmp_path) -> None:
+    # The pass 9 A1 input: the shared id is stamped 11:50 but it may have enqueued at 12:02, after the stage, so "older" is not proved.
+    lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short"), _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared")]
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_pass9_a1_a_shared_ticket_that_enqueued_after_the_stage_is_not_an_older_queued_ticket(tmp_path) -> None:
+    # Same schedule with the fields heavy-slot writes: the shared ticket enqueued at 12:02 (admitted 12:05 after waiting 180 s).
+    timed = {"waitedMs": 180000, "settleMs": 0, "samples": 1}
+    lines = [_raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short", waitedMs=60000, settleMs=0, samples=1),
+             _raw("2026-11-28T12:05:00.0000000Z", P9_SHARED_ID, "shared", **timed)]
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)
+
+
+@needs_pwsh
+def test_pass9_a2_a_stage_that_waited_for_an_existing_holder_is_not_not_ahead(tmp_path) -> None:
+    # The pass 9 A2 input, verbatim: no field says the shared ticket was queued when the stage enqueued at 12:00.
+    lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared"), _raw("2026-11-28T12:03:00.0000000Z", P9_STAGE_ID, "exclusive-short")]
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_pass9_a2_a_holder_that_acquired_before_the_stage_enqueued_is_a_wait_not_a_demotion(tmp_path) -> None:
+    # Same schedule with the fields: shared acquired at 11:59:50 (settled 40 s, admitted 12:00:30); the stage enqueued at 12:00 and waited.
+    lines = [_raw("2026-11-28T12:00:30.0000000Z", P9_SHARED_ID, "shared", waitedMs=590000, settleMs=40000, samples=1),
+             _raw("2026-11-28T12:03:00.0000000Z", P9_STAGE_ID, "exclusive-short", waitedMs=150000, settleMs=0, samples=1)]
+    verdict, code, _ = _run(tmp_path, lines, P9_STAGE_ID)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)
+
+
+@needs_pwsh
+def test_pass9_a3_contradictory_chronology_is_unknown_never_ahead(tmp_path) -> None:
+    # The pass 9 A3 input, verbatim, in physical append order: the shared line is appended FIRST but stamped LATER (a clock stepped back).
+    lines = [_raw("2026-11-28T12:02:00.0000000Z", P9_SHARED_ID, "shared"), _raw("2026-11-28T12:01:00.0000000Z", P9_STAGE_ID, "exclusive-short")]
+    verdict, code, fields = _run(tmp_path, lines, P9_STAGE_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology")
+
+
+@needs_pwsh
+def test_pass9_a3_sibling_the_same_contradiction_with_full_fields_is_still_unknown(tmp_path) -> None:
+    # Fields that would otherwise prove "ahead" do not outvote the append order.
+    stage, stage_line = _stage(0, 1)
+    _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
+    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("unknown", 4)
+
+
+@needs_pwsh
+def test_sibling_a_stage_admitted_before_its_own_id_or_twice_is_unknown(tmp_path) -> None:
+    _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
+    early = _raw("2026-11-28T11:58:00.0000000Z", P9_STAGE_ID, "exclusive-short", waitedMs=1000, settleMs=0, samples=1)
+    verdict, code, fields = _run(tmp_path, [early, older_line], P9_STAGE_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "stage-admitted-before-its-own-id")
+    stage, stage_line = _stage(0, 1)
+    verdict, code, fields = _run(tmp_path, [stage_line, stage_line, older_line], stage)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "duplicate-admit-line-for-ticket")
+
+
+@needs_pwsh
+def test_sibling_a_stage_without_timing_fields_never_proves_not_ahead(tmp_path) -> None:
+    # The stage's own enqueue time is unbounded, so "the shared ticket was queued when the stage enqueued" cannot be shown.
+    stage = _tid(T0, "100")
+    stage_line = _raw("2026-11-28T12:03:00.0000000Z", stage, "exclusive-short")
+    _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
+    assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("unknown", 4)
 
 
 # ---- wording rows (supplement): the corrected claims at all three sites ----
@@ -137,6 +223,16 @@ def test_no_site_claims_an_unconditional_demotion_for_good(site) -> None:
     assert not re.search(r"past 15 min[^.]{0,60}(for good)", text), f"{site} still says a unit past 15 min demotes for good"
     assert re.search(r"WaitForExit-timeout path", text, re.I), f"{site} does not name the timeout-only path"
     assert re.search(r"last 15 s wait", text, re.I), f"{site} does not name the case that escapes the demotion"
+
+
+@pytest.mark.parametrize("site", ["build_guard", "doctrine_note"])
+def test_r9_the_sites_name_the_ticket_line_and_no_longer_claim_an_id_stamp_orders_tickets(site) -> None:
+    # G5/G6 (Grok, r9): the id for -TicketId comes from the guard's BUILD_HEAVY_SLOT_TICKET stdout line, and "ahead" is not read from an id stamp.
+    text = re.sub(r"\s*\n#\s*", " ", SITES[site].read_text(encoding="utf-8")) if site != "doctrine_note" else SITES[site].read_text(encoding="utf-8")
+    assert "BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class>" in text, site
+    assert not re.search(r"still queued at its admit time", text), f"{site} still says ahead is judged by creation-time age"
+    assert not re.search(r'line of the build.s heavy-slot log', text), f"{site} still sends the reader to the heavy-slot log for the id"
+    assert re.search(r"append(ed)? order", text) and re.search(r"\bunknown\b", text), f"{site} does not name append order and unknown"
 
 
 @pytest.mark.parametrize("site", ["build_guard", "doctrine_note"])

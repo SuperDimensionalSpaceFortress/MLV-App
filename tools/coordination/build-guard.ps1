@@ -108,10 +108,14 @@
 #     A1). The ledger admit line does NOT settle that either: its "class" is the class the ticket ASKED for (heavy-slot.ps1:723-724 writes
 #     $o.class even when :599 sets promotable=false and :301-306 orders the ticket as shared) and "waitedMs" is elapsed wait, not order
 #     (pass 8 A2). The live proof that CAN FAIL needs BOTH: this BUILD_HEAVY_SLOT_CLASS line with demoted=false for the build, AND an
-#     order check over the ledger: tools/coordination/heavy-slot-order-proof.ps1 -LedgerPath <ledger.jsonl> -TicketId <the id on the
-#     "HEAVY-SLOT TICKET <id> <nonce>" line of the build's heavy-slot log> prints HEAVY_SLOT_ORDER_PROOF verdict=ahead only when the stage
-#     ticket was admitted ahead of at least one OLDER shared ticket (under 60 min old) that was still queued at its admit time. With no
-#     such ticket it prints ORDER_UNOBSERVED (exit 3), which is never a success; not-ahead and unknown are failures too.
+#     order check over the ledger: tools/coordination/heavy-slot-order-proof.ps1 -LedgerPath <ledger.jsonl> -TicketId <the ticket= value of
+#     the BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class> line this guard prints on stdout at admission (r9, G6)>. The ledger has no enqueue
+#     event, so the script bounds each ticket's enqueue and acquire times from its own admit line (waitedMs, settleMs, samples; the id stamp
+#     is only a lower bound) and takes the ORDER from the append order of the lines. It prints verdict=ahead only when a shared ticket under
+#     60 min old PROVED older than the stage was appended after the stage's admit line; not-ahead only when one PROVED older and PROVED
+#     still queued at the stage's enqueue was appended before it (a shared ticket that already held the slot is a wait, not not-ahead).
+#     A competitor the bounds cannot order, a duplicate or early stage line, and an append order that contradicts the `at` stamps all print
+#     unknown (exit 4). With no competitor it prints ORDER_UNOBSERVED (exit 3), which is never a success; not-ahead and unknown fail too.
 #   - A heavy-slot call inside a build action does not pass through (the holder is a child of this guard,
 #     not an ancestor of the action), so it would wait for its own guard: do not nest one there.
 #   - heavy-slot's output goes to a log file beside the lock, never a pipe, so it can never block while it
@@ -1328,8 +1332,10 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         Write-BuildGuardLog ('heavy-slot: waiting label={0} wait={1} exit-file={2} shim={3}' -f $lease.Label, $waitArg, $lease.ExitFile, $cmd)
         if ($heldDropped) { Write-BuildGuardLog $heldDropped }
         # The class ASKED of heavy-slot, named once per guarded call (both classes). It is not the effective order: the first staged build
-        # after the change is proved by this line with demoted=false PLUS heavy-slot-order-proof.ps1's verdict=ahead over the ledger (the admit
-        # line's class and waitedMs are the ask and the wait, and prove nothing about order).
+        # after the change is proved by this line with demoted=false PLUS heavy-slot-order-proof.ps1's verdict=ahead over the ledger, run with
+        # -TicketId taken from the BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class> line printed at admission (the admit line's class and
+        # waitedMs are the ask and the wait; the script judges order from the append order plus the bounds those fields give, never from
+        # an id stamp, and prints unknown when it cannot prove either).
         # demoted= is the state of the label's demotion key in the RECORD, read before the launch: true (the record names the key; heavy-slot
         # orders the ticket as shared while its state dir is writable), false, unknown
         # (state unreadable or absent: never read as false), or na for a shared ticket, which a demotion never reorders.
@@ -1404,6 +1410,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
             Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=pin-mismatch-at-run cli={1} utc={2}' -f $Label, $cli, [DateTime]::UtcNow.ToString('o'))
             exit 3
         }
+        Write-HeavySlotTicketLine $lease $classArg
         Write-BuildGuardLog ('heavy-slot: admitted label={0} held={1}' -f $lease.Label, ((Get-Content -LiteralPath $lease.Ready -Raw -ErrorAction SilentlyContinue) -replace '\s', ''))
         $admitted = $true
         return $lease
@@ -1415,6 +1422,15 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         # holder is proven gone, Remove-HeavySlotFiles), and nothing deletes it on this path.
         if (-not $admitted -and -not $lease['StopSent'] -and (Test-HeavySlotStopNeeded $lease)) { Send-HeavySlotStop $lease }
     }
+}
+
+function Write-HeavySlotTicketLine($Lease, [string]$Class) {
+    # G6 (Grok, r9): the id heavy-slot-order-proof.ps1 takes as -TicketId, printed once on stdout at admission, where no lease-file cleanup
+    # reaches it (Remove-HeavySlotFiles / Remove-HeavySlotLeaseFiles delete the .log, .ready, .stop and .exit.json beside the lock, never stdout).
+    # The id is on heavy-slot's own "HEAVY-SLOT TICKET <id> <nonce>" stderr line; without that line it is 'unknown', never guessed.
+    foreach ($l in $Lease.Lines) { if ($l -match '^HEAVY-SLOT TICKET (\S+) ') { $Lease.Ticket = $Matches[1] } }
+    $id = if ($Lease.Ticket) { $Lease.Ticket } else { 'unknown' }
+    Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_TICKET ticket={0} class={1}' -f $id, $Class)
 }
 
 function Exit-HeavySlot($Lease, [switch]$ActionStarted) {
