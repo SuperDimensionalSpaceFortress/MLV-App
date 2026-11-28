@@ -183,7 +183,7 @@ class BoundedChildR11FindingTests(unittest.TestCase):
     def test_r16_a1_every_production_caller_of_the_bounded_process_other_than_the_batch_drops_an_inherited_offline_switch_and_passes_no_seam(self) -> None:
         callers = []
         for p in sorted((ROOT / "tools").rglob("*")):
-            if p.suffix in (".ps1", ".psm1") and p.name != MODULE.name and ".claude-state" not in p.parts:
+            if p.suffix in (".ps1", ".psm1") and p.name != MODULE.name and ".claude-state" not in p.relative_to(ROOT).parts:   # (relative to the checkout: a worktree may itself live under a .claude-state folder)
                 text = p.read_text(encoding="utf-8", errors="replace")
                 if re.search(r"Invoke-VenueBoundedProcess\s+-FilePath", text):
                     callers.append((p, text))
