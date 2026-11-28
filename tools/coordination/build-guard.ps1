@@ -719,7 +719,9 @@ function Get-HeavySlotDemotion([string]$Key) {
         if ([IO.File]::Exists($file.Full)) {
             $text = [IO.File]::ReadAllText($file.Full)
             $d = $text | ConvertFrom-Json -ErrorAction Stop
-            if ($d -isnot [System.Management.Automation.PSCustomObject]) { $r.Why = 'demoted.json is not one JSON object'; return $r }
+            # ConvertFrom-Json unwraps a one-element array to its element, so the parsed value cannot tell [{}] from {}: the ROOT TEXT must
+            # open an object (r3 adversary A2). A bare whitespace pad is fine; an array root, however many objects it holds, is unknown.
+            if ($text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n")[0] -cne '{' -or $d -isnot [System.Management.Automation.PSCustomObject]) { $r.Why = 'demoted.json is not one JSON object'; return $r }
             $r.State = if ($d.PSObject.Properties[$Key]) { 'true' } else { 'false' }
         } elseif ([IO.Directory]::Exists($file.Full)) {
             $r.Why = 'the demoted path is a directory'
@@ -1053,7 +1055,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # (a caller's $PSDefaultParameterValues cannot bend it) and assigns nothing.
     @('Options', 'Label', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
         'why', 'id', 'lease', 'giveUp', 'inv', 'boundNote', 'waitMin', 'etaMin', 'd', 'waitArg', 'etaArg', 'a', 'e', 'psi', 'v', 'heldDropped',
-        'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classArg', 'classWhy', 'etaProbe').Where(
+        'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classArg', 'classWhy', 'etaProbe', 'demotion', 'demoteKey').Where(
         { $null -ne $ExecutionContext.SessionState.PSVariable.Get($_) -and ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [System.Management.Automation.ScopedItemOptions]::AllScope) }, 'First').ForEach(
         { Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=caller-allscope-variable name={1} utc={2}' -f $Label, $_, [DateTime]::UtcNow.ToString('o')); exit 2 })
     @('HeavySlotGiveUpSlackMinutes', 'BuildGuardDefaults').Where(

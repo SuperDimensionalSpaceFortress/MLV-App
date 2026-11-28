@@ -4633,6 +4633,9 @@ def test_a_stage_key_that_is_not_demoted_reads_false(box, seeded) -> None:
     "[]",                                 # JSON, but not one object
     "null",
     '"mlv:venue-stage"',
+    "[{}]",                               # ConvertFrom-Json unwraps a one-element array to its object (r3 adversary A2)
+    '[{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',   # the same, carrying the key: must not read true
+    '[{"mlv:hub":"2026-11-27T01:00:00Z"},{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',
     Path("a-directory-where-the-file-should-be"),   # the path is no file
     NO_STATE_DIR,                         # heavy-slot's state dir is not there at all
 ])
@@ -4642,6 +4645,32 @@ def test_a_state_the_guard_cannot_read_reads_unknown_never_false(box, seeded) ->
     assert box["marker"].exists()
     assert _demotion_of(done) == ("unknown", [])
     assert "heavy-slot: demotion of key mlv:venue-stage unknown (" in done.stderr, done.stderr
+
+
+def _json_demotion_oracle(text: str) -> str:
+    # The exact oracle (Python's json module): the key counts only when the ROOT is one JSON object; any other root is unknown.
+    try:
+        root = json.loads(text)
+    except ValueError:
+        return "unknown"
+    if not isinstance(root, dict):
+        return "unknown"
+    return "true" if "mlv:venue-stage" in root else "false"
+
+
+_ORACLE_BODIES = ['{}', '{"mlv:hub":"2026-11-27T01:00:00Z"}', '{"mlv:venue-stage":"2026-11-27T01:00:00Z","mlv:hub":"2026-11-27T01:00:00Z"}']
+_ORACLE_WRAPPERS = ["{b}", " {b}", "\n\t{b} \r\n", "[{b}]", "[{b},{b}]", "[ {b} ]", "[[{b}]]"]
+_ORACLE_ROOTS = [w.format(b=b) for b in _ORACLE_BODIES for w in _ORACLE_WRAPPERS]
+
+
+@pytest.mark.parametrize("seeded", _ORACLE_ROOTS)
+def test_the_demotion_state_matches_a_json_oracle_for_generated_roots(box, seeded) -> None:
+    # r3 adversary A2, the class: generated roots (an object bare or padded, and arrays of one, two or nested objects) against json.loads.
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    state, lines = _demotion_of(done)
+    assert state == _json_demotion_oracle(seeded), (seeded, state)
+    assert (len(lines) == 1) == (state == "true")
 
 
 def test_a_shared_ticket_reports_na_and_never_reads_the_demotion_record(box) -> None:
