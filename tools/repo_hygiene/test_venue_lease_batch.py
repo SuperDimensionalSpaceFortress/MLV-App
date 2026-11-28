@@ -7097,7 +7097,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         chain = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = chain[chain.index("function Invoke-VenueBoundedProcess"):chain.index("function Get-VenueDriverScriptMissing")]
         self.assertNotRegex(body, r"\$EndSec - \$Clock\.Elapsed\.TotalSeconds\) -(?:lt|le) ", "r6 fix A4: every end comparison is written so that a NaN end is no room")
-        self.assertIn("-not ($waitMs -gt 0)", body)
+        self.assertIn("-not ($leftMs -gt 0)", body, "r13 (adversary r13 pass 24 A1): the wait loop's room test is spelled -not ($leftMs -gt 0) since r8 (a NaN end is no room); this assert still read the old $waitMs name")
         self.assertIn("'KILLED_AT_START'", body)
         self.assertNotRegex(body, r"\$lateStart\) \{ 'DEADLINE' \}")
         self.assertIn("childPid = $p.Id", body)
