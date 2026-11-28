@@ -990,16 +990,19 @@ def _c_compiler_or_skip(case: unittest.TestCase, which=None, environ=None) -> st
 
     Off CI a missing compiler skips the test, as before. With the CI environment variable set to any non-empty value
     (GitHub Actions sets CI=true in every job) a missing compiler FAILS it: a hosted job whose image lost gcc must go red,
-    never report the compile and decode checks as skipped-and-green. `which` and `environ` are seams for the unit test
-    below; callers pass neither, so the live shutil.which and os.environ are read at call time."""
+    never report the compile and decode checks as skipped-and-green. r1 adversary A1 (advisory, 8106c814): a job that
+    blanks CI is still a GitHub Actions job, so a non-empty GITHUB_ACTIONS fails it the same way. `which` and `environ`
+    are seams for the unit test below; callers pass neither, so the live shutil.which and os.environ are read at call
+    time."""
     which = shutil.which if which is None else which
     environ = os.environ if environ is None else environ
     compiler = which("gcc") or which("cc")
     if compiler is not None:
         return compiler
-    if environ.get("CI", ""):
-        case.fail("no C compiler on PATH (looked for gcc, cc) and CI is set (CI=%r): a CI job must compile lj92.c "
-                  "here, not skip" % environ.get("CI"))
+    ci_markers = ["%s=%r" % (name, environ.get(name)) for name in ("CI", "GITHUB_ACTIONS") if environ.get(name, "")]
+    if ci_markers:
+        case.fail("no C compiler on PATH (looked for gcc, cc) and CI is set (%s): a CI job must compile lj92.c "
+                  "here, not skip" % ", ".join(ci_markers))
     case.skipTest("no C compiler on PATH")
     raise AssertionError("unreachable: skipTest raises")
 
@@ -1079,16 +1082,19 @@ int main(void)
         return lambda name: found.get(name)
 
     def test_missing_compiler_fails_when_ci_is_set(self) -> None:
-        for value in ("true", "1", "yes", "false"):
-            with self.subTest(CI=value):
+        environs = [{"CI": value} for value in ("true", "1", "yes", "false")]
+        # r1 adversary A1: a GitHub Actions job with CI blanked or unset still fails
+        environs += [{"GITHUB_ACTIONS": "true", "CI": ""}, {"GITHUB_ACTIONS": "true"}]
+        for environ in environs:
+            with self.subTest(environ=environ):
                 with self.assertRaises(self.failureException) as raised:
-                    _c_compiler_or_skip(self, which=self._which({}), environ={"CI": value})
+                    _c_compiler_or_skip(self, which=self._which({}), environ=environ)
                 self.assertNotIsInstance(raised.exception, unittest.SkipTest)
                 self.assertIn("no C compiler on PATH", str(raised.exception))
                 self.assertIn("CI is set", str(raised.exception))
 
     def test_missing_compiler_skips_when_ci_is_unset_or_empty(self) -> None:
-        for environ in ({}, {"CI": ""}, {"GITHUB_ACTIONS": "true"}):
+        for environ in ({}, {"CI": ""}, {"CI": "", "GITHUB_ACTIONS": ""}):
             with self.subTest(environ=environ):
                 with self.assertRaises(unittest.SkipTest) as raised:
                     _c_compiler_or_skip(self, which=self._which({}), environ=environ)
