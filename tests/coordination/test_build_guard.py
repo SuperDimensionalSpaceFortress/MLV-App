@@ -4513,6 +4513,17 @@ DEMOTED_STATE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS .* demoted=(true|false|unkn
 DEMOTED_LINE = re.compile(r"^BUILD_HEAVY_SLOT_DEMOTED key=(\S+) label=(\S+) class=(\S+) record=names-key utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
 NO_FILE = object()      # the state dir exists, heavy-slot has never demoted anything (no demoted.json yet)
 NO_STATE_DIR = object()  # not even heavy-slot's state dir exists
+ACL_DENIED = object()    # the file exists with a demoted key, but ACLs deny this user its data, its attributes and the listing of its dir (r4 adversary A1)
+
+
+def _deny_read(path: Path) -> str:
+    # Denying the file alone is not enough: Windows still answers File.Exists from the parent's listing. With the file's data/attributes AND the
+    # parent's listing denied, [IO.File]::Exists and [IO.Directory]::Exists both read false for a file that is there, and a read throws
+    # UnauthorizedAccessException (measured on this host); the parent itself still reads as a directory from the grandparent's listing.
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ['USERNAME']}".lstrip("\\")
+    subprocess.run(["icacls", str(path), "/deny", f"{user}:(RD,REA,RA)"], capture_output=True, check=True)
+    subprocess.run(["icacls", str(path.parent), "/deny", f"{user}:(RD)"], capture_output=True, check=True)
+    return user
 
 
 def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=NO_FILE) -> subprocess.CompletedProcess:
@@ -4528,14 +4539,22 @@ def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=N
         target.write_bytes(demoted.encode("utf-8"))
     elif isinstance(demoted, Path):
         target.mkdir()
+    elif demoted is ACL_DENIED:
+        target.write_bytes(b'{"mlv:venue-stage":"2026-11-27T01:00:00Z"}')
     seam = "$script:HeavySlotDemotedFile = '" + str(target).replace("'", "''") + "'\n"
-    return _library_driver(
-        box,
-        f"{seam}{opts_line}"
-        f"Invoke-BuildGuard -Label 'build' -Options $opts -Action {{ param($Jobs) Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii }}\n",
-        str(box["lock"]),
-        extra={**CLASS_LANE_ENV, **(extra or {})},
-    )
+    user = _deny_read(target) if demoted is ACL_DENIED else None
+    try:
+        return _library_driver(
+            box,
+            f"{seam}{opts_line}"
+            f"Invoke-BuildGuard -Label 'build' -Options $opts -Action {{ param($Jobs) Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii }}\n",
+            str(box["lock"]),
+            extra={**CLASS_LANE_ENV, **(extra or {})},
+        )
+    finally:
+        if user is not None:
+            subprocess.run(["icacls", str(target.parent), "/remove:d", user], capture_output=True, check=False)
+            subprocess.run(["icacls", str(target), "/remove:d", user], capture_output=True, check=False)
 
 
 def _class_line(done: subprocess.CompletedProcess) -> re.Match:
@@ -4638,6 +4657,7 @@ def test_a_stage_key_that_is_not_demoted_reads_false(box, seeded) -> None:
     '[{"mlv:hub":"2026-11-27T01:00:00Z"},{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',
     Path("a-directory-where-the-file-should-be"),   # the path is no file
     NO_STATE_DIR,                         # heavy-slot's state dir is not there at all
+    ACL_DENIED,                           # the file is there, but an ACL denies reading it AND its attributes (r4 adversary A1: Exists() reads false)
 ])
 def test_a_state_the_guard_cannot_read_reads_unknown_never_false(box, seeded) -> None:
     done = _class_attempt(box, EXCLUSIVE, demoted=seeded)

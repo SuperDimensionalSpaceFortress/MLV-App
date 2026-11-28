@@ -719,19 +719,22 @@ function Get-HeavySlotDemotion([string]$Key) {
     try {
         $file = Resolve-BuildGuardPath ([string]$script:HeavySlotDemotedFile)
         if ($file.Why) { $r.Why = "demoted file unusable ($($file.Why))"; return $r }
-        if ([IO.File]::Exists($file.Full)) {
-            $text = [IO.File]::ReadAllText($file.Full)
+        # r4 adversary A1: absence is NEVER decided from Exists(): with the file's attributes and its dir's listing denied, Exists() reads false for a
+        # file that is there. The read is the proof: only a read that fails as file-not-found / dir-not-found counts as absent; any other failure
+        # (UnauthorizedAccess, IO, a path that is a directory) falls to the outer catch and is 'unknown'.
+        $text = $null
+        $absent = $false
+        try { $text = [IO.File]::ReadAllText($file.Full) }
+        catch [System.IO.FileNotFoundException] { $absent = $true }
+        catch [System.IO.DirectoryNotFoundException] { $absent = $true }
+        if ($absent) {
+            if ([IO.Directory]::Exists($file.Parent)) { $r.State = 'false' } else { $r.Why = 'heavy-slot state dir not found' }
+        } else {
             $d = $text | ConvertFrom-Json -ErrorAction Stop
             # ConvertFrom-Json unwraps a one-element array to its element, so the parsed value cannot tell [{}] from {}: the ROOT TEXT must
             # open an object (r3 adversary A2). A bare whitespace pad is fine; an array root, however many objects it holds, is unknown.
             if ($text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n")[0] -cne '{' -or $d -isnot [System.Management.Automation.PSCustomObject]) { $r.Why = 'demoted.json is not one JSON object'; return $r }
             $r.State = if ($d.PSObject.Properties[$Key]) { 'true' } else { 'false' }
-        } elseif ([IO.Directory]::Exists($file.Full)) {
-            $r.Why = 'the demoted path is a directory'
-        } elseif ([IO.Directory]::Exists($file.Parent)) {
-            $r.State = 'false'
-        } else {
-            $r.Why = 'heavy-slot state dir not found'
         }
     } catch {
         $r.State = 'unknown'
