@@ -480,14 +480,16 @@ function Invoke-BatchBoundedChild {
           [Parameter(Mandatory)][DateTime]$StartBeforeUtc, [int]$CleanupWaitMs = 15000, [double]$CapSec = 86400, [Nullable[DateTime]]$NotAfterUtc = $null)
     if ($BoundedChildLaunchDelaySec -gt 0) { [Threading.Thread]::Sleep($BoundedChildLaunchDelaySec * 1000) }
     $leftSec = $EndSec - $Clock.Elapsed.TotalSeconds
-    $boundSec = $(if ([double]::IsNaN($leftSec)) { 0 } else { [int][Math]::Min($CapSec, [Math]::Floor([Math]::Max(0.0, $leftSec))) })
+    # r11 (adversary r11 pass 23 A6): the cap is applied to the DOUBLE before any integer conversion, so a sub-second -CapSec (0.9) is a bound of 0 (no room), never rounded up to the one-second launch minimum
+    $boundSec = $(if ([double]::IsNaN($leftSec) -or [double]::IsNaN($CapSec)) { 0 } else { [int][Math]::Floor([Math]::Max(0.0, [Math]::Min([double]$CapSec, [Math]::Floor([Math]::Max(0.0, $leftSec))))) })
     $notStarted = $(if ([DateTime]::UtcNow -ge $StartBeforeUtc) { 'DEADLINE' } elseif ($boundSec -lt 1) { 'ROOM' } else { '' })
     if ($notStarted) { return [pscustomobject]@{ started = $false; reason = $notStarted; late = $false; boundSec = 0; leftSec = $leftSec; exit = $null; timedOut = $false; killScope = 'none'; killConfirmed = $true; stdout = ''; stderr = ''; lateKind = ''; childPid = $null } }
     # (r5 pass 14 A2: the module is handed the stopwatch, the end and the deadline too, so the wait it makes AFTER Process.Start is what is left of the sampled end, not a fresh relative bound, and a child that came to
     # life only after the deadline is killed at once and comes back notStarted)
     $r = Invoke-VenueBoundedProcess -FilePath $FilePath -ArgumentList $ArgumentList -TimeoutSec $boundSec -CleanupWaitMs $CleanupWaitMs -Clock $Clock -EndSec $EndSec -StartBeforeUtc $StartBeforeUtc -TestStartDelayMs ($BoundedChildStartDelaySec * 1000) -TestKillThrows:$BoundedChildKillFails
     # r6 (Grok G10): reason KILLED_AT_START is a child that WAS started (childPid) and killed at once, so started stays $false (no answer) but killConfirmed and childPid say what became of it; every caller reads them
-    if ($r.notStarted) { return [pscustomobject]@{ started = $false; reason = [string]$r.reason; late = $false; boundSec = 0; leftSec = $leftSec; exit = $null; timedOut = $false; killScope = [string]$r.killScope; killConfirmed = [bool]$r.killConfirmed; stdout = ''; stderr = ''; lateKind = [string]$r.lateKind; childPid = $r.childPid } }
+    # (adversary r11 pass 23 A1: a child that WAS started and killed at once keeps the stdout and stderr the module returned, so the job id it printed is not lost and its agent job can be asked to cancel)
+    if ($r.notStarted) { return [pscustomobject]@{ started = $false; reason = [string]$r.reason; late = $false; boundSec = 0; leftSec = $leftSec; exit = $null; timedOut = $false; killScope = [string]$r.killScope; killConfirmed = [bool]$r.killConfirmed; stdout = [string]$r.stdout; stderr = [string]$r.stderr; lateKind = [string]$r.lateKind; childPid = $r.childPid } }
     if ($BoundedChildReturnDelaySec -gt 0) { [Threading.Thread]::Sleep($BoundedChildReturnDelaySec * 1000) }
     # r8 (adversary r8 pass 18 A2): an answer in hand only after the SAMPLED END is a timeout, whatever -NotAfterUtc says (the run deadline can be minutes beyond a 120 s capped end): the module judges it up to its own return,
     # and the return path above (a parent descheduled after it) is judged here, from the same stopwatch.
@@ -3337,7 +3339,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         $inFlightLeg = $null
                         $kc = [bool]$lp.killConfirmed
                         $lateWhy = $(if ($lp.lateKind -ceq 'ROOM') { "with the lease's sampled end already used up" } else { "after the run deadline (deadline=$($deadline.ToString('o')))" })
-                        $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'LEG_FAILED'; outcome = 'INVALID'; class = $(if ($kc) { 'KILLED_AT_START' } else { 'KILL_UNCONFIRMED' }); counted = $false; killConfirmed = $kc; killScope = [string]$lp.killScope; lateKind = [string]$lp.lateKind; childPid = $lp.childPid; jobId = $null; legSec = 0; heatAtProbe = $th.firstHeat; heatAtProbeText = $th.firstHeatText }
+                        # adversary r11 pass 23 A1: the leg may have printed its agent job id before it was killed; that job is asked to cancel, as the LEASE_EXPIRED branch does, and the row keeps the id
+                        $ksJobId = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout + [string]$lp.stderr) | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
+                        $ksCancel = $(if ($ksJobId) { Request-VenueJobCancel -AgentShare $AgentShare -JobId $ksJobId } else { [pscustomobject]@{ state = 'UNKNOWN'; error = 'the leg printed no job id' } })
+                        $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'LEG_FAILED'; outcome = 'INVALID'; class = $(if ($kc) { 'KILLED_AT_START' } else { 'KILL_UNCONFIRMED' }); counted = $false; killConfirmed = $kc; killScope = [string]$lp.killScope; lateKind = [string]$lp.lateKind; childPid = $lp.childPid; jobId = $ksJobId; cancel = [string]$ksCancel.state; legSec = 0; heatAtProbe = $th.firstHeat; heatAtProbeText = $th.firstHeatText }
                         $b.legs.Add([pscustomobject]$row); Add-Result $leg 'LEG_FAILED' $row; $pending.RemoveAt(0)
                         Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
                         $startedText = "was started (pid $($lp.childPid)) $lateWhy and killed at once ($(if ($kc) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))"

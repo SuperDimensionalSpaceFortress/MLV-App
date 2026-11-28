@@ -2801,7 +2801,9 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
-        self.assertLessEqual(leg["legSec"], 66, "the leg ran past the lease's end")
+        # r11 (merge of EXPORT-KILL-DESCENDANT-CONFIRM-1): the kill is made AT the lease's end (63 s), and the descendant confirmation that master added then runs inside the leg's own 15 s CleanupWaitMs, so the leg's
+        # wall time is the lease's end plus that one budget at most; a leg that was not killed at the lease's end (it hangs far longer) still fails this bound.
+        self.assertLessEqual(leg["legSec"], 66 + 15, "the leg ran past the lease's end and its one cleanup budget")
         self.assertEqual((b["legsAttempted"], b["legsRan"], b["legsCounted"]), (1, 0, 0))
         leg_pid, gc_pid, job = (self.share / "fake-leg-pids.txt").read_text(encoding="utf-8").split()
         for pid in (int(leg_pid), int(gc_pid)):
