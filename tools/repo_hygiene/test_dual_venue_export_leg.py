@@ -5730,7 +5730,12 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertNotIn("-BudgetMs ([Math]::Max(", body, "no relative allowance is handed to the snapshot")
         self.assertNotIn("-WaitMs ([int][Math]::Floor(", body, "no relative allowance is handed to the wait")
         # the late-result rejections stay as defence in depth
-        self.assertIn("if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null }", body)
+        # r15 (CI shard 5/8 on b6d5fa62; G24 stale-pin class): r12 (Grok G22) made the late-evidence discard read the SAME bound the scan was dispatched under, $scanBudgetMs, instead of the bare -TimeoutSec * 1000.0.
+        # The behaviour this pin protects is kept: with no -Clock $scanBudgetMs IS -TimeoutSec * 1000.0 (pinned on the next line), with a -Clock it is the nearer of that and the caller's end, so the discard is never looser than before.
+        # (was: "if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null }")
+        self.assertIn("if ($censusClock.Elapsed.TotalMilliseconds -gt $scanBudgetMs) { $tree = $null }", body)
+        self.assertIn("$scanBudgetMs = $TimeoutSec * 1000.0\n", body)
+        self.assertIn("$scanBudgetMs = [Math]::Min([double]$scanBudgetMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0)", body)
         self.assertIn("if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }", body)
         # the other callers in the tree carry no outer bound (the job's own waits): they pass no budget, so no stale allowance can cross
         job = (ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1").read_text(encoding="utf-8")
