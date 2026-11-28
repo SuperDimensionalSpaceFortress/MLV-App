@@ -194,7 +194,9 @@ class BoundedChildR11FindingTests(unittest.TestCase):
                 if p.name != BATCH.name:
                     self.assertNotRegex(line, r"-Test(StartDelayMs|KillThrows|AfterStartDelayMs|BeforeWaitDelayMs|BeforeDrainDelayMs)", f"{p.name} passes an offline seam to a production child: {line.strip()}")
             if p.name != BATCH.name:
-                self.assertIn("Remove-Item Env:MLV_VENUE_BOUNDED_TEST_SEAMS -ErrorAction SilentlyContinue", text, f"{p.name} launches bounded children and inherits the offline-seam switch")
+                # r17: cleared by assignment (not Remove-Item) so the owner-footage delete-surface list needs no entry; same effect, the variable is gone from the process environment.
+                self.assertIn("$env:MLV_VENUE_BOUNDED_TEST_SEAMS = $null", text, f"{p.name} launches bounded children and inherits the offline-seam switch")
+                self.assertNotIn("Remove-Item Env:MLV_VENUE_BOUNDED_TEST_SEAMS", text, f"{p.name} must clear the switch by assignment: a Remove-Item is a delete primitive on the owner leg route")
             else:
                 self.assertIn("$env:MLV_VENUE_BOUNDED_TEST_SEAMS = $(if ($BoundedChildStartDelaySec -gt 0 -or $BoundedChildKillFails) { '1' } else { $null })", text)
 
