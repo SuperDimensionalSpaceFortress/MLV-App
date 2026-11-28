@@ -127,7 +127,7 @@ def test_unknown_when_the_ledger_contradicts_itself(tmp_path) -> None:
     _, queued = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     _, first = _admit(T0 - timedelta(minutes=9), T0 + timedelta(minutes=1), "300", "shared")
     verdict, code, fields = _run(tmp_path, [first, stage_line, queued], stage)  # one admitted first AND one queued behind it
-    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradicting-evidence")
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable")
 
 
 @needs_pwsh
@@ -257,7 +257,8 @@ def test_pass10_sibling_bounds_that_hold_still_prove_the_ordinary_cases_both_way
     # Control rows: the sound bounds (id stamp, id stamp + waitedMs, at - settleMs) keep ahead and not-ahead reachable.
     stage, stage_line = _stage(0, 3)
     _, older = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
-    assert _run(tmp_path, [older, stage_line], stage)[:2] == ("not-ahead", 1)
+    assert (lambda r: (r[0], r[1], r[2]["reason"]))(_run(tmp_path, [older, stage_line], stage)) == (
+        "unknown", 4, "older-shared-admitted-first-queue-state-unprovable-or-competitor-order-unprovable")  # r9 fix 2 retired `not-ahead`
     stage, stage_line = _stage(0, 1)
     _, later = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     assert _run(tmp_path, [stage_line, later], stage)[:2] == ("ahead", 0)
