@@ -95,8 +95,11 @@
 #     ticket at the next job boundary ahead of shared tickets younger than 60 min (it never preempts the running holder). The label is
 #     mlv:venue-stage:<lane>, so the one demotion key is mlv:venue-stage: a unit that runs past 15 min loses promotion for good for that
 #     key, and cannot touch mlv:<lane>:build or mlv:hub:*. Clearing a demotion is the OWNER's (heavy-slot's demoted.json, never edited
-#     here); until then the stage silently orders as shared again, which is today's behaviour (fail safe). The guard prints
-#     BUILD_HEAVY_SLOT_CLASS label=<heavy label> class=<class> eta=<n>m utc=<o> on stdout after it starts heavy-slot, for both classes.
+#     here); until then the stage orders as shared again, which is today's behaviour (fail safe), and the guard says so: it reads
+#     heavy-slot's demoted.json read-only before the launch (r2, Grok G1) and prints
+#     BUILD_HEAVY_SLOT_CLASS label=<heavy label> class=<class> eta=<n>m demoted=<true|false|unknown|na> utc=<o> on stdout after it starts
+#     heavy-slot, for both classes (na: a shared ticket, which no demotion reorders; unknown: state unreadable or absent, never false),
+#     and, when demoted=true, BUILD_HEAVY_SLOT_DEMOTED key=mlv:venue-stage label=<heavy label> class=<class> orders-as=shared utc=<o>.
 #   - A heavy-slot call inside a build action does not pass through (the holder is a child of this guard,
 #     not an ancestor of the action), so it would wait for its own guard: do not nest one there.
 #   - heavy-slot's output goes to a log file beside the lock, never a pipe, so it can never block while it
@@ -212,6 +215,10 @@ $script:BuildGuardCimTimeoutSec = 30
 $script:HeavySlotInstallCmd = 'C:\ProgramData\HeavySlot\bin\heavy-slot.cmd'
 # heavy-slot's held records in its default state dir (a test seam: a Library driver may set it after dot-sourcing).
 $script:HeavySlotHeldDir = [IO.Path]::Combine([string]$env:ProgramData, 'HeavySlot', 'held')
+# heavy-slot's demotion record in the same default state dir, read ONLY (never written or cleared: clearing a demotion is the owner's).
+# The guard strips HEAVY_SLOT_DIR from the heavy-slot it starts, so this is the file that heavy-slot reads. A test seam: a Library
+# driver may set it after dot-sourcing. No ProgramData means no known state dir ('').
+$script:HeavySlotDemotedFile = if ([string]$env:ProgramData) { [IO.Path]::Combine([string]$env:ProgramData, 'HeavySlot', 'demoted.json') } else { '' }
 # The largest --wait / --eta passed to heavy-slot is one week (heavy-slot's own --max-hold is 90 min). It is a literal inside
 # Enter-HeavySlot, never a script variable: in Library mode a caller's read-only variable of that name froze the cap at the
 # caller's value (adversary c0a8936e-A1). The slack the hung-tool bound adds to the wait is a test seam: a Library driver may
@@ -696,6 +703,36 @@ function Get-HeavySlotLane {
     $leaf = [IO.Path]::GetFileName($run)
     if ($leaf -match '^lane-(.+)-r\d+-\d{8}T\d{4,6}Z$') { $leaf = $Matches[1] }
     return ($leaf -replace '[^A-Za-z0-9._-]', '-')
+}
+
+function Get-HeavySlotDemotion([string]$Key) {
+    # READ-ONLY (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1 r2, Grok G1): is $Key (the first two segments of the heavy label, as
+    # heavy-slot's Get-LabelKey makes it) in heavy-slot's demoted.json? Returns @{ State = 'true'|'false'|'unknown'; Why }. A demoted
+    # exclusive-short ticket orders as shared, so a stage assemble that asked for the class and got the demotion must say so.
+    # 'false' only when the record was read and has no such key, or when the state dir exists and the file does not (heavy-slot
+    # creates demoted.json at the first demotion and never earlier). Anything else (no state dir, a path that is no file, an
+    # unreadable or unparsable file, JSON that is not one object) is 'unknown', never 'false'. Never throws and writes no record.
+    $r = @{ State = 'unknown'; Why = '' }
+    try {
+        $file = Resolve-BuildGuardPath ([string]$script:HeavySlotDemotedFile)
+        if ($file.Why) { $r.Why = "demoted file unusable ($($file.Why))"; return $r }
+        if ([IO.File]::Exists($file.Full)) {
+            $text = [IO.File]::ReadAllText($file.Full)
+            $d = $text | ConvertFrom-Json -ErrorAction Stop
+            if ($d -isnot [System.Management.Automation.PSCustomObject]) { $r.Why = 'demoted.json is not one JSON object'; return $r }
+            $r.State = if ($d.PSObject.Properties[$Key]) { 'true' } else { 'false' }
+        } elseif ([IO.Directory]::Exists($file.Full)) {
+            $r.Why = 'the demoted path is a directory'
+        } elseif ([IO.Directory]::Exists($file.Parent)) {
+            $r.State = 'false'
+        } else {
+            $r.Why = 'heavy-slot state dir not found'
+        }
+    } catch {
+        $r.State = 'unknown'
+        $r.Why = ($_.Exception.Message -replace '\s+', ' ')
+    }
+    return $r
 }
 
 function New-HeavySlotHolder([string]$ReadyFile, [string]$StopFile) {
@@ -1231,7 +1268,16 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # An exclusive-short ticket is labelled mlv:venue-stage:<lane>: heavy-slot demotes the label's first two segments after a unit that
     # runs past 15 min, so the single stable key mlv:venue-stage is the only one a demotion can reach (never mlv:<lane>:build or
     # mlv:hub:*). The class and the label are final here, before the deadline sample below.
-    if ($classArg -ceq 'exclusive-short') { $lease.Label = [string]::Concat('mlv:venue-stage:', (Get-HeavySlotLane)) }
+    $demotion = @{ State = 'na'; Why = ''; Key = '' }
+    if ($classArg -ceq 'exclusive-short') {
+        $lease.Label = [string]::Concat('mlv:venue-stage:', (Get-HeavySlotLane))
+        # What heavy-slot will see for this ticket, read once, read-only, before the launch (r2 Grok G1): a demoted key orders the ticket as
+        # shared, and the class line below must say so instead of printing only the class asked for. Only this class reads it (a shared
+        # ticket is never ordered by a demotion), and the read is outside the deadline sample below.
+        $demoteKey = (@($lease.Label -split ':') | Select-Object -First 2) -join ':'
+        $demotion = Get-HeavySlotDemotion $demoteKey
+        $demotion.Key = $demoteKey
+    }
     $holderCmd = [string](New-HeavySlotHolder $lease.Ready $lease.Stop)
     $head = [string[]]@($cmd, 'run', '--class', $classArg, '--label', $lease.Label, '--eta', $etaArg, '--wait')
     $tail = [string[]]@('--exit-file', $lease.ExitFile, '--', $exe, '-NoProfile', '-NonInteractive', '-EncodedCommand', $holderCmd)
@@ -1264,7 +1310,14 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         if ($heldDropped) { Write-BuildGuardLog $heldDropped }
         # The class actually asked of heavy-slot, named once per guarded call (both classes): the first staged build after the change
         # is read from this line and from the ledger's admit line (class exclusive-short, waitedMs).
-        Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_CLASS label={0} class={1} eta={2} utc={3}' -f $lease.Label, $classArg, $etaArg, [DateTime]::UtcNow.ToString('o'))
+        # demoted= is the state of the label's demotion key read before the launch: true (the ticket orders as shared), false, unknown
+        # (state unreadable or absent: never read as false), or na for a shared ticket, which a demotion never reorders.
+        Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_CLASS label={0} class={1} eta={2} demoted={3} utc={4}' -f $lease.Label, $classArg, $etaArg, $demotion.State, [DateTime]::UtcNow.ToString('o'))
+        if ($demotion.State -ceq 'true') {
+            Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_DEMOTED key={0} label={1} class={2} orders-as=shared utc={3}' -f $demotion.Key, $lease.Label, $classArg, [DateTime]::UtcNow.ToString('o'))
+        } elseif ($demotion.State -ceq 'unknown') {
+            Write-BuildGuardLog ('heavy-slot: demotion of key {0} unknown ({1}); read as unknown, not as false' -f $demotion.Key, $demotion.Why)
+        }
         # The bound actually used, named once per guarded call and only when a deadline set it: the first staged build after the change
         # is read from this line (wait=, deadline=, and the 60 min default it replaced). After the launch, like every diagnostic here.
         if ($boundNote) {

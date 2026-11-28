@@ -4508,13 +4508,30 @@ class TestLocalLaunchersRouteThroughTheGuard:
 # test_heavy_slot_is_outermost_and_the_build_exit_passes_through is untouched). The class is an explicit option only.
 
 CLASS_LANE_ENV = {"MLV_LANE_RUN_DIR": "lane-CARD-HS-1-r2-20261027T1420Z"}
-CLASS_LINE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS label=(\S+) class=(\S+) eta=(\S+) utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+CLASS_LINE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS label=(\S+) class=(\S+) eta=(\S+) demoted=(?:true|false|unknown|na) utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+DEMOTED_STATE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS .* demoted=(true|false|unknown|na) utc=")
+DEMOTED_LINE = re.compile(r"^BUILD_HEAVY_SLOT_DEMOTED key=(\S+) label=(\S+) class=(\S+) orders-as=shared utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+NO_FILE = object()      # the state dir exists, heavy-slot has never demoted anything (no demoted.json yet)
+NO_STATE_DIR = object()  # not even heavy-slot's state dir exists
 
 
-def _class_attempt(box: dict, opts_line: str = "", extra: dict = None) -> subprocess.CompletedProcess:
+def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=NO_FILE) -> subprocess.CompletedProcess:
+    # The demotion record the guard reads is a scratch one under the box (the seam $script:HeavySlotDemotedFile), never the machine's:
+    # a str is the file's exact text, a Path is a path that is no file (a directory), NO_FILE leaves the state dir without the file,
+    # NO_STATE_DIR points at a file under a dir that does not exist. Default: the state dir with no demotion recorded.
+    state = box["dir"] / "hs-state"
+    state.mkdir(exist_ok=True)
+    target = state / "demoted.json"
+    if demoted is NO_STATE_DIR:
+        target = box["dir"] / "no-such-state-dir" / "demoted.json"
+    elif isinstance(demoted, str):
+        target.write_bytes(demoted.encode("utf-8"))
+    elif isinstance(demoted, Path):
+        target.mkdir()
+    seam = "$script:HeavySlotDemotedFile = '" + str(target).replace("'", "''") + "'\n"
     return _library_driver(
         box,
-        f"{opts_line}"
+        f"{seam}{opts_line}"
         f"Invoke-BuildGuard -Label 'build' -Options $opts -Action {{ param($Jobs) Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii }}\n",
         str(box["lock"]),
         extra={**CLASS_LANE_ENV, **(extra or {})},
@@ -4566,6 +4583,81 @@ def test_command_mode_defaults_to_shared_and_prints_the_class_line(box) -> None:
     done = _heavy(box, "run", ["-Command", "cmd /c exit 0"])
     assert done.returncode == 0, done.stdout + done.stderr
     assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+
+
+# r2 (Grok CoS G1, #931): the class line reported only the class ASKED. A demoted key makes heavy-slot order the ticket as shared, so the
+# line also carries the state got, read-only from heavy-slot's demoted.json before the launch: demoted=true|false|unknown (na: shared).
+
+EXCLUSIVE = "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n"
+
+
+def _demotion_of(done: subprocess.CompletedProcess) -> tuple:
+    state = DEMOTED_STATE.match([l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_CLASS ")][0].strip()).group(1)
+    lines = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_DEMOTED ")]
+    return state, lines
+
+
+def test_a_demoted_stage_key_is_named_on_the_class_line_and_in_a_typed_demoted_line(box) -> None:
+    seeded = '{"mlv:EXPORT-KILL-1":"2026-11-26T02:53:03.7835213Z","mlv:venue-stage":"2026-11-27T01:00:00.0000000Z"}'
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "12m")
+    state, lines = _demotion_of(done)
+    assert state == "true"
+    [line] = lines
+    assert DEMOTED_LINE.match(line).groups() == ("mlv:venue-stage", "mlv:venue-stage:CARD-HS-1", "exclusive-short"), line
+    # The class is still the one asked for: the demotion is reported, never silently turned into a shared request.
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "12m", "--wait", "60m"]
+    # Read-only: the record is exactly what was seeded.
+    assert (box["dir"] / "hs-state" / "demoted.json").read_bytes() == seeded.encode("utf-8")
+
+
+@pytest.mark.parametrize("seeded", [
+    '{"mlv:EXPORT-KILL-1":"2026-11-26T02:53:03.7835213Z"}',          # another key
+    "{}",                                                            # an empty record
+    '{"mlv:hub":"2026-11-27T01:00:00Z"}',                            # a sibling lane's key
+    '{"mlv:venue-stage:CARD-HS-1":"2026-11-27T01:00:00Z"}',          # the key is two segments, never the whole label
+    NO_FILE,                                                         # heavy-slot has never demoted anything
+])
+def test_a_stage_key_that_is_not_demoted_reads_false(box, seeded) -> None:
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _demotion_of(done) == ("false", [])
+    assert not (box["dir"] / "hs-state" / "demoted.json").exists() or seeded is not NO_FILE
+
+
+@pytest.mark.parametrize("seeded", [
+    "{ this is not json",                  # unparsable
+    "",                                   # an empty file
+    "[]",                                 # JSON, but not one object
+    "null",
+    '"mlv:venue-stage"',
+    Path("a-directory-where-the-file-should-be"),   # the path is no file
+    NO_STATE_DIR,                         # heavy-slot's state dir is not there at all
+])
+def test_a_state_the_guard_cannot_read_reads_unknown_never_false(box, seeded) -> None:
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr   # fail open as before: the build still goes
+    assert box["marker"].exists()
+    assert _demotion_of(done) == ("unknown", [])
+    assert "heavy-slot: demotion of key mlv:venue-stage unknown (" in done.stderr, done.stderr
+
+
+def test_a_shared_ticket_reports_na_and_never_reads_the_demotion_record(box) -> None:
+    done = _class_attempt(box, "", demoted='{"mlv:CARD-HS-1":"2026-11-27T01:00:00Z","mlv:venue-stage":"2026-11-27T01:00:00Z"}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    assert _demotion_of(done) == ("na", [])
+
+
+def test_command_mode_prints_the_demotion_state_too(box) -> None:
+    # Command mode reads the machine record (no seam there): whatever it holds, the line is typed and the class is the one asked for.
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "10", "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    state, lines = _demotion_of(done)
+    assert state in ("true", "false", "unknown")
+    assert (len(lines) == 1) == (state == "true")
 
 
 @pytest.mark.parametrize("eta, arg", [("15", "15m"), ("0.5", "0.5m"), ("10", "10m")])
