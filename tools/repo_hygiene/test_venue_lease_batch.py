@@ -430,7 +430,9 @@ $leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec)
 $held = [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} LEG {1} leaseBatch={2} claimHeld={3}" -f [DateTime]::UtcNow.Ticks, $leaf, $LeaseBatch, $held)
 $jobId = "dve-$leaf-$Venue-cpu-2026102300000$k$(if ($LeaseBatch) { "-lb$LeaseBatch" })"
-[Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobId"); [Console]::Out.Flush()
+# r12 (Grok G21): FAKE_LEG_PRINT_IDS = both (default: the health probe's id, then the leg job's) | health (the health probe's id only, which the batch never cancels) | none (the child names no agent job at all)
+$printIds = [string]$env:FAKE_LEG_PRINT_IDS
+if ($printIds -ne 'none') { [Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); if ($printIds -ne 'health') { [Console]::Out.WriteLine("DVE_JOB_ID=$jobId") }; [Console]::Out.Flush() }
 # r3: FAKE_LEG_MODES per call: ok | exit3 (died without a receipt) | hang (still running at lease end: it starts a grandchild, records both pids, and sleeps)
 $legMode = Pick $env:FAKE_LEG_MODES $k 'ok'
 if ($legMode -eq 'exit3') { exit 3 }
@@ -6873,9 +6875,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     # r6 (Grok G10): a child that came to life after -StartBeforeUtc (the parent descheduled just before Process.Start) WAS started and is killed at once. It was reported notStarted with reason DEADLINE, and killConfirmed
     # could be $false, so the leg went back in the queue and logged "no leg launched" with a child possibly still running. It is KILLED_AT_START now (the pid and killConfirmed travel with it).
-    def _g10_leg_run(self, *extra: str) -> tuple[subprocess.CompletedProcess, str]:
+    def _g10_leg_run(self, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, str]:
         self._reset_committed_case()
-        r = self.run_batch([self.specs[0]], "-BoundedChildStartDelaySec", "50", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45)), *extra)
+        r = self.run_batch([self.specs[0]], "-BoundedChildStartDelaySec", "50", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45)), *extra, **env)
         log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
         return r, log
 
@@ -6911,6 +6913,43 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertIn("killed", dl[0])
         self.assertIn("kill confirmed", dl[0])
         self.assertNotIn("no leg launched", dl[0])
+
+    # r12 (Grok G21 = behavioral rows for adversary r11 pass 23 A1): a leg killed at its start keeps what it printed, and the agent job it named is asked to cancel. The child is held at the launch past the run deadline
+    # (-BoundedChildStartDelaySec), started late and "killed" with -BoundedChildKillFails (the kill is not made, so the fake leg runs on to the end and its stdout is whole: a kill that lands within milliseconds of Process.Start
+    # races the child's own startup and could not prove a printed id deterministically). The row is KILL_UNCONFIRMED through the same KILLED_AT_START branch; the batch's own text for the killed leg is checked too.
+    def _g21a_job_id(self) -> str:
+        return f"dve-fx-a-bachelor-cpu-2026102300000{0}-lb{self.batches()[0]['token']}"   # the id FAKE_LEG prints for its first call ($k = 0)
+
+    def test_legspec_committed_r12_g21a_a_leg_killed_at_start_that_printed_its_job_id_keeps_the_id_and_the_fake_share_gets_the_cancel_request(self) -> None:
+        r, log = self._g10_leg_run("-BoundedChildKillFails")
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (3, "LEG_KILL_UNCONFIRMED"), out)
+        [row] = self.batches()[0]["legs"]
+        job = self._g21a_job_id()
+        self.assertEqual((row["status"], row["class"], row["lateKind"]), ("LEG_FAILED", "KILL_UNCONFIRMED", "DEADLINE"), out)
+        self.assertEqual(row["jobId"], job, "the row must carry the job id the killed leg printed (its health probe's id is never the one)\n" + out)
+        self.assertEqual(row["cancel"], "REQUESTED", "cancel is the state the share returned for the request\n" + out)
+        self.assertTrue((self.share / "cancel" / f"{job}.cancel").exists(), "no cancel request file exists for the killed leg's agent job\n" + out)
+        self.assertEqual(sorted(p.name for p in (self.share / "cancel").glob("*-health.cancel")), [], "the health probe's job is never asked to cancel")
+
+    def test_legspec_committed_r12_g21a_the_cancel_state_is_the_one_the_share_returns_not_a_constant(self) -> None:
+        shutil.rmtree(self.share / "cancel")   # the agent creates the cancel folder; without it Request-VenueJobCancel answers UNKNOWN ('the agent share has no cancel folder')
+        r, log = self._g10_leg_run("-BoundedChildKillFails")
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        [row] = self.batches()[0]["legs"]
+        self.assertEqual((row["jobId"], row["cancel"]), (self._g21a_job_id(), "UNKNOWN"), out)
+        self.assertFalse((self.share / "cancel").exists(), "the cancel folder is the agent's: it is never created by the batch\n" + out)
+
+    def test_legspec_committed_r12_g21a_a_killed_leg_that_printed_no_job_id_gives_unknown_and_asks_nothing_to_cancel(self) -> None:
+        for mode in ("none", "health"):   # nothing printed, and only the health probe's id (which the batch never cancels)
+            with self.subTest(printed=mode):
+                r, log = self._g10_leg_run("-BoundedChildKillFails", FAKE_LEG_PRINT_IDS=mode)
+                out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+                [row] = self.batches()[0]["legs"]
+                self.assertEqual((row["class"], row["cancel"]), ("KILL_UNCONFIRMED", "UNKNOWN"), out)
+                self.assertFalse(row["jobId"], f"a job id was invented for a leg that named none ({mode}): {row['jobId']!r}\n" + out)
+                self.assertEqual(sorted(p.name for p in (self.share / "cancel").glob("*.cancel")), [], "a cancel request was written although the leg named no agent job\n" + out)
 
     # r7 (Grok G11): the ROOM-late KILLED_AT_START branches at the leg launch (lateKind ROOM: the LEASE's sampled end, not the run deadline, was spent between the helper's check and Process.Start). The start-delay seam
     # holds the parent just before Process.Start for as long as the 66 s lease lasts (the run deadline is 10 min away, so lateKind is ROOM and never DEADLINE): the child is started, then killed at once.

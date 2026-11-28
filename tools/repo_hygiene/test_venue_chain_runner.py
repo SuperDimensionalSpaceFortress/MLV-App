@@ -1789,6 +1789,36 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
         self.assertLess(code.index("$rootExitedBeforeKill = ($timedOut -and [bool]$p.HasExited)"), code.index("$p.Kill($true)"), "the root's state is read before the kill, never after it")
 
+    def test_r12_g19_pass_22_a1_input_a_live_root_an_exited_intermediate_and_an_orphaned_grandchild_is_never_a_confirmed_kill_whatever_the_grant(self) -> None:
+        """r12 (Grok G19; adversary pass 22 A1 re-run on the merged head): the ROOT is still running at the kill, the intermediate it started has exited, and the grandchild that intermediate started is orphaned and
+        alive (venue_orphan_fixture.write_orphan_fixture(root_stays_alive=True)). After the merge of EXPORT-KILL-DESCENDANT-CONFIRM-1 the `tree` confirmation also needs `$treeGone`, and no case below reads killConfirmed
+        true: with a tree recorded the orphan is an unproven row the confirmation counts a survivor, and with NO tree recorded (grant under 5 s, a cleanup budget under 1 s, a scan skipped for budget) `$tree` is $null and
+        `$treeGone` is $false. What the merge did NOT change is the KILL: Kill($true) walks live parent links, the intermediate's is gone, so the orphan survives every case (asserted below) and is only REPORTED
+        (killConfirmed $false): reaching it is VENUE-BOUNDED-CHILD-JOB-OBJECT-TREE-KILL-1. `recs` records each non-baseline snapshot the module took (ok, member count), so a case says whether a tree was recorded."""
+        cases = [("recorded early (8 s grant, 3 s cleanup)", "-TimeoutSec 8 -CleanupWaitMs 3000"),
+                 ("no early record (grant under 5 s)", "-TimeoutSec 4 -CleanupWaitMs 3000"),
+                 ("no time to confirm (cleanup budget under 1 s)", "-TimeoutSec 8 -CleanupWaitMs 500"),
+                 ("scan skipped for the caller's budget (and no cleanup room to record at the kill)", "-TimeoutSec 60 -Clock $c -EndSec 6.5 -TestBeforeWaitDelayMs 5500 -CleanupWaitMs 800")]
+        seen = []
+        for label, args in cases:
+            with self.subTest(label):
+                d = Path(tempfile.mkdtemp(prefix="orphan-live-root-"))
+                pid_file = d / "grandchild.pid"
+                root = write_orphan_fixture(d, pid_file, root_stays_alive=True)
+                self.addCleanup(shutil.rmtree, d, True)
+                self.addCleanup(lambda pf=pid_file: pf.exists() and kill_tree(grandchild_pid(pf)))
+                lead = (f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; $m = Import-Module '{MODULE}' -Force -DisableNameChecking -PassThru; $global:recs = [System.Collections.Generic.List[string]]::new(); "
+                        "& $m { $script:origSnap = ${function:Get-AttrCudaProcessTreeSnapshot}; function script:Get-AttrCudaProcessTreeSnapshot { $res = & $script:origSnap @args; "
+                        "if ($null -ne $res -and $null -ne $res.PSObject.Properties['ok']) { $global:recs.Add('ok=' + $res.ok + ',members=' + @($res.members).Count) }; $res } }; $c = [Diagnostics.Stopwatch]::StartNew(); ")
+                tail = "; \"$($r.timedOut) [$($r.exit)] $($r.killConfirmed) $($r.killScope) recs=$($global:recs -join '|')\"; exit 0"
+                out = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-File','{root}') {args}" + tail)
+                self.assertTrue(pid_file.exists(), f"the fixture's grandchild never started, so the case proves nothing: {out}")
+                self.assertTrue(pid_is_alive(grandchild_pid(pid_file)), f"{label}: the orphaned grandchild is gone, so the case under test was not built: {out}")
+                parts = out.split()
+                self.assertEqual(parts[:4], ["True", "[]", "False", "tree"], f"{label}: a live root with an orphaned grandchild was reported as a confirmed tree kill (pass 22 A1): {out}")
+                seen.append(f"{label}: {out}")
+        print("\nG19 evidence (killConfirmed False and the orphan alive in every case):\n  " + "\n  ".join(seen))
+
     def test_r11_bounded_process_cleanup_waits_share_one_budget_and_a_failed_tree_kill_is_never_confirmed(self) -> None:
         """EXPORT-VENUE-LEG-1 r11 (adversary r11 A5, A6). A6: after the bound, the kill wait and both stream waits shared 3 x 15 s past a caller's deadline; a grandchild that outlives its parent
         and holds the inherited stdout (Start-Process -NoNewWindow, 40 s) now costs the ONE -CleanupWaitMs budget, not 15 s per wait. A5: a tree kill that threw is never `killConfirmed`

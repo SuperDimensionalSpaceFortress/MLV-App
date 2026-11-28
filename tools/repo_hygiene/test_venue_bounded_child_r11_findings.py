@@ -102,6 +102,80 @@ class BoundedChildR11FindingTests(unittest.TestCase):
         self.assertGreaterEqual(got["n"], 1, f"the cold census never ran, so the row proves nothing: {got}")
         self.assertLessEqual(got["max"], 8500.0, f"a scan was dispatched with a budget past the caller's 8 s sampled end: {got}")
 
+    # r12 rows (Grok G20, G21, G22 on fedd785c) ----------------------------------------------------------------------------------------------------------------------
+    STUB_HEAD = ("$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; $m = Import-Module '" + str(MODULE) + "' -Force -DisableNameChecking -PassThru\n"
+                 "& $m { $script:VenueBaselineClock = $null; $script:VenueBaseline = $null }\n")
+    SNAP_PARAMS = "param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly, $Processes)"
+
+    def _g22_run(self, snapshot_sleep_ms: int) -> dict:
+        """-TimeoutSec 60 with the caller's sampled end at 8 s: the early record is dispatched at about 6 s and the stub snapshot returns snapshot_sleep_ms later. The stub Wait-AttrCudaProcessTreeGone
+        records whether the cleanup was handed a snapshot at all (a discarded snapshot is $null, and the cleanup then never asks)."""
+        script = (self.STUB_HEAD + "$global:waitSaw = [System.Collections.Generic.List[string]]::new()\n"
+                  "& $m {\n"
+                  f"  function script:Get-AttrCudaProcessTreeSnapshot {{ {self.SNAP_PARAMS} if ($BaselineOnly) {{ return @{{ ([int64]4) = [int64[]]@(1) }} }}; Start-Sleep -Milliseconds {snapshot_sleep_ms}; [pscustomobject]@{{ ok = $true; stub = 'record' }} }}\n"
+                  "  function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock, $Scan, $NowTicks) $global:waitSaw.Add('asked'); [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } }\n"
+                  "}\n"
+                  "$c = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 8 -CleanupWaitMs 3000\n"
+                  "[ordered]@{ asked = $global:waitSaw.Count; timedOut = $r.timedOut; killScope = $r.killScope; killConfirmed = $r.killConfirmed } | ConvertTo-Json -Compress")
+        r = run_pwsh(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_g22_an_early_record_that_returns_after_the_callers_sampled_end_but_before_timeoutsec_is_late_evidence_and_is_discarded(self) -> None:
+        got = self._g22_run(3500)   # returns at about 9.5 s: past the caller's 8 s end, far inside -TimeoutSec 60
+        self.assertEqual((got["timedOut"], got["killScope"]), (True, "tree"), got)
+        self.assertEqual(got["asked"], 0, f"a snapshot that came back after the caller's sampled end was kept and fed to the cleanup (it was compared with -TimeoutSec, not with the caller's bound): {got}")
+        self.assertFalse(got["killConfirmed"], f"a kill must not be confirmed from evidence that was late for the caller's end: {got}")
+
+    def test_g22_control_an_early_record_that_returns_inside_the_callers_sampled_end_is_kept(self) -> None:
+        got = self._g22_run(200)   # returns at about 6.2 s, inside the 8 s end
+        self.assertEqual((got["timedOut"], got["asked"], got["killConfirmed"]), (True, 1, True), f"a record that came back inside the bound was thrown away: {got}")
+
+    # G21 (b): the cleanup budget is spent once. A budget fully spent BEFORE the kill wait (here by the record the kill makes under it) leaves that wait nothing; the older code floored it back to 500 ms,
+    # which a root that does not die (-TestKillThrows stands in for a kill that did not take) waits out in full.
+    def test_g21b_a_cleanup_budget_already_spent_leaves_the_kill_wait_no_fresh_floor_and_a_live_root_reads_unconfirmed(self) -> None:
+        script = (self.STUB_HEAD +
+                  "& $m {\n"
+                  f"  function script:Get-AttrCudaProcessTreeSnapshot {{ {self.SNAP_PARAMS} if ($BaselineOnly) {{ return $null }}; Start-Sleep -Milliseconds 1700; $global:snapDoneTs = [Diagnostics.Stopwatch]::GetTimestamp(); [pscustomobject]@{{ ok = $true; stub = 'record' }} }}\n"
+                  "}\n"
+                  f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs 1500 -TestKillThrows\n"
+                  "$afterMs = ([Diagnostics.Stopwatch]::GetTimestamp() - $global:snapDoneTs) * 1000.0 / [Diagnostics.Stopwatch]::Frequency\n"
+                  "$alive = -not $r.process.HasExited\n"
+                  "if ($alive) { try { $r.process.Kill($true) } catch { } }\n"
+                  "[ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; rootAlive = $alive; afterSnapshotMs = [Math]::Round($afterMs, 0) } | ConvertTo-Json -Compress")
+        r = run_pwsh(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual((got["timedOut"], got["killConfirmed"], got["rootAlive"]), (True, False, True), f"the root did not die and the kill read confirmed, or the case was not built: {got}")
+        self.assertLess(got["afterSnapshotMs"], 400, f"the call waited on after its one cleanup budget was spent (a fresh 500 ms floor on the kill wait): {got}")
+
+    # G20: the figure a ROOM refusal prints is the seconds left AT the refusal, read again after the module returned, not the sample taken before the process census.
+    def test_g20_a_room_refusal_after_the_census_reports_the_seconds_left_at_the_refusal_not_the_sample_before_the_census(self) -> None:
+        script = (self.STUB_HEAD + self.PRELUDE +
+                  "& $m {\n"
+                  f"  function script:Get-AttrCudaProcessTreeSnapshot {{ {self.SNAP_PARAMS} if ($BaselineOnly) {{ Start-Sleep -Milliseconds 5500; return @{{ ([int64]4) = [int64[]]@(1) }} }}; $null }}\n"
+                  "}\n" + wrapper_source() + "\n"
+                  "$c = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "$r = Invoke-BatchBoundedChild -FilePath 'x' -ArgumentList @('y') -Clock $c -EndSec 6 -StartBeforeUtc ([DateTime]::UtcNow.AddHours(1))\n"
+                  "[ordered]@{ started = $r.started; reason = $r.reason; leftSec = $r.leftSec; elapsedSec = $c.Elapsed.TotalSeconds } | ConvertTo-Json -Compress")
+        r = run_pwsh(script)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual((got["started"], got["reason"]), (False, "ROOM"), f"the delayed census did not end in a ROOM refusal, so the row proves nothing: {got}")
+        self.assertGreater(got["elapsedSec"], 5.0, got)
+        self.assertLess(got["leftSec"], 1.0, f"the refusal reports the room sampled BEFORE the census ({got['leftSec']} s) though under 1 s was left at the refusal: {got}")
+
+    def test_g20_sweep_every_refusal_text_that_prints_leftsec_reads_it_from_a_helper_return_that_is_sampled_at_the_return(self) -> None:
+        text = BATCH.read_text(encoding="utf-8")
+        helper = wrapper_source()
+        returns = [l for l in helper.splitlines() if "leftSec = " in l and l.lstrip().startswith(("if ($notStarted)", "if ($r.notStarted)"))]
+        self.assertEqual(len(returns), 2, "the helper has exactly two not-started returns that carry leftSec: " + repr(returns))
+        self.assertIn("leftSec = $leftSec", returns[0], "the first return is made straight after its own sample (nothing sits between them)")
+        self.assertNotIn("leftSec = $leftSec", returns[1], "the return after the module call must re-read the clock, not repeat the sample taken before the census")
+        printers = [m.start() for m in re.finditer(r"\.leftSec", text)]
+        self.assertEqual(len(printers), 4, "every printer of leftSec is one of the four refusal texts swept in r12 (preflights x3, leg launch): " + repr(len(printers)))
+
 
 if __name__ == "__main__":
     unittest.main()

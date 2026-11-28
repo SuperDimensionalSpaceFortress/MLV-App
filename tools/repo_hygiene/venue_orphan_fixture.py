@@ -18,11 +18,13 @@ def _ps_quote(path: Path) -> str:
     return str(path).replace("'", "''")
 
 
-def write_orphan_fixture(directory: Path, pid_file: Path, answer: str = "") -> Path:
+def write_orphan_fixture(directory: Path, pid_file: Path, answer: str = "", root_stays_alive: bool = False) -> Path:
     """Write root.ps1 and mid.ps1 under `directory` and return root.ps1.
 
     root.ps1 starts mid.ps1 (hidden), waits until the grandchild has written its pid to `pid_file` and until mid.ps1 has exited, prints `answer` (a line the caller's contract wants, may be empty),
     and exits 0. mid.ps1 starts the grandchild (hidden, sleeps 600 s, writes its own pid to `pid_file`) and exits at once. root.ps1 accepts the three parameters the committed-spec preflight passes.
+    r12 (Grok G19): `root_stays_alive` keeps root.ps1 sleeping (600 s) after the intermediate has exited, so a kill finds the ROOT still running with its grandchild orphaned (adversary pass 22 A1's input);
+    the default (root exits at once) is the shape r10's root-only tests use and is unchanged.
     """
     directory.mkdir(parents=True, exist_ok=True)
     pid_file.unlink(missing_ok=True)
@@ -48,6 +50,8 @@ def write_orphan_fixture(directory: Path, pid_file: Path, answer: str = "") -> P
     )
     if answer:
         body += f"Write-Output '{answer}'\n"
+    if root_stays_alive:
+        body += "Start-Sleep -Seconds 600\n"
     body += "exit 0\n"
     root.write_text(body, encoding="utf-8")
     return root
