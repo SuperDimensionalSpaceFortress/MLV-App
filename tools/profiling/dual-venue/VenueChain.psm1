@@ -2672,7 +2672,7 @@ function Invoke-VenueBoundedProcess {
     # (adversary r11 pass 23 A3: with a caller's -Clock the budget a process scan is held to is the NEARER of -TimeoutSec and the caller's sampled end, as an ABSOLUTE bound on this call's clock: a bound is not made
     # stale by a suspension, so the scan's own dispatch guard refuses a scan that would run past the caller's end. A NaN end is no budget. No clock: unchanged.)
     $scanBudgetMs = $TimeoutSec * 1000.0
-    if ($null -ne $Clock) { $scanBudgetMs = [Math]::Min($scanBudgetMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0); if ([double]::IsNaN($scanBudgetMs)) { $scanBudgetMs = 0.0 } }
+    if ($null -ne $Clock) { $scanBudgetMs = [Math]::Min([double]$scanBudgetMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0); if ([double]::IsNaN($scanBudgetMs)) { $scanBudgetMs = 0.0 } }
     if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
         $script:VenueBaseline = $null
         try { if ($null -eq $Clock) { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } else { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs $scanBudgetMs -Clock $callMs } } catch { $script:VenueBaseline = $null }
@@ -2706,7 +2706,7 @@ function Invoke-VenueBoundedProcess {
     if ($earlyRecord) {
         # (r11: with a caller's -Clock the bound the lead is taken from is the NEARER of -TimeoutSec and the caller's sampled end, so a short sampled end is never waited past on a long -TimeoutSec)
         $leadBoundMs = $TimeoutSec * 1000.0 - 2000.0
-        if ($null -ne $Clock) { $leadBoundMs = [Math]::Min($leadBoundMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0 - 2000.0) }
+        if ($null -ne $Clock) { $leadBoundMs = [Math]::Min([double]$leadBoundMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0 - 2000.0) }
         $leadWaitMs = $leadBoundMs - $censusClock.Elapsed.TotalMilliseconds
         if ($leadWaitMs -ge 1.0) { $exitedEarly = Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs $leadBoundMs }
         # R2-RESIDUE r1 (sol A3 on 96cbe079): the record is a scan like the others: it starts only when its 1 s CIM timeout (and 100 ms of slack) still fits what is left of the allowance, read at the
