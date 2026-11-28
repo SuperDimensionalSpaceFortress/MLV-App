@@ -4526,7 +4526,20 @@ def _deny_read(path: Path) -> str:
     return user
 
 
-def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=NO_FILE) -> subprocess.CompletedProcess:
+def _open_with_delete_access(path: Path):
+    # What heavy-slot's own atomic replace of demoted.json holds while it moves a new copy over the old one: a handle with DELETE access (and
+    # full sharing). A reader that does not share DELETE gets a sharing violation, and a replace that meets such a reader gives up (r4 adversary A1').
+    import ctypes
+    from ctypes import wintypes
+    create = ctypes.windll.kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    handle = create(str(path), 0x00010000, 0x7, None, 3, 0x80, None)   # DELETE; share read|write|delete; OPEN_EXISTING; FILE_ATTRIBUTE_NORMAL
+    assert handle not in (None, wintypes.HANDLE(-1).value), ctypes.GetLastError()
+    return handle
+
+
+def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=NO_FILE, hold_delete_handle: bool = False) -> subprocess.CompletedProcess:
     # The demotion record the guard reads is a scratch one under the box (the seam $script:HeavySlotDemotedFile), never the machine's:
     # a str is the file's exact text, a Path is a path that is no file (a directory), NO_FILE leaves the state dir without the file,
     # NO_STATE_DIR points at a file under a dir that does not exist. Default: the state dir with no demotion recorded.
@@ -4543,6 +4556,7 @@ def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=N
         target.write_bytes(b'{"mlv:venue-stage":"2026-11-27T01:00:00Z"}')
     seam = "$script:HeavySlotDemotedFile = '" + str(target).replace("'", "''") + "'\n"
     user = _deny_read(target) if demoted is ACL_DENIED else None
+    held = _open_with_delete_access(target) if hold_delete_handle else None
     try:
         return _library_driver(
             box,
@@ -4552,6 +4566,9 @@ def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=N
             extra={**CLASS_LANE_ENV, **(extra or {})},
         )
     finally:
+        if held is not None:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(held)
         if user is not None:
             subprocess.run(["icacls", str(target.parent), "/remove:d", user], capture_output=True, check=False)
             subprocess.run(["icacls", str(target), "/remove:d", user], capture_output=True, check=False)
@@ -4665,6 +4682,19 @@ def test_a_state_the_guard_cannot_read_reads_unknown_never_false(box, seeded) ->
     assert box["marker"].exists()
     assert _demotion_of(done) == ("unknown", [])
     assert "heavy-slot: demotion of key mlv:venue-stage unknown (" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("seeded, expected", [
+    ('{"mlv:venue-stage":"2026-11-27T01:00:00Z"}', "true"),
+    ('{"mlv:hub":"2026-11-27T01:00:00Z"}', "false"),
+])
+def test_the_demotion_record_is_read_sharing_delete_so_heavy_slots_replace_is_never_blocked(box, seeded, expected) -> None:
+    # r4 adversary A1': [IO.File]::ReadAllText opens with FileShare.Read, so while the guard held the record a venue unit's atomic replace of it
+    # (a DELETE-access handle) hit a sharing violation, gave up, and the demotion was never written. The read shares DELETE (as
+    # Read-BuildGuardText does): with such a handle held, the record still reads, and the read is not an "unknown".
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded, hold_delete_handle=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _demotion_of(done)[0] == expected, done.stdout + done.stderr
 
 
 def _json_demotion_oracle(text: str) -> str:

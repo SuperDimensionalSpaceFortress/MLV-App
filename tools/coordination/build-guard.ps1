@@ -724,7 +724,9 @@ function Get-HeavySlotDemotion([string]$Key) {
         # (UnauthorizedAccess, IO, a path that is a directory) falls to the outer catch and is 'unknown'.
         $text = $null
         $absent = $false
-        try { $text = [IO.File]::ReadAllText($file.Full) }
+        # The read shares DELETE (Read-BuildGuardText): heavy-slot replaces demoted.json by an atomic move, and a reader that did not share DELETE
+        # made that replace give up, so the demotion was never written (r4 adversary A1').
+        try { $text = Read-BuildGuardText $file.Full }
         catch [System.IO.FileNotFoundException] { $absent = $true }
         catch [System.IO.DirectoryNotFoundException] { $absent = $true }
         if ($absent) {
