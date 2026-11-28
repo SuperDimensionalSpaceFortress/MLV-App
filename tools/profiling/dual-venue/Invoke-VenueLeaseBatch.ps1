@@ -205,7 +205,7 @@ param(
     # item 11 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1): the start-heat ceiling for UNPACED CPU legs only (spec generatorArgs.unpaced = true on backend cpu). Such a leg waits, inside
     # -ThermalWaitCapSec, until the before-leg reading is at or below this mean and has at most this many throttled rows of its window; past the cap it runs TAGGED (class
     # THERMAL_WARM_UNMET, uncounted), never as a quiet leg. The defaults are VenueThermalGate.psm1's (test_venue_thermal_gate.py holds them equal). -ThermalWaitCapSec 0 turns this off too.
-    [ValidateRange(0, 120)][double]$UnpacedCpuStartMaxMeanC = 66.0,
+    [ValidateRange(0.0, 120.0)][double]$UnpacedCpuStartMaxMeanC = 66.0,
     [ValidateRange(0, 60)][int]$UnpacedCpuStartMaxThrottledRows = 0,
     [string]$Purpose = '',
     [string]$SheetCopyDir = '',
