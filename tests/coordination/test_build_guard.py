@@ -4510,7 +4510,7 @@ class TestLocalLaunchersRouteThroughTheGuard:
 CLASS_LANE_ENV = {"MLV_LANE_RUN_DIR": "lane-CARD-HS-1-r2-20261027T1420Z"}
 CLASS_LINE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS label=(\S+) class=(\S+) eta=(\S+) demoted=(?:true|false|unknown|na) utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
 DEMOTED_STATE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS .* demoted=(true|false|unknown|na) utc=")
-DEMOTED_LINE = re.compile(r"^BUILD_HEAVY_SLOT_DEMOTED key=(\S+) label=(\S+) class=(\S+) orders-as=shared utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+DEMOTED_LINE = re.compile(r"^BUILD_HEAVY_SLOT_DEMOTED key=(\S+) label=(\S+) class=(\S+) record=names-key utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
 NO_FILE = object()      # the state dir exists, heavy-slot has never demoted anything (no demoted.json yet)
 NO_STATE_DIR = object()  # not even heavy-slot's state dir exists
 

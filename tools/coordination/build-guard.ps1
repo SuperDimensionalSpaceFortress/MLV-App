@@ -99,7 +99,10 @@
 #     heavy-slot's demoted.json read-only before the launch (r2, Grok G1) and prints
 #     BUILD_HEAVY_SLOT_CLASS label=<heavy label> class=<class> eta=<n>m demoted=<true|false|unknown|na> utc=<o> on stdout after it starts
 #     heavy-slot, for both classes (na: a shared ticket, which no demotion reorders; unknown: state unreadable or absent, never false),
-#     and, when demoted=true, BUILD_HEAVY_SLOT_DEMOTED key=mlv:venue-stage label=<heavy label> class=<class> orders-as=shared utc=<o>.
+#     and, when demoted=true, BUILD_HEAVY_SLOT_DEMOTED key=mlv:venue-stage label=<heavy label> class=<class> record=names-key utc=<o>.
+#     demoted=true reports what the RECORD holds, not heavy-slot's effective order: heavy-slot ignores demoted.json while its own state
+#     dir is not writable (it disables its state after a failed write probe, and the guard never writes there to find out), so the
+#     ledger admit line (class, waitedMs) stays the proof of the order the ticket really got (r3 adversary A1).
 #   - A heavy-slot call inside a build action does not pass through (the holder is a child of this guard,
 #     not an ancestor of the action), so it would wait for its own guard: do not nest one there.
 #   - heavy-slot's output goes to a log file beside the lock, never a pipe, so it can never block while it
@@ -1312,11 +1315,12 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         if ($heldDropped) { Write-BuildGuardLog $heldDropped }
         # The class actually asked of heavy-slot, named once per guarded call (both classes): the first staged build after the change
         # is read from this line and from the ledger's admit line (class exclusive-short, waitedMs).
-        # demoted= is the state of the label's demotion key read before the launch: true (the ticket orders as shared), false, unknown
+        # demoted= is the state of the label's demotion key in the RECORD, read before the launch: true (the record names the key; heavy-slot
+        # orders the ticket as shared while its state dir is writable, so the ledger admit line stays the proof), false, unknown
         # (state unreadable or absent: never read as false), or na for a shared ticket, which a demotion never reorders.
         Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_CLASS label={0} class={1} eta={2} demoted={3} utc={4}' -f $lease.Label, $classArg, $etaArg, $demotion.State, [DateTime]::UtcNow.ToString('o'))
         if ($demotion.State -ceq 'true') {
-            Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_DEMOTED key={0} label={1} class={2} orders-as=shared utc={3}' -f $demotion.Key, $lease.Label, $classArg, [DateTime]::UtcNow.ToString('o'))
+            Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_DEMOTED key={0} label={1} class={2} record=names-key utc={3}' -f $demotion.Key, $lease.Label, $classArg, [DateTime]::UtcNow.ToString('o'))
         } elseif ($demotion.State -ceq 'unknown') {
             Write-BuildGuardLog ('heavy-slot: demotion of key {0} unknown ({1}); read as unknown, not as false' -f $demotion.Key, $demotion.Why)
         }
