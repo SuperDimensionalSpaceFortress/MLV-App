@@ -3025,6 +3025,21 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # skip the leg: it is admitted TAGGED (class THERMAL_WARM_UNMET, uncounted), never as a quiet leg. A hot reading, or a busy probe, still skips exactly as before.
                 $startDec = $null
                 if ($null -ne $startVerdict -and $gs.step -cne 'WAIT') { $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step $gs.step -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec) }
+                # adversary-4467a420.json A1: the tagged admission is a CAP hit, never earlier. The gate turns WAIT into SKIP as soon as no further re-probe can END inside the cap (Get-VenueThermalProbeBudget;
+                # a slow probe can do that with most of the cap unspent). Such a leg is admitted tagged only after the REST of the cap has been waited out here (no probe: none fits), bounded by the agent's
+                # idle allowance and the lease room; when the rest cannot be waited out, the leg is not admitted: it is skipped and re-queued exactly as before (never run on a wait that ended early).
+                if ($null -ne $startDec -and $startDec.decision -cin @('CAP_HIT_WARM', 'CAP_HIT_UNKNOWN') -and [int]$gs.waitSec -lt $ThermalWaitCapSec) {
+                    $capLeft = [int]($ThermalWaitCapSec - [int]$gs.waitSec)
+                    $roomNow = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
+                    if ($capLeft -le [long](Get-IdleAllowanceSec) -and ($roomNow - $capLeft - $legBudget) -ge 1) {
+                        L "START_HEAT_CAP_WAIT leg=$($leg.name) batch=$batchNo verdict=$startVerdict waitSec=$($gs.waitSec) capSec=$ThermalWaitCapSec capLeftSec=$capLeft (no further re-probe fits inside the cap: the rest of it is waited out, then the leg runs tagged)"
+                        Start-Sleep -Seconds $capLeft
+                        $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = [int]$ThermalWaitCapSec; remainingSec = 0 }
+                        $th.waitSec = $gs.waitSec
+                        $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step 'SKIP' -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec)
+                    }
+                    else { $startDec = $null }
+                }
                 if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec -and $startDec.admit)) {
                     $th.skips++; $requeue = ($th.skips -le $ThermalRequeueMax); $th.firstHotUtc = $null; $th.slowProbeSec = 0
                     $skipFirstHeat = $th.firstHeat; $skipFirstHeatText = $th.firstHeatText; $th.firstHeat = $null; $th.firstHeatText = $null

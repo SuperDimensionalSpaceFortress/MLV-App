@@ -336,6 +336,29 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         finally:
             self.omit_backend = False
 
+    def test_adversary_pass2_a1_a_tagged_admission_comes_only_after_the_whole_cap_has_been_waited(self) -> None:
+        # adversary-4467a420.json A1: a slow re-probe made the gate's budget refuse any further probe with most of the cap unspent (WAIT turned into SKIP early), and the new decision
+        # admitted the leg tagged at that moment. Cap 10 s, every probe about 5-8 s: the budget is spent at waitSec ~6, so the rest of the cap is waited out before the tagged launch.
+        for env, verdict in ((dict(FAKE_HEAT="0", FAKE_MEAN="75.4"), "warm"), (dict(FAKE_HEAT="NA"), "unknown")):
+            with self.subTest(verdict=verdict):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "10", "-ThermalPollSec", "2", FAKE_PROBE_SLEEP="4", **env)
+                _b, row = self.one_row(r)
+                self.assertEqual((row["startHeatGate"], row["startHeatVerdict"], row["class"], row["counted"]), ("CAP_HIT_" + verdict.upper(), verdict, "THERMAL_WARM_UNMET", False), row)
+                self.assertGreaterEqual(row["startHeatWaitSec"], 10, f"never admitted before the cap has been waited: {row}")
+                self.assertGreaterEqual(row["thermalWaitSec"], 10, row)
+                self.assertIn("START_HEAT_CAP_WAIT", self.log(), "the budget was spent early here: the rest of the cap is waited out and logged (else this test proves nothing)")
+
+    def test_adversary_pass2_a1_a_rest_of_the_cap_that_cannot_be_waited_out_skips_the_leg_as_before(self) -> None:
+        # the rest of the cap (about 10 s here) is more than the agent's idle allowance (5 s): the lease must not idle out under a sleep, so the leg is NOT admitted early; it is skipped hot-style
+        r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "30", "-ThermalPollSec", "1", "-ProbeIdleMarginSec", "295", "-ThermalRequeueMax", "0", FAKE_PROBE_SLEEP="15", FAKE_HEAT="0", FAKE_MEAN="75.4")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [row] = b["legs"]
+        self.assertEqual((row["status"], row["counted"]), ("THERMAL_HOT_SKIPPED", False), row)
+        self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "never launched on a wait that ended early")
+        self.assertNotIn("START_HEAT_CAP_WAIT", self.log())
+
     def test_adversary_a2_a_negative_mean_in_the_runner_waits_and_is_tagged_never_counted_quiet(self) -> None:
         r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "3", FAKE_HEAT="0", FAKE_MEAN="-1.0")
         _b, row = self.one_row(r)
