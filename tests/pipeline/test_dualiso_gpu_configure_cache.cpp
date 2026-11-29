@@ -1126,6 +1126,12 @@ bool hasToken(const std::string & text, const char * needle)
             continue;
         }
         if (prev == '.') continue;
+        // r4 F1 (adversary pass 7 A1 on 2480101d): an identifier glued to a literal's closing quote is that literal's
+        // ud-suffix (`""key` with `operator "" key` returning a decoy), one pp-token with it, never the pin's own token.
+        // The squeeze drops whitespace after a quote, so a SPACED `"x" key.x=` reads the same; no statement can start
+        // there either (a literal then an identifier is a syntax error), so both fail closed. A directive's line end is
+        // kept, so `#include "a.h"` then the pin on the next line still matches.
+        if (prev == '"' || prev == '\'') continue;
         if (prev == '>' && at >= 2 && text[at - 2] == '-') continue;
         if (prev == ':' && at >= 2 && text[at - 2] == ':') continue;
         return true;
@@ -1287,6 +1293,93 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     // whitespace ends the literal's token, so a SPACED R" is a real raw string and holds the pin (not code)
     ASSERT_TRUE(!hasToken(squeezeText("(void)\"x\" R\"tag(x\"; key.lutGeneration = source.lut_generation; )tag\";\n", true),
                           pin));
+    // r4 F2 (adversary pass 7 A1 on 2480101d), the input verbatim: a user-defined literal operator named after the pin
+    // identifier makes `""key` a literal whose ud-suffix is `key`, so the assignment writes the decoy, not the real key
+    const std::string udDecoy = "struct GuardDecoy { uint64_t lutGeneration = 0; };\n"
+                                "GuardDecoy &operator \"\" key(const char *, std::size_t) { static GuardDecoy decoy; "
+                                "return decoy; }\n";
+    ASSERT_TRUE(!hasToken(squeezeText(udDecoy + "\"\"key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText(udDecoy + "\"\"key.lutGeneration = source.lut_generation;\n", false), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("\"x\"key.lutGeneration = source.lut_generation;\n", false), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("'x'key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("R\"d(x)d\"key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("u8\"x\"destination.lutGeneration = source.lut_generation;\n", true), destinationPin));
+    ASSERT_TRUE(!hasToken(squeezeText("\"x\"destination->lut_generation = source.lutGeneration;\n", true),
+                          "destination->lut_generation=source.lutGeneration;"));
+    // GREEN controls: the same decoy text, then the real assignment as its own statement; a directive's literal
+    ASSERT_TRUE(hasToken(squeezeText(udDecoy + "(void)\"\"key; key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("#include \"a.h\"\nkey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("(void)\"x\";key.lutGeneration = source.lut_generation;\n", false), pin));
+}
+
+// r4 F2 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every literal kind x every separator between the literal and the
+// pin's identifier x every pin. The oracle is the generator's structure: the pin starts a statement exactly when the
+// separator ends the literal's statement (a `;`, or a directive's line end). Glued, it is the literal's ud-suffix; spaced
+// or split by a comment or a plain line end, a literal then an identifier starts no statement.
+TEST(DualIsoGpuConfigureCache, APinGluedToALiteralIsItsUdSuffixNotItsOwnTokenInGeneratedInputs)
+{
+    const char * literals[] = {
+        "\"x\"", "\"\"", "L\"x\"", "u\"x\"", "U\"x\"", "u8\"x\"", "'x'", "L'x'", "u8'x'", "R\"(x)\"", "u8R\"d(x)d\"",
+        "LR\"(x)\"", "\"a\\\"b\"", "\"x\"_sv",
+    };
+    struct Separator
+    {
+        const char * text;
+        bool pinLive;
+    };
+    const Separator separators[] = {
+        { "", false },     { " ", false },    { "\t", false },   { "/**/", false },  { "/* c */", false },
+        { "\n", false },   { "\r\n", false }, { ";", true },     { "; ", true },     { ";\n", true },
+        { ";/**/", true },
+    };
+    struct Pin
+    {
+        const char * identifier;
+        const char * rest;
+        const char * needle;
+    };
+    const Pin pins[] = {
+        { "key", ".lutGeneration = source.lut_generation;", "key.lutGeneration=source.lut_generation;" },
+        { "destination", ".lutGeneration = source.lut_generation;", "destination.lutGeneration=source.lut_generation;" },
+        { "destination", "->lut_generation = source.lutGeneration;", "destination->lut_generation=source.lutGeneration;" },
+    };
+    size_t cases = 0;
+    size_t mismatches = 0;
+    for (const char * literal : literals)
+    {
+        for (const Separator & sep : separators)
+        {
+            for (const Pin & p : pins)
+            {
+                for (const bool literalsAsEmpty : { true, false })
+                {
+                    const std::string input = std::string("(void)") + literal + sep.text + p.identifier + p.rest + "\n";
+                    const bool actual = hasToken(squeezeText(input, literalsAsEmpty), p.needle);
+                    ++cases;
+                    if (actual != sep.pinLive)
+                    {
+                        ++mismatches;
+                        std::printf("[dualiso-configure-cache] glued pin mismatch: literal=%s sep=%u pin=%s view=%d "
+                                    "expected=%d actual=%d\n",
+                                    literal, unsigned(&sep - separators), p.needle, int(literalsAsEmpty), int(sep.pinLive),
+                                    int(actual));
+                    }
+                }
+            }
+        }
+        // a directive's line end ends its statement: `#include <literal>` then the pin on the next line is live
+        const std::string directive = std::string("#include ") + literal + "\nkey.lutGeneration = source.lut_generation;\n";
+        ++cases;
+        if (!hasToken(squeezeText(directive, true), "key.lutGeneration=source.lut_generation;"))
+        {
+            ++mismatches;
+            std::printf("[dualiso-configure-cache] glued pin mismatch: directive literal=%s expected=1 actual=0\n", literal);
+        }
+    }
+    std::printf("[dualiso-configure-cache] glued pin property: cases=%llu mismatches=%llu\n",
+                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
+    ASSERT_EQ(size_t(0), mismatches);
+    ASSERT_EQ(size_t(14 * 11 * 3 * 2 + 14), cases);
 }
 
 // r3 F1 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every literal kind x every ud-suffix (none, each raw-string
