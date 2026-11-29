@@ -118,6 +118,8 @@
 # polled or retried: `GATE_CUTOFF ...`, exit 3; after a measured busy probe, that reading's verdict), even when the queue then reads empty (r11, adversary-d38e2ab8.json A1).
 # It is asked once more when such a probe answers: an answer that arrives past the cutoff (um-run stalled after the last check) is not published (`GATE_CUTOFF ...
 # phase=after-probe`, the same ends; r12, adversary-7fdbd64d.json A2).
+# -HardCutoffUtc (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6, adversary-bc0614c0.json A1) is the same three asks with NO first-probe exemption: a caller whose run deadline can pass between its
+# own admission and this script's start gives it, and nothing is written, submitted or published past it (`GATE_CUTOFF ...`, exit 3), the first probe of a clear gate included.
 # The first probe of a gate that is CLEAR at its first read is the caller's own dispatch and is submitted (adversary-7fdbd64d.json A1: a zero wait keeps one reading). The venue chain passes its
 # -ProbeAdmissionWaitSec here, and sizes the claim ticket's probe-phase staleAfterSec from that same value, so the bound the ticket assumes is the bound the probe honours.
 # A read error on the agent share is retried -ReadAttempts times in all, backing off -ReadBackoffSec * attempt, inside the same deadline, before it is
@@ -155,6 +157,10 @@ param(
     # r9b (adversary-74e14dda.json A1): the same end as a Stopwatch timestamp ([Diagnostics.Stopwatch]::GetTimestamp(), QueryPerformanceCounter: ONE counter for every process
     # on this host), so neither a step of the wall clock nor this script's startup can move it. Only a caller on THIS host may pass it. 0 (the default): not given.
     [Parameter(ParameterSetName = 'Live')][ValidateRange(0, [long]::MaxValue)][long]$WaitUntilTs = 0,
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6 (adversary-bc0614c0.json A1): an ABSOLUTE cutoff (UTC, ISO 8601) with NO first-probe exemption. -WaitUntilUtc/-WaitUntilTs leave the caller's
+    # own first dispatch alone (a gate clear at its first read submits it); a caller whose run deadline can pass between its admission and this script's start (a thermal re-probe:
+    # -DeadlineUtc) gives it here too, and no probe is written, submitted or published past it, the first probe included (GATE_CUTOFF, exit 3). Unset: nothing changes. Unreadable: refused (exit 2).
+    [Parameter(ParameterSetName = 'Live')][string]$HardCutoffUtc = '',
     [Parameter(ParameterSetName = 'Live')][int]$MaxGateSec = 2400,
     [Parameter(ParameterSetName = 'Live')][int]$GatePollSec = 30,
     [Parameter(ParameterSetName = 'Live')][int]$ReadAttempts = 3,
@@ -314,7 +320,18 @@ $waitCutoff = $null
 if ($WaitUntilUtc) { $waitCutoff = $wu }
 if ($WaitUntilTs -gt 0 -and ($null -eq $waitCutoff -or $wts -lt $waitCutoff)) { $waitCutoff = $wts }
 $script:GateWaited = $false   # set by Wait-QueueGate / Read-GateCounts before any sleep
-function Test-WaitCutoffRefusesProbe { $null -ne $waitCutoff -and ($null -ne $last -or $script:GateWaited) -and (Get-WaitNowUtc) -ge $waitCutoff }
+# r6 (adversary-bc0614c0.json A1): -HardCutoffUtc, read in the same frame as -WaitUntilUtc ($t0 plus the monotonic time since $t0Ts) and also an end of every wait below.
+$hardCutoff = $null
+if ($HardCutoffUtc) {
+    $hco = [DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParseExact($HardCutoffUtc, $wuFormats, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$hco)) {
+        Write-Output "USAGE -HardCutoffUtc '$HardCutoffUtc' is not an ISO 8601 instant"; exit 2
+    }
+    $hardCutoff = $hco.UtcDateTime
+    if ($hardCutoff -lt $deadline) { $deadline = $hardCutoff }
+    if ($hardCutoff -lt $gateEnd) { $gateEnd = $hardCutoff }
+}
+function Test-WaitCutoffRefusesProbe { (($null -ne $hardCutoff) -and (Get-WaitNowUtc) -ge $hardCutoff) -or ($null -ne $waitCutoff -and ($null -ne $last -or $script:GateWaited) -and (Get-WaitNowUtc) -ge $waitCutoff) }
 
 # Both directory counts, retried on a read error. Results go to $script:GateQueued / $script:GateRunning ($null = still unreadable after the last attempt):
 # like GateState they are not the function's output, because its GATE_READ_RETRY lines are written to the pipeline.

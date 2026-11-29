@@ -1968,7 +1968,13 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # r9b (adversary-74e14dda.json A1): and the same end on the MONOTONIC counter the child shares with this process (it runs on this host): a suspend after this point and a
     # step of the wall clock during it moved the -WaitUntilUtc instant and the child's own -MaxWaitSec, but they cannot move this one.
     $qArgs += @('-WaitUntilTs', [string]($dispatchTs + [long]($wait * [double][Diagnostics.Stopwatch]::Frequency)))
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6 (adversary-bc0614c0.json A1): the admission above read -DeadlineUtc once, and the argument building, the stopwatch reads and the
+    # descheduling between it and the process start are not bounded by it (a 2 s stall let a re-probe start after the deadline, and Wait-VenueQuiet's first-probe exemption then submitted
+    # a remote job). So the deadline is read AGAIN here, on its own clock reading, the last statement before the process start (as the cap's check reads its own clock), and the same
+    # instant goes to the child as -HardCutoffUtc, which has no first-probe exemption. Under a whole second left nothing starts: the typed skip, on the reading already taken.
+    if ($null -ne $ThermalState) { $qArgs += @('-HardCutoffUtc', $deadline.ToString('o')) }
     $startTs = [Diagnostics.Stopwatch]::GetTimestamp()   # r4 pass 2 (adversary A1): the probe's dispatch, the latest instant provably before its agent jobs (the idle anchor)
+    if ($null -ne $ThermalState -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)

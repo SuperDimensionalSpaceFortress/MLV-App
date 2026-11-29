@@ -795,6 +795,36 @@ exit $LASTEXITCODE
                 self.assertNotIn("GATE_CUTOFF", text)
                 self.assertIn("No agent heartbeat", text, "um-run must have been called for the probe (the scratch share has no agent)")
 
+    def test_adversary_bc0614c0_a1_a_hard_cutoff_refuses_even_the_first_probe_of_a_clear_gate(self) -> None:
+        # adversary-bc0614c0.json A1: -WaitUntilUtc / -WaitUntilTs leave the caller's own first dispatch alone (a gate CLEAR at its first read submits it, however late), so a thermal re-probe
+        # whose run deadline passed between the runner's admission and this script's start was still submitted. -HardCutoffUtc has no such exemption: past it nothing is written or
+        # submitted, GATE_CUTOFF, exit 3. A hard cutoff still ahead changes nothing (the first measurement is taken); a value that is not an instant is refused (exit 2), never ignored.
+        past = utc_iso(datetime.now(timezone.utc) - timedelta(seconds=1))
+        ahead = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=300))
+        for name, extra, refused in (("hard-past", ["-HardCutoffUtc", past], True), ("hard-past-with-wait-past", ["-WaitUntilUtc", past, "-HardCutoffUtc", past], True),
+                                     ("hard-ahead", ["-HardCutoffUtc", ahead], False), ("wait-past-only", ["-WaitUntilUtc", past], False)):
+            with self.subTest(cutoff=name):
+                share = self.case / f"empty-share-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-hard-{name}"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share),
+                        "-AllowShareOverride", "-MaxWaitSec", "60", "-MaxGateSec", "240", "-GatePollSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                text, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+                self.assertFalse(hung, text)
+                written = sorted(q.name for q in work.glob("venue-quiet-probe-*.job.ps1")) if work.exists() else []
+                if refused:
+                    self.assertEqual(written, [], f"a probe job was written past the hard cutoff: {text}")
+                    self.assertEqual(sorted(q.name for q in (share / "inbox").iterdir()), [], text)
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write", text)
+                else:
+                    self.assertEqual(len(written), 1, f"the first measurement was refused with no hard cutoff in the past: {text}")
+                    self.assertNotIn("GATE_CUTOFF", text)
+        bad = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-hard-bad"), "-AgentShare", str(self.case / "empty-share-hard-ahead"),
+                              "-AllowShareOverride", "-HardCutoffUtc", "11/14/2026"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertIn("USAGE -HardCutoffUtc", bad.stdout)
+
     def test_r11_adv_d38e2ab8_a1_every_probe_submission_is_behind_the_cutoff_check(self) -> None:
         # the class (A1's siblings :1602, :1605, :1608): the cutoff is asked right after the gate's CLEAR (before the job file is written) and again as the last statement before
         # um-run is called, so a stalled job-file write (a UNC -WorkDir) cannot carry a submission past it; a busy probe already measured ends on its own reading (break), none

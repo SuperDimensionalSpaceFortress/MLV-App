@@ -458,6 +458,40 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         [b] = self.batches()
         self.assertEqual([row["status"] for row in b["legs"]], ["THERMAL_HOT_SKIPPED"], b["legs"])
 
+    def test_adversary_bc0614c0_a1_a_clock_that_passes_the_deadline_between_admission_and_launch_dispatches_no_reprobe(self) -> None:
+        # adversary-bc0614c0.json A1 (a TOCTOU): the admission read -DeadlineUtc once, and a stall between it and the process start (here: 2 s) let the re-probe start after the deadline;
+        # Wait-VenueQuiet's first-probe exemption then submitted a remote job with the lease held. The seam moves the deadline, once, to 1.5 s ahead JUST BEFORE the admission reads it (so the
+        # admission sees a whole second left and admits), then sleeps 2 s right after the admission and before the launch. No re-probe may follow the THERMAL_WAIT line, the typed skip is
+        # made on the reading already taken, and the batch ends before any further QUIET line. (On bc0614c0 the QUIET line follows.)
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner("$dlLeftSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)",
+                                "if (-not $script:r6Armed -and -not $script:r6Done) { $script:r6Armed = $true; $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500) }; $dlLeftSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)")
+        self._patch_tree_runner("$qArgs[$qArgs.IndexOf('-MaxWaitSec') + 1] = [string]$wait",
+                                "if ($script:r6Armed -and -not $script:r6Done) { $script:r6Done = $true; Start-Sleep -Seconds 2 }; $qArgs[$qArgs.IndexOf('-MaxWaitSec') + 1] = [string]$wait")
+        self.run_batch([self.unpaced], "-ThermalWaitCapSec", "120", "-ThermalPollSec", "1", "-ThermalRequeueMax", "0", FAKE_HEAT="0", FAKE_MEAN="75.4")
+        lines = self.log().splitlines()
+        at = [n for n, l in enumerate(lines) if " THERMAL_WAIT leg=" in l]
+        self.assertTrue(at, "the wait was entered (else this test proves nothing)")
+        after = [l for l in lines[at[0] + 1:] if " QUIET leg=" in l]
+        self.assertEqual(after, [], "a re-probe was launched after the deadline had passed between its admission and its launch")
+        [b] = self.batches()
+        self.assertEqual([row["status"] for row in b["legs"]], ["THERMAL_HOT_SKIPPED"], b["legs"])
+
+    def test_adversary_bc0614c0_a1_the_launch_rereads_the_deadline_last_and_the_child_gets_the_same_instant_as_a_hard_cutoff(self) -> None:
+        # the class: the deadline is read once at the admission and every later statement trusted it. The launch asks again, as the last statement before the process start, and the child is
+        # given the instant (-HardCutoffUtc, no first-probe exemption) for the stalls the runner cannot see (the child's own startup, the queue gate, the job write).
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = src[src.index("function Invoke-QuietProbe"):src.index("function Get-OpenDispatchRefusal")]
+        start = fn.index("$captured = @(& $pwshExe @qArgs")
+        before = fn[:start].rstrip().splitlines()
+        self.assertIn("expiredBeforeDispatch", before[-1], "the deadline re-read is the last statement before the process start")
+        self.assertIn("$deadline - [DateTime]::UtcNow", before[-1])
+        self.assertLess(fn.index("'-HardCutoffUtc'"), start)
+        self.assertLess(fn.index("'-WaitUntilTs'"), fn.index("'-HardCutoffUtc'"), "every argument is placed before the re-read")
+        quiet = (tvtg.DV / "Wait-VenueQuiet.ps1").read_text(encoding="utf-8")
+        self.assertEqual(quiet.count("if (Test-WaitCutoffRefusesProbe) {"), 3,"all three probe asks (before-write, before-submit, after-probe) go through the one predicate")
+        self.assertIn("(($null -ne $hardCutoff) -and (Get-WaitNowUtc) -ge $hardCutoff) -or", quiet, "the hard cutoff is asked before, and without, the first-probe exemption")
+
     def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
         # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log
         # kept the wait read BEFORE the stall. The elapsed wait is stored before any of those checks, so every branch below it carries it.
