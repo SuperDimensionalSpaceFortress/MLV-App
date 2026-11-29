@@ -3740,6 +3740,146 @@
       "lines": [
         50
       ]
+    },
+    {
+      "path": "platform/qt/BatchCpuScheduler.cpp",
+      "anchor": "if ( m_lastSpawnMs >= 0 && nowMs - m_lastSpawnMs < spawnCooldownMs ) return false ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Scheduler timing gate (spawn cooldown / heat-cap recovery): a sentinel check (-1 = never) plus an elapsed-vs-setting comparison that decides whether to start a job; a scheduling decision, never proof a stage ran.",
+      "lines": [
+        57
+      ]
+    },
+    {
+      "path": "platform/qt/BatchCpuScheduler.cpp",
+      "anchor": "if ( m_thermalCap > 0 && m_lastThrottleMs >= 0 && nowMs - m_lastThrottleMs >= recoverMs )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Scheduler timing gate (spawn cooldown / heat-cap recovery): a sentinel check (-1 = never) plus an elapsed-vs-setting comparison that decides whether to start a job; a scheduling decision, never proof a stage ran.",
+      "lines": [
+        118
+      ]
+    },
+    {
+      "path": "platform/qt/BatchManager.cpp",
+      "anchor": "if ( m_runStartedMs == 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Batch queue bookkeeping: 0 / <=0 marks an unset run start, an unstamped event or a watchdog turned off in settings; a sentinel or config check, never proof a stage ran.",
+      "lines": [
+        222
+      ]
+    },
+    {
+      "path": "platform/qt/BatchManager.cpp",
+      "anchor": "if ( e . atMs == 0 ) e . atMs = QDateTime :: currentMSecsSinceEpoch ( ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Batch queue bookkeeping: 0 / <=0 marks an unset run start, an unstamped event or a watchdog turned off in settings; a sentinel or config check, never proof a stage ran.",
+      "lines": [
+        489
+      ]
+    },
+    {
+      "path": "platform/qt/BatchManager.cpp",
+      "anchor": "if ( m_watchdogMs <= 0 ) return ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Batch queue bookkeeping: 0 / <=0 marks an unset run start, an unstamped event or a watchdog turned off in settings; a sentinel or config check, never proof a stage ran.",
+      "lines": [
+        495
+      ]
+    },
+    {
+      "path": "platform/qt/BatchManager.cpp",
+      "anchor": "if ( m_runStartedMs == 0 ) return ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Batch queue bookkeeping: 0 / <=0 marks an unset run start, an unstamped event or a watchdog turned off in settings; a sentinel or config check, never proof a stage ran.",
+      "lines": [
+        514
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRetryPolicy.cpp",
+      "anchor": "if ( intervalMs <= 0 ) return false ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Watchdog: a disabled interval (<=0) or a job with no progress stamp yet (<0) never fires; a sentinel/config guard, never proof a stage ran.",
+      "lines": [
+        121
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRetryPolicy.cpp",
+      "anchor": "if ( lastProgressMs < 0 ) return false ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Watchdog: a disabled interval (<=0) or a job with no progress stamp yet (<0) never fires; a sentinel/config guard, never proof a stage ran.",
+      "lines": [
+        122
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRetryPolicy.cpp",
+      "anchor": "const qint64 silent = lastProgressMs < 0 ? 0 : qMax ( qint64 ( 0 ) , nowMs - lastProgressMs ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Watchdog: a disabled interval (<=0) or a job with no progress stamp yet (<0) never fires; a sentinel/config guard, never proof a stage ran.",
+      "lines": [
+        128
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRunReport.cpp",
+      "anchor": "if ( elapsedSeconds >= 0.0 ) o . insert ( QStringLiteral ( \"elapsed\" ) , elapsedSeconds ) ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "Run report: clamps an unset (-1) elapsed to 0 for display, guards the fps division, or omits an unset field from the JSON; formatting only, never proof a stage ran.",
+      "lines": [
+        89
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRunReport.cpp",
+      "anchor": "c . elapsedSeconds = e . elapsedSeconds < 0.0 ? 0.0 : e . elapsedSeconds ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "Run report: clamps an unset (-1) elapsed to 0 for display, guards the fps division, or omits an unset field from the JSON; formatting only, never proof a stage ran.",
+      "lines": [
+        209
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRunReport.cpp",
+      "anchor": "if ( c . elapsedSeconds > 0.0 )",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "Run report: clamps an unset (-1) elapsed to 0 for display, guards the fps division, or omits an unset field from the JSON; formatting only, never proof a stage ran.",
+      "lines": [
+        210
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRunReport.cpp",
+      "anchor": "r . averageFps = fpsSeconds > 0.0 ? fpsFrames / fpsSeconds : 0.0 ;",
+      "class": "division_guard",
+      "clock": "other",
+      "justification": "Run report average fps: guards fpsFrames / fpsSeconds against a zero denominator; never proof a stage ran.",
+      "lines": [
+        266
+      ]
+    },
+    {
+      "path": "platform/qt/BatchRunReport.cpp",
+      "anchor": "const qint64 total = seconds < 0.0 ? 0 : static_cast < qint64 > ( seconds ) ;",
+      "class": "display_or_format",
+      "clock": "other",
+      "justification": "Run report: clamps an unset (-1) elapsed to 0 for display, guards the fps division, or omits an unset field from the JSON; formatting only, never proof a stage ran.",
+      "lines": [
+        274
+      ]
     }
   ]
 }

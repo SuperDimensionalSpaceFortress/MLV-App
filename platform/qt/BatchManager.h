@@ -20,13 +20,21 @@
  * byte (GpuExportProof). Only a passing proof for this exact build, CUDA backend, GPU and driver unlocks
  * it; a job that asked for the GPU while no valid proof exists runs on the CPU and says so. */
 
+#include "BatchCpuSampler.h"
+#include "BatchCpuScheduler.h"
+#include "BatchFileRouter.h"
 #include "BatchJobStore.h"
+#include "BatchReviewRules.h"
+#include "BatchRunReport.h"
 #include "BatchWorkerPool.h"
 #include "GpuExportProof.h"
 
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QString>
+#include <QTimer>
 
 class BatchManager : public QObject
 {
@@ -64,7 +72,25 @@ public:
     void clearFinished();
 
     bool queueRunning() const { return m_queueRunning; }
+
+    /* Parallel jobs (IN-APP-BATCH-ORCHESTRATOR-PARITY-1): how many run at once follows CPU load and heat
+     * (BatchCpuScheduler). Settings batchQueue/maxWorkers and batchQueue/cpuTargetPercent. */
+    const BatchCpuScheduler &scheduler() const { return m_scheduler; }
+    void setMaxWorkers( int n );
+    void setCpuTargetPercent( int percent );
+    double lastCpuPercent() const { return m_lastCpu; }
+    double lastPerformancePercent() const { return m_lastPerformance; }
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
+
+    /* Orchestrator parity: a failed job is retried (batchQueue/maxRetries, default 1) on retryable exit codes
+     * and resumes from the frames on disk; a child silent for batchQueue/watchdogMinutes (default 10) is
+     * stopped and retried; raw black/white levels outside the expected range flag a clip for review; when the
+     * queue runs dry a run report (JSON, CSV, Markdown, events) goes into the queue store reports folder. */
+    int maxRetries() const { return m_maxRetries; }
+    void setMaxRetries( int n );
+    QString lastReportPath() const { return m_lastReportPath; }
+    /* What the start-up repair of interrupted source moves did; empty when nothing was unfinished. */
+    QString routeRepairSummary() const { return m_routeRepairSummary; }
 
     /* GPU export gate. */
     QString gpuProofPath() const;
@@ -89,6 +115,8 @@ signals:
     void jobLog( const QString &id, const QString &line );
     void gpuProofChanged();              /* a verification started, finished or was cancelled */
     void gpuProofStatus( const QString &text );
+    void resourcesChanged();             /* a CPU sample: utilization, performance, heat cap */
+    void runReportWritten( const QString &markdownPath );
 
 private slots:
     void onJobEvent( const QString &id, const QJsonObject &event );
@@ -108,8 +136,15 @@ private:
     };
 
     void schedule();
+    void onResourceTick();
+    bool runsOnGpu( const QueuedJob &job );
     bool launch( QueuedJob *job );
     void persist();
+    void recordEvent( const BatchRunEvent &event );
+    void routeSources( QueuedJob *q, BatchRouteOutcome outcome );
+    QString moveJournalDirectory() const;
+    void checkWatchdogs();
+    void writeRunReport();
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record );
@@ -122,6 +157,24 @@ private:
     GpuExportIdentity m_identity;
     bool m_identityKnown = false;
     ProofRun m_proofRun;
+    BatchCpuScheduler m_scheduler;
+    BatchCpuSampler m_sampler;
+    QTimer m_resourceTimer;
+    QElapsedTimer m_clock;
+    double m_lastCpu = -1.0;
+    double m_lastPerformance = -1.0;
+    QSet<QString> m_gpuRunning;
+    int m_maxRetries = 1;
+    qint64 m_watchdogMs = 10LL * 60LL * 1000LL;
+    QHash<QString, int> m_attempts;
+    QHash<QString, qint64> m_lastActivityMs;
+    QSet<QString> m_watchdogHit;
+    QHash<QString, BatchFingerprintTracker> m_fingerprints;
+    QHash<QString, QStringList> m_reviewReasons;
+    QList<BatchRunEvent> m_timeline;
+    qint64 m_runStartedMs = 0;
+    QString m_lastReportPath;
+    QString m_routeRepairSummary;
 };
 
 #endif // BATCHMANAGER_H

@@ -1260,6 +1260,36 @@ never takes the window down.
   while no valid proof exists runs on the CPU, and its row says why.
   The proof covers the clips it was run on, so verify with the kind of
   footage you export.
+- **Parallel jobs** and **CPU target**: several jobs run at once. Two
+  start straight away. Another starts only while CPU use stays more
+  than 10 points below the target (90 % by default). A running job is
+  never stopped to make room. Exports run at below-normal priority, so
+  the computer stays responsive even near 100 %. If the CPU clock
+  drops well below its peak under load (heat throttling), the queue
+  runs one job fewer. It gives that job back after two quiet minutes.
+  The line beside the controls shows the CPU use and speed, and says
+  when heat is limiting the queue. Only one GPU job runs at a time.
+- **Start queue checks first**: the destination is writable, clips and
+  receipts exist, any LUT or dark frame a receipt uses is there, no
+  two outputs share a name, and the drive has room for CinemaDNG output
+  (estimated at 1.2× the clip size, keeping 10 GB free). A problem
+  that would fail the export stops the start; a warning asks first.
+- **Retries**: a job that crashes, fails with a retryable error, or
+  writes nothing for 10 minutes is restarted by itself (once by
+  default). A CinemaDNG job picks up from the frames already written.
+  Setup failures, such as bad settings or a missing DLL, are not
+  retried and pause the queue.
+- **Review**: a clip whose raw black or white level is far from the
+  expected value still exports, and its row says "needs review".
+- **Run report**: when the queue finishes, a report (Markdown, CSV,
+  JSON and an event log) is saved in `batch-queue/reports/`. **Open last
+  report** opens it.
+- **Watch folder**: tick it and choose a folder. A clip copied there is
+  queued with the current preset and destination once its files stop
+  growing. **Move finished clips** (off by default) moves each clip
+  from the watch folder into its `Processed`, `Review` or `Failed`
+  subfolder. Moves never overwrite a file. A move cut short by a crash
+  is finished or undone the next time the panel opens.
 
 ### CLI flags
 

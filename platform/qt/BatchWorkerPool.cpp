@@ -65,9 +65,12 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool 
     process->setWorkingDirectory( QFileInfo( m_program ).absolutePath() );
     process->setProcessEnvironment( childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport ) );
 #ifdef Q_OS_WIN
-    /* MLV-LANE-CONSOLE-HIDDEN-1 doctrine: a spawned child never opens a window of its own. */
+    /* MLV-LANE-CONSOLE-HIDDEN-1 doctrine: a spawned child never opens a window of its own.
+     * IN-APP-BATCH-ORCHESTRATOR-PARITY-1: and it runs below normal priority, so the queue can use every core
+     * while the window (and anything else the user does) still comes first. */
     process->setCreateProcessArgumentsModifier( []( QProcess::CreateProcessArguments *args ) {
         args->flags |= 0x08000000; /* CREATE_NO_WINDOW */
+        args->flags |= 0x00004000; /* BELOW_NORMAL_PRIORITY_CLASS */
     } );
 #endif
 

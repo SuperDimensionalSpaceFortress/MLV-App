@@ -1,6 +1,8 @@
 #include "BatchManager.h"
 
 #include "AutomationSettings.h"
+#include "BatchRetryPolicy.h"
+#include "BatchWatchFolder.h"
 #include "../../src/batch/BatchRenderedVideoPlan.h"
 
 #include <QCoreApplication>
@@ -9,6 +11,7 @@
 #include <QFile>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QThread>
 
 namespace {
@@ -24,7 +27,20 @@ bool isRenderedFormat( const QString &format )
 BatchManager::BatchManager( const QString &storeDirectory, QObject *parent )
     : QObject( parent )
     , m_store( storeDirectory )
+    , m_scheduler( QThread::idealThreadCount() )
 {
+    {
+        auto settings = automation_settings::openAppSettings();
+        m_scheduler.maxWorkers = qMax( 1, settings->value( QStringLiteral("batchQueue/maxWorkers"), m_scheduler.maxWorkers ).toInt() );
+        m_scheduler.targetPercent = qBound( 20, settings->value( QStringLiteral("batchQueue/cpuTargetPercent"), m_scheduler.targetPercent ).toInt(), 100 );
+        m_maxRetries = qBound( 0, settings->value( QStringLiteral("batchQueue/maxRetries"), m_maxRetries ).toInt(), 10 );
+        /* 0 turns the watchdog off. */
+        m_watchdogMs = qMax( 0, settings->value( QStringLiteral("batchQueue/watchdogMinutes"), 10 ).toInt() ) * 60LL * 1000LL;
+    }
+    m_pool.setMaxConcurrent( m_scheduler.effectiveMax() ); /* the scheduler decides; the pool only caps */
+    m_clock.start();
+    m_resourceTimer.setInterval( 5000 ); /* the orchestrator's sampling tick */
+    connect( &m_resourceTimer, &QTimer::timeout, this, &BatchManager::onResourceTick );
     connect( &m_pool, &BatchWorkerPool::jobEvent, this, &BatchManager::onJobEvent );
     connect( &m_pool, &BatchWorkerPool::jobFinished, this, &BatchManager::onJobFinished );
     connect( &m_pool, &BatchWorkerPool::jobLog, this, [this]( const QString &id, const QString &line ) {
@@ -53,6 +69,8 @@ void BatchManager::setRenderedJobsAllowed( bool allowed )
 bool BatchManager::loadQueue( QString *error )
 {
     const bool ok = m_store.load( error );
+    if( QDir( moveJournalDirectory() ).exists() )
+        m_routeRepairSummary = BatchFileRouter( moveJournalDirectory() ).repairOnStart().summary;
     emit queueChanged();
     return ok;
 }
@@ -156,6 +174,7 @@ void BatchManager::retryJob( const QString &id )
 {
     QueuedJob *q = m_store.find( id );
     if( !q || !( q->state == QueuedJobState::Failed || q->state == QueuedJobState::Cancelled ) ) return;
+    m_attempts.remove( id ); /* a manual retry gets the automatic retries again */
     BatchJobStore::resetRun( q );
     q->state = QueuedJobState::Queued;
     persist();
@@ -163,9 +182,56 @@ void BatchManager::retryJob( const QString &id )
     schedule();
 }
 
+void BatchManager::setMaxWorkers( int n )
+{
+    m_scheduler.maxWorkers = qMax( 1, n );
+    m_pool.setMaxConcurrent( m_scheduler.effectiveMax() );
+    automation_settings::openAppSettings()->setValue( QStringLiteral("batchQueue/maxWorkers"), m_scheduler.maxWorkers );
+    schedule();
+}
+
+void BatchManager::setCpuTargetPercent( int percent )
+{
+    m_scheduler.targetPercent = qBound( 20, percent, 100 );
+    automation_settings::openAppSettings()->setValue( QStringLiteral("batchQueue/cpuTargetPercent"), m_scheduler.targetPercent );
+    schedule();
+}
+
+void BatchManager::setMaxRetries( int n )
+{
+    m_maxRetries = qBound( 0, n, 10 );
+    automation_settings::openAppSettings()->setValue( QStringLiteral("batchQueue/maxRetries"), m_maxRetries );
+}
+
+void BatchManager::onResourceTick()
+{
+    checkWatchdogs();
+    m_lastCpu = m_sampler.utilization();
+    m_lastPerformance = m_sampler.performance();
+    m_scheduler.recordSample( m_lastCpu );
+    m_scheduler.recordPerformance( m_lastPerformance, m_lastCpu, m_pool.runningCount(), m_clock.elapsed() );
+    emit resourcesChanged();
+    schedule();
+    if( !m_queueRunning && m_pool.runningCount() == 0 ) m_resourceTimer.stop();
+}
+
 void BatchManager::startQueue()
 {
     m_queueRunning = true;
+    m_scheduler.reset();
+    if( m_runStartedMs == 0 )
+    {
+        m_runStartedMs = QDateTime::currentMSecsSinceEpoch();
+        m_timeline.clear();
+        BatchRunEvent started;
+        started.type = QStringLiteral("session_started");
+        recordEvent( started );
+    }
+    if( !m_resourceTimer.isActive() )
+    {
+        m_sampler.utilization(); /* prime the first delta */
+        m_resourceTimer.start();
+    }
     emit queueChanged();
     schedule();
 }
@@ -198,12 +264,19 @@ void BatchManager::clearFinished()
 void BatchManager::schedule()
 {
     if( !m_queueRunning || m_proofRun.active ) return;
-    while( m_pool.hasFreeSlot() )
+    for( ;; )
     {
+        int queued = 0;
+        for( const QueuedJob &q : m_store.jobs() )
+            if( q.state == QueuedJobState::Queued ) ++queued;
+        if( !m_pool.hasFreeSlot() || !m_scheduler.shouldSpawn( m_pool.runningCount(), queued, m_clock.elapsed() ) ) break;
         const QString id = m_store.nextQueued();
         if( id.isEmpty() ) break;
         QueuedJob *q = m_store.find( id );
+        /* One GPU export at a time: two would share one card's memory. The next GPU job waits its turn. */
+        if( runsOnGpu( *q ) && !m_gpuRunning.isEmpty() ) break;
         if( !launch( q ) ) continue; /* launch marked it Failed; try the next one */
+        m_scheduler.recordSpawn( m_clock.elapsed() );
     }
     bool anyActive = false;
     for( const QueuedJob &q : m_store.jobs() )
@@ -211,8 +284,14 @@ void BatchManager::schedule()
     if( !anyActive && m_pool.runningCount() == 0 )
     {
         m_queueRunning = false; /* the queue ran dry */
+        writeRunReport();
         emit queueChanged();
     }
+}
+
+bool BatchManager::runsOnGpu( const QueuedJob &job )
+{
+    return job.gpuExport && gpuExportAllowed();
 }
 
 bool BatchManager::launch( QueuedJob *job )
@@ -223,9 +302,11 @@ bool BatchManager::launch( QueuedJob *job )
     QString why;
     const bool gpu = job->gpuExport && gpuExportAllowed( &why );
     if( job->gpuExport && !gpu ) job->message = tr( "GPU export is not verified (%1); running on the CPU" ).arg( why );
+    if( gpu ) m_gpuRunning.insert( job->job.id );
     if( !m_store.writeJobFile( *job, &error )
      || !m_pool.start( job->job.id, m_store.jobFilePath( job->job.id ), gpu, &error ) )
     {
+        m_gpuRunning.remove( job->job.id );
         job->state = QueuedJobState::Failed;
         job->message = error;
         persist();
@@ -233,8 +314,18 @@ bool BatchManager::launch( QueuedJob *job )
         return false;
     }
     job->state = QueuedJobState::Running;
+    const QString id = job->job.id;
+    m_lastActivityMs.insert( id, m_clock.elapsed() );
+    m_fingerprints[id].clear();
+    m_reviewReasons.remove( id );
+    BatchRunEvent started;
+    started.type = QStringLiteral("job_started");
+    started.jobId = id;
+    started.attempt = m_attempts.value( id );
+    recordEvent( started );
+    if( !m_resourceTimer.isActive() ) m_resourceTimer.start(); /* the watchdog rides the sampling tick */
     persist();
-    emit jobChanged( job->job.id );
+    emit jobChanged( id );
     return true;
 }
 
@@ -252,6 +343,25 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
     }
     QueuedJob *q = m_store.find( id );
     if( !q ) return;
+    m_lastActivityMs.insert( id, m_clock.elapsed() ); /* any output counts as activity, as in the orchestrator */
+    BatchFingerprintTracker &tracker = m_fingerprints[id];
+    tracker.observe( event );
+    BatchRunEvent runEvent;
+    if( BatchRunEvent::fromChildEvent( id, QDateTime::currentMSecsSinceEpoch(), event, &runEvent ) ) recordEvent( runEvent );
+    if( event.value( QStringLiteral("event") ).toString() == QLatin1String("done") )
+    {
+        const BatchReviewResult review = BatchReviewRules::evaluate( tracker.fingerprints( tracker.currentClip() ) );
+        for( const QString &reason : review.reasons )
+        {
+            m_reviewReasons[id] << QStringLiteral("%1: %2").arg( tracker.currentClip(), reason );
+            BatchRunEvent flagged;
+            flagged.type = QStringLiteral("review_flagged");
+            flagged.jobId = id;
+            flagged.clip = tracker.currentClip();
+            flagged.message = reason;
+            recordEvent( flagged );
+        }
+    }
     if( BatchJobStore::applyEvent( q, event ) ) emit jobChanged( id );
 }
 
@@ -263,31 +373,161 @@ void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped 
         return;
     }
     const StopIntent intent = m_stopIntent.take( id );
+    m_gpuRunning.remove( id );
+    m_scheduler.notifyWorkerExited();
+    const bool watchdog = m_watchdogHit.remove( id );
+    m_lastActivityMs.remove( id );
     QueuedJob *q = m_store.find( id );
     if( q )
     {
         q->exitCode = exitCode;
         q->fps = 0.0;
         q->etaMs = -1;
-        if( stopped && intent == StopIntent::Pause ) q->state = QueuedJobState::Paused;
-        else if( stopped ) q->state = QueuedJobState::Cancelled;
-        else if( exitCode == 0 )
+        const QString childError = q->message.isEmpty() ? m_lastLog.value( id ) : q->message;
+        const BatchRetryDecision decision = BatchRetryPolicy::decide( exitCode, m_attempts.value( id ),
+                                                                      stopped && !watchdog, watchdog,
+                                                                      m_maxRetries, childError );
+        const QStringList review = m_reviewReasons.value( id );
+        switch( decision.outcome )
         {
+        case BatchExitOutcome::Stopped:
+            q->state = intent == StopIntent::Pause ? QueuedJobState::Paused : QueuedJobState::Cancelled;
+            break;
+        case BatchExitOutcome::Done:
+        case BatchExitOutcome::Partial:
             q->state = QueuedJobState::Done;
             q->framesTotal = qMax( q->framesTotal, q->framesDone );
             q->framesDone = q->framesTotal;
             q->message.clear();
-        }
-        else
+            if( decision.needsReview ) q->message = decision.reason;
+            if( !review.isEmpty() )
+                q->message = ( q->message.isEmpty() ? QString() : q->message + QStringLiteral("; ") )
+                             + tr( "needs review: %1" ).arg( review.join( QStringLiteral("; ") ) );
+            m_attempts.remove( id );
+            break;
+        case BatchExitOutcome::Retry:
         {
-            q->state = QueuedJobState::Failed;
-            const QString reason = q->message.isEmpty() ? m_lastLog.value( id ) : q->message;
-            q->message = exitCode < 0 ? tr( "crashed: %1" ).arg( reason ) : tr( "exit %1: %2" ).arg( exitCode ).arg( reason );
+            m_attempts.insert( id, decision.attempt );
+            const bool resume = !isRenderedFormat( q->job.exportFormat ) && BatchResumeDetector::jobHasPartialExport( q->job );
+            BatchJobStore::resetRun( q );
+            q->job.resume = resume;
+            QString error;
+            m_store.writeJobFile( *q, &error );
+            q->state = QueuedJobState::Queued;
+            q->message = tr( "retry %1 of %2: %3" ).arg( decision.attempt ).arg( decision.maxRetries ).arg( decision.reason );
+            BatchRunEvent retry;
+            retry.type = QStringLiteral("retry_scheduled");
+            retry.jobId = id;
+            retry.exitCode = exitCode;
+            retry.attempt = decision.attempt;
+            retry.message = decision.reason;
+            recordEvent( retry );
+            break;
         }
+        case BatchExitOutcome::Final:
+            q->state = QueuedJobState::Failed;
+            q->message = exitCode < 0 ? tr( "crashed: %1" ).arg( childError ) : decision.reason;
+            m_attempts.remove( id );
+            /* Setup failures (bad arguments, missing DLLs) fail every job the same way: start no more. */
+            if( decision.pausesQueue ) m_queueRunning = false;
+            break;
+        }
+        if( decision.outcome == BatchExitOutcome::Done || decision.outcome == BatchExitOutcome::Partial )
+            routeSources( q, ( decision.needsReview || !review.isEmpty() ) ? BatchRouteOutcome::Review : BatchRouteOutcome::Processed );
+        else if( decision.outcome == BatchExitOutcome::Final )
+            routeSources( q, BatchRouteOutcome::Failed );
+        BatchRunEvent finished;
+        finished.type = QStringLiteral("job_finished");
+        finished.jobId = id;
+        finished.exitCode = exitCode;
+        finished.message = q->message;
+        recordEvent( finished );
         persist();
         emit jobChanged( id );
+        if( decision.pausesQueue ) emit queueChanged();
     }
     schedule();
+}
+
+/* Outcome routing (the orchestrator's Processed / Review / Failed folders), off unless
+ * batchQueue/routeSources is on. Only clips sitting directly in the watch folder move, into its Processed,
+ * Review or Failed subfolder, through the journaled router: a move never overwrites, and one interrupted by a
+ * crash is finished or rolled back at the next start (loadQueue). */
+void BatchManager::routeSources( QueuedJob *q, BatchRouteOutcome outcome )
+{
+    auto settings = automation_settings::openAppSettings();
+    if( !settings->value( QStringLiteral("batchQueue/routeSources"), false ).toBool() ) return;
+    const QString watch = settings->value( QStringLiteral("batchQueue/watchFolder") ).toString();
+    if( watch.isEmpty() ) return;
+    const QDir root( watch );
+    BatchRouteRoots roots;
+    roots.processed = root.filePath( QStringLiteral("Processed") );
+    roots.review = root.filePath( QStringLiteral("Review") );
+    roots.failed = root.filePath( QStringLiteral("Failed") );
+    BatchFileRouter router( moveJournalDirectory() );
+    QStringList notes;
+    for( const BatchJobClip &clip : q->job.clips )
+    {
+        if( QFileInfo( clip.path ).absoluteDir() != QDir( root.absolutePath() ) ) continue;
+        BatchClipFileSet set = BatchWatchRules::buildClipFileSet( clip.path );
+        const BatchRouteResult result = router.route( set, outcome, roots, q->job.id );
+        if( !result.ok() ) notes << result.summary;
+    }
+    if( !notes.isEmpty() )
+        q->message = ( q->message.isEmpty() ? QString() : q->message + QStringLiteral("; ") )
+                     + tr( "source not moved: %1" ).arg( notes.join( QStringLiteral("; ") ) );
+}
+
+QString BatchManager::moveJournalDirectory() const
+{
+    return QDir( m_store.directory() ).filePath( QStringLiteral("move-journals") );
+}
+
+void BatchManager::recordEvent( const BatchRunEvent &event )
+{
+    BatchRunEvent e = event;
+    if( e.atMs == 0 ) e.atMs = QDateTime::currentMSecsSinceEpoch();
+    m_timeline.append( e );
+}
+
+void BatchManager::checkWatchdogs()
+{
+    if( m_watchdogMs <= 0 ) return; /* watchdog turned off in settings */
+    const qint64 now = m_clock.elapsed();
+    for( const QueuedJob &q : m_store.jobs() )
+    {
+        const QString &id = q.job.id;
+        if( q.state != QueuedJobState::Running || m_watchdogHit.contains( id ) || !m_lastActivityMs.contains( id ) ) continue;
+        if( !BatchWatchdog::shouldFire( m_lastActivityMs.value( id ), now, m_watchdogMs ) ) continue;
+        m_watchdogHit.insert( id );
+        BatchRunEvent fired;
+        fired.type = QStringLiteral("watchdog_fired");
+        fired.jobId = id;
+        fired.message = BatchWatchdog::reason( m_lastActivityMs.value( id ), now );
+        recordEvent( fired );
+        m_pool.stop( id ); /* onJobFinished retries it */
+    }
+}
+
+void BatchManager::writeRunReport()
+{
+    if( m_runStartedMs == 0 ) return;
+    const qint64 completed = QDateTime::currentMSecsSinceEpoch();
+    BatchRunEvent done;
+    done.type = QStringLiteral("session_completed");
+    done.atMs = completed;
+    recordEvent( done );
+    const BatchRunReport report = batch_run_report::build( m_store.jobs(), m_timeline, m_runStartedMs, completed,
+                                                           QSysInfo::machineHostName() );
+    BatchRunReportPaths paths;
+    QString error;
+    if( batch_run_report::write( report, QDir( m_store.directory() ).filePath( QStringLiteral("reports") ), &paths, &error ) )
+    {
+        m_lastReportPath = paths.markdown;
+        emit runReportWritten( paths.markdown );
+    }
+    m_runStartedMs = 0;
+    m_timeline.clear();
 }
 
 void BatchManager::persist()

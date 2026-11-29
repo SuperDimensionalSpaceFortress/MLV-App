@@ -16,6 +16,7 @@
 #include <QStringList>
 
 class BatchManager;
+class BatchWatchFolder;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -23,6 +24,7 @@ class QLineEdit;
 class QMimeData;
 class QProgressBar;
 class QPushButton;
+class QSpinBox;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -56,7 +58,9 @@ private slots:
     void browseDestination();
     void saveChoices();
     void updateGpuGate();
+    void updateResources();
     void verifyGpuExport();
+    void startQueueChecked();
 
 private:
     struct Preset
@@ -93,6 +97,10 @@ private:
     QCheckBox *m_gpu;
     QPushButton *m_verifyGpu;
     QLabel *m_gpuStatus;
+    QSpinBox *m_maxWorkers;
+    QSpinBox *m_cpuTarget;
+    QLabel *m_resources;
+    BatchWatchFolder *m_watch;
     QHash<QString, QTreeWidgetItem *> m_rows;
 };
 
