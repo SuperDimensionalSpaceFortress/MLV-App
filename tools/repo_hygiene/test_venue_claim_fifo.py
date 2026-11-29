@@ -1351,6 +1351,57 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                     self.assertLess(ended, cutoff + timedelta(seconds=6), f"the refusal's gate-log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
                 self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
 
+    # r10 pass 2 (adversary-fbf2a25e.json A1): not only the refusal lines: EVERY gate-log append (the gate's first GATE line, PROBE, raw, attr, ...) was synchronous, so one that
+    # blocked (a network log) held the caller past the hard cutoff before any refusal could run. The seam stalls THE APPEND ITSELF for a matching line: inside the appender when the
+    # script has one, else around Write-Gate's Add-Content (the 'before' shape).
+    APPEND_STALL = ("if ($env:WVQ_APPEND_STALL_PATTERN -and $text -match $env:WVQ_APPEND_STALL_PATTERN) { $ms = ([DateTimeOffset]::Parse($env:WVQ_STALL_UNTIL, "
+                    "[Globalization.CultureInfo]::InvariantCulture).UtcDateTime - [DateTime]::UtcNow).TotalMilliseconds; if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) } }; ")
+    APPENDER_ANCHOR = "$script:GateLogAppender = { param($path, $text) "
+
+    def append_stall_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if self.APPENDER_ANCHOR in text:
+            self.assertEqual(text.count(self.APPENDER_ANCHOR), 1)
+            text = text.replace(self.APPENDER_ANCHOR, self.APPENDER_ANCHOR + self.APPEND_STALL)
+        else:
+            self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1)
+            text = text.replace(self.LOCK_AFTER_ANCHOR, "    if ($GateLog) { $text = $Line; " + self.APPEND_STALL + "$Line | Add-Content -LiteralPath $GateLog }\n")
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, text)
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        return quiet, root
+
+    def test_r10_adv_fbf2a25e_a1_no_gate_log_append_holds_the_caller_past_the_hard_cutoff(self) -> None:
+        # first-gate-line: A1's own input (an empty queue, the gate's first GATE append blocks from the start until 30 s past a cutoff 3 s out). probe-line: a sibling (:1797), the
+        # probe answered at once well before a cutoff 20 s out, then its PROBE append blocks past it. Each must return within 6 s of the cutoff, exit 3, no verdict published.
+        cases = (("first-gate-line", 3, r"^GATE quiet-probe ", 0, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write"),
+                 ("probe-line", 20, r"^PROBE ", 1, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-verdict"))
+        for name, cutoff_sec, pattern, want_calls, want_line in cases:
+            with self.subTest(case=name):
+                share = self.case / f"share-fbf2a25e-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                quiet, root = self.append_stall_tree(f"fbf2a25e-{name}", [{"samples": [1, 1, 1]}])
+                work = self.case / f"quiet-work-fbf2a25e-{name}"
+                work.mkdir()
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+                env = {**os.environ, "WVQ_APPEND_STALL_PATTERN": pattern, "WVQ_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()}
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                text, hung = self.run_reaped(p, 120)
+                ended = datetime.now(timezone.utc)
+                self.assertFalse(hung, text)
+                self.assertEqual(len(self.umrun_call_starts(root)), want_calls, text)
+                self.assertLess(ended, cutoff + timedelta(seconds=6), f"a gate-log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+                self.assertEqual(p.returncode, 3, text)
+                self.assertRegex(text, want_line, text)
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
     def test_r10_adv_656e2caf_a1_sibling_an_unreadable_share_keeps_exit_4_whatever_its_gate_log_does(self) -> None:
         # the typed exit-4 refusal (GATE_UNREADABLE then DECISION UNKNOWN): the log is taken with FileShare.None right before the GATE_UNREADABLE append, with no cutoff (the
         # best-effort append: the line is printed, its append fails, and so does DECISION UNKNOWN's) and with a hard cutoff 30 s out (stdout only: no append is tried). At

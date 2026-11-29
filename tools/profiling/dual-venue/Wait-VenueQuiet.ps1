@@ -264,7 +264,29 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
 function Write-Gate([string]$Line) {
     Write-Output $Line
+    if ($GateLog -and $null -ne $hardCutoff) { Add-GateLogLineByHardCutoff $Line; return }
     if ($GateLog) { $Line | Add-Content -LiteralPath $GateLog }
+}
+# r10 pass 2 (adversary-fbf2a25e.json A1): with a hard cutoff EVERY gate-log append (the gate's first GATE line, PROBE, raw, attr, ident, tele, the verdict lines), not only a refusal,
+# could block (a network log) and hold the caller past -HardCutoffUtc/-HardCutoffTs before any cutoff ask ran. So with one the append runs on its own runspace (the
+# $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
+# append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
+# that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
+$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
+$script:GateLogPs = $null
+$script:GateLogGivenUp = $false
+function Add-GateLogLineByHardCutoff([string]$Line) {
+    if ($script:GateLogGivenUp) { return }
+    try {
+        if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }
+        $ps = $script:GateLogPs
+        $ps.Commands.Clear(); $ps.Streams.Error.Clear()
+        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)
+        $h = $ps.BeginInvoke()
+        $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
+        if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }
+        try { [void]$ps.EndInvoke($h) } catch { }
+    } catch { try { [Console]::Error.WriteLine("gate log line not written: $($_.Exception.Message)") } catch { } }
 }
 # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): the ONE writer of a refusal line (GATE_BUSY, every GATE_CUTOFF phase), each followed by exit 3 (the code every
 # caller reads as "no probe verdict") or by the break to an earlier reading's verdict. Through Write-Gate, the synchronous -GateLog append (a share) could throw (another process holding
