@@ -246,10 +246,13 @@ foreach ($c in $rivals) { if ($admitCount[$c.Ticket] -gt 1) { Out-Proof 'unknown
 foreach ($c in $rivals) { if ($c.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' } }
 # A3: the physical append order is the admit order; an `at` stamp that disagrees with it (beyond a 1 s race between two writers) is a stepped
 # clock, and nothing is proved from either clock then.
-foreach ($c in $rivals) {
-    $first = $c.Idx -lt $stage.Idx
-    # Any disagreement counts, however small: two writers racing inside the tolerance cannot say who was admitted first.
-    if (($first -and $c.At -gt $stage.At) -or (-not $first -and $c.At -lt $stage.At)) { Out-Proof 'unknown' 4 'contradictory-chronology' }
+# r16 pass 19 A1: EVERY pair of lines the verdict reads (the stage and each rival), not only rival against stage: in append order the `at` stamps
+# must never go back, so two rivals whose stamps contradict their own append order are unknown too.
+# Any disagreement counts, however small: two writers racing inside the tolerance cannot say who was admitted first.
+$latestAt = $null
+foreach ($c in @(@($stage) + $rivals | Sort-Object -Property Idx)) {
+    if ($null -ne $latestAt -and $c.At -lt $latestAt) { Out-Proof 'unknown' 4 'contradictory-chronology' }
+    if ($null -eq $latestAt -or $c.At -gt $latestAt) { $latestAt = $c.At }
 }
 $aheadBy = New-Object System.Collections.Generic.List[string]
 $unordered = New-Object System.Collections.Generic.List[string]

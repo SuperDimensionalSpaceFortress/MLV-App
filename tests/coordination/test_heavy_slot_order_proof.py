@@ -916,6 +916,42 @@ def test_r16_f2_control_a_valid_exclusive_short_line_that_is_not_the_stage_still
     assert _run(tmp_path, [good, R12_S, R12_R], R12_S_ID, receipts=False)[:2] == ("ahead", 0)
 
 
+# ---- r16 pass 19 A1 (adversary 46d9865e, introduced major): chronology is judged over EVERY line the verdict reads, not only rival vs stage ----
+# DEFECT_CLASS: a pairwise check applied to one pair (stage, rival) where the promise covers every pair the verdict reads.
+
+R16_P19_R2 = '{"at":"2026-11-28T12:04:00.0000000Z","event":"admit","ticket":"20261128T115500000Z-300-aabbcc","class":"shared","waitedMs":540000,"settleMs":0}'
+
+
+@needs_pwsh
+def test_r16_pass19_a1_two_rivals_whose_stamps_contradict_their_append_order_are_unknown_never_ahead(tmp_path) -> None:
+    # The adversary's literal input: stage, rival at 12:05, then a second rival appended later but stamped 12:04 (a 60 s reversal between rivals).
+    # Each rival agrees with the stage, so r16's first head printed ahead older_shared_queued=2.
+    _three_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R, R16_P19_R2], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lines", [
+    [R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"').replace('"at":"2026-11-28T12:00:30', '"at":"2026-11-28T12:00:50'),
+     R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"').replace("115000000Z-300", "115500000Z-300").replace('"waitedMs":600000', '"waitedMs":300000'),
+     R12_S, R12_R],
+], ids=["two-rivals-before-the-stage-reversed"])
+def test_r16_pass19_a1_sibling_a_reversal_between_rivals_admitted_before_the_stage_is_unknown(tmp_path, lines) -> None:
+    # Both rivals precede the stage and each agrees with it (12:00:50, then 12:00:30, both before 12:01), but they disagree with each other.
+    _three_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), fields
+
+
+@needs_pwsh
+def test_r16_pass19_a1_control_two_rivals_in_stamp_order_still_read_ahead(tmp_path) -> None:
+    _three_receipts(tmp_path)
+    in_order = R16_P19_R2.replace('"at":"2026-11-28T12:04:00', '"at":"2026-11-28T12:06:00').replace('"waitedMs":540000', '"waitedMs":660000')
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R, in_order], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "2"), fields
+
+
 def _write_empty(tmp_path: Path) -> Path:
     path = tmp_path / "empty.jsonl"
     path.write_text("", encoding="utf-8")
