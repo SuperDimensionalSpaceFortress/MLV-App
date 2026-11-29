@@ -425,7 +425,7 @@ try {
         $diskPath = $diskFile.FullName
         $relative = Get-RelativeArtifactPath -Root $runRootResolved -Path $diskPath
         $segments = @($relative.Split('/'))
-        $isPrivate = @($segments | Select-Object -SkipLast 1 | Where-Object { $_ -cmatch '^\.pkg-[0-9a-f]{32}$' }).Count -gt 0
+        $isPrivate = @($segments | Select-Object -SkipLast 1 | Where-Object { $_ -cmatch '^\.pkg-[0-9a-f]{32}\z' }).Count -gt 0   # r10 (adversary aea99770 A2): \z, never $, which also matches before a final LF (a legal Linux name)
         if ($isPrivate) { continue }
         if ($heldBytes.Contains($relative)) { continue }
         $aliasOf = @($heldPairs | Where-Object { Test-FpsPathAlias $_.Path $diskPath })

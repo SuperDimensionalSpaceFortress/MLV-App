@@ -3543,6 +3543,44 @@ class EnvelopePreemptR1ResidueTests(_Probe):
         self.assertEqual(float(got["NO-DEADLINE"]), 120.0, got)
         self.assertNotIn("Get-Variable -Name deadline", LEASE_BATCH_SCRIPT.read_text(encoding="utf-8"))
 
+    @requires_pwsh
+    def test_r10_adversary_aea99770_a1_a_spec_read_ends_at_the_absolute_deadline_whatever_bound_it_was_given(self) -> None:
+        # R4-DEADLINE-RESIDUE-1 r10 (adversary aea99770 A1, introduced at the arm read :1561): Read-SpecBytesWithin waited Task.Wait(<sampled bound>) only, so once the wall clock passed -DeadlineUtc
+        # (a step after the bound was sampled) the read still waited out the bound and an answer observed after the deadline came back OK. It now also ends at the absolute end (-DeadlineUtc less
+        # the refusal's 2 s reserve, the end Get-SpecReadBoundSec leaves), re-read on every slice, and an answer seen past it is TIMEOUT. Here the given bound (20 s) outlasts the absolute room
+        # (3 s left, so the end is 1 s away), as it does after a forward step, and the share answers in 6 s: TIMEOUT well before 6 s. Control: with room left the read is OK.
+        src = LEASE_BATCH_SCRIPT.read_text(encoding="utf-8")
+        start = src.index("function Read-SpecBytesWithin(")
+        funcs = src[start:src.index("function Get-BytesSha256(", start)] + "\n"   # its C# here-string closes braces at column 0, so the span runs to the next function
+        with tempfile.TemporaryDirectory() as d:
+            spec = Path(d) / "spec.json"
+            spec.write_text("{}", encoding="utf-8")
+            p = str(spec).replace("'", "''")
+            body = funcs + (
+                f"$p = '{p}'\n"
+                "$deadline = [datetime]::UtcNow.AddSeconds(60)\n"
+                "$c = Read-SpecBytesWithin $p 20\n"
+                "$deadline = [datetime]::UtcNow.AddSeconds(3)\n"
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin $p 20 6000; $ms = $sw.ElapsedMilliseconds\n"
+                "Write-Host ('CONTROL=' + $c.state); Write-Host ('STATE=' + $r.state); Write-Host ('MS=' + $ms)\n")
+            got = dict(line.split("=", 1) for line in self.ok(body).split() if "=" in line)
+        self.assertEqual(got.get("CONTROL"), "OK", got)
+        self.assertEqual(got.get("STATE"), "TIMEOUT", f"a spec read answered after the absolute deadline was acted on: {got}")
+        self.assertLess(int(got["MS"]), 4000, f"the read waited past the absolute end: {got}")
+
+    @requires_pwsh
+    def test_r10_adversary_aea99770_a2_the_private_directory_name_is_matched_whole_never_before_a_final_line_feed(self) -> None:
+        # R4-DEADLINE-RESIDUE-1 r10 (adversary aea99770 A2, introduced): the packager's private-directory test was `-cmatch '^\.pkg-[0-9a-f]{32}$'`, and `$` also matches before a FINAL line feed, so
+        # on Linux a run-root directory named '.pkg-<32 hex>' + LF was read as the private one and its evidence was left out of both the ZIP and the manifest. The name is now anchored with \z.
+        src = self.PACKAGER.read_text(encoding="utf-8")
+        m = re.search(r"\$_ -cmatch '(\^\\\.pkg-\[0-9a-f\]\{32\}[^']*)'", src)
+        self.assertIsNotNone(m, "the private-directory test moved: update this case")
+        pattern = m.group(1).replace("'", "''")
+        body = (f"$pat = '{pattern}'; $n = '.pkg-' + ('0123456789abcdef' * 2)\n"
+                "Write-Host ('EXACT=' + ($n -cmatch $pat)); Write-Host ('LF=' + (($n + \"`n\") -cmatch $pat))\n")
+        got = dict(line.split("=", 1) for line in self.ok(body).split() if "=" in line)
+        self.assertEqual((got.get("EXACT"), got.get("LF")), ("True", "False"), got)
+
 
 if __name__ == "__main__":
     unittest.main()

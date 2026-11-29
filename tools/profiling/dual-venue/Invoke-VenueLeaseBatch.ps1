@@ -1655,13 +1655,38 @@ public static class VenueLeaseBatchBoundedRead {
         bytes = t.Result;
         return 0;
     }
+    // R4-DEADLINE-RESIDUE-1 r10 (adversary aea99770 A1): the same read, ALSO ended at an absolute UTC end (endUtcTicks, 0 = none). The wait is sliced (250 ms) and the UTC end re-read on
+    // every wake, so a wall clock stepped past the end after the bound was sampled ends the wait within one slice, and an answer seen after the end is never returned (2 = TIMEOUT).
+    public static int ReadWithinUntil(string path, int delayMs, int timeoutMs, long endUtcTicks, out byte[] bytes, out string error) {
+        bytes = null; error = null;
+        if (timeoutMs <= 0) { return 2; }
+        if (endUtcTicks > 0 && DateTime.UtcNow.Ticks >= endUtcTicks) { return 2; }
+        System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } return System.IO.File.ReadAllBytes(path); });
+        try {
+            while (true) {
+                long left = timeoutMs - sw.ElapsedMilliseconds;
+                if (endUtcTicks > 0) { long utcLeft = (endUtcTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; if (utcLeft < left) { left = utcLeft; } }
+                if (left <= 0) { return 2; }
+                if (t.Wait((int)Math.Min(left, 250L))) { break; }
+            }
+        } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (endUtcTicks > 0 && DateTime.UtcNow.Ticks > endUtcTicks) { return 2; }
+        bytes = t.Result;
+        return 0;
+    }
 }
 '@
     }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($full, $DelayMs, $ms, [ref]$b, [ref]$e)
+    # R4-DEADLINE-RESIDUE-1 r10 (adversary aea99770 A1, introduced at the arm read and every spec/plan read here): the bound was a Task.Wait on a remainder sampled from the wall clock, so a clock
+    # stepped past -DeadlineUtc after the sample still waited the bound out and an answer observed after the deadline came back OK. The read now also ends at -DeadlineUtc less the refusal's 2 s
+    # reserve (the end Get-SpecReadBoundSec leaves). A guard worker has no $script:deadline in its scope: it keeps its own guard budget, unchanged.
+    $endUtcTicks = [long]0
+    if ($script:deadline -is [datetime]) { $endUtcTicks = $script:deadline.ToUniversalTime().AddSeconds(-2.0).Ticks }
+    $rc = [VenueLeaseBatchBoundedRead]::ReadWithinUntil($full, $DelayMs, $ms, $endUtcTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
