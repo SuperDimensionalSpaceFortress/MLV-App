@@ -7068,7 +7068,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                                       ("export budget", ([spec], "-ExportBudgetScript", str(fake)), "EXPORT_BUDGET_PREFLIGHT_TIMEOUT")):
                 with self.subTest(preflight=label, killFails=fails):
                     self._reset_committed_case()
-                    extra = ("-BoundedChildStartDelaySec", "20", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=16)), *(["-BoundedChildKillFails"] if fails else []))
+                    # r18 (sol/fable r17 B1, found by the loaded-host rerun): a confirmed kill needs 5 s or more GRANTED (a grant under 5 s records no tree, so its kill is never confirmed), and the grant is what the 16 s room
+                    # leaves after the batch's own start-up, which a loaded host eats. The confirmed-kill case takes the same 50 s hold / 45 s room as _g10_leg_run; a kill that fails is unconfirmed whatever the grant.
+                    hold, room = ("20", 16) if fails else ("50", 45)
+                    extra = ("-BoundedChildStartDelaySec", hold, "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=room)), *(["-BoundedChildKillFails"] if fails else []))
                     r = self.run_batch(*args[:1], *args[1:], *extra, OMIT_DEFAULTS=self._SKIP if label == "committed-spec" else "", INJECT_PROCESS_LISTING="" if fails else "1")   # r18 (sol/fable r17 B1): the confirmed-kill case injects the process listing; a kill that fails is unconfirmed whatever the census
                     self._assert_g5_refused(label, r, code)
                     self.assertIn("was started", r.stderr)
