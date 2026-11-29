@@ -868,7 +868,9 @@ bool isDirectiveNameAt(const std::string & out, size_t pos)
 
 // literalsAsEmpty: a string or char literal is emitted as its quotes only ("" / ''), so a positive code pin cannot be
 // satisfied by text inside a literal (adversary A3 on fde3d21b). Raw strings are emitted as R"" the same way.
-std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty = false)
+// r8: `refusal` receives the first reason the text cannot be read the way the compiler reads it (see the header-name
+// rule below); squeezeText then refuses the whole text.
+std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty = false, std::string * refusal = nullptr)
 {
     // Translation phase 2. GCC also splices a backslash followed by spaces or tabs before the newline (it warns
     // "backslash and newline separated by space"), so that form is spliced too (adversary A2 on fde3d21b).
@@ -921,30 +923,61 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
             const std::string ident = spliced.substr(i, j - i);
             out += ident;
             i = j;
-            // r6 (r5 adversary pass 10 A1, fable r5 V1/V2): a header-name after `#include` (`include_next`, `import`)
-            // or `__has_include(` is ONE opaque token, as the compiler lexes it, so a quote or comment opener inside
-            // `<x/*y>` or `<a"b>` never opens a comment or a string here.
-            if (ident == "__has_include" || ident == "__has_include_next"
-                || ((ident == "include" || ident == "include_next" || ident == "import")
-                    && isDirectiveNameAt(out, out.size() - ident.size())))
+            // r8 (key3 r7 blocker V3-V5; FAIL CLOSED, replacing the r6 opaque header-name token): the compiler forms a
+            // header-name only in an executed `#include` (`include_next`, `import`) or an evaluated `#if`/`#elif`
+            // `__has_include(`; in a skipped group, an unevaluated #elif or a #define body the same text is ordinary
+            // tokens, where `/*` opens a comment and a quote opens a literal. These guards cannot tell those contexts
+            // apart, so they do not lex a header-name at all. Instead a candidate is REFUSED (the whole text reads RED,
+            // with a typed message) unless both readings agree on it: it closes on its own line, and a `<...>` holds no
+            // comment opener and no quote, and a `"..."` holds no backslash. `__has_include` is refused anywhere but an
+            // `#if`/`#elif` line. A candidate that is not refused is then lexed as ordinary tokens, which reads it the
+            // same as a header-name.
+            if (refusal != nullptr && refusal->empty()
+                && (ident == "__has_include" || ident == "__has_include_next"
+                    || ((ident == "include" || ident == "include_next" || ident == "import")
+                        && isDirectiveNameAt(out, out.size() - ident.size()))))
             {
+                if (ident[0] == '_')
+                {
+                    // the logical line so far, in the lexed view (a comment is one space there)
+                    const size_t nameAt = out.size() - ident.size();
+                    size_t ls = out.find_last_of("\r\n", nameAt == 0 ? 0 : nameAt - 1);
+                    ls = (ls == std::string::npos || nameAt == 0) ? 0 : ls + 1;
+                    size_t p = ls;
+                    const auto blanks = [&]() {
+                        while (p < nameAt && (out[p] == ' ' || out[p] == '\t' || out[p] == '\f' || out[p] == '\v')) ++p;
+                    };
+                    blanks();
+                    bool ifLine = false;
+                    if (p < nameAt && (out[p] == '#' || out.compare(p, 2, "%:") == 0))
+                    {
+                        p += out[p] == '#' ? 1 : 2;
+                        blanks();
+                        for (const char * word : { "if", "elif" })
+                        {
+                            const size_t len = std::strlen(word);
+                            if (out.compare(p, len, word) == 0 && p + len <= nameAt
+                                && (p + len == out.size() || !isIdentChar(out[p + len])))
+                                ifLine = true;
+                        }
+                    }
+                    if (!ifLine) *refusal = ident + " outside an #if/#elif line";
+                }
                 size_t k = i;
                 // r6 iteration 1 (pass 11 A2 on 647f60db): a block comment between the name, the `(` and the
-                // header-name is a space, as the compiler reads it; `__has_include /**/ (<x/*y>)` is still one token
-                std::string between;
+                // header-name is a space
                 const auto skipBlanks = [&]() {
                     for (;;)
                     {
                         if (k < n && (spliced[k] == ' ' || spliced[k] == '\t' || spliced[k] == '\f' || spliced[k] == '\v'))
                         {
-                            between.push_back(spliced[k++]);
+                            ++k;
                             continue;
                         }
                         if (k + 1 < n && spliced[k] == '/' && spliced[k + 1] == '*')
                         {
                             const size_t end = spliced.find("*/", k + 2);
                             if (end == std::string::npos) return;   // unterminated: the comment branch takes it
-                            between.push_back(' ');
                             k = end + 2;
                             continue;
                         }
@@ -955,21 +988,24 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                 bool headerNameNext = true;
                 if (ident[0] == '_')
                 {
-                    if (k < n && spliced[k] == '(') { between.push_back('('); ++k; skipBlanks(); }
+                    if (k < n && spliced[k] == '(') { ++k; skipBlanks(); }
                     else headerNameNext = false;
                 }
-                if (headerNameNext && k < n && (spliced[k] == '<' || spliced[k] == '"'))
+                if (refusal->empty() && headerNameNext && k < n && (spliced[k] == '<' || spliced[k] == '"'))
                 {
                     const char close = spliced[k] == '<' ? '>' : '"';
                     size_t e = k + 1;
                     while (e < n && spliced[e] != close && spliced[e] != '\n' && spliced[e] != '\r') ++e;
                     const bool closed = e < n && spliced[e] == close;
-                    out += between;
-                    if (close == '"' && literalsAsEmpty) out += "\"\"";
-                    else out += spliced.substr(k, (closed ? e + 1 : e) - k);
-                    i = closed ? e + 1 : e;
+                    const std::string body = spliced.substr(k + 1, e - (k + 1));
+                    const bool risky = close == '>'
+                                           ? (body.find("/*") != std::string::npos || body.find("//") != std::string::npos
+                                              || body.find('"') != std::string::npos || body.find('\'') != std::string::npos)
+                                           : body.find('\\') != std::string::npos;
+                    if (!closed) *refusal = "a header-name after " + ident + " is not closed on its line";
+                    else if (risky) *refusal = "a header-name after " + ident + " holds a comment opener, quote or backslash";
                 }
-                continue;
+                continue;   // the candidate, if any, is lexed as ordinary tokens from `i`
             }
             if (i < n && spliced[i] == '"'
                 && (ident == "R" || ident == "LR" || ident == "uR" || ident == "UR" || ident == "u8R"))
@@ -1094,7 +1130,13 @@ std::string squeezeText(const std::string & rawText, bool literalsAsEmpty = fals
     // r6 iteration 2 (pass 12 A1 on 5a80f00e): GCC ignores a NUL byte, so `\` NUL newline is still a splice. Rather
     // than model which bytes GCC drops, a text holding any NUL is refused like a trigraph (the guarded files hold none).
     if (text.find('\0') != std::string::npos) return std::string();
-    const std::string code = spliceAndStripComments(text, literalsAsEmpty);
+    std::string refusal;
+    const std::string code = spliceAndStripComments(text, literalsAsEmpty, &refusal);
+    if (!refusal.empty())
+    {
+        std::printf("[dualiso-configure-cache] wiring text refused: %s\n", refusal.c_str());
+        return std::string();
+    }
     std::string out;
     out.reserve(code.size());
     bool pendingSpace = false;
@@ -1197,7 +1239,8 @@ bool definesAPinIdentifier(const std::string & text, const char * needle)
 // r5 F1 (adversary pass 8 A1 on 6de132a7): a match on a preprocessor directive line is directive text, never the pin's
 // code. The squeeze puts every directive on a squeezed line of its own (a newline before it and after it), so the line
 // holding `at` is a directive exactly when its first character is `#` or the `%:` digraph. That one rule covers a
-// header-name (`#include <..>`, `__has_include(<..>)`; lexed as one token since r6), an unknown `#pragma`, `#error`,
+// header-name (`#include <..>`, `__has_include(<..>)`; one the compiler could read differently is refused since r8),
+// an unknown `#pragma`, `#error`,
 // `#warning` and `#line`. A pin
 // inside a `#define` body is refused too: that fails closed (the guarded files assign the pins in plain code).
 bool onDirectiveLine(const std::string & text, size_t at)
@@ -2373,33 +2416,88 @@ bool dllHarnessPinsHold(const std::string & text)
                     names[a]);
         ok = false;
     }
-    // r6 iteration 2 (pass 12 A2 on 5a80f00e): nor may a buffer be assigned again (`alt = dll_test_alloc...;` after the
-    // check), or have its address taken (`&alt` lets anything write it): the declaration is its only `=` in the code.
-    for (size_t a = 0; a < 3; ++a)
-    {
-        const std::string name(names[a]);
-        size_t assigns = 0;
-        bool addressTaken = false;
-        for (size_t at = code.find(name); at != std::string::npos; at = code.find(name, at + 1))
-        {
-            const size_t after = at + name.size();
-            if ((at > 0 && isIdentChar(code[at - 1])) || (after < code.size() && isIdentChar(code[after]))) continue;
-            if (onDirectiveLine(code, at)) continue;
-            if (after < code.size() && code[after] == '=' && (after + 1 >= code.size() || code[after + 1] != '='))
-                ++assigns;
-            if (at > 0 && code[at - 1] == '&' && (at < 2 || code[at - 2] != '&')) addressTaken = true;
-        }
-        if (assigns == 1 && !addressTaken) continue;
-        std::printf("[dualiso-configure-cache] dll harness pin refused: %s is assigned %llu times or has its address "
-                    "taken\n", names[a], static_cast<unsigned long long>(assigns));
-        ok = false;
-    }
     const std::string run = std::string(pins[0].codeNeedle) + pins[1].codeNeedle + pins[2].codeNeedle + checkNeedle;
     if (!hasCode(code, run.c_str()))
     {
         std::printf("[dualiso-configure-cache] dll harness pin refused: the allocations and the check are not one "
                     "contiguous run\n");
         ok = false;
+    }
+    // r8 (sol r7 pass13-A1; FAIL CLOSED, replacing the r6 iteration 2 assign-once scan, which `(alt) = ...`, `&(back)`,
+    // `uint16_t *&slot = alt_ref` and `alt += n` all passed): an ALLOW-list, not a list of write forms. Outside the
+    // pinned run, every whole-token mention of a buffer in the code must be a direct argument of free, memcmp or
+    // f_run (the only uses dll_test.cpp makes): preceded by `(` or `,`, followed by `,` or `)`, with that innermost
+    // `(` opening a call to one of those three. Anything else -- an assignment through parentheses or the comma
+    // operator, a compound write, `++`, an address (`&`, `bitand`), a reference binding, a shadowing declaration, a
+    // by-reference call such as std::swap -- is RED. A token paste (`##`) anywhere could build a use no name scan sees,
+    // so it is RED too.
+    if (code.find("##") != std::string::npos || code.find("%:%:") != std::string::npos)
+    {
+        std::printf("[dualiso-configure-cache] dll harness pin refused: the harness holds a token paste\n");
+        ok = false;
+    }
+    size_t runAt = std::string::npos;
+    for (size_t at = code.find(run); at != std::string::npos; at = code.find(run, at + 1))
+    {
+        if (!onDirectiveLine(code, at))
+        {
+            runAt = at;
+            break;
+        }
+    }
+    if (runAt != std::string::npos)
+    {
+        const size_t runEnd = runAt + run.size();
+        for (size_t a = 0; a < 3; ++a)
+        {
+            const std::string name(names[a]);
+            for (size_t at = code.find(name); at != std::string::npos; at = code.find(name, at + 1))
+            {
+                const size_t after = at + name.size();
+                if ((at > 0 && isIdentChar(code[at - 1])) || (after < code.size() && isIdentChar(code[after]))) continue;
+                if (at >= runAt && at < runEnd) continue;
+                if (onDirectiveLine(code, at)) continue;
+                bool allowed = false;
+                const char prev = at > 0 ? code[at - 1] : '\0';
+                const char next = after < code.size() ? code[after] : '\0';
+                if ((prev == '(' || prev == ',') && (next == ',' || next == ')'))
+                {
+                    // the innermost open `(` before the mention
+                    size_t depth = 0;
+                    size_t open = std::string::npos;
+                    for (size_t b = at; b > 0; --b)
+                    {
+                        const char c = code[b - 1];
+                        if (c == ')') ++depth;
+                        else if (c == '(')
+                        {
+                            if (depth == 0)
+                            {
+                                open = b - 1;
+                                break;
+                            }
+                            --depth;
+                        }
+                        else if (c == ';' || c == '{' || c == '}') break;
+                    }
+                    if (open != std::string::npos)
+                    {
+                        size_t s = open;
+                        while (s > 0 && isIdentChar(code[s - 1])) --s;
+                        const std::string callee = code.substr(s, open - s);
+                        const bool qualified = s > 0 && (code[s - 1] == ':' || code[s - 1] == '.' || code[s - 1] == '>');
+                        allowed = !qualified && (callee == "free" || callee == "memcmp" || callee == "f_run");
+                    }
+                }
+                if (allowed) continue;
+                std::printf("[dualiso-configure-cache] dll harness pin refused: %s is written, bound, escaped or "
+                            "declared again outside its checked allocation (only an argument of free, memcmp or "
+                            "f_run is allowed)\n",
+                            names[a]);
+                ok = false;
+                break;
+            }
+        }
     }
     return ok;
 }
@@ -2707,8 +2805,8 @@ TEST(DualIsoGpuConfigureCache, R8RedFailClosedRows)
 }
 
 // r6 property (FIX-ROUND-CLASS-SWEEP-1 item 4): generated header-names holding every comment and quote opener, after
-// every include spelling, at file scope. Oracle: the header-name is one opaque token, so the pin in the function after
-// it holds exactly when no `#define key` line follows the header-name.
+// every include spelling, at file scope. The test keeps its r6 name; since r8 its oracle is the fail-closed rule in
+// the comment inside it (a header-name the compiler could read two ways is refused, never one opaque token).
 TEST(DualIsoGpuConfigureCache, AHeaderNameIsOneOpaqueTokenInGeneratedInputs)
 {
     // r8 (key3 r7 V3-V5): the oracle is no longer "one opaque token". The compiler forms a header-name only in an
