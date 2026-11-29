@@ -753,6 +753,38 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
         self.assertEqual(unit["heartbeat"]["umRunState"], "queued")
         self.assertLessEqual(unit["heartbeat"]["capped"], 64)
 
+    def test_a_suite_killed_at_its_bound_names_the_last_case_it_reached(self) -> None:
+        # CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: hosted #936 run 46206763609 failed "stage-exempt cases ... exceeded its 120 s
+        # bound (ran 120 s) ... output so far:" with nothing after it, so no reader could tell which case was slow. Each sub-suite now
+        # announces every selected case on stderr (stdout stays JSON-only), and Invoke-BoundedSuite carries that stderr tail into the typed
+        # failure. RED on f0fe091a: the failure text has no SUITE-PROGRESS line. The bound here is deliberately far below the suite's run
+        # time, so the kill always lands mid-suite; the fifo's own exception message is read raw (no console error formatting).
+        script = ("try { & '" + str(FIFO_TEST).replace("'", "''") + "' -UnitOnly -QuietLeaseBoundSec 45 | Out-Null; [Console]::Out.Write('NO-THROW') }\n"
+                  "catch { [Console]::Out.Write('CAUGHT:' + $_.Exception.Message) }\n")
+        with _pwsh_script_argv(script) as argv:
+            rc, stdout, stderr = run_bounded(argv, 400, "BachelorAgentHeavySlotGateUnit.test_a_suite_killed_at_its_bound_names_the_last_case_it_reached")
+        # The bounded taskkill inherits stdout, so its "SUCCESS: The process with PID ..." lines come first; the verdict follows CAUGHT:.
+        self.assertIn("CAUGHT:", stdout, stdout[-2000:] + stderr[-2000:])
+        stdout = stdout[stdout.index("CAUGHT:"):]
+        self.assertIn("quiet-lease cases (", stdout)
+        self.assertIn("exceeded its 45 s bound", stdout)
+        self.assertRegex(stdout, r"output so far: .*SUITE-PROGRESS quiet-lease case=[a-z0-9-]+ elapsedMs=\d+")
+        self.assertNotIn("stage-exempt cases (", stdout, "the run stops at the first suite that overran")
+
+    def test_each_sub_suite_announces_its_cases_on_stderr_only(self) -> None:
+        # r3: the progress line is on stderr (the fifo parses each suite's stdout as its JSON result) and is written by the one selector.
+        for leaf, suite in (("test-ultra-magnus-agent-quiet-lease.ps1", "quiet-lease"), ("test-ultra-magnus-agent-stage-exempt.ps1", "stage-exempt")):
+            text = (FIFO_TEST.parent / leaf).read_text(encoding="utf-8")
+            selector = text[text.index("function Test-Case([string]$Name) {"):]
+            selector = selector[:selector.index("return $selected")]
+            self.assertIn('[Console]::Error.WriteLine("SUITE-PROGRESS ' + suite + ' case=$Name elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)")', selector, leaf)
+            self.assertEqual(text.count('WriteLine("SUITE-PROGRESS '), 1, f"{leaf}: one writer, on stderr")
+        fifo = FIFO_TEST.read_text(encoding="ascii")
+        body = fifo[fifo.index("function Invoke-BoundedSuite"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("(Get-DiagnosticTail $errR.Text)", body, "the stderr tail (where the progress lines are) feeds the failure text")
+        self.assertIn("output so far: $text", body)
+
 
 @unittest.skipUnless(os.name == "nt", "the bound is a Windows process-tree kill")
 class BoundedRunTests(unittest.TestCase):

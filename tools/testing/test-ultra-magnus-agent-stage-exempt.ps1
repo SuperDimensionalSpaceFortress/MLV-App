@@ -41,7 +41,15 @@ function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) 
 $caseNames = @('classify', 'stage-ungated', 'stage-gated', 'light-ungated', 'stage-cancel', 'stage-notafter', 'stage-not-during-wait', 'override-bounds', 'stage-ceiling', 'classify-and-override', 'stage-ceiling-kill', 'stage-ceiling-adopt')
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($n in $Only) { if ($caseNames -notcontains $n) { throw "unknown case '$n' (known: $($caseNames -join ', '))" } }
-function Test-Case([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
+# CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: every selected case announces itself on stderr with the suite's monotonic elapsed time.
+# The fifo's Invoke-BoundedSuite puts the stderr tail into its "exceeded its N s bound ... output so far:" failure, so a suite killed at its
+# bound names the last case it reached (hosted #936 run 46206763609 said only "output so far:" with nothing after it). stdout stays JSON-only.
+$script:SuiteClock = [Diagnostics.Stopwatch]::StartNew()
+function Test-Case([string]$Name) {
+    $selected = ($Only.Count -eq 0 -or $Only -contains $Name)
+    if ($selected) { [Console]::Error.WriteLine("SUITE-PROGRESS stage-exempt case=$Name elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+    return $selected
+}
 
 if (-not $Python) {
     try { $Python = (& py -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim() } catch { $Python = '' }

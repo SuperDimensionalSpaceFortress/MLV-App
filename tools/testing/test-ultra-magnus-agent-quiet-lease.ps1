@@ -1205,7 +1205,15 @@ try {
         'renew-call-start-before-process-start', 'renew-gap-prestart-stall-no-false-stop', 'renew-gap-reverted-step-record-wall-demotes',
         'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
-    function Test-Case([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
+    # CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: every selected case (and every later selection check) announces itself on stderr with
+    # the suite's monotonic elapsed time, so a suite the fifo's Invoke-BoundedSuite kills at its bound names the last case it reached in the
+    # "output so far:" tail (that tail used to be empty). stdout stays JSON-only.
+    if ($null -eq $script:SuiteClock) { $script:SuiteClock = [Diagnostics.Stopwatch]::StartNew() }
+    function Test-Case([string]$Name) {
+        $selected = ($Only.Count -eq 0 -or $Only -contains $Name)
+        if ($selected) { [Console]::Error.WriteLine("SUITE-PROGRESS quiet-lease case=$Name elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+        return $selected
+    }
     # Hang guard: an agent that ignores notAfterUtc would wait these cases out; the queue ceiling then ends them queue-expired
     # (a FAIL on the label assert), never a hang.
     function Get-QueueAgeSeconds { param($Job, $Metadata) if ((Get-Date) -ge $script:AgeAfter) { return 9999 } return [int]$script:HtAge }   # HtAge: lease-pending-heat-trace sets a queue age (unset = 0)
