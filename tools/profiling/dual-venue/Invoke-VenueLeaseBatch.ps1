@@ -2222,6 +2222,10 @@ function Test-LegUnpacedCpu($Leg) {
     $k = Get-SpecDigestKey ([string]$Leg.spec)
     # the backend the leg RUNS: the planned one, else (a scalar call with no -Backend) the first its spec lists, as Invoke-VenueLeg resolves it
     $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
+    # adversary-b51c2634.json A1: the runner's own backend checks (ValidateSet, -notin the spec's backends) compare with PowerShell's culture-aware -eq, so a spelling with an ignorable
+    # character ('c' + U+00AD + 'pu') runs as CPU; the class is decided on the canonical name that comparison resolves to, so the leg that RUNS on cpu is the leg that is gated
+    $beCanon = @('cuda', 'cpu') | Where-Object { $_ -eq $be } | Select-Object -First 1
+    if ($null -ne $beCanon) { $be = [string]$beCanon }
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
@@ -3033,10 +3037,19 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $roomNow = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
                     if ($capLeft -le [long](Get-IdleAllowanceSec) -and ($roomNow - $capLeft - $legBudget) -ge 1) {
                         L "START_HEAT_CAP_WAIT leg=$($leg.name) batch=$batchNo verdict=$startVerdict waitSec=$($gs.waitSec) capSec=$ThermalWaitCapSec capLeftSec=$capLeft (no further re-probe fits inside the cap: the rest of it is waited out, then the leg runs tagged)"
-                        Start-Sleep -Seconds $capLeft
-                        $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = [int]$ThermalWaitCapSec; remainingSec = 0 }
-                        $th.waitSec = $gs.waitSec
-                        $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step 'SKIP' -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec)
+                        # adversary-b51c2634.json A2 / A3: the log append above may have stalled, so what is left of the cap, of the agent's idle allowance and of the lease room is read AGAIN with the
+                        # clock now (the sleep is no longer the one planned before the append), and the wait the row records is the elapsed time, not the cap. When the append used up the rest of the
+                        # cap there is nothing to sleep; when the allowance or the room no longer covers the rest, the leg is skipped as before (never admitted on a wait that ended early).
+                        $capLeftNow = [int][Math]::Max(0, [int]$ThermalWaitCapSec - (Get-ThermalElapsedSec $th))
+                        $roomAfterLog = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
+                        if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1) {
+                            if ($capLeftNow -gt 0) { Start-Sleep -Seconds $capLeftNow }
+                            $waitedSec = [int][Math]::Max([int]$ThermalWaitCapSec, (Get-ThermalElapsedSec $th -Ceiling))
+                            $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $waitedSec; remainingSec = 0 }
+                            $th.waitSec = $gs.waitSec
+                            $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step 'SKIP' -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec)
+                        }
+                        else { $startDec = $null }
                     }
                     else { $startDec = $null }
                 }

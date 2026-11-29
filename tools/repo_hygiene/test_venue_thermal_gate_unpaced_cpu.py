@@ -364,6 +364,35 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         _b, row = self.one_row(r)
         self.assertEqual((row["startHeatGate"], row["startHeatVerdict"], row["class"], row["counted"]), ("CAP_HIT_UNKNOWN", "unknown", "THERMAL_WARM_UNMET", False), row)
 
+    def test_adversary_r2_a1_a_backend_spelling_the_runner_accepts_as_cpu_is_gated_as_cpu(self) -> None:
+        # adversary-b51c2634.json A1: ValidateSet and the spec's -notin check compare culture-aware, so 'c' + U+00AD + 'pu' passes them and the leg runs on CPU; the ordinal class test said
+        # "not cpu" and the warm unpaced leg launched with no gate and no startHeat fields. The class is decided on the canonical name the runner's own comparison resolves to.
+        soft = "c­pu"
+        r = self.run_batch([self.unpaced], "-Backend", soft, "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="75.4,60.0")
+        b, row = self.one_row(r)
+        self.assertEqual((row["startHeatGate"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", 1), row)
+        runner = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("@('cuda', 'cpu') | Where-Object { $_ -eq $be }", runner, "one canonical-name resolution in the class test, the single place every leg's backend is classified")
+
+    _tree_with_agent_idle = tvlb.VenueLeaseBatchRunnerTests._tree_with_agent_idle
+    _patch_tree_runner = tvlb.VenueLeaseBatchRunnerTests._patch_tree_runner
+
+    def test_adversary_r2_a2_a3_a_stalled_cap_wait_log_is_read_again_and_the_receipt_says_what_was_waited(self) -> None:
+        # adversary-b51c2634.json A2 / A3: the rest of the cap was planned BEFORE the START_HEAT_CAP_WAIT append, slept unchanged after it, and the row then said the wait was exactly the cap.
+        # Cap 10 s, probes about 5-8 s (the budget is spent at ~6 s, rest ~4 s), the append stalls 8 s: the rest is already gone, so no further sleep, and the receipt reads the elapsed time.
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner('L "START_HEAT_CAP_WAIT leg=', 'Start-Sleep -Seconds 8; L "START_HEAT_CAP_WAIT leg=')
+        r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "10", "-ThermalPollSec", "2", FAKE_PROBE_SLEEP="4", FAKE_HEAT="0", FAKE_MEAN="75.4")
+        _b, row = self.one_row(r)
+        self.assertEqual((row["startHeatGate"], row["class"], row["counted"]), ("CAP_HIT_WARM", "THERMAL_WARM_UNMET", False), row)
+        self.assertGreaterEqual(row["thermalWaitSec"], 11, f"the 8 s stall is part of the wait the receipt records: {row}")
+        self.assertGreaterEqual(row["thermalWaitOvershootSec"], 1, row)
+        self.assertEqual(row["startHeatWaitSec"], row["thermalWaitSec"], row)
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        cap_wait = src[src.index('L "START_HEAT_CAP_WAIT'):src.index("if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec")]
+        self.assertLess(cap_wait.index("Get-IdleAllowanceSec"), cap_wait.index("Start-Sleep"), "the idle allowance is read again after the log, before the sleep")
+        self.assertNotIn("waitSec = [int]$ThermalWaitCapSec", cap_wait, "the recorded wait is never the cap by assignment")
+
     def test_a_second_leg_gets_its_own_decision(self) -> None:
         # leg 1 cool, leg 2 warm then cool: each row carries its own decision (r1's order effect is per leg)
         r = self.run_batch([self.unpaced, self.unpaced_b], "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="63.7,72.2,72.2,60.0")
