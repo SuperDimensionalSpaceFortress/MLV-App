@@ -390,6 +390,21 @@ function Get-BuildGuardJsonField($Object, [string]$Name) {
     return $null
 }
 
+function Get-BuildGuardJsonText($Object, [string]$Name) {
+    # r15 pass 16 A2: the text of one JSON scalar field, never a cast of a container. [string]@('x') is 'x' and [string]@(1) is '1', so a record field that
+    # holds a one-element array read as the scalar inside it. The value is judged HERE, in the scope that reads it: Get-BuildGuardJsonField's `return`
+    # enumerates a one-element array and hands back the scalar inside, so it cannot be used to tell an array from a scalar. A string stays itself, an
+    # absent or null field is '', a number or boolean is its invariant text, and anything else (an array, an object) is a marker that equals no identity,
+    # slot name or count a record could carry.
+    if ($Object -isnot [System.Management.Automation.PSCustomObject]) { return '' }
+    $p = $Object.PSObject.Properties[$Name]
+    if (-not $p -or $null -eq $p.Value) { return '' }
+    $v = $p.Value
+    if ($v -is [string]) { return $v }
+    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [bool]) { return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $v) }
+    return '<not-a-scalar>'
+}
+
 function Resolve-BuildGuardPath([string]$Path, [switch]$NeedParent) {
     # r9 (adversary 2ab4b1b6-A1 = 5334fd83-A2): the one resolver for a caller or seam path. Join-Path, Split-Path, Resolve-Path and
     # the provider resolver write an error record or throw on a drive that does not exist or a path of another provider, and the
@@ -707,9 +722,11 @@ function Test-HeavySlotHeldCanonical([string]$Held) {
     $dir = Resolve-BuildGuardPath $script:HeavySlotHeldDir
     if ($dir.Why) { return "no readable held record: held dir $($script:HeavySlotHeldDir) unusable ($($dir.Why))" }
     $path = [IO.Path]::Combine($dir.Full, $ticket + '.json')
-    try { $rec = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { return "no readable held record at $path" }
-    $name = [string](Get-BuildGuardJsonField $rec 'slotName')
-    $count = [string](Get-BuildGuardJsonField $rec 'slotCount')
+    # r15 pass 16 A2 (siblings :711/:712): -NoEnumerate keeps a root array an array (Get-BuildGuardJsonField then reads it as no record), and
+    # slotName / slotCount are read as scalars: [string]@('Global\HeavySlot') is 'Global\HeavySlot', so an array field must not pass.
+    try { $rec = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { return "no readable held record at $path" }
+    $name = Get-BuildGuardJsonText $rec 'slotName'
+    $count = Get-BuildGuardJsonText $rec 'slotCount'
     $slots = @(Get-BuildGuardJsonField $rec 'slots')
     if ($name -cne 'Global\HeavySlot' -or $count -cne '1' -or $slots.Count -ne 1 -or [string]$slots[0] -cne '0') {
         return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not Global\HeavySlot x1 slot 0"
@@ -842,7 +859,7 @@ function Test-HeavySlotMarker($Lease, [int]$Code) {
     try {
         if ($m -isnot [System.Management.Automation.PSCustomObject]) { return 'the exit marker is not one JSON object' }
         $f = @{}
-        foreach ($n in 'source', 'code', 'ticket', 'nonce', 'reason') { $f[$n] = [string](Get-BuildGuardJsonField $m $n) }
+        foreach ($n in 'source', 'code', 'ticket', 'nonce', 'reason') { $f[$n] = Get-BuildGuardJsonText $m $n }   # r15 A2 (:845): never a cast
         if ($f['source'] -ne 'heavy-slot' -or $f['code'] -ne [string]$Code -or $f['ticket'] -ne $ticket -or $f['nonce'] -ne $nonce) {
             return ('the exit marker does not name this run (source={0} code={1} ticket={2})' -f $f['source'], $f['code'], $f['ticket'])
         }
@@ -1081,7 +1098,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # (a caller's $PSDefaultParameterValues cannot bend it) and assigns nothing.
     @('Options', 'Label', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
         'why', 'id', 'lease', 'giveUp', 'inv', 'boundNote', 'waitMin', 'etaMin', 'd', 'waitArg', 'etaArg', 'a', 'e', 'psi', 'v', 'heldDropped',
-        'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classArg', 'classWhy', 'etaProbe', 'demotion', 'demoteKey').Where(
+        'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classVal', 'classArg', 'classWhy', 'etaProbe', 'demotion', 'demoteKey').Where(
         { $null -ne $ExecutionContext.SessionState.PSVariable.Get($_) -and ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [System.Management.Automation.ScopedItemOptions]::AllScope) }, 'First').ForEach(
         { Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=caller-allscope-variable name={1} utc={2}' -f $Label, $_, [DateTime]::UtcNow.ToString('o')); exit 2 })
     @('HeavySlotGiveUpSlackMinutes', 'BuildGuardDefaults').Where(
@@ -1129,10 +1146,19 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     try {
         # A key that is absent is the default (Invoke-BuildGuard merges the defaults, so only a direct caller of this function can omit it);
         # one that is present is judged as given, '' and $null included.
-        $classRaw = if ($Options.ContainsKey('HeavySlotClass')) { [string]$Options['HeavySlotClass'] } else { 'shared' }
-        if ([string]::Equals($classRaw, 'shared', [StringComparison]::Ordinal)) { $classArg = 'shared' }
-        elseif ([string]::Equals($classRaw, 'exclusive-short', [StringComparison]::Ordinal)) { $classArg = 'exclusive-short' }
-        else { $classWhy = "HeavySlotClass is not 'shared' or 'exclusive-short'" }
+        # r15 pass 16 A2: the value is NEVER cast. [string]@('exclusive-short') is 'exclusive-short', so a one-element array (or any value that is not
+        # a string) used to pass as the class it holds. A $null stays the empty class below; anything else that is not a [string] is refused by type.
+        # (Plain assignments, not `$x = if {...}`: a statement's output is enumerated, which would unwrap a one-element array before the type test.)
+        $classVal = 'shared'
+        if ($Options.ContainsKey('HeavySlotClass')) { $classVal = $Options['HeavySlotClass'] }
+        if ($null -eq $classVal) { $classRaw = '' }
+        elseif ($classVal -isnot [string]) { $classRaw = '<' + $classVal.GetType().Name + '>'; $classWhy = 'HeavySlotClass is not a scalar string' }
+        else { $classRaw = $classVal }
+        if (-not $classWhy) {
+            if ([string]::Equals($classRaw, 'shared', [StringComparison]::Ordinal)) { $classArg = 'shared' }
+            elseif ([string]::Equals($classRaw, 'exclusive-short', [StringComparison]::Ordinal)) { $classArg = 'exclusive-short' }
+            else { $classWhy = "HeavySlotClass is not 'shared' or 'exclusive-short'" }
+        }
         if ($classArg -ceq 'exclusive-short') {
             $etaProbe = [double]$Options.HeavySlotEtaMinutes
             if (-not ($etaProbe -gt 0 -and $etaProbe -le 15)) { $classWhy = 'exclusive-short needs HeavySlotEtaMinutes above 0 and at most 15 (heavy-slot promotes no longer unit)' }

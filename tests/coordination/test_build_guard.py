@@ -2943,6 +2943,29 @@ def test_only_a_held_record_for_slot_0_of_one_counts_as_the_canonical_slot(tmp_p
         assert re.search(rf"^{re.escape(p)} -> \S", done.stdout, re.M), out
 
 
+def test_r15_pass16_a2_a_held_record_field_that_is_an_array_is_not_the_scalar_it_contains(tmp_path) -> None:
+    # Adversary a83b407f A2 siblings :711/:712: [string]@('Global\HeavySlot') is 'Global\HeavySlot' and [string]@(1) is '1', so a record whose
+    # slotName or slotCount was a one-element array passed as the canonical slot; a root ARRAY holding the record was unwrapped by ConvertFrom-Json.
+    canon = {"slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]}
+    records = {
+        "canon": canon,
+        "nameArr": {**canon, "slotName": ["Global\\HeavySlot"]},
+        "countArr": {**canon, "slotCount": [1]},
+        "rootArr": [canon],
+        "nameObj": {**canon, "slotName": {"n": "Global\\HeavySlot"}},
+    }
+    for ticket, rec in records.items():
+        _write_json(tmp_path / f"{ticket}.json", rec)
+    probes = list(records)
+    done = _ps(["-Command",
+                f". '{GUARD}' -Library\n$script:HeavySlotHeldDir = '{tmp_path}'\n"
+                + "".join(f"Write-Output ('{p}:1 -> ' + [string](Test-HeavySlotHeldCanonical '{p}:1'))\n" for p in probes)])
+    out = done.stdout + done.stderr
+    assert re.search(r"^canon:1 -> $", done.stdout, re.M), out
+    for p in probes[1:]:
+        assert re.search(rf"^{re.escape(p)}:1 -> \S", done.stdout, re.M), out
+
+
 def test_a_heavy_slot_wrapper_that_ends_before_admission_still_leaves_the_stop_file(box) -> None:
     # r7b adversary 01aa4e7b-A1: heavy-slot's cmd wrapper ends (exit 1, no marker, no ready file) while the heavy-slot child it
     # started may still be queued. That child could admit a holder later, which a persistent host would never stop; the stop
@@ -3067,6 +3090,11 @@ _MARKER_SHAPES = {
     "scalar": "'75'",
     "no-reason": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_.Remove('reason'); $_ } | ConvertTo-Json -Compress)",
     "one-element-array": "('[' + $text.Trim() + ']')",
+    # r15 pass 16 A2 (sibling :845): a field that holds a one-element ARRAY is not the scalar it contains.
+    "source-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['source'] = @($_['source']); $_ } | ConvertTo-Json -Compress)",
+    "ticket-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['ticket'] = @($_['ticket']); $_ } | ConvertTo-Json -Compress)",
+    "nonce-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['nonce'] = @($_['nonce']); $_ } | ConvertTo-Json -Compress)",
+    "code-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['code'] = @($_['code']); $_ } | ConvertTo-Json -Compress)",
 }
 
 
@@ -3086,6 +3114,10 @@ def _marker_shape_seam(shape: str) -> str:
     ("null", 75, "could-not-check"),
     ("scalar", 75, "could-not-check"),
     ("one-element-array", 75, "could-not-check"),
+    ("source-array", 75, "could-not-check"),
+    ("ticket-array", 75, "could-not-check"),
+    ("nonce-array", 75, "could-not-check"),
+    ("code-array", 75, "could-not-check"),
     ("no-reason", 75, "requeue"),
     ("as-written", 75, "requeue"),
     ("as-written", 76, "requeue"),
@@ -4804,6 +4836,26 @@ def test_a_class_or_class_eta_pair_heavy_slot_would_not_promote_is_refused_befor
     assert done.returncode == 2, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option HeavySlotWaitMinutes=60 HeavySlotEtaMinutes=" in done.stdout, done.stdout
     assert shown in done.stdout, done.stdout
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("klass, eta", [
+    ("@('exclusive-short')", "12"),   # the adversary's literal input: a singleton array cast to the string it holds
+    ("@('shared')", "20"),
+    ("@('exclusive-short', 'shared')", "12"),
+    ("@(,@('shared'))", "20"),
+    ("@($null)", "20"),
+    ("@()", "20"),
+    ("5", "20"),
+    ("$true", "20"),
+    ("[pscustomobject]@{ a = 1 }", "20"),
+])
+def test_r15_pass16_a2_a_class_that_is_not_a_scalar_string_is_refused_never_cast(box, klass, eta) -> None:
+    done = _class_attempt(box, f"$opts.HeavySlotClass = {klass}; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert "is not a scalar string" in done.stdout, done.stdout
     assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout
     assert _stub_calls(box) == [] and not box["marker"].exists()
 
