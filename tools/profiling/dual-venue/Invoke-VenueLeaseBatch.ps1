@@ -2974,7 +2974,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         # sleep cannot carry the batch past the idle release into a room-short end that hides it (the next probe's receipt read types it LEASE_IDLE_ENDED)
                         $busySleep = [int][Math]::Max(1, [Math]::Min([Math]::Min($ClaimPollSec, $roomNow - $legBudget), [long](Get-IdleAllowanceSec) + $ProbeIdleMarginSec + 5))
                         # adversary-ec9076a5.json A1 (sibling): a thermal wait's busy-retry sleep is cut to the whole seconds left before -DeadlineUtc too (before the budget below, which only shortens it)
-                        if ($thermalActive) { $busySleep = [int][Math]::Min([long]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
+                        if ($thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
                         # adversary r3 A1: during a thermal wait the next probe starts no later than the deadline less the slowest re-probe (the same budget function as the poll sleep).
                         # r4: read the clock AFTER the log write, so a stalled append shortens (or removes) the sleep instead of being added to it
                         if ($thermalActive) { $busySleep = (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec (Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }
@@ -3028,7 +3028,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $sleep = [int][Math]::Min([long]$sleep, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))
                     # adversary-ec9076a5.json A1: nor past -DeadlineUtc (this card makes a warm unpaced CPU start WAIT where the base saw it as clear): the sleep is cut to the whole seconds left, read now
                     # (after the log writes above), and the loop top then ends the batch DEADLINE instead of the lease being held past it
-                    $sleep = [int][Math]::Min([long]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
+                    $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
                     if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
                     continue
                 }
