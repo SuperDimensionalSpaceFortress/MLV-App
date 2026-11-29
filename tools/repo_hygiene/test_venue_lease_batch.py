@@ -7302,6 +7302,34 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         for k in ("env", "provider", "shadow"):
             self.assertIn("it names no file-system path", got[k], k)
 
+    def test_legspec_committed_r20_fix_a1_the_string_resolution_compares_ordinally_and_refuses_what_windows_rewrites(self) -> None:
+        """r20 fix (adversary r20 pass 32 A1, introduced): -ceq / -ine compare by CULTURE, which ignores a zero-width character, so the fold treated '.<U+200B>' (a legal directory name) as '.', '..<U+200B>' as a
+        parent step, and a PSDrive rooted at 'T:\\<U+200B>' as the host's T:\\: the path handed on named another file than the one Test-Path accepted. Every comparison is ordinal; a component Windows itself
+        rewrites (a trailing dot or space: '. ' is '.' to Win32, so a string fold would pop the wrong parent) is the typed BATCH_USAGE, never folded."""
+        zw = "\u200b"
+        cases = {"dot-zw": f"C:\\case\\.{zw}\\quiet.ps1", "dotdot-zw": f"C:\\case\\keep\\..{zw}\\quiet.ps1", "dot-space": "C:\\a\\. \\..\\q.ps1", "trailing-dot": "C:\\a\\b.\\q.ps1",
+                 "trailing-space": "C:\\a\\b \\q.ps1", "unc-dot-server": "\\\\srv\\..\\x.ps1", "shadow-zw": "T:\\quiet.ps1"}
+        body = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + self._R20_RESOLVE_PS.format(runner=psq(RUNNER))
+                + "$cases = [ordered]@{" + "; ".join(f"'{k}' = '{psq(v)}'" for k, v in cases.items()) + "}\n"
+                + "foreach ($k in $cases.Keys) {\n"
+                # (the shadow row: a FileSystem PSDrive T: whose root is 'T:\' + U+200B, stood in for by a Get-PSDrive the resolver finds first)
+                + "    if ($k -eq 'shadow-zw') { function Get-PSDrive { [pscustomobject]@{ Root = ('T:\\' + [char]0x200B); Provider = [pscustomobject]@{ Name = 'FileSystem' } } } }\n"
+                + "    try { $v = Resolve-ScriptPathLexically $cases[$k]; \"$k|OK|$v\" } catch { \"$k|$($_.Exception.Message)\" }\n"
+                + "}\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300, encoding="utf-8")
+        got = dict(line.split("|", 1) for line in r.stdout.splitlines() if "|" in line)
+        self.assertEqual(set(got), set(cases), r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertEqual(got["dot-zw"], f"OK|C:\\case\\.{zw}\\quiet.ps1", "a directory named '.' + U+200B is a directory, not the current one")
+        self.assertEqual(got["dotdot-zw"], f"OK|C:\\case\\keep\\..{zw}\\quiet.ps1", "a directory named '..' + U+200B is a directory, not a parent step")
+        for k in ("dot-space", "trailing-dot", "trailing-space", "unc-dot-server", "shadow-zw"):
+            self.assertTrue(got[k].startswith(f"USAGE no script at '{cases[k]}': "), f"{k}: {got[k]}")
+        self.assertIn("it names no file-system path of this host", got["shadow-zw"])
+        text = RUNNER.read_text(encoding="utf-8")
+        for fn in ("Join-ScriptPathSegments", "Resolve-ScriptPathLexically", "Get-SeamPathSpellingRefusal"):
+            start = text.index(f"function {fn}")
+            code = "\n".join(line for line in text[start:text.index("\n}\n", start)].splitlines() if not line.strip().startswith("#"))   # (a comment that names an operator is not one)
+            self.assertNotRegex(code, r"\s-(?:[ic]?eq|[ic]?ne|match|notmatch)\s", f"{fn}: a culture-dependent or case-folding comparison")
+
     def test_legspec_committed_r20_the_string_fold_agrees_with_an_exact_oracle(self) -> None:
         """r20 (FIX-ROUND-CLASS-SWEEP-1 item 4): Join-ScriptPathSegments, the string fold of . and .. that replaced the provider resolver, checked against ntpath.normpath on generated full paths."""
         import ntpath

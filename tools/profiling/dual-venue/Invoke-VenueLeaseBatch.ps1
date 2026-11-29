@@ -331,13 +331,29 @@ $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
 # Every other spelling is the typed BATCH_USAGE, before anything is read: a PSDrive or provider spelling (Env:\x, Temp:\x, FileSystem::C:\x, a one-letter PSDrive rooted anywhere but its own drive, a place
 # only this session resolves), a drive-relative C:x, a drive-less \x, a ~ path, a device path (\\?\, \\.\, \??\). Existence is still the Test-Path above.
 # The . and .. segments are folded by string (Join-ScriptPathSegments), not by [IO.Path]::GetFullPath, which expands a short name with a tilde through GetLongPathNameW (r19 fix 2, pass 30 A1).
+# r20 fix (adversary r20 pass 32 A1): every comparison here is ORDINAL. PowerShell's -ceq / -ine compare by CULTURE, which ignores a zero-width character, so '.<U+200B>' (a legal directory name) was folded as
+# '.', 'keep\..<U+200B>' as a parent step, and a PSDrive rooted at 'T:\<U+200B>' read as the host's T:\ -- each time the path handed on named another file than the one Test-Path accepted. The regexes are
+# case-SENSITIVE (-cmatch), so [A-Za-z] is ASCII only (a case-insensitive class also takes the Kelvin sign). A component Windows itself rewrites (one that ends in a dot or a space, other than exactly '.' and
+# '..': Win32 trims those, so '. ' is '.' to Windows and a plain string fold would pop the wrong parent) is refused, never folded.
 function Join-ScriptPathSegments([string]$Full) {
+    $ord = [StringComparison]::Ordinal
     $s = $Full.Replace('/', '\')
-    $root = $(if ($s -match '^\\\\[^\\]+\\[^\\]+') { $Matches[0] } elseif ($s -match '^[A-Za-z]:\\') { $s.Substring(0, 2) } else { throw "'$Full' is not a full path" })
+    $root = $(if ($s -cmatch '^\\\\([^\\]+)\\([^\\]+)') { $Matches[0] } elseif ($s -cmatch '^[A-Za-z]:\\') { $s.Substring(0, 2) } else { throw "'$Full' is not a full path" })
+    $unc = $root.StartsWith('\\', $ord)
+    $parts = [Collections.Generic.List[string]]::new()
+    if ($unc) { $parts.AddRange([string[]]$root.Substring(2).Split('\')) }   # (the server and the share: a UNC root of '\\.' or '\\x\..' is no share Windows reads alike)
+    $serverShare = $parts.Count
+    $parts.AddRange([string[]]$s.Substring($root.Length).Split('\'))
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $seg = $parts[$i]
+        $dots = [string]::Equals($seg, '.', $ord) -or [string]::Equals($seg, '..', $ord)
+        if ($i -lt $serverShare -and $dots) { throw "the server or share of '$Full' is a dot segment" }
+        if (-not $dots -and ($seg.EndsWith('.', $ord) -or $seg.EndsWith(' ', $ord))) { throw "the component '$seg' ends in a dot or a space, which Windows rewrites" }
+    }
     $segs = [Collections.Generic.List[string]]::new()
     foreach ($seg in $s.Substring($root.Length).Split('\')) {
-        if ($seg -ceq '' -or $seg -ceq '.') { continue }
-        if ($seg -ceq '..') { if ($segs.Count -gt 0) { $segs.RemoveAt($segs.Count - 1) }; continue }
+        if ($seg.Length -lt 1 -or [string]::Equals($seg, '.', $ord)) { continue }   # (an empty component: two separators in a row)
+        if ([string]::Equals($seg, '..', $ord)) { if ($segs.Count -gt 0) { $segs.RemoveAt($segs.Count - 1) }; continue }
         $segs.Add($seg)
     }
     $root + '\' + ($segs -join '\')
@@ -346,24 +362,24 @@ function Resolve-ScriptPathLexically([string]$Path) {
     $full = $null; $why = ''
     try {
         if (-not $Path) { $why = 'it is empty' }
-        elseif ($Path -match '^[\\/]{2}[?.](?:[\\/]|$)' -or $Path -match '^[\\/]\?\?[\\/]') { $why = 'it names no file-system path a child process reads alike (a device spelling)' }
-        elseif ($Path -match '^~(?:$|[\\/])') { $why = 'it names no file-system path a child process reads alike (~ is PowerShell''s home)' }
-        elseif ($Path -match '^[A-Za-z]:(?![\\/])') { $why = 'it is drive-relative (that drive''s own current directory, which a child process does not share)' }
+        elseif ($Path -cmatch '^[\\/]{2}[?.](?:[\\/]|$)' -or $Path -cmatch '^[\\/]\?\?[\\/]') { $why = 'it names no file-system path a child process reads alike (a device spelling)' }
+        elseif ($Path -cmatch '^~(?:$|[\\/])') { $why = 'it names no file-system path a child process reads alike (~ is PowerShell''s home)' }
+        elseif ($Path -cmatch '^[A-Za-z]:(?![\\/])') { $why = 'it is drive-relative (that drive''s own current directory, which a child process does not share)' }
         else {
             $letter = ''; $rest = $Path
-            if ($Path -match '^([A-Za-z]):[\\/]') { $letter = $Matches[1]; $rest = $Path.Substring(2) }
+            if ($Path -cmatch '^([A-Za-z]):[\\/]') { $letter = $Matches[1]; $rest = $Path.Substring(2) }
             if ($rest.Contains(':')) { $why = 'it names no file-system path (a PSDrive or provider spelling, which only this PowerShell session resolves)' }
             elseif ($letter) {
-                # (as Get-SeamPathSpellingRefusal below: a PSDrive of that letter is accepted only when it IS the host's drive, rooted at "X:\", not a session drive that shadows or mimics it)
+                # (as Get-SeamPathSpellingRefusal below: a PSDrive of that letter is accepted only when it IS the host's drive, rooted at "X:\", not a session drive that shadows or mimics it; ORDINAL, r20 fix A1)
                 $psDrive = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
-                if ($psDrive -and ($psDrive.Provider.Name -cne 'FileSystem' -or $psDrive.Root -ine "${letter}:\")) { $why = "it names no file-system path of this host (the PSDrive ${letter}: is rooted at '$($psDrive.Root)')" }
+                if ($psDrive -and (-not [string]::Equals($psDrive.Provider.Name, 'FileSystem', [StringComparison]::Ordinal) -or -not [string]::Equals($psDrive.Root, "${letter}:\", [StringComparison]::OrdinalIgnoreCase))) { $why = "it names no file-system path of this host (the PSDrive ${letter}: is rooted at '$($psDrive.Root)')" }
                 else { $full = $Path }
             }
-            elseif ($Path -match '^[\\/]{2}[^\\/]') { $full = $Path }   # a UNC path
-            elseif ($Path -match '^[\\/]') { $why = 'it is rooted with no drive (a child process reads it on its own drive)' }
+            elseif ($Path -cmatch '^[\\/]{2}[^\\/]') { $full = $Path }   # a UNC path
+            elseif ($Path -cmatch '^[\\/]') { $why = 'it is rooted with no drive (a child process reads it on its own drive)' }
             else {
                 $loc = $ExecutionContext.SessionState.Path.CurrentLocation
-                if ($loc.Provider.Name -cne 'FileSystem') { $why = "it names no file-system path (it is relative to a location on the $($loc.Provider.Name) provider)" }
+                if (-not [string]::Equals($loc.Provider.Name, 'FileSystem', [StringComparison]::Ordinal)) { $why = "it names no file-system path (it is relative to a location on the $($loc.Provider.Name) provider)" }
                 else { $full = $loc.ProviderPath.TrimEnd('\', '/') + '\' + $Path }
             }
         }
@@ -445,7 +461,7 @@ function Get-OfflineSeamLocationRefusal {
 # room left before -DeadlineUtc less 2 s, on a stopwatch started just before the room is sampled. A read that fails (locked, gone) or does not answer in that bound is the typed BATCH_USAGE. With less than 1 s of
 # room the read is not started: the run is "not shown to be a stand-in" (production-shaped, every seam below refused with the reason), exactly as the location probe that is not started.
 $locationRefusal = ''
-$umRunIsReal = ($umRunFull -ieq $realUmRun)   # (the same full path: the real one, nothing to read)
+$umRunIsReal = ($umRunFull.Equals($realUmRun, [StringComparison]::OrdinalIgnoreCase))   # (the same full path: the real one, nothing to read; ORDINAL, r20 fix A1 sibling)
 if (-not $umRunIsReal) {
     $hashClock = [Diagnostics.Stopwatch]::StartNew()
     $hashCapSec = 30.0
@@ -516,17 +532,19 @@ if ($SkipCommittedSpecPreflight -and $CommittedSpecRepoRoot) { Stop-Usage '-Skip
 #   SEAM_PATH_TILDE           ~, ~\x, ~/x  (PowerShell's home; .NET reads it as a directory literally named ~)
 #   SEAM_PATH_PSDRIVE         Env:\x, Temp:\x, HKLM:\..., Provider\FileSystem::C:\x, and a one-letter PSDrive that is not a drive of this host (a place only this PowerShell session can resolve)
 function Get-SeamPathSpellingRefusal([string]$Path) {
-    if ($Path -match '^[A-Za-z]:(?![\\/])') { return 'SEAM_PATH_DRIVE_RELATIVE' }
-    if ($Path -match '^~(?:$|[\\/])') { return 'SEAM_PATH_TILDE' }
+    # (r20 fix, adversary r20 pass 32 A1 sibling: case-SENSITIVE regexes, so [A-Za-z] is the ASCII drive letters only; a non-ASCII "letter" then falls to the provider-colon refusal below)
+    if ($Path -cmatch '^[A-Za-z]:(?![\\/])') { return 'SEAM_PATH_DRIVE_RELATIVE' }
+    if ($Path -cmatch '^~(?:$|[\\/])') { return 'SEAM_PATH_TILDE' }
     $letter = ''
     $rest = $Path
-    if ($Path -match '^(?:[\\/]{2}\?[\\/])?([A-Za-z]):[\\/]') { $letter = $Matches[1]; $rest = $Path.Substring($Matches[0].Length) }   # (the drive's own colon, plain or in the \\?\C:\ form, is not a provider's)
+    if ($Path -cmatch '^(?:[\\/]{2}\?[\\/])?([A-Za-z]):[\\/]') { $letter = $Matches[1]; $rest = $Path.Substring($Matches[0].Length) }   # (the drive's own colon, plain or in the \\?\C:\ form, is not a provider's)
     if ($rest.Contains(':')) { return 'SEAM_PATH_PSDRIVE' }
     # (r4 fix 2, adversary r4 pass 11 A3: a PSDrive of that letter is acceptable only when it IS the host's drive -- listed by .NET, and rooted at "X:\" -- not a session drive that shadows or mimics it)
     if ($letter) {
         $psDrive = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
-        $listed = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -ieq "${letter}:\" }).Count -gt 0
-        if ($psDrive -and (-not $listed -or $psDrive.Root -ine "${letter}:\")) { return 'SEAM_PATH_PSDRIVE' }
+        # (r20 fix, adversary r20 pass 32 A1 sibling: ORDINAL; -ieq / -ine compare by culture, so a PSDrive rooted at "T:\<U+200B>" read as the host's T:\)
+        $listed = @([IO.DriveInfo]::GetDrives() | Where-Object { [string]::Equals($_.Name, "${letter}:\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+        if ($psDrive -and (-not $listed -or -not [string]::Equals($psDrive.Root, "${letter}:\", [StringComparison]::OrdinalIgnoreCase))) { return 'SEAM_PATH_PSDRIVE' }
     }
     ''
 }
