@@ -664,6 +664,40 @@ def test_r15_pass16_a1_sibling_an_admit_with_the_field_absent_is_unknown(tmp_pat
     assert fields["reason"] == "admit-line-2-%s-missing" % field, fields
 
 
+# ---- r15 pass 17 A1 (adversary 4f857894): a BLANK string is as unattributable as a null; A3: an exact literal below zero or above the cap ----
+
+@needs_pwsh
+@pytest.mark.parametrize("field,value", [("class", ""), ("class", " "), ("class", "\t"), ("ticket", ""), ("ticket", " ")],
+                         ids=["class-empty", "class-space", "class-tab", "ticket-empty", "ticket-space"])
+def test_r15_pass17_a1_a_blank_ticket_or_class_on_a_root_admit_is_unknown_never_ahead(tmp_path, field, value) -> None:
+    bad = json.loads(A1_NULL_CLASS)
+    bad[field] = value
+    if field == "ticket":
+        bad["class"] = "shared"  # the adversary's sibling: blank ticket with class shared
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert fields["reason"] == "admit-line-2-%s-blank" % field, fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("which", ["stage-waited", "stage-settle", "rival-waited"])
+def test_r15_pass17_a3_a_literal_that_is_below_zero_but_rounds_to_negative_zero_is_unusable(tmp_path, which) -> None:
+    # The adversary's literal input: waitedMs -1e-400 (a double reads it as -0.0, which is >= 0); sibling settleMs; and the rival's own line.
+    if which == "stage-waited":
+        lines = [A1_STAGE.replace('"waitedMs":60000', '"waitedMs":-1e-400'), R12_R]
+    elif which == "stage-settle":
+        lines = [A1_STAGE.replace('"settleMs":0', '"settleMs":-1e-400'), R12_R]
+    else:
+        lines = [A1_STAGE, R12_R.replace('"waitedMs":900000', '"waitedMs":-1e-400')]
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing")
+
+
+@needs_pwsh
+def test_r15_pass17_a3_control_an_exact_zero_written_as_negative_zero_is_usable(tmp_path) -> None:
+    assert _run(tmp_path, [A1_STAGE.replace('"settleMs":0', '"settleMs":-0.0'), R12_R], R12_S_ID)[:2] == ("ahead", 0)
+
+
 @needs_pwsh
 def test_r15_pass16_a1_control_a_non_admit_line_with_a_null_class_is_still_ignored(tmp_path) -> None:
     exit_line = A1_NULL_CLASS.replace('"event":"admit"', '"event":"exit"')
@@ -685,7 +719,7 @@ def test_r15_pass16_a3_the_adversary_unusable_number_is_unknown_never_ahead(tmp_
 # Differential: a present waitedMs/settleMs is usable iff it is a JSON number with 0 <= value <= 31 days; the stage's own bounds then need
 # waitedMs + settleMs <= (at - enq) + 1 s tolerance and settleMs <= the same. EXACT oracle: fractions.Fraction over the literal's decimal text.
 _FIXED_LITERALS = ["0", "1", "60000", "61000", "61001", "60999.5", "2678400000", "2678400001", "-1", "-0.5", "1e100", "1E5", "6.1e4", "6.1001e4",
-                   '"5"', '"abc"', '"1e100"', "null", "true", "false", "[5]", "{}", '""']
+                   "-1e-400", "-0.0", "-0", "0.0e5", "2678400000.000000001", "2678399999.99999999999", "5e-1000", "-5e-1000", "1e5000", '"5"', '"abc"', '"1e100"', "null", "true", "false", "[5]", "{}", '""']
 _RANDOM_LITERALS = [str(n) for n in random.Random(15).sample(range(0, 130000), 14)]
 
 

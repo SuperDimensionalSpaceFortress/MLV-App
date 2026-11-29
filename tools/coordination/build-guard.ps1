@@ -209,7 +209,7 @@ param(
     # so exclusive-short's 15 min cap and the 0..10080 range were judged on a rounded value. Whole numbers bind exactly as before.
     [double]$HeavySlotEtaMinutes = 20,
     [double]$HeavySlotWaitMinutes = 60,
-    [string]$HeavySlotClass = 'shared',
+    [object]$HeavySlotClass = 'shared',   # r15 pass 17 A2: [string] would bind @('exclusive-short') to its text before any check; Invoke-BuildGuard judges the type
     [string]$Command = ''
 )
 

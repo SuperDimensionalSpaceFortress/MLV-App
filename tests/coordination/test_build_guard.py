@@ -4860,6 +4860,23 @@ def test_r15_pass16_a2_a_class_that_is_not_a_scalar_string_is_refused_never_cast
     assert _stub_calls(box) == [] and not box["marker"].exists()
 
 
+@pytest.mark.parametrize("klass", ["@('exclusive-short')", "@('shared')", "@('exclusive-short','shared')"])
+def test_r15_pass17_a2_the_script_parameter_does_not_cast_an_array_class_to_its_text(box, klass) -> None:
+    # The adversary's literal input (pass 17 A2): `& build-guard.ps1 -HeavySlotClass @('exclusive-short') -HeavySlotEtaMinutes 12 -Command ...`.
+    # The [string] parameter bound the array to 'exclusive-short' before Invoke-BuildGuard could judge its type.
+    memory_file = _write_json(box["dir"] / "memory.json", OK_MEMORY)
+    table_file = _write_json(box["dir"] / "table.json", [])
+    env = _env(heavy_slot=HEAVY_STUB, extra={"STUB_HEAVY_SLOT_MODE": "run", "STUB_HEAVY_SLOT_LOG": str(box["dir"] / "stub.log")})
+    done = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+         f"& '{GUARD}' -MemoryProbeFile '{memory_file}' -ProcessTableFile '{table_file}' -LockPath '{box['lock']}' -ExemptLogPath '{box['exempt_log']}' "
+         f"-HeavySlotSha256 '{_stub_sha()}' -HeavySlotClass {klass} -HeavySlotEtaMinutes 12 -Command 'cmd /c exit 0'; exit $LASTEXITCODE"],
+        capture_output=True, text=True, timeout=120, env=env, check=False)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout and "is not a scalar string" in done.stdout, done.stdout
+    assert _stub_calls(box) == []
+
+
 @pytest.mark.parametrize("name", ["HEAVY_SLOT_CLASS", "MLV_HEAVY_SLOT_CLASS", "HeavySlotClass", "MLV_HEAVY_SLOT_ETA_MINUTES", "BUILD_GUARD_HEAVY_SLOT_CLASS"])
 def test_an_environment_variable_named_like_the_option_has_no_effect(box, name) -> None:
     # The class comes ONLY from explicit Options: an env value would leak into every nested or sibling guard call.

@@ -79,12 +79,46 @@ try {
     $fs = [IO.File]::Open($LedgerPath, 'Open', 'Read', [IO.FileShare]'ReadWrite,Delete')
     try { $text = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
 } catch { Out-Proof 'unknown' 4 ('ledger-unreadable: ' + ($_.Exception.Message -replace '\s+', ' ')) }
-function Get-Num($Rec, [string]$Name) {
-    # A millisecond count heavy-slot could have written: finite, not negative, at most 31 days (its longest wait is a week). Anything else
-    # (1e100, NaN, a string) returns $null. An ABSENT field has loose bounds (pass 10 A3); a PRESENT one that returns $null makes the line Bad (r15 A3).
-    $p = $Rec.PSObject.Properties[$Name]
-    if ($p -and ($p.Value -is [int] -or $p.Value -is [long] -or $p.Value -is [double]) -and -not [double]::IsNaN([double]$p.Value) -and $p.Value -ge 0 -and $p.Value -le 2678400000) { return [double]$p.Value }
-    return $null
+function Get-NumExact([string]$Line, [string]$Name) {
+    # A millisecond count heavy-slot could have written: a JSON number, exactly 0 .. 2678400000 (31 days; its longest wait is a week). The check is on the
+    # literal's own text, never on a double: -1e-400 reads as the double -0.0 (>= 0) and 2678400000.000000001 rounds onto the cap (r15 pass 17 A3).
+    # Returns State = absent (the root has no such field: loose bounds, pass 10 A3), bad (present, not usable: the line is contradictory-timing, r15 A3) or ok.
+    $absent = [pscustomobject]@{ State = 'absent'; Value = 0.0 }
+    $bad = [pscustomobject]@{ State = 'bad'; Value = 0.0 }
+    $raw = $null; $present = $false
+    try {
+        $doc = [System.Text.Json.JsonDocument]::Parse($Line)
+        try {
+            if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $bad }
+            foreach ($p in $doc.RootElement.EnumerateObject()) {   # the last duplicate wins, as in ConvertFrom-Json; names match as PSObject.Properties does (any case)
+                if ([string]::Equals($p.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) {
+                    $present = $true
+                    $raw = $null
+                    if ($p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) { $raw = $p.Value.GetRawText() }
+                }
+            }
+        } finally { $doc.Dispose() }
+    } catch { return $bad }
+    if (-not $present) { return $absent }
+    if ($null -eq $raw -or $raw -cnotmatch '^(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$') { return $bad }
+    $neg = ($Matches[1] -ceq '-'); $digits = ($Matches[2] + $Matches[3]).TrimStart('0'); $fracLen = $Matches[3].Length
+    if ($digits.Length -eq 0) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }   # -0, -0.0 and 0.0e5 are exactly zero
+    if ($neg) { return $bad }
+    $e = [System.Numerics.BigInteger]::Zero
+    if ($Matches[4]) { $e = [System.Numerics.BigInteger]::Parse($Matches[4], [Globalization.CultureInfo]::InvariantCulture) }
+    if ($e -gt 100000) { return $bad }
+    if ($e -lt -100000) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }   # positive and below 1e-99000: inside 0 .. cap
+    $e10 = [int]$e - $fracLen
+    $d = [System.Numerics.BigInteger]::Parse($digits, [Globalization.CultureInfo]::InvariantCulture)
+    $cap = [System.Numerics.BigInteger]2678400000
+    if ($e10 -ge 0) {
+        if ($e10 -gt 400) { return $bad }   # at least 1e400
+        if ($d * [System.Numerics.BigInteger]::Pow(10, $e10) -gt $cap) { return $bad }
+    } else {
+        if (-$e10 -gt 5000 -and $digits.Length -lt 4000) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }   # below 1e-1000: inside the range, and 0.0 as a double
+        if ($d -gt $cap * [System.Numerics.BigInteger]::Pow(10, -$e10)) { return $bad }
+    }
+    return [pscustomobject]@{ State = 'ok'; Value = [double]::Parse($raw, [Globalization.NumberStyles]::Float, $inv) }
 }
 function Test-JsonObject($Value) {
     # ConvertFrom-Json wraps every value in a PSObject, so `-is [pscustomobject]` is true for arrays, numbers and strings too (r12): test the runtime type.
@@ -134,6 +168,8 @@ $admits = foreach ($line in ($text -split "`n")) {
         $pp = $r.PSObject.Properties[$fn]
         if (-not $pp -or $null -eq $pp.Value) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-missing' -f $idx, $fn) }
         if ($pp.Value -isnot [string]) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-not-a-string' -f $idx, $fn) }
+        # r15 pass 17 A1: an empty or all-whitespace string names nothing either (it was skipped as an unusable id, or excluded as no class).
+        if ([string]::IsNullOrWhiteSpace($pp.Value)) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-blank' -f $idx, $fn) }
     }
     $key = [string]$r.ticket
     $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
@@ -148,10 +184,12 @@ $admits = foreach ($line in ($text -split "`n")) {
     if (-not $enq) { continue }
     if (-not $at) { $unstamped.Add([pscustomobject]@{ Ticket = [string]$r.ticket; Enq = $enq; Idx = $idx }); continue }
     # Bounds from the line's own fields (see .DESCRIPTION). Without both waitedMs and settleMs the upper bounds are the admit stamp itself.
-    $w = Get-Num $r 'waitedMs'; $s = Get-Num $r 'settleMs'
-    # r15 pass 16 A3: only an ABSENT field gets the loose bounds. A field that is PRESENT but that Get-Num rejects (1e100, over 31 days, NaN, a string, null)
-    # is a line heavy-slot could not have written, so the line is Bad (contradictory-timing, unknown) whether it is the stage's or a rival's.
-    $numBad = (($null -eq $w) -and [bool]$r.PSObject.Properties['waitedMs']) -or (($null -eq $s) -and [bool]$r.PSObject.Properties['settleMs'])
+    $wn = Get-NumExact $line 'waitedMs'; $sn = Get-NumExact $line 'settleMs'
+    $w = $null; if ($wn.State -ceq 'ok') { $w = $wn.Value }
+    $s = $null; if ($sn.State -ceq 'ok') { $s = $sn.Value }
+    # r15 pass 16 A3: only an ABSENT field gets the loose bounds. A field that is PRESENT but that Get-NumExact rejects (1e100, over 31 days, below zero, NaN,
+    # a string, null) is a line heavy-slot could not have written, so the line is Bad (contradictory-timing, unknown) whether it is the stage's or a rival's.
+    $numBad = ($wn.State -ceq 'bad') -or ($sn.State -ceq 'bad')
     $acqHi = $at; $acqLo = $enq; $enqHi = $at; $enqLo = $enq
     if ($null -ne $w -and $null -ne $s) {
         $acqHi = $at - [TimeSpan]::FromMilliseconds($s)
