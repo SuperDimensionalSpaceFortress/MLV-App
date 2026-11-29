@@ -990,19 +990,47 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
 // `elsekey.x=...` squeezed to the same text, so hasToken could not tell a keyword from an identifier prefix (sol r1,
 // key3 r1, adversary pass 3 A1 on 6ebd2080: `dokey`, `elsekey`, `dodestination`, `elsedestination`). So
 // `struct LutSnapshotKey {` reads `struct LutSnapshotKey{` and `return 4;` reads `return 4;`.
+// The Qt 5 branch builds with -std=c++14 / -std=c++11 (MLVApp.pro :12, :128, :176), where translation phase 1 replaces
+// trigraphs, so a line comment ending in the backslash trigraph (two '?' then '/') continues there but not under C++17. Rather than lex two dialects, a
+// text holding any trigraph is refused: squeezeText returns an empty string, so every reader's `!empty()` check goes RED
+// (r2 adversary pass 4 A2 on f302acdb). The guarded files hold none.
+bool containsTrigraph(const std::string & text)
+{
+    for (size_t at = text.find("??"); at != std::string::npos; at = text.find("??", at + 1))
+    {
+        if (at + 2 < text.size() && std::strchr("=/'()!<>-", text[at + 2]) != nullptr) return true;
+    }
+    return false;
+}
+
 std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
 {
+    if (containsTrigraph(text)) return std::string();
     const std::string code = spliceAndStripComments(text, literalsAsEmpty);
     std::string out;
     out.reserve(code.size());
     bool pendingSpace = false;
+    // A preprocessor directive ends at its (spliced) line end, so that newline is kept: `#define keyboard 1` then
+    // `key.x=...` must not read `1 key.x=...` (the next line starts its own statement).
+    bool atLineStart = true;
+    bool inDirective = false;
     for (const char c : code)
     {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v')
+        if (c == '\r' || c == '\n')
+        {
+            if (inDirective && (out.empty() || out.back() != '\n')) out.push_back('\n');
+            inDirective = false;
+            atLineStart = true;
+            pendingSpace = true;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\f' || c == '\v')
         {
             pendingSpace = true;
             continue;
         }
+        if (atLineStart && c == '#') inDirective = true;
+        atLineStart = false;
         if (pendingSpace && !out.empty() && isIdentChar(out.back()) && isIdentChar(c)) out.push_back(' ');
         pendingSpace = false;
         out.push_back(c);
@@ -1036,10 +1064,39 @@ bool has(const std::string & text, const char * needle)
 // `other.key.lutGeneration=...`, `p->key.lutGeneration=...` or `ns::key.lutGeneration=...` does not satisfy a pin on
 // `key.lutGeneration=...` (adversary A3 on fde3d21b; r2 F1/F2). The squeeze keeps one space between two identifier
 // tokens, so an identifier character right before the match always means the match is the tail of a longer identifier.
-// After a kept space, the token before must be `else` or `do` (a statement may follow them; adversary pass 2 A4 on
-// 3e90456c). Negative pins keep the plain has(), which is the stricter reading for them.
+// After a kept space, the token before must be `else`, `do` or `return` (adversary pass 2 A4 on 3e90456c; `return
+// key.x = ...` still assigns, r2 adversary pass 4 A3). Negative pins keep the plain has(), which is the stricter reading
+// for them.
+//
+// A text that #defines any identifier the needle names never satisfies it: `#define key (decoy)` turns the literal pin
+// into an assignment to something else (r2 adversary pass 4 A1 on f302acdb). Macros that DISCARD their argument and
+// `#if 0` blocks are the dead-code class (successor DUALISO-WIRING-GUARD-DEAD-CODE-1), not handled here.
+bool definesAPinIdentifier(const std::string & text, const char * needle)
+{
+    const std::string pin(needle);
+    for (size_t i = 0; i < pin.size();)
+    {
+        if (!isIdentStart(pin[i]))
+        {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < pin.size() && isIdentChar(pin[j])) ++j;
+        const std::string directive = "#define " + pin.substr(i, j - i);
+        for (size_t at = text.find(directive); at != std::string::npos; at = text.find(directive, at + 1))
+        {
+            const size_t after = at + directive.size();
+            if (after >= text.size() || !isIdentChar(text[after])) return true;
+        }
+        i = j;
+    }
+    return false;
+}
+
 bool hasToken(const std::string & text, const char * needle)
 {
+    if (definesAPinIdentifier(text, needle)) return false;
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
     {
         if (at == 0) return true;
@@ -1050,7 +1107,7 @@ bool hasToken(const std::string & text, const char * needle)
             size_t begin = at - 1;
             while (begin > 0 && isIdentChar(text[begin - 1])) --begin;
             const std::string word = text.substr(begin, at - 1 - begin);
-            if (word == "else" || word == "do") return true;
+            if (word == "else" || word == "do" || word == "return") return true;
             continue;
         }
         if (prev == '.') continue;
@@ -1160,6 +1217,29 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     ASSERT_TRUE(!hasToken(squeezeText("ns :: key.lutGeneration = source.lut_generation;\n", true), pin));
     // a single colon (a label or a case) is not a qualifier
     ASSERT_TRUE(hasToken(squeezeText("case 1: key.lutGeneration = source.lut_generation;\n", true), pin));
+    // r2 adversary pass 4 A1 on f302acdb: a macro named after a pin identifier makes the literal pin assign elsewhere
+    ASSERT_TRUE(!hasToken(squeezeText("auto decoy = key;\n#define key (decoy)\nkey.lutGeneration = source.lut_generation;\n"
+                                      "#undef key\n",
+                                      true),
+                          pin));
+    ASSERT_TRUE(!hasToken(squeezeText("#  define\tlut_generation other\nkey.lutGeneration = source.lut_generation;\n", true),
+                          pin));
+    ASSERT_TRUE(!hasToken(squeezeText("#define destination decoy\ndestination.lutGeneration = source.lut_generation;\n",
+                                      true),
+                          destinationPin));
+    // ...but a macro whose name merely begins with a pin identifier is a different name
+    ASSERT_TRUE(hasToken(squeezeText("#define keyboard 1\nkey.lutGeneration = source.lut_generation;\n", true), pin));
+    // r2 adversary pass 4 A2 on f302acdb: the backslash trigraph is a backslash under -std=c++14, so the comment
+    // swallows the next line there; a text holding a trigraph is refused outright (empty), so the readers' !empty()
+    // checks go RED
+    // (the "?" "?/" splits keep a trigraph out of THIS file's own source, which a -std=c++14 build would translate)
+    ASSERT_TRUE(squeezeText("// disabled ?" "?/\nkey.lutGeneration = source.lut_generation;\n", true).empty());
+    ASSERT_TRUE(!hasToken(squeezeText("// disabled ?" "?/\nkey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(squeezeText("x = 1; ?" "?= y\n").empty());
+    ASSERT_TRUE(!squeezeText("x = a ? b : c; y = d ?" "? e;\n").empty());   // `??` not followed by a trigraph char
+    // r2 adversary pass 4 A3 on f302acdb: an assignment returned from a lambda still assigns the key
+    ASSERT_TRUE(hasToken(squeezeText("[&]() -> uint64_t { return key.lutGeneration = source.lut_generation; }();\n", true),
+                         pin));
 }
 
 // r2 F1 property test: generated inputs against an oracle computed from the GENERATOR's structure (what precedes the
@@ -1176,7 +1256,7 @@ TEST(DualIsoGpuConfigureCache, TheTokenPinMatchesExactlyWhenTheGeneratedPinStart
         { "", Start },          { ";", Punct },          { "{", Punct },          { "}", Punct },
         { ")", Punct },         { "case 1:", Punct },     { "else", Keyword },     { "do", Keyword },
         { "myelse", Word },     { "elsewhere", Word },    { "_do", Word },         { "do_", Word },
-        { "x", Word },          { "auto", Word },         { "return", Word },      { "$", Word },
+        { "x", Word },          { "auto", Word },         { "return", Keyword },   { "$", Word },
         { "\xCE\xB1", Word },   { "7", Word },            { "ns::", Qualifier },   { "other.", Qualifier },
         { "p->", Qualifier },   { "// note", LineComment }, { "// note \\", ContinuedLineComment },
     };
@@ -1264,6 +1344,15 @@ TEST(DualIsoGpuConfigureCache, TheSnapshotBuilderAndThePresenterCopyTheLutGenera
     const std::string mainWindow = squeezedCode("platform/qt/MainWindow.cpp");
     ASSERT_TRUE(!mainWindow.empty());
     ASSERT_TRUE(hasToken(mainWindow, "destination->lut_generation=source.lutGeneration;"));
+    // r2 adversary pass 4 A1: nor may the headers they include redefine a pin identifier
+    const std::string header = squeezedCode("platform/qt/RenderFrameThread.h");
+    ASSERT_TRUE(!header.empty());
+    ASSERT_TRUE(!definesAPinIdentifier(header, "key.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(!definesAPinIdentifier(header, "destination.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(!definesAPinIdentifier(header, "destination->lut_generation=source.lutGeneration;"));
+    const std::string mainWindowHeader = squeezedCode("platform/qt/MainWindow.h");
+    ASSERT_TRUE(!mainWindowHeader.empty());
+    ASSERT_TRUE(!definesAPinIdentifier(mainWindowHeader, "destination->lut_generation=source.lutGeneration;"));
 }
 
 // adversary r13 A1: the snapshot cache key must NOT hold the ISO pattern. The snapshot is a memcpy of the source LUT
