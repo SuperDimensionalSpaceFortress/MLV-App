@@ -403,7 +403,8 @@ if ($JobId -like 'lease-batch-open-*') {
     if ($env:FAKE_OPEN_LEASE_ID) { $lid = $env:FAKE_OPEN_LEASE_ID }
     # r5 pass 2 (adversary r5 A1): FAKE_OPEN_LEASE_ID_NUM answers with a JSON NUMBER lease id (VenueRawJson then clears every identity in the reading)
     if ($env:FAKE_OPEN_LEASE_ID_NUM) { $lid = [int]$env:FAKE_OPEN_LEASE_ID_NUM }
-    $adm = [ordered]@{ gate = 'fake'; mode = 'lease'; label = 'clear'; heavySlotHeld = "1:$(1001 + $n)"; slot = 'C:\t\.heavy-slots\1'; leaseMinutes = 45; waitedSec = 7; leaseRequests = 2
+    # PREFLIGHT-2 r1: FAKE_LEASE_MINUTES answers with that leaseMinutes (a double: 1e300 / -1e300 put the lease's start past the DateTime range)
+    $adm = [ordered]@{ gate = 'fake'; mode = 'lease'; label = 'clear'; heavySlotHeld = "1:$(1001 + $n)"; slot = 'C:\t\.heavy-slots\1'; leaseMinutes = $(if ($env:FAKE_LEASE_MINUTES) { [double]$env:FAKE_LEASE_MINUTES } else { 45 }); waitedSec = 7; leaseRequests = 2
         leaseRefusals = @([ordered]@{ reason = 'refused'; rc = 75; why = 'quiet lease cooldown' }) }
     # r12 (adversary A2): FAKE_OPEN_TOKEN_SHY=1 answers with the batch's token plus a soft hyphen (U+00AD): culture-aware equality says it is the same token, ordinal says it is not
     $tokOut = $(if ($env:FAKE_OPEN_TOKEN_SHY -eq '1') { $token + [string][char]0x00AD } else { $token })
@@ -677,6 +678,13 @@ def psq(value: object) -> str:
     """`value` for the inside of a PowerShell single-quoted literal: every embedded single-quote character (the ASCII one and the four typographic ones PowerShell also accepts) is
     doubled, so a temp dir or a message that carries an apostrophe cannot end the literal."""
     return "".join(c * 2 if c in PS_SINGLE_QUOTES else c for c in str(value))
+
+
+def _long_path_key(value: object) -> str:
+    """PREFLIGHT-2 r1: one spelling of a full Windows path for an equality test: 8.3 short components expanded to their long names (os.path.realpath asks the file system for the final
+    name of the part that exists and keeps the rest as spelled), then case-folded (os.path.normcase). Both sides of a path compare go through it, so a short %TEMP% on one side and
+    PowerShell's long location on the other are the same file, and two different files still differ."""
+    return os.path.normcase(os.path.realpath(str(value)))
 
 
 _WALL_CLOCK_READ = re.compile(r"UtcNow|Get-Date|\[DateTime\]::Now|\[datetime\]::Now", re.IGNORECASE)
@@ -7271,7 +7279,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         """r20 (hosted CI 46263710900, test_venue_lease_batch.py:11909): r19 resolved the three script paths through PowerShell's provider-path resolver, a call this file must not name. The resolution is a raw-spelling
         check and string work: a full path or a plain relative path (against PowerShell's FileSystem location, a PSDrive location read as its real root) is folded by string, a short name keeps its tilde (no
         GetLongPathNameW), and every spelling a child process would read another way is the typed BATCH_USAGE."""
-        base = Path(tempfile.mkdtemp(prefix="r20-resolve-"))
+        # PREFLIGHT-2 r1: the fixture root is the LONG spelling of the temp dir. On a runner whose %TEMP% is an 8.3 spelling (C:\Users\RUNNER~1\...), a FileSystem PSDrive rooted at the short form
+        # leaves Set-Location 'R20D:\' at a CurrentLocation of '..\..\' with no ProviderPath (PowerShell's own drive-relative bookkeeping, probe-psdrive.ps1 in the PREFLIGHT-2 r1 run dir), so
+        # the on-psdrive row measured that quirk (a typed refusal) instead of the fold. The compares below still fold both sides (_long_path_key).
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix="r20-resolve-")))
         self.addCleanup(shutil.rmtree, base, True)
         letter = next((c for c in "QPXYWVU" if not Path(f"{c}:\\").exists()), "Q")
         cases = {
@@ -7295,8 +7306,12 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(got["short-name"], "OK|C:\\PROGRA~1\\x.ps1", "a short name is kept as spelled: nothing asked the file system to expand it")
         self.assertEqual(got["unc"], "OK|\\\\server\\share\\a\\x.ps1")
         self.assertEqual(got["forward"], "OK|C:\\a\\x.ps1")
-        self.assertEqual(got["relative"].lower(), ("OK|" + str(base / "b.ps1")).lower(), "a relative path is PowerShell's location's, not the process directory's")
-        self.assertEqual(got["on-psdrive"].lower(), ("OK|" + str(base / "sub" / "y.ps1")).lower(), "a location on a PSDrive is read as its real root")
+        # PREFLIGHT-2 r1 (hosted CI 46277352872 heavy 11/14): the runner's %TEMP% is an 8.3 spelling (C:\Users\RUNNER~1\...), so mkdtemp's path was the short form while PowerShell's location
+        # (Set-Location reports the long one) gave the long form: the same file, two spellings. Both sides are folded to one long, case-folded form before the compare; a different file still differs.
+        for k, want in (("relative", base / "b.ps1"), ("on-psdrive", base / "sub" / "y.ps1")):
+            self.assertTrue(got[k].startswith("OK|"), f"{k}: {got[k]}")
+            self.assertEqual(_long_path_key(got[k][3:]), _long_path_key(want),
+                             {"relative": "a relative path is PowerShell's location's, not the process directory's", "on-psdrive": "a location on a PSDrive is read as its real root"}[k])
         for k in ("env", "provider", "drive-relative", "rooted-no-drive", "tilde", "device-q", "device-dot", "nt", "shadow"):
             self.assertTrue(got[k].startswith(f"USAGE no script at '{cases[k]}': "), f"{k}: {got[k]}")
         for k in ("env", "provider", "shadow"):
@@ -7350,6 +7365,46 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(got["far"][0], "OK")
         self.assertEqual(got["near"][0], "TIMEOUT")
         self.assertLess(int(got["near"][1]), 3500, "the wait ended at the absolute end less the 2 s reserve, not at the 30 s bound")
+
+    def test_preflight2_r1_a_deadline_at_the_datetime_edge_saturates_and_never_throws(self) -> None:
+        """PREFLIGHT-2 r1 (hosted CI 46277352872 heavy 11/14): Read-SpecBytesWithin took its absolute end as $script:deadline.AddSeconds(-2.0), which THROWS when the result is before DateTime.MinValue,
+        so a -DeadlineUtc of 0001-01-01 was a raw exit 1 instead of the typed no-room refusal. The end saturates. Edge rows: MinValue itself, MinValue + 1 s, MinValue + 2 s exactly (the subtraction
+        lands on tick 0, which the C# side reads as "no end": it must still read as past), and MaxValue (a far end: the read runs)."""
+        spec = Path(tempfile.mkdtemp(prefix="pf2-edge-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        rows = {"min": "[DateTime]::MinValue", "min1": "[DateTime]::MinValue.AddSeconds(1)", "min2": "[DateTime]::MinValue.AddSeconds(2)",
+                "min3": "[DateTime]::MinValue.AddSeconds(3)", "max": "[DateTime]::MaxValue"}
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                + "".join(f"$deadline = {v}; try {{ $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '{psq(spec)}' 30 1500; \"{k}|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\" }} "
+                          f"catch {{ \"{k}|THREW|$($_.Exception.Message -replace '\\|', '/')\" }}\n" for k, v in rows.items()))
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = {line.split("|")[0]: line.split("|")[1:] for line in r.stdout.splitlines() if "|" in line}
+        self.assertEqual(set(got), set(rows), r.stdout[-1500:] + r.stderr[-1500:])
+        for k in ("min", "min1", "min2", "min3"):
+            self.assertEqual(got[k][0], "TIMEOUT", f"{k}: a deadline long gone is the typed TIMEOUT (no read started), never a throw or an unbounded read: {got[k]}")
+            self.assertLess(int(got[k][1]), 1000, f"{k}: the 1.5 s read was started: {got[k]}")
+        self.assertEqual(got["max"][0], "OK", got["max"])
+
+    def test_preflight2_r1_an_agent_lease_minutes_past_the_datetime_range_saturates_the_ledger_start(self) -> None:
+        """PREFLIGHT-2 r1 (sibling sweep of the deadline edge, :3201): the lease's ledger start was $leaseEnd.AddMinutes(-leaseMinutes) on the AGENT's number, which throws past the DateTime range;
+        the start is clamped to [the open's submit, the open's read] anyway, so it saturates to that edge. 1e300 minutes is a start before MinValue (-> the open's submit), -1e300 one past MaxValue
+        (-> the open's read). Both runs finish their leg (exit 0) and charge a ledger row whose start lies inside the run."""
+        for minutes in ("1e300", "-1e300"):
+            with self.subTest(minutes=minutes):
+                for p in (self.events, self.leg_args, self.claim_path):
+                    p.unlink(missing_ok=True)
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                t0 = datetime.now(timezone.utc) - timedelta(seconds=1)
+                r = self.run_batch([self.specs[0]], FAKE_LEASE_MINUTES=minutes)
+                t1 = datetime.now(timezone.utc) + timedelta(seconds=1)
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+                [b] = self.batches()
+                start = datetime.fromisoformat(b["ledger"]["startUtc"].replace("Z", "+00:00"))
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=timezone.utc)
+                self.assertTrue(t0 <= start <= t1, (minutes, b["ledger"]))
 
     def test_legspec_committed_r20_fix2_a2_the_root_state_is_read_again_after_the_census_and_before_the_kill(self) -> None:
         """r20 fix 2 (adversary r20 pass 33 A2, introduced): Invoke-VenueBoundedProcess read "the root had exited before the kill" once, before the cleanup census that can block for seconds, so a root that exited

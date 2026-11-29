@@ -1834,8 +1834,11 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # computed when the caller evaluated its argument, so a parent descheduled between that and the read started it with the stale allowance, after -DeadlineUtc. The read is also handed the ABSOLUTE end
     # (-DeadlineUtc less the 2 s refusal reserve, from $script:deadline: no Get-Variable a caller's defaults can blank) and the C# side re-reads the clock right before Task.Run: past that end no read starts
     # (TIMEOUT), and the wait is the lesser of the bound and what is left of the end. A guard worker has no $script:deadline (end 0): its own budget bounds it, as before.
+    # PREFLIGHT-2 r1 (hosted CI 46277352872 heavy 11/14): DateTime.AddSeconds throws when its result is not representable, so a -DeadlineUtc of 0001-01-01 (a deadline long gone, which must be
+    # the typed no-room refusal, exit 2) less the 2 s reserve threw a raw exit 1 here. The end is tick arithmetic that saturates instead (a deadline's ticks are >= 0, so the subtraction cannot
+    # wrap), and it is never below 1: 0 means "no end" to the C# side, so a deadline within 2 s of DateTime.MinValue would otherwise have read as unbounded instead of as already past.
     $endUtcTicks = [long]0
-    if ($script:deadline -is [datetime]) { $endUtcTicks = $script:deadline.AddSeconds(-2.0).Ticks }
+    if ($script:deadline -is [datetime]) { $endUtcTicks = [Math]::Max([long]1, [long]$script:deadline.Ticks - 2L * [TimeSpan]::TicksPerSecond) }
     if (-not ('VenueLeaseBatchBoundedReadAbs' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -3198,7 +3201,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $b.leaseUntilEpoch = $openLb.value.untilEpoch; $b.openWaitedSec = $adm.waitedSec; $b.openRequests = $adm.leaseRequests; $b.refusals = @($adm.leaseRefusals)
             if ($null -eq $leaseEnd) { $leaseEnd = $openReadUtc }   # cannot place the lease's end: no leg fits
             # Where the lease began, for the ledger: its end less the minutes it asked for, never before the open was submitted.
-            $leaseStartUtc = $(if ($b.leaseMinutes) { $leaseEnd.AddMinutes(-[double]$b.leaseMinutes) } else { $openSubmitUtc })
+            # PREFLIGHT-2 r1 (sibling of the :1838 deadline edge): leaseMinutes is the agent's number, so AddMinutes on it could land past DateTime.MaxValue / before MinValue and throw. The
+            # start is clamped to [the open's submit, the open's read] just below, so a start outside that span saturates to its edge first (compared in ticks as a double, which never
+            # throws), and a minutes value that is no number (NaN) reads as no minutes at all: the open's submit, as when the agent names none.
+            $leaseStartUtc = $openSubmitUtc
+            if ($b.leaseMinutes) {
+                $lsTicks = [double]$leaseEnd.Ticks - 60.0 * [double]$b.leaseMinutes * [double][TimeSpan]::TicksPerSecond
+                $leaseStartUtc = $(if ([double]::IsNaN($lsTicks) -or $lsTicks -le [double]$openSubmitUtc.Ticks) { $openSubmitUtc } elseif ($lsTicks -ge [double]$openReadUtc.Ticks) { $openReadUtc } else { $leaseEnd.AddMinutes(-[double]$b.leaseMinutes) })
+            }
             if ($leaseStartUtc -lt $openSubmitUtc) { $leaseStartUtc = $openSubmitUtc }
             if ($leaseStartUtc -gt $openReadUtc) { $leaseStartUtc = $openReadUtc }
             # CAPS a and c: the legs never plan past -LeaseCapSec after the open was read, nor past the budget the 3 h window had left.
