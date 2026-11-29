@@ -32,7 +32,20 @@ QStringList BatchWorkerPool::childArguments( const QString &jobFile )
                          << QStringLiteral("--progress-json");
 }
 
-bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QString *error )
+QProcessEnvironment BatchWorkerPool::childEnvironment( const QProcessEnvironment &base, bool gpuExport )
+{
+    QProcessEnvironment env = base;
+    env.remove( QStringLiteral("MLVAPP_GPU_EXPORT") );
+    env.remove( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED") );
+    if( gpuExport )
+    {
+        env.insert( QStringLiteral("MLVAPP_GPU_EXPORT"), QStringLiteral("1") );
+        env.insert( QStringLiteral("MLVAPP_GPU_EXPORT_TRUSTED"), QStringLiteral("1") );
+    }
+    return env;
+}
+
+bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, bool gpuExport, QString *error )
 {
     if( m_children.contains( jobId ) )
     {
@@ -50,6 +63,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     process->setArguments( childArguments( jobFile ) );
     process->setProcessChannelMode( QProcess::SeparateChannels );
     process->setWorkingDirectory( QFileInfo( m_program ).absolutePath() );
+    process->setProcessEnvironment( childEnvironment( QProcessEnvironment::systemEnvironment(), gpuExport ) );
 #ifdef Q_OS_WIN
     /* MLV-LANE-CONSOLE-HIDDEN-1 doctrine: a spawned child never opens a window of its own. */
     process->setCreateProcessArgumentsModifier( []( QProcess::CreateProcessArguments *args ) {

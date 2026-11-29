@@ -33,6 +33,9 @@ struct QueuedJob
     qint64 etaMs = -1;
     int exitCode = -1;
     QString message;
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1: asked for GPU export. It is used only while a GPU export proof is valid
+     * for this machine (BatchManager::gpuExportAllowed); otherwise the job runs on the CPU. */
+    bool gpuExport = false;
 
     /* Run-local (not persisted): per-clip counts and the rate window of the current child. */
     QMap<QString, qint64> clipDone;

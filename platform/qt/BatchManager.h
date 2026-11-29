@@ -13,10 +13,16 @@
  *          cancel all
  *
  * Rendered-video jobs are refused until the receipt parity check (`MLVApp --receipt-parity`) has passed on
- * a real venue and someone turns them on (setting "batchQueue/renderedJobsAllowed"); CDNG jobs run now. */
+ * a real venue and someone turns them on (setting "batchQueue/renderedJobsAllowed"); CDNG jobs run now.
+ *
+ * GPU CDNG export (IN-APP-BATCH-GPU-EXPORT-GATE-1) is locked until this machine has proved it: Verify GPU
+ * export runs a queued CDNG job once on the CPU and once on the GPU and compares every output file byte for
+ * byte (GpuExportProof). Only a passing proof for this exact build, CUDA backend, GPU and driver unlocks
+ * it; a job that asked for the GPU while no valid proof exists runs on the CPU and says so. */
 
 #include "BatchJobStore.h"
 #include "BatchWorkerPool.h"
+#include "GpuExportProof.h"
 
 #include <QJsonObject>
 #include <QObject>
@@ -43,7 +49,7 @@ public:
 
     QString newJobId() { return m_store.newJobId(); }
     /* Validate, write the job file and queue the job. */
-    bool addJob( const BatchJob &job, qint64 estimatedFrames, QString *error );
+    bool addJob( const BatchJob &job, qint64 estimatedFrames, QString *error, bool gpuExport = false );
     void removeJob( const QString &id );
     void moveJob( const QString &id, int delta );
 
@@ -60,10 +66,29 @@ public:
     bool queueRunning() const { return m_queueRunning; }
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
+    /* GPU export gate. */
+    QString gpuProofPath() const;
+    /* This machine's build/backend/GPU/driver, computed once per app run. */
+    const GpuExportIdentity &gpuIdentity();
+    /* True only while the latest proof passed for exactly gpuIdentity(); *why says what is missing. */
+    bool gpuExportAllowed( QString *why = nullptr );
+    /* The latest proof (passed or not), if one was recorded. */
+    bool latestGpuProof( GpuExportProof *out );
+    /* Export the job once on the CPU and once on the GPU into a scratch folder, compare, record the proof.
+     * Needs the queue idle. */
+    bool verifyGpuExport( const QString &jobId, QString *error );
+    void cancelGpuVerification();
+    bool gpuVerificationRunning() const { return m_proofRun.active; }
+
+    static constexpr const char *kProofCpuId = "gpu-proof-cpu";
+    static constexpr const char *kProofGpuId = "gpu-proof-gpu";
+
 signals:
     void queueChanged();                 /* rows added, removed, moved, or queue state changed */
     void jobChanged( const QString &id ); /* one job's state or progress changed */
     void jobLog( const QString &id, const QString &line );
+    void gpuProofChanged();              /* a verification started, finished or was cancelled */
+    void gpuProofStatus( const QString &text );
 
 private slots:
     void onJobEvent( const QString &id, const QJsonObject &event );
@@ -72,15 +97,31 @@ private slots:
 private:
     enum class StopIntent { None, Pause, Cancel };
 
+    struct ProofRun
+    {
+        bool active = false;
+        bool comparing = false;
+        QString root;
+        QueuedJob cpuJob;
+        QueuedJob gpuJob;
+        GpuExportProof proof;
+    };
+
     void schedule();
     bool launch( QueuedJob *job );
     void persist();
+    void onProofStageFinished( const QString &id, int exitCode, bool stopped );
+    void compareProof();
+    void finishProof( bool record );
 
     BatchJobStore m_store;
     BatchWorkerPool m_pool;
     bool m_queueRunning = false;
     QHash<QString, StopIntent> m_stopIntent;
     QHash<QString, QString> m_lastLog;
+    GpuExportIdentity m_identity;
+    bool m_identityKnown = false;
+    ProofRun m_proofRun;
 };
 
 #endif // BATCHMANAGER_H

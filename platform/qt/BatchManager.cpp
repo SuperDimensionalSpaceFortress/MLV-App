@@ -3,10 +3,13 @@
 #include "AutomationSettings.h"
 #include "../../src/batch/BatchRenderedVideoPlan.h"
 
+#include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QThread>
 
 namespace {
 
@@ -54,7 +57,7 @@ bool BatchManager::loadQueue( QString *error )
     return ok;
 }
 
-bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString *error )
+bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString *error, bool gpuExport )
 {
     if( isRenderedFormat( job.exportFormat ) && !renderedJobsAllowed() )
     {
@@ -70,6 +73,7 @@ bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString 
     }
     if( !m_store.add( job, estimatedFrames, error ) ) return false;
     QueuedJob *q = m_store.find( job.id );
+    q->gpuExport = gpuExport && !isRenderedFormat( job.exportFormat );
     if( !m_store.writeJobFile( *q, error ) )
     {
         m_store.remove( job.id );
@@ -193,7 +197,7 @@ void BatchManager::clearFinished()
 
 void BatchManager::schedule()
 {
-    if( !m_queueRunning ) return;
+    if( !m_queueRunning || m_proofRun.active ) return;
     while( m_pool.hasFreeSlot() )
     {
         const QString id = m_store.nextQueued();
@@ -215,8 +219,12 @@ bool BatchManager::launch( QueuedJob *job )
 {
     BatchJobStore::resetRun( job );
     QString error;
+    /* The gate is re-checked at every launch: a driver or app update since the job was queued locks it. */
+    QString why;
+    const bool gpu = job->gpuExport && gpuExportAllowed( &why );
+    if( job->gpuExport && !gpu ) job->message = tr( "GPU export is not verified (%1); running on the CPU" ).arg( why );
     if( !m_store.writeJobFile( *job, &error )
-     || !m_pool.start( job->job.id, m_store.jobFilePath( job->job.id ), &error ) )
+     || !m_pool.start( job->job.id, m_store.jobFilePath( job->job.id ), gpu, &error ) )
     {
         job->state = QueuedJobState::Failed;
         job->message = error;
@@ -232,6 +240,16 @@ bool BatchManager::launch( QueuedJob *job )
 
 void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
 {
+    if( m_proofRun.active && ( id == QLatin1String( kProofCpuId ) || id == QLatin1String( kProofGpuId ) ) )
+    {
+        QueuedJob *run = id == QLatin1String( kProofCpuId ) ? &m_proofRun.cpuJob : &m_proofRun.gpuJob;
+        if( id == QLatin1String( kProofGpuId ) ) m_proofRun.proof.addGpuEvent( event );
+        if( BatchJobStore::applyEvent( run, event ) )
+            emit gpuProofStatus( tr( "Verifying GPU export: %1 run, %2/%3 frames" )
+                                 .arg( id == QLatin1String( kProofCpuId ) ? tr( "CPU" ) : tr( "GPU" ) )
+                                 .arg( run->framesDone ).arg( qMax( run->framesTotal, run->framesDone ) ) );
+        return;
+    }
     QueuedJob *q = m_store.find( id );
     if( !q ) return;
     if( BatchJobStore::applyEvent( q, event ) ) emit jobChanged( id );
@@ -239,6 +257,11 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
 
 void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped )
 {
+    if( m_proofRun.active && ( id == QLatin1String( kProofCpuId ) || id == QLatin1String( kProofGpuId ) ) )
+    {
+        onProofStageFinished( id, exitCode, stopped );
+        return;
+    }
     const StopIntent intent = m_stopIntent.take( id );
     QueuedJob *q = m_store.find( id );
     if( q )
@@ -271,4 +294,193 @@ void BatchManager::persist()
 {
     QString error;
     m_store.save( &error );
+}
+
+/* ---- GPU export gate (IN-APP-BATCH-GPU-EXPORT-GATE-1) ---- */
+
+QString BatchManager::gpuProofPath() const
+{
+    return QDir( m_store.directory() ).filePath( QStringLiteral("gpu-export-proof.json") );
+}
+
+const GpuExportIdentity &BatchManager::gpuIdentity()
+{
+    if( !m_identityKnown )
+    {
+        m_identity = gpu_export_proof::currentIdentity( m_pool.program() );
+        m_identityKnown = true;
+    }
+    return m_identity;
+}
+
+bool BatchManager::latestGpuProof( GpuExportProof *out )
+{
+    QString error;
+    return GpuExportProof::load( gpuProofPath(), out, &error );
+}
+
+bool BatchManager::gpuExportAllowed( QString *why )
+{
+    GpuExportProof proof;
+    if( !latestGpuProof( &proof ) )
+    {
+        if( why ) *why = tr( "GPU export has not been verified on this machine" );
+        return false;
+    }
+    return proof.validFor( gpuIdentity(), why );
+}
+
+bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
+{
+    if( m_proofRun.active )
+    {
+        if( error ) *error = tr( "A GPU verification is already running." );
+        return false;
+    }
+    if( m_queueRunning || m_pool.runningCount() > 0 )
+    {
+        if( error ) *error = tr( "Pause the queue and wait for running jobs to stop before verifying." );
+        return false;
+    }
+    const QueuedJob *q = m_store.find( jobId );
+    if( !q || isRenderedFormat( q->job.exportFormat ) )
+    {
+        if( error ) *error = tr( "Select a CinemaDNG job with a Dual ISO clip to verify with." );
+        return false;
+    }
+    m_identityKnown = false; /* re-read the GPU and driver for every verification */
+    const GpuExportIdentity &id = gpuIdentity();
+    if( !id.complete() )
+    {
+        if( error )
+            *error = id.reconDllSha256.isEmpty()
+                ? tr( "No CUDA backend at %1." ).arg( id.reconDllPath )
+                : tr( "No NVIDIA GPU found (nvidia-smi did not answer)." );
+        return false;
+    }
+
+    /* Two full exports need the space a real export needs, so they go on the job's own destination drive. */
+    const QString base = QDir( q->job.outputPath ).filePath( QStringLiteral(".mlvapp-gpu-proof") );
+    QDir( base ).removeRecursively(); /* frames of an earlier, interrupted verification */
+    m_proofRun = ProofRun();
+    m_proofRun.root = QDir( base ).filePath( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmssZ") ) );
+    m_proofRun.proof.identity = id;
+    m_proofRun.proof.createdUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODate );
+    QStringList names;
+    for( const BatchJobClip &clip : q->job.clips ) names << QFileInfo( clip.path ).completeBaseName();
+    m_proofRun.proof.jobName = names.join( QStringLiteral(", ") );
+
+    for( int side = 0; side < 2; ++side )
+    {
+        QueuedJob &run = side == 0 ? m_proofRun.cpuJob : m_proofRun.gpuJob;
+        run = QueuedJob();
+        run.job = q->job;
+        run.job.id = QLatin1String( side == 0 ? kProofCpuId : kProofGpuId );
+        run.job.outputPath = QDir( m_proofRun.root ).filePath( side == 0 ? QStringLiteral("cpu") : QStringLiteral("gpu") );
+        run.job.resume = false;
+        run.job.skipErrors = false; /* a skipped frame would hide a failure */
+        run.framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
+        QDir().mkpath( run.job.outputPath );
+        if( !m_store.writeJobFile( run, error ) )
+        {
+            m_proofRun = ProofRun();
+            return false;
+        }
+    }
+    m_proofRun.active = true;
+    QString startError;
+    if( !m_pool.start( QLatin1String( kProofCpuId ), m_store.jobFilePath( QLatin1String( kProofCpuId ) ), false, &startError ) )
+    {
+        if( error ) *error = startError;
+        finishProof( false );
+        return false;
+    }
+    emit gpuProofChanged();
+    emit gpuProofStatus( tr( "Verifying GPU export: CPU run" ) );
+    return true;
+}
+
+void BatchManager::cancelGpuVerification()
+{
+    if( !m_proofRun.active || m_proofRun.comparing ) return;
+    m_pool.stop( QLatin1String( kProofCpuId ) );
+    m_pool.stop( QLatin1String( kProofGpuId ) );
+}
+
+void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool stopped )
+{
+    if( stopped )
+    {
+        /* A cancelled verification proves nothing and must not replace the previous proof. */
+        emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+        finishProof( false );
+        return;
+    }
+    if( id == QLatin1String( kProofCpuId ) )
+    {
+        m_proofRun.proof.cpuExitCode = exitCode;
+        if( exitCode != 0 )
+        {
+            finishProof( true );
+            return;
+        }
+        QString error;
+        if( !m_pool.start( QLatin1String( kProofGpuId ), m_store.jobFilePath( QLatin1String( kProofGpuId ) ), true, &error ) )
+        {
+            m_proofRun.proof.gpuExitCode = -1;
+            finishProof( true );
+            return;
+        }
+        emit gpuProofStatus( tr( "Verifying GPU export: GPU run" ) );
+        return;
+    }
+    m_proofRun.proof.gpuExitCode = exitCode;
+    if( exitCode != 0 )
+    {
+        finishProof( true );
+        return;
+    }
+    compareProof();
+}
+
+void BatchManager::compareProof()
+{
+    /* Reading two full frame sequences can take minutes: it runs off the UI thread, on a copy. */
+    m_proofRun.comparing = true;
+    emit gpuProofStatus( tr( "Verifying GPU export: comparing every file byte for byte" ) );
+    GpuExportProof *work = new GpuExportProof( m_proofRun.proof );
+    const QString cpuRoot = m_proofRun.cpuJob.job.outputPath;
+    const QString gpuRoot = m_proofRun.gpuJob.job.outputPath;
+    QThread *thread = QThread::create( [work, cpuRoot, gpuRoot]() {
+        QString error;
+        if( !work->compareTrees( cpuRoot, gpuRoot, &error ) ) work->mismatchedCount = qMax<qint64>( work->mismatchedCount, 1 );
+    } );
+    connect( thread, &QThread::finished, this, [this, work, thread]() {
+        m_proofRun.proof = *work;
+        delete work;
+        thread->deleteLater();
+        m_proofRun.comparing = false;
+        finishProof( true );
+    } );
+    thread->start();
+}
+
+void BatchManager::finishProof( bool record )
+{
+    if( record )
+    {
+        QString error;
+        m_proofRun.proof.save( gpuProofPath(), &error );
+        QString why;
+        const bool ok = m_proofRun.proof.passed( &why );
+        emit gpuProofStatus( ok ? tr( "GPU export verified: %1 files identical to the CPU export, %2 frames from the GPU" )
+                                      .arg( m_proofRun.proof.filesCompared ).arg( m_proofRun.proof.gpuFramesTotal() )
+                                : tr( "GPU export NOT verified: %1" ).arg( why ) );
+    }
+    QFile::remove( m_store.jobFilePath( QLatin1String( kProofCpuId ) ) );
+    QFile::remove( m_store.jobFilePath( QLatin1String( kProofGpuId ) ) );
+    if( !m_proofRun.root.isEmpty() ) QDir( m_proofRun.root ).removeRecursively();
+    m_proofRun = ProofRun();
+    emit gpuProofChanged();
+    schedule();
 }

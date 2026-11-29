@@ -100,6 +100,7 @@ bool BatchJobStore::load( QString *error )
         q.estimateTotal = static_cast<qint64>( o.value( QStringLiteral("estimateTotal") ).toDouble( q.framesTotal ) );
         q.exitCode = o.value( QStringLiteral("exitCode") ).toInt( -1 );
         q.message = o.value( QStringLiteral("message") ).toString();
+        q.gpuExport = o.value( QStringLiteral("gpuExport") ).toBool( false );
         m_jobs.append( q );
     }
     return true;
@@ -118,6 +119,7 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("estimateTotal"), static_cast<double>( q.estimateTotal ) );
         o.insert( QStringLiteral("exitCode"), q.exitCode );
         o.insert( QStringLiteral("message"), q.message );
+        o.insert( QStringLiteral("gpuExport"), q.gpuExport );
         jobs.append( o );
     }
     QJsonObject root;
