@@ -1,0 +1,699 @@
+// LOOK-ASSIST-FLAVOR-DISTINCT-1: the Look Assist flavors must stay visibly distinct from each other.
+//
+// Every flavor is rendered through the real processing engine (the tracked tiny fixture's receipt-applied processing
+// object, so the app's own profile, gamut and tonemapping) over four synthetic, scene-linear test scenes:
+//   daylight       a 24-patch colour chart and a grey ramp under full light             (BrightSun preset rows)
+//   low key        the chart at 1/8 of the light, a near-black field and two lamps     (Night preset rows)
+//   skin           eight skin tones from deep to fair, large, plus the chart           (Shade preset rows)
+//   high contrast  the chart in shadow (x0.2) beside the chart in sun (x3) and a ramp  (ArtificialLights preset rows)
+// Each flavor gets exactly the sliders the app gives it (presetForLookAssistScene: Classic's analysis preset with the
+// flavor's deltas laid over) and its gradation curve, pushed the way the GUI pushes them. White balance and exposure are
+// the same for every flavor, as in the app.
+//
+// For every pair of flavors and every scene the test measures the per-pixel CIEDE2000 colour difference (sRGB D65 ->
+// CIELAB) and pins:  mean dE00 >= kMinMeanDeltaE00  in EVERY scene. dE00 ~ 1 is a just-noticeable difference on a
+// side-by-side; 2-3 is visible to a casual viewer only when the two pictures are flipped in place. A look a user picks
+// from a list must read as a different look at a glance, without an A/B flip: kMinMeanDeltaE00 is 4.0, twice the
+// "visible on a flip" level, so no scene can show two flavors that a viewer would call the same grade.
+//
+// The report (DISTINCT lines on stderr; with MLVAPP_FLAVOR_DISTINCT_OUT=<file> also a markdown matrix) carries the
+// matrix and, per flavor and scene, the tone curve (L* at the ramp's p05 / p50 / p95), the mean chroma C*ab over the
+// chart, the skin hue, the foliage hue and the neutral patches' a* / b* lean.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+#include "look_assist_gradation_curve.h"
+#include "mlv_pipeline_fixture.h"
+
+#include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/mlv_include.h"
+
+#include <QFile>
+#include <QRegularExpression>
+#include <QString>
+#include <QStringList>
+#include <QTextStream>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+using namespace lookassist;
+
+namespace
+{
+
+const double kMinMeanDeltaE00 = 4.0;
+
+// ---- colour science: sRGB (D65) <-> XYZ <-> CIELAB, CIEDE2000 ----
+double srgbToLinear( double v )
+{
+    return v <= 0.04045 ? v / 12.92 : std::pow( ( v + 0.055 ) / 1.055, 2.4 );
+}
+
+double linearToSrgb( double v )
+{
+    v = std::max( 0.0, v );
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow( v, 1.0 / 2.4 ) - 0.055;
+}
+
+struct Lab { double L = 0.0, a = 0.0, b = 0.0; };
+
+void linearSrgbToXyz( const double rgb[3], double xyz[3] )
+{
+    xyz[0] = 0.4124564 * rgb[0] + 0.3575761 * rgb[1] + 0.1804375 * rgb[2];
+    xyz[1] = 0.2126729 * rgb[0] + 0.7151522 * rgb[1] + 0.0721750 * rgb[2];
+    xyz[2] = 0.0193339 * rgb[0] + 0.1191920 * rgb[1] + 0.9503041 * rgb[2];
+}
+
+Lab srgb16ToLab( const uint16_t *px )
+{
+    const double rgb[3] = { srgbToLinear( px[0] / 65535.0 ), srgbToLinear( px[1] / 65535.0 ), srgbToLinear( px[2] / 65535.0 ) };
+    double xyz[3];
+    linearSrgbToXyz( rgb, xyz );
+    const double white[3] = { 0.95047, 1.0, 1.08883 };
+    auto f = []( double t ) { return t > 216.0 / 24389.0 ? std::cbrt( t ) : ( 24389.0 / 27.0 * t + 16.0 ) / 116.0; };
+    const double fx = f( xyz[0] / white[0] ), fy = f( xyz[1] / white[1] ), fz = f( xyz[2] / white[2] );
+    Lab lab;
+    lab.L = 116.0 * fy - 16.0;
+    lab.a = 500.0 * ( fx - fy );
+    lab.b = 200.0 * ( fy - fz );
+    return lab;
+}
+
+// Sharma, Wu, Dalal (2005), kL = kC = kH = 1.
+double deltaE2000( const Lab &p, const Lab &q )
+{
+    const double kPi = 3.14159265358979323846;
+    const double deg = kPi / 180.0;
+    const double c1 = std::hypot( p.a, p.b ), c2 = std::hypot( q.a, q.b );
+    const double cMean = 0.5 * ( c1 + c2 );
+    const double c7 = std::pow( cMean, 7.0 );
+    const double g = 0.5 * ( 1.0 - std::sqrt( c7 / ( c7 + std::pow( 25.0, 7.0 ) ) ) );
+    const double a1 = ( 1.0 + g ) * p.a, a2 = ( 1.0 + g ) * q.a;
+    const double cp1 = std::hypot( a1, p.b ), cp2 = std::hypot( a2, q.b );
+    auto hueOf = [&]( double b, double a ) {
+        if( a == 0.0 && b == 0.0 ) return 0.0;
+        double h = std::atan2( b, a ) / deg;
+        return h < 0.0 ? h + 360.0 : h;
+    };
+    const double h1 = hueOf( p.b, a1 ), h2 = hueOf( q.b, a2 );
+    const double dL = q.L - p.L;
+    const double dC = cp2 - cp1;
+    double dh = 0.0;
+    if( cp1 * cp2 != 0.0 )
+    {
+        dh = h2 - h1;
+        if( dh > 180.0 ) dh -= 360.0;
+        else if( dh < -180.0 ) dh += 360.0;
+    }
+    const double dH = 2.0 * std::sqrt( cp1 * cp2 ) * std::sin( dh * deg / 2.0 );
+    const double lMean = 0.5 * ( p.L + q.L );
+    const double cpMean = 0.5 * ( cp1 + cp2 );
+    double hMean = h1 + h2;
+    if( cp1 * cp2 != 0.0 )
+    {
+        if( std::fabs( h1 - h2 ) > 180.0 ) hMean = ( h1 + h2 < 360.0 ) ? ( h1 + h2 + 360.0 ) / 2.0 : ( h1 + h2 - 360.0 ) / 2.0;
+        else hMean = ( h1 + h2 ) / 2.0;
+    }
+    const double t = 1.0 - 0.17 * std::cos( ( hMean - 30.0 ) * deg ) + 0.24 * std::cos( 2.0 * hMean * deg )
+                   + 0.32 * std::cos( ( 3.0 * hMean + 6.0 ) * deg ) - 0.20 * std::cos( ( 4.0 * hMean - 63.0 ) * deg );
+    const double dTheta = 30.0 * std::exp( -std::pow( ( hMean - 275.0 ) / 25.0, 2.0 ) );
+    const double cp7 = std::pow( cpMean, 7.0 );
+    const double rc = 2.0 * std::sqrt( cp7 / ( cp7 + std::pow( 25.0, 7.0 ) ) );
+    const double sl = 1.0 + 0.015 * std::pow( lMean - 50.0, 2.0 ) / std::sqrt( 20.0 + std::pow( lMean - 50.0, 2.0 ) );
+    const double sc = 1.0 + 0.045 * cpMean;
+    const double sh = 1.0 + 0.015 * cpMean * t;
+    const double rt = -std::sin( 2.0 * dTheta * deg ) * rc;
+    const double tl = dL / sl, tc = dC / sc, th = dH / sh;
+    return std::sqrt( tl * tl + tc * tc + th * th + rt * tc * th );
+}
+
+// ---- the synthetic scenes (scene-linear sRGB, then XYZ: the processing object's camera matrix is set to identity,
+// so its "camera" space is XYZ and its own Rec.709 output conversion applies) ----
+const int kPatch = 24;
+
+// ColorChecker Classic, sRGB 8-bit (the commonly published D65 values).
+const int kChart[24][3] = {
+    { 115, 82, 68 }, { 194, 150, 130 }, { 98, 122, 157 }, { 87, 108, 67 }, { 133, 128, 177 }, { 103, 189, 170 },
+    { 214, 126, 44 }, { 80, 91, 166 }, { 193, 90, 99 }, { 94, 60, 108 }, { 157, 188, 64 }, { 224, 163, 46 },
+    { 56, 61, 150 }, { 70, 148, 73 }, { 175, 54, 60 }, { 231, 199, 31 }, { 187, 86, 149 }, { 8, 133, 161 },
+    { 243, 243, 242 }, { 200, 200, 200 }, { 160, 160, 160 }, { 122, 122, 121 }, { 85, 85, 85 }, { 52, 52, 52 },
+};
+const int kFoliagePatch = 3;      // foliage
+const int kYellowGreenPatch = 10; // yellow green
+const int kGreyPatches[] = { 19, 20, 21, 22 };
+
+// Eight skin tones, deep to fair (sRGB 8-bit; spread around the chart's dark and light skin patches).
+const int kSkin[8][3] = {
+    { 82, 55, 42 }, { 115, 82, 68 }, { 141, 98, 76 }, { 168, 117, 92 },
+    { 189, 135, 108 }, { 194, 150, 130 }, { 222, 171, 146 }, { 236, 196, 176 },
+};
+
+enum class Region { Background, Chart, Skin, Ramp, Lamp };
+
+struct Scene
+{
+    const char *name = "";
+    LookAssistScene preset = LookAssistScene::Shade;
+    int width = 0, height = 0;
+    std::vector<double> linear;      // 3 per pixel, scene-linear sRGB (1.0 = diffuse white under the key light)
+    std::vector<Region> region;
+    std::vector<int> patch;          // the chart / skin index of the pixel, -1 elsewhere
+};
+
+void fill( Scene *s, int x0, int y0, int w, int h, const double rgb[3], Region r, int patch )
+{
+    for( int y = y0; y < y0 + h; ++y )
+        for( int x = x0; x < x0 + w; ++x )
+        {
+            const size_t i = static_cast<size_t>( y ) * s->width + x;
+            for( int c = 0; c < 3; ++c ) s->linear[i * 3 + c] = rgb[c];
+            s->region[i] = r;
+            s->patch[i] = patch;
+        }
+}
+
+void beginScene( Scene *s, int width, int height, double background )
+{
+    s->width = width;
+    s->height = height;
+    s->linear.assign( static_cast<size_t>( width ) * height * 3, background );
+    s->region.assign( static_cast<size_t>( width ) * height, Region::Background );
+    s->patch.assign( static_cast<size_t>( width ) * height, -1 );
+}
+
+void chart( Scene *s, int x0, int y0, double light )
+{
+    for( int i = 0; i < 24; ++i )
+    {
+        double rgb[3];
+        for( int c = 0; c < 3; ++c ) rgb[c] = srgbToLinear( kChart[i][c] / 255.0 ) * light;
+        fill( s, x0 + ( i % 6 ) * kPatch, y0 + ( i / 6 ) * kPatch, kPatch, kPatch, rgb, Region::Chart, i );
+    }
+}
+
+void skinRow( Scene *s, int x0, int y0, int size, double light )
+{
+    for( int i = 0; i < 8; ++i )
+    {
+        double rgb[3];
+        for( int c = 0; c < 3; ++c ) rgb[c] = srgbToLinear( kSkin[i][c] / 255.0 ) * light;
+        fill( s, x0 + ( i % 4 ) * size, y0 + ( i / 4 ) * size, size, size, rgb, Region::Skin, i );
+    }
+}
+
+void ramp( Scene *s, int x0, int y0, int w, int h, double top )
+{
+    // 48 steps, even in stops from top/256 to top, then a black step: a tone curve read straight off the picture.
+    const int steps = 48;
+    for( int i = 0; i < steps; ++i )
+    {
+        const double v = top * std::pow( 2.0, -8.0 + 8.0 * i / ( steps - 1 ) );
+        const double rgb[3] = { v, v, v };
+        const int xa = x0 + i * w / steps, xb = x0 + ( i + 1 ) * w / steps;
+        fill( s, xa, y0, xb - xa, h, rgb, Region::Ramp, i );
+    }
+}
+
+std::vector<Scene> scenes()
+{
+    std::vector<Scene> out;
+    {
+        Scene s; s.name = "daylight"; s.preset = LookAssistScene::BrightSun;
+        beginScene( &s, 10 * kPatch, 4 * kPatch + kPatch, 0.20 );
+        chart( &s, 0, 0, 1.0 );
+        skinRow( &s, 6 * kPatch, 0, kPatch, 1.0 );
+        ramp( &s, 0, 4 * kPatch, 10 * kPatch, kPatch, 1.6 );
+        out.push_back( s );
+    }
+    {
+        Scene s; s.name = "low key"; s.preset = LookAssistScene::Night;
+        beginScene( &s, 6 * kPatch + 2 * kPatch, 4 * kPatch + kPatch, 0.004 );
+        chart( &s, 0, 0, 0.125 );
+        const double lamp[3] = { 2.6, 1.9, 1.1 };
+        fill( &s, 6 * kPatch + 8, 8, 16, 16, lamp, Region::Lamp, -1 );
+        fill( &s, 7 * kPatch + 4, 2 * kPatch + 8, 12, 12, lamp, Region::Lamp, -1 );
+        ramp( &s, 0, 4 * kPatch, 8 * kPatch, kPatch, 0.5 );
+        out.push_back( s );
+    }
+    {
+        Scene s; s.name = "skin"; s.preset = LookAssistScene::Shade;
+        beginScene( &s, 6 * kPatch + 4 * 2 * kPatch, 4 * kPatch + kPatch, 0.18 );
+        chart( &s, 0, 0, 0.8 );
+        skinRow( &s, 6 * kPatch, 0, 2 * kPatch, 0.8 );
+        ramp( &s, 0, 4 * kPatch, 6 * kPatch + 8 * kPatch, kPatch, 1.2 );
+        out.push_back( s );
+    }
+    {
+        Scene s; s.name = "high contrast"; s.preset = LookAssistScene::ArtificialLights;
+        beginScene( &s, 12 * kPatch, 4 * kPatch + kPatch, 0.03 );
+        chart( &s, 0, 0, 0.2 );
+        chart( &s, 6 * kPatch, 0, 3.0 );
+        ramp( &s, 0, 4 * kPatch, 12 * kPatch, kPatch, 6.0 );
+        out.push_back( s );
+    }
+    return out;
+}
+
+// ---- rendering ----
+struct Render
+{
+    std::vector<uint16_t> rgb;
+    std::vector<Lab> lab;
+};
+
+struct Engine
+{
+    MlvPipelineFixture fixture;
+    double gain[3] = { 1.0, 1.0, 1.0 };   // per-channel input gains that make Classic's grey neutral
+    double exposure = 0.0;                // stops: Classic's mid grey at L* ~ 50 in the daylight scene
+    bool ok = false;
+
+    bool open()
+    {
+        QString error;
+        if( !fixture.openClipFile( repo_file_path( QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv") ), &error ) )
+            return false;
+        if( !fixture.applyReceipt( &error ) ) return false;
+        double identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        processingSetCamMatrix( fixture.processing(), identity, identity );
+        ok = true;
+        return true;
+    }
+
+    Render render( const Scene &s, const LookAssistPreset &p, const QString &curve )
+    {
+        processingObject_t *proc = fixture.processing();
+        // The app's slider handlers (MainWindow.cpp on_horizontalSlider*_valueChanged), as look_assist_flavor_run.h.
+        processingSetExposureStops( proc, exposure );
+        processingSetSimpleContrast( proc, p.contrast / 100.0 );
+        processingSetPivot( proc, p.pivot / 100.0 );
+        processingSetVibrance( proc, std::pow( ( p.vibrance + 100 ) / 200.0 * 2.0, std::log( 3.6 ) / std::log( 2.0 ) ) );
+        processingSetShadows( proc, p.shadows * 1.5 / 100.0 );
+        processingSetHighlights( proc, p.highlights * 1.5 / 100.0 );
+        if( curve.isEmpty() )
+            for( int ch = 0; ch < 4; ++ch ) processingSetGCurve( proc, 0, nullptr, nullptr, static_cast<uint8_t>( ch ) );
+        else
+            lookAssistTestApplyGradationCurve( proc, curve );
+
+        const size_t n = static_cast<size_t>( s.width ) * s.height;
+        std::vector<uint16_t> input( n * 3 );
+        for( size_t i = 0; i < n; ++i )
+        {
+            double lin[3], xyz[3];
+            for( int c = 0; c < 3; ++c ) lin[c] = s.linear[i * 3 + c];
+            linearSrgbToXyz( lin, xyz );
+            for( int c = 0; c < 3; ++c )
+            {
+                // Diffuse white at a quarter of the 16-bit range: three stops of headroom over the key light (the high
+                // contrast scene's sun side and the lamps clip, as they would in camera).
+                const double v = xyz[c] * gain[c] * 16383.0;
+                input[i * 3 + c] = static_cast<uint16_t>( std::clamp( v, 0.0, 65535.0 ) );
+            }
+        }
+        Render out;
+        out.rgb.assign( n * 3, 0 );
+        applyProcessingObject( proc, s.width, s.height, input.data(), out.rgb.data(), 1, 1, 0 );
+        out.lab.resize( n );
+        for( size_t i = 0; i < n; ++i ) out.lab[i] = srgb16ToLab( &out.rgb[i * 3] );
+        return out;
+    }
+};
+
+LookAssistStats statsFor( LookAssistScene scene )
+{
+    // A plain, neutral, well-exposed thumbnail for the scene: the preset's tone sliders, not its rescue branches.
+    LookAssistStats st;
+    const bool night = scene == LookAssistScene::Night;
+    st.median = night ? 40.0 : 110.0;
+    st.p05 = night ? 8.0 : 30.0;
+    st.p95 = night ? 150.0 : 210.0;
+    st.p99 = night ? 200.0 : 235.0;
+    st.dynamicRange = st.p95 - st.p05;
+    st.midtoneFraction = night ? 0.35 : 0.8;
+    st.medianR = st.medianG = st.medianB = st.median;
+    st.balanceR = st.balanceG = st.balanceB = st.median;
+    st.balanceSamples = 4000;
+    st.visibleMeanR = st.visibleMeanG = st.visibleMeanB = st.median;
+    st.visibleSamples = 4000;
+    return st;
+}
+
+// The sliders and the curve the app gives `flavor` in `scene`.
+LookAssistPreset presetFor( LookAssistScene scene, LookAssistFlavor flavor )
+{
+    const LookAssistStats st = statsFor( scene );
+    return presetForLookAssistScene( scene, st, nullptr, nullptr, flavor );
+}
+
+double meanOver( const Scene &s, const Render &r, Region region, int c )
+{
+    double sum = 0.0; int count = 0;
+    for( size_t i = 0; i < s.region.size(); ++i )
+        if( s.region[i] == region ) { sum += c == 0 ? r.lab[i].L : c == 1 ? r.lab[i].a : r.lab[i].b; ++count; }
+    return count ? sum / count : 0.0;
+}
+
+// Calibrate once on Classic's Shade preset: per-channel input gains so the chart's grey patches render neutral, and an
+// exposure so the middle grey (patch 21, sRGB 122) lands at L* 50 in the daylight scene.
+void calibrate( Engine *e )
+{
+    const std::vector<Scene> all = scenes();
+    const Scene &day = all[0];
+    const LookAssistPreset classic = presetFor( day.preset, LookAssistFlavor::Classic );
+    auto patchMeanRgb = [&]( const Render &r, int patch, double out[3] ) {
+        double sum[3] = { 0, 0, 0 }; int count = 0;
+        for( size_t i = 0; i < day.patch.size(); ++i )
+            if( day.region[i] == Region::Chart && day.patch[i] == patch )
+            {
+                for( int c = 0; c < 3; ++c ) sum[c] += srgbToLinear( r.rgb[i * 3 + c] / 65535.0 );
+                ++count;
+            }
+        for( int c = 0; c < 3; ++c ) out[c] = count ? sum[c] / count : 0.0;
+    };
+    for( int iteration = 0; iteration < 12; ++iteration )
+    {
+        const Render r = e->render( day, classic, QString() );
+        double rgb[3];
+        patchMeanRgb( r, 21, rgb );
+        const double grey = ( rgb[0] + rgb[1] + rgb[2] ) / 3.0;
+        // Neutralise in the output's linear RGB through the XYZ input (small corrections: a diagonal on XYZ is enough).
+        const double ratio[3] = { grey / std::max( rgb[0], 1e-6 ), grey / std::max( rgb[1], 1e-6 ), grey / std::max( rgb[2], 1e-6 ) };
+        e->gain[0] *= std::pow( ratio[0], 0.6 );
+        e->gain[1] *= std::pow( ratio[1], 0.6 );
+        e->gain[2] *= std::pow( ratio[2], 0.6 );
+        const double target = srgbToLinear( 0.4663 );   // L* 50
+        e->exposure += 0.8 * std::log2( target / std::max( grey, 1e-6 ) );
+    }
+}
+
+QList<LookAssistFlavor> flavorsUnderTest()
+{
+    return lookAssistFlavors();
+}
+
+struct PairStat { double mean = 0.0, p95 = 0.0; };
+
+PairStat compare( const Render &a, const Render &b )
+{
+    std::vector<double> d( a.lab.size() );
+    double sum = 0.0;
+    for( size_t i = 0; i < a.lab.size(); ++i ) { d[i] = deltaE2000( a.lab[i], b.lab[i] ); sum += d[i]; }
+    PairStat st;
+    st.mean = d.empty() ? 0.0 : sum / d.size();
+    if( !d.empty() )
+    {
+        const size_t k = static_cast<size_t>( 0.95 * ( d.size() - 1 ) );
+        std::nth_element( d.begin(), d.begin() + k, d.end() );
+        st.p95 = d[k];
+    }
+    return st;
+}
+
+double hueDeg( double a, double b )
+{
+    double h = std::atan2( b, a ) * 180.0 / 3.14159265358979323846;
+    return h < 0.0 ? h + 360.0 : h;
+}
+
+struct Summary
+{
+    double rampP05 = 0, rampP50 = 0, rampP95 = 0;   // L* of the ramp at its 5th / 50th / 95th step percentile
+    double chartChroma = 0;                         // mean C*ab over the chart's chromatic patches
+    double skinHue = 0, skinChroma = 0;
+    double foliageHue = 0;
+    double greyA = 0, greyB = 0;
+};
+
+Summary summarize( const Scene &s, const Render &r )
+{
+    Summary out;
+    std::vector<double> rampL;
+    double chroma = 0; int chromaN = 0;
+    double skinA = 0, skinB = 0; int skinN = 0;
+    double folA = 0, folB = 0; int folN = 0;
+    double greyA = 0, greyB = 0; int greyN = 0;
+    for( size_t i = 0; i < s.region.size(); ++i )
+    {
+        const Lab &l = r.lab[i];
+        if( s.region[i] == Region::Ramp ) rampL.push_back( l.L );
+        if( s.region[i] == Region::Chart )
+        {
+            const int p = s.patch[i];
+            if( p < 18 ) { chroma += std::hypot( l.a, l.b ); ++chromaN; }
+            if( p == kFoliagePatch || p == kYellowGreenPatch ) { folA += l.a; folB += l.b; ++folN; }
+            for( int g : kGreyPatches ) if( p == g ) { greyA += l.a; greyB += l.b; ++greyN; }
+            if( p == 0 || p == 1 ) { skinA += l.a; skinB += l.b; ++skinN; }
+        }
+        if( s.region[i] == Region::Skin ) { skinA += l.a; skinB += l.b; ++skinN; }
+    }
+    std::sort( rampL.begin(), rampL.end() );
+    if( !rampL.empty() )
+    {
+        out.rampP05 = rampL[static_cast<size_t>( 0.05 * ( rampL.size() - 1 ) )];
+        out.rampP50 = rampL[static_cast<size_t>( 0.50 * ( rampL.size() - 1 ) )];
+        out.rampP95 = rampL[static_cast<size_t>( 0.95 * ( rampL.size() - 1 ) )];
+    }
+    out.chartChroma = chromaN ? chroma / chromaN : 0;
+    if( skinN ) { out.skinHue = hueDeg( skinA / skinN, skinB / skinN ); out.skinChroma = std::hypot( skinA / skinN, skinB / skinN ); }
+    if( folN ) out.foliageHue = hueDeg( folA / folN, folB / folN );
+    if( greyN ) { out.greyA = greyA / greyN; out.greyB = greyB / greyN; }
+    return out;
+}
+
+QString displayName( LookAssistFlavor f )
+{
+    return lookAssistFlavorName( f );
+}
+
+TEST(LookAssistFlavorDistinctness, EveryPairOfFlavorsIsVisiblyDifferentInEveryScene)
+{
+    Engine engine;
+    ASSERT_TRUE( engine.open() );
+    calibrate( &engine );
+    std::fprintf( stderr, "DISTINCT calibration gain=%.4f/%.4f/%.4f exposure=%.3f stops\n", engine.gain[0], engine.gain[1],
+                  engine.gain[2], engine.exposure );
+
+    const QList<LookAssistFlavor> flavors = flavorsUnderTest();
+    ASSERT_TRUE( flavors.size() >= 2 );
+    const std::vector<Scene> all = scenes();
+
+    QString md;
+    QTextStream mdOut( &md );
+    mdOut << "Minimum pinned: mean CIEDE2000 >= " << kMinMeanDeltaE00 << " for every pair in every scene.\n\n";
+
+    // renders[scene][flavor]
+    std::vector<std::vector<Render>> renders( all.size() );
+    for( size_t si = 0; si < all.size(); ++si )
+    {
+        const Scene &s = all[si];
+        mdOut << "#### " << s.name << " (preset row " << static_cast<int>( s.preset ) << ")\n\n";
+        mdOut << "| flavor | contrast | pivot | shadows | highlights | vibrance | ramp L* p05/p50/p95 | chart C*ab | skin h / C | foliage h | grey a*/b* |\n";
+        mdOut << "|---|---|---|---|---|---|---|---|---|---|---|\n";
+        for( LookAssistFlavor f : flavors )
+        {
+            const LookAssistPreset p = presetFor( s.preset, f );
+            const QString curve = lookAssistGradationCurveForFlavor( f, s.preset );
+            renders[si].push_back( engine.render( s, p, curve ) );
+            const Summary sum = summarize( s, renders[si].back() );
+            std::fprintf( stderr, "DISTINCT scene=%s flavor=%s sliders c=%d pv=%d sh=%d hi=%d vib=%d ramp=%.1f/%.1f/%.1f chroma=%.2f"
+                          " skinHue=%.1f skinC=%.2f foliageHue=%.1f grey=%+.2f/%+.2f\n",
+                          s.name, qPrintable( displayName( f ) ), p.contrast, p.pivot, p.shadows, p.highlights, p.vibrance,
+                          sum.rampP05, sum.rampP50, sum.rampP95, sum.chartChroma, sum.skinHue, sum.skinChroma,
+                          sum.foliageHue, sum.greyA, sum.greyB );
+            mdOut << "| " << displayName( f ) << " | " << p.contrast << " | " << p.pivot << " | " << p.shadows << " | "
+                  << p.highlights << " | " << p.vibrance << " | "
+                  << QString::asprintf( "%.1f / %.1f / %.1f | %.1f | %.1f deg / %.1f | %.1f deg | %+.2f / %+.2f |\n",
+                                        sum.rampP05, sum.rampP50, sum.rampP95, sum.chartChroma, sum.skinHue,
+                                        sum.skinChroma, sum.foliageHue, sum.greyA, sum.greyB );
+        }
+        mdOut << "\n";
+    }
+
+    // The matrix: per pair, mean / p95 dE00 per scene, and the pair's worst (smallest) mean.
+    mdOut << "#### Pairwise CIEDE2000 (mean / p95 per scene)\n\n| pair |";
+    for( const Scene &s : all ) mdOut << " " << s.name << " |";
+    mdOut << " min mean |\n|---|";
+    for( size_t i = 0; i <= all.size(); ++i ) mdOut << "---|";
+    mdOut << "\n";
+    double worst = 1e9;
+    QString worstPair;
+    QStringList failures;
+    for( int i = 0; i < flavors.size(); ++i )
+        for( int j = i + 1; j < flavors.size(); ++j )
+        {
+            const QString pair = displayName( flavors[i] ) + QStringLiteral(" vs ") + displayName( flavors[j] );
+            mdOut << "| " << pair << " |";
+            double pairMin = 1e9;
+            for( size_t si = 0; si < all.size(); ++si )
+            {
+                const PairStat st = compare( renders[si][i], renders[si][j] );
+                std::fprintf( stderr, "DISTINCT pair=%s scene=%s dE00 mean=%.2f p95=%.2f\n", qPrintable( pair ), all[si].name,
+                              st.mean, st.p95 );
+                mdOut << QString::asprintf( " %.2f / %.2f |", st.mean, st.p95 );
+                pairMin = std::min( pairMin, st.mean );
+                if( st.mean < kMinMeanDeltaE00 )
+                    failures << QStringLiteral("%1 in %2: mean dE00 %3 < %4").arg( pair ).arg( QLatin1String( all[si].name ) )
+                                                                           .arg( st.mean, 0, 'f', 2 ).arg( kMinMeanDeltaE00 );
+            }
+            mdOut << QString::asprintf( " **%.2f** |\n", pairMin );
+            if( pairMin < worst ) { worst = pairMin; worstPair = pair; }
+        }
+    std::fprintf( stderr, "DISTINCT closest pair=%s min mean dE00=%.2f (pinned >= %.1f)\n", qPrintable( worstPair ), worst,
+                  kMinMeanDeltaE00 );
+    for( const QString &f : failures ) std::fprintf( stderr, "DISTINCT TOO-CLOSE %s\n", qPrintable( f ) );
+
+    const QString outPath = qEnvironmentVariable( "MLVAPP_FLAVOR_DISTINCT_OUT" );
+    if( !outPath.isEmpty() )
+    {
+        QFile file( outPath );
+        if( file.open( QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate ) ) file.write( md.toUtf8() );
+    }
+    ASSERT_TRUE( failures.isEmpty() );
+}
+
+// Report only (no assertion): the same matrix for the four flavors as they were BEFORE LOOK-ASSIST-FLAVOR-DISTINCT-1
+// (fork/master 6998e3f1c), when Film and Vision50d laid Cinematic's tone row (Vision50d + 12 vibrance) and only their curves
+// differed. The curves are unchanged by the card, so the legacy presets are rebuilt here from the Cinematic table.
+TEST(LookAssistFlavorDistinctness, ReportTheMatrixBeforeTheFlavorsWereSeparated)
+{
+    Engine engine;
+    ASSERT_TRUE( engine.open() );
+    calibrate( &engine );
+    const std::vector<Scene> all = scenes();
+    const LookAssistFlavor legacy[] = { LookAssistFlavor::Classic, LookAssistFlavor::Cinematic, LookAssistFlavor::Film,
+                                        LookAssistFlavor::Vision50d };
+    std::vector<std::vector<Render>> renders( all.size() );
+    for( size_t si = 0; si < all.size(); ++si )
+        for( LookAssistFlavor f : legacy )
+        {
+            LookAssistPreset p = presetFor( all[si].preset, LookAssistFlavor::Classic );
+            if( f != LookAssistFlavor::Classic )
+            {
+                const LookAssistFlavorDeltas d = lookAssistCinematicDeltasForScene( all[si].preset );
+                p.contrast = std::clamp( p.contrast + d.contrast, -100, 100 );
+                p.pivot = std::clamp( p.pivot + d.pivot, 0, 100 );
+                p.shadows = std::clamp( p.shadows + d.shadows, -100, 100 );
+                p.highlights = std::clamp( p.highlights + d.highlights, -100, 100 );
+                p.vibrance = std::clamp( p.vibrance + d.vibrance + ( f == LookAssistFlavor::Vision50d ? 12 : 0 ), -100, 100 );
+            }
+            renders[si].push_back( engine.render( all[si], p, lookAssistGradationCurveForFlavor( f, all[si].preset ) ) );
+        }
+    for( int i = 0; i < 4; ++i )
+        for( int j = i + 1; j < 4; ++j )
+        {
+            QString line = QStringLiteral("DISTINCT-BEFORE pair=%1 vs %2").arg( lookAssistFlavorName( legacy[i] ),
+                                                                                lookAssistFlavorName( legacy[j] ) );
+            double pairMin = 1e9;
+            for( size_t si = 0; si < all.size(); ++si )
+            {
+                const PairStat st = compare( renders[si][i], renders[si][j] );
+                line += QString::asprintf( " | %s %.2f/%.2f", all[si].name, st.mean, st.p95 );
+                pairMin = std::min( pairMin, st.mean );
+            }
+            line += QString::asprintf( " | min %.2f", pairMin );
+            std::fprintf( stderr, "%s\n", qPrintable( line ) );
+        }
+}
+
+// A tuning aid, off unless MLVAPP_FLAVOR_DISTINCT_SWEEP names a candidate file. One candidate per line:
+//   <label> <curve> <c,p,s,h,v>;<c,p,s,h,v>;<c,p,s,h,v>;<c,p,s,h,v>
+// the four delta rows in LookAssistScene order (Night, ArtificialLights, Shade, BrightSun) over Classic's preset, and
+// <curve> one of: none | film | vision50d | alexa | raw:<gradation curve string, no spaces>. It prints the same matrix for
+// the candidates (the "before" matrix of LOOK-ASSIST-FLAVOR-DISTINCT-1 is this run over the pre-card tables).
+TEST(LookAssistFlavorDistinctness, SweepCandidatesWhenAsked)
+{
+    const QString path = qEnvironmentVariable( "MLVAPP_FLAVOR_DISTINCT_SWEEP" );
+    if( path.isEmpty() ) return;
+    QFile file( path );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    struct Candidate { QString label, curve; LookAssistFlavorDeltas rows[4]; };
+    std::vector<Candidate> candidates;
+    for( const QString &raw : QString::fromUtf8( file.readAll() ).split( QLatin1Char('\n') ) )
+    {
+        const QString line = raw.trimmed();
+        if( line.isEmpty() || line.startsWith( QLatin1Char('#') ) ) continue;
+        const QStringList parts = line.split( QRegularExpression( QStringLiteral("\\s+") ) );
+        ASSERT_TRUE( parts.size() == 3 );
+        Candidate c;
+        c.label = parts[0];
+        c.curve = parts[1];
+        const QStringList rows = parts[2].split( QLatin1Char(';') );
+        ASSERT_TRUE( rows.size() == 4 );
+        for( int r = 0; r < 4; ++r )
+        {
+            const QStringList v = rows[r].split( QLatin1Char(',') );
+            ASSERT_TRUE( v.size() == 5 );
+            c.rows[r].contrast = v[0].toInt();
+            c.rows[r].pivot = v[1].toInt();
+            c.rows[r].shadows = v[2].toInt();
+            c.rows[r].highlights = v[3].toInt();
+            c.rows[r].vibrance = v[4].toInt();
+        }
+        candidates.push_back( c );
+    }
+    ASSERT_TRUE( candidates.size() >= 2 );
+
+    Engine engine;
+    ASSERT_TRUE( engine.open() );
+    calibrate( &engine );
+    const std::vector<Scene> all = scenes();
+    std::vector<std::vector<Render>> renders( all.size() );
+    for( size_t si = 0; si < all.size(); ++si )
+    {
+        const Scene &s = all[si];
+        const int row = static_cast<int>( s.preset );
+        for( const Candidate &c : candidates )
+        {
+            LookAssistPreset p = presetFor( s.preset, LookAssistFlavor::Classic );
+            p.contrast = std::clamp( p.contrast + c.rows[row].contrast, -100, 100 );
+            p.pivot = std::clamp( p.pivot + c.rows[row].pivot, 0, 100 );
+            p.shadows = std::clamp( p.shadows + c.rows[row].shadows, -100, 100 );
+            p.highlights = std::clamp( p.highlights + c.rows[row].highlights, -100, 100 );
+            p.vibrance = std::clamp( p.vibrance + c.rows[row].vibrance, -100, 100 );
+            QString curve;
+            if( c.curve == QLatin1String( "film" ) ) curve = lookAssistFilmGradationCurve( s.preset );
+            else if( c.curve == QLatin1String( "vision50d" ) ) curve = lookAssistVision50dGradationCurve( s.preset );
+            else if( c.curve == QLatin1String( "alexa" ) ) curve = lookAssistAlexaGradationCurve( s.preset );
+            else if( c.curve.startsWith( QLatin1String( "raw:" ) ) ) curve = c.curve.mid( 4 );
+            renders[si].push_back( engine.render( s, p, curve ) );
+            const Summary sum = summarize( s, renders[si].back() );
+            std::fprintf( stderr, "SWEEP scene=%s cand=%s sliders c=%d pv=%d sh=%d hi=%d vib=%d ramp=%.1f/%.1f/%.1f chroma=%.2f"
+                          " skinHue=%.1f skinC=%.2f foliageHue=%.1f grey=%+.2f/%+.2f\n",
+                          s.name, qPrintable( c.label ), p.contrast, p.pivot, p.shadows, p.highlights, p.vibrance,
+                          sum.rampP05, sum.rampP50, sum.rampP95, sum.chartChroma, sum.skinHue, sum.skinChroma,
+                          sum.foliageHue, sum.greyA, sum.greyB );
+        }
+    }
+    for( size_t i = 0; i < candidates.size(); ++i )
+        for( size_t j = i + 1; j < candidates.size(); ++j )
+        {
+            QString line = QStringLiteral("SWEEP pair=%1/%2").arg( candidates[i].label, candidates[j].label );
+            double pairMin = 1e9;
+            for( size_t si = 0; si < all.size(); ++si )
+            {
+                const PairStat st = compare( renders[si][i], renders[si][j] );
+                line += QString::asprintf( " | %s %.2f/%.2f", all[si].name, st.mean, st.p95 );
+                pairMin = std::min( pairMin, st.mean );
+            }
+            line += QString::asprintf( " | min %.2f%s", pairMin, pairMin < kMinMeanDeltaE00 ? " TOO-CLOSE" : "" );
+            std::fprintf( stderr, "%s\n", qPrintable( line ) );
+        }
+}
+
+TEST(LookAssistFlavorDistinctness, DeltaE2000MatchesTheSharmaReferencePairs)
+{
+    // Sharma, Wu, Dalal (2005) Table 1, pairs 1, 7, 15, 19 and 25.
+    struct Ref { Lab p, q; double de; };
+    const Ref refs[] = {
+        { { 50.0, 2.6772, -79.7751 }, { 50.0, 0.0, -82.7485 }, 2.0425 },
+        { { 50.0, 0.0, 0.0 }, { 50.0, -1.0, 2.0 }, 2.3669 },
+        { { 50.0, 2.4900, -0.0010 }, { 50.0, -2.4900, 0.0011 }, 7.2195 },
+        { { 50.0, 2.5, 0.0 }, { 73.0, 25.0, -18.0 }, 27.1492 },
+        { { 60.2574, -34.0099, 36.2677 }, { 60.4626, -34.1751, 39.4387 }, 1.2644 },
+    };
+    for( const Ref &r : refs ) ASSERT_NEAR( r.de, deltaE2000( r.p, r.q ), 1e-3 );
+}
+
+} // namespace

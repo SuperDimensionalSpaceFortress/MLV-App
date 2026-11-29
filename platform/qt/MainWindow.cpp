@@ -2388,9 +2388,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->comboBoxLookAssistFlavor->setItemData( 1, lookAssistFlavorName( LookAssistFlavor::Cinematic ) );
     // "Film grade", not "Film": the Profile preset "Film" is a different thing.
     ui->comboBoxLookAssistFlavor->setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "Colour-graded look: cool shadows, warm highlights" ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "Punchy S-curve: the most contrast, deep shadows, modest colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "Matte colour grade: lifted blacks, muted colour, cool shadows and warm highlights. White balance is the same as Classic's." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 3, lookAssistFlavorName( LookAssistFlavor::Vision50d ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast, neutral colour balance, richer colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast, open shadows, clean bright highlights, the richest colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, tr( "ARRI Alexa-style look (LogC to Rec.709): gentle contrast, a long soft highlight roll-off, lower saturation, slightly warm skin. White balance is the same as Classic's." ), Qt::ToolTipRole );
 
     /* Wire the "Abort batch export" button in BatchPrompts QMessageBox */
     BatchPrompts::setAbortBatchCallback([this]{ exportAbort(); });

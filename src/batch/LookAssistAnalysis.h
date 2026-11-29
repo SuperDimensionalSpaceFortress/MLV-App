@@ -603,7 +603,12 @@ LookAssistWindowLitCheck resolveLookAssistWindowLitInterior( const LookAssistWhi
 
 int lookAssistDisplayTargetMedianForScene( LookAssistScene scene );
 
-/* ---- Flavors: Classic | Cinematic | Film grade | Kodak Vision3 50D. ----
+/* ---- Flavors: Classic | Cinematic | Film grade | Kodak Vision3 50D | ARRI Alexa. ----
+ * LOOK-ASSIST-FLAVOR-DISTINCT-1: every graded flavor now has its OWN tone row (lookAssistFlavorDeltasForScene); the text
+ * below that says Film's or Vision50d's tone "is Cinematic's" describes the tables before that card. The pairwise
+ * distance floor (mean CIEDE2000 >= 4 in every test scene) is pinned by tests/pipeline/test_look_assist_flavor_distinctness.cpp.
+ * Alexa (the GUI's "ARRI Alexa") is gentle contrast, a long soft highlight roll-off and lower saturation, plus its own
+ * gradation curve (lookAssistAlexaGradationCurve, alexa-v1), laid exactly where and how Film's is.
  * Classic is master's Look Assist, untouched: presetForLookAssistScene returns before any flavor code, so
  * every sliders / receipt / picture it produced stays byte-identical. Cinematic is the same analysis, the
  * same scene verdict and the same white-balance decision, with ONE table of additive deltas
@@ -623,12 +628,17 @@ enum class LookAssistFlavor
     Classic,
     Cinematic,
     Film,
-    Vision50d
+    Vision50d,
+    Alexa
 };
 
-/* "classic" / "cinematic" / "film" / "vision50d": the one spelling used in the environment, the receipt element, the app
+/* "classic" / "cinematic" / "film" / "vision50d" / "alexa": the one spelling used in the environment, the receipt element, the app
  * setting and every log line. */
 QString lookAssistFlavorName( LookAssistFlavor flavor );
+
+/* Every flavor, in the GUI selector's order (Classic first). The distinctness test walks this list, so a flavor added
+ * to the enum and here is measured against every other one. */
+QList<LookAssistFlavor> lookAssistFlavors();
 
 /* Where the flavor in force came from, for the log: "env", "receipt", "app" or "default". */
 struct LookAssistFlavorSelection
@@ -643,8 +653,8 @@ struct LookAssistFlavorSelection
 
 /* Pure. Layers in priority order: the environment value (MLVAPP_LOOK_ASSIST_FLAVOR, for runs) wins over the
  * receipt's lookAssistFlavor element, which wins over the GUI's app setting; an empty layer is skipped. The
- * first non-empty layer decides, case-insensitively and trimmed; if it is not "classic", "cinematic", "film" or
- * "vision50d" the answer is Classic with unknownValue set -- never a silent fall through to a lower layer. */
+ * first non-empty layer decides, case-insensitively and trimmed; if it is not "classic", "cinematic", "film",
+ * "vision50d" or "alexa" the answer is Classic with unknownValue set -- never a silent fall through to a lower layer. */
 LookAssistFlavorSelection lookAssistSelectFlavor( const QString &environmentValue,
                                                   const QString &receiptValue,
                                                   const QString &appSettingValue );
@@ -664,13 +674,17 @@ struct LookAssistFlavorDeltas
 };
 LookAssistFlavorDeltas lookAssistCinematicDeltasForScene( LookAssistScene scene );
 
+/* The deltas a flavor lays for a scene: zero for Classic, Cinematic's table for Cinematic, and the flavor's own table for
+ * Film, Vision50d (vibrance includes lookAssistVision50dVibranceDelta) and Alexa. */
+LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, LookAssistFlavor flavor );
+
 /* Lays the flavor over a preset that is already Classic's: the five tone sliders (contrast, pivot, shadows,
  * highlights, vibrance) move by the table and are clamped to their ranges. Exposure and the white-balance deltas
  * are NEVER touched, and Classic is a no-op. presetForLookAssistScene ends in this very function, so a caller that
  * must measure pictures on the Classic preset first (the GUI's white-balance walk renders the picture, so the walk
  * must not see the grade) and lay the flavor over afterwards gets exactly the preset the one call would have made.
- * Film lays Cinematic's table (its tone IS Cinematic's); its colour grade is the gradation curve below. Vision50d lays
- * Cinematic's table and adds lookAssistVision50dVibranceDelta() to vibrance, before the clamp. */
+ * Each flavor lays its own row, lookAssistFlavorDeltasForScene (Vision50d's includes lookAssistVision50dVibranceDelta()),
+ * before the clamp; the colour grades of Film, Vision50d and Alexa are the gradation curves below. */
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor );
 
 /* Vision50d's vibrance on top of Cinematic's, every scene (kVision50dVibranceDelta, the shipped rung of the pre-registered
@@ -786,8 +800,30 @@ QString lookAssistVision50dGradationCurve( LookAssistScene scene );
  * scenes. A user's edit of a laid curve is not. */
 bool lookAssistVision50dOwnsGradationCurve( const QString &curve );
 
-/* True while a Look Assist grade (Film or Kodak Vision3 50D) owns the curve: lookAssistFilmOwnsGradationCurve or
- * lookAssistVision50dOwnsGradationCurve. */
+/* ---- The ARRI Alexa grade, alexa-v1 (LOOK-ASSIST-FLAVOR-DISTINCT-1). ----
+ * The Alexa LogC-to-Rec.709 character as a curve, each control point y = x + s * (y_full - x) at the scene's strength s
+ * (kAlexaGradeStrength: Night 0.70, every other scene 1.0):
+ *   Y: (1e-5, 0.010) (0.18, 0.176) (0.45, 0.455) (0.70, 0.688) (0.88, 0.835) (1, 0.945)   slight toe, LONG soft shoulder
+ *   R: (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1)
+ *   G: (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1)
+ *   B: (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.645) (1, 1)
+ * R up and B down through the mid-tones warm skin slightly and turn greens a little toward yellow; a neutral leans warm
+ * by at most 3 / 255 (B - R), inside the colour-cast safety's 4 / 255. ARRI and ALEXA are trademarks of ARRI AG; the
+ * control points are original (no ARRI LUT or data). */
+struct LookAssistAlexaGrade
+{
+    double strength = 0.0;   // s
+};
+LookAssistAlexaGrade lookAssistAlexaGradeForScene( LookAssistScene scene );
+QString lookAssistAlexaGradeId();
+QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &grade );
+QString lookAssistAlexaGradationCurve( LookAssistScene scene );
+
+/* True while the Alexa grade still owns the curve: point for point (within 1e-6) the curve it lays for one of the scenes. */
+bool lookAssistAlexaOwnsGradationCurve( const QString &curve );
+
+/* True while a Look Assist grade (Film, Kodak Vision3 50D or ARRI Alexa) owns the curve: lookAssistFilmOwnsGradationCurve,
+ * lookAssistVision50dOwnsGradationCurve or lookAssistAlexaOwnsGradationCurve. */
 bool lookAssistGradeOwnsGradationCurve( const QString &curve );
 
 /* The curve to keep when a Look Assist grade's (Film's or Kodak Vision3 50D's) recorded baseline is put back: the baseline
@@ -796,21 +832,21 @@ bool lookAssistGradeOwnsGradationCurve( const QString &curve );
  * ownership is retired). The name is Film's, kept for its call sites. */
 QString lookAssistGradationCurveAfterFilmRestore( const QString &currentCurve, const QString &baselineCurve );
 
-/* True for the flavors that lay a gradation curve (Film, Vision50d); grade= is reported only for them. */
+/* True for the flavors that lay a gradation curve (Film, Vision50d, Alexa); grade= is reported only for them. */
 bool lookAssistFlavorLaysGradationCurve( LookAssistFlavor flavor );
 
-/* The grade id a flavor lays: "film-v3", "vision50d-v1", or "" for Classic and Cinematic. */
+/* The grade id a flavor lays: "film-v3", "vision50d-v1", "alexa-v1", or "" for Classic and Cinematic. */
 QString lookAssistGradeIdForFlavor( LookAssistFlavor flavor );
 
 /* The grade decision for one apply, as reported in grade=...: Film's is lookAssistFilmGradeDecision, unchanged; Vision50d's
- * is "vision50d-v1" over a default curve, else "skipped_user_curve"; any other flavor is "none". */
+ * is "vision50d-v1" (Alexa's "alexa-v1") over a default curve, else "skipped_user_curve"; any other flavor is "none". */
 QString lookAssistGradeDecision( LookAssistFlavor flavor, const QString &currentCurve );
 
-/* The curve the flavor lays for the scene (Film's or Vision50d's), or "" for a flavor that lays none. */
+/* The curve the flavor lays for the scene (Film's, Vision50d's or Alexa's), or "" for a flavor that lays none. */
 QString lookAssistGradationCurveForFlavor( LookAssistFlavor flavor, LookAssistScene scene );
 
-/* A receipt's lookAssistFlavor element as the value the GUI's selector takes: "classic", "cinematic", "film" or
- * "vision50d" (trimmed,
+/* A receipt's lookAssistFlavor element as the value the GUI's selector takes: "classic", "cinematic", "film",
+ * "vision50d" or "alexa" (trimmed,
  * case-insensitive), or "" when the receipt declares nothing (the selector is then left alone). An unknown value is
  * "classic" -- never Cinematic, never a silent skip -- and *selection (optional) says so (unknownValue /
  * rejectedValue / source "receipt") so the caller can warn. Same rule as lookAssistSelectFlavor, one place. */

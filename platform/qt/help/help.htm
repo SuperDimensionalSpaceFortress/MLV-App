@@ -124,6 +124,16 @@ Cameras like EOS 100D, 700D,... have wrong colored focus dots in the image. Thes
 <p>Adjust the RAW Black Level if it was not correct in the metadata (mostly it is). If this parameter is wrong, picture shadows get pink or green. Auto Look Assist keeps the technical raw-level correction in sync automatically.</p>
 <h3 id="raw-white-level">RAW White Level</h3>
 <p>Adjust the RAW White Level if it was not correct in the metadata. If &quot;Highlight Reconstruction&quot; does not work, mostly RAW White Level is set wrong and has to be corrected (lowered). Double-clicking the value resets it to the metadata default.</p>
+<h3 id="auto-look-assist">Auto Look Assist and its flavors</h3>
+<p>Auto Look Assist analyses the clip and sets exposure, white balance and the tone sliders for a finished picture. The flavor list below it picks the look it lays over that analysis. Exposure and white balance are the same in every flavor; only the look changes, and each flavor is clearly different from the others:</p>
+<ul>
+<li><b>Classic</b>: the standard, conservative look.</li>
+<li><b>Cinematic</b>: a punchy S-curve with the most contrast and deep shadows.</li>
+<li><b>Film grade</b>: a matte colour grade with lifted blacks, muted colour, cool shadows and warm highlights.</li>
+<li><b>Kodak Vision3 50D</b>: crisp and clean, with open shadows, bright highlights and the richest colour.</li>
+<li><b>ARRI Alexa</b>: the Alexa (LogC to Rec.709) character: gentle contrast, a long soft highlight roll-off, lower saturation and slightly warm skin.</li>
+</ul>
+<p>Changing the flavor re-runs Look Assist on the current clip. Film grade, Kodak Vision3 50D and ARRI Alexa also set the Gradation Curves, but only when they are at their default; a curve you edited is kept. Kodak and Vision3 are trademarks of Eastman Kodak Company, and ARRI and ALEXA are trademarks of ARRI AG; these looks are original approximations and are not affiliated with or endorsed by either company.</p>
 <h2 id="4-2-cut-in-cut-out">4.2 Cut In &amp; Cut Out</h2>
 <p>This range of the clip will be played back and exported only.</p>
 <h2 id="4-3-processing">4.3 Processing</h2>

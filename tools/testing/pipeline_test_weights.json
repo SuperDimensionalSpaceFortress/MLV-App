@@ -254,7 +254,7 @@
   "LookAssistFilmGrade.FilmCurveIsPinned": 16500,
   "LookAssistFilmGrade.FilmIsADifferentGradedPictureFromCinematic": 40900,
   "LookAssistFilmGrade.FilmIsAGradeNotATone": 4400,
-  "LookAssistFilmGrade.FilmKeepsTheBalanceAndCinematicsToneOnTheFixtures": 36200,
+  "LookAssistFilmGrade.FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures": 36200,
   "LookAssistFilmGrade.FilmV1CurveIsPinned": 4400,
   "LookAssistFilmGrade.FilmV2CurveIsPinned": 4400,
   "LookAssistFilmGrade.FilmV3CurveIsTealGoldWithANeutralLean": 4400,

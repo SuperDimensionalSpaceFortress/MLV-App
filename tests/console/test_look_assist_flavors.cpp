@@ -602,12 +602,6 @@ TEST(LookAssistFlavors, ReceiptElementIsWrittenOnlyForANonClassicFlavor)
 namespace
 {
 
-LookAssistPreset film( LookAssistScene scene, const LookAssistStats &s,
-                       const LookAssistStats *c, const LookAssistStats *d )
-{
-    return presetForLookAssistScene( scene, s, c, d, LookAssistFlavor::Film );
-}
-
 const struct { const char *name; LookAssistScene scene; } kSceneNames[] = {
     { "Night", LookAssistScene::Night }, { "ArtificialLights", LookAssistScene::ArtificialLights },
     { "Shade", LookAssistScene::Shade }, { "BrightSun", LookAssistScene::BrightSun } };
@@ -678,28 +672,90 @@ TEST(LookAssistFlavors, TheDocumentedFilmTableIsTheCodeTable)
     ASSERT_TRUE( lookAssistFilmGradeId() == QLatin1String( "film-v3" ) );
 }
 
-TEST(LookAssistFlavors, FilmsToneIsCinematicsToneOnTheWholeGrid)
+TEST(LookAssistFlavors, EveryGradedFlavorIsClassicPlusItsOwnTableOnTheWholeGrid)
 {
+    // LOOK-ASSIST-FLAVOR-DISTINCT-1: Film, Vision50d and Alexa each lay their OWN tone row (Film's and Vision50d's used to be
+    // Cinematic's). On the whole grid: exposure and the white-balance deltas are Classic's exactly, each tone slider is
+    // Classic's plus the flavor's row, clamped, and the overlay (the GUI's order) is the same preset.
     LookAssistStats display;
     display.median = 50.0;
     display.p99 = 120.0;
     const std::vector<LookAssistStats> grid = look_assist_flavor_grid::statsGrid();
-    for( const LookAssistStats &s : grid )
-        for( int sceneIndex = 0; sceneIndex < 4; ++sceneIndex )
-            for( int useDisplay = 0; useDisplay < 2; ++useDisplay )
-            {
-                const LookAssistScene scene = static_cast<LookAssistScene>( sceneIndex );
-                const LookAssistStats *disp = useDisplay ? &display : nullptr;
-                const LookAssistPreset cine = cinematic( scene, s, &s, disp );
-                const LookAssistPreset f = film( scene, s, &s, disp );
-                ASSERT_TRUE( f.exposure == cine.exposure && f.contrast == cine.contrast && f.pivot == cine.pivot
-                          && f.shadows == cine.shadows && f.highlights == cine.highlights && f.vibrance == cine.vibrance
-                          && f.temperatureDelta == cine.temperatureDelta && f.tintDelta == cine.tintDelta );
-                LookAssistPreset overlaid = classicDefault( scene, s, &s, disp );
-                lookAssistApplyFlavorDeltas( &overlaid, scene, LookAssistFlavor::Film );
-                ASSERT_TRUE( overlaid.contrast == cine.contrast && overlaid.highlights == cine.highlights
-                          && overlaid.vibrance == cine.vibrance && overlaid.exposure == cine.exposure );
-            }
+    int compared = 0;
+    for( LookAssistFlavor flavor : { LookAssistFlavor::Film, LookAssistFlavor::Vision50d, LookAssistFlavor::Alexa } )
+        for( const LookAssistStats &s : grid )
+            for( int sceneIndex = 0; sceneIndex < 4; ++sceneIndex )
+                for( int useDisplay = 0; useDisplay < 2; ++useDisplay )
+                {
+                    const LookAssistScene scene = static_cast<LookAssistScene>( sceneIndex );
+                    const LookAssistStats *disp = useDisplay ? &display : nullptr;
+                    const LookAssistPreset classic = classicDefault( scene, s, &s, disp );
+                    const LookAssistPreset f = presetForLookAssistScene( scene, s, &s, disp, flavor );
+                    const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
+                    ASSERT_EQ( 0, d.exposure );
+                    ASSERT_EQ( classic.exposure, f.exposure );
+                    ASSERT_EQ( classic.temperatureDelta, f.temperatureDelta );
+                    ASSERT_EQ( classic.tintDelta, f.tintDelta );
+                    ASSERT_EQ( clampInt( -100, classic.contrast + d.contrast, 100 ), f.contrast );
+                    ASSERT_EQ( clampInt( 0, classic.pivot + d.pivot, 100 ), f.pivot );
+                    ASSERT_EQ( clampInt( -100, classic.shadows + d.shadows, 100 ), f.shadows );
+                    ASSERT_EQ( clampInt( -100, classic.highlights + d.highlights, 100 ), f.highlights );
+                    ASSERT_EQ( clampInt( -100, classic.vibrance + d.vibrance, 100 ), f.vibrance );
+                    LookAssistPreset overlaid = classic;
+                    lookAssistApplyFlavorDeltas( &overlaid, scene, flavor );
+                    ASSERT_TRUE( overlaid.exposure == f.exposure && overlaid.contrast == f.contrast && overlaid.pivot == f.pivot
+                              && overlaid.shadows == f.shadows && overlaid.highlights == f.highlights
+                              && overlaid.vibrance == f.vibrance && overlaid.temperatureDelta == f.temperatureDelta
+                              && overlaid.tintDelta == f.tintDelta );
+                    ++compared;
+                }
+    ASSERT_TRUE( compared > 0 );
+    // Classic lays nothing; Cinematic's row is its pinned table.
+    for( const auto &sc : kSceneNames )
+    {
+        const LookAssistFlavorDeltas c = lookAssistFlavorDeltasForScene( sc.scene, LookAssistFlavor::Classic );
+        ASSERT_TRUE( c.contrast == 0 && c.pivot == 0 && c.shadows == 0 && c.highlights == 0 && c.vibrance == 0 );
+        const LookAssistFlavorDeltas a = lookAssistFlavorDeltasForScene( sc.scene, LookAssistFlavor::Cinematic );
+        const LookAssistFlavorDeltas b = lookAssistCinematicDeltasForScene( sc.scene );
+        ASSERT_TRUE( a.contrast == b.contrast && a.pivot == b.pivot && a.shadows == b.shadows && a.highlights == b.highlights
+                     && a.vibrance == b.vibrance );
+    }
+}
+
+TEST(LookAssistFlavors, TheDocumentedFlavorToneTablesAreTheCodeTables)
+{
+    // docs/look-assist-flavors.md carries each graded flavor's own tone row between markers, in the Cinematic table's
+    // format (| Scene | exposure | contrast | pivot | shadows | highlights | vibrance |). Vision50d's vibrance column is the
+    // full delta, kVision50dVibranceDelta included.
+    const QString doc = readSource( QStringLiteral("docs/look-assist-flavors.md") );
+    const struct { const char *marker; LookAssistFlavor flavor; } tables[] = {
+        { "film-tone-table", LookAssistFlavor::Film }, { "vision50d-tone-table", LookAssistFlavor::Vision50d },
+        { "alexa-tone-table", LookAssistFlavor::Alexa } };
+    for( const auto &t : tables )
+    {
+        const int begin = doc.indexOf( QStringLiteral("<!-- %1:begin -->").arg( QLatin1String( t.marker ) ) );
+        const int end = doc.indexOf( QStringLiteral("<!-- %1:end -->").arg( QLatin1String( t.marker ) ) );
+        ASSERT_TRUE( begin >= 0 && end > begin );
+        const QString block = doc.mid( begin, end - begin );
+        int rows = 0;
+        for( const auto &sc : kSceneNames )
+        {
+            const QRegularExpression row( QStringLiteral(
+                "^\\|\\s*%1\\s*\\|\\s*([+-]?\\d+)\\s*\\|\\s*([+-]?\\d+)\\s*\\|\\s*([+-]?\\d+)\\s*\\|\\s*([+-]?\\d+)\\s*\\|\\s*([+-]?\\d+)\\s*\\|\\s*([+-]?\\d+)\\s*\\|\\s*$" )
+                .arg( QLatin1String( sc.name ) ), QRegularExpression::MultilineOption );
+            const QRegularExpressionMatch m = row.match( block );
+            ASSERT_TRUE( m.hasMatch() );
+            const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( sc.scene, t.flavor );
+            ASSERT_EQ( d.exposure, m.captured( 1 ).toInt() );
+            ASSERT_EQ( d.contrast, m.captured( 2 ).toInt() );
+            ASSERT_EQ( d.pivot, m.captured( 3 ).toInt() );
+            ASSERT_EQ( d.shadows, m.captured( 4 ).toInt() );
+            ASSERT_EQ( d.highlights, m.captured( 5 ).toInt() );
+            ASSERT_EQ( d.vibrance, m.captured( 6 ).toInt() );
+            ++rows;
+        }
+        ASSERT_EQ( 4, rows );
+    }
 }
 
 TEST(LookAssistFlavors, FilmIsOneMoreSpellingOfTheSameSelector)
@@ -1078,6 +1134,64 @@ TEST(LookAssistFlavors, Vision50dIsOneMoreSpellingOfTheSameSelector)
     ASSERT_TRUE( sel.unknownValue );
 }
 
+TEST(LookAssistFlavors, AlexaIsOneMoreSpellingOfTheSameSelector)
+{
+    ASSERT_TRUE( lookAssistFlavorName( LookAssistFlavor::Alexa ) == QLatin1String( "alexa" ) );
+    LookAssistFlavorSelection s = lookAssistSelectFlavor( QStringLiteral("alexa"), QString(), QString() );
+    ASSERT_TRUE( s.flavor == LookAssistFlavor::Alexa && s.source == QLatin1String( "env" ) && !s.unknownValue );
+    s = lookAssistSelectFlavor( QString(), QStringLiteral(" ALEXA "), QString() );
+    ASSERT_TRUE( s.flavor == LookAssistFlavor::Alexa && s.source == QLatin1String( "receipt" ) );
+    s = lookAssistSelectFlavor( QString(), QString(), QStringLiteral("Alexa") );
+    ASSERT_TRUE( s.flavor == LookAssistFlavor::Alexa && s.source == QLatin1String( "app" ) );
+    // The label is not a spelling: Classic, flagged, never a fall through.
+    for( const char *bad : { "ARRI Alexa", "arri", "alexa65", "logc" } )
+    {
+        s = lookAssistSelectFlavor( QString(), QLatin1String( bad ), QStringLiteral("alexa") );
+        ASSERT_TRUE( s.flavor == LookAssistFlavor::Classic && s.unknownValue && s.source == QLatin1String( "receipt" ) );
+    }
+    LookAssistFlavorSelection sel;
+    ASSERT_TRUE( lookAssistSelectorValueForReceipt( QStringLiteral("alexa"), &sel ) == QLatin1String( "alexa" ) );
+    ASSERT_TRUE( sel.flavor == LookAssistFlavor::Alexa && !sel.unknownValue );
+    // Every flavor in the list round-trips through its one spelling.
+    for( LookAssistFlavor f : lookAssistFlavors() )
+        ASSERT_TRUE( lookAssistSelectFlavor( lookAssistFlavorName( f ), QString(), QString() ).flavor == f );
+}
+
+TEST(LookAssistFlavors, TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheCastSafety)
+{
+    // alexa-v1 is not the default, no other grade owns it, it owns none of theirs, and the union owns it. A user's edit of
+    // the laid curve retires the ownership. At every R / G / B knot its R - B lean is warm and at most 3 / 255, inside the
+    // colour-cast safety's 4 / 255, and its green-magenta lean is within 1.5 / 255.
+    for( const auto &sc : kSceneNames )
+    {
+        const QString a = lookAssistAlexaGradationCurve( sc.scene );
+        ASSERT_FALSE( lookAssistIsDefaultGradationCurve( a ) );
+        ASSERT_TRUE( lookAssistAlexaOwnsGradationCurve( a ) );
+        ASSERT_TRUE( lookAssistGradeOwnsGradationCurve( a ) );
+        ASSERT_FALSE( lookAssistFilmOwnsGradationCurve( a ) );
+        ASSERT_FALSE( lookAssistVision50dOwnsGradationCurve( a ) );
+        ASSERT_FALSE( lookAssistAlexaOwnsGradationCurve( lookAssistFilmGradationCurve( sc.scene ) ) );
+        ASSERT_FALSE( lookAssistAlexaOwnsGradationCurve( lookAssistVision50dGradationCurve( sc.scene ) ) );
+        QStringList lines = a.split( QLatin1Char('?') );
+        ASSERT_EQ( 4, static_cast<int>( lines.size() ) );
+        lines[0] = QStringLiteral("1e-05;0.02;0.5;0.52;1;1;");
+        ASSERT_FALSE( lookAssistAlexaOwnsGradationCurve( lines.join( QLatin1Char('?') ) ) );
+        std::vector<LookAssistGradationPoint> parsed[4];
+        ASSERT_EQ( 4, lookAssistParseGradationCurve( a, parsed ) );
+        ASSERT_TRUE( parsed[1].size() == parsed[2].size() && parsed[2].size() == parsed[3].size() );
+        for( size_t k = 0; k < parsed[1].size(); ++k )
+        {
+            const double r = parsed[1][k].y - parsed[1][k].x;
+            const double g = parsed[2][k].y - parsed[2][k].x;
+            const double b = parsed[3][k].y - parsed[3][k].x;
+            ASSERT_TRUE( r - b >= -1e-6 );                         // warm or neutral, never cool
+            ASSERT_TRUE( ( r - b ) * 255.0 <= 3.0 + 1e-6 );
+            ASSERT_TRUE( std::fabs( g - 0.5 * ( r + b ) ) * 255.0 <= 1.5 );
+        }
+    }
+    ASSERT_TRUE( lookAssistAlexaGradeId() == QLatin1String( "alexa-v1" ) );
+}
+
 TEST(LookAssistFlavors, TheVision50dReceiptElementIsWrittenAndReadBack)
 {
     // Written: the GUI writer keeps the element for any non-Classic flavor (its two guards are pinned by
@@ -1162,11 +1276,12 @@ TEST(LookAssistFlavors, TheDocumentedVision50dTableIsTheCodeTable)
     ASSERT_TRUE( lookAssistVision50dGradeId() == QLatin1String( "vision50d-v1" ) );
 }
 
-TEST(LookAssistFlavors, Vision50dPresetIsCinematicsPlusTheVibranceDeltaOnTheWholeGrid)
+TEST(LookAssistFlavors, Vision50dPresetIsCinematicsSolveWithItsOwnToneAndTheVibranceDeltaOnTheWholeGrid)
 {
-    // T7 PRESET: on the grid the Cinematic preset tests use, the Vision50d preset is Cinematic's except vibrance ==
-    // qBound(-100, cinematic + D, 100); exposure, temperature and tint identical. The overlay (the GUI's order: the Classic
-    // preset first, the flavor laid over it) is the same preset.
+    // T7 PRESET (LOOK-ASSIST-FLAVOR-DISTINCT-1): on the grid the Cinematic preset tests use, the Vision50d preset has
+    // Cinematic's exposure, temperature and tint exactly, and its own tone row (kVision50dFlavorDeltas, whose vibrance
+    // includes D) laid over Classic's preset. The overlay (the GUI's order: the Classic preset first, the flavor laid over
+    // it) is the same preset.
     const int D = lookAssistVision50dVibranceDelta();
     std::fprintf( stderr, "VISION50D-T7 D=%d\n", D );
     ASSERT_EQ( 12, D );   // the shipped ladder rung (docs/look-assist-vision50d.md)
@@ -1185,14 +1300,18 @@ TEST(LookAssistFlavors, Vision50dPresetIsCinematicsPlusTheVibranceDeltaOnTheWhol
                     const LookAssistStats *disp = useDisplay ? &display : nullptr;
                     const LookAssistPreset cine = cinematic( scene, s, color, disp );
                     const LookAssistPreset v = vision50d( scene, s, color, disp );
+                    const LookAssistPreset classic = classicDefault( scene, s, color, disp );
+                    const LookAssistFlavorDeltas row = lookAssistFlavorDeltasForScene( scene, LookAssistFlavor::Vision50d );
                     ASSERT_EQ( cine.exposure, v.exposure );
                     ASSERT_EQ( cine.temperatureDelta, v.temperatureDelta );
                     ASSERT_EQ( cine.tintDelta, v.tintDelta );
-                    ASSERT_EQ( cine.contrast, v.contrast );
-                    ASSERT_EQ( cine.pivot, v.pivot );
-                    ASSERT_EQ( cine.shadows, v.shadows );
-                    ASSERT_EQ( cine.highlights, v.highlights );
-                    ASSERT_EQ( clampInt( -100, cine.vibrance + D, 100 ), v.vibrance );
+                    ASSERT_EQ( clampInt( -100, classic.contrast + row.contrast, 100 ), v.contrast );
+                    ASSERT_EQ( clampInt( 0, classic.pivot + row.pivot, 100 ), v.pivot );
+                    ASSERT_EQ( clampInt( -100, classic.shadows + row.shadows, 100 ), v.shadows );
+                    ASSERT_EQ( clampInt( -100, classic.highlights + row.highlights, 100 ), v.highlights );
+                    ASSERT_EQ( clampInt( -100, classic.vibrance + row.vibrance, 100 ), v.vibrance );
+                    // The richest colour of the graded flavors: Cinematic's vibrance row plus at least D.
+                    ASSERT_TRUE( row.vibrance >= lookAssistCinematicDeltasForScene( scene ).vibrance + D );
                     LookAssistPreset overlaid = classicDefault( scene, s, color, disp );
                     lookAssistApplyFlavorDeltas( &overlaid, scene, LookAssistFlavor::Vision50d );
                     ASSERT_TRUE( overlaid.exposure == v.exposure && overlaid.contrast == v.contrast && overlaid.pivot == v.pivot
@@ -1230,14 +1349,19 @@ TEST(LookAssistFlavors, TheVision50dGradeIsLaidOnlyOverADefaultCurveAndFilmsDeci
     ASSERT_FALSE( lookAssistFlavorLaysGradationCurve( LookAssistFlavor::Cinematic ) );
     ASSERT_TRUE( lookAssistFlavorLaysGradationCurve( LookAssistFlavor::Film ) );
     ASSERT_TRUE( lookAssistFlavorLaysGradationCurve( LookAssistFlavor::Vision50d ) );
+    ASSERT_TRUE( lookAssistFlavorLaysGradationCurve( LookAssistFlavor::Alexa ) );
     ASSERT_TRUE( lookAssistGradeIdForFlavor( LookAssistFlavor::Film ) == QLatin1String( "film-v3" ) );
     ASSERT_TRUE( lookAssistGradeIdForFlavor( LookAssistFlavor::Vision50d ) == QLatin1String( "vision50d-v1" ) );
+    ASSERT_TRUE( lookAssistGradeIdForFlavor( LookAssistFlavor::Alexa ) == QLatin1String( "alexa-v1" ) );
+    ASSERT_TRUE( lookAssistGradeDecision( LookAssistFlavor::Alexa, def ) == QLatin1String( "alexa-v1" ) );
+    ASSERT_TRUE( lookAssistGradeDecision( LookAssistFlavor::Alexa, user ) == QLatin1String( "skipped_user_curve" ) );
     ASSERT_TRUE( lookAssistGradeIdForFlavor( LookAssistFlavor::Classic ).isEmpty() );
     ASSERT_TRUE( lookAssistGradeIdForFlavor( LookAssistFlavor::Cinematic ).isEmpty() );
     for( const auto &s : kSceneNames )
     {
         ASSERT_TRUE( lookAssistGradationCurveForFlavor( LookAssistFlavor::Film, s.scene ) == lookAssistFilmGradationCurve( s.scene ) );
         ASSERT_TRUE( lookAssistGradationCurveForFlavor( LookAssistFlavor::Vision50d, s.scene ) == lookAssistVision50dGradationCurve( s.scene ) );
+        ASSERT_TRUE( lookAssistGradationCurveForFlavor( LookAssistFlavor::Alexa, s.scene ) == lookAssistAlexaGradationCurve( s.scene ) );
         ASSERT_TRUE( lookAssistGradationCurveForFlavor( LookAssistFlavor::Cinematic, s.scene ).isEmpty() );
         ASSERT_TRUE( lookAssistGradationCurveForFlavor( LookAssistFlavor::Classic, s.scene ).isEmpty() );
     }
@@ -1307,9 +1431,10 @@ TEST(LookAssistFlavors, TheVision50dCurveIsDistinctAndOwnedOnlyByItsGrade)
     ASSERT_TRUE( user.lookAssistBaselineGradationCurve().isEmpty() );
 }
 
-TEST(LookAssistFlavors, TheGuiSelectorOffersKodakVision3_50D)
+TEST(LookAssistFlavors, TheGuiSelectorOffersKodakVision3_50DAndArriAlexa)
 {
-    // The owner's label (2026-10-15): the 4th item is "Kodak Vision3 50D", its data the one spelling, with its tooltip.
+    // The owner's labels: the 4th item is "Kodak Vision3 50D" (2026-10-15) and the 5th "ARRI Alexa" (2026-11-29), each with
+    // its data the one spelling and its tooltip.
     const QString window = readSource( QStringLiteral("platform/qt/MainWindow.cpp") );
     const QString ui = readSource( QStringLiteral("platform/qt/MainWindow.ui") );
     const int comboAt = ui.indexOf( QStringLiteral("name=\"comboBoxLookAssistFlavor\"") );
@@ -1317,21 +1442,25 @@ TEST(LookAssistFlavors, TheGuiSelectorOffersKodakVision3_50D)
     const int comboEnd = ui.indexOf( QStringLiteral("</widget>"), comboAt );
     ASSERT_TRUE( comboEnd > comboAt );
     const QString combo = ui.mid( comboAt, comboEnd - comboAt );
-    ASSERT_EQ( 4, static_cast<int>( combo.count( QStringLiteral("<item>") ) ) );
+    ASSERT_EQ( 5, static_cast<int>( combo.count( QStringLiteral("<item>") ) ) );
     const int classicAt = combo.indexOf( QStringLiteral("<string>Classic</string>") );
     const int cinematicAt = combo.indexOf( QStringLiteral("<string>Cinematic</string>") );
     const int filmAt = combo.indexOf( QStringLiteral("<string>Film grade</string>") );
     const int visionAt = combo.indexOf( QStringLiteral("<string>Kodak Vision3 50D</string>") );
-    ASSERT_TRUE( classicAt >= 0 && cinematicAt > classicAt && filmAt > cinematicAt && visionAt > filmAt );
-    // The combo's tooltip names all four.
+    const int alexaAt = combo.indexOf( QStringLiteral("<string>ARRI Alexa</string>") );
+    ASSERT_TRUE( classicAt >= 0 && cinematicAt > classicAt && filmAt > cinematicAt && visionAt > filmAt && alexaAt > visionAt );
+    // The combo's tooltip names all five.
     const int tipAt = combo.indexOf( QStringLiteral("<property name=\"toolTip\">") );
     ASSERT_TRUE( tipAt >= 0 && tipAt < classicAt );
     const QString tip = combo.mid( tipAt, classicAt - tipAt );
-    for( const char *name : { "Classic", "Cinematic", "Film grade", "Kodak Vision3 50D" } )
+    for( const char *name : { "Classic", "Cinematic", "Film grade", "Kodak Vision3 50D", "ARRI Alexa" } )
         ASSERT_TRUE( tip.contains( QLatin1String( name ) ) );
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 3, lookAssistFlavorName( LookAssistFlavor::Vision50d ) );") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral(
-        "setItemData( 3, tr( \"Kodak Vision3 50D-style look: crisp contrast, neutral colour balance, richer colour. White balance is the same as Classic's.\" ), Qt::ToolTipRole );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 3, tr( \"Kodak Vision3 50D-style look:") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 4, tr( \"ARRI Alexa-style look") ) );
+    // Every flavor the module knows is offered: one item per flavor in lookAssistFlavors().
+    ASSERT_EQ( static_cast<int>( lookAssistFlavors().size() ), static_cast<int>( combo.count( QStringLiteral("<item>") ) ) );
 }
 
 TEST(LookAssistFlavors, TheVision50dGradeIsReportedOnTheHeadlessAndGuiResultLines)
