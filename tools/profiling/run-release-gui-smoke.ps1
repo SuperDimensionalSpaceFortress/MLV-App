@@ -514,7 +514,13 @@ function Get-HostLoadSnapshot {
     # so the guard can no longer be blind to the stretch either.
     param(
         [int]$TopProcessCount = 8,
-        [int]$OperationTimeoutSec = 2,
+        # BACHELOR-CPU-LEG-HOSTLOAD-UNKNOWN-1 r1: 15 s, was 2 s. Bachelor's WMI answers Win32_Processor in ~1.1 s and Win32_OperatingSystem in ~4.2 s (probe 2026-11-29, cim-probe-output.txt:
+        # both calls timed out at -OperationTimeoutSec 2, both succeeded at 10), so the 2 s bound made EVERY before/after bracket throw CimException ("Timed out"): collected=false,
+        # hostLoad.state unknown, every Bachelor leg HOSTLOAD_PROVISIONAL and uncounted (#906) although GetSystemTimes (the quiet decision's input) was read fine. The bound's purpose
+        # (round 4: a hung query must not stretch the measured leg) now holds by construction, not by 2 s: the interior samples skip CIM (-SkipEvidenceCollection, round 8), the BEFORE
+        # bracket's syscall runs after its evidence (immediately before Process.Start) and the AFTER bracket's runs before it (round 9), so a slow query lengthens neither interval.
+        # A query still slower than this bound still reads collected=false / unknown (uncounted).
+        [int]$OperationTimeoutSec = 15,
         [AllowNull()][System.Diagnostics.Process]$SubjectProcess = $null,
         # round 7: the BEFORE snapshot is captured before the subject process is even started --
         # its cumulative CPU time is not "unreadable", it is DEFINITIONALLY zero (a process that
