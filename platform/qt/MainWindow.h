@@ -875,12 +875,12 @@ private:
     bool m_playbackFpsMeterNewPlay = false;   // r12 (adversary pass 13 A2): the next draw is a new Play's first (feeds no interval)
     quint64 m_playbackPresentedFrameCount = 0;           // r21 (adversary pass 20 A3): frames recordPresentedFrame has recorded
     quint64 m_playbackFpsMeterSeenPresentedCount = 0;    // r21: the count the fps meter last stepped on; a draw feeds it only when this moved
-    QTime m_lastPlaybackFpsStatusUpdateTime;
-    QTime m_playbackFpsMeterPresentedStamp;       // INFO-2 r2 (pass 1 A2): wall time recordPresentedFrame ran for the latest presented frame (the handoff)
+    QElapsedTimer m_lastPlaybackFpsStatusUpdateTime;
+    QElapsedTimer m_playbackFpsMeterPresentedStamp;   // INFO-2 r2 (pass 1 A2): monotonic stamp taken when recordPresentedFrame ran for the latest presented frame (the handoff); r22: off the wall clock with PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1
     QElapsedTimer m_lookLabelPaintOwedClock;      // INFO-2 r2 (pass 1 A7): armed when a playing relabel stored its text for the next paint (monotonic); invalid = no debt
     quint64 m_lookLabelPaintOwedPresentedCount = 0;   // INFO-2 r2: the presented-frame count when it was armed; a frame since carries the text
     qint64 m_lookLabelPaintOwedExpectedFloorMs = 0;   // INFO-2 r7 (pass 10 A3): the fps meter reset's pre-zeroing period; the debt never waits less
-    QTime m_playbackFpsMeterPrevPresentedStamp;   // INFO-2 r2: the presentation stamp the meter last stepped on (the interval's start)
+    QElapsedTimer m_playbackFpsMeterPrevPresentedStamp;   // INFO-2 r2: the presentation stamp the meter last stepped on (the interval's start)
     QLabel *m_pFrameNumber;
     QLabel *m_pChosenDebayer;
     QLabel *m_pLookLabelStatus = nullptr;   // LOOK-FULLSCREEN-PARITY-1: the current look, windowed
@@ -1374,6 +1374,8 @@ private:
     int m_playbackSmokeLastPresentedFrame = -1;
     // r16 (adversary A1): engine wraps the source-advance tracker has taken (presentationLoopWraps)
     int m_playbackSmokeTrackerEngineWraps = 0;
+    // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: engine position corrections the tracker has taken (presentationLoopWraps)
+    int m_playbackSmokeTrackerEngineCorrections = 0;
     // CUDA-PLAYBACK-CONTACT-SHEET-2 (BLOCKER fix): set when a presented display_frame goes
     // backwards during the measured session -- the only way that happens is a Loop wrap
     // (cutOut back to cutIn), since playback otherwise only advances. Reset per session in
@@ -1453,6 +1455,9 @@ private:
     // (playback_frame_range::conformDropFrameDelta), repaid one presented frame per later tick. Cleared with the pace guard.
     double m_conformDropDebtFrames = 0.0;
     playback_present_trace::Recorder m_playbackPresentTrace;   // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7, opt-in
+    // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 r7 (sol r6 on 9f3f5ebd): the source frames the last playbackHandling() call
+    // applied (its grant; 0 when it held). Cleared on entry, set on each grant path; the present trace reads it.
+    double m_playbackTickAppliedFrames = 0.0;
     // PLAYBACK-BACHELOR-PRESENT-JITTER-1: per-present slip accounting and timeline-path reconciliation for the
     // smoke session (playback_smoke.slip_summary); fed only while m_playbackSmokeActive.
     playback_slip::SlipHistogram m_playbackSlipHistogram;
@@ -1475,8 +1480,8 @@ private:
     int playbackRenderLookaheadFrames() const;
     int currentPlaybackAdvanceTarget();
     bool renderThreadBusyForPlaybackAdvance( int activePlaybackTarget );
-    bool conformTargetPresentOutstanding();
-    bool conformAcceptedTargetPresentPending();
+    bool conformTargetPresentOutstanding( double position );       // r2: the tick's corrected start
+    bool conformAcceptedTargetPresentPending( double position );   // r2: the tick's corrected start
     bool conformDisplayedFramePaintPending();
     long long conformDisplayedPlaybackFrame();
     bool renderThreadIdleNoWait( int activePlaybackTarget, uint64_t *epochOut );
@@ -1594,6 +1599,29 @@ private:
         qint64 countedAtNs = 0;       // ... at this point on clock (the finish's, if the session ended inside it)
     };
     SmokeEventWaitInFlight *m_smokeEventWaitInFlight = nullptr;
+    // GUI-SMOKE-PACED-STOP-STARVATION-1: the session the measured loop armed the paced required-frame hold for (0 = disarmed),
+    // and the measured loop's dispatch calls by site (playback_smoke.measured_dispatch). The call in flight is a member so the
+    // hold and the finish, which can both run inside a dispatch, read which call it is and how long it has run.
+    uint64_t m_pacedMeasuredHoldSession = 0;
+    enum MeasuredDispatchSite { MeasuredDispatchNone = 0, MeasuredDispatchLoopTop = 1, MeasuredDispatchEventWait = 2 };
+    struct MeasuredDispatchInFlight
+    {
+        int site = MeasuredDispatchNone;   // None outside a dispatch, or outside the open session's measured loop
+        double startS = 0.0;               // mlv_stage_timing_now() at the call's start
+    };
+    MeasuredDispatchInFlight m_measuredDispatchInFlight;
+    uint64_t m_measuredDispatchLoopSession = 0;            // the session whose measured loop is running (0 = none)
+    double m_measuredDispatchLoopStartS = 0.0;
+    uint64_t m_measuredDispatchCalls[3] = { 0, 0, 0 };     // by MeasuredDispatchSite
+    double m_measuredDispatchMaxMs[3] = { 0.0, 0.0, 0.0 };
+    int64_t m_measuredDispatchConsumedAtLoopExit = -1;     // -1 = the session's measured loop has not exited
+    bool m_pacedHoldArmedSeen = false;
+    bool m_pacedHoldEngaged = false;
+    int m_pacedHoldSiteAtEngage = MeasuredDispatchNone;
+    double m_pacedHoldInFlightMsAtEngage = 0.0;
+    double m_pacedHoldEngagedS = 0.0;
+    double m_pacedHoldReleasedS = 0.0;                     // 0 = not released before the finish
+    uint64_t m_pacedHoldTicks = 0;
     double m_playbackSmokePresentDrawPresentSumMs = 0.0;
     double m_playbackSmokePresentOverlaysScopesSumMs = 0.0;
     double m_playbackSmokePresentRenderSlotReleaseSumMs = 0.0;
@@ -2224,6 +2252,12 @@ private:
     void sleepGuiThreadForSmokeRunner( unsigned long ms );
     void waitGuiThreadForSmokeEvents( int maxMs );
     void closeSmokeEventWait( SmokeEventWaitInFlight &wait );
+    bool measuredDispatchCounting( void ) const;
+    MeasuredDispatchInFlight measuredDispatchBegin( int site );
+    void measuredDispatchEnd( const MeasuredDispatchInFlight &outer );
+    void beginMeasuredDispatchLoop( void );
+    void endMeasuredDispatchLoop( void );
+    void notePacedMeasuredHold( void );
     void finishPresentedFrame( uint64_t displayFrame,
                                RenderFrameThread::ReadyFrame &readyFrame,
                                const PresentationRequestContext &requestContext,

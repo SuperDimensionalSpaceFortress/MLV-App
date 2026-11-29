@@ -94,9 +94,13 @@ public:
             bool useAliasMap = false;
             bool useFullres = false;
             int chromaSmoothMethod = 0;
-            std::array<int, 4> isBright{{0, 0, 0, 0}};
+            /* adversary r13 A1: no ISO pattern in this key. The snapshot copies tables that do not depend on it (the
+             * texture state below carries the pattern), and a per-pattern snapshot would give the backend new table
+             * addresses on every pattern-only change, so its LUT key would re-upload unchanged tables. */
             bool applyDither = false;
             uint64_t processingGeneration = 0;
+            /* adversary r7 A1: llrpGpuPlaybackReconState_t::lut_generation of the source tables. */
+            uint64_t lutGeneration = 0;
 
             bool operator==( const LutSnapshotKey &other ) const
             {
@@ -117,9 +121,9 @@ public:
                     && useAliasMap == other.useAliasMap
                     && useFullres == other.useFullres
                     && chromaSmoothMethod == other.chromaSmoothMethod
-                    && isBright == other.isBright
                     && applyDither == other.applyDither
-                    && processingGeneration == other.processingGeneration;
+                    && processingGeneration == other.processingGeneration
+                    && lutGeneration == other.lutGeneration;
             }
         };
 
@@ -151,6 +155,8 @@ public:
          * the async-H2D preupload gate has a value it can trust regardless
          * of which thread ends up presenting this frame. */
         uint64_t frameId = 0;
+        /* adversary r7 A1: the source tables' lut_generation, handed to the backend's LUT key (MainWindow.cpp). */
+        uint64_t lutGeneration = 0;
         std::shared_ptr<const LutSnapshot> luts;
     };
 
@@ -193,6 +199,11 @@ public:
              * request copies its base request's count, and r20: MainWindow::drawFrameReady raises it to the live count
              * when it accepts the frame as the engine's target (presentationAcceptedLookaheadStamp). */
             int engineWrapsAtRequest = 0;
+            /* PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: the engine's POSITION-CORRECTION count
+             * (PlaybackWrapRecorder::engineCorrections) when this frame was requested, stamped and raised exactly as
+             * engineWrapsAtRequest above, so the presentation that lands on a correction rebases the paint tracker
+             * (playback_frame_range::paintCreditHandOff) and one requested before it does not. */
+            int engineCorrectionsAtRequest = 0;
             bool playbackActive = false;
             bool dropFramePlaybackActive = false;
             bool renderThreadUsing16BitPreview = false;

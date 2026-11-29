@@ -811,12 +811,11 @@ makeGpuPlaybackReconTextureLutKey( const llrpGpuPlaybackReconState_t &source,
     key.useAliasMap = source.use_alias_map != 0;
     key.useFullres = source.use_fullres != 0;
     key.chromaSmoothMethod = source.chroma_smooth_method;
-    for( size_t i = 0; i < key.isBright.size(); ++i )
-    {
-        key.isBright[i] = source.is_bright[i];
-    }
+    /* adversary r13 A1: the ISO pattern is not part of the key (see LutSnapshotKey). */
     key.applyDither = source.apply_dither != 0;
     key.processingGeneration = processingGeneration;
+    /* adversary r7 A1: tables rewritten in place keep their addresses, so the stamp is part of the key. */
+    key.lutGeneration = source.lut_generation;
     return key;
 }
 
@@ -987,6 +986,7 @@ bool assignGpuPlaybackReconTextureState(
     destination.applyDither = source.apply_dither != 0;
     destination.processingGeneration = processingGeneration;
     destination.frameId = source.frame_id;
+    destination.lutGeneration = source.lut_generation;
     return true;
 }
 
@@ -5230,6 +5230,11 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * thread-local and stale otherwise. */
     bool renderThreadProcessed8StageRan = false;
     bool renderThreadProcessed16StageRan = false;
+    /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: false when the OutputDebayered16 branch's GPU branch
+     * rendered the frame, so no CPU Debayered16 entry recorded this draw's debayered-frame total; the
+     * draw then reports only that branch's own CPU debayer (debayered16DrawDebayeredFrameMs). */
+    bool debayered16CpuEntryRan = true;
+    double debayered16GpuBranchCpuDebayerMs = 0.0;
     /* CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part A, r1 adversary pass 2 A1): set only where this
      * render actually consumed the worker's reconstruction; a refused reuse leaves it false. */
     bool renderConsumedWorkerRecon = false;
@@ -5275,6 +5280,9 @@ void RenderFrameThread::drawFrame( int slotIndex,
     }
     else if ( outputMode == OutputDebayered16 && !slot.rawImage16.empty() )
     {
+        /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: the GPU branch below runs no CPU Debayered16 entry, so the
+         * thread's debayer-stage records would be a previous frame's; every entry resets and rewrites them. */
+        resetMlvLastDebayerStageMilliseconds();
         bool usedGpuBilinearDebayer = false;
         bool usedGpuAmazeDebayer = false;
         bool renderedDebayeredFrame = false;
@@ -5408,9 +5416,11 @@ void RenderFrameThread::drawFrame( int slotIndex,
             const int height = getMlvHeight( m_pMlvObject );
             const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
             m_gpuBilinearDebayerRawFrame.resize( pixelCount );
+            const double gpuBilinearFrameStart = mlv_stage_timing_now();
             getMlvRawFrameFloat( m_pMlvObject,
                                  frameNumber,
                                  m_gpuBilinearDebayerRawFrame.data() );
+            const double gpuBilinearRawFloatMs = ( mlv_stage_timing_now() - gpuBilinearFrameStart ) * 1000.0;
 
             QString gpuReason;
             QString rendererDescription;
@@ -5438,11 +5448,17 @@ void RenderFrameThread::drawFrame( int slotIndex,
             }
             else
             {
+                const double cpuFallbackStart = mlv_stage_timing_now();
                 debayerBasic( slot.rawImage16.data(),
                               m_gpuBilinearDebayerRawFrame.data(),
                               width,
                               height,
                               1 );
+                /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: this CPU debayer's total contains its own decode and
+                 * llrawproc (the raw-float read), as a CPU Debayered16 entry's does, and never the failed GPU
+                 * attempt between the two (adversary 3b8a688e A1). */
+                debayered16GpuBranchCpuDebayerMs =
+                    gpuBilinearRawFloatMs + ( mlv_stage_timing_now() - cpuFallbackStart ) * 1000.0;
                 renderedDebayeredFrame = true;
                 slot.usedGpuBilinearDebayer = false;
                 slot.gpuBilinearRendererDescription = rendererDescription;
@@ -5469,6 +5485,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
         Debayered16ReconRefusal phase3ReconReuseOutcome =
             Debayered16ReconRefusal::GpuDebayerRendered;
         Debayered16RenderedDims debayered16Dims;
+        debayered16CpuEntryRan = !renderedDebayeredFrame;
         if ( !renderedDebayeredFrame )
         {
             const size_t reconPixelCount =
@@ -6577,8 +6594,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
     const double debayerCaMs = getMlvLastDebayerCaMilliseconds();
     const double debayerKernelMs = getMlvLastDebayerKernelMilliseconds();
     const double debayerWbUndoMs = getMlvLastDebayerWbUndoMilliseconds();
+    const double debayeredFrameMs =
+        debayered16DrawDebayeredFrameMs( debayered16CpuEntryRan,
+                                         getMlvLastDebayeredFrameMilliseconds(),
+                                         debayered16GpuBranchCpuDebayerMs );
     const double debayerExclusiveMs = qMax( 0.0,
-                                            getMlvLastDebayeredFrameMilliseconds()
+                                            debayeredFrameMs
                                                 - renderThreadRawUint16Ms
                                                 - renderThreadLlrawprocMs );
     const double debayerKnownMs =
@@ -7084,7 +7105,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
     slot.stageTimingTelemetry.insert( QStringLiteral("dual_iso_preview_rowscale_ms"),
                                       slot.dualIsoPreviewRowscaleMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("debayered_frame_ms"),
-                                      getMlvLastDebayeredFrameMilliseconds() );
+                                      debayeredFrameMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("raw_float_convert_ms"),
                                       rawFloatConvertMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("debayer_exclusive_ms"),

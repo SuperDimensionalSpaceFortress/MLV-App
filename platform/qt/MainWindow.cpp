@@ -350,6 +350,9 @@ static bool buildGpuPlaybackReconStateForTexturePresent(
         source.applyDither ? source.luts->randn05.data() : nullptr;
     destination->apply_dither = source.applyDither ? 1 : 0;
     destination->frame_id = source.frameId;
+    /* adversary r7 A1: the stamp of the source tables travels with the snapshot, so a fresh snapshot that lands at a
+     * freed one's address (or a rewrite of the source tables) is not mistaken for no change by the backend's LUT key. */
+    destination->lut_generation = source.lutGeneration;
     return true;
 }
 
@@ -1704,9 +1707,12 @@ static bool setPlaybackDisplayRequiredExecutionState( bool required )
 static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
                                                   QWidget *viewportWidget,
                                                   QRect *viewportRectOut,
-                                                  QString *reasonOut )
+                                                  QString *reasonOut,
+                                                  const std::function<bool()> &mayStartNow = std::function<bool()>(),
+                                                  bool *startRefusedOut = nullptr )
 {
     if( viewportRectOut ) *viewportRectOut = QRect();
+    if( startRefusedOut ) *startRefusedOut = false;
 #ifdef Q_OS_WIN
     if( !topLevel )
     {
@@ -1749,6 +1755,14 @@ static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
 #endif
+        // R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A3): the start is decided HERE, after all setup, right before PrintWindow
+        if( mayStartNow && !mayStartNow() )
+        {
+            if( startRefusedOut ) *startRefusedOut = true;
+            if( reasonOut ) *reasonOut = QStringLiteral( "start_refused_at_cutoff" );
+        }
+        else
+        {
         const BOOL printed = PrintWindow( hwnd, memoryDc, PW_RENDERFULLCONTENT );
         GdiFlush();
         if( printed )
@@ -1760,6 +1774,7 @@ static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
         else if( reasonOut )
         {
             *reasonOut = QStringLiteral( "print_window_failed error=%1" ).arg( static_cast<qulonglong>( GetLastError() ) );
+        }
         }
         SelectObject( memoryDc, previous );
     }
@@ -1797,13 +1812,18 @@ static QImage captureTopLevelWindowByPrintWindow( QWidget *topLevel,
  * labelled N. With paint set, the pending frame is painted synchronously first: the GL window's paintGL()+swap, else
  * the viewport widget's repaint() (the --screenshot path's idiom). Returns whether the serial of the frame now painted
  * is known, in *paintedSerialOut: the GL window's / GL viewport's own record of what its paintGL() drew, or, on the
- * QGraphicsPixmapItem route, the item's serial once repaint() has drawn it (unknown without the forced paint). Only
+ * QGraphicsPixmapItem route, the item's serial once repaint() has drawn it (without the forced paint: its composed-paint record, below). Only
  * ever called by --visual-capture-dir, after the measured interval has closed.
  * PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2: *basisOut names where the painted serial came from, so a reader can tell a
  * paint-path record from one that holds by construction: "gl_window_paint" / "gl_viewport_paint" (the paintGL() that
  * drew the frame recorded it), "pixmap_item_by_construction" (the pixmap route: the serial the item was handed with its
  * pixmap, the same request serial the label is stamped from, so painted == label holds by construction and proves only
- * that repaint() ran), or "none" (no painted serial is known). */
+ * that repaint() ran), or "none" (no painted serial is known).
+ * EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-R5-RESIDUE-1 (sol r1 B1): without paint, on the QGraphicsPixmapItem route, the basis is
+ * "pixmap_composed_paint": the pixmap route's own record of the serial its last composed paintEvent drew (GraphicsZoomView.cpp:253-255,
+ * GraphicsZoomView::composedPixmapPaintedSerial; an offscreen grab never sets it), so painted == label is a paint-path fact there, not a
+ * construction. That hand-off serial (MainWindow.cpp presentPlaybackPreparedFrame: task.requestSerial) and the label's serial
+ * (recordPresentedFrame: readyFrame.requestSerial) name the same request: task.requestSerial is set from readyFrame.requestSerial. */
 static bool paintPresentedFrameForCapture( QGraphicsView *view,
                                            QWidget *viewportWidget,
                                            bool glWindowRoute,
@@ -1833,6 +1853,14 @@ static bool paintPresentedFrameForCapture( QGraphicsView *view,
         serial = pixmapItemSerial;
         valid = serial != 0;
         if( valid ) basis = QStringLiteral("pixmap_item_by_construction");
+    }
+    else if( !paint )
+    {
+        // R5-RESIDUE-1 (sol r1 B1): an unforced capture on the pixmap route never paints; it reads the view's own record of the serial its
+        // last composed paintEvent drew, never the item's hand-off serial
+        const GraphicsZoomView *zoomView = qobject_cast<const GraphicsZoomView *>( view );
+        valid = zoomView && zoomView->composedPixmapPaintedSerial( &serial );
+        if( valid ) basis = QStringLiteral("pixmap_composed_paint");
     }
     if( paintedSerialOut ) *paintedSerialOut = valid ? serial : 0;
     if( basisOut ) *basisOut = basis;
@@ -2847,10 +2875,12 @@ bool MainWindow::renderThreadBusyForPlaybackAdvance( int activePlaybackTarget )
 // current target is still coming -- a render in flight for it (or non-speculative work) or a lookahead request or slot for it
 // in the active generation. The conformed tick holds only then (playback_frame_range::conformTargetPresented). The render
 // thread is asked only under conform and only while the target is not the frame drawFrameReady last accepted.
-bool MainWindow::conformTargetPresentOutstanding()
+// PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r2 (adversary pass 3 A2 on c4fa34c3): \a position is the tick's CORRECTED start (the
+// gate's own position), never the stale m_newPosDropMode a fold or clamp is about to move off.
+bool MainWindow::conformTargetPresentOutstanding( double position )
 {
     if( !m_pRenderThread || !playbackConformActive() ) return false;
-    const int target = static_cast<int>( m_newPosDropMode );
+    const int target = static_cast<int>( position );
     if( target < 0 || m_lastPresentedPlaybackFrame == static_cast<long long>( target ) ) return false;
     if( renderThreadBusyForPlaybackAdvance( target ) ) return true;
     const uint64_t generation = m_playbackPresentationGeneration.load( std::memory_order_acquire );
@@ -2863,10 +2893,11 @@ bool MainWindow::conformTargetPresentOutstanding()
 // still to come -- drawFrameReady has not dispatched it yet (its early advance runs before the inline present or the enqueue),
 // or the non-inline prep queue still holds it. A pending task can be replaced by the next enqueue, so the engine must not move
 // past it. Nothing pending (the present happened, or the frame was dropped) means nothing is coming.
-bool MainWindow::conformAcceptedTargetPresentPending()
+// r2 (adversary pass 3 A2 on c4fa34c3): \a position is the tick's corrected start, as for conformTargetPresentOutstanding.
+bool MainWindow::conformAcceptedTargetPresentPending( double position )
 {
     if( !playbackConformActive() ) return false;
-    const long long target = static_cast<long long>( m_newPosDropMode );
+    const long long target = static_cast<long long>( position );
     if( target < 0 || m_lastPresentedPlaybackFrame != target ) return false;
     if( m_playbackPresentDispatchFrame == target ) return true;
     // fix iteration 1 (adversary A1 on e052947c): handed to a GL surface whose deferred paint has not drawn it yet
@@ -2956,6 +2987,14 @@ static int mlvappStartPlaybackTimer( QObject *owner, double framerate )
                               timerType );
 }
 
+// PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1: the fps meter and drop-frame tick clock (monotonic, never the wall clock).
+static QElapsedTimer mlvappMonotonicNow()
+{
+    QElapsedTimer now;
+    now.start();
+    return now;
+}
+
 void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
 {
     const GuiOtherBusyScope otherBusySpan( this, gui_present_gap::OtherBusySpan::TimerFrame );
@@ -2967,21 +3006,21 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     flushPlaybackInfoIfDue();
     settleLookLabelPaintIfOwed();   // INFO-2 r2 (pass 1 A7, pass 2 A1): every tick, so a late first frame or a stall never holds the new text back
 
-    static QTime lastTime;             //Last Time a picture was rendered
-    static QTime lastDrawTime;          //Last Time a frame was DRAWN (fps meter only; lastTime is re-armed on idle ticks)
+    static QElapsedTimer lastTime;              //Last Time a picture was rendered (monotonic)
+    static QElapsedTimer lastDrawTime;          //Last Time a frame was DRAWN (fps meter only; lastTime is re-armed on idle ticks)
     static int timeDiff = 0;           //TimeDiff between 2 rendered frames in Playback
 
     //Zero the fps meter when paused, before the first draw, or stalled. Runs on EVERY tick, including
     //the still-drawing early returns below: a busy render must not leave the previous fps on screen.
     //Touches only the meter state, never lastTime, so drop-frame pacing is unchanged.
-    const auto resetFpsMeterIfIdle = [this]( const QTime & now, bool presentationAgeWrapped = false )
+    const auto resetFpsMeterIfIdle = [this]( const QElapsedTimer & now, bool presentationAgeWrapped = false )
     {
         const bool hasDraw = lastDrawTime.isValid();
-        // INFO-2 r2 (pass 1 A2): the interval now reads presentation stamps, so a wrap between two of them is stalled even when
-        // the tick clock's own age is positive (presentationAgeWrapped).
+        // INFO-2 r2 (pass 1 A2): the interval reads presentation stamps, so a negative age between two of them is stalled even when
+        // the tick clock's own age is positive (presentationAgeWrapped). r22: both stamps are monotonic now, so this stays a guard.
         if( presentationAgeWrapped
          || playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,
-                                                     hasDraw ? lastDrawTime.msecsTo( now ) : 0 ) )
+                                                     hasDraw ? playback_fps_meter::stampAgeMs( lastDrawTime, now ) : 0 ) )
         {
             const QString playbackFpsText = playback_conform::playbackFpsStatusText(
                 0.0, getMlvFramerate( m_pMlvObject ), getPlaybackFramerate() );
@@ -3006,7 +3045,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
                 playback_info_label::labelPaintOwedExpectedMs( m_lookLabelPaintOwedExpectedFloorMs,
                     playback_info_label::labelPaintExpectedFrameMs( getPlaybackFramerate(), m_playbackFpsEmaFrameMs ) ) );
             const bool stallEntered = playback_info_label::labelFramesStallEntered( ui->actionPlay->isChecked(), hasDraw, presentationAgeWrapped,
-                hasDraw ? lastDrawTime.msecsTo( now ) : 0,
+                hasDraw ? playback_fps_meter::stampAgeMs( lastDrawTime, now ) : 0,
                 playback_info_label::labelPaintExpectedFrameMs( getPlaybackFramerate(), m_playbackFpsEmaFrameMs ) )
                 && !labelStallWaitsForOwedPaint;
             // INFO-2 r7 (pass 10 A3): the expected period this reset read before zeroing the EMA; the floor of its withdrawal's debt
@@ -3015,9 +3054,9 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
             else if( !ui->actionPlay->isChecked() ) m_playbackFramesStalled = false;
             m_playbackFpsEmaFrameMs = 0.0;
             m_playbackInfoFpsShown = 0.0;
-            m_lastPlaybackFpsStatusUpdateTime = QTime();
-            lastDrawTime = QTime();
-            m_playbackFpsMeterPrevPresentedStamp = QTime();   // INFO-2 r2 (pass 1 A2): a restart has no previous presentation
+            m_lastPlaybackFpsStatusUpdateTime.invalidate();
+            lastDrawTime.invalidate();
+            m_playbackFpsMeterPrevPresentedStamp.invalidate();   // INFO-2 r2 (pass 1 A2): a restart has no previous presentation
             // LOOK-LABEL-PLAYBACK-INFO-1: once per reset of a measured rate (this branch runs every idle tick).
             if( fpsWasMeasured && m_lookLabelFullscreenShown && m_playbackInfoToggles.fps )
             {
@@ -3061,7 +3100,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
                         .arg( ui->horizontalSliderPosition->value() ),
                     true );
             }
-            resetFpsMeterIfIdle( QTime::currentTime() );
+            resetFpsMeterIfIdle( mlvappMonotonicNow() );
             //On setup slider priority
             if( !ui->actionPlay->isChecked() )
             {
@@ -3078,21 +3117,29 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     if( !m_exportQueue.empty() ) return;
 
     //Time measurement
-    QTime nowTime = QTime::currentTime();
-    timeDiff = lastTime.msecsTo( nowTime );
+    QElapsedTimer nowTime = mlvappMonotonicNow();
+    timeDiff = playback_fps_meter::stampAgeMs( lastTime, nowTime );
     // An early predictive tick is rounded up to a frame period, and a render-thread stall is never one giant
     // catch-up step. The round-up alone outran native pace on a fast GPU: playbackHandling()'s
     // m_playbackPaceGuard is the ceiling (PlaybackNativePaceGuard.h).
     timeDiff = playback_native_pace::shapedTickTimeDiffMs( timeDiff, getPlaybackFramerate(), predictivePlaybackAdvance,
                                                            ui->actionPlay->isChecked(), hadPendingAdvance );
+    // r5 (pass 8 A3 on c37d6fd5, pass 9 A1 on 22c93691): the fps meter gate, the present trace and both interaction logs
+    // read the shaped tick, as on the base; the cap below bounds only the frame request (playbackHandling).
+    const int shapedTickMs = timeDiff;
+    // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 (adversary r2 A1): one tick never asks the drop-frame loop for more frames than
+    // it can count (a long suspension at a high source rate); every ordinary tick is unchanged.
+    // r4 (pass 5 A2): only the Drop Frame request reads the tick as frames, so Normal mode keeps its whole tick (fps meter).
+    timeDiff = playback_fps_meter::frameBoundedTickTimeDiffMs( timeDiff, ui->actionDropFrameMode->isChecked() ? getPlaybackFramerate() : 0.0 );
 
     //Playback
     const bool frameChangedBeforePlayback = m_frameChanged;
     const int positionBeforePlayback = ui->horizontalSliderPosition->value();
-    const double tracePositionBefore = m_newPosDropMode;
     playbackHandling( timeDiff );
+    // r7 (sol r6 on 9f3f5ebd): the trace reads the tick's applied grant, so whole laps landing back on the start still advance,
+    // and a stale start folded into the cut with no grant does not (r7 iteration 2, adversary pass 13 A1 on 80079007).
     if( m_playbackPresentTrace.active() )
-        m_playbackPresentTrace.noteAdvance( mlv_stage_timing_now() * 1000.0, tracePositionBefore, m_newPosDropMode, timeDiff );
+        m_playbackPresentTrace.noteAdvance( mlv_stage_timing_now() * 1000.0, m_playbackTickAppliedFrames, shapedTickMs );
     if( frameChangedBeforePlayback )
     {
         invalidateGpuPreviewProcessingConfigCache();
@@ -3103,7 +3150,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
             QStringLiteral("timer_frame.playback_handled"),
             QStringLiteral("play_checked=%1 time_diff_ms=%2 position_before=%3 position_after=%4 frame_changed=%5 dont_draw=%6 opening=%7")
                 .arg( bool01( ui->actionPlay->isChecked() ) )
-                .arg( timeDiff )
+                .arg( shapedTickMs )
                 .arg( positionBeforePlayback )
                 .arg( ui->horizontalSliderPosition->value() )
                 .arg( bool01( m_frameChanged ) )
@@ -3154,7 +3201,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
                 QStringLiteral("play_checked=%1 position=%2 time_diff_ms=%3")
                     .arg( bool01( ui->actionPlay->isChecked() ) )
                     .arg( ui->horizontalSliderPosition->value() )
-                    .arg( timeDiff ),
+                    .arg( shapedTickMs ),
                 true );
         }
         drawFrame( !m_skipImmediateTimecodeLabel );
@@ -3172,11 +3219,11 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
         if( playback_fps_meter::drawFeedsMeter( presentedSinceMeterStep ) )
         {
         // INFO-2 r2 (adversary pass 1 A2): the interval is between successful PRESENTATIONS, measured on the stamps
-        // recordPresentedFrame took at each handoff (the QTime clock type is unchanged: PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1
-        // owns that change), never on the tick that happens to observe them. Frames presented since the last step share the span.
+        // recordPresentedFrame took at each handoff (monotonic since the r22 master merge: PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1),
+        // never on the tick that happens to observe them. Frames presented since the last step share the span.
         const int presentedFramesSinceStep = static_cast<int>(
             qMin<quint64>( m_playbackPresentedFrameCount - m_playbackFpsMeterSeenPresentedCount, 1000000 ) );
-        const QTime presentedStamp = m_playbackFpsMeterPresentedStamp;
+        const QElapsedTimer presentedStamp = m_playbackFpsMeterPresentedStamp;
         const bool hasPreviousPresentation = m_playbackFpsMeterPrevPresentedStamp.isValid() && presentedStamp.isValid();
         m_playbackFpsMeterSeenPresentedCount = m_playbackPresentedFrameCount;
         const bool firstDrawOfPlay = m_playbackFpsMeterNewPlay;
@@ -3185,22 +3232,22 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
         const int measuredFrameMs = playback_fps_meter::meterIntervalMs(
             firstDrawOfPlay, hasPreviousPresentation,
             hasPreviousPresentation
-                ? playback_fps_meter::presentedIntervalMs( m_playbackFpsMeterPrevPresentedStamp.msecsTo( presentedStamp ),
+                ? playback_fps_meter::presentedIntervalMs( playback_fps_meter::stampAgeMs( m_playbackFpsMeterPrevPresentedStamp, presentedStamp ),
                                                            presentedFramesSinceStep )
                 : 0 );
-        // r21 (adversary pass 20 A4): a negative age (the wall clock wrapped or stepped back) is stalled: the smoothing clears the
-        // average, and the rate the corner still shows is withdrawn with it, never republished from the timeline before the wrap.
+        // r21 (adversary pass 20 A4): a negative age is stalled: the smoothing clears the average, and the rate the corner still
+        // shows is withdrawn with it, never republished from the timeline before it (r22: a guard on the monotonic stamps).
         if( measuredFrameMs < 0 ) resetFpsMeterIfIdle( nowTime, true );   // the one reset (a wrapped presentation age is stalled, as fpsMeterStalled reads it)
         lastDrawTime = nowTime;   // the stall clock (a draw happened); the interval above reads the presentation stamps
         m_playbackFpsMeterPrevPresentedStamp = presentedStamp;
         m_playbackFramesStalled = false;   // LOOK-LABEL-PLAYBACK-INFO-1 r3: a frame was drawn, so the next one carries the label
-        if( timeDiff != 0 )
+        if( shapedTickMs != 0 )
         {
             m_playbackFpsEmaFrameMs =
                 playback_fps_meter::smoothedFrameMs( m_playbackFpsEmaFrameMs, measuredFrameMs );
             const bool shouldUpdateFpsText =
                 !m_lastPlaybackFpsStatusUpdateTime.isValid()
-                || playback_fps_meter::fpsTextUpdateDue( m_lastPlaybackFpsStatusUpdateTime.msecsTo( nowTime ) );   // r7 A1: a wrap is due
+                || playback_fps_meter::fpsTextUpdateDue( playback_fps_meter::stampAgeMs( m_lastPlaybackFpsStatusUpdateTime, nowTime ) );   // r7 A1: a negative age is due
             if( shouldUpdateFpsText && m_playbackFpsEmaFrameMs > 0.0 )
             {
                 const double smoothedFps = 1000.0 / m_playbackFpsEmaFrameMs;
@@ -3251,7 +3298,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
         //An idle poll tick between two draws is normal while playing (8 ms poll, ~42 ms frame
         //period at 24 fps): only paused or stalled playback zeroes the fps meter.
         resetFpsMeterIfIdle( nowTime );
-        lastTime = QTime::currentTime(); //do that for calculation of timeDiff for DropFrameMode;
+        lastTime = nowTime; //do that for calculation of timeDiff for DropFrameMode (the tick's own stamp: ages telescope);
 
     }
 }
@@ -5876,7 +5923,9 @@ void MainWindow::waitGuiThreadForSmokeEvents( int maxMs )
     // session (the target stop reaches finishPlaybackSmokeTelemetry from inside it); the finish then counts it.
     SmokeEventWaitInFlight *const outer = m_smokeEventWaitInFlight;
     m_smokeEventWaitInFlight = &wait;
+    const MeasuredDispatchInFlight outerDispatch = measuredDispatchBegin( MeasuredDispatchEventWait );   // STOP-STARVATION-1
     qApp->processEvents( QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents );
+    measuredDispatchEnd( outerDispatch );
     if( m_smokeEventWaitInFlight == &wait )
         closeSmokeEventWait( wait );
     else if( wait.counted )
@@ -5914,6 +5963,73 @@ void MainWindow::closeSmokeEventWait( SmokeEventWaitInFlight &wait )
         ++m_playbackSmokeRunnerEventWaitTimeouts;
     if( gui_hop_wait::smokeEventWaitOverran( waitedNs, wait.maxMs ) )
         ++m_playbackSmokeRunnerEventWaitOverruns;
+}
+
+// GUI-SMOKE-PACED-STOP-STARVATION-1: the measured loop's dispatch calls (the loop-top processEvents and the event wait's
+// WaitForMoreEvents pass), timed by site only while that loop runs for the open session. The call in flight is kept in a member,
+// set before the call and restored after it (a nested call saves the outer one), so the paced hold and the finish, which can
+// both run inside a dispatch, read which call is dispatching and for how long. A call the session ended inside is not counted:
+// the finish already printed it as in flight.
+bool MainWindow::measuredDispatchCounting( void ) const
+{
+    return m_measuredDispatchLoopSession != 0 && m_playbackSmokeActive
+        && m_measuredDispatchLoopSession == m_playbackSmokeSessionId;
+}
+
+MainWindow::MeasuredDispatchInFlight MainWindow::measuredDispatchBegin( int site )
+{
+    const MeasuredDispatchInFlight outer = m_measuredDispatchInFlight;
+    m_measuredDispatchInFlight = MeasuredDispatchInFlight();
+    if( measuredDispatchCounting() && site > MeasuredDispatchNone && site <= MeasuredDispatchEventWait )
+    {
+        // the loop armed the hold before its first dispatch, so the first call sees the arm (paced_hold_armed)
+        if( m_pacedMeasuredHoldSession == m_measuredDispatchLoopSession ) m_pacedHoldArmedSeen = true;
+        m_measuredDispatchInFlight.site = site;
+        m_measuredDispatchInFlight.startS = mlv_stage_timing_now();
+    }
+    return outer;
+}
+
+void MainWindow::measuredDispatchEnd( const MeasuredDispatchInFlight &outer )
+{
+    const MeasuredDispatchInFlight call = m_measuredDispatchInFlight;
+    m_measuredDispatchInFlight = outer;
+    if( call.site <= MeasuredDispatchNone || call.site > MeasuredDispatchEventWait || !measuredDispatchCounting() ) return;
+    const double callMs = ( mlv_stage_timing_now() - call.startS ) * 1000.0;
+    ++m_measuredDispatchCalls[call.site];
+    m_measuredDispatchMaxMs[call.site] = qMax( m_measuredDispatchMaxMs[call.site], callMs );
+}
+
+// The measured loop starts (for the open session, if any) and exits; the exit records how far the timeline ran and when a
+// paced hold, if one engaged, was released (the loop disarmed it on the line before).
+void MainWindow::beginMeasuredDispatchLoop( void )
+{
+    m_measuredDispatchLoopSession = m_playbackSmokeActive ? m_playbackSmokeSessionId : 0;
+    m_measuredDispatchLoopStartS = mlv_stage_timing_now();
+}
+
+void MainWindow::endMeasuredDispatchLoop( void )
+{
+    if( measuredDispatchCounting() )
+    {
+        m_measuredDispatchConsumedAtLoopExit = m_sourceAdvance.consumed();
+        if( m_pacedHoldEngaged && m_pacedHoldReleasedS <= 0.0 ) m_pacedHoldReleasedS = mlv_stage_timing_now();
+    }
+    m_measuredDispatchLoopSession = 0;
+}
+
+// The paced hold in playbackHandling: every held tick is counted; the first records when it engaged and which measured
+// dispatch call was in flight, and for how long (the call that starved the stop check, on a slow-present leg).
+void MainWindow::notePacedMeasuredHold( void )
+{
+    ++m_pacedHoldTicks;
+    if( m_pacedHoldEngaged ) return;
+    const double now = mlv_stage_timing_now();
+    m_pacedHoldEngaged = true;
+    m_pacedHoldEngagedS = now;
+    m_pacedHoldSiteAtEngage = m_measuredDispatchInFlight.site;
+    m_pacedHoldInFlightMsAtEngage = m_measuredDispatchInFlight.site != MeasuredDispatchNone
+        ? ( now - m_measuredDispatchInFlight.startS ) * 1000.0 : 0.0;
 }
 
 // CPU-S1-PRESENT-INTERVAL-BOUND-1: the hop split's clock (frameReadyEmitStageTime's), and the paint
@@ -7994,6 +8110,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     PresentationRequestContext requestContext;
     requestContext.requestSerial = requestSerial;
     requestContext.engineWrapsAtRequest = m_playbackWrapRecorder.engineWraps;   // r17 adversary A1: see presentationLoopWraps
+    requestContext.engineCorrectionsAtRequest = m_playbackWrapRecorder.engineCorrections;   // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1
     requestContext.sceneWidth = sceneWidth;
     requestContext.sceneHeight = sceneHeight;
     requestContext.devicePixelRatioMilli = devicePixelRatioMilli;
@@ -11444,16 +11561,23 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
     };
     // VENUE-LEG-FULLSCREEN-TOGGLE-DURING-PLAY-1 STEP END
+    // GUI-SMOKE-PACED-STOP-STARVATION-1: on a paced run a dispatch call below can hold the GUI thread past the required frame
+    // (present slower than the frame period), so the engine holds the timeline there while this loop runs (playbackHandling).
+    // A clip-lifecycle stress run is never armed: it plays on past the required frames to its switch.
+    beginMeasuredDispatchLoop();
+    m_pacedMeasuredHoldSession = ( options.exerciseClipLifecycleStress || !m_playbackSmokeActive ) ? 0 : m_playbackSmokeSessionId;
     playback_frame_range::PlayStopState measuredState = playback_frame_range::PlayStopState::Continue;
     for( ;; )
     {
         // CUDA-HEADROOM-1: unpaced, the GUI thread never runs dry of present / advance events, so an unbounded
         // processEvents() returned only at a decode stall (r1 venue: the 480-frame requirement was reached at
         // ~11.3 s but seen at 14.5 s, 624 frames). A bounded slice keeps the stop check on time; paced runs are unchanged.
+        const MeasuredDispatchInFlight outer = measuredDispatchBegin( MeasuredDispatchLoopTop );   // STOP-STARVATION-1
         if( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested() )
             qApp->processEvents( QEventLoop::AllEvents, 5 );
         else
             qApp->processEvents( QEventLoop::AllEvents );
+        measuredDispatchEnd( outer );
         // ENFORCE-2 round 2 (sol B2) / ENFORCE-3: the switch STOPS Play on the first clip, so it only ever happens
         // once the engine has consumed the required source frames (and not before --stress-switch-at-ms, which the
         // app refuses below 20000 at launch); a Play the engine already ended is attempted too, to fail typed.
@@ -11553,6 +11677,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         stepWindowToggles();   // VENUE-LEG-FULLSCREEN-TOGGLE-DURING-PLAY-1: a no-op unless the leg asked for toggles
         waitGuiThreadForSmokeEvents( 10 );
     }
+    m_pacedMeasuredHoldSession = 0;
+    endMeasuredDispatchLoop();
     const qint64 playedMs = playbackClock.elapsed();
     // LOOK-LABEL-PLAYBACK-INFO-1: what the corner drew while playing (the last sample the fps hook took, <= 4 Hz).
     qInfo().noquote()
@@ -11972,7 +12098,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             : ( ui->graphicsView ? ui->graphicsView->viewport() : nullptr );
         QElapsedTimer visualTailClock;
         int visualForcedPaints = 0;
-        auto grabVisual = [&]( const QString &kind, int index, bool settled )
+        // R6-BURST-CUTOFF-RESIDUE-1 (sol r1 on d0dab270): startCutoffMs >= 0 (the early burst only) makes the capture start only while the tail clock,
+        // read immediately before it starts, plus startReserveMs is before that cutoff; a refused capture is not appended. Every other call
+        // passes no cutoff and always captures.
+        auto grabVisual = [&]( const QString &kind, int index, bool settled, qint64 startCutoffMs = -1, qint64 startReserveMs = 0 )
         {
             VisualGrab grab;
             grab.kind = kind;
@@ -11999,17 +12128,38 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             grab.serial = static_cast<qulonglong>( m_lastPresentedRequestSerial );
             grab.playActive = ui->actionPlay->isChecked();
             grab.clip = visual_capture_source_difference::clipToken( m_clipLifecycleBarrier, m_pMlvObject );
+            // R6-BURST-CUTOFF-RESIDUE-1: the clock read that decides the start is the last statement before it. r2 (luna A1 on c4d5d5f6): the capture
+            // timer starts before that read, so only the branch separates the read from the PrintWindow call, and the decision keeps a 1 ms margin
+            // (kCaptureStartMarginMs) for elapsed()'s whole-millisecond truncation. r4 (sol A3 on 560c9642): the deciding read moved INTO the
+            // capture function, after its HWND / DC / DIB setup and immediately before the native PrintWindow call (mayStartNow).
             QElapsedTimer captureClock;
             captureClock.start();
-            grab.image = captureTopLevelWindowByPrintWindow( this, visualViewportWidget, &grab.viewport, &grab.reason );
-            grab.captureMs = static_cast<double>( captureClock.nsecsElapsed() ) / 1.0e6;
-            grab.capturedUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODateWithMs );
-            visualGrabs.append( grab );
+            bool captureStartRefused = false;
+            grab.image = captureTopLevelWindowByPrintWindow( this, visualViewportWidget, &grab.viewport, &grab.reason,
+                visual_capture_source_difference::captureStartGate( visualTailClock, startReserveMs, startCutoffMs ),
+                &captureStartRefused );
+            if( !captureStartRefused )
+            {
+                grab.captureMs = static_cast<double>( captureClock.nsecsElapsed() ) / 1.0e6;
+                grab.capturedUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODateWithMs );
+                visualGrabs.append( grab );
+            }
         };
 
         // (1) the measured interval ends HERE, before the first capture.
         m_contactSheetCaptureActive = false;   // no in-pass contact-sheet grab can land in the tail
         const qulonglong visualMeasuredSession = static_cast<qulonglong>( m_playbackSmokeSessionId );
+        // R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A1 + A2 on 560c9642): the prep counters at the tail's start. The burst_end record below carries how
+        // far each moved by the burst's end, written whether or not MLVAPP_INTERACTIVE_TRACE is on (the per-invalidation record is trace-only, so
+        // with tracing off a resize that dropped and reissued the target was invisible to the runner, A2), and it ends the window the runner
+        // counts invalidations in (the normal play-stop invalidation after the burst no longer refuses a target the burst already proved, A1).
+        // r4 pass 3 (sol A1 on a02d8246): read BEFORE finishPlaybackSmokeTelemetry loads the summary's counters, so a drop between that load and
+        // these reads is in the deltas (one in both is a refusal twice, never a miss)
+        const quint64 visualBurstGeneration0 = static_cast<quint64>( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );
+        const quint64 visualBurstStaleDrops0 = static_cast<quint64>( m_playbackPrepStaleDropCount.load( std::memory_order_acquire ) );
+        const quint64 visualBurstGenerationDrops0 = static_cast<quint64>( m_playbackPrepGenerationDropCount.load( std::memory_order_acquire ) );
+        const quint64 visualBurstReplacedBefore0 = static_cast<quint64>( m_playbackPrepReplacedBeforeComputeCount.load( std::memory_order_acquire ) );
+        const quint64 visualBurstReplacedAfter0 = static_cast<quint64>( m_playbackPrepReplacedAfterComputeCount.load( std::memory_order_acquire ) );
         finishPlaybackSmokeTelemetry( "visual-capture" );
         const QString visualTailBeginUtc = QDateTime::currentDateTimeUtc().toString( Qt::ISODateWithMs );
         logInteractionEvent(
@@ -12017,13 +12167,71 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             QStringLiteral("measured_session=%1 tail_ms=%2 play_frames=%3 tail_begin_utc=%4")
                 .arg( visualMeasuredSession ).arg( visualTailMs ).arg( visualPlayFrames ).arg( visualTailBeginUtc ) );
         visualTailClock.start();
+        const int visualHalfMs = visualTailMs / 2;
+
+        // (2a) EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-R4-RESIDUE-1: a short UNFORCED burst (play_first_unbound, at most 4) BEFORE the
+        // first forced paint, until the first forced play capture's target time. The runner's in-flight tail credit (Get-DvTailInFlightCredit,
+        // r4 A1) admits only a capture no forced paint preceded (forced_paints_before=0): with the forced loop first, every unforced play
+        // capture follows six forced paints, so the credit could never fire. Each burst capture reads what the display itself last painted;
+        // one is taken on the first pass and again only when the painted serial (paintPresentedFrameForCapture with paint=false: the GL
+        // window's / GL viewport's own record of what its paintGL() last drew; on the pixmap route the view's composed-paint record) changes, so the burst follows the
+        // display's own paints and never paints. The frozen check never sees these rows: it is judged on play_unbound only.
+        // R5-RESIDUE-1 (sol r1 B2): (a) the clock is re-read AFTER the event pump and the probe, right before a capture would start: the loop's
+        // own check ran before processEvents, which can come back past the target, so no burst capture STARTS at or after it; (b) a later capture
+        // starts only while the time left exceeds the longest burst capture so far (a prediction, not a bound: adversary A2 on 4de735e6), so one
+        // slower than every earlier one can still end past the target, by at most its own excess over that longest; (c) the pixmap route now
+        // reports its composed paint (basis pixmap_composed_paint), so the burst follows that route's own paints too.
+        // R6-BURST-CUTOFF-RESIDUE-1 (sol r1 on d0dab270): the check below is admission only; a read of 124 ms there could still be followed by a
+        // capture starting at 125 ms. The deciding read is inside grabVisual, immediately before the capture starts (visualFirstForcedMs is its
+        // cutoff, visualBurstLongestMs its reserve), so no burst capture starts at or after the first forced target; a refused one ends the burst.
+        {
+            const qint64 visualFirstForcedMs = static_cast<qint64>( ( 2 * 0 + 1 ) * visualHalfMs / ( 2 * visualPlayFrames ) );
+            const int visualBurstMax = 4;
+            int visualBurstCount = 0;
+            bool visualBurstLastValid = false;
+            quint64 visualBurstLastSerial = 0;
+            qint64 visualBurstLongestMs = 0;
+            while( visualTailClock.elapsed() < visualFirstForcedMs && visualBurstCount < visualBurstMax )
+            {
+                qApp->processEvents( QEventLoop::AllEvents );
+                quint64 visualBurstProbeSerial = 0;
+                const bool visualBurstProbeValid = paintPresentedFrameForCapture( ui->graphicsView, visualViewportWidget, visualUseGlContainer,
+                                                                                  m_graphicsItemPresentedSerial, false, &visualBurstProbeSerial, nullptr );
+                if( visualBurstCount == 0 || visualBurstProbeValid != visualBurstLastValid
+                 || ( visualBurstProbeValid && visualBurstProbeSerial != visualBurstLastSerial ) )
+                {
+                    if( visualTailClock.elapsed() + visualBurstLongestMs >= visualFirstForcedMs ) break;
+                    const qint64 visualBurstGrabStartMs = visualTailClock.elapsed();
+                    const int visualBurstGrabsBefore = visualGrabs.size();
+                    grabVisual( QStringLiteral("play_first_unbound"), visualBurstCount, false, visualFirstForcedMs, visualBurstLongestMs );
+                    if( visualGrabs.size() == visualBurstGrabsBefore ) break;   // R6: refused at the read immediately before the start
+                    visualBurstLongestMs = qMax( visualBurstLongestMs, visualTailClock.elapsed() - visualBurstGrabStartMs );
+                    visualBurstLastValid = visualGrabs.last().paintedSerialValid;
+                    visualBurstLastSerial = static_cast<quint64>( visualGrabs.last().paintedSerial );
+                    ++visualBurstCount;
+                }
+                else
+                {
+                    sleepGuiThreadForSmokeRunner( 2 );
+                }
+            }
+            // r4 (sol A1 + A2 on 560c9642): never trace-only; the runner credits a burst capture only when every delta here is 0
+            logInteractionEvent(
+                QStringLiteral("gui_smoke.visual_capture.burst_end"),
+                QStringLiteral("measured_session=%1 burst_captures=%2 generation_changes=%3 stale_drops=%4 generation_drops=%5 replaced_before=%6 replaced_after=%7")
+                    .arg( visualMeasuredSession ).arg( visualBurstCount )
+                    .arg( static_cast<qulonglong>( static_cast<quint64>( m_playbackPresentationGeneration.load( std::memory_order_acquire ) ) - visualBurstGeneration0 ) )
+                    .arg( static_cast<qulonglong>( static_cast<quint64>( m_playbackPrepStaleDropCount.load( std::memory_order_acquire ) ) - visualBurstStaleDrops0 ) )
+                    .arg( static_cast<qulonglong>( static_cast<quint64>( m_playbackPrepGenerationDropCount.load( std::memory_order_acquire ) ) - visualBurstGenerationDrops0 ) )
+                    .arg( static_cast<qulonglong>( static_cast<quint64>( m_playbackPrepReplacedBeforeComputeCount.load( std::memory_order_acquire ) ) - visualBurstReplacedBefore0 ) )
+                    .arg( static_cast<qulonglong>( static_cast<quint64>( m_playbackPrepReplacedAfterComputeCount.load( std::memory_order_acquire ) ) - visualBurstReplacedAfter0 ) ) );
+        }
 
         // (2) K forced, bound play frames evenly spaced across the FIRST half of the untimed tail (the centres of K equal
         // slices), then K unforced ones across the SECOND half (what the display itself shows: the frozen check is judged
         // on these). r3 (Dot 7dc103f1 B2): r2 took unforced k then forced k in each slice, so with the display's own paint
         // stuck, unforced k+1 showed forced k's paint and a frozen display read as K moving pictures. Now no forced paint
         // falls between two unforced play captures, or between the last of them and stop_unbound.
-        const int visualHalfMs = visualTailMs / 2;
         for( int k = 0; k < visualPlayFrames; ++k )
         {
             const qint64 targetMs = static_cast<qint64>( ( 2 * k + 1 ) * visualHalfMs / ( 2 * visualPlayFrames ) );
@@ -12091,13 +12299,14 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         // reads for its display_frame), read here because Play has stopped, once per distinct frame.
         // The verdict across them is visual.json's source_difference (VisualCaptureSourceDifference.h).
         // Both play kinds carry a source_id: the forced "play" captures and the unforced "play_unbound"
-        // ones (the runner judges the frozen check on the unforced ones whenever they exist).
+        // ones (the runner judges the frozen check on the unforced ones whenever they exist). R4-RESIDUE-1: so does the
+        // play_first_unbound burst (isSourceBoundCaptureKind; the tail credit needs it), which is never decide() input.
         // r7 (adversary r6 pass 3 A2): bound to the clip each capture was taken from (visualCaptureClip): a capture from another clip, or
         // any capture once the open clip has changed, gets no source_id, so a FileOpen during the waits above never lends B's ids to A.
         QVector<visual_capture_source_difference::CaptureClip> visualCaptureClips;
         for( const VisualGrab &grab : visualGrabs )
         {
-            if( !visual_capture_source_difference::isPlayCaptureKind( grab.kind ) ) continue;
+            if( !visual_capture_source_difference::isSourceBoundCaptureKind( grab.kind ) ) continue;
             visual_capture_source_difference::CaptureClip capture;
             capture.kind = grab.kind;
             capture.displayFrame = grab.displayFrame;
@@ -12125,10 +12334,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
         const visual_capture_source_difference::Verdict visualSourceVerdict =
             visual_capture_source_difference::decide( visualSourceIds.playIdentities );
-        int visualPlayAt = 0;   // the play capture's position in visualCaptureClips / visualSourceIds
+        int visualPlayAt = 0;   // the source-bound capture's position in visualCaptureClips / visualSourceIds
         for( const VisualGrab &grab : visualGrabs )
         {
-            const int playAt = visual_capture_source_difference::isPlayCaptureKind( grab.kind ) ? visualPlayAt++ : -1;
+            const int playAt = visual_capture_source_difference::isSourceBoundCaptureKind( grab.kind ) ? visualPlayAt++ : -1;
             const QString fileStem = QString( grab.kind ).replace( QLatin1Char('_'), QLatin1Char('-') );
             const QString fileName = grab.kind.startsWith( QStringLiteral("play") )
                 ? QStringLiteral("%1-%2.png").arg( fileStem ).arg( grab.index )
@@ -12148,7 +12357,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             frameJson.insert( QStringLiteral("forced_paints_before"), grab.forcedPaintsBefore );
             frameJson.insert( QStringLiteral("play_active"), grab.playActive );
             frameJson.insert( QStringLiteral("capture_ms"), grab.captureMs );
-            if( visual_capture_source_difference::isPlayCaptureKind( grab.kind ) && grab.displayFrame >= 0 )
+            if( visual_capture_source_difference::isSourceBoundCaptureKind( grab.kind ) && grab.displayFrame >= 0 )
             {
                 if( playAt >= 0 && playAt < visualSourceIds.valid.size() && visualSourceIds.valid.at( playAt ) )
                     frameJson.insert( QStringLiteral("source_id"),
@@ -12189,7 +12398,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                 viewportJson.insert( QStringLiteral("h"), savedViewport.height() );
                 frameJson.insert( QStringLiteral("viewport"), viewportJson );
                 if( saved ) ++visualFramesWritten;
-                else if( visualError.isEmpty() ) visualError = QStringLiteral( "%1 could not be written" ).arg( fileName );
+                // r4 (sol A4 on 560c9642): a burst PNG that could not be written leaves its row saved=false (no tail credit) but never latches the
+                // error, which would skip every later save, the late play_unbound evidence the frozen-display check reads included
+                else if( visualError.isEmpty() && grab.kind != QStringLiteral("play_first_unbound") )
+                    visualError = QStringLiteral( "%1 could not be written" ).arg( fileName );
             }
             frameJson.insert( QStringLiteral("saved"), saved );
             frameJson.insert( QStringLiteral("reason"), grab.reason );
@@ -12199,6 +12411,9 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         visualJson.insert( QStringLiteral("schema"), QStringLiteral("mlv-app/visual-capture/v1") );
         visualJson.insert( QStringLiteral("method"), QStringLiteral("PrintWindow(PW_RENDERFULLCONTENT)") );
         visualJson.insert( QStringLiteral("measured_session"), static_cast<double>( visualMeasuredSession ) );
+        // R4-RESIDUE-1 (r4 pass-5 A8): the launcher's run nonce (MLVAPP_RUN_NONCE, the one the summary line echoes), so the tail credit binds
+        // this file to THIS run: a session number and a millisecond tail_begin_utc can repeat across runs and hosts
+        visualJson.insert( QStringLiteral("run_nonce"), automationRunNonce() );
         visualJson.insert( QStringLiteral("tail_ms"), visualTailMs );
         visualJson.insert( QStringLiteral("play_frames_requested"), visualPlayFrames );
         visualJson.insert( QStringLiteral("tail_begin_utc"), visualTailBeginUtc );
@@ -13335,6 +13550,7 @@ int MainWindow::openMlv( QString fileName )
 void MainWindow::playbackHandling(int timeDiff)
 {
     const GuiOtherBusyScope otherBusySpan( this, gui_present_gap::OtherBusySpan::PlaybackHandling );
+    m_playbackTickAppliedFrames = 0.0;   // r7 (sol r6): set below only by a path that applied a grant
     if( ui->actionPlay->isChecked() )
     {
         if( m_fileLoaded && m_pMlvObject )
@@ -13347,6 +13563,24 @@ void MainWindow::playbackHandling(int timeDiff)
         const double paceNowMs = mlv_stage_timing_now() * 1000.0;
         const bool paceGuardArmedBeforeTick = m_playbackPaceGuard.armed();   // slip_summary: a re-arm mid-session
 
+        // GUI-SMOKE-PACED-STOP-STARVATION-1: paced, a measured-loop dispatch call can hold the GUI thread across the required
+        // frame (Bachelor fullscreen, present ~32 ms per 16.7 ms frame: one stall ran 1499 -> 2858). While that loop is armed
+        // for this open session, an unpinned paced Play holds once the required source frames are consumed, so the loop's
+        // next stop check sees Reached at the required frame; the loop disarms it on exit and the tail plays on.
+        const bool pacedHoldArmed = m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive
+                                 && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;
+        if( playback_frame_range::pacedMeasuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedHoldArmed,
+                m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames ) )
+        {
+            notePacedMeasuredHold();
+            return;
+        }
+        // r2 (hub ruling, r1 adversary A1 / A2): nor does the drop-frame tick that crosses the requirement land past it, or on its
+        // epsilon band (counted, not rendered): while this applies that tick's advanced position is clamped in frames, inside the
+        // completing frame (pacedMeasuredHoldLanding). Not applying, the tick below is bit for bit what it was.
+        const bool pacedHoldClampArmed = playback_frame_range::pacedMeasuredHoldApplies( m_automationPacingIsolated,
+                mlvappPlaybackUnpacedRequested(), pacedHoldArmed, m_playbackSmokeTargetPresentedFrames, m_playRequiredSourceFrames );
+
         // CUDA-HEADROOM-1: unpaced, present -> early advance -> render -> present never yields to the smoke's stop check
         // (r1 venue: Reached at 480 frames, seen at 615). Once the required source frames are consumed, hold.
         // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8 fix 1 (adversary A1): a pinned capture holds one frame later, on its
@@ -13356,7 +13590,9 @@ void MainWindow::playbackHandling(int timeDiff)
                                                             m_playRequiredSourceFrames ) ) return;
 
         //when on last frame (r32 fix iteration 2, adversary A1 + A2 on 03850f7b: under conform with Drop Frame and Loop the
-        //drop-frame engine owns the wrap from the last frame -- see playback_frame_range::outerLastFrameBranchHandlesTick)
+        //drop-frame engine owns the wrap from the last frame -- see playback_frame_range::outerLastFrameBranchHandlesTick;
+        //PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1-R10-OUTER-BRANCH-RESIDUE-1 r1, sol r10: so does EVERY Drop Frame Loop tick, so a
+        //stale playhead past Cut Out or on a one-frame cut goes through advanceDropFrameTick's correction contract, never a lap)
         if( playback_frame_range::outerLastFrameBranchHandlesTick(
                 ui->horizontalSliderPosition->value(), ui->spinBoxCutOut->value(),
                 ui->actionDropFrameMode->isChecked(), ui->actionLoop->isChecked(), playbackConformActive() ) )
@@ -13403,6 +13639,9 @@ void MainWindow::playbackHandling(int timeDiff)
                                                               1.0, m_playbackPaceGuard.creditFrames(),
                                                               getPlaybackFramerate(), !paceGuardArmedBeforeTick );
                 m_frameChanged = true;
+                // r7 (sol r6): the wrap is one granted frame transition (as the slip histogram books it), even when it lands
+                // on the frame it left (cut n..n) or leaves m_newPosDropMode where it was (no audio output).
+                m_playbackTickAppliedFrames = 1.0;
                 if( ui->actionAudioOutput->isChecked()
                  || ( repairDisabled && ui->actionDropFrameMode->isChecked() ) )
                 {
@@ -13436,6 +13675,8 @@ void MainWindow::playbackHandling(int timeDiff)
                     ui->horizontalSliderPosition->setValue( ui->horizontalSliderPosition->value() + 1 );
                     m_playbackInternalSliderAdvance = false;
                     m_sourceAdvance.noteEngineTick( sourcePositionBeforeTick, ui->horizontalSliderPosition->value(), false );
+                    // r7 (sol r6): the frame the slider really moved (0 at its maximum), whatever m_newPosDropMode held before
+                    m_playbackTickAppliedFrames = ui->horizontalSliderPosition->value() - sourcePositionBeforeTick;
                     if( m_playbackSmokeActive )
                         m_playbackSlipHistogram.noteTimelineMove( playback_slip::AdvancePath::WholeFrame,
                                                                   ui->horizontalSliderPosition->value(), paceNowMs,
@@ -13451,7 +13692,6 @@ void MainWindow::playbackHandling(int timeDiff)
                 //loop wraps back by the cut range width, or clamps to the last frame -- see
                 //PlaybackFrameRange.h for the BLOCKER note on why the wrapped case can never
                 //return the range's last frame)
-                const double sourcePositionBeforeDropTick = m_newPosDropMode;
                 // HFR-NATIVE-60FPS-FULLRES-1 r24 (key3 B1 M-HFR-CONFORM-SKIP): under conform the catch-up advances by whole
                 // frames, so a tick that owes less than one whole period beyond the next frame presents that frame (never
                 // N -> N + 2 from a fractional position) and carries the rest as m_conformDropDebtFrames, repaid one presented
@@ -13463,34 +13703,64 @@ void MainWindow::playbackHandling(int timeDiff)
                 // (adversary A1 on d98be193): with no present outstanding (an invalidation, an idle renderer) nothing holds. r28
                 // (CoS B1 on c4efe7e3): the gate keys off the frame on SCREEN; an accepted frame whose present drawFrameReady has
                 // not dispatched, or that the non-inline prep still holds (pending, in flight, unconsumed), is still to come.
-                const playback_frame_range::DropFrameTickResult dropFrameTick =
+                // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1 iteration 2 (adversary pass 2 A2 on 7de55386): the conform shaping
+                // and its target gate read the start the delta moves FROM, the corrected one (a stale start folded into the
+                // Loop cut or clamped onto its last frame); the tick itself reads the stale position, so it reports the correction.
+                const double dropFrameStart = playback_frame_range::dropFrameCorrectedStart(
+                    m_newPosDropMode, ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), ui->actionLoop->isChecked(),
+                    playbackConformActive() );
+                playback_frame_range::DropFrameTickResult dropFrameTick =   // r2: not const, for the paced hold's landing clamp
                     playback_frame_range::advanceDropFrameTick(
                         m_newPosDropMode,
                         playback_frame_range::conformDropFrameDelta(
-                            m_newPosDropMode,
-                            m_playbackPaceGuard.grant( getPlaybackFramerate() * (double)timeDiff / 1000.0, paceNowMs, playbackPaceGuardFps() ),
+                            dropFrameStart,
+                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),
                             playbackConformActive(), m_conformDropDebtFrames,
                             playback_frame_range::conformTargetShown(
-                                m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), m_newPosDropMode,
-                                conformAcceptedTargetPresentPending(), conformTargetPresentOutstanding() ) ),
+                                m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), dropFrameStart,
+                                conformAcceptedTargetPresentPending( dropFrameStart ), conformTargetPresentOutstanding( dropFrameStart ) ) ),
                         ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(),
                         ui->actionLoop->isChecked(),
                         playbackConformActive() );   // r32 (adversary A1 on 2e0a3985): conform presents the cut's last frame before a Loop wrap
+                // GUI-SMOKE-PACED-STOP-STARVATION-1 r2: the armed paced hold's landing clamp (a strict no-op when it does not apply).
+                // r6 (the fork/master merge of PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1, #905): the clamp reads the tick start the counter
+                // reads below (correctedStart), and a landing it moves is applied to the tick by pacedMeasuredHoldLandTick, so
+                // appliedFrames (the present trace's and the slip histogram's grant) is the move the clamped tick really made.
+                if( pacedHoldClampArmed )
+                {
+                    const double pacedLanding = playback_frame_range::pacedMeasuredHoldLanding( dropFrameTick.correctedStart, dropFrameTick,
+                        m_sourceAdvance.highWater, m_sourceAdvance.consumed(), m_playRequiredSourceFrames );
+                    playback_frame_range::pacedMeasuredHoldLandTick( dropFrameTick, pacedLanding );
+                }
                 // slip_summary: the granted share, read back from the tick (a wrap subtracted the cut range width;
                 // the clamp at the last frame without Loop reports what was actually advanced).
                 // r33 (adversary A1 on e0947e37): a tick can wrap more than one lap; each moved the position back by wrapWidth.
-                const double grantedDropFrames = dropFrameTick.position - sourcePositionBeforeDropTick
-                    + static_cast<double>( dropFrameTick.wrapWidth ) * dropFrameTick.wrapLaps;
+                // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 r6 (sol r5 S2): a stale start past the lap limit was folded back first.
+                // r8 (sol r7 on 75ed5094): without Loop, a stale start past the cut's last frame was clamped back onto it with no
+                // travel (clampedFrames), which 75ed5094 read as -51 frames advanced (start 100, cut 1..50). r8 iteration 1
+                // (adversary pass 14 A1 on a2983bf2): the tick reports the delta it applied (every lap included), so the grant is
+                // never recovered from the endpoints, whose subtraction rounds next to a far stale start.
+                const double grantedDropFrames = dropFrameTick.appliedFrames;
+                // r7 (sol r6 on 9f3f5ebd): the present trace's advance, including whole laps that land back on the start
+                m_playbackTickAppliedFrames = grantedDropFrames;
                 m_newPosDropMode = dropFrameTick.position;
                 // PLAYBACK-CLIP-LENGTH-ENFORCE-3: the drop-frame engine's source-frame advance (dropped frames
-                // still advance the timeline; a wrap never counts).
-                m_sourceAdvance.noteEngineTick( sourcePositionBeforeDropTick, dropFrameTick.position, dropFrameTick.wrapped );
+                // still advance the timeline; a wrap never counts). PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: from the
+                // corrected start (a fold or clamp of a stale start is not footage; the counter rebases there).
+                // r1 iteration 1 (adversary pass 1 A1 on fc9e3e93): a reader that skips a wrapped tick reads whether the tick
+                // LAPPED: the r9 fold marks a zero-lap correction wrapped, and skipping it lost the real step from correctedStart.
+                const bool dropFrameLapped = playback_frame_range::dropFrameTickLapped( dropFrameTick );
+                m_sourceAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );
+                // r1 (sol r9 B1 + B2): a POSITION CORRECTION is recorded BEFORE the tick's laps, so the laps count as travel
+                // from it; the presentation that lands on it rebases the paint tracker (paintCreditHandOff) instead of
+                // crediting the move.
+                if( dropFrameTick.corrected ) m_playbackWrapRecorder.noteEngineCorrection( playback_frame_range::dropFrameCorrectionFrame( dropFrameTick.correctedStart ) );
                 // PLAYBACK-CLIP-LENGTH-ENFORCE-1 round 2: the drop-frame engine wrap, counted where it happens. r21 (key3
                 // M-HFR-DROP-WRAP-WIDTH): it is credited the width the tick subtracted (cutOut - cutIn), not the non-drop
                 // Loop wrap's cutOut - cutIn + 1, which counted one frame the timeline never travelled.
                 if( dropFrameTick.wrapped ) m_playbackWrapRecorder.noteEngineWrap( dropFrameTick.wrapWidth, dropFrameTick.wrapLaps );
-                //Sync audio
-                if( dropFrameTick.wrapped && ui->actionAudioOutput->isChecked() )
+                //Sync audio (r1: a correction moves the position too)
+                if( ( dropFrameTick.wrapped || dropFrameTick.corrected ) && ui->actionAudioOutput->isChecked() )
                 {
                     requestPlaybackAudioSync();
                 }
@@ -13500,17 +13770,20 @@ void MainWindow::playbackHandling(int timeDiff)
                 ui->horizontalSliderPosition->blockSignals( false );
                 if( m_playbackSmokeActive )
                 {
+                    // r1 (fable r9 H6 for corrections): the correction moves the histogram's timeline first, so the tick's move
+                    // below books only its own travel; the summary's residual shows the correction under Other, as a seek
+                    if( dropFrameTick.corrected ) m_playbackSlipHistogram.noteTimelineCorrection( playback_frame_range::dropFrameCorrectionFrame( dropFrameTick.correctedStart ) );
                     m_playbackSlipHistogram.noteTimelineMove(
-                        dropFrameTick.wrapped ? playback_slip::AdvancePath::LoopWrap
+                        dropFrameLapped ? playback_slip::AdvancePath::LoopWrap
                                               : playback_slip::AdvancePath::DropTick,
                         ui->horizontalSliderPosition->value(), paceNowMs,
                         grantedDropFrames, m_playbackPaceGuard.creditFrames(),
                         getPlaybackFramerate(), !paceGuardArmedBeforeTick );
                     // PLAYBACK-STARTUP-CATCHUP-BURST-1: startup_catchup_frames, the skips of the first 2 s after Play.
-                    if( !dropFrameTick.wrapped
+                    if( !dropFrameLapped
                      && paceNowMs - m_playbackSmokeStartTime * 1000.0 <= playback_native_pace::kStartupCatchupWindowMs )
                         m_playbackSmokeStartupSkippedFrames += playback_native_pace::skippedFrames(
-                            sourcePositionBeforeDropTick, dropFrameTick.position );
+                            dropFrameTick.correctedStart, dropFrameTick.position );
                 }
                 m_frameChanged = true;
             }
@@ -28347,6 +28620,20 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeRunnerEventWaits = 0;
     m_playbackSmokeRunnerEventWaitTimeouts = 0;
     m_playbackSmokeRunnerEventWaitOverruns = 0;
+    // GUI-SMOKE-PACED-STOP-STARVATION-1: the measured_dispatch line is this session's (its measured loop starts after this)
+    m_measuredDispatchInFlight = MeasuredDispatchInFlight();
+    m_measuredDispatchLoopSession = 0;
+    m_measuredDispatchLoopStartS = 0.0;
+    for( uint64_t &calls : m_measuredDispatchCalls ) calls = 0;
+    for( double &maxMs : m_measuredDispatchMaxMs ) maxMs = 0.0;
+    m_measuredDispatchConsumedAtLoopExit = -1;
+    m_pacedHoldArmedSeen = false;
+    m_pacedHoldEngaged = false;
+    m_pacedHoldSiteAtEngage = MeasuredDispatchNone;
+    m_pacedHoldInFlightMsAtEngage = 0.0;
+    m_pacedHoldEngagedS = 0.0;
+    m_pacedHoldReleasedS = 0.0;
+    m_pacedHoldTicks = 0;
     m_guiHopPrepResultWait.reset();
     m_guiHopEmitToRequestIssue.reset();
     m_guiHopRequestIssues = 0;
@@ -28375,6 +28662,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeConformPaintWaitEscapes = 0;
     // r16 (adversary A1): engine wraps before this measured Play are not this Play's wraps
     m_playbackSmokeTrackerEngineWraps = m_playbackWrapRecorder.engineWraps;
+    m_playbackSmokeTrackerEngineCorrections = m_playbackWrapRecorder.engineCorrections;   // r1: nor its corrections
     m_playbackSmokeStartRequestSerial = m_nextRenderRequestSerial;
     m_playbackSmokeStartDecodeRequestsIssued =
         m_pRenderThread ? m_pRenderThread->decodeRequestsIssuedCount() : 0;
@@ -28827,8 +29115,12 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         // PLAYBACK-PACE-GUARD-THROUGHPUT-1 r2: drawFrameReady runs the first present's early advance BEFORE it
         // gets here, so the slider already holds whatever the first-frame wait was repaid with (UM r5: a jump
         // of dozens of frames on one tick). The paced timeline rate must not count that.
+        // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r2 (r1 adversary pass 2 A1): a position correction is not travel, so the
+        // engine's corrections (the slip histogram's signed sum, noted under m_playbackSmokeActive) are left out.
+        // The histogram's start is m_playbackSmokeStartPosition (reset at the measured Play's start); its travel is clamped into int
+        // (adversary pass 3 A3 on c4fa34c3).
         m_playbackSmokeFirstPresentTimelineDeltaAbs =
-            qAbs( ui->horizontalSliderPosition->value() - m_playbackSmokeStartPosition );
+            qAbs( m_playbackSlipHistogram.timelineTravel( ui->horizontalSliderPosition->value() ) );
     }
     gpuPresentEventSetContext( m_playbackSmokeSessionId, static_cast<qint64>( displayFrame ) );
 
@@ -28841,19 +29133,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
     // "went backward" test also fires for an external backward scrub, or a stress seek to an
     // arbitrary earlier frame, during a session where Loop never actually wrapped -- see
     // isContactSheetLoopWrapTransition for why Loop state and jump size now both gate this.
-    const bool playbackSmokeWrapNow =
-        m_playbackSmokePresentedFrames > 0
-     && playback_frame_range::isContactSheetLoopWrapTransition(
-            ui->actionLoop->isChecked(),
-            ui->spinBoxCutIn->value() - 1,
-            ui->spinBoxCutOut->value() - 1,
-            m_playbackSmokeLastPresentedFrame,
-            static_cast<int>( displayFrame ) );
-    if( playbackSmokeWrapNow )
-    {
-        m_playbackSmokeWrapped = true;
-        m_playbackWrapRecorder.noteInferredWrap();   // second signal only; see PlaybackWrapRecorder
-    }
+    // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1-R10-OUTER-BRANCH-RESIDUE-1 r2 (adversary pass 11 A2 on 6ff14cd4): decided below, once
+    // the engine corrections this presentation crossed are known (presentedTransitionInfersLoopWrap: a landed correction is no wrap).
     // PLAYBACK-HFR-CONFORM-DEFAULT-1: how fast the TIMELINE moves (source frames per wall second) and the
     // largest jump between PRESENTED source frames, loop wrap excluded (1 == every source frame shown).
     // r16 (adversary A1 on ff41b4fa, re-pass A1/A2): the wrap is the engine's own count, never the inference
@@ -28872,13 +29153,41 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                                                           requestContext.engineWrapsAtRequest,
                                                           m_playbackSmokeTrackerEngineWraps,
                                                           m_playbackSmokePresentedFrames > 0 );
+    // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1 (sol r9 B1 + B2): the engine's POSITION CORRECTIONS this frame lands, stamped and
+    // consumed exactly as its wraps (presentationLoopWraps is a generic counter). A landing that crossed one rebases the paint
+    // tracker to the last one's frame, and is credited only the wraps the engine made after it (paintCreditHandOff); the wrap
+    // COUNT is still every wrap crossed.
+    const int sourceAdvanceCorrectionsBefore = m_playbackSmokeTrackerEngineCorrections;
+    const int sourceAdvanceCorrections = presentationLoopWraps( m_playbackWrapRecorder.engineCorrections,
+                                                                requestContext.engineCorrectionsAtRequest,
+                                                                m_playbackSmokeTrackerEngineCorrections,
+                                                                m_playbackSmokePresentedFrames > 0 );
+    const playback_frame_range::PaintCreditHandOff sourceAdvanceHandOff =
+        playback_frame_range::paintCreditHandOff( m_playbackWrapRecorder, sourceAdvanceWrapsBefore, sourceAdvanceWraps,
+                                                  sourceAdvanceCorrectionsBefore, sourceAdvanceCorrections );
+    // The presented-frame wrap inference (the block comment above): Loop state and jump size gate it, and r2 a landed engine
+    // correction explains the backward jump (the engine counts its own wraps).
+    const bool playbackSmokeWrapNow =
+        m_playbackSmokePresentedFrames > 0
+     && playback_frame_range::presentedTransitionInfersLoopWrap(
+            ui->actionLoop->isChecked(),
+            ui->spinBoxCutIn->value() - 1,
+            ui->spinBoxCutOut->value() - 1,
+            m_playbackSmokeLastPresentedFrame,
+            static_cast<int>( displayFrame ),
+            sourceAdvanceCorrections );
+    if( playbackSmokeWrapNow )
+    {
+        m_playbackSmokeWrapped = true;
+        m_playbackWrapRecorder.noteInferredWrap();   // second signal only; see PlaybackWrapRecorder
+    }
     // r29 (adversary A1 on cf403dba, A2 on 4201a437): this is the HAND-OFF. The frame waits in the ledger for the surface's paint,
     // which credits m_playbackSmokeSourceAdvance (notePlaybackSmokePainted); replaced before that paint, it is never credited.
     m_playbackSmokePaintCredit.noteSubmitted( static_cast<uint64_t>( readyFrame.requestSerial ),
                                               static_cast<int>( displayFrame ),
                                               sourceAdvanceWraps,
-                                              m_playbackWrapRecorder.engineWrapsWidth( sourceAdvanceWrapsBefore,
-                                                                                       sourceAdvanceWraps ),
+                                              sourceAdvanceHandOff.wrapsWidth,
+                                              sourceAdvanceHandOff.rebase, sourceAdvanceHandOff.rebaseFrame,
                                               m_playbackSmokeSourceAdvance );
     // The engine's own wrap count (playbackHandling) is the authority; the inference above can only add.
     if( m_playbackWrapRecorder.replayCount() > 0 ) m_playbackSmokeWrapped = true;
@@ -29274,6 +29583,13 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         slipSample.uiLatencyMs = presentUiSignalLatencyMs;
         slipSample.timelinePosition = ui->horizontalSliderPosition->value();
         slipSample.lookaheadCovered = requestContext.playbackLookaheadDepth > 0;
+        // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r2 (r1 adversary pass 2 A1): the corrections this frame's request crossed (the
+        // consumed-count step, which a first present takes too) and the hand-off's rebase, so the histogram rebases its display
+        // endpoint where the paint tracker rebases: a correction is never slips or startup catch-up.
+        slipSample.correctionsLanded = m_playbackSmokeTrackerEngineCorrections - sourceAdvanceCorrectionsBefore;
+        slipSample.rebase = sourceAdvanceHandOff.rebase;
+        slipSample.rebaseFrame = sourceAdvanceHandOff.rebaseFrame;
+        slipSample.rebaseLapped = sourceAdvanceHandOff.wrapsAfterRebase > 0;
         // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: this present's texture-present parts, from values
         // already captured (no clock read); only for a present the AMaZE texture presenter itself drew (A3).
         if( playback_texture_split::sampleEligible(
@@ -31461,6 +31777,9 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         // The internal-advance guard avoids a second generation invalidation;
         // the play-stop transition performs the single authoritative fence.
         m_playbackInternalSliderAdvance = true;
+        // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r2 iteration 2 (adversary pass 4 A2 on b30cd3a1): the write-back takes the timeline to
+        // the PRESENTED frame, so the corrections its request never crossed leave with it (timeline_delta pairs it with its own)
+        m_playbackSlipHistogram.noteTimelinePinnedToDisplay( static_cast<int>( displayFrame ) );
         ui->horizontalSliderPosition->setValue(
             static_cast<int>( displayFrame ) );
         m_playbackInternalSliderAdvance = false;
@@ -31616,8 +31935,8 @@ void MainWindow::onPlaybackReconWarmDone( const RenderFrameThread::PlaybackRecon
         line.amazeOk = GpuDisplayWindow::warmStagedReconSlotFromDeviceBayer16IfActive(
             outcome.retained.device_bayer16, outcome.width, outcome.height, done.blackLevel, wb,
             playbackReducedHnyquistWanted( outcome.scale > 1 ), &line.amazeKernelMs, &amazeReason, &amazeTiming,
-            static_cast<uint64_t>( done.frameNumber ), outcome.setClipCountAfter, outcome.setLutsCountAfter,
-            &reuseCapture, &warmState );
+            static_cast<uint64_t>( done.frameNumber ), outcome.keySetClipCount, outcome.keySetLutsCount,
+            outcome.keySetPatternCount, outcome.keyConfigureGeneration, &reuseCapture, &warmState );   // r22: taken under the backend lock
     }
     else if( hasOutput )
     {
@@ -31999,7 +32318,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;
     const double elapsedSeconds = elapsedMs > 0.0 ? elapsedMs / 1000.0 : 0.0;
     const int currentPosition = ui->horizontalSliderPosition->value();
-    const int timelineDelta = currentPosition - m_playbackSmokeStartPosition;
+    // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r2 (r1 adversary pass 2 A1): a position correction is not travel. timeline_delta and
+    // every rate and count derived from it leave out the engine's corrections (start_position and current_position stay raw).
+    const int timelineDelta = m_playbackSlipHistogram.timelineTravel( currentPosition );
     const int timelineDeltaAbs = timelineDelta >= 0
         ? timelineDelta
         : -timelineDelta;
@@ -32107,6 +32428,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         }
     }
 
+    m_pacedMeasuredHoldSession = 0;   // GUI-SMOKE-PACED-STOP-STARVATION-1: the paced hold ends with the session
     // CPU-S1-GUI-HOP-SLEEP-AND-PRESENT-1 r2 fix iteration 1 (adversary A1 on 9f2a3316): a measured wait still dispatching
     // when the session ends (this finish runs inside it) is counted and classified now, before the summary prints it.
     if( m_smokeEventWaitInFlight )
@@ -32282,6 +32604,42 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                    .arg( bool01( m_automationPacingIsolated ) )
                    .arg( bool01( ui->actionDropFrameMode->isChecked() ) )
                    .arg( unpacedRunNonce );
+    }
+
+    // GUI-SMOKE-PACED-STOP-STARVATION-1: the measured loop's dispatch calls by site, the call still in flight at this finish
+    // (it can run inside one), and the paced hold: whether the loop armed it, when it engaged (from the loop's start) and which
+    // call was in flight then, and how long it held (to the loop's disarm, or to here). Printed on every run, paced or unpaced.
+    // consumed_at_loop_exit is -1 when the session ended before its measured loop exited.
+    {
+        const auto siteName = []( int site ) -> QString
+        {
+            return site == MeasuredDispatchLoopTop ? QStringLiteral( "loop_top" )
+                 : site == MeasuredDispatchEventWait ? QStringLiteral( "event_wait" ) : QStringLiteral( "none" );
+        };
+        const double heldEndS = m_pacedHoldReleasedS > 0.0 ? m_pacedHoldReleasedS : now;
+        qInfo().noquote()
+            << QStringLiteral(
+                   "playback_smoke.measured_dispatch session=%1 loop_top_calls=%2 loop_top_max_ms=%3 event_wait_calls=%4 "
+                   "event_wait_max_ms=%5 in_flight_site_at_finish=%6 in_flight_ms_at_finish=%7 paced_hold_armed=%8 "
+                   "paced_hold_engaged=%9 hold_site_at_engage=%10 hold_in_flight_ms_at_engage=%11 hold_engaged_at_ms=%12 "
+                   "held_ms=%13 held_ticks=%14 consumed_at_loop_exit=%15 required=%16" )
+                   .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
+                   .arg( static_cast<qulonglong>( m_measuredDispatchCalls[MeasuredDispatchLoopTop] ) )
+                   .arg( m_measuredDispatchMaxMs[MeasuredDispatchLoopTop], 0, 'f', 3 )
+                   .arg( static_cast<qulonglong>( m_measuredDispatchCalls[MeasuredDispatchEventWait] ) )
+                   .arg( m_measuredDispatchMaxMs[MeasuredDispatchEventWait], 0, 'f', 3 )
+                   .arg( siteName( m_measuredDispatchInFlight.site ) )
+                   .arg( m_measuredDispatchInFlight.site != MeasuredDispatchNone
+                             ? ( now - m_measuredDispatchInFlight.startS ) * 1000.0 : 0.0, 0, 'f', 3 )
+                   .arg( bool01( m_pacedHoldArmedSeen ) )
+                   .arg( bool01( m_pacedHoldEngaged ) )
+                   .arg( siteName( m_pacedHoldSiteAtEngage ) )
+                   .arg( m_pacedHoldInFlightMsAtEngage, 0, 'f', 3 )
+                   .arg( m_pacedHoldEngaged ? ( m_pacedHoldEngagedS - m_measuredDispatchLoopStartS ) * 1000.0 : 0.0, 0, 'f', 3 )
+                   .arg( m_pacedHoldEngaged ? qMax( 0.0, heldEndS - m_pacedHoldEngagedS ) * 1000.0 : 0.0, 0, 'f', 3 )
+                   .arg( static_cast<qulonglong>( m_pacedHoldTicks ) )
+                   .arg( static_cast<qlonglong>( m_measuredDispatchConsumedAtLoopExit ) )
+                   .arg( static_cast<qlonglong>( m_playRequiredSourceFrames ) );
     }
 
     // PLAYBACK-BACHELOR-PRESENT-JITTER-1: the slip summary is taken here, before pace_summary, because the wait for the
@@ -35748,7 +36106,7 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
                                        const PresentationRequestContext &requestContext )
 {
     ++m_playbackPresentedFrameCount;   // r21 (adversary pass 20 A3): the fps meter advances only when this moved
-    m_playbackFpsMeterPresentedStamp = QTime::currentTime();   // INFO-2 r2 (pass 1 A2): the presentation time, taken at the handoff
+    m_playbackFpsMeterPresentedStamp = mlvappMonotonicNow();   // INFO-2 r2 (pass 1 A2): the presentation time, taken at the handoff (r22: monotonic)
     m_lastPresentedRequestSerial = readyFrame.requestSerial;
     m_lastPresentedRequestContext = requestContext;
     m_lastPresentedRequestContextValid = true;
@@ -36960,6 +37318,11 @@ void MainWindow::drawFrameReady()
             presentationAcceptedLookaheadStamp( requestContext.engineWrapsAtRequest,
                                                 m_playbackWrapRecorder.engineWraps );
         readyFrame.presentationContext.engineWrapsAtRequest = requestContext.engineWrapsAtRequest;
+        // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: the position-correction count, raised exactly as the wrap count is
+        requestContext.engineCorrectionsAtRequest =
+            presentationAcceptedLookaheadStamp( requestContext.engineCorrectionsAtRequest,
+                                                m_playbackWrapRecorder.engineCorrections );
+        readyFrame.presentationContext.engineCorrectionsAtRequest = requestContext.engineCorrectionsAtRequest;
     }
 
     // Forward-only present guard: during forward playback never present a frame older

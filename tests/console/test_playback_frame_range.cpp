@@ -3,6 +3,15 @@
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackSourceAdvanceTracker.h"
 
+#include "../common/repo_paths.h"
+
+#include <QFile>
+#include <QString>
+#include <QTextStream>
+#include <QtCore/qnumeric.h>
+// Qt's keyword macro `forever` (qforeach.h, pulled in by QString) would rewrite this file's own `forever` identifiers.
+#undef forever
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -3300,10 +3309,12 @@ TEST( PlaybackConformDropFrame, R32FixIteration2TheEngineOwnsTheConformedWrapFro
     using playback_frame_range::outerLastFrameBranchHandlesTick;
     ASSERT_FALSE( outerLastFrameBranchHandlesTick( 718, 720, true, true, true ) );    // not on the last frame: never
     ASSERT_FALSE( outerLastFrameBranchHandlesTick( 719, 720, true, true, true ) );    // conform + drop + loop: the engine's
-    ASSERT_TRUE( outerLastFrameBranchHandlesTick( 719, 720, true, true, false ) );    // no conform: unchanged
+    // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1-R10-OUTER-BRANCH-RESIDUE-1 r1 (sol r10, pass8-A1 / pass9-A1): every Drop Frame Loop tick
+    // is the engine's, with or without conform and past the last frame too (its correction contract folds the start, no lap)
+    ASSERT_FALSE( outerLastFrameBranchHandlesTick( 719, 720, true, true, false ) );   // no conform: the engine's (r1)
     ASSERT_TRUE( outerLastFrameBranchHandlesTick( 719, 720, false, true, true ) );    // normal (whole-frame) mode: unchanged
     ASSERT_TRUE( outerLastFrameBranchHandlesTick( 719, 720, true, false, true ) );    // no Loop: stop on the last frame
-    ASSERT_TRUE( outerLastFrameBranchHandlesTick( 900, 720, true, true, true ) );     // Cut Out moved below the playhead: cut-in
+    ASSERT_FALSE( outerLastFrameBranchHandlesTick( 900, 720, true, true, true ) );    // Cut Out moved below the playhead: the engine corrects it (r1)
     // A1's input: 718 painted, 718.8 + 0.24 -> 719.04 (719 now requested). 719 is accepted but its paint is withheld: while it is
     // not on screen no conformed tick crosses into the wrap (the debt is carried), and the outer branch does not wrap either.
     const int cutIn = 1, cutOut = 720;
@@ -3432,19 +3443,24 @@ TEST( PlaybackConformDropFrame, R33B1TheGenuineOutOfRangeRepairIsKept )
     const CutRange full = normalizeCutRange( 1, 720, 720, true );
     const CutRange trimmed = normalizeCutRange( 101, 460, 720, true );
     bool out = false;
-    // without conform the pre-r33 rule is unchanged: past the last frame is out and truncated (719.04 -> 719)
-    ASSERT_EQ( 719.0, normalizeDropFramePosition( 719.04, full, 720, false, &out ) );
+    // without conform past the last frame is still OUT. PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1-R10-OUTER-BRANCH-RESIDUE-1 r2 (adversary
+    // pass 11 A1 on 6ff14cd4): a position on the clip's final source frame [719, 720) is inside the clip, so it keeps its fraction
+    // like any position above the cut (r1), and the engine's Loop fold reads its whole phase (was truncated to 719, folding onto 0)
+    ASSERT_EQ( 719.04, normalizeDropFramePosition( 719.04, full, 720, false, &out ) );
     ASSERT_TRUE( out );
+    ASSERT_NEAR( 0.04, playback_frame_range::advanceDropFrameTick( 719.04, 0.0, 1, 720, true, false ).correctedStart, 1e-9 );
     // at or past the conformed wrap bound: out, repaired (a position the engine never holds)
     ASSERT_EQ( 719.0, normalizeDropFramePosition( 720.0, full, 720, true, &out ) );
     ASSERT_TRUE( out );
     ASSERT_EQ( 719.0, normalizeDropFramePosition( 900.6, full, 720, true, &out ) );
     ASSERT_TRUE( out );
     // a trimmed cut: Cut Out moved below the playhead (500.3 > 459 + 1) is out; the repair clamps to the CLIP, as before, and the
-    // outer last-frame branch then takes it back to cut-in
-    ASSERT_EQ( 500.0, normalizeDropFramePosition( 500.3, trimmed, 720, true, &out ) );
+    // drop-frame engine then corrects it into the cut (PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1-R10-OUTER-BRANCH-RESIDUE-1 r1: the
+    // outer last-frame branch no longer takes a Drop Frame Loop tick back to cut-in). r1 (adversary pass 10 A1 on 87a6d64b): above
+    // the cut and inside the clip the fraction is kept, so the engine's fold reads the start's whole phase (was 500.0)
+    ASSERT_EQ( 500.3, normalizeDropFramePosition( 500.3, trimmed, 720, true, &out ) );
     ASSERT_TRUE( out );
-    ASSERT_TRUE( playback_frame_range::outerLastFrameBranchHandlesTick( 500, 460, true, true, true ) );
+    ASSERT_FALSE( playback_frame_range::outerLastFrameBranchHandlesTick( 500, 460, true, true, true ) );
     // below the cut's first frame: out, truncated (the pre-r33 repair)
     ASSERT_EQ( 50.0, normalizeDropFramePosition( 50.7, trimmed, 720, true, &out ) );
     ASSERT_TRUE( out );
@@ -4826,6 +4842,547 @@ TEST( PlaybackMeasuredLoopExit, R8Fix1TheCaptureEndsOnItsIdentityFrameAndNeverWa
     ASSERT_EQ( 478, playback_frame_range::pinnedWindowObservedFrames( 480, seeked ) );
 }
 
+// GUI-SMOKE-PACED-STOP-STARVATION-1: the paced measured-loop hold. A paced automation Play holds its timeline at the required
+// source frames only while the measured loop is armed for the open session, and never for a pinned capture or an unpaced run.
+TEST( PlaybackPacedMeasuredHold, TheTruthTableHoldsOnlyAnArmedUnpinnedPacedIsolatedPlayAtOrPastItsRequiredFrames )
+{
+    using playback_frame_range::pacedMeasuredHoldReached;
+    static constexpr int64_t kRequired = 1499;
+    // held: consumed == required and consumed > required, unpinned (target 0 or negative)
+    ASSERT_TRUE( pacedMeasuredHoldReached( true, false, true, 0, kRequired, kRequired ) );
+    ASSERT_TRUE( pacedMeasuredHoldReached( true, false, true, 0, kRequired + 1, kRequired ) );
+    ASSERT_TRUE( pacedMeasuredHoldReached( true, false, true, 0, 2859, kRequired ) );
+    ASSERT_TRUE( pacedMeasuredHoldReached( true, false, true, -1, kRequired, kRequired ) );
+    // never held: not isolated (the interactive app), unpaced (CUDA-HEADROOM-1 owns it), not armed, pinned, no requirement, short
+    ASSERT_TRUE( !pacedMeasuredHoldReached( false, false, true, 0, kRequired, kRequired ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, true, true, 0, kRequired, kRequired ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, false, 0, kRequired, kRequired ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, true, 1, kRequired + 1, kRequired ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, true, 480, 2859, kRequired ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, true, 0, kRequired, 0 ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, true, 0, kRequired, -1 ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, true, 0, kRequired - 1, kRequired ) );
+    ASSERT_TRUE( !pacedMeasuredHoldReached( true, false, true, 0, 0, kRequired ) );
+}
+
+namespace paced_starvation_model
+{
+// Receipt 8bcdb433 (Bachelor M16-1457 native fullscreen, paced): required 1499 of a 2859-frame clip, and the measured loop's
+// stop check starved -- its last check before the clip end came at frame ~1400, the next only at the clip end (2858). The model
+// runs the drop-frame engine's tick as playbackHandling does (engineTick: the paced hold, else the request at the pace fps, its
+// landing clamped by the paced hold (r2), fed to the real SourceFrameAdvanceCounter, never past the clip's last frame) and the
+// measured loop's stop check only at the scheduled ticks; the check that sees Reached stops the loop, which disarms the hold,
+// and the tail ticks after it run disarmed. r1 fix iteration 2 (adversary pass 2 A1 on 8bfb3448): the model's ticks are real
+// requests (1.02 and 3 frames per tick at 60 fps), so a crossing tick is capped the way the engine's is.
+struct Run
+{
+    int64_t consumedAtStop = -1;   // consumed at the check that stopped the loop (-1: never stopped)
+    bool loopStopped = false;
+    int64_t heldTicks = 0;
+    int64_t consumedAfterTail = -1;
+};
+static constexpr int64_t kRequired = 1499;
+static constexpr int64_t kClipFrames = 2859;
+static constexpr double kFps = 60.0;
+// false = held (no advance). r2 (hub ruling): the tick is the engine's own drop-frame tick (advanceDropFrameTick, no Loop, the
+// request fps x timeDiff / 1000 from the fractional position, clamped at the clip's last frame), then, while the paced hold applies,
+// the landing clamp playbackHandling applies to it (pacedMeasuredHoldLanding), then the real counter fed from that position.
+inline bool engineTick( playback_frame_range::SourceFrameAdvanceCounter &counter, double &position, int timeDiffMs, double fps,
+                        bool unpaced, bool armed, int64_t target, int64_t required, int cutOutValue = static_cast<int>( kClipFrames ) )
+{
+    if( playback_frame_range::pacedMeasuredHoldReached( true, unpaced, armed, target, counter.consumed(), required ) ) return false;
+    playback_frame_range::DropFrameTickResult tick = playback_frame_range::advanceDropFrameTick(
+        position, fps * static_cast<double>( timeDiffMs ) / 1000.0, 1, cutOutValue, false );
+    // r6 (the #905 merge): as playbackHandling, the landing and the counter read the tick's correctedStart and whether it lapped
+    if( playback_frame_range::pacedMeasuredHoldApplies( true, unpaced, armed, target, required ) )
+        playback_frame_range::pacedMeasuredHoldLandTick( tick, playback_frame_range::pacedMeasuredHoldLanding(
+            tick.correctedStart, tick, counter.highWater, counter.consumed(), required ) );
+    position = tick.position;
+    counter.noteEngineTick( tick.correctedStart, position, playback_frame_range::dropFrameTickLapped( tick ) );
+    return true;
+}
+// the frame the slider (and so the render) is on: setValue( int ) truncates the drop-frame position
+inline int64_t renderedFrame( double position ) { return static_cast<int64_t>( static_cast<int>( position ) ); }
+// the frame the counter credits for the same position (SourceFrameAdvanceCounter's rounding)
+inline int64_t countedFrame( double position ) { return static_cast<int64_t>( std::floor( position + 1e-9 ) ); }
+inline Run run( int timeDiffMs, bool unpaced, int64_t targetPresentedFrames, int64_t tailTicks )
+{
+    static constexpr int64_t kChecks[] = { 50, 400, 900, 1400, 2858 };
+    Run r;
+    playback_frame_range::SourceFrameAdvanceCounter counter;
+    counter.begin( 0 );   // the counter counts the start frame
+    double position = 0.0;
+    bool armed = true;
+    size_t nextCheck = 0;
+    for( int64_t tick = 0; tick <= 2858 && !r.loopStopped; ++tick )
+    {
+        if( !engineTick( counter, position, timeDiffMs, kFps, unpaced, armed, targetPresentedFrames, kRequired ) ) ++r.heldTicks;
+        if( nextCheck < sizeof( kChecks ) / sizeof( kChecks[0] ) && tick == kChecks[nextCheck] )
+        {
+            ++nextCheck;
+            const int64_t consumed = counter.consumed();
+            const playback_frame_range::PlayStopState state = consumed >= kRequired
+                ? playback_frame_range::PlayStopState::Reached : playback_frame_range::PlayStopState::Continue;
+            if( playback_frame_range::measuredPlayLoopShouldStop( state, false, targetPresentedFrames, 0, kRequired, true, consumed ) )
+            {
+                r.loopStopped = true;
+                r.consumedAtStop = consumed;
+            }
+        }
+    }
+    armed = false;   // the loop's exit disarms the hold
+    for( int64_t tick = 0; tick < tailTicks; ++tick )
+        engineTick( counter, position, timeDiffMs, kFps, unpaced, armed, targetPresentedFrames, kRequired );
+    r.consumedAfterTail = counter.consumed();
+    return r;
+}
+}
+
+TEST( PlaybackPacedMeasuredHold, AStarvedStopCheckSeesTheRequiredFrameAndTheTailPlaysOnOnceDisarmed )
+{
+    using namespace paced_starvation_model;
+    for( const int timeDiffMs : { 17, 50 } )   // 1.02 frames per tick, and a drop-frame step of 3, at 60 fps
+    {
+        const Run r = run( timeDiffMs, false, 0, 180 );
+        ASSERT_TRUE( r.loopStopped );
+        // RED on fbd46832 (no paced hold): the check at 2858 (or 900) saw the timeline far past the window, up to the clip end
+        ASSERT_EQ( kRequired, r.consumedAtStop );   // r1 iteration 2: exactly the required frames, the crossing tick capped
+        ASSERT_TRUE( r.heldTicks > 0 );
+        ASSERT_TRUE( playback_frame_range::measuredPlayLoopShouldStop( playback_frame_range::PlayStopState::Reached, false, 0, 0,
+                                                                       kRequired, true, r.consumedAtStop ) );
+        // disarmed, the timeline advances again at the paced request: the visual-capture tail plays
+        // r3: qualified -- the file's anonymous namespace has its own kFps (24), and the unqualified name was ambiguous (r2's build)
+        const int64_t tailFrames = static_cast<int64_t>( 180.0 * paced_starvation_model::kFps * timeDiffMs / 1000.0 );
+        ASSERT_TRUE( r.consumedAfterTail >= r.consumedAtStop + tailFrames - 1 );
+        ASSERT_TRUE( r.consumedAfterTail <= r.consumedAtStop + tailFrames + 1 );
+    }
+}
+
+// r1 fix iteration 1 (adversary A1 on 57d1ab08): the hold runs before a tick, so a drop-frame tick after a long GUI gap asked for
+// fps x timeDiff / 1000 frames and carried the timeline past the requirement in one step (required 1500, consumed 1499, 1000 ms at
+// 60 fps: 1559). The tick's span is capped while the paced hold applies; engineTick applies a tick the way the engine does (the
+// request at the same fps from the fractional position, the real counter fed from that position, the start frame counted).
+// r1 fix iteration 2 (adversary pass 2 A1 on 8bfb3448): from a fractional position (1498.99) a whole-frame shortfall still landed
+// on 1500.01, consumed required + 1; the travel owed is measured from the position, so every crossing lands on required exactly.
+TEST( PlaybackPacedMeasuredHold, R1A1ALongGapDropFrameTickNeverCarriesTheTimelinePastTheRequiredFrames )
+{
+    using paced_starvation_model::engineTick;
+    using playback_frame_range::SourceFrameAdvanceCounter;
+    const auto counterAt = []( double position )   // consumed counted from start frame 0 up to the playhead's position
+    {
+        SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        counter.noteEngineTick( 0.0, position, false );
+        return counter;
+    };
+    // the adversaries' inputs: 60 fps, required 1500, one 1000 ms tick, from position 1498 (pass 1) and 1498.99 (pass 2), both
+    // consumed 1499
+    for( const double start : { 1498.0, 1498.99 } )
+    {
+        SourceFrameAdvanceCounter counter = counterAt( start );
+        ASSERT_EQ( 1499, counter.consumed() );
+        double position = start;
+        ASSERT_TRUE( engineTick( counter, position, 1000, 60.0, false, true, 0, 1500 ) );
+        ASSERT_EQ( 1500, counter.consumed() );   // RED on 57d1ab08 (no cap): 1559 / 1560; on 8bfb3448 from 1498.99: 1501
+        const double heldAt = position;
+        ASSERT_TRUE( !engineTick( counter, position, 1000, 60.0, false, true, 0, 1500 ) );   // the next tick holds there
+        ASSERT_EQ( 1500, counter.consumed() );
+        ASSERT_TRUE( position == heldAt );
+    }
+    // the class: any gap, any start short of the requirement (whole and fractional, just under a frame boundary), the paced fps of
+    // the venue clips: the requirement is reached, exactly
+    for( const double fps : { 23.976, 25.0, 29.97, 59.94, 60.0, 120.0 } )
+        for( const int gapMs : { 1, 8, 17, 33, 100, 250, 1000, 5000, 22000 } )
+            for( const double start : { 1450.0, 1490.5, 1497.0, 1497.99, 1498.0, 1498.5, 1498.99, 1498.999999 } )
+            {
+                SourceFrameAdvanceCounter counter = counterAt( start );
+                double position = start;
+                for( int t = 0; t < 4000 && counter.consumed() < 1500; ++t )
+                    engineTick( counter, position, gapMs, fps, false, true, 0, 1500 );
+                ASSERT_EQ( 1500, counter.consumed() );
+                ASSERT_EQ( 1499, paced_starvation_model::renderedFrame( position ) );   // r2: the hold freezes ON the frame it counted
+                ASSERT_TRUE( !engineTick( counter, position, gapMs, fps, false, true, 0, 1500 ) );
+            }
+}
+
+// r2 (hub ruling HUB-TICK 20261127T0957Z; r1 adversary pass 3 on 21b6d81e). r1 capped the crossing tick's MILLISECOND span, which
+// cannot land exactly: A1, 25 fps from 498.79999999998023 (consumed 499, required 500) an 8 ms tick lands on 498.9999999999802,
+// which the counter credits as frame 499 (floor( p + 1e-9 )) while the slider truncates it to 498, so the hold froze one frame short
+// of what it counted; A2, at 3000 fps one ms is three frames (22 owed -> 8 ms -> 24 frames: consumed 75002 of 75000). The advanced
+// POSITION is clamped in frames instead, inside the completing frame, where both roundings agree.
+TEST( PlaybackPacedMeasuredHold, R2TheCrossingTickLandsInsideTheCompletingFrameAtAnyFps )
+{
+    using paced_starvation_model::engineTick;
+    using paced_starvation_model::renderedFrame;
+    using paced_starvation_model::countedFrame;
+    using playback_frame_range::SourceFrameAdvanceCounter;
+    const auto counterAt = []( double position )   // consumed counted from start frame 0 up to the playhead's position
+    {
+        SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        counter.noteEngineTick( 0.0, position, false );
+        return counter;
+    };
+    // A1: 25 fps, 1000-frame clip, consumed 499, required 500, position 498.79999999998023, one 8 ms tick
+    {
+        SourceFrameAdvanceCounter counter = counterAt( 498.79999999998023 );
+        ASSERT_EQ( 499, counter.consumed() );
+        double position = 498.79999999998023;
+        ASSERT_TRUE( engineTick( counter, position, 8, 25.0, false, true, 0, 500, 1000 ) );
+        ASSERT_EQ( 500, counter.consumed() );
+        ASSERT_EQ( 499, countedFrame( position ) );
+        ASSERT_EQ( 499, renderedFrame( position ) );   // RED on 21b6d81e: 498 (the slider never requests frame 499)
+        const double heldAt = position;
+        ASSERT_TRUE( !engineTick( counter, position, 8, 25.0, false, true, 0, 500, 1000 ) );   // held, ON the rendered frame
+        ASSERT_TRUE( position == heldAt );
+        ASSERT_EQ( 499, renderedFrame( position ) );
+    }
+    // A2: 3000 fps, 90000-frame clip, consumed 74978, required 75000, position 74977 (22 owed), one 8 ms tick (24 frames)
+    {
+        SourceFrameAdvanceCounter counter = counterAt( 74977.0 );
+        ASSERT_EQ( 74978, counter.consumed() );
+        double position = 74977.0;
+        ASSERT_TRUE( engineTick( counter, position, 8, 3000.0, false, true, 0, 75000, 90000 ) );
+        ASSERT_EQ( 75000, counter.consumed() );   // RED on 21b6d81e: 75002
+        ASSERT_EQ( 74999, renderedFrame( position ) );
+        ASSERT_EQ( 74999, countedFrame( position ) );
+        ASSERT_TRUE( !engineTick( counter, position, 8, 3000.0, false, true, 0, 75000, 90000 ) );
+        ASSERT_EQ( 75000, counter.consumed() );
+    }
+    // the sweep: every venue fps and above 1000 fps, every gap, start offsets around each boundary (on it, inside, just under it,
+    // inside the counter's epsilon band, just past it), one and several frames owed: consumed lands on the requirement exactly,
+    // the counted and the rendered frame are the completing frame, and the next tick holds there
+    static constexpr int64_t kRequired = 75000;
+    static constexpr int kCutOut = 90000;
+    int64_t rows = 0;
+    int64_t alreadyMet = 0;   // one frame owed from inside the epsilon band: the counter already credits the completing frame
+    for( const double fps : { 23.976, 25.0, 29.97, 60.0, 120.0, 1000.0, 3000.0 } )
+        for( const int gapMs : { 1, 8, 17, 33, 100, 250, 1000 } )
+            for( const int64_t owedWhole : { int64_t( 1 ), int64_t( 2 ), int64_t( 22 ), int64_t( 500 ) } )
+                for( const double offset : { 0.0, 1.0e-12, 0.2, 0.5, 0.79999999998023, 0.99, 0.999999, 0.9999999995, 0.99999999999 } )
+                {
+                    const double start = static_cast<double>( kRequired - owedWhole - 1 ) + offset;
+                    SourceFrameAdvanceCounter counter = counterAt( start );
+                    if( counter.consumed() >= kRequired )
+                    {
+                        ASSERT_EQ( 1, owedWhole );
+                        ++alreadyMet;
+                        continue;
+                    }
+                    double position = start;
+                    for( int t = 0; t < 600000 && counter.consumed() < kRequired; ++t )
+                        ASSERT_TRUE( engineTick( counter, position, gapMs, fps, false, true, 0, kRequired, kCutOut ) );
+                    ASSERT_EQ( kRequired, counter.consumed() );
+                    ASSERT_EQ( kRequired - 1, countedFrame( position ) );
+                    ASSERT_EQ( kRequired - 1, renderedFrame( position ) );
+                    ASSERT_TRUE( !engineTick( counter, position, gapMs, fps, false, true, 0, kRequired, kCutOut ) );
+                    ++rows;
+                }
+    ASSERT_EQ( 7 * 7 * 2, alreadyMet );   // the two epsilon-band offsets with one frame owed
+    ASSERT_EQ( 7 * 7 * 4 * 9 - alreadyMet, rows );
+
+    // disarmed (and every other case the hold does not apply to): the tick is bit for bit the engine's own, with no clamp
+    for( const double fps : { 25.0, 60.0, 3000.0 } )
+        for( const int gapMs : { 8, 1000 } )
+            for( const double start : { 498.79999999998023, 74977.0, 74998.5 } )
+            {
+                const double request = fps * static_cast<double>( gapMs ) / 1000.0;
+                const playback_frame_range::DropFrameTickResult bare =
+                    playback_frame_range::advanceDropFrameTick( start, request, 1, kCutOut, false );
+                // disarmed (the tail after the loop), unpaced (CUDA-HEADROOM-1's hold), pinned, not isolated: none applies
+                ASSERT_TRUE( !playback_frame_range::pacedMeasuredHoldApplies( true, false, false, 0, kRequired ) );
+                ASSERT_TRUE( !playback_frame_range::pacedMeasuredHoldApplies( true, true, true, 0, kRequired ) );
+                ASSERT_TRUE( !playback_frame_range::pacedMeasuredHoldApplies( true, false, true, 480, kRequired ) );
+                ASSERT_TRUE( !playback_frame_range::pacedMeasuredHoldApplies( false, false, true, 0, kRequired ) );
+                ASSERT_TRUE( !playback_frame_range::pacedMeasuredHoldApplies( true, false, true, 0, 0 ) );
+                for( const bool unpaced : { false, true } )
+                    for( const bool armed : { false, true } )
+                        for( const int64_t target : { int64_t( 0 ), int64_t( 480 ) } )
+                        {
+                            if( !unpaced && armed && target == 0 ) continue;   // the one case the hold applies to
+                            SourceFrameAdvanceCounter counter = counterAt( start );
+                            double position = start;
+                            ASSERT_TRUE( engineTick( counter, position, gapMs, fps, unpaced, armed, target, kRequired, kCutOut ) );
+                            ASSERT_TRUE( std::memcmp( &position, &bare.position, sizeof( double ) ) == 0 );
+                        }
+            }
+
+    // pacedMeasuredHoldLanding's own truth table
+    using playback_frame_range::pacedMeasuredHoldLanding;
+    using playback_frame_range::DropFrameTickResult;
+    const auto tickTo = []( double position, bool wrapped = false )
+    {
+        DropFrameTickResult t;
+        t.position = position;
+        t.wrapped = wrapped;
+        t.wrapLaps = wrapped ? 1 : 0;   // r6: a wrap here is a real lap (#905's zero-lap fold is its own row, below)
+        return t;
+    };
+    // (r3: the third argument is the counter's high-water mark; started at 0, consumed 1499 is high water 1498)
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1558.0 ), 1498, 1499, 1500 ) == 1499.5 );        // past: clamped inside
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1499.25 ), 1498, 1499, 1500 ) == 1499.25 );      // inside: unchanged
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1499.5 ), 1498, 1499, 1500 ) == 1499.5 );
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1499.0 - 5.0e-10 ), 1498, 1499, 1500 ) == 1499.0 );   // epsilon band: raised
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1498.9 ), 1498, 1499, 1500 ) == 1498.9 );        // short: unchanged
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1558.0, true ), 1498, 1499, 1500 ) == 1558.0 );  // a wrap is never counted
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1400.0 ), 1498, 1499, 1500 ) == 1400.0 );        // backward
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1558.0 ), 1499, 1500, 1500 ) == 1558.0 );        // already met
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1558.0 ), 1498, 1499, 0 ) == 1558.0 );           // no requirement
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1498.0, tickTo( 1558.0 ), 0, 0, 1500 ) == 1558.0 );              // an unarmed counter
+    ASSERT_TRUE( std::isnan( pacedMeasuredHoldLanding( 1498.0, tickTo( std::numeric_limits<double>::quiet_NaN() ), 1498, 1499, 1500 ) ) );
+    ASSERT_TRUE( pacedMeasuredHoldLanding( std::numeric_limits<double>::quiet_NaN(), tickTo( 1558.0 ), 1498, 1499, 1500 ) == 1558.0 );
+    // a counter started at 120 (the venue's identity start): consumed 1380 is high water 1499
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 1499.0, tickTo( 1530.0 ), 1499, 1380, 1381 ) == 1500.5 );
+    // r3: a mark above the tick's start frame (a backward seek) is the completing frame's base, not the start frame
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 2000.0, tickTo( 2003.0 ), 3001, 1499, 1500 ) == 2003.0 );        // short of 3002: unchanged
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 3001.0, tickTo( 3004.0 ), 3001, 1499, 1500 ) == 3002.5 );
+    // a playhead above the counter's high-water mark (an external jump) is rebased to it by the counter: the start frame is the mark
+    {
+        SourceFrameAdvanceCounter counter = counterAt( 100.0 );   // consumed 101, high water 100
+        const DropFrameTickResult jumped = tickTo( 5000.0 );
+        const double landed = pacedMeasuredHoldLanding( 3000.0, jumped, counter.highWater, counter.consumed(), 105 );
+        ASSERT_TRUE( landed == 3004.5 );
+        counter.noteEngineTick( 3000.0, landed, false );
+        ASSERT_EQ( 105, counter.consumed() );
+    }
+    // r2 fix iteration 1 (adversary A1 on dad594f3): a backward seek. 60 fps, required 1500, cut 1..3000, high water 1498 (consumed
+    // 1499) at 25000 ms of Play, the slider seeked to 0, then 50 ms ticks (3 frames each). From the tick's start frame alone the
+    // completing frame read floor( 0 ) + 1 = 1: every tick was cut to 1.5, 2.5, 3.5 ... and the run timed out at 65000 ms
+    // (PLAY_SAFETY_TIMEOUT) still on 1499. The mark is startFrame + consumed - 1 = 1498: the ticks pass through untouched and the
+    // crossing lands inside 1499 on the same tick the unclamped engine crosses (it overshot to 1501).
+    {
+        static constexpr int kSafetyMs = 25000 * 2 + 15000;   // requested / kMinSustainedPaceFraction + kPlaySafetyMarginMs
+        ASSERT_EQ( kSafetyMs, static_cast<int>( 25000 / playback_frame_range::kMinSustainedPaceFraction )
+                                  + playback_frame_range::kPlaySafetyMarginMs );
+        SourceFrameAdvanceCounter counter = counterAt( 1498.0 );
+        ASSERT_EQ( 1499, counter.consumed() );
+        SourceFrameAdvanceCounter bareCounter = counter;
+        double position = 0.0;
+        double barePosition = 0.0;
+        int ticks = 0;
+        int bareTicks = 0;
+        while( ticks < 2000 && counter.consumed() < 1500 )
+        {
+            const double before = position;
+            ASSERT_TRUE( engineTick( counter, position, 50, 60.0, false, true, 0, 1500, 3000 ) );
+            ++ticks;
+            if( counter.consumed() < 1500 )
+                ASSERT_TRUE( position - before == 3.0 );   // short of the crossing, never cut
+        }
+        while( bareTicks < 2000 && bareCounter.consumed() < 1500 )
+        {
+            const double before = barePosition;
+            barePosition = playback_frame_range::advanceDropFrameTick( barePosition, 3.0, 1, 3000, false ).position;
+            bareCounter.noteEngineTick( before, barePosition, false );
+            ++bareTicks;
+        }
+        ASSERT_EQ( 1500, counter.consumed() );
+        ASSERT_EQ( 1499, renderedFrame( position ) );
+        ASSERT_EQ( bareTicks, ticks );                      // RED on dad594f3: 1499 still at 2000 ticks
+        ASSERT_EQ( 1501, bareCounter.consumed() );          // the unclamped engine overshoots on that tick
+        ASSERT_TRUE( 25000 + ticks * 50 < kSafetyMs );
+    }
+}
+
+// r3 (hub ruling HUB-TICK 20261127T1152Z): the landing's mark is the counter's real high-water mark (playbackHandling's one reviewed
+// .highWater read), so a backward seek after an external forward jump is never throttled and never overshoots.
+TEST( PlaybackPacedMeasuredHold, R3AJumpThenASeekBackLandsOnTheRealCompletingFrame )
+{
+    using paced_starvation_model::engineTick;
+    using paced_starvation_model::renderedFrame;
+    using paced_starvation_model::countedFrame;
+    using playback_frame_range::SourceFrameAdvanceCounter;
+    using playback_frame_range::pacedMeasuredHoldLanding;
+    using playback_frame_range::DropFrameTickResult;
+    const auto counterAt = []( double position )   // consumed counted from start frame 0 up to the playhead's position
+    {
+        SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        counter.noteEngineTick( 0.0, position, false );
+        return counter;
+    };
+    const auto tickTo = []( double position, bool wrapped = false )
+    {
+        DropFrameTickResult t;
+        t.position = position;
+        t.wrapped = wrapped;
+        return t;
+    };
+    // r3 (hub ruling HUB-TICK 20261127T1152Z; adversary A1 on 8b386cb9): a backward seek after an external forward jump. r2 read the
+    // mark as startFrame + consumed - 1, below the real one; the landing now reads the counter's high-water mark, so it is exact.
+    // The adversary's input: 60 fps, required 1500, cut 1..5000; begin( 0 ), a tick 0 -> 1497, an external jump 3000 -> 3001
+    // (rebased: high water 3001, consumed 1499); at 25000 ms of Play a seek to 2000, then 3 frames per 50 ms. The completing frame
+    // is 3002: the ticks pass through untouched and the crossing lands on 3002 on the same tick the unclamped engine crosses.
+    // RED on 67dba94d: the completing frame read 2001, every tick was cut to about one frame, and 1499 still at 1000 ticks.
+    {
+        static constexpr int kSafetyMs = 25000 * 2 + 15000;
+        SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        counter.noteEngineTick( 0.0, 1497.0, false );
+        counter.noteEngineTick( 3000.0, 3001.0, false );
+        ASSERT_EQ( 1499, counter.consumed() );
+        ASSERT_EQ( 3001, counter.highWater );
+        ASSERT_EQ( 0, counter.startFrame );
+        SourceFrameAdvanceCounter bareCounter = counter;
+        double position = 2000.0;
+        double barePosition = 2000.0;
+        int ticks = 0;
+        int bareTicks = 0;
+        int cutTicks = 0;
+        while( ticks < 1000 && counter.consumed() < 1500 )
+        {
+            const double before = position;
+            ASSERT_TRUE( engineTick( counter, position, 50, 60.0, false, true, 0, 1500, 5000 ) );
+            ++ticks;
+            if( counter.consumed() < 1500 && position - before != 3.0 ) ++cutTicks;
+        }
+        while( bareTicks < 1000 && bareCounter.consumed() < 1500 )
+        {
+            const double before = barePosition;
+            barePosition = playback_frame_range::advanceDropFrameTick( barePosition, 3.0, 1, 5000, false ).position;
+            bareCounter.noteEngineTick( before, barePosition, false );
+            ++bareTicks;
+        }
+        ASSERT_EQ( 0, cutTicks );                           // RED on 67dba94d: every tick short of the crossing was cut
+        ASSERT_EQ( 1500, counter.consumed() );              // RED on 67dba94d: 1499
+        ASSERT_EQ( 334, bareTicks );                        // ceil( ( 3002 - 2000 ) / 3 )
+        ASSERT_EQ( bareTicks, ticks );                      // RED on 67dba94d: 1000 (the loop's bound)
+        ASSERT_EQ( 1500, bareCounter.consumed() );
+        ASSERT_EQ( 3002, renderedFrame( position ) );
+        ASSERT_EQ( 3002, countedFrame( position ) );
+        ASSERT_TRUE( 25000 + ticks * 50 < kSafetyMs );      // 41700 ms: Reached, not PLAY_SAFETY_TIMEOUT
+        ASSERT_TRUE( !engineTick( counter, position, 50, 60.0, false, true, 0, 1500, 5000 ) );   // held there
+        ASSERT_EQ( 1500, counter.consumed() );
+    }
+    // the same jump-then-seek shape with one frame owed and with eight owed: exact either way (r2 under-read the one-owed case)
+    for( const int64_t required : { int64_t( 103 ), int64_t( 110 ) } )
+    {
+        SourceFrameAdvanceCounter counter = counterAt( 100.0 );     // consumed 101, high water 100
+        counter.noteEngineTick( 1000.0, 1001.0, false );            // an external jump to 1000 (rebased), then one frame: 102
+        ASSERT_EQ( 102, counter.consumed() );
+        ASSERT_EQ( 1001, counter.highWater );
+        double position = 500.0;                                     // a seek back below the mark (1001)
+        int ticks = 0;
+        while( ticks < 2000 && counter.consumed() < required )
+        {
+            const double before = position;
+            ASSERT_TRUE( engineTick( counter, position, 50, 60.0, false, true, 0, required, 3000 ) );
+            ++ticks;
+            ASSERT_TRUE( counter.consumed() <= required );
+            if( counter.consumed() < required ) ASSERT_TRUE( position - before == 3.0 );   // never cut short of the crossing
+        }
+        ASSERT_EQ( required, counter.consumed() );
+        const int64_t completing = 1001 + ( required - 102 );
+        ASSERT_EQ( completing, renderedFrame( position ) );
+        ASSERT_EQ( completing, countedFrame( position ) );
+        ASSERT_EQ( static_cast<int>( ( completing - 500 + 2 ) / 3 ), ticks );   // the unclamped engine's ticks: ceil( travel / 3 )
+    }
+    // the eight-owed row as r2 had it
+    {
+        SourceFrameAdvanceCounter counter = counterAt( 100.0 );     // consumed 101, high water 100
+        counter.noteEngineTick( 1000.0, 1001.0, false );            // an external jump to 1000 (rebased), then one frame: 102
+        ASSERT_EQ( 102, counter.consumed() );
+        double position = 500.0;                                     // a seek back below the mark (1001)
+        int ticks = 0;
+        while( ticks < 2000 && counter.consumed() < 110 )
+        {
+            const double before = position;
+            ASSERT_TRUE( engineTick( counter, position, 50, 60.0, false, true, 0, 110, 3000 ) );
+            ++ticks;
+            ASSERT_TRUE( counter.consumed() <= 110 );
+            if( counter.consumed() < 110 ) ASSERT_TRUE( position - before == 3.0 );   // 8 owed > 3 per tick: never cut
+        }
+        ASSERT_EQ( 110, counter.consumed() );
+        ASSERT_EQ( 1009, renderedFrame( position ) );
+        ASSERT_EQ( 170, ticks );                                     // the unclamped engine's ticks to the crossing: ceil( 510 / 3 )
+    }
+    // no overflow at the int64 extremes: the shortfall and the mark are formed exactly, and a landing short of them passes through
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 0.0, tickTo( 1000.0 ), 0, 1, std::numeric_limits<int64_t>::max() ) == 1000.0 );
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 0.0, tickTo( 1000.0 ), std::numeric_limits<int64_t>::max(), 1,
+                                           std::numeric_limits<int64_t>::max() ) == 1000.0 );
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 0.0, tickTo( 1000.0 ), std::numeric_limits<int64_t>::min(),
+                                           std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max() ) == 1000.0 );
+    // r2 advisory A2 (on 8b386cb9): at 2^53 the half-frame span is not representable; the tick passes through, never back to its start
+    ASSERT_TRUE( pacedMeasuredHoldLanding( 9007199254740992.0, tickTo( 9007199254740994.0 ), 9007199254740992LL, 1, 2 )
+                 == 9007199254740994.0 );
+}
+
+// r6 (the fork/master merge of PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1, #905): the landing clamp reads #905's tick contract. The counter
+// reads the tick's correctedStart and whether it LAPPED, and the present trace and slip histogram read its appliedFrames, so the clamp
+// takes the same start, applies to a zero-lap fold of a stale Loop start (which #905 marks wrapped), and moves appliedFrames with it.
+TEST( PlaybackPacedMeasuredHold, R6TheLandingReadsTheMergedTickContract )
+{
+    using playback_frame_range::DropFrameTickResult;
+    using playback_frame_range::SourceFrameAdvanceCounter;
+    using playback_frame_range::advanceDropFrameTick;
+    using playback_frame_range::dropFrameTickLapped;
+    using playback_frame_range::pacedMeasuredHoldLandTick;
+    using playback_frame_range::pacedMeasuredHoldLanding;
+    // a zero-lap fold: Loop, cut 1..50 (wrap at 49, width 49), a stale start 120 folds onto 22 (its own phase), then 5 frames
+    {
+        SourceFrameAdvanceCounter counter;
+        counter.begin( 0 );
+        counter.noteEngineTick( 0.0, 20.0, false );
+        ASSERT_EQ( 21, counter.consumed() );
+        ASSERT_EQ( 20, counter.highWater );
+        const int64_t required = 23;
+        DropFrameTickResult tick = advanceDropFrameTick( 120.0, 5.0, 1, 50, true );
+        ASSERT_TRUE( tick.wrapped && tick.corrected && tick.wrapLaps == 0 && !dropFrameTickLapped( tick ) );
+        ASSERT_TRUE( tick.correctedStart == 22.0 && tick.position == 27.0 && tick.appliedFrames == 5.0 );
+        pacedMeasuredHoldLandTick( tick, pacedMeasuredHoldLanding( tick.correctedStart, tick, counter.highWater, counter.consumed(),
+                                                                   required ) );
+        ASSERT_TRUE( tick.position == 24.5 );          // RED before r6: a wrapped tick passed through, 27 (consumed 26 of 23)
+        ASSERT_TRUE( tick.appliedFrames == 2.5 );
+        counter.noteEngineTick( tick.correctedStart, tick.position, dropFrameTickLapped( tick ) );
+        ASSERT_EQ( required, counter.consumed() );
+        ASSERT_EQ( 24, paced_starvation_model::renderedFrame( tick.position ) );
+    }
+    // a plain crossing tick: the grant read by the trace and the histogram is the move the clamped tick kept
+    {
+        DropFrameTickResult tick = advanceDropFrameTick( 1498.0, 60.0, 1, 3000, false );
+        ASSERT_TRUE( tick.correctedStart == 1498.0 && tick.position == 1558.0 && tick.appliedFrames == 60.0 );
+        pacedMeasuredHoldLandTick( tick, pacedMeasuredHoldLanding( tick.correctedStart, tick, 1498, 1499, 1500 ) );
+        ASSERT_TRUE( tick.position == 1499.5 );
+        ASSERT_TRUE( tick.appliedFrames == 1.5 );      // RED with the position-only clamp: 60
+    }
+    // the epsilon band raises the landing; appliedFrames follows it
+    {
+        DropFrameTickResult tick = advanceDropFrameTick( 1498.0, 1.0 - 5.0e-10, 1, 3000, false );
+        pacedMeasuredHoldLandTick( tick, pacedMeasuredHoldLanding( tick.correctedStart, tick, 1498, 1499, 1500 ) );
+        ASSERT_TRUE( tick.position == 1499.0 );
+        ASSERT_TRUE( tick.appliedFrames == 1.0 );
+    }
+    // a real lap is never clamped, and a landing the clamp did not move (or a NaN one) leaves the tick bit for bit
+    {
+        const DropFrameTickResult lapped = advanceDropFrameTick( 48.0, 3.0, 1, 50, true );
+        ASSERT_TRUE( dropFrameTickLapped( lapped ) );
+        ASSERT_TRUE( pacedMeasuredHoldLanding( lapped.correctedStart, lapped, 48, 49, 50 ) == lapped.position );
+        DropFrameTickResult tick = lapped;
+        pacedMeasuredHoldLandTick( tick, tick.position );
+        ASSERT_TRUE( std::memcmp( &tick.position, &lapped.position, sizeof( double ) ) == 0 );
+        ASSERT_TRUE( std::memcmp( &tick.appliedFrames, &lapped.appliedFrames, sizeof( double ) ) == 0 );
+        pacedMeasuredHoldLandTick( tick, std::numeric_limits<double>::quiet_NaN() );
+        ASSERT_TRUE( std::memcmp( &tick.position, &lapped.position, sizeof( double ) ) == 0 );
+        ASSERT_TRUE( std::memcmp( &tick.appliedFrames, &lapped.appliedFrames, sizeof( double ) ) == 0 );
+    }
+}
+
+TEST( PlaybackPacedMeasuredHold, APinnedOrUnpacedRunIsNeverHeldByThePacedHold )
+{
+    using namespace paced_starvation_model;
+    for( const int timeDiffMs : { 17, 50 } )
+    {
+        const Run unpaced = run( timeDiffMs, true, 0, 0 );
+        ASSERT_EQ( 0, unpaced.heldTicks );
+        // the model has no unpaced hold (CUDA-HEADROOM-1's, unchanged), so the starved check sees the timeline far past the window
+        ASSERT_TRUE( unpaced.loopStopped );
+        ASSERT_TRUE( unpaced.consumedAtStop > kRequired + 1000 );
+        const Run pinned = run( timeDiffMs, false, 480, 0 );
+        ASSERT_EQ( 0, pinned.heldTicks );
+        ASSERT_TRUE( pinned.consumedAtStop < 0 || pinned.consumedAtStop > kRequired + 3 );
+    }
+}
+
 // r9 (adversary pass 9 on 35a85cdd, route b of the REFERENCE-FRAME-PIN-BY-SOURCE-INDEX-1 design review). Each block is RED on
 // eaa5c9e0's rules (the RED stub) and green on the fix.
 TEST( PlaybackMeasuredLoopExit, R9TheAdmissionJudgesThePlayedCutRangeAndTheStartFrameIsARepeatOnlyBeforeTheWindow )
@@ -4891,4 +5448,725 @@ TEST( PlaybackMeasuredLoopExit, R9TheAdmissionJudgesThePlayedCutRangeAndTheStart
     outsideFirst.notePresent( 120 );
     ASSERT_EQ( 2, outsideFirst.outside );                              // RED on eaa5c9e0: 1
     ASSERT_EQ( 0, outsideFirst.repeats );
+}
+
+// PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: the engine records a position correction beside its wraps, but a correction is not a
+// replay: replayCount() and wrapped() never read it.
+TEST( PlaybackFrameRange, R1AnEngineCorrectionIsRecordedButIsNotAReplay )
+{
+    playback_frame_range::PlaybackWrapRecorder recorder;
+    recorder.noteEngineCorrection( 22 );
+    ASSERT_EQ( 1, recorder.engineCorrections );                         // 4279b9ee stub: 0
+    ASSERT_EQ( 1, static_cast<int>( recorder.engineCorrectionRecords.size() ) );
+    ASSERT_EQ( 22, recorder.engineCorrectionRecords[0].rebaseFrame );
+    ASSERT_EQ( 0, recorder.engineCorrectionRecords[0].wrapsBefore );
+    ASSERT_EQ( 0, recorder.replayCount() );
+    ASSERT_FALSE( recorder.wrapped() );
+    recorder.noteEngineWrap( 49, 2 );
+    recorder.noteEngineCorrection( 2 );
+    ASSERT_EQ( 2, recorder.engineCorrections );
+    ASSERT_EQ( 2, recorder.engineCorrectionRecords[1].wrapsBefore );   // wraps 0 and 1 came before it
+    ASSERT_EQ( 2, recorder.replayCount() );                             // the two laps only
+}
+
+// r1: the correction count is stamped and consumed like the wrap count (presentationLoopWraps is a generic counter). A frame requested
+// before the correction and presented after it does not take it; the landing requested after it does, once.
+TEST( PlaybackFrameRange, R1ACorrectionBelongsToTheLandingRequestedAfterIt )
+{
+    playback_frame_range::PlaybackWrapRecorder recorder;
+    int consumed = 0;
+    const int stampBefore = recorder.engineCorrections;                 // 0: in flight before the correction
+    recorder.noteEngineCorrection( 40 );
+    const int stampAfter = recorder.engineCorrections;
+    ASSERT_EQ( 1, stampAfter );
+    ASSERT_EQ( 0, presentationLoopWraps( recorder.engineCorrections, stampBefore, consumed, true ) );
+    ASSERT_EQ( 1, presentationLoopWraps( recorder.engineCorrections, stampAfter, consumed, true ) );
+    ASSERT_EQ( 0, presentationLoopWraps( recorder.engineCorrections, stampAfter, consumed, true ) );
+    // the hand-off of that landing rebases to 40 and keeps only the wraps made after the correction
+    recorder.noteEngineWrap( 9, 1 );                                    // a lap before a second correction
+    recorder.noteEngineCorrection( 2 );
+    recorder.noteEngineWrap( 49, 1 );                                   // a lap after it
+    const playback_frame_range::PaintCreditHandOff handOff = playback_frame_range::paintCreditHandOff( recorder, 0, 2, 1, 1 );
+    ASSERT_TRUE( handOff.rebase );                                      // stub: false
+    ASSERT_EQ( 2, handOff.rebaseFrame );
+    ASSERT_EQ( 49LL, (long long)handOff.wrapsWidth );                   // stub: 58
+    // two corrections crossed: the last one wins
+    const playback_frame_range::PaintCreditHandOff both = playback_frame_range::paintCreditHandOff( recorder, 0, 2, 0, 2 );
+    ASSERT_EQ( 2, both.rebaseFrame );
+    ASSERT_EQ( 49LL, (long long)both.wrapsWidth );
+    // none crossed: no rebase, every crossed wrap's width
+    const playback_frame_range::PaintCreditHandOff none = playback_frame_range::paintCreditHandOff( recorder, 0, 2, 2, 0 );
+    ASSERT_FALSE( none.rebase );
+    ASSERT_EQ( 58LL, (long long)none.wrapsWidth );
+}
+
+// PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r2 (r1 adversary pass 2 A1): the hand-off counts the crossed wraps the engine made AFTER the
+// rebase, which the slip histogram reads as the landing's lap (a wrap, never slips from the rebase frame).
+TEST( PlaybackFrameRange, R2TheHandOffCountsTheWrapsMadeAfterTheRebase )
+{
+    playback_frame_range::PlaybackWrapRecorder recorder;
+    recorder.noteEngineWrap( 9, 1 );                                    // a lap before the correction
+    recorder.noteEngineCorrection( 2 );
+    recorder.noteEngineWrap( 49, 1 );                                   // a lap after it
+    const playback_frame_range::PaintCreditHandOff lapped = playback_frame_range::paintCreditHandOff( recorder, 0, 2, 0, 1 );
+    ASSERT_TRUE( lapped.rebase );
+    ASSERT_EQ( 1, lapped.wrapsAfterRebase );                            // stub: 0
+    ASSERT_EQ( 49LL, (long long)lapped.wrapsWidth );
+    // a correction made after every crossed wrap: no lap after the rebase
+    playback_frame_range::PlaybackWrapRecorder after;
+    after.noteEngineWrap( 49, 1 );
+    after.noteEngineCorrection( 22 );
+    const playback_frame_range::PaintCreditHandOff flat = playback_frame_range::paintCreditHandOff( after, 0, 1, 0, 1 );
+    ASSERT_TRUE( flat.rebase );
+    ASSERT_EQ( 0, flat.wrapsAfterRebase );
+    ASSERT_EQ( 0LL, (long long)flat.wrapsWidth );
+    // no correction crossed: no rebase, nothing after it
+    const playback_frame_range::PaintCreditHandOff none = playback_frame_range::paintCreditHandOff( recorder, 0, 2, 1, 0 );
+    ASSERT_FALSE( none.rebase );
+    ASSERT_EQ( 0, none.wrapsAfterRebase );
+}
+
+// r1 (pass 17 A2 control): the source-frame counter is fed the CORRECTED start. Cut 41..1000, Loop, armed at 10, a 1.2-frame tick:
+// the start folds to 40, the counter rebases its high-water mark there and counts the real step 40 -> 41.2 (one frame), never 30.
+TEST( PlaybackFrameRange, R1TheSourceFrameCounterRebasesAtTheCorrectedStart )
+{
+    const playback_frame_range::DropFrameTickResult tick = playback_frame_range::advanceDropFrameTick( 10.0, 1.2, 41, 1000, true );
+    ASSERT_TRUE( tick.corrected );                                      // 4279b9ee: false
+    ASSERT_TRUE( tick.correctedStart == 40.0 );
+    playback_frame_range::SourceFrameAdvanceCounter counter;
+    counter.begin( 10 );
+    counter.noteEngineTick( tick.correctedStart, tick.position, tick.wrapped );
+    ASSERT_EQ( 41LL, (long long)counter.highWater );
+    ASSERT_EQ( 1LL, (long long)counter.forwardSteps );
+    ASSERT_EQ( 1, counter.externalJumpRebases );
+    ASSERT_EQ( 2LL, (long long)counter.consumed() );
+}
+
+// r1 iteration 1 (adversary pass 1 A1 on fc9e3e93, introduced major): a 200-frame clip, Drop Frame and Loop on, conform off, cut 1..50,
+// slider 10, stale drop position 120, the counter begun at 10; an ordinary 50 ms tick at 24 fps grants 1.2 frames. The fold to 22 is a
+// correction with no lap, so the tick is not a lap for its readers: the counter counts the real step 22 -> 23.2 (consumed 2, fc9e3e93: 1),
+// and the startup skip count of a 134 ms tick granting 3.216 frames (22 -> 25.216) books its 2 skipped frames (fc9e3e93: 0).
+TEST( PlaybackFrameRange, R1Iter1AZeroLapFoldIsNotALapForTheTicksReaders )
+{
+    const playback_frame_range::DropFrameTickResult tick = playback_frame_range::advanceDropFrameTick( 120.0, 1.2, 1, 50, true );
+    ASSERT_TRUE( tick.corrected );
+    ASSERT_TRUE( tick.correctedStart == 22.0 );
+    ASSERT_EQ( 0, tick.wrapLaps );
+    ASSERT_FALSE( playback_frame_range::dropFrameTickLapped( tick ) );   // fc9e3e93: true (tick.wrapped)
+    playback_frame_range::SourceFrameAdvanceCounter counter;
+    counter.begin( 10 );
+    counter.noteEngineTick( tick.correctedStart, tick.position, playback_frame_range::dropFrameTickLapped( tick ) );
+    ASSERT_EQ( 0, counter.wrapOrBackwardTicks );                       // fc9e3e93: 1
+    ASSERT_EQ( 2LL, (long long)counter.consumed() );                   // fc9e3e93: 1
+    // the startup sibling: MainWindow counts a tick's skipped frames unless it lapped
+    const playback_frame_range::DropFrameTickResult burst = playback_frame_range::advanceDropFrameTick( 120.0, 3.216, 1, 50, true );
+    const int skipped = playback_frame_range::dropFrameTickLapped( burst )
+        ? 0 : playback_native_pace::skippedFrames( burst.correctedStart, burst.position );
+    ASSERT_EQ( 2, skipped );                                            // fc9e3e93: 0
+    // controls: a lap the delta crosses from the folded start IS a lap (100 + 60 on cut 1..50: one 49-frame lap), and an in-cut
+    // wrap is one, as before
+    ASSERT_TRUE( playback_frame_range::dropFrameTickLapped( playback_frame_range::advanceDropFrameTick( 100.0, 60.0, 1, 50, true ) ) );
+    ASSERT_TRUE( playback_frame_range::dropFrameTickLapped( playback_frame_range::advanceDropFrameTick( 48.9, 0.192, 1, 50, true ) ) );
+    ASSERT_FALSE( playback_frame_range::dropFrameTickLapped( playback_frame_range::advanceDropFrameTick( 10.0, 0.192, 1, 50, true ) ) );
+}
+
+// r1 iteration 2 (adversary pass 2 A2 on 7de55386, introduced major): 60 fps conformed to 25, Drop Frame and Loop on, stale position
+// 10.75, slider and displayed frame 10, no pending present or debt; Cut In raised to 41 (Cut Out 50); a 60 ms tick with 1.5 frames.
+// MainWindow's route: the conform shaping and its target gate read the start the delta moves from. From the corrected 40 the grant
+// crosses one integer, so it is applied whole: 41.5, no debt. 7de55386 shaped it from 10.75 (two integers: 0.5 now, 1.0 debt) and
+// the fold then landed on 40.5.
+TEST( PlaybackFrameRange, R1Iter2ConformShapesTheGrantFromTheCorrectedStart )
+{
+    const double stale = 10.75;
+    const double start = playback_frame_range::dropFrameCorrectedStart( stale, 41, 50, true, true );
+    ASSERT_TRUE( start == 40.0 );                                       // 7de55386 (MainWindow read m_newPosDropMode): 10.75
+    double debt = 0.0;
+    const bool shown = playback_frame_range::conformTargetShown( 10, 10, start, false, false );
+    ASSERT_TRUE( shown );
+    const double delta = playback_frame_range::conformDropFrameDelta( start, 1.5, true, debt, shown );
+    const playback_frame_range::DropFrameTickResult tick = playback_frame_range::advanceDropFrameTick( stale, delta, 41, 50, true, true );
+    ASSERT_TRUE( tick.corrected );
+    ASSERT_TRUE( tick.correctedStart == start );
+    ASSERT_NEAR( 41.5, tick.position, 1e-12 );                          // 7de55386: 40.5
+    ASSERT_NEAR( 0.0, debt, 1e-12 );                                    // 7de55386: 1.0
+    // the helper is the tick's own corrected start for every kind: above-cut fold, clamp, in-cut and NaN
+    ASSERT_TRUE( playback_frame_range::dropFrameCorrectedStart( 120.0, 1, 50, true, false ) == 22.0 );
+    ASSERT_TRUE( playback_frame_range::dropFrameCorrectedStart( 100.0, 1, 50, false, false ) == 49.0 );
+    ASSERT_TRUE( playback_frame_range::dropFrameCorrectedStart( 10.5, 1, 50, true, false ) == 10.5 );
+    ASSERT_TRUE( std::isnan( playback_frame_range::dropFrameCorrectedStart( std::nan( "" ), 1, 50, true, false ) ) );
+}
+
+// GUI-SMOKE-ARG-RANGE-OVERFLOW-1 (#881, Grok G7): inputs the GUI cannot produce must still give the mathematically correct
+// answer with no signed overflow. The inputs go through a volatile so the compiler cannot fold the old UB away at compile time.
+namespace
+{
+int64_t argOverflowOpaque( int64_t v )
+{
+    volatile int64_t held = v;
+    return held;
+}
+}
+
+// pass 7 A7: sourceFrameInsideAdmittedWindow( 0, true, INT64_MIN, 1 ) formed 0 - INT64_MIN.
+TEST( PlaybackFrameRangeArgOverflow, AdmittedWindowExtremeInputsNoOverflow )
+{
+    using playback_frame_range::sourceFrameInsideAdmittedWindow;
+    const int64_t kMin = std::numeric_limits<int64_t>::min();
+    const int64_t kMax = std::numeric_limits<int64_t>::max();
+    // frame - start is 2^63: far past a 1-frame window
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( 0 ), true, argOverflowOpaque( kMin ), 1 ) );   // RED: true
+    // frame - start is 2^64 - 1: past even the widest window
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMax ), true, argOverflowOpaque( kMin ),
+                                                   argOverflowOpaque( kMax ) ) );                                        // RED: true
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( 1 ), true, argOverflowOpaque( -kMax ),
+                                                   argOverflowOpaque( kMax ) ) );                                        // RED: true
+    // the exact edges of the widest window [INT64_MIN, INT64_MIN + INT64_MAX - 1] = [INT64_MIN, -2]
+    ASSERT_TRUE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMin ), true, argOverflowOpaque( kMin ), kMax ) );
+    ASSERT_TRUE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( -2 ), true, argOverflowOpaque( kMin ), kMax ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( -1 ), true, argOverflowOpaque( kMin ), kMax ) );
+    // one-frame windows at both ends of the range
+    ASSERT_TRUE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMax ), true, argOverflowOpaque( kMax ), 1 ) );
+    ASSERT_TRUE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMin ), true, argOverflowOpaque( kMin ), 1 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMin ), true, argOverflowOpaque( kMax ), kMax ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMax ), true, argOverflowOpaque( kMax ), 0 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( kMax ), false, argOverflowOpaque( kMax ), 1 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( argOverflowOpaque( 0 ), true, argOverflowOpaque( 0 ), kMin ) );
+
+    // in-range controls: the pinned window [121, 600] of a 480-frame requirement, unchanged
+    ASSERT_TRUE( sourceFrameInsideAdmittedWindow( 121, true, 121, 480 ) );
+    ASSERT_TRUE( sourceFrameInsideAdmittedWindow( 600, true, 121, 480 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( 601, true, 121, 480 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( 120, true, 121, 480 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( 300, false, 121, 480 ) );
+    ASSERT_FALSE( sourceFrameInsideAdmittedWindow( 300, true, 121, 0 ) );
+    // every small input where the old expression cannot overflow: the same answer as the old expression
+    for( int64_t frame = -8; frame <= 8; ++frame )
+        for( int64_t start = -6; start <= 6; ++start )
+            for( int64_t required = -2; required <= 6; ++required )
+                for( int armed = 0; armed <= 1; ++armed )
+                {
+                    const bool before = armed != 0 && required > 0 && frame >= start && frame - start < required;
+                    ASSERT_EQ( before, sourceFrameInsideAdmittedWindow( frame, armed != 0, start, required ) );
+                }
+}
+
+// SIBLING_SWEEP (same function family, same shape): measuredPlayLoopShouldStop formed consumed - required, which overflows for
+// consumed near INT64_MIN. A timeline that has not reached the window is not past it: the Reached wait still waits.
+TEST( PlaybackFrameRangeArgOverflow, MeasuredPlayLoopConsumedExtremeNoOverflow )
+{
+    using playback_frame_range::PlayStopState;
+    using playback_frame_range::measuredPlayLoopShouldStop;
+    const int64_t kMin = std::numeric_limits<int64_t>::min();
+    const int64_t kMax = std::numeric_limits<int64_t>::max();
+    ASSERT_FALSE( measuredPlayLoopShouldStop( PlayStopState::Reached, false, 480, 479, argOverflowOpaque( 480 ), true,
+                                              argOverflowOpaque( kMin ) ) );                                          // RED: true
+    ASSERT_FALSE( measuredPlayLoopShouldStop( PlayStopState::Reached, false, kMax - 1, 0, argOverflowOpaque( kMax ), true,
+                                              argOverflowOpaque( -2 ) ) );                                            // RED: true
+    // far past the window at the top of the range: stop (consumed - required >= 16, no overflow before or after)
+    ASSERT_TRUE( measuredPlayLoopShouldStop( PlayStopState::Reached, false, 480, 479, 480, true, kMax ) );
+    // in-range controls, unchanged: 15 past waits, 16 past stops
+    ASSERT_FALSE( measuredPlayLoopShouldStop( PlayStopState::Reached, false, 480, 479, 480, true, 495 ) );
+    ASSERT_TRUE( measuredPlayLoopShouldStop( PlayStopState::Reached, false, 480, 479, 480, true, 496 ) );
+    ASSERT_FALSE( measuredPlayLoopShouldStop( PlayStopState::Reached, false, 480, 479, 480, true, 0 ) );
+    for( int64_t consumed = -40; consumed <= 40; ++consumed )
+        for( int64_t required = 1; required <= 24; ++required )
+        {
+            const int64_t target = required;
+            const bool before = !( target > 0 && 0 < target && target <= required && consumed - required < 16 );
+            ASSERT_EQ( before, measuredPlayLoopShouldStop( PlayStopState::Reached, false, target, 0, required, true, consumed ) );
+        }
+}
+
+// pass 6 A7: --gui-smoke-playback --seconds 2147483.648 reached qRound( 2147483648.0 ), outside int. main.cpp refuses (exit 2)
+// every --seconds whose milliseconds do not fit GuiPlaybackSmokeOptions::durationMs (an int), and NaN / inf; a value it admits
+// keeps today's qRound( seconds * 1000.0 ).
+TEST( PlaybackFrameRangeArgOverflow, SmokeSecondsFitDurationMs )
+{
+    using playback_frame_range::smokeSecondsFitDurationMs;
+    ASSERT_FALSE( smokeSecondsFitDurationMs( 2147483.648 ) );
+    ASSERT_FALSE( smokeSecondsFitDurationMs( 1e300 ) );
+    ASSERT_FALSE( smokeSecondsFitDurationMs( std::numeric_limits<double>::infinity() ) );
+    ASSERT_FALSE( smokeSecondsFitDurationMs( -std::numeric_limits<double>::infinity() ) );
+    ASSERT_FALSE( smokeSecondsFitDurationMs( std::numeric_limits<double>::quiet_NaN() ) );
+    ASSERT_FALSE( smokeSecondsFitDurationMs( -2147483.649 ) );
+    // controls: --seconds 2 -> durationMs 2000; the largest admitted value rounds to INT_MAX exactly
+    ASSERT_TRUE( smokeSecondsFitDurationMs( 2.0 ) );
+    ASSERT_EQ( 2000, qRound( 2.0 * 1000.0 ) );
+    ASSERT_TRUE( smokeSecondsFitDurationMs( 20.0 ) );
+    ASSERT_EQ( 20000, qRound( 20.0 * 1000.0 ) );
+    ASSERT_TRUE( smokeSecondsFitDurationMs( 2147483.647 ) );
+    ASSERT_EQ( std::numeric_limits<int>::max(), qRound( 2147483.647 * 1000.0 ) );
+    // r1 adversary A2: past 2147483.647 but still rounding to INT_MAX is admitted (and safe)
+    ASSERT_TRUE( smokeSecondsFitDurationMs( 2147483.6474 ) );
+    ASSERT_EQ( std::numeric_limits<int>::max(), qRound( 2147483.6474 * 1000.0 ) );
+}
+
+// r1 adversary A1: the --seconds tokens main.cpp reads, through the same QString::toDouble. Qt reports a decimal overflow
+// (1e309) as ok=false with an infinity, and -inf / -2147483.649 are also <= 0, so the "--seconds must be greater than 0" check
+// would claim them first. Every one of them must be refused as out of range, which needs the range check to run first.
+TEST( PlaybackFrameRangeArgOverflow, SmokeSecondsQtTokensOutOfRange )
+{
+    using playback_frame_range::smokeSecondsFitDurationMs;
+    const char *const outOfRange[] = { "1e309", "-1e309", "-inf", "inf", "nan", "-2147483.649", "2147483.648", " 2147483.648\n" };
+    for( const char *token : outOfRange )
+    {
+        bool ok = true;
+        const double seconds = QString::fromLatin1( token ).toDouble( &ok );
+        ASSERT_FALSE( smokeSecondsFitDurationMs( seconds ) );
+    }
+    const char *const inRange[] = { "2", "20", "0", "abc", "-5" };   // in range: left to the existing checks
+    for( const char *token : inRange )
+    {
+        bool ok = false;
+        const double seconds = QString::fromLatin1( token ).toDouble( &ok );
+        ASSERT_TRUE( smokeSecondsFitDurationMs( seconds ) );
+    }
+}
+
+namespace
+{
+// GUI-SMOKE-ARG-RANGE-WIRING-TEST-BOUND-1 r5: helpers that read main.cpp's code structure, not its raw characters.
+// A copy of `source` with the same length (so offsets agree) in which every comment is blanked (newlines kept). With
+// blankLiterals the contents of string and character literals are blanked too, leaving only real code: a brace, a
+// `return` or a `#if` inside a comment or a literal then cannot move a block boundary or count as an exit.
+QString maskCppSource( const QString &source, bool blankLiterals )
+{
+    QString out = source;
+    const int n = source.size();
+    int i = 0;
+    while( i < n )
+    {
+        const QChar c = source.at( i );
+        const QChar next = ( i + 1 < n ) ? source.at( i + 1 ) : QChar();
+        const bool digitSeparator = c == QLatin1Char( '\'' ) && i > 0 && source.at( i - 1 ).isDigit() && next.isLetterOrNumber();
+        if( c == QLatin1Char( '/' ) && next == QLatin1Char( '/' ) )
+        {
+            while( i < n )
+            {
+                const QChar d = source.at( i );
+                if( d == QLatin1Char( '\n' ) )
+                {
+                    const bool spliced = ( i > 0 && source.at( i - 1 ) == QLatin1Char( '\\' ) )
+                        || ( i > 1 && source.at( i - 1 ) == QLatin1Char( '\r' ) && source.at( i - 2 ) == QLatin1Char( '\\' ) );
+                    if( !spliced )
+                        break;
+                }
+                else if( d != QLatin1Char( '\r' ) )
+                    out[i] = QLatin1Char( ' ' );
+                ++i;
+            }
+        }
+        else if( c == QLatin1Char( '/' ) && next == QLatin1Char( '*' ) )
+        {
+            out[i] = QLatin1Char( ' ' );
+            out[i + 1] = QLatin1Char( ' ' );
+            int j = i + 2;
+            while( j < n && !( source.at( j ) == QLatin1Char( '*' ) && j + 1 < n && source.at( j + 1 ) == QLatin1Char( '/' ) ) )
+            {
+                if( source.at( j ) != QLatin1Char( '\n' ) && source.at( j ) != QLatin1Char( '\r' ) )
+                    out[j] = QLatin1Char( ' ' );
+                ++j;
+            }
+            if( j < n )
+            {
+                out[j] = QLatin1Char( ' ' );
+                out[j + 1] = QLatin1Char( ' ' );
+                j += 2;
+            }
+            i = j;
+        }
+        else if( c == QLatin1Char( '"' ) || ( c == QLatin1Char( '\'' ) && !digitSeparator ) )
+        {
+            int j = i + 1;
+            while( j < n && source.at( j ) != c && source.at( j ) != QLatin1Char( '\n' ) )
+            {
+                const int step = ( source.at( j ) == QLatin1Char( '\\' ) && j + 1 < n ) ? 2 : 1;
+                if( blankLiterals )
+                {
+                    for( int k = j; k < j + step; ++k )
+                    {
+                        if( source.at( k ) != QLatin1Char( '\n' ) && source.at( k ) != QLatin1Char( '\r' ) )
+                            out[k] = QLatin1Char( ' ' );
+                    }
+                }
+                j += step;
+            }
+            i = ( j < n && source.at( j ) == c ) ? j + 1 : j;
+        }
+        else
+            ++i;
+    }
+    return out;
+}
+
+bool isIdentifierChar( const QChar c )
+{
+    return c.isLetterOrNumber() || c == QLatin1Char( '_' );
+}
+
+// Offsets of `word` as a whole token (any whitespace, including a tab, may follow it) inside text[from, to).
+std::vector<int> wholeWordOffsets( const QString &text, const QString &word, int from, int to )
+{
+    std::vector<int> hits;
+    for( int at = text.indexOf( word, from ); at >= 0 && at + word.size() <= to; at = text.indexOf( word, at + 1 ) )
+    {
+        const int end = at + word.size();
+        const bool leftOk = at == 0 || !isIdentifierChar( text.at( at - 1 ) );
+        const bool rightOk = end >= text.size() || !isIdentifierChar( text.at( end ) );
+        if( leftOk && rightOk )
+            hits.push_back( at );
+    }
+    return hits;
+}
+
+// True when a line inside text[from, to) starts (after blanks) with `#`: a preprocessor directive.
+bool hasPreprocessorLine( const QString &text, int from, int to )
+{
+    bool lineStart = true;
+    for( int i = from; i < to; ++i )
+    {
+        const QChar c = text.at( i );
+        if( c == QLatin1Char( '\n' ) )
+            lineStart = true;
+        else if( c != QLatin1Char( ' ' ) && c != QLatin1Char( '\t' ) && c != QLatin1Char( '\r' ) )
+        {
+            if( lineStart && c == QLatin1Char( '#' ) )
+                return true;
+            lineStart = false;
+        }
+    }
+    return false;
+}
+
+// Open #if / #ifdef / #ifndef groups at offset `pos`; 0 means the code there is not inside a conditional group.
+int conditionalDepthBefore( const QString &text, int pos )
+{
+    int depth = 0;
+    int lineBegin = 0;
+    while( lineBegin < pos )
+    {
+        int j = lineBegin;
+        while( j < pos && ( text.at( j ) == QLatin1Char( ' ' ) || text.at( j ) == QLatin1Char( '\t' ) ) )
+            ++j;
+        if( j < pos && text.at( j ) == QLatin1Char( '#' ) )
+        {
+            ++j;
+            while( j < pos && ( text.at( j ) == QLatin1Char( ' ' ) || text.at( j ) == QLatin1Char( '\t' ) ) )
+                ++j;
+            int k = j;
+            while( k < pos && text.at( k ).isLetter() )
+                ++k;
+            const QString word = text.mid( j, k - j );
+            if( word == QStringLiteral( "if" ) || word == QStringLiteral( "ifdef" ) || word == QStringLiteral( "ifndef" ) )
+                ++depth;
+            else if( word == QStringLiteral( "endif" ) )
+                --depth;
+        }
+        const int eol = text.indexOf( QLatin1Char( '\n' ), lineBegin );
+        lineBegin = ( eol < 0 ) ? pos : eol + 1;
+    }
+    return depth;
+}
+} // namespace
+
+namespace
+{
+#define WIRING_REQUIRE( cond, tag ) \
+    do { if( !( cond ) ) return QStringLiteral( tag ); } while( 0 )
+// GUI-SMOKE-ARG-RANGE-WIRING-TEST-BOUND-1 r6 (sol r4 B1/B2/B3/A4): the checks on main.cpp's --seconds refusal, as a function of
+// the source text so the RED mutants below can feed it edited text. Returns an empty string when the wiring holds, else the tag
+// of the first failed check. Braces and tokens are read on a comment-and-literal-masked copy (B1), `return` is a token whatever
+// blank follows it (B2), and the diagnostic is read only up to the exit (B3).
+// Threat model: accidental edits, not deliberate obfuscation.
+QString secondsRefusalWiringDefect( const QString &source )
+{
+    const QString code = maskCppSource( source, false );        // comments blanked, literals kept
+    const QString structure = maskCppSource( source, true );    // comments AND literal contents blanked
+    WIRING_REQUIRE( source.size() == code.size() && source.size() == structure.size(), "mask-size" );
+    const int parse = code.indexOf( QStringLiteral( "const double seconds = parser.value(secondsOpt).toDouble(&ok);" ) );
+    const int range = code.indexOf( QStringLiteral( "if (!playback_frame_range::smokeSecondsFitDurationMs(seconds))" ) );
+    const int positive = code.indexOf( QStringLiteral( "ERROR: --seconds must be greater than 0." ) );
+    const int convert = code.indexOf( QStringLiteral( "options.durationMs = qRound(seconds * 1000.0);" ) );
+    WIRING_REQUIRE( parse >= 0 && range >= 0 && positive >= 0 && convert >= 0, "anchors" );
+    WIRING_REQUIRE( parse < range && range < positive && positive < convert, "order" );   // RED on d9c1e61b: the range check came after
+    WIRING_REQUIRE( code.count( QStringLiteral( "smokeSecondsFitDurationMs(" ) ) == 1, "single-call" );
+    // A4 (hardening): the anchors are live code, not a disabled region.
+    WIRING_REQUIRE( conditionalDepthBefore( structure, parse ) == 0, "conditional-depth" );
+    WIRING_REQUIRE( !hasPreprocessorLine( structure, parse, convert ), "preprocessor-line" );
+    // The refusal is the brace-matched `if` block itself, matched on `structure` so a brace in a comment or literal is ignored.
+    const int condEnd = structure.indexOf( QStringLiteral( "))" ), range ) + 2;
+    WIRING_REQUIRE( condEnd > range, "condition" );
+    int open = condEnd;
+    while( open < structure.size() && structure.at( open ).isSpace() )
+        ++open;
+    WIRING_REQUIRE( open < structure.size() && structure.at( open ) == QLatin1Char( '{' ), "open-brace" );
+    int depth = 0;
+    int close = -1;
+    for( int i = open; i < structure.size(); ++i )
+    {
+        if( structure.at( i ) == QLatin1Char( '{' ) )
+            ++depth;
+        else if( structure.at( i ) == QLatin1Char( '}' ) && --depth == 0 )
+        {
+            close = i;
+            break;
+        }
+    }
+    WIRING_REQUIRE( close > open && close < positive, "close-brace" );   // closed, and before the "> 0" refusal
+    const QString refusalCode = code.mid( range, close + 1 - range );
+    const QString refusalStructure = structure.mid( range, close + 1 - range );
+    WIRING_REQUIRE( refusalStructure.count( QStringLiteral( "{" ) ) == 1 && refusalStructure.count( QStringLiteral( "}" ) ) == 1, "nested-block" );
+    // B2: exactly one `return` TOKEN (a tab after it counts), and no other way out of the block.
+    const std::vector<int> returns = wholeWordOffsets( refusalStructure, QStringLiteral( "return" ), 0, refusalStructure.size() );
+    WIRING_REQUIRE( returns.size() == 1, "returns" );
+    const char *const otherExits[] = { "exit", "_exit", "_Exit", "quick_exit", "abort", "terminate", "throw", "goto", "break", "continue" };
+    for( const char *word : otherExits )
+    {
+        WIRING_REQUIRE( wholeWordOffsets( refusalStructure, QString::fromLatin1( word ), 0, refusalStructure.size() ).empty(), "other-exit" );
+    }
+    const int ret = returns[0];
+    // It is `return 2;` (blanks allowed), is the last statement of the block, and follows the diagnostic statement.
+    int tail = ret + 6;
+    while( tail < refusalStructure.size() && refusalStructure.at( tail ).isSpace() )
+        ++tail;
+    WIRING_REQUIRE( tail < refusalStructure.size() && refusalStructure.at( tail ) == QLatin1Char( '2' ), "exit-code" );
+    ++tail;
+    while( tail < refusalStructure.size() && refusalStructure.at( tail ).isSpace() )
+        ++tail;
+    WIRING_REQUIRE( tail < refusalStructure.size() && refusalStructure.at( tail ) == QLatin1Char( ';' ), "exit-code" );
+    ++tail;
+    for( ; tail < refusalStructure.size() - 1; ++tail )
+    {
+        WIRING_REQUIRE( refusalStructure.at( tail ).isSpace(), "tail" );   // nothing but blanks up to the closing brace
+    }
+    int before = ret - 1;
+    while( before >= 0 && refusalStructure.at( before ).isSpace() )
+        --before;
+    WIRING_REQUIRE( before >= 0 && refusalStructure.at( before ) == QLatin1Char( ';' ), "preceding-statement" );   // not `if (...) return 2;`
+    // B3: the diagnostic assertions read only what runs BEFORE the exit, never text emitted after `return 2;`.
+    const QString diagnostic = refusalCode.left( ret );
+    WIRING_REQUIRE( diagnostic.contains( QStringLiteral( "err <<" ) ), "diagnostic-stream" );
+    WIRING_REQUIRE( diagnostic.contains( QStringLiteral( "SECONDS_OUT_OF_RANGE" ) ), "diagnostic-tag" );
+    WIRING_REQUIRE( diagnostic.contains( QStringLiteral( "parser.value(secondsOpt).trimmed()" ) ), "diagnostic-token" );   // RED: raw token
+    WIRING_REQUIRE( diagnostic.contains( QStringLiteral( "at most 2147483647" ) ), "diagnostic-cap" );                       // RED: 2147483.647
+    WIRING_REQUIRE( !source.contains( QStringLiteral( "at most 2147483.647" ) ), "old-cap" );
+    return QString();
+}
+#undef WIRING_REQUIRE
+} // namespace
+
+// r1 adversary A1/A2/A3/A7: main.cpp needs a full GUI build, so its wiring is read as text (as
+// test_gui_smoke_display_select_wiring.cpp does). The range refusal runs after the parse and BEFORE the "> 0" check, so an
+// out-of-range token is refused by its own typed reason (A1); it prints the trimmed token (A7) and the cap it really
+// enforces (A2); and removing the call fails here (A3).
+TEST( PlaybackFrameRangeArgOverflow, MainRefusesSecondsOutOfRangeFirst )
+{
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    ASSERT_FALSE( path.isEmpty() );
+    QFile file( path );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QTextStream( &file ).readAll();
+    const QString defect = secondsRefusalWiringDefect( source );
+    if( !defect.isEmpty() )
+        std::fprintf( stderr, "main.cpp --seconds refusal wiring defect: %s\n", defect.toLocal8Bit().constData() );
+    ASSERT_TRUE( defect.isEmpty() );
+}
+
+// GUI-SMOKE-ARG-RANGE-WIRING-TEST-BOUND-1 r6: RED/GREEN for each hole sol r4 found. Each mutant is the real main.cpp text with
+// ONE additive edit made in memory (the edit must change the text, so a stale anchor cannot pass as a no-op); the checker must
+// name the exact check that catches it. The unmodified text is the GREEN case (the TEST above).
+namespace
+{
+QString mutateOnce( const QString &source, const QString &from, const QString &to )
+{
+    if( source.count( from ) != 1 )
+        return QString();                                              // a stale anchor: the caller's ASSERT_FALSE( isEmpty ) fails
+    QString out = source;
+    out.replace( from, to );
+    return out;
+}
+
+QString mainSource()
+{
+    const QString path = repo_file_path( QStringLiteral( "platform/qt/main.cpp" ) );
+    QFile file( path );
+    if( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
+        return QString();
+    return QTextStream( &file ).readAll();
+}
+
+const QString kRefusalEnd = QStringLiteral( "        return 2;\n    }\n    if (!ok || seconds <= 0.0)" );
+const QString kRefusalBegin = QStringLiteral( "    {\n        err << \"[GUI-SMOKE] ERROR: SECONDS_OUT_OF_RANGE" );
+} // namespace
+
+// B1: a `}` inside a comment ends the naive slice early, hiding a second exit after it.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedB1CommentBrace )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString mutant = mutateOnce( source, kRefusalEnd,
+        QStringLiteral( "        return 2; // }\n        if (seconds < 0) return 0;\n    }\n    if (!ok || seconds <= 0.0)" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    ASSERT_EQ( std::string( "returns" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// B1 (literal form): a `}` inside a string literal must not move the boundary either.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedB1LiteralBrace )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString mutant = mutateOnce( source, kRefusalEnd,
+        QStringLiteral( "        err << \"}\";\n        return 2;\n        if (seconds < 0) return 0;\n    }\n    if (!ok || seconds <= 0.0)" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    ASSERT_EQ( std::string( "returns" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// B2: `return<TAB>0;` is a return token even though it is not "return " with one space.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedB2TabReturn )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString mutant = mutateOnce( source, kRefusalBegin,
+        QStringLiteral( "    {\n        if (seconds < 0) return\t0;\n        err << \"[GUI-SMOKE] ERROR: SECONDS_OUT_OF_RANGE" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    ASSERT_EQ( std::string( "returns" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// B3: the token and the cap are only emitted AFTER `return 2;`: the diagnostic the user sees would not carry them.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedB3TextAfterReturn )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString stripped = mutateOnce( source,
+        QStringLiteral( "<< parser.value(secondsOpt).trimmed()\n            << \": its milliseconds must be finite and round to an int, at most 2147483647).\\n\";" ),
+        QStringLiteral( "<< \"x\";" ) );
+    ASSERT_FALSE( stripped.isEmpty() );
+    const QString mutant = mutateOnce( stripped, kRefusalEnd,
+        QStringLiteral( "        return 2;\n        err << parser.value(secondsOpt).trimmed() << \"at most 2147483647\";\n    }\n    if (!ok || seconds <= 0.0)" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    ASSERT_EQ( std::string( "tail" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// B3 (ordering form): the exit runs before the diagnostic, so nothing is printed; the diagnostic text sits after it.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedB3ReturnBeforeDiagnostic )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString mutant = mutateOnce( source, kRefusalBegin,
+        QStringLiteral( "    {\n        return 2;\n        err << \"[GUI-SMOKE] ERROR: SECONDS_OUT_OF_RANGE" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    // CoS G2: the exact tag, like its siblings. The block now holds two `return` tokens, and the "returns" check runs before "tail".
+    ASSERT_EQ( std::string( "returns" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// A4: the parse is inside a disabled region.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedA4ParseInsideIfZero )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString mutant = mutateOnce( source,
+        QStringLiteral( "    const double seconds = parser.value(secondsOpt).toDouble(&ok);" ),
+        QStringLiteral( "#if 0\n    const double seconds = parser.value(secondsOpt).toDouble(&ok);" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    ASSERT_EQ( std::string( "conditional-depth" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// A4: a preprocessor line between the parse and the conversion can disable the refusal branch.
+TEST( PlaybackFrameRangeArgOverflow, SecondsRefusalWiringRedA4IfZeroAroundBranch )
+{
+    const QString source = mainSource();
+    ASSERT_FALSE( source.isEmpty() );
+    const QString mutant = mutateOnce( source,
+        QStringLiteral( "    if (!playback_frame_range::smokeSecondsFitDurationMs(seconds))\n" ),
+        QStringLiteral( "#if 0\n    if (!playback_frame_range::smokeSecondsFitDurationMs(seconds))\n" ) );
+    ASSERT_FALSE( mutant.isEmpty() );
+    ASSERT_EQ( std::string( "preprocessor-line" ), secondsRefusalWiringDefect( mutant ).toStdString() );
+}
+
+// PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r3 (adversary pass 4 A1 on b30cd3a1, carried OPEN by r2): a ONE-FRAME Loop cut (Cut In =
+// Cut Out = 41, conform off: loop width 0) still corrects a start outside its frame [40, 41) onto that frame, before the delta. The
+// `loopWidth > 0` guard skipped both folds, so a playhead at 10 advanced to 10.192 and a stale 100 to 100.192 with a lap. After the
+// correction the tick is exactly the one a start ON the frame makes (its zero-width lap is the in-cut start's own, the base's,
+// DROP-FRAME-ZERO-WIDTH-LOOP-STALE-LAP-1): the stale distance adds nothing.
+TEST( PlaybackFrameRange, R3AOneFrameLoopCutCorrectsAStartOutsideItsFrame )
+{
+    using playback_frame_range::advanceDropFrameTick;
+    const playback_frame_range::DropFrameTickResult onFrame = advanceDropFrameTick( 40.0, 0.192, 41, 41, true, false );
+    ASSERT_FALSE( onFrame.corrected );                                   // control: a start on the cut's frame is not corrected
+    const playback_frame_range::DropFrameTickResult below = advanceDropFrameTick( 10.0, 0.192, 41, 41, true, false );
+    ASSERT_TRUE( below.corrected );                                      // 2a3371ff: false
+    ASSERT_TRUE( below.correctedStart == 40.0 );                         // 2a3371ff: 10
+    ASSERT_TRUE( below.foldedFrames == -30.0 );
+    ASSERT_TRUE( below.position == 40.0 );                               // 2a3371ff: 10.192; iteration 2 holds (pass 7 A2)
+    ASSERT_TRUE( below.appliedFrames == 0.0 );
+    ASSERT_EQ( onFrame.wrapLaps, below.wrapLaps );
+    const playback_frame_range::DropFrameTickResult stale = advanceDropFrameTick( 100.0, 0.192, 41, 41, true, false );
+    ASSERT_TRUE( stale.corrected );                                      // 2a3371ff: false
+    ASSERT_TRUE( stale.correctedStart == 40.0 );
+    ASSERT_TRUE( stale.foldedFrames == 60.0 );
+    ASSERT_TRUE( stale.position == 40.0 );                               // 2a3371ff: 100.192
+    ASSERT_EQ( onFrame.wrapLaps, stale.wrapLaps );
+    ASSERT_EQ( onFrame.wrapWidth, stale.wrapWidth );
+    // inside the frame (40.5) is not corrected; neither is NaN; +-inf are corrected onto the frame
+    ASSERT_FALSE( advanceDropFrameTick( 40.5, 0.192, 41, 41, true, false ).corrected );
+    ASSERT_FALSE( advanceDropFrameTick( std::nan( "" ), 0.192, 41, 41, true, false ).corrected );
+    ASSERT_TRUE( advanceDropFrameTick( -HUGE_VAL, 0.0, 41, 41, true, false ).correctedStart == 40.0 );
+    ASSERT_TRUE( advanceDropFrameTick( HUGE_VAL, 0.0, 41, 41, true, false ).correctedStart == 40.0 );
+    // the conform-side helper reads the same start
+    ASSERT_TRUE( playback_frame_range::dropFrameCorrectedStart( 10.0, 41, 41, true, false ) == 40.0 );
+    // a width-1 cut is unchanged: the r1 below-cut fold already owned it (conformed 41..41 with presentLastFrame)
+    ASSERT_TRUE( advanceDropFrameTick( 10.0, 0.0, 41, 41, true, true ).correctedStart == 40.0 );
+}
+
+// r3 iteration 1 (adversary pass 6 A1 on f8d80862): a zero-width Loop cut has no lap. A correction with nothing applied records no
+// lap (10 + 0 on cut 41..41 corrected onto 40 recorded one zero-width lap, and MainWindow an engine wrap), and neither does any
+// tick on that cut: a zero-width lap moves nothing back, so the base's one per tick from 40 was never a wrap
+// (DROP-FRAME-ZERO-WIDTH-LOOP-STALE-LAP-1).
+TEST( PlaybackFrameRange, R3Iter1AZeroWidthLoopCutNeverLaps )
+{
+    using playback_frame_range::advanceDropFrameTick;
+    const playback_frame_range::DropFrameTickResult corrected = advanceDropFrameTick( 10.0, 0.0, 41, 41, true, false );
+    ASSERT_TRUE( corrected.corrected );
+    ASSERT_TRUE( corrected.position == 40.0 );
+    ASSERT_TRUE( corrected.appliedFrames == 0.0 );
+    ASSERT_EQ( 0, corrected.wrapLaps );                                  // f8d80862: 1
+    ASSERT_FALSE( corrected.wrapped );                                   // f8d80862: true
+    ASSERT_FALSE( playback_frame_range::dropFrameTickLapped( corrected ) );
+    const playback_frame_range::DropFrameTickResult stale = advanceDropFrameTick( 100.0, 0.192, 41, 41, true, false );
+    ASSERT_EQ( 0, stale.wrapLaps );                                      // f8d80862: 1
+    ASSERT_FALSE( stale.wrapped );
+    ASSERT_TRUE( stale.position == 40.0 );                               // iteration 2 holds (pass 7 A2)
+    ASSERT_TRUE( stale.appliedFrames == 0.0 );
+    const playback_frame_range::DropFrameTickResult onFrame = advanceDropFrameTick( 40.0, 0.192, 41, 41, true, false );
+    ASSERT_EQ( 0, onFrame.wrapLaps );                                    // 2a3371ff and f8d80862: 1
+    ASSERT_FALSE( onFrame.wrapped );
+    ASSERT_TRUE( onFrame.position == 40.0 );
+}
+
+// r3 iteration 2 (adversary pass 7 A2 on 506b35d4, its input verbatim): a zero-width Loop cut HOLDS its one source frame. A cut edited
+// to 41..41 under a playhead at 10 with three frames granted corrected to 40 and then advanced to 43, past the clip's last frame (41
+// frames: 0..40), with appliedFrames 3 crediting source consumption, the present trace and the histogram. The tick applies nothing.
+TEST( PlaybackFrameRange, R3Iter2AZeroWidthLoopCutHoldsItsFrame )
+{
+    using playback_frame_range::advanceDropFrameTick;
+    const playback_frame_range::DropFrameTickResult t = advanceDropFrameTick( 10.0, 3.0, 41, 41, true, false );
+    ASSERT_TRUE( t.corrected );
+    ASSERT_TRUE( t.correctedStart == 40.0 );
+    ASSERT_TRUE( t.position == 40.0 );                                   // 506b35d4: 43
+    ASSERT_TRUE( t.appliedFrames == 0.0 );                               // 506b35d4: 3
+    ASSERT_EQ( 0, t.wrapLaps );
+    ASSERT_FALSE( t.wrapped );
+    // an in-frame start holds where it is (no correction), whatever the grant, an infinite one included
+    const playback_frame_range::DropFrameTickResult in = advanceDropFrameTick( 40.5, 7.0, 41, 41, true, false );
+    ASSERT_FALSE( in.corrected );
+    ASSERT_TRUE( in.position == 40.5 );                                  // 506b35d4: 47.5
+    ASSERT_TRUE( in.appliedFrames == 0.0 );
+    ASSERT_TRUE( advanceDropFrameTick( 40.0, HUGE_VAL, 41, 41, true, false ).position == 40.0 );
+    // NaN stays NaN (the base's NaN handling), and a width-1 cut still advances (control)
+    ASSERT_TRUE( std::isnan( advanceDropFrameTick( std::nan( "" ), 1.0, 41, 41, true, false ).position ) );
+    ASSERT_NEAR( 40.5, advanceDropFrameTick( 40.0, 0.5, 41, 41, true, true ).appliedFrames + 40.0, 1e-12 );
+    // a width-1 cut still laps (control: conformed 41..41 from its one position 40 plus one frame)
+    const playback_frame_range::DropFrameTickResult one = advanceDropFrameTick( 40.0, 1.0, 41, 41, true, true );
+    ASSERT_EQ( 1, one.wrapLaps );
+    ASSERT_TRUE( one.position == 40.0 );
 }

@@ -76,6 +76,24 @@ function ConvertTo-DvJsonString([string]$Value) {
     $sb.ToString()
 }
 
+function Get-DvDictionaryKeys {
+    # VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2 r2 (sol r1 B1): the keys of a dictionary read from RECEIPT / venue / probe data. PowerShell resolves
+    # `$dictionary.Keys` to the ENTRY named Keys when there is one (a Hashtable, an OrderedDictionary and ConvertFrom-Json -AsHashtable all do), so a
+    # receipt entry named Keys stood in for the key collection. This reads the IDictionary interface's own Keys property, which no entry can shadow.
+    param([System.Collections.IDictionary]$Dictionary)
+    [System.Collections.IDictionary].GetProperty('Keys').GetValue($Dictionary)
+}
+
+function ConvertTo-DvReceiptJson {
+    # r3 (adversary pass A3): ConvertTo-Json with every parameter the session's default-parameter table could set NAMED, so no session default can reach
+    # it. A default of `ConvertTo-Json:AsArray` wraps the root in a list and `ConvertTo-Json:EscapeHandling` = EscapeNonAscii writes a lone surrogate as an
+    # escape; the strict reader types either malformed. The receipt writer and the display-path writer's own check both serialize here, so the text they
+    # write and the text the writer proved readable are the same text in every session. (This file never names the session table itself: the spliced-body
+    # scan reads any file that does as one whose extractor bindings it cannot prove.)
+    param($Value, [int]$Depth = 12)
+    ConvertTo-Json -InputObject $Value -Depth $Depth -AsArray:$false -Compress:$false -EscapeHandling Default
+}
+
 function ConvertTo-DvCanonicalJson {
     <#
     .SYNOPSIS
@@ -89,7 +107,7 @@ function ConvertTo-DvCanonicalJson {
         return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $Value)
     }
     if ($Value -is [System.Collections.IDictionary]) {
-        $keys = @($Value.Keys | ForEach-Object { [string]$_ } | Sort-Object -Culture ([Globalization.CultureInfo]::InvariantCulture) -CaseSensitive)
+        $keys = @(Get-DvDictionaryKeys $Value | ForEach-Object { [string]$_ } | Sort-Object -Culture ([Globalization.CultureInfo]::InvariantCulture) -CaseSensitive)
         $parts = foreach ($k in $keys) { (ConvertTo-DvJsonString $k) + ':' + (ConvertTo-DvCanonicalJson $Value[$k]) }
         return '{' + ($parts -join ',') + '}'
     }
@@ -212,6 +230,17 @@ $script:BlanketSource = 'ledger 2026-10-11T03:41:42Z'
 $script:BlanketScope = 'any clip id, any venue'
 $script:ConsentRelativePath = 'tools/profiling/dual-venue/venue-clip-consent.json'
 $script:VenueTableRelativePath = 'tools/profiling/dual-venue/venues.json'
+
+function Test-DvOrdinalIn {
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-R3-ADV-RESIDUE-1 r1 (adversary-fd0141e8.json A2): membership by ORDINAL, case-sensitive comparison of printable ASCII only.
+    # -ceq / -cin / -cnotin compare by the current culture, which ignores a soft hyphen (U+00AD): 'PA<U+00AD>SS' -cin @('PASS') is true. A token with any
+    # character outside 0x20-0x7E is never in the set.
+    param([object]$Value, [string[]]$Set)
+    if ($Value -isnot [string]) { return $false }
+    foreach ($ch in $Value.ToCharArray()) { if ([int]$ch -lt 0x20 -or [int]$ch -gt 0x7E) { return $false } }
+    foreach ($member in $Set) { if ([string]::Equals($Value, $member, [StringComparison]::Ordinal)) { return $true } }
+    return $false
+}
 
 function Get-DvProp {
     # A property of a hashtable OR an object, $null when absent (StrictMode-safe). `return ,` keeps an empty array an
@@ -456,6 +485,10 @@ $script:DvJobsOpened = 0
 $script:DvJobsClosed = 0
 # Where Invoke-DvGit collects git's stdout. Module-private seam: a test swaps in a sink that faults, to prove a faulted pipe read is typed.
 $script:DvGitNewSink = { [IO.MemoryStream]::new() }
+# The one GIT_TRACE file Invoke-DvGit names, '' for none. Module-private seam and NOT the caller's GIT_TRACE (which Invoke-DvGit drops, so a read-only reader appends to
+# nothing it was handed): a test sets it inside the module scope to count the gits a call runs. (r4, CI on c7ec3ab8: dropping the caller's GIT_TRACE left the spawn-count
+# tests of tools/repo_hygiene/test_dual_venue_git_calls.py with no trace, and the "no git ran" ones passing vacuously.)
+$script:DvGitTraceFile = ''
 
 function Invoke-DvGit {
     # Run git in $RepoRoot; returns exit code, stdout BYTES (a blob must not be re-encoded or newline-translated) and stderr.
@@ -470,7 +503,17 @@ function Invoke-DvGit {
     # The repo is the one at $RepoRoot and nothing else: a GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / object-store override in the
     # caller's environment would point git at a scratch repo whose "committed" files are whatever the caller wrote, and a replace
     # ref would swap a blob for another one under the same id (--no-replace-objects).
-    foreach ($name in @($psi.Environment.Keys | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' })) { [void]$psi.Environment.Remove($name) }
+    # (EXPORT-RENDER-PIPE-TIMING-1 r2 fix 2, adversary A6 on c2da7e24: and no GIT_TRACE* variable, which makes git APPEND its trace to a file the caller names -- a read-only
+    # reader such as Get-DvExportEvidence must write nothing; tools/coordination/lane-dirty-save.ps1 suppresses the same side effect)
+    # (r3 fix 1, adversary A1 on 070ccd05: removing GIT_TRACE2* also removed a caller's GIT_TRACE2_EVENT=0, so a trace2.*Target in the global or system git config named
+    # the file instead; git reads those three from the environment BEFORE the config, so each is forced to 0 (off) below. Git for Windows' GIT_REDIRECT_STDIN / STDOUT /
+    # STDERR send git's streams to a file the caller names, so they are dropped too.)
+    foreach ($name in @($psi.Environment.Keys | Where-Object { $_ -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS)$' -or $_ -match '^GIT_TRACE' -or $_ -match '^GIT_REDIRECT_' })) { [void]$psi.Environment.Remove($name) }
+    foreach ($name in @('GIT_TRACE', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')) { $psi.Environment[$name] = '0' }
+    if (-not [string]::IsNullOrEmpty($script:DvGitTraceFile)) { $psi.Environment['GIT_TRACE'] = $script:DvGitTraceFile }
+    # (r4, adversary A4 on 7c66c004: in a partial clone a read of a blob the clone lacks made git FETCH it from the promisor remote and write it into the object store, so
+    # a read-only reader wrote; git 2.44+ never lazy-fetches with this set, whatever the caller's environment says -- tools/coordination/lane-dirty-save.ps1:69 does the same)
+    $psi.Environment['GIT_NO_LAZY_FETCH'] = '1'
     foreach ($a in (@('--no-replace-objects', '-C', $RepoRoot) + $GitArgs)) { [void]$psi.ArgumentList.Add($a) }
     $limit = Get-DvGitTimeoutMilliseconds
     # A fresh tag per call, inherited by everything git starts: how Stop-DvGitCall finds those children on Linux once their parent is gone.
@@ -1090,6 +1133,38 @@ function ConvertTo-DvDouble {
     $null
 }
 
+function ConvertFrom-DvRecordKeyValues {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2): the key=value tokens of ONE run-log record (the measured session's playback_smoke.summary
+    or playback_smoke.conform line). Returns @{ fields = each key's value; conflicts = the keys the record carries more than once with DIFFERENT values }.
+    Before r2 both readers kept the LAST occurrence, so `repeats=1 repeats=0`, `last_frame=478 last_frame=479` or `backward=1 backward=0` read clean and
+    passed every criterion. A conflicting key is left out of `fields`, so it reads as absent (every proof field and criterion that reads it fails closed,
+    CouldNotCheck), and is named in `conflicts`. Keys compare case-insensitively (the @{} table every caller indexes), values ordinally: an identical
+    repeat is the same reading and is kept. The app prints each key once (no venue log carries a repeated key).
+    r2 adversary fix 1 (A1 and A2 on 7272acb4): a key STARTS a whitespace-separated token, so `-repeats=0` or `not-repeats=0` supplies no `repeats`
+    (before, the unanchored match read one out of it); and an EMPTY occurrence is a reading too, so `repeats= repeats=0` (either order) conflicts
+    (before, `\S+` skipped the empty one and the other read clean). A key whose only readings are empty is left out, as before (absent).
+    r2 adversary fix 2 (A2 on 7c84e75a, its input `[ repeats=0 ] playback_smoke.conform session=3 ...`): the log prefix's bracket groups before the
+    record marker ($script:DvRecordStart, which the record selectors allow) are no part of the record, so a token inside them is never a field.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Record)
+    $fields = @{}
+    $conflicts = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not [string]::IsNullOrEmpty($Record)) {
+        $Record = [regex]::Replace($Record, $script:DvRecordStart, '')
+        foreach ($m in [regex]::Matches($Record, '(?<!\S)(?<k>[A-Za-z0-9_]+)=(?<v>\S*)')) {
+            $k = $m.Groups['k'].Value
+            $v = $m.Groups['v'].Value
+            if (-not $fields.ContainsKey($k)) { $fields[$k] = $v }
+            elseif (-not [string]::Equals([string]$fields[$k], $v, [StringComparison]::Ordinal)) { [void]$conflicts.Add($k) }
+        }
+        foreach ($k in $conflicts) { $fields.Remove($k) }
+        foreach ($k in @($fields.Keys)) { if ([string]::IsNullOrEmpty([string]$fields[$k])) { $fields.Remove($k) } }
+    }
+    @{ fields = $fields; conflicts = @($conflicts | Sort-Object) }
+}
+
 function Get-DvSmokeSummaryFields {
     <#
     .SYNOPSIS
@@ -1101,6 +1176,7 @@ function Get-DvSmokeSummaryFields {
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText)
     $fields = @{}
+    $fieldConflicts = @()
     $session = $null
     $sessionUnreadable = $false
     $isolated = $false
@@ -1141,7 +1217,11 @@ function Get-DvSmokeSummaryFields {
             # fps_override=1`): a summary record that lost its tail to the LOCATION_UNREADABLE sentinel ($located false) is refused whole too, as the
             # session readers already refuse it, so a field in the cut tail is never hidden while the fields before it still read
             if ($null -ne $summaryLine -and $summaryLine.IndexOf($script:DvQuotedEqualsMask) -lt 0 -and (& $located $summaryLine)) {
-                foreach ($m in [regex]::Matches($summaryLine, '(?<k>[A-Za-z0-9_]+)=(?<v>\S+)')) { $fields[$m.Groups['k'].Value] = $m.Groups['v'].Value }
+                # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2 sibling): a key the summary carries twice with different values is
+                # left out (absent, so its proof field is INVALID), never last-value-wins
+                $read = ConvertFrom-DvRecordKeyValues -Record $summaryLine
+                $fields = $read.fields
+                $fieldConflicts = @($read.conflicts)
             }
             foreach ($line in $lines) { if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.conform session=' + [regex]::Escape($session) + '(\s|$)'), $script:DvCi)) { $conformLine = $line } }
         }
@@ -1165,7 +1245,7 @@ function Get-DvSmokeSummaryFields {
         }
         $isolated = ($iso.Count -gt 0) -and (@($iso | Where-Object { -not (& $runScoped $_) }).Count -eq 0)
     }
-    [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; settingsIsolated = $isolated; conformLine = $conformLine }
+    [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; fieldConflicts = $fieldConflicts; settingsIsolated = $isolated; conformLine = $conformLine }
 }
 
 function Get-DvConformPaceProof {
@@ -1302,6 +1382,11 @@ function Get-DvPlaybackProblems {
     $pace = ConvertTo-DvDouble (Get-DvProp $Playback 'paceFps')
     $override = ConvertTo-DvInt64 (Get-DvProp $Playback 'fpsOverride')
     $wrapCount = ConvertTo-DvInt64 (Get-DvProp $Playback 'wrapCount')
+    # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2 sibling): a summary line that carries a key twice with different values does not say
+    # which reading the run produced (Get-DvSmokeSummaryFields leaves the key out); the record is refused, never read last-value-wins
+    $summaryConflictsRaw = Get-DvProp $Playback 'summaryConflictingFields'
+    $summaryConflicts = @(@($summaryConflictsRaw) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+    if ($summaryConflicts.Count -gt 0) { $reasons.Add("SUMMARY_FIELD_CONFLICT: the measured session's playback_smoke.summary line carries $($summaryConflicts -join ', ') more than once with different values, so the line is unreadable") }
     if ($null -eq $advanced) { $reasons.Add('RECEIPT_FIELD_ABSENT: source_advanced') }
     if ($null -eq $required) { $reasons.Add('RECEIPT_FIELD_ABSENT: required_source_frames') }
     elseif ($required -lt 20) { $reasons.Add("INVALID_SOURCE_FRAMES: required_source_frames=$required is under the 20-frame floor; the admitted Play was shorter than 20 s of footage") }
@@ -1368,6 +1453,97 @@ function Get-DvPlaybackProblems {
     $reasons.ToArray()
 }
 
+function Get-DvVisualCaptureBeginRecord {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r4 (adversary A2 on eabccd6c). The run binding of the post-close visual tail, read from the HASHED run log, never
+    from the visual record itself: the app's one gui_smoke.visual_capture.begin record (MainWindow.cpp, written when the measured interval closes) names the
+    measured session and the tail_begin_utc the app also writes into visual.json. Returns session / tailBeginUtc only when the log carries EXACTLY ONE readable
+    begin record with no conflicting key (else both $null: no binding, so no tail credit), and clipChanged = the number of gui_smoke.visual_capture.clip_changed
+    records (a FileOpen replaced the clip during the tail). Pure; never throws.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText)
+    $begin = [System.Collections.Generic.List[string]]::new()
+    $burstEnd = [System.Collections.Generic.List[string]]::new()
+    $clipChanged = 0L
+    $tailDrops = 0L
+    $postBurstDrops = 0L
+    $burstCaptures = $null
+    $malformedTail = $false
+    if (-not [string]::IsNullOrEmpty($LogText)) {
+        $bodies = Get-DvLogRecordBodies -LogText $LogText   # (assigned, never @()-wrapped: it returns `, $array`, as Get-DvSmokeSummaryFields reads it)
+        # r4 adversary fix 2 (A1 on b6c53917): the app writes these through its interaction formatter (MainWindow.cpp logInteractionEvent), so the record body is
+        # `interaction_trace event=<name> ...`, the form the visual-state reader already selects
+        foreach ($line in $bodies) {
+            if ([regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_capture\.begin(\s|$)'), $script:DvCi)) { $begin.Add([string]$line) }
+            elseif ([regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_capture\.clip_changed(\s|$)'), $script:DvCi)) { $clipChanged++ }
+            elseif ([regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_capture\.burst_end(\s|$)'), $script:DvCi)) {
+                # R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A1 + A2 on 560c9642): the burst's end. Its counter deltas are written with tracing off too, and only the
+                # invalidations between the begin record and it can have replaced what a burst capture shows (the normal play-stop one comes after it)
+                if ($begin.Count -gt 0) { $burstEnd.Add([string]$line) } else { $burstEnd.Add('') }
+            }
+            elseif ($begin.Count -gt 0 -and $burstEnd.Count -eq 0 -and [regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=playback_prep\.invalidate_generation(\s|$)'), $script:DvCi)) {
+                # r4 adversary fix 2 (A7 on b6c53917): a prepared result dropped AFTER the measured close (a resize during the tail) is logged after the summary,
+                # so its counters never reach the summary's prep_* fields; any such drop (or an unreadable count) after the begin record refuses the credit.
+                # R5-RESIDUE-1 adversary A1 (on 4de735e6): EVERY invalidation after the begin record counts, whatever its dropped_* fields say: a task the
+                # worker was already computing is not in dropped_pending/dropped_results, and its stale result is dropped later (and the target reissued)
+                $tailDrops++
+            }
+            elseif ($begin.Count -gt 0 -and $burstEnd.Count -gt 0 -and [regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=playback_prep\.invalidate_generation(\s|$)'), $script:DvCi)) {
+                # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f): an invalidation AFTER burst_end is harmless only to a capture the burst itself took
+                # before it; it is counted apart, and Get-DvTailInFlightCredit refuses it for any other qualifying capture
+                $postBurstDrops++
+            }
+            elseif ([regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=playback_prep\.invalidate_generation(\s|$)'), $script:DvCi)) { }   # before the begin record: not tail evidence
+            elseif ([regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_capture(\s|$)'), $script:DvCi)) { }   # r12 (Grok CoS G4): the app's own summary record (MainWindow.cpp logInteractionEvent "gui_smoke.visual_capture"): not tail evidence, and its free-text error="..." may name any event, so the catch-all below must not read it
+            elseif ([regex]::IsMatch([string]$line, ($script:DvRecordStart + 'interaction_trace\W*event\W*(gui_smoke\.visual_capture\.|playback_prep\.invalidate_generation)'), $script:DvCi)) {
+                # r13 (sol r12 B1 on a6729789; opus r12 H1): anchored on the record start and the event slot (logInteractionEvent writes `interaction_trace
+                # event=<name>` first, MainWindow.cpp), so event-shaped text in a quoted value, a metadata path or an unquoted field of another record never
+                # matches. r13 adversary A2 (sol pass 17 on 48616ea5): ANY run of non-word characters may sit round `event` in the slot (none, a space, `:`,
+                # `==`, quotes, or the U+001A mask a fully quoted "event=<name>" token carries), so no separator spelling skips the record
+                # r12 fix 1 (sol pass 16 A1 on dea8d70c): a fully quoted "event=<name>" token has its `=` masked (DvQuotedEqualsMask, U+001A) inside the quotes, so the
+                # event-position form accepts the mask for the `=` and a quote before the `=`
+                # r11 adversary A2 (sol on 6c0a9228): a record naming one of these events in any other form (a quoted event=, two spaces) was skipped
+                # silently, so a doubled or unreadable burst_end, begin, clip_changed or invalidation vanished; it now voids the whole tail binding
+                # r12 adversary A2 (sol on e8011af8): only in the EVENT position of an interaction_trace record: the r11 form matched the names anywhere in a line,
+                # so startup metadata carrying a legal path (run_metadata command_line ... gui_smoke.visual_capture.example) voided every real run's binding
+                $malformedTail = $true
+            }
+        }
+    }
+    $session = $null; $utc = $null
+    if ($malformedTail) { return [pscustomobject]@{ session = $null; tailBeginUtc = $null; clipChanged = $null; tailPrepDrops = $null; burstCaptures = $null; postBurstPrepDrops = $null } }
+    if ($begin.Count -eq 1 -and $begin[0].IndexOf($script:DvQuotedEqualsMask) -lt 0 -and -not $begin[0].EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
+        $read = ConvertFrom-DvRecordKeyValues -Record $begin[0]
+        if (@($read.conflicts).Count -eq 0) {
+            $s = [string]$read.fields['measured_session']; $u = [string]$read.fields['tail_begin_utc']
+            # r4 (sol A9 on 560c9642): tail_begin_utc must be the app's own UTC text (Qt::ISODateWithMs), never any non-empty token
+            if ($s -cmatch '^[0-9]+\z' -and (Test-DvTailUtcText $u)) { $session = $s; $utc = $u }
+        }
+    }
+    # r4 (sol A1 + A2 on 560c9642): exactly one readable burst_end record after the begin record, naming the same session, with every counter delta a
+    # decimal 0; otherwise the drops are unknown ($null), and the credit is refused. A delta adds to the traced invalidation count.
+    if ($null -eq $session -or $burstEnd.Count -ne 1 -or $burstEnd[0] -eq '' -or $burstEnd[0].IndexOf($script:DvQuotedEqualsMask) -ge 0 -or
+        $burstEnd[0].EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $tailDrops = $null }
+    else {
+        $endRead = ConvertFrom-DvRecordKeyValues -Record $burstEnd[0]
+        if (@($endRead.conflicts).Count -ne 0 -or -not [string]::Equals([string]$endRead.fields['measured_session'], $session, [StringComparison]::Ordinal)) { $tailDrops = $null }
+        else {
+            foreach ($k in 'generation_changes', 'stale_drops', 'generation_drops', 'replaced_before', 'replaced_after') {
+                $v = [string]$endRead.fields[$k]
+                if ($v -cnotmatch '^[0-9]{1,18}\z') { $tailDrops = $null; break }
+                $tailDrops += [int64]$v
+            }
+            # r10 (sol A2 on a95fca2f): how many captures the burst logged (a decimal; unreadable is unknown: no burst capture is credited, and the drops
+            # are unknown too)
+            $bc = [string]$endRead.fields['burst_captures']
+            if ($null -ne $tailDrops -and $bc -cmatch '^[0-9]{1,18}\z') { $burstCaptures = [int64]$bc } else { $tailDrops = $null }
+        }
+    }
+    if ($null -eq $tailDrops) { $burstCaptures = $null; $postBurstDrops = $null }
+    [pscustomobject]@{ session = $session; tailBeginUtc = $utc; clipChanged = $clipChanged; tailPrepDrops = $tailDrops; burstCaptures = $burstCaptures; postBurstPrepDrops = $postBurstDrops }
+}
+
 function Get-DvPlaybackEvidence {
     <#
     .SYNOPSIS
@@ -1392,11 +1568,15 @@ function Get-DvPlaybackEvidence {
     # r24 (r24 adversary pass 2 A1 sibling): a conform record that holds a masked `=` or lost its tail to the LOCATION_UNREADABLE sentinel supplies no
     # conform field (refused whole, like the summary record), so the conform proof reads it as absent and is not proven
     $conformReadable = ($null -ne $parsed.conformLine) -and ([string]$parsed.conformLine).IndexOf($script:DvQuotedEqualsMask) -lt 0 -and -not ([string]$parsed.conformLine).EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)
-    if ($conformReadable) { foreach ($m in [regex]::Matches([string]$parsed.conformLine, '(?<k>[A-Za-z0-9_]+)=(?<v>\S+)')) { $conformFields[$m.Groups['k'].Value] = $m.Groups['v'].Value } }
+    # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2): a key the conform line carries twice with different values (`repeats=1 repeats=0`,
+    # `last_frame=478 last_frame=479`, `backward=1 backward=0`) is left out, so every criterion that reads it is CouldNotCheck, never last-value-wins
+    $conformConflicts = @()
+    if ($conformReadable) { $conformRead = ConvertFrom-DvRecordKeyValues -Record ([string]$parsed.conformLine); $conformFields = $conformRead.fields; $conformConflicts = @($conformRead.conflicts) }
     $conformPlaybackField = ConvertTo-DvDouble $conformFields['playback_fps']
     $conformClipField = ConvertTo-DvDouble $conformFields['clip_fps']
     $wrappedField = ConvertTo-DvInt64 $f['wrapped']
-    $bound = (-not [string]::IsNullOrEmpty($LogSha256)) -and ($declaredSha.ToLowerInvariant() -ceq $LogSha256) -and ([string]::IsNullOrEmpty($manifestSha) -or $manifestSha.ToLowerInvariant() -ceq $LogSha256)
+    $visualBegin = Get-DvVisualCaptureBeginRecord -LogText $LogText
+    $bound =(-not [string]::IsNullOrEmpty($LogSha256)) -and ($declaredSha.ToLowerInvariant() -ceq $LogSha256) -and ([string]::IsNullOrEmpty($manifestSha) -or $manifestSha.ToLowerInvariant() -ceq $LogSha256)
     $pb = [ordered]@{
         oracle = 'source_advanced >= required_source_frames >= ceil(20 s x native fps), paced at native fps (or the proven conform playback fps), no fps override, no wrap, the app echoed the nonce the launcher generated; all re-derived from the run log'
         sourceAdvanced = (ConvertTo-DvInt64 $f['source_advanced'])
@@ -1428,10 +1608,38 @@ function Get-DvPlaybackEvidence {
         # r30 (Dot D2 on 71104385): how many times the painted frames stepped backward (a seek back; the conform line's backward). Get-DvCriteriaMetrics
         # judges no frozen tail across one: engine_target is the engine's high-water, not its final target. $null when the line does not carry it.
         conformBackward = (ConvertTo-DvInt64 $conformFields['backward'])
+        # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 (adversary A1 on b56cc731): how many painted frames repeated the frame painted before them (the
+        # conform line's repeats). max_jump counts forward steps only, so a frame painted twice reads max_jump=1. $null when the line does not carry it.
+        conformRepeats = (ConvertTo-DvInt64 $conformFields['repeats'])
+        # r2 adversary fix 2 (A1 on 7c84e75a): how many frames the measured session painted (the conform line's presented); Get-DvCriteriaMetrics checks
+        # the painted steps can cover source_advanced at the line's max_jump. $null when the line does not carry it.
+        conformPresented = (ConvertTo-DvInt64 $conformFields['presented'])
+        # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the measured session's playback_smoke.summary prep counters. A target still in flight at the measured close is
+        # credited from the post-close visual tail only when no prepared result was replaced or dropped for any reason but a presentation-generation change
+        # (Play's own start): prep_replaced_before / prep_replaced_after = 0 and prep_stale_drops = prep_generation_drops. $null when the summary lacks the key.
+        prepReplacedBefore = (ConvertTo-DvInt64 $f['prep_replaced_before'])
+        prepReplacedAfter = (ConvertTo-DvInt64 $f['prep_replaced_after'])
+        prepStaleDrops = (ConvertTo-DvInt64 $f['prep_stale_drops'])
+        prepGenerationDrops = (ConvertTo-DvInt64 $f['prep_generation_drops'])
+        # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r4 (adversary A9 on eabccd6c): the measured conform line's paint_wait_escapes (each a paint wait that expired
+        # with the frame unpainted); a tail credit is refused unless it reads 0. (A2): the hashed log's visual-capture begin record, the tail's run binding.
+        conformPaintWaitEscapes = (ConvertTo-DvInt64 $conformFields['paint_wait_escapes'])
+        visualCaptureBeginSession = $visualBegin.session
+        visualCaptureBeginUtc = $visualBegin.tailBeginUtc
+        visualCaptureClipChanged = $visualBegin.clipChanged
+        visualTailPrepDrops = $visualBegin.tailPrepDrops
+        # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f): burst_end's burst_captures and the invalidations logged after burst_end
+        visualBurstCaptures = $visualBegin.burstCaptures
+        visualPostBurstPrepDrops = $visualBegin.postBurstPrepDrops
+        # r2 (sol r1 B2): the keys the measured conform line / summary line carry more than once with different values (left out above, so absent);
+        # Get-DvCriteriaMetrics names them in its CouldNotCheck reasons and Get-DvPlaybackProblems refuses a summary that carries one.
+        conformConflictingFields = @($conformConflicts)
+        summaryConflictingFields = @($parsed.fieldConflicts)
         fpsOverride = (ConvertTo-DvInt64 $f['fps_override'])
         wrapped = $(if ($null -eq $wrappedField) { $null } else { $wrappedField -ne 0 })
         wrapCount = (ConvertTo-DvInt64 $f['wrap_count'])
-        expectedRunNonce = $(if ($null -ne (Get-DvProp $evidence 'runNonce')) { [string](Get-DvProp $evidence 'runNonce') } else { $null })
+        # R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A10 on 560c9642): the launcher writes runNonce as a JSON string; a number (or anything else) is no nonce, never cast
+        expectedRunNonce = $(if ((Get-DvProp $evidence 'runNonce') -is [string]) { [string](Get-DvProp $evidence 'runNonce') } else { $null })
         observedRunNonce = $(if ($f.ContainsKey('run_nonce')) { [string]$f['run_nonce'] } else { $null })
         manifestRunNonce = $(if ($null -ne (Get-DvProp $manifestLog 'runNonce')) { [string](Get-DvProp $manifestLog 'runNonce') } else { $null })
         logSha256 = $(if ([string]::IsNullOrEmpty($LogSha256)) { $null } else { $LogSha256 })
@@ -2739,7 +2947,10 @@ function Test-DvVisualTwinName {
     <#
     .SYNOPSIS
     M16-1457-VENUE-BASELINE-DRIFT-1 r6 (sol r5 B1, luna r5 B1): is this leg id or spec file name a VISUAL TWIN (its id carries the word `visual` between hyphens)? A twin is the
-    capture-on copy of a speed arm: its fps is observer-perturbed (the capture tail keeps playing unpaced past the measured window), so it is never a measured matrix speed cell.
+    capture-on copy of a speed arm, and the planner keeps it out of the measured matrix speed cells by this name. (UNPACED-VISUAL-MIDPLAY-CAPTURE-1, adversary r1 A2 and
+    pass 2 A3: the capture tail starts only after finishPlaybackSmokeTelemetry("visual-capture") has closed the measured session, and an unpaced Play does NOT keep playing
+    past the measured window: it holds its last required frame through the tail, so an unpaced twin's play captures are labelled with its end frame and its visual
+    verdict is NOT_A_MOTION_WITNESS unless an earlier one, CAPTURE_BLANK say, applies.)
     Judged on the RESOLVED spec's own identity (its legId and its file leaf), never on the spelling of the reference that reached it, and case-folded (Windows resolves
     `LEGS\X.JSON` to the file `legs/x.json`).
     #>
@@ -2826,7 +3037,34 @@ function Get-DvLegSetPlan {
         if ($specLegId -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$' -or -not [string]::Equals([IO.Path]::GetFileName($full), "$specLegId.json", [StringComparison]::OrdinalIgnoreCase)) {
             throw "DVE_LEGSET_INVALID '$ref' read as legId '$($spec.legId)': a committed leg spec is named <legId>.json, so a spec reached under another name (an alias, a hard link, a link swapped in) is refused"
         }
-        $specs.Add([pscustomobject]@{ path = $full; spec = $spec; sha256 = $specSha256 })
+        # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): the PLANNED leg type comes from THESE bytes (the ones the child is pinned to by
+        # specSha256), by the child's own rule (Invoke-VenueLeg.ps1 $isExport: legType exactly the string 'export'), so no caller re-reads the path to learn it
+        # adversary-b3d61554.json A7: a spec that declares legType more than once is ambiguous (ConvertFrom-Json keeps the LAST one, so a playback declaration ahead of an export one read
+        # as export and earned the export exemption). VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R3-MERGE-RESIDUE-1 r1 (adversary-55dcf49e.json A1): the planner no longer re-derives that by counting
+        # the literal text "legType": a JSON-escaped spelling of the name ("legType") is the same member to the parser and was invisible to the count, so the plan said export where the
+        # strict reader the chain, the baseline, the leg job and the batch judge by (Get-VenuePlannedLegType: one JSON walk, a repeated member anywhere in any spelling is 'unknown') said
+        # unknown. The planned type is now that ONE function's answer for these bytes; every consumer of plannedLegType (Invoke-VenueChain, Invoke-VenueLeg, Invoke-VenueBaseline's
+        # chain rows) takes it from this plan, so none can disagree with the strict reader.
+        if (-not (Get-Command -Name Get-VenuePlannedLegType -ErrorAction SilentlyContinue)) {
+            Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
+        }
+        $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText
+        # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A6, NARROWED): a spec the strict reader types 'unknown' (a repeated member in any spelling, not one JSON
+        # object, unreadable) is refused here, typed. It used to be planned with plannedLegType 'unknown' beside a cellId and downstream branches (preflight, dispatch) made by the
+        # last-wins object, so two readers disagreed about one leg: an ambiguous ProRes spec took the 'cpu-export-prores' cell and collided with an unambiguous one.
+        if ([string]::Equals($specPlannedLegType, 'unknown', [StringComparison]::Ordinal)) {
+            throw "DVE_LEGSET_INVALID leg '$($spec.legId)' has a legType the strict spec reader cannot judge (a member repeated in any spelling, or a spec that is not one JSON object); a spec whose legType is ambiguous is never planned"
+        }
+        # adversary-ac722a96.json A5: the strict reader types ["export"] or "ex<soft hyphen>port" as playback, while the loose casts downstream took them for export. A legType that is present must be ONE string of the schema's
+        # enum, compared ordinally (the rule Get-DvLegSpecShapeRefusal applies to a leg that runs), or the spec is refused here; and the cell is chosen from the strict planned type below, never from the raw member.
+        # adversary-d10f5241.json A3: PRESENCE, not a non-null value, is what the child tests (Get-DvLegSpecShapeRefusal: the legType PROPERTY exists), so "legType": null is refused here too
+        $legTypeProp = $spec.PSObject.Properties['legType']
+        $rawLegType = $null
+        if ($null -ne $legTypeProp) { $rawLegType = $legTypeProp.Value }   # (a plain assignment: a $(if ...) would unroll a one-element array into its member)
+        if ($null -ne $legTypeProp -and -not ($rawLegType -is [string] -and @($script:LegTypes | Where-Object { [string]::Equals([string]$_, $rawLegType, [StringComparison]::Ordinal) }).Count -eq 1)) {
+            throw "DVE_LEGSET_INVALID leg '$($spec.legId)' has a legType that is not one string of the schema's enum ($($script:LegTypes -join ', ')); a spec whose legType is an array, an object or a look-alike spelling is never planned"
+        }
+        $specs.Add([pscustomobject]@{ path = $full; spec = $spec; sha256 = $specSha256; plannedLegType = $specPlannedLegType })
     }
     $backends = [System.Collections.Generic.List[string]]::new()
     foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } }
@@ -2837,10 +3075,10 @@ function Get-DvLegSetPlan {
             if ($b -notin @($s.spec.backends)) { continue }
             $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
             # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
-            $cellId = $(if ([string](Get-DvProp $s.spec 'legType') -ceq 'export') { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
+            $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
             if ($seen.ContainsKey($cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $cellId" }
             $seen[$cellId] = $true
-            $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor })
+            $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType })
         }
     }
     $cellList = @($cells | Where-Object { [string]::IsNullOrEmpty($Backend) -or $_.backend -ceq $Backend })
@@ -2851,7 +3089,7 @@ function Get-DvLegSetPlan {
         $walk = $(if ($r % 2 -eq 1) { $cellList } else { @($cellList[($cellList.Count - 1)..0]) })
         foreach ($c in $walk) {
             $seq++
-            $plan.Add([pscustomobject]@{ seq = $seq; repeat = $r; cellId = $c.cellId; legId = $c.legId; specPath = $c.specPath; specSha256 = $c.specSha256; backend = $c.backend; displayMode = $c.displayMode; scaleFactor = $c.scaleFactor })
+            $plan.Add([pscustomobject]@{ seq = $seq; repeat = $r; cellId = $c.cellId; legId = $c.legId; specPath = $c.specPath; specSha256 = $c.specSha256; backend = $c.backend; displayMode = $c.displayMode; scaleFactor = $c.scaleFactor; plannedLegType = $c.plannedLegType })
         }
     }
     [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
@@ -3152,13 +3390,33 @@ function Get-DvMatrixRow {
     One planned leg's row of the matrix summary, from the receipt the leg wrote. Rates are read only when the outcome is a measurement (PASS or FAIL: every other outcome is no signal,
     its row carries the outcome and no numbers) AND the hashed run log still hashes to receipt.evidence.logSha256 (a swapped log is no measurement: rates stay absent and `note` says so).
     #>
-    param([Parameter(Mandatory)]$PlanEntry, $Receipt)
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r3 (sol r2 B1): -HostLoad is the leg's host-load standing (VenueChain.psm1 Get-VenueLegHostLoad, read by the caller from the leg's
+    # hash-bound smoke result). The row carries hostLoadState and hostLoadProvisional; no standing reads 'unknown' / provisional, and a provisional row is never
+    # a measurement (Test-DvMatrixRowMeasured), whatever its outcome and rates.
+    param([Parameter(Mandatory)]$PlanEntry, $Receipt, $HostLoad = $null)
     $row = [ordered]@{
         seq = $PlanEntry.seq; repeat = $PlanEntry.repeat; cellId = $PlanEntry.cellId; backend = $PlanEntry.backend
         requestedDisplay = $PlanEntry.displayMode; observedDisplay = 'UNKNOWN'; requestedScale = $PlanEntry.scaleFactor; effectiveScale = 'UNKNOWN'
         windowSize = $null; previewSize = $null; outcome = 'NO_RECEIPT'; receiptId = $null
         presentedFps = $null; timelineFpsAfterFirstPresent = $null; renderWorkMs = $null; dualIsoMs = $null; note = $null
+        hostLoadState = 'unknown'; hostLoadProvisional = $true; hostLoadCollected = $false
     }
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r1 (sol r6 B3): the standing's members are read without unrolling (Get-DvProp returns through the pipeline)
+    $hlState = $null; $hlProv = $null; $hlColl = $null
+    if ($null -ne $HostLoad -and $HostLoad -isnot [System.Collections.IList]) {
+        foreach ($hlName in 'state', 'provisional', 'collected') {
+            $hlVal = $null
+            if ($HostLoad -is [System.Collections.IDictionary]) { if ($HostLoad.Contains($hlName)) { $hlVal = $HostLoad[$hlName] } }
+            else { $hlP = $HostLoad.PSObject.Properties[$hlName]; if ($null -ne $hlP) { $hlVal = $hlP.Value } }
+            switch ($hlName) { 'state' { $hlState = $hlVal } 'provisional' { $hlProv = $hlVal } 'collected' { $hlColl = $hlVal } }
+        }
+    }
+    if ($hlState -is [string] -and [regex]::IsMatch($hlState, '\A[a-z][a-z_-]{0,31}\z')) { $row.hostLoadState = $hlState }
+    # r1 (sol r6 B3): the row keeps the standing's collected (only a real $true is collected), so collected=false is never dropped on the way to the count
+    $row.hostLoadCollected = ($hlColl -is [bool] -and $hlColl)
+    # r6 (sol r5 B3) + residue r1 (sol r6 B3): provisional unless the standing is clean by Test-DvHostLoadRowClean's rule (state exactly 'quiet', provisional
+    # a real $false AND collected a real $true): the rule Get-VenueReferenceHostLoadRefusal applies to the same standing
+    $row.hostLoadProvisional = -not ($hlProv -is [bool] -and -not $hlProv -and $hlState -is [string] -and [string]::Equals($hlState, 'quiet', [StringComparison]::Ordinal) -and $hlColl -is [bool] -and $hlColl)
     if ($null -eq $Receipt) { $row.note = 'the leg wrote no receipt'; return [pscustomobject]$row }
     $row.outcome = [string](Get-DvProp $Receipt 'outcome'); $row.receiptId = [string](Get-DvProp $Receipt 'receiptId')
     # r6 (sol r5 B1): a visual twin's rates are never read, whichever path its plan entry or receipt came through (the entry's leg id and the receipt's leg id both count)
@@ -3177,7 +3435,7 @@ function Get-DvMatrixRow {
     }
     $scale = Get-DvProp $Receipt 'scale'
     if ($null -ne $scale) { $row.effectiveScale = Get-DvProp $scale 'effectiveScale' }
-    if ($row.outcome -cnotin @('PASS', 'FAIL')) { $row.note = [string](Get-DvProp $Receipt 'outcomeDetail'); return [pscustomobject]$row }
+    if (-not (Test-DvOrdinalIn $row.outcome @('PASS', 'FAIL'))) { $row.note = [string](Get-DvProp $Receipt 'outcomeDetail'); return [pscustomobject]$row }
     $evidence = Get-DvProp $Receipt 'evidence'
     $dir = [string](Get-DvProp $evidence 'localEvidenceDir'); $claimed = [string](Get-DvProp $evidence 'logSha256')
     $logPath = $(if ($dir) { Join-Path $dir 'logs\smoke-run.log' } else { '' })
@@ -3195,8 +3453,54 @@ function Test-DvMatrixRowMeasured {
     M16-1457-VENUE-BASELINE-DRIFT-1 r7 (sol r6 INV-2): is this matrix row a MEASUREMENT? Only a PASS or FAIL row that carries a presented-fps value is (the reader leaves the rates null for a
     visual twin, a missing or swapped run log and every non-measurement outcome). The ONE predicate the table's `measured / ran` column and the summary header's `N measured` both use.
     #>
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r3 (sol r2 B1): and only a row whose hostLoadProvisional is the boolean false; a provisional, unknown or absent
+    # host-load standing is recorded in the row and never counted. (r6: a matrix row is a playback measurement, so an export leg's not-applicable is not counted.)
+    # r6 (sol r5 B3, opus r5 A4): the host-load half is Test-DvHostLoadRowClean (state exactly 'quiet' AND provisional a real $false): a row that says
+    # unknown, exceeded or no state beside provisional=false is never counted, whoever built it.
     param([Parameter(Mandatory)]$Row)
-    ($Row.outcome -cin @('PASS', 'FAIL')) -and ($null -ne $Row.presentedFps)
+    (Test-DvOrdinalIn $Row.outcome @('PASS', 'FAIL')) -and ($null -ne $Row.presentedFps) -and (Test-DvHostLoadRowClean -Row $Row)
+}
+
+function Test-DvHostLoadRowClean {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (sol r5 B3): the ONE strict host-load predicate for a recorded row (a matrix row, a baseline trend row): clean only when
+    hostLoadState is exactly the string 'quiet' (ordinal) AND hostLoadProvisional is a real [bool] $false. Anything else (unknown, exceeded, not-applicable,
+    missing, 'QUIET', provisional 0, 'false', [false] or absent) is not clean. Pure.
+    #>
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r1 (sol r6 B3): and hostLoadCollected a real [bool] $true (Get-DvMatrixRow and the baseline row carry it), so a
+    # row whose standing said collected=false is never measured and never in a median, the same refusal as VenueChain.psm1 Get-VenueReferenceHostLoadRefusal.
+    # Members are read without unrolling (a [false] is an array, never the boolean inside it).
+    param([AllowNull()]$Row)
+    if ($null -eq $Row -or $Row -is [System.Collections.IList]) { return $false }
+    $st = $null; $prov = $null; $coll = $null
+    foreach ($rn in 'hostLoadState', 'hostLoadProvisional', 'hostLoadCollected') {
+        $rv = $null
+        if ($Row -is [System.Collections.IDictionary]) { if ($Row.Contains($rn)) { $rv = $Row[$rn] } }
+        else { $rp = $Row.PSObject.Properties[$rn]; if ($null -ne $rp) { $rv = $rp.Value } }
+        switch ($rn) { 'hostLoadState' { $st = $rv } 'hostLoadProvisional' { $prov = $rv } 'hostLoadCollected' { $coll = $rv } }
+    }
+    # adversary-de8e3799.json A5: ordinal, never -ceq (culture-aware: 'qui<soft hyphen>et' -ceq 'quiet' is true)
+    ($st -is [string]) -and [string]::Equals($st, 'quiet', [StringComparison]::Ordinal) -and ($prov -is [bool]) -and (-not $prov) -and ($coll -is [bool]) -and $coll
+}
+
+function ConvertTo-DvMatrixHostLoadTable {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r3 (sol r2 B1): the per-leg host-load table under the matrix summary: every leg's hostLoad.state and provisional, and whether
+    it was counted as a measurement (Test-DvMatrixRowMeasured), so a provisional or unknown leg is visible in the report and never silently in the medians.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('| seq | repeat | cell | outcome | hostLoad.state | provisional | counted |')
+    $lines.Add('|---|---|---|---|---|---|---|')
+    foreach ($r in $Rows) {
+        $prov = Get-DvProp $r 'hostLoadProvisional'
+        $provText = $(if ($prov -is [bool]) { $(if ($prov) { 'true' } else { 'false' }) } else { 'unknown' })
+        $state = [string](Get-DvProp $r 'hostLoadState'); if (-not $state) { $state = 'unknown' }
+        $lines.Add("| $($r.seq) | $($r.repeat) | $($r.cellId) | $($r.outcome) | $state | $provText | $(if (Test-DvMatrixRowMeasured -Row $r) { 'yes' } else { 'no' }) |")
+    }
+    $lines.ToArray()
 }
 
 function Get-DvMatrixMeasuredCount {
@@ -3263,13 +3567,67 @@ $script:UmRunSchema = 'mlv-app/dual-venue-um-run/v1'
 # The receipt's playback block fields that must equal what is re-derived from the files (a stored valid / invalidReasons is not one).
 $script:PlaybackComparedFields = @('sourceAdvanced', 'requiredSourceFrames', 'nativeFps', 'paceFps', 'fpsOverride', 'wrapped', 'wrapCount',
     'expectedRunNonce', 'observedRunNonce', 'manifestRunNonce', 'logSha256', 'logShaBound', 'settingsIsolated', 'fixtureRehearsal', 'clipId')
+# EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 adversary fix 2 (A3 on 7c84e75a): the playback fields this card added must equal what the hashed run
+# log re-derives WHENEVER the stored block carries them (a stored conformRepeats=0 over a log that says repeats=1 is PLAYBACK_NOT_FROM_EVIDENCE). A receipt
+# written before a field existed does not carry it and is not re-judged for it. The older conform fields are not compared (OPEN in PR #910).
+$script:PlaybackComparedFieldsWhenStored = @('conformRepeats', 'conformPresented', 'conformConflictingFields', 'summaryConflictingFields',
+    'prepReplacedBefore', 'prepReplacedAfter', 'prepStaleDrops', 'prepGenerationDrops',   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the tail-credit inputs
+    'conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureBeginUtc', 'visualCaptureClipChanged', 'visualTailPrepDrops',   # r4 (adversary A2 on 2e941c3a): the r4 tail-credit inputs
+    'visualBurstCaptures', 'visualPostBurstPrepDrops')   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+# r4 adversary fix 2 (A5 on b6c53917): the r4 fields compare EXACTLY (an integer as Int64, never through a double; a string ordinally, so "3" plus a NUL is not "3")
+$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops')
+
+function Get-DvStoredPlaybackFieldProblems {
+    <#
+    .SYNOPSIS
+    The INVALID reasons of a receipt's stored playback block against the block re-derived from the hashed files (Test-DvReceiptValid runs this).
+    .DESCRIPTION
+    Every PlaybackComparedFields member must equal the re-derived one; every PlaybackComparedFieldsWhenStored member must equal it whenever the
+    stored block carries it. r4 (sol r3 finding 3, opus r3 STORED-PLAYBACK-FIELD-CASE-VARIANT-1): presence was a case-sensitive -ccontains while
+    Get-DvProp reads keys case-insensitively, so a stored "ConformRepeats": 999 read 999 and was never compared. A stored field is now found by any
+    casing (OrdinalIgnoreCase) and its value read by its own stored name, and a stored key that is a case variant of ANY compared field (both
+    lists) is refused outright (PLAYBACK_FIELD_CASE_VARIANT): the writer only ever writes the canonical names.
+    #>
+    param($Stored, $Derived)
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $storedNames = @($(if ($Stored -is [System.Collections.IDictionary]) { @(Get-DvDictionaryKeys $Stored) } else { @($Stored.PSObject.Properties.Name) }) | ForEach-Object { [string]$_ })
+    foreach ($f in @($script:PlaybackComparedFields) + @($script:PlaybackComparedFieldsWhenStored)) {
+        foreach ($n in $storedNames) {
+            if ([string]::Equals($n, $f, [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($n, $f, [StringComparison]::Ordinal)) {
+                $problems.Add("PLAYBACK_FIELD_CASE_VARIANT: playback.$n is a case variant of the compared field $f (the writer writes $f only)")
+            }
+        }
+    }
+    foreach ($f in $script:PlaybackComparedFields) {
+        if (-not (Test-DvJsonEquivalent (Get-DvProp $Stored $f) (Get-DvProp $Derived $f))) { $problems.Add("PLAYBACK_NOT_FROM_EVIDENCE: playback.$f is not what the hashed run log and result re-derive") }
+    }
+    foreach ($f in $script:PlaybackComparedFieldsWhenStored) {
+        foreach ($n in @($storedNames | Where-Object { [string]::Equals($_, $f, [StringComparison]::OrdinalIgnoreCase) })) {
+            if ($script:PlaybackComparedFieldsExact -ccontains $f -or $f -ceq 'visualCaptureBeginUtc') {
+                $storedValue = Get-DvProp $Stored $n; $derivedValue = Get-DvProp $Derived $f
+                # r4: a receipt read back with ConvertFrom-Json holds an ISO time as a DateTime, so the begin time is compared as one round-trip UTC text
+                if ($f -ceq 'visualCaptureBeginUtc') { $storedValue = ConvertTo-DvVisualUtcText $storedValue; $derivedValue = ConvertTo-DvVisualUtcText $derivedValue }
+                $isInt = { param($x) ($x -is [int]) -or ($x -is [long]) }
+                $exactSame = $(if ($null -eq $storedValue -or $null -eq $derivedValue) { $null -eq $storedValue -and $null -eq $derivedValue }
+                               elseif ((& $isInt $storedValue) -and (& $isInt $derivedValue)) { [int64]$storedValue -eq [int64]$derivedValue }
+                               elseif ($storedValue -is [string] -and $derivedValue -is [string]) { [string]::Equals($storedValue, $derivedValue, [StringComparison]::Ordinal) }
+                               else { $false })
+                if (-not $exactSame) { $problems.Add("PLAYBACK_NOT_FROM_EVIDENCE: playback.$f is not what the hashed run log and result re-derive") }
+                continue
+            }
+            if (-not (Test-DvJsonEquivalent (Get-DvProp $Stored $n) (Get-DvProp $Derived $f))) { $problems.Add("PLAYBACK_NOT_FROM_EVIDENCE: playback.$f is not what the hashed run log and result re-derive") }
+        }
+    }
+    # one string per problem on the pipeline (callers collect with @(...)); none when the stored block is sound
+    foreach ($p in $problems) { $p }
+}
 
 function Test-DvNumber($Value) {
     ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [int16] -or $Value -is [byte] -or $Value -is [uint32] -or $Value -is [uint64])
 }
 
 function Get-DvKeys($Object) {
-    if ($Object -is [System.Collections.IDictionary]) { return @($Object.Keys | ForEach-Object { [string]$_ }) }
+    if ($Object -is [System.Collections.IDictionary]) { return @(Get-DvDictionaryKeys $Object | ForEach-Object { [string]$_ }) }
     @($Object.PSObject.Properties | ForEach-Object { $_.Name })
 }
 
@@ -3598,7 +3956,10 @@ function Get-DvLegSpecShapeRefusal {
     # leg's -eq against the array was truthy and indexed the absent look before any receipt. An array, object, number, null, empty or other-case value is
     # refused here, for the leg and every batch preflight alike. An ABSENT legType stays a speed leg, as the runner has always read it.
     $legTypeProp = $Spec.PSObject.Properties['legType']
-    if ($null -ne $legTypeProp -and -not ($legTypeProp.Value -is [string] -and $legTypeProp.Value -cin $script:LegTypes)) {
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r1 (adversary-ac6205bd.json A8): ORDINAL membership. -cin is culture-aware and ignores a soft hyphen, so
+    # "ex<U+00AD>port" passed here and every later -ceq 'export' dispatched it as an export, while the ordinal planned-type reader (VenueChain.psm1
+    # Get-VenuePlannedLegType) read playback. Refusing it here makes the validator, the dispatch and the exemption agree.
+    if ($null -ne $legTypeProp -and -not ($legTypeProp.Value -is [string] -and @($script:LegTypes | Where-Object { [string]::Equals($_, [string]$legTypeProp.Value, [StringComparison]::Ordinal) }).Count -eq 1)) {
         return "legType must be one of $(($script:LegTypes | ForEach-Object { '"' + $_ + '"' }) -join ', ') (one JSON string; it is $(ConvertTo-Json -InputObject $legTypeProp.Value -Compress -Depth 3))"
     }
     $exportRefusal = Get-DvExportShapeRefusal -Spec $Spec -IsExportLeg ($null -ne $legTypeProp -and $legTypeProp.Value -ceq 'export')
@@ -3989,6 +4350,27 @@ function Get-DvVisualCaptureRequest {
     [pscustomobject]@{ applies = $applies; requested = $applies; optOutReason = $null }
 }
 
+function Test-DvTailUtcText($Value) {
+    # R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A9 on 560c9642): a readable UTC instant in ISO form ending in Z (the app's Qt::ISODateWithMs, or the 'o' round-trip
+    # ConvertTo-DvVisualUtcText writes), never a raw token ConvertTo-DvVisualUtcText handed back unparsed. Pure; never throws.
+    if ($Value -isnot [string] -or $Value -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?Z\z') { return $false }
+    $parsed = [datetime]::MinValue
+    return [datetime]::TryParseExact($Value, 'yyyy-MM-ddTHH:mm:ss.FFFFFFFZ', [Globalization.CultureInfo]::InvariantCulture,
+                                     [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)
+}
+
+function ConvertTo-DvOneLineText($Value) {
+    # UNPACED-VISUAL-MIDPLAY-CAPTURE-1 r2 (pass 4 A2, pass 5 A1) and R2-RESIDUE-1: the one rule for outside text printed inside a record line (the visual
+    # reason, Invoke-VenueLeg's DVE_DETAIL). Every control character (Cc: CR, LF, VT, FF, NEL, the C1 set, ...) and the Unicode line and paragraph separators
+    # (Zl U+2028, Zp U+2029) is written as \uXXXX, so nothing a detail quotes can split the line into a second record, for a CR/LF reader or for
+    # Python's splitlines. $null stays $null.
+    if ($null -eq $Value) { return $null }
+    # R3-KEY-RESIDUE-1 (fable r3 B1): by category (Cc/Zl/Zp) was not enough -- a printable character the leg's console code page best-fits to a CR or LF
+    # (cp437: U+25D9 -> 0x0A, U+266A -> 0x0D) still forged a second record. So everything outside printable ASCII is written as \uXXXX (UTF-16 unit by
+    # unit); the receipt keeps the raw text.
+    [regex]::Replace([string]$Value, '[^\x20-\x7E]', { param($m) '\u{0:X4}' -f [int][char]$m.Value })
+}
+
 function ConvertTo-DvVisualUtcText($Value) {
     # ConvertFrom-Json turns an ISO date string into a DateTime on some pwsh versions and leaves it a string on others: one round-trip UTC text either way.
     if ($null -eq $Value -or [string]::IsNullOrWhiteSpace([string]$Value)) { return $null }
@@ -4341,24 +4723,114 @@ function Get-DvVisualVerdict {
     else the absolute fallback band). Counted and surfaced like VISUAL_DIVERGENCE, never an exclusion, and judged after every other verdict: a picture that
     is equally wrong in both A/B arms (M16-1457: mean luma 6.9/255, 84% near-black) used to be a plain OK. The reason quotes the three numbers and the band
     limits they broke. Without -ExposureBand, or without the three medians, nothing is judged on exposure and every verdict is what it was.
+    UNPACED-VISUAL-MIDPLAY-CAPTURE-1: NOT_A_MOTION_WITNESS -- fewer than two distinct display frames across the judged play frames
+    (-AppDistinctDisplayFrames 0 or 1): their labels carry one display frame number (or none), so they cannot witness motion during playback,
+    whatever their pictures show (the number only: visual.json carries no clip token, so one number is not claimed to be one timeline position). Measured on an unpaced Play, which holds its last required frame through the capture tail (MainWindow.cpp
+    playbackHandling, pinnedUnpacedHoldReached), so every play capture carried display frame 479. Counted (the measured window closed before the tail,
+    so the speed numbers are untouched) and surfaced, never OK. Judged right after CAPTURE_BLANK, so it outranks the frozen verdicts (which need two or
+    more display frames, so they are disjoint from it), PARTIAL_FREEZE, CAPTURE_UNBOUND, VISUAL_DIVERGENCE, EXPOSURE_OUT_OF_RANGE and the known-identical
+    waiver (the app's own rule needs two display frames for known-identical). Generic on the display-frame fact, not on a leg flag: a paced leg stuck on
+    one frame is no motion witness either. -SoleDisplayFrame (optional) is that one frame's number and -LabelledPlayFrames (optional) how many judged frames
+    carry a valid frame number (1..PlayFrames when one number is declared; anything else is not known); the reason quotes both and speaks of the judged
+    frames only, never of the whole strip (r1 adversary A1).
     #>
     param([bool]$Requested, [bool]$Captured, [int]$PlayFrames, [int]$DistinctContentHashes, [int]$AppDistinctDisplayFrames, [int]$FlatPlayFrames,
           $PlayVsPausedMeanAbsDiff, [bool]$SamePosition, [double]$Threshold = $script:VisualDivergenceThreshold,
           [ValidateSet('known-differ', 'known-identical', 'unknown')][string]$SourceDifference = 'unknown', [int]$ViewportUnavailablePlayFrames = 0, $LabelBound = $null,
           $PausedLabelBound = $null, [int]$ObserverPaintedPlayFrames = 0, [int]$RepeatedPlayFrames = 0,
-          $ExposureMedianLuma = $null, $ExposureMedianNearBlackFraction = $null, $ExposureMedianClippedFraction = $null, $ExposureBand = $null, [string]$ExposureBandSource = '')
+          $ExposureMedianLuma = $null, $ExposureMedianNearBlackFraction = $null, $ExposureMedianClippedFraction = $null, $ExposureBand = $null, [string]$ExposureBandSource = '',
+          $SoleDisplayFrame = $null, $LabelledPlayFrames = $null)
     if (-not $Requested) { return [pscustomobject]@{ verdict = 'NOT_REQUESTED'; counted = $true; reason = 'the leg spec opts out of window captures' } }
-    if ($ViewportUnavailablePlayFrames -gt 0 -and $PlayFrames -lt 2) { return [pscustomobject]@{ verdict = 'VISUAL_ASSESSMENT_UNAVAILABLE'; counted = $true; reason = "$ViewportUnavailablePlayFrames play frame(s) have no usable viewport rectangle (visual.json), leaving $PlayFrames judged, so the picture cannot be told from the window's timecode and chrome: no visual assessment" } }
-    if ($ObserverPaintedPlayFrames -gt 0 -and $PlayFrames -lt 2) { return [pscustomobject]@{ verdict = 'VISUAL_ASSESSMENT_UNAVAILABLE'; counted = $true; reason = "$ObserverPaintedPlayFrames unforced play frame(s) were taken after a forced paint their predecessor did not see, or do not record how many forced paints preceded them (forced_paints_before), leaving $PlayFrames judged: a forced paint stays on screen when the display's own paint is stuck, so those pictures cannot tell a moving display from a frozen one: no visual assessment" } }
-    if (-not $Captured -or $PlayFrames -lt 2) { return [pscustomobject]@{ verdict = 'NOT_CAPTURED'; counted = $true; reason = "only $PlayFrames play frame(s) were captured" } }
+    # R3-KEY-RESIDUE-1: a negative judged-frame count cannot be true, so it is worded as unknown, never quoted (the verdicts below are unchanged)
+    $playText = $(if ($PlayFrames -ge 0) { "$PlayFrames" } else { 'an unknown number of' })
+    if ($ViewportUnavailablePlayFrames -gt 0 -and $PlayFrames -lt 2) { return [pscustomobject]@{ verdict = 'VISUAL_ASSESSMENT_UNAVAILABLE'; counted = $true; reason = "$ViewportUnavailablePlayFrames play frame(s) have no usable viewport rectangle (visual.json), leaving $playText judged, so the picture cannot be told from the window's timecode and chrome: no visual assessment" } }
+    if ($ObserverPaintedPlayFrames -gt 0 -and $PlayFrames -lt 2) { return [pscustomobject]@{ verdict = 'VISUAL_ASSESSMENT_UNAVAILABLE'; counted = $true; reason = "$ObserverPaintedPlayFrames unforced play frame(s) were taken after a forced paint their predecessor did not see, or do not record how many forced paints preceded them (forced_paints_before), leaving $playText judged: a forced paint stays on screen when the display's own paint is stuck, so those pictures cannot tell a moving display from a frozen one: no visual assessment" } }
+    if (-not $Captured -or $PlayFrames -lt 2) { return [pscustomobject]@{ verdict = 'NOT_CAPTURED'; counted = $true; reason = "only $playText play frame(s) were captured" } }
     if ($FlatPlayFrames -ge $PlayFrames) { return [pscustomobject]@{ verdict = 'CAPTURE_BLANK'; counted = $true; reason = 'every play frame''s viewport is flat: the capture shows no picture, so it judges nothing' } }
+    # UNPACED-VISUAL-MIDPLAY-CAPTURE-1: one display frame number (or none) across the judged play frames witnesses no motion, whatever the pictures show.
+    # r1 adversary A1: the reason says only what the JUDGED frames establish -- how many carry a frame number (-LabelledPlayFrames, when the caller
+    # counted them), the one number they carry -- and never describes the whole strip (unjudged tiles, forced ones say, may carry other labels).
+    # r1 adversary pass 2 A1: the claim is about the LABELS (display_frame), never about the pictures: a picture may be an older paint than its label.
+    # Pass 2 A2: -LabelledPlayFrames counts only as a whole number in 0..PlayFrames (Get-DvFrameNumber; never a throw); anything else is not known, and
+    # an unknown count never reads as "all".
+    # r2 (r1 adversary pass 3 A2): every branch speaks of the label NUMBER only, never of a timeline position: visual.json carries no clip token, so
+    # clip A frame 479 and clip B frame 479 are one number and two positions. r2 (pass 3 A3): a count that contradicts -AppDistinctDisplayFrames (no
+    # labelled frame while one display frame is declared) is not known either, so a caller-supplied tuple cannot make the reason say "0 of".
+    # R3-KEY-RESIDUE-1 (sol r3 blocker, opus VISUAL-GATE-DISTINCT-HASHES-RANGE-1): the CONTRACT is "omit": a count that cannot be true for the judged set
+    # (a distinct-picture count outside 1..PlayFrames, a distinct-display-frame count outside 0..PlayFrames, a repeat count over PlayFrames minus the distinct pictures) is never quoted
+    # as observed evidence. The verdict is whatever it was (production derives every count from the judged set, so none of these fires there); only the
+    # reason drops the number, in words that state no more than the verdict's own condition.
+    # R1C-REASON-RESIDUE-1 r2 (sol r1c pass A1-A3): -LabelledPlayFrames is how many judged frames carry a valid label, so a VALID ZERO is a statement (no judged
+    # frame carries one) and a distinct-label count over it, or a repeat count over (labelled - 1), cannot be true; $labelledCount is that count (0..PlayFrames) or $null
+    $labelledCount = Get-DvFrameNumber $LabelledPlayFrames
+    if ($null -ne $labelledCount -and $labelledCount -gt $PlayFrames) { $labelledCount = $null }
+    if ($AppDistinctDisplayFrames -lt 2) {
+        $sole = Get-DvFrameNumber $SoleDisplayFrame
+        $labelled = $(if ($null -ne $labelledCount -and $labelledCount -ge 1) { $labelledCount } else { $null })
+        $numberText = $(if ($null -ne $sole) { "display frame number $sole" } else { 'one display frame number' })
+        $pictureText = $(if ($DistinctContentHashes -ge 1 -and $DistinctContentHashes -le $PlayFrames) { " ($DistinctContentHashes distinct picture(s) among them)" } else { '' })
+        # pass 2 A2: "none carries a valid number" needs the rest of the tuple to agree: a sole frame number or a labelled count beside -AppDistinctDisplayFrames 0
+        # (also what an OMITTED -AppDistinctDisplayFrames binds to) contradicts it, so that reason abstains too
+        # R1C-REASON-RESIDUE-1 (sol r1c A2): the same for the rest of the tuple. A known source difference (either value: the app's rule needs a valid label on
+        # every judged frame and two distinct ones) and a repeat (a pair with two distinct valid labels) both need two distinct display frame numbers, so
+        # either beside fewer than two disagrees with the count, and the reason claims neither "none" nor "all one number" (Get-DvVisualSourceDifference, Read-DvVisualCaptures)
+        $needsTwoLabels = ($SourceDifference -ne 'unknown' -or $RepeatedPlayFrames -ge 1)   # -ne: the binder accepts any case of the enum (sol r1c A4 is open, not mine)
+        # sol r1c pass A1: an explicit labelled count of 0 beside one declared display frame disagrees too ("all valid labels are frame 479" over no valid label)
+        $contradicted = (($AppDistinctDisplayFrames -eq 0 -and ($null -ne $sole -or $null -ne $labelled)) -or ($AppDistinctDisplayFrames -ge 0 -and $needsTwoLabels) -or
+                         ($AppDistinctDisplayFrames -ge 1 -and $null -ne $labelledCount -and $labelledCount -eq 0))
+        $position = $(if ($AppDistinctDisplayFrames -lt 0) { "the $PlayFrames judged play frames do not establish two distinct display frame numbers" }
+                      elseif ($contradicted) { "the $PlayFrames judged play frames do not establish two distinct display frame numbers (the counts supplied disagree on how many carry a valid one)" }
+                      elseif ($AppDistinctDisplayFrames -eq 0) { "none of the $PlayFrames judged play frames carries a valid display frame number" }
+                      elseif ($null -eq $labelled) { "the valid display frame numbers among the $PlayFrames judged play frames are all ${numberText}: one display frame number across them at most" }
+                      elseif ($labelled -lt $PlayFrames) { "$labelled of the $PlayFrames judged play frames carry $numberText and the other $($PlayFrames - $labelled) carry no valid display frame number: one display frame number across them at most" }
+                      else { "all $PlayFrames judged play frames carry ${numberText}: one display frame number across them" })
+        return [pscustomobject]@{ verdict = 'NOT_A_MOTION_WITNESS'; counted = $true; reason = "${position}${pictureText}, so they cannot witness motion during playback (one known cause: an unpaced Play holds its last required frame through the capture tail)" }
+    }
+    # sol r1c pass A3: distinct labels cannot outnumber the labelled frames, so a count over a known labelled count is not quoted either (nor waived on)
+    $appCountFits = ($AppDistinctDisplayFrames -le $PlayFrames -and ($null -eq $labelledCount -or $AppDistinctDisplayFrames -le $labelledCount))
+    $appFramesText = $(if ($appCountFits) { "$AppDistinctDisplayFrames distinct frames" } else { 'a distinct-frame count that cannot be true for them and is not quoted' })
+    # sol r1c pass 2 A1: a known source difference (either value) needs a valid label on EVERY judged frame (the <2 branch above says the same), so beside a labelled
+    # count under PlayFrames the tuple disagrees and no reason claims a known source difference, a repeat or a cause on it
+    $sourceIncoherent = ($SourceDifference -ne 'unknown' -and $null -ne $labelledCount -and $labelledCount -lt $PlayFrames)
+    # R4-IMPOSSIBLE-REPEAT-RESIDUE-1 adversary pass 1 A1: a repeat count over what the judged frames can hold (N - D adjacent repeats over D pictures, N - 1 when D cannot
+    # be true, L - 1 over L labelled frames) is a tuple no judged set produces, so the whole-freeze reason and the known-identical waiver (which return before the
+    # repeat branch below) claim no source difference beside it either; the PARTIAL_FREEZE branch below keeps its own, stricter N - 2 bound for an out-of-range D
+    $repeatHold = $(if ($DistinctContentHashes -ge 1 -and $DistinctContentHashes -le $PlayFrames) { $PlayFrames - $DistinctContentHashes } else { $PlayFrames - 1 })
+    if ($null -ne $labelledCount) { $repeatHold = [Math]::Min($repeatHold, [Math]::Max(0, $labelledCount - 1)) }
+    # pass 2 A1: and a negative count is no count of repeats at all
+    $repeatOverHold = ($RepeatedPlayFrames -lt 0 -or $RepeatedPlayFrames -gt $repeatHold)
     if ($DistinctContentHashes -eq 1 -and $AppDistinctDisplayFrames -gt 1 -and $SourceDifference -ceq 'known-differ') {
-        return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY'; counted = $false; reason = "the $PlayFrames play frames show ONE picture while the app presented $AppDistinctDisplayFrames distinct frames across them and the source frames are known to differ" }
+        # R4-IMPOSSIBLE-REPEAT-RESIDUE-1 (key3 r4 H1): and a source claim beside an app count this same reason calls impossible is not quoted either
+        $differText = $(if ($sourceIncoherent) { "the source difference supplied disagrees with the $labelledCount labelled of the $PlayFrames judged frames and is not quoted" }
+                        elseif (-not $appCountFits) { 'the source difference supplied beside it is not quoted' }
+                        elseif ($repeatOverHold) { 'the source difference supplied beside a repeat count they cannot hold is not quoted' }
+                        else { 'the source frames are known to differ' })
+        return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY'; counted = $false; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them and $differText" }
     }
     if ($DistinctContentHashes -eq 1 -and $AppDistinctDisplayFrames -gt 1 -and $SourceDifference -ceq 'unknown') {
-        return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY_SUSPECTED'; counted = $true; reason = "the $PlayFrames play frames show ONE picture while the app presented $AppDistinctDisplayFrames distinct frames across them, but nothing records whether the source frames differ (a static clip shows one picture legitimately): suspected, not excluded" }
+        return [pscustomobject]@{ verdict = 'FROZEN_DISPLAY_SUSPECTED'; counted = $true; reason = "the $PlayFrames play frames show ONE picture while the app presented $appFramesText across them, but nothing records whether the source frames differ (a static clip shows one picture legitimately): suspected, not excluded" }
     }
     if ($RepeatedPlayFrames -ge 2 -and $SourceDifference -ceq 'known-differ') {
+        # a repeat is a judged frame equal to the one before it: N frames over D distinct pictures hold at most N - D of them (N - 1 when D itself cannot be true)
+        # (sol r1 pass A1: 4 repeats over 6 frames and 3 pictures, or 6 repeats over 6 frames, were quoted although no judged set holds them)
+        # R4-IMPOSSIBLE-REPEAT-RESIDUE-1 (sol r4 B1 = key3 r4 B1): this branch is reached only with a known source difference, two or more app frames and a picture
+        # count other than 1 (a 1 is FROZEN_DISPLAY above), so a real judged set holds at least two pictures and at most N - 2 repeats: that is the bound when the
+        # picture count itself cannot be true (N - 1 let 5 repeats over 6 frames and 0 pictures read as observed)
+        $repeatMax = $(if ($DistinctContentHashes -ge 1 -and $DistinctContentHashes -le $PlayFrames) { $PlayFrames - $DistinctContentHashes } else { $PlayFrames - 2 })
+        # sol r1c pass A2: a repeat needs two adjacent labelled frames (the label advanced), so L labelled frames hold at most L - 1 of them
+        if ($null -ne $labelledCount) { $repeatMax = [Math]::Min($repeatMax, [Math]::Max(0, $labelledCount - 1)) }
+        # pass 2 A1: when the supplied count is over that bound, "two or more of them repeat" is the same impossible claim in words (N = D = 2 holds no repeat at
+        # all), so the reason says the count cannot be true and speaks of what was SUPPLIED, never of what the judged frames show
+        # R1C-REASON-RESIDUE-1 (sol r1c A1): and an impossible count supports neither an observed repeat ("as supplied, they repeat") nor the freeze
+        # diagnosis ("the display's own paint stopped landing"): the verdict is what it was, the reason names the impossible input and claims nothing
+        if ($sourceIncoherent -and $RepeatedPlayFrames -le $repeatMax) {
+            return [pscustomobject]@{ verdict = 'PARTIAL_FREEZE'; counted = $true; reason = "the repeat count and source difference supplied for the $PlayFrames judged play frames disagree with the $labelledCount labelled of them and are not quoted: they establish no repeat, no source difference and no cause (the verdict follows the counts supplied, not an observation)" }
+        }
+        # ... and a repeat count beside an app distinct-frame count that cannot be true for the judged frames (over PlayFrames, or over the labelled count) is a
+        # tuple no judged set produces: the repeat is not observed there either, so the same withheld wording
+        if ($RepeatedPlayFrames -gt $repeatMax -or -not $appCountFits) {
+            return [pscustomobject]@{ verdict = 'PARTIAL_FREEZE'; counted = $true; reason = "the repeat count supplied for the $PlayFrames judged play frames cannot be true for them and is not quoted: it establishes no repeat and no cause, so the judged frames are not described as repeating (the verdict follows the count supplied, not an observation)" }
+        }
         return [pscustomobject]@{ verdict = 'PARTIAL_FREEZE'; counted = $true; reason = "$RepeatedPlayFrames of the $PlayFrames judged play frames repeat the picture before them while the app's label advanced and the source frames are known to differ: the display's own paint stopped landing for part of the tail" }
     }
     if (($null -ne $LabelBound -or $null -ne $PausedLabelBound) -and -not ($LabelBound -eq $true -and $PausedLabelBound -eq $true)) {
@@ -4370,7 +4842,7 @@ function Get-DvVisualVerdict {
         return [pscustomobject]@{ verdict = 'VISUAL_DIVERGENCE'; counted = $true; reason = "the playback-path frame is $PlayVsPausedMeanAbsDiff (per-channel mean absolute difference, 0..255) from its paused full-quality re-render; the threshold is $Threshold" }
     }
     # one picture over source frames the app itself records as identical: the frozen check was waived on its word, so the receipt says so
-    $waivedReason = $(if ($DistinctContentHashes -eq 1 -and $AppDistinctDisplayFrames -gt 1 -and $SourceDifference -ceq 'known-identical') { 'one picture; the app records the source frames as identical: a static clip' } else { $null })
+    $waivedReason = $(if ($appCountFits -and -not $sourceIncoherent -and -not $repeatOverHold -and $DistinctContentHashes -eq 1 -and $AppDistinctDisplayFrames -gt 1 -and $SourceDifference -ceq 'known-identical') { 'one picture; the app records the source frames as identical: a static clip' } else { $null })
     # VISUAL-GATE-EXPOSURE-FLOOR-1: last, so every other verdict keeps its precedence; counted, a flag and never an exclusion
     if ($null -ne $ExposureBand -and $null -ne $ExposureMedianLuma -and $null -ne $ExposureMedianNearBlackFraction -and $null -ne $ExposureMedianClippedFraction) {
         # compared UNROUNDED; the reason rounds to 6 places for display (a median 0.000434 against a cap of 0.00042 is over, and reads as 0.000434)
@@ -4531,6 +5003,7 @@ function Read-DvVisualCaptures {
         frozenJudgedOn = 'play'; forcedPlayDistinctContentHashes = $null
         observerPaintedPlayFrames = $null; stopUnboundObserverClean = $null; repeatedPlayFrames = $null; repeatedPlayFramesSourceDiffer = $null; repeatedPlayFramesNote = $null
         tailBeginUtc = $null; tailEndUtc = $null; presentMonWindowEndUtc = $null
+        appVisualJsonSha256 = $null   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1 (adversary A2 on cbf6cdba): the digest of the copied app-visual.json the in-flight tail credit reads
         exposureFrames = 0; exposureMedianLuma = $null; exposureMedianNearBlackFraction = $null; exposureMedianClippedFraction = $null
         exposureBand = $null; exposureBandSource = $null; exposureBandNote = $null
         stripPath = $null; stripSha256 = $null; stripCopyPath = $null
@@ -4545,8 +5018,12 @@ function Read-DvVisualCaptures {
     $reasonBeforeStrip = $null   # the step reason standing when the strip failed (a NOT_CAPTURED leg keeps it between the capture count and the strip failure)
     $exposureNote = $null    # set when the exposure band file could not be used (missing / malformed): reported beside the verdict, never silently OK
     # the exposure inputs of the verdict, read from the block when the verdict is taken (all $null until the judged frames are measured)
+    # UNPACED-VISUAL-MIDPLAY-CAPTURE-1: the one display frame every judged play frame carries, when they carry exactly one ($null otherwise); quoted by NOT_A_MOTION_WITNESS
+    $soleDisplayFrame = $null
+    $labelledPlayFrames = $null   # r1 adversary A1: how many judged play frames carry a valid display frame number (quoted beside it)
     $exposureArgs = { @{ ExposureMedianLuma = $block.exposureMedianLuma; ExposureMedianNearBlackFraction = $block.exposureMedianNearBlackFraction
-                         ExposureMedianClippedFraction = $block.exposureMedianClippedFraction; ExposureBand = $block.exposureBand; ExposureBandSource = [string]$block.exposureBandSource } }
+                         ExposureMedianClippedFraction = $block.exposureMedianClippedFraction; ExposureBand = $block.exposureBand; ExposureBandSource = [string]$block.exposureBandSource
+                         SoleDisplayFrame = $soleDisplayFrame; LabelledPlayFrames = $labelledPlayFrames } }
     $finish = {
         $exArgs = & $exposureArgs
         $v = Get-DvVisualVerdict -Requested $Requested -Captured ([bool]$block.captured) -PlayFrames ([int]$block.playFrames) -DistinctContentHashes ([int]$block.distinctContentHashes) `
@@ -4557,13 +5034,20 @@ function Read-DvVisualCaptures {
         # (the verdict reason comes first, then the notes that some saved play frames were not judged, then the masking and repeat notes, then the strip failure;
         # a PARTIAL_FREEZE reason already says what the repeat note says, so the note stays in repeatedPlayFramesNote only)
         # PLAYBACK-SOURCE-FRAME-IDENTITY-1: the source-difference cross-check note follows the not-judged note.
-        $notes = (@($notJudgedNote, $crossCheckNote, $observerNote, $maskNote, $(if ($v.verdict -cne 'PARTIAL_FREEZE') { $repeatNote }), $exposureNote, $stripNote) | Where-Object { $_ }) -join '; '
+        # UNPACED-VISUAL-MIDPLAY-CAPTURE-1 r2 (r1 adversary pass 3 A1): a NOT_A_MOTION_WITNESS reason never carries the masking or repeat note: over one
+        # held display frame the hold, not a force-paint, explains the one unforced picture (the forced set was taken half a tail earlier)
+        $noMotion = ($v.verdict -ceq 'NOT_A_MOTION_WITNESS')
+        $notes = (@($notJudgedNote, $crossCheckNote, $observerNote, $(if (-not $noMotion) { $maskNote }), $(if ($v.verdict -cne 'PARTIAL_FREEZE' -and -not $noMotion) { $repeatNote }), $exposureNote, $stripNote) | Where-Object { $_ }) -join '; '
         # a NOT_CAPTURED leg whose strip also failed keeps both: the capture count, any step reason from before the strip, then the strip failure
         if ($v.verdict -ceq 'NOT_CAPTURED' -and $stripNote) { $block.reason = (@($v.reason, $reasonBeforeStrip, $stripNote) | Where-Object { $_ }) -join '; ' }
         elseif ($null -ne $v.reason -and -not ($v.verdict -ceq 'NOT_CAPTURED' -and $null -ne $block.reason)) { $block.reason = $(if ($notes) { "$($v.reason); $notes" } else { $v.reason }) }
         elseif ($null -eq $v.reason -and $crossCheckNote -and (-not $block.reason -or $block.reason -ceq $notJudgedNote)) { $block.reason = (@($notJudgedNote, $crossCheckNote) | Where-Object { $_ }) -join '; ' }   # no gate reason: the cross-check note stands beside the not-judged note
         # an unusable exposure band file is always said in the reason, beside whatever note or verdict reason is already there (the first-wins rule above would drop it)
         if ($exposureNote -and -not ([string]$block.reason).Contains($exposureNote)) { $block.reason = (@($block.reason, $exposureNote) | Where-Object { $_ }) -join '; ' }
+        # r2 pass 4 A2: the reason is one line. A note may quote outside text (an exposure band key, say) and Invoke-VenueLeg prints the reason inside its
+        # DVE_DETAIL line, so a control character (a line break above all) is written as \uXXXX: no note can forge a second record line.
+        # (r2 pass 5 A1: and the Unicode line and paragraph separators U+2028 / U+2029, which split a line for Python's splitlines too)
+        if ($null -ne $block.reason) { $block.reason = ConvertTo-DvOneLineText $block.reason }
         $block.verdict = $v.verdict; $block.counted = $v.counted
         $block
     }
@@ -4574,20 +5058,35 @@ function Read-DvVisualCaptures {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $requestPath = Join-Path $share 'visual-capture-request.json'
     if (Test-Path -LiteralPath $requestPath -PathType Leaf) {
-        Copy-Item -LiteralPath $requestPath -Destination (Join-Path $dir 'request.json') -Force
+        # R6-BURST-CUTOFF-RESIDUE-1 r6 (sol A2 sibling): the copy is inside the guard, so a locked request record is a typed reason, never a throw
         try {
+            try { Copy-Item -LiteralPath $requestPath -Destination (Join-Path $dir 'request.json') -Force -ErrorAction Stop }
+            catch { throw [IO.IOException]::new('VISUAL_EVIDENCE_UNREADABLE') }
             $request = [IO.File]::ReadAllText((Join-Path $dir 'request.json')) | ConvertFrom-Json -ErrorAction Stop
             $block.forwarded = [bool](Get-DvProp $request 'forwarded'); $block.probe = [string](Get-DvProp $request 'probe'); $block.probeReason = Get-DvProp $request 'reason'
             $block.presentMonWindowEndUtc = ConvertTo-DvVisualUtcText (Get-DvProp $request 'presentMonWindowEndUtc')
-        } catch { $block.reason = 'the job''s visual-capture request record is not valid JSON' }
+        } catch { $block.reason = $(if ($_.Exception.Message -ceq 'VISUAL_EVIDENCE_UNREADABLE') { 'VISUAL_EVIDENCE_UNREADABLE: the job''s visual-capture request record could not be copied' } else { 'the job''s visual-capture request record is not valid JSON' }) }
     }
     $appJsonShare = Join-Path $share 'visual.json'
     if (-not (Test-Path -LiteralPath $appJsonShare -PathType Leaf)) {
         if (-not $block.reason) { $block.reason = $(if ($block.forwarded -eq $false) { "the capture was not forwarded to the app (probe $($block.probe): $($block.probeReason))" } else { 'the app wrote no visual.json' }) }
         return (& $finish)
     }
-    Copy-Item -LiteralPath $appJsonShare -Destination (Join-Path $dir 'app-visual.json') -Force
-    try { $app = [IO.File]::ReadAllText((Join-Path $dir 'app-visual.json')) | ConvertFrom-Json -ErrorAction Stop } catch { $block.reason = 'the app''s visual.json is not valid JSON'; return (& $finish) }
+    # R6-BURST-CUTOFF-RESIDUE-1 r6 (sol A2 sibling): the copy is guarded like the read below (typed reason, no digest, never RUNNER_ERROR)
+    try { Copy-Item -LiteralPath $appJsonShare -Destination (Join-Path $dir 'app-visual.json') -Force -ErrorAction Stop }
+    catch { $block.reason = "VISUAL_EVIDENCE_UNREADABLE: the job's visual.json could not be copied ($($_.Exception.GetType().Name))"; return (& $finish) }
+    # r2 (sol r1 finding 6, sibling): ONE read; the stored digest and this parse are of the same bytes (a file swapped between a hash read and a parse read
+    # bound one file's digest to another's content). The parse here stays ConvertFrom-Json (the capture verdict's contract); the tail credit re-reads strictly.
+    # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r4 (adversary A7 on eabccd6c): the read is guarded. A copy held with FileShare.None (or one that vanished) is a
+    # typed VISUAL_EVIDENCE_UNREADABLE capture reason with no digest (so no tail credit), never the runner's generic RUNNER_ERROR.
+    try { $appBytes = [IO.File]::ReadAllBytes((Join-Path $dir 'app-visual.json')) }
+    catch { $block.reason = "VISUAL_EVIDENCE_UNREADABLE: the copied app-visual.json could not be read ($($_.Exception.GetType().Name))"; return (& $finish) }
+    $block.appVisualJsonSha256 = Get-DvSha256OfBytes $appBytes
+    try {
+        $appReader = [IO.StreamReader]::new([IO.MemoryStream]::new($appBytes), [Text.UTF8Encoding]::new($false), $true)
+        try { $appText = $appReader.ReadToEnd() } finally { $appReader.Dispose() }
+        $app = $appText | ConvertFrom-Json -ErrorAction Stop
+    } catch { $block.reason = 'the app''s visual.json is not valid JSON'; return (& $finish) }
     $block.method = [string](Get-DvProp $app 'method'); $block.appError = [string](Get-DvProp $app 'error')
     # Whether the source frames differ: only the app's own records say so -- never a guess. Its top-level source_difference (differ | identical, exactly that
     # case: `identical` waives the gate, so `IDENTICAL` is not the app's word; anything else, or nothing, is unknown) covers EVERY play capture, a usable
@@ -4602,8 +5101,21 @@ function Read-DvVisualCaptures {
     foreach ($f in @($appFrames)) {
         if ($null -eq $f) { continue }
         $kind = [string](Get-DvProp $f 'kind'); $index = [int](Get-DvProp $f 'index'); $file = [string](Get-DvProp $f 'file')
-        if ($kind -cnotin @('play', 'play_unbound', 'stop_unbound', 'stop', 'paused_unbound', 'paused') -or $file -cnotmatch '^(play-\d+|play-unbound-\d+|stop-unbound|stop|paused-unbound|paused)\.png$') { continue }
-        $isPlayKind = $kind -cin @('play', 'play_unbound')
+        # R4-RESIDUE-1: play_first_unbound (the unforced burst before the first forced paint) is collected and hashed like the play kinds; the frozen check
+        # below judges play_unbound (or play) only, so these rows never enter it
+        # r4 pass 3 (sol A2 on a02d8246): the base's culture compare on the kind is kept on purpose. An ordinal one dropped every row spelled
+        # `play_un<soft hyphen>bound`, and the freeze gate fell back to the forced rows. Such a row stays collected, and the ordinal own-name check below refuses its pixels.
+        if ($kind -cnotin @('play', 'play_unbound', 'play_first_unbound', 'stop_unbound', 'stop', 'paused_unbound', 'paused') -or
+            $file -cnotmatch '^(play-\d+|play-unbound-\d+|play-first-unbound-\d+|stop-unbound|stop|paused-unbound|paused)\.png$') { continue }
+        # (r4 pass 2, sol A2 on b3713c24: the base's `$` is kept on purpose. It admits a final LF, so such a row stays collected, and the own-name
+        # check below refuses its pixels. `\z` dropped every such unforced row, and the freeze gate fell back to the forced ones.)
+        $isPlayKind = $kind -cin @('play', 'play_unbound', 'play_first_unbound')
+        # R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A5 on 560c9642): kind and file were checked independently, so a play_unbound row naming play-first-unbound-0.png
+        # copied burst pixels under a late-play name into the frozen check. The row is still collected (skipping it would let the freeze gate fall back to
+        # the forced rows: r4 fix 2, A2 on b6c53917), but its PNG is read only when the file is the kind's own name (MainWindow.cpp `<kind-stem>-<index>.png`
+        # for a play kind, `<kind-stem>.png` otherwise); another kind's file supplies no pixels, so the row reads as not captured
+        $kindFile = $(if ($isPlayKind) { "$($kind.Replace('_', '-'))-$index.png" } else { "$($kind.Replace('_', '-')).png" })
+        $fileIsKinds = [string]::Equals($file, $kindFile, [StringComparison]::Ordinal)
         $legName = $(if ($isPlayKind) { "$LegId-$($kind.Replace('_', '-'))-$index.png" } else { "$LegId-$($kind.Replace('_', '-')).png" })
         $entry = [ordered]@{ kind = $kind; index = $index; file = $legName; sha256 = $null; contentHash = $null; viewportMean = $null; viewportStd = $null; viewportAvailable = $true
                              exposureLumaMean = $null; exposureNearBlackFraction = $null; exposureClippedFraction = $null; exposureLetterboxRowsDropped = $null
@@ -4613,11 +5125,15 @@ function Read-DvVisualCaptures {
                              labelBound = Get-DvProp $f 'label_bound'; labelBoundBasis = Get-DvProp $f 'label_bound_basis'; forcedPaintsBefore = Get-DvProp $f 'forced_paints_before'
                              sourceId = Get-DvProp $f 'source_id' }
         $src = Join-Path $share $file
-        if ($entry.saved -and (Test-Path -LiteralPath $src -PathType Leaf)) {
+        if (-not $fileIsKinds) { $entry.appReason = "the $kind capture $index names file=$file, not its own $kindFile, so its picture is not read" }
+        elseif ($entry.saved -and (Test-Path -LiteralPath $src -PathType Leaf)) {
             $local = Join-Path $dir $legName
-            Copy-Item -LiteralPath $src -Destination $local -Force
-            $entry.sha256 = Get-DvSha256OfFile $local
-            try {
+            # R6-BURST-CUTOFF-RESIDUE-1 r6 (sol A2 on 9df7d35f): the copy and its hash are guarded like the decode below. A published PNG held with FileShare.None
+            # (or gone) is this capture's typed reason with no sha256, never a throw that loses the whole visual block (RUNNER_ERROR) before the frozen check
+            $copied = $false
+            try { Copy-Item -LiteralPath $src -Destination $local -Force -ErrorAction Stop; $entry.sha256 = Get-DvSha256OfFile $local; $copied = $true }
+            catch { $entry.sha256 = $null; $entry.appReason = "VISUAL_EVIDENCE_UNREADABLE: the runner could not copy or hash the $kind capture $index ($($_.Exception.GetType().Name))" }
+            if ($copied) { try {
                 $hashPx = Get-DvVisualViewportPixels -Path $local -Viewport $entry.viewport -Width $script:VisualHashSize[0] -Height $script:VisualHashSize[1] -RequireViewport
                 if ($null -eq $hashPx) { $entry.viewportAvailable = $false }   # no usable viewport rectangle: the whole window is never hashed in its place
                 else {
@@ -4630,7 +5146,7 @@ function Read-DvVisualCaptures {
                     }
                     if (-not $isPlayKind) { $pixels[$kind] = (Get-DvVisualViewportPixels -Path $local -Viewport $entry.viewport -Width $script:VisualDiffSize[0] -Height $script:VisualDiffSize[1] -RequireViewport).rgb }
                 }
-            } catch { $entry.appReason = "the runner could not read the image: $($_.Exception.GetType().Name)" }
+            } catch { $entry.appReason = "the runner could not read the image: $($_.Exception.GetType().Name)" } }
         }
         if ($kind -ceq 'paused') {
             $block.pausedSettled = Get-DvProp $f 'settled'; $block.pausedFrame = Get-DvProp $f 'settled_frame'
@@ -4697,7 +5213,11 @@ function Read-DvVisualCaptures {
     }
     $block.distinctContentHashes = @($play | ForEach-Object { $_.contentHash } | Sort-Object -Unique).Count
     # r5 (sol r3 key class sweep): the same display frames reach here; a value that is not a frame number (Get-DvFrameNumber) is not counted, never a throw
-    $block.appDistinctDisplayFrames = @($play | ForEach-Object { Get-DvFrameNumber $_.displayFrame } | Where-Object { $null -ne $_ } | Sort-Object -Unique).Count
+    $labelledNumbers = @($play | ForEach-Object { Get-DvFrameNumber $_.displayFrame } | Where-Object { $null -ne $_ })
+    $labelledPlayFrames = $labelledNumbers.Count
+    $judgedDisplayFrames = @($labelledNumbers | Sort-Object -Unique)
+    $block.appDistinctDisplayFrames = $judgedDisplayFrames.Count
+    if ($judgedDisplayFrames.Count -eq 1) { $soleDisplayFrame = $judgedDisplayFrames[0] }
     $block.flatPlayFrames = @($play | Where-Object { $null -ne $_.viewportStd -and [double]$_.viewportStd -lt $script:VisualFlatViewportStd }).Count
     # VISUAL-GATE-EXPOSURE-FLOOR-1: the leg's exposure is the MEDIAN over the judged play frames (the same population as the picture), judged against the
     # clip's band (exposure-bands.json) or the absolute fallback. An unusable band file is reported (exposureBandNote, and the reason), never a silent OK.
@@ -4713,7 +5233,12 @@ function Read-DvVisualCaptures {
         # (never pre-set as block.reason, r2 fable H2: that displaced a NOT_CAPTURED verdict's own reason; the finish clause appends it to every reason)
         if ($bandInfo.note) { $exposureNote = $bandInfo.note }
     }
-    if ($judgeKind -ceq 'play_unbound' -and $block.distinctContentHashes -eq 1 -and [int]$block.forcedPlayDistinctContentHashes -gt 1) {
+    # r2 (r1 adversary pass 3 A1): only when the judged frames carry two or more display frame numbers: one held number explains one picture by itself.
+    # r2 pass 4 A1: and never over judged frames whose own source ids are identical: a static source explains one picture by itself (the waiver says so).
+    # r2 pass 5 A2: only over judged frames whose own source ids are KNOWN to differ: over an unknown source one picture may be the source's own, so the
+    # captures support no masking claim
+    if ($judgeKind -ceq 'play_unbound' -and $block.distinctContentHashes -eq 1 -and [int]$block.forcedPlayDistinctContentHashes -gt 1 -and [int]$block.appDistinctDisplayFrames -ge 2 -and
+        $block.sourceDifference -ceq 'known-differ') {
         $maskNote = "the forced play captures show $($block.forcedPlayDistinctContentHashes) distinct pictures where the unforced ones show one: the force-paint would have masked this"
         if (-not $block.reason) { $block.reason = $maskNote }
     }
@@ -4762,8 +5287,9 @@ function Read-DvVisualCaptures {
     if ($pixels.ContainsKey('paused_unbound') -and $pixels.ContainsKey('paused')) {
         $block.pausedUnboundVsPausedMeanAbsDiff = (Get-DvVisualMeanAbsDiff -A $pixels['paused_unbound'] -B $pixels['paused'] | Measure-Object -Maximum).Maximum
     }
-    $tiles = @($frames | Sort-Object @{ Expression = { @{ play_unbound = 0; play = 1; stop_unbound = 2; stop = 3; paused_unbound = 4; paused = 5 }[$_.kind] } }, index | ForEach-Object {
+    $tiles = @($frames | Sort-Object @{ Expression = { @{ play_first_unbound = -1; play_unbound = 0; play = 1; stop_unbound = 2; stop = 3; paused_unbound = 4; paused = 5 }[$_.kind] } }, index | ForEach-Object {
         $label = $(if ($_.kind -ceq 'play') { "play $($_.index)  f=$($_.displayFrame)" } elseif ($_.kind -ceq 'play_unbound') { "play $($_.index), unforced  f=$($_.displayFrame)" }
+                   elseif ($_.kind -ceq 'play_first_unbound') { "tail start $($_.index), unforced  f=$($_.displayFrame)" }
                    elseif ($_.kind -ceq 'stop_unbound') { "paused instant, unforced  f=$($_.displayFrame)" }
                    elseif ($_.kind -ceq 'paused_unbound') { "paused full quality, unforced  f=$($block.pausedFrame)" }
                    elseif ($_.kind -ceq 'stop') { "paused instant  f=$($_.displayFrame)$(if ($null -ne $_.labelBound) { "  bound=$([bool]$_.labelBound)" })" } else { "paused full quality  f=$($block.pausedFrame)" })
@@ -4796,11 +5322,28 @@ $script:ExportCdngProducerStages = @('raw_read', 'raw_decode', 'raw_unpack', 'll
 $script:ExportCdngWriterStages = @('disk_write', 'writer_queue_wait', 'writer_completion_lag')
 # The rendered (ProRes) path's MLVAPP_STAGE_TIMING stages (src/mlv/video_mlv.c). raw_uint16 (with its disk_read and decompress) and llrawproc are timed inside the
 # raw fetch getMlvRawFrameDebayered makes, so they NEST inside debayered_frame; debayered_frame and processing are the disjoint children of processed16_total.
-# The residual (loop wall per frame - processed16_total) is the pipe write to ffmpeg and its back-pressure. Drain and verify are not timed per stage.
-$script:ExportRenderedStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'debayered_frame', 'processing', 'processed16_total')
+# EXPORT-RENDER-PIPE-TIMING-1 (src/debug/StageTiming.h MLV_STAGE_LLRAWPROC_DUAL_ISO / MLV_STAGE_EXPORT_*): llrawproc_dual_iso is noted after every llrawproc note
+# (video_mlv.c mlv_note_llrawproc_dual_iso), so it nests inside llrawproc; export_scale (scaled frame plans only) and export_pipe_write are timed per frame by
+# BatchRunner.cpp AFTER getMlvProcessedFrame16 returns, so they are per-frame stages OUTSIDE processed16_total (no share of it); export_pipe_drain (finish) and
+# export_verify (the decode, geometry and probe checks) are timed once per clip, on its last frame. What the batch wall still holds untimed is the work before the
+# first frame (clip open, receipt apply, frame plan, buffer allocation, ffmpeg start), the diagnostics read and teardown between the drain and the verify (BatchRunner.cpp:600-605,
+# r2 advisory A7 on a6f48506), and the publish rename. A build before that card publishes none of the five.
+$script:ExportRenderedStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'llrawproc_dual_iso', 'debayered_frame', 'processing', 'processed16_total',
+    'export_scale', 'export_pipe_write')
 $script:ExportRenderedTopLevel = @('debayered_frame', 'processing')
-$script:ExportRenderedNesting = 'raw_uint16 (and its disk_read, decompress) and llrawproc nest inside debayered_frame; debayered_frame and processing are disjoint children of processed16_total, the share denominator'
+$script:ExportRenderedOutsideDenominator = @('export_scale', 'export_pipe_write')   # per frame, after processed16_total: published with no share
+$script:ExportRenderedClipStages = @('export_pipe_drain', 'export_verify')         # once per clip, on the last frame processed16_total is timed on
+$script:ExportRenderedNesting = 'raw_uint16 (and its disk_read, decompress) and llrawproc (and its llrawproc_dual_iso) nest inside debayered_frame; debayered_frame and processing are disjoint children of processed16_total, the share denominator; export_scale and export_pipe_write follow it per frame, export_pipe_drain and export_verify once per clip'
 $script:ExportSuccessor = 'EXPORT-RENDER-PIPE-TIMING-1'
+$script:ExportRenderPipeOlderBuild = "a build before $($script:ExportSuccessor)"
+# r1 fix 1 (adversary A2 on 00a7cf09): the BASE reader's ProRes shape (2b796198), reproduced exactly for a receipt written before this card over old-format evidence
+# (Get-DvExportEvidence -LegacyRenderShape; Test-DvExportReceiptValid chooses it when the stored metrics carry no renderPipeTimed). Pinned by
+# tools/repo_hygiene/fixtures/export_prores_base_2b796198_evidence.json, the base reader's own output.
+$script:ExportRenderedLegacyStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'debayered_frame', 'processing', 'processed16_total')
+$script:ExportRenderedLegacyNesting = 'raw_uint16 (and its disk_read, decompress) and llrawproc nest inside debayered_frame; debayered_frame and processing are disjoint children of processed16_total, the share denominator'
+$script:ExportRenderedLegacyDualIso = "$($script:ExportSuccessor): the rendered export path records no dual-ISO stage, so a ProRes leg cannot read its clip's dual-ISO class"
+$script:ExportRenderedLegacyUntimed = "$($script:ExportSuccessor): batch wall per frame minus processed16_total (clip open, pipe write, ffmpeg back-pressure, finish and verify) is not timed per stage by the app"
+$script:ExportRenderedLegacyDrainVerify = "$($script:ExportSuccessor): the rendered path times no drain or verify stage"
 $script:ExportEvidenceFiles = @('summary.json', 'batch.log', 'export-profile.json', 'stage-timing.log', 'output-manifest.json')
 
 # r8 fix 2 (adversary r8 A1): the PARENT/CHILD half of the stage schema. A published share is of work the stage's parent contains: a child whose mean exceeds its parent's is
@@ -4840,7 +5383,10 @@ function Get-DvTypeName {
 $script:ExportRenderedContainment = @(@('raw_uint16', 'debayered_frame'), @('raw_uint16_disk_read', 'raw_uint16'), @('raw_uint16_decompress', 'raw_uint16'), @('llrawproc', 'debayered_frame'),
     @('raw_uint16_disk_read', 'debayered_frame'), @('raw_uint16_decompress', 'debayered_frame'), @('debayered_frame', 'processed16_total'), @('processing', 'processed16_total'),
     # (adversary r13 A1 sibling: the same transitive pairs to the denominator, for a run that does not publish debayered_frame)
-    @('raw_uint16', 'processed16_total'), @('llrawproc', 'processed16_total'), @('raw_uint16_disk_read', 'processed16_total'), @('raw_uint16_decompress', 'processed16_total'))
+    @('raw_uint16', 'processed16_total'), @('llrawproc', 'processed16_total'), @('raw_uint16_disk_read', 'processed16_total'), @('raw_uint16_decompress', 'processed16_total'),
+    # (EXPORT-RENDER-PIPE-TIMING-1: the dual-ISO share of llrawproc, inside it and, for a run that does not publish an intermediate total, inside each ancestor. The pipe stages are
+    # NOT inside processed16_total: they are held inside the batch wall with it, below.)
+    @('llrawproc_dual_iso', 'llrawproc'), @('llrawproc_dual_iso', 'debayered_frame'), @('llrawproc_dual_iso', 'processed16_total'))
 $script:ExportCdngLlrawprocChildren = @('llrawproc_dark_frame', 'llrawproc_vertical_stripes', 'llrawproc_focus_pixels', 'llrawproc_bad_pixels', 'llrawproc_pattern_noise', 'llrawproc_pre_dualiso_fix',
     'llrawproc_dual_iso', 'llrawproc_chroma_smooth', 'llrawproc_shared_lock', 'llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock', 'llrawproc_other')
 
@@ -4862,27 +5408,27 @@ $script:ExportCdngStageWindowTable = @(
     [ordered]@{ name = 'dng_compress_encode'; parent = 'producer_frame'; windows = @('dng.c#dng_compress_encode') }   # dng.c:2426-2440 (dng_compress_image_profiled, called at :2567-2578 / :3138-3149)
     [ordered]@{ name = 'payload_clone'; parent = 'producer_frame'; windows = @('dng.c#payload_clone') }               # dng.c:3726-3728, :3781-3783
     # llrawproc's children (src/mlv/llrawproc/llrawproc.c). EXPORT-CDNG-STAGE-CONTAINMENT-1: ONLY the code path CDNG export runs. dng.c:103 calls applyLLRawProcObject, which is
-    # applyLLRawProcObjectWorker(..., NULL, 0) (:6411-6413; body :5008-6331, every timer reset at :5027-5039). The scaled path llrawproc_apply_with_dims_internal (:6598-7076) is
-    # playback-only, so none of its lines is a window here; and the literal 0 is stop_before_dual_iso, so the block at :5461-5472 never runs on export. The test Guard
+    # applyLLRawProcObjectWorker(..., NULL, 0) (:6664-6667; body :5261-6588, every timer reset at :5280-5292). The scaled path llrawproc_apply_with_dims_internal (:6851-7337) is
+    # playback-only, so none of its lines is a window here; and the literal 0 is stop_before_dual_iso, so the block at :5714-5725 never runs on export. The test Guard
     # (CdngStageContainmentGateTests) re-derives every window below from the C sources by call-site reachability from dng.c's call. The seven timed children (dng.c:571-577):
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5168-5188', 'llrawproc.c:5385-5392') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:5290-5300', 'llrawproc.c:5397-5404') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5321-5341', 'llrawproc.c:5409-5420', 'llrawproc.c:6140-6151') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :4688-4696, only from inside its windows, :5438 and :6174)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5346-5372', 'llrawproc.c:5425-5440', 'llrawproc.c:6161-6176', 'llrawproc.c:4688-4696') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:5445-5458') }
-    # (dual_iso: :5560-5586, :5591-6019, :6210-6219)
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:5560-5586', 'llrawproc.c:5591-6019', 'llrawproc.c:6210-6219') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:6258-6271') }
-    # The lock times. shared_lock: the first lock :5142-5288 (or :5142-5376 when the stripes block :5285-5317 does not run; both lie inside the two windows listed), the stripes publish lock
-    # :5302-5312 and the relock :5314-5376, the reset lock :4688-4696 (:4696), AND the refine and publish lock times added to it (:6131, :6293).
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5515-5535', 'llrawproc.c:5732-5739') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:5637-5647', 'llrawproc.c:5744-5751') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5668-5688', 'llrawproc.c:5756-5767', 'llrawproc.c:6487-6498') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5035-5043, only from inside its windows, :5785 and :6521)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5693-5719', 'llrawproc.c:5772-5787', 'llrawproc.c:6508-6523', 'llrawproc.c:5035-5043') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:5792-5805') }
+    # (dual_iso: :5907-5933, :5938-6366, :6557-6566)
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:5907-5933', 'llrawproc.c:5938-6366', 'llrawproc.c:6557-6566') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:6605-6618') }
+    # The lock times. shared_lock: the first lock :5369-5515 (or :5369-5603 when the stripes block :5512-5544 does not run; both lie inside the two windows listed), the stripes publish lock
+    # :5529-5539 and the relock :5541-5603, the reset lock :4941-4949 (:4949), AND the refine and publish lock times added to it (:6358, :6520).
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5142-5288', 'llrawproc.c:5302-5376', 'llrawproc.c:4688-4696',
-        'llrawproc.c:6063-6130', 'llrawproc.c:6288-6292'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6063-6130') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6288-6292') }
-    # pre_dualiso_fix: the worker resets it (:5036) and writes it only inside `if (stop_before_dual_iso)` (:5461-5463), which export's literal 0 never enters, so on export it accrues
-    # NOWHERE and has no window (r17 key3 B1: the row carried the scaled call :6606-7076, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5489-5635', 'llrawproc.c:5649-5723', 'llrawproc.c:5035-5043',
+        'llrawproc.c:6410-6477', 'llrawproc.c:6635-6639'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6410-6477') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6635-6639') }
+    # pre_dualiso_fix: the worker resets it (:5289) and writes it only inside `if (stop_before_dual_iso)` (:5714-5716), which export's literal 0 never enters, so on export it accrues
+    # NOWHERE and has no window (r17 key3 B1: the row carried the scaled call :6626-7096, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.
     [ordered]@{ name = 'llrawproc_pre_dualiso_fix'; parent = 'llrawproc'; windows = @() }
     # llrawproc_other is the total less the seven timed children (dng.c:579-604), so it retains pre_dualiso_fix and the lock times
@@ -5025,12 +5571,24 @@ $script:ExportRenderedSumGroups = @(@(@('debayered_frame', 'processing'), 'proce
     # disk_read + decompress + its own remainder, so a leaf set uses raw_uint16 OR its two children, never both.)
     @(@('raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc'), 'debayered_frame'),
     @(@('raw_uint16', 'llrawproc', 'processing'), 'processed16_total'), @(@('raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'processing'), 'processed16_total'))
+# EXPORT-RENDER-PIPE-TIMING-1 r1 fix 1 (adversary A1 on 00a7cf09): llrawproc_dual_iso is a LEAF of llrawproc, so a run that does not publish llrawproc holds the dual-ISO figure
+# in llrawproc's place: every group above that holds llrawproc gains a twin with llrawproc_dual_iso instead (raw_uint16 30 + dual-ISO 30 inside a 40 ms debayered_frame read PASS).
+# Derived, not hand-listed, so a group added above gets its twin too; with llrawproc published the twin is the weaker check and never the deciding one.
+$script:ExportRenderedSumGroups = @(& {
+        foreach ($g in $script:ExportRenderedSumGroups) { , $g }
+        foreach ($g in $script:ExportRenderedSumGroups) {
+            # (r1 fix 2, adversary A1 on 33f7a05a: the twin's third element names the stage it stands in for, and the group is judged only when that stage is NOT published:
+            # beside a published llrawproc the dual-ISO figure is inside it, so raw 23 + llrawproc 20 + dual-ISO 20.001 is no 63 ms of disjoint work)
+            if (@($g[0]) -ccontains 'llrawproc') { , @([string[]]@(@($g[0]) | ForEach-Object { if ($_ -ceq 'llrawproc') { 'llrawproc_dual_iso' } else { $_ } }), [string]$g[1], 'llrawproc') }
+        }
+    })
 
 function Get-DvExportContainmentProblem {
     # $null, or the EXPORT_STAGE_CONTAINMENT_MISMATCH problem naming the first child (and the count) whose mean exceeds its parent's, or the first disjoint group whose summed means do.
     # $Means: stage name -> mean ms ($null = absent).
     param($Means, $Pairs, $SumGroups = @())
     foreach ($group in $SumGroups) {
+        if (@($group).Count -gt 2 -and $null -ne $Means[[string]$group[2]]) { continue }   # (a twin group: the stage it stands in for is published, so the real group judges it)
         $present = @($group[0] | Where-Object { $null -ne $Means[$_] })
         $parent = $Means[[string]$group[1]]
         if ($present.Count -lt 2 -or $null -eq $parent) { continue }
@@ -5205,7 +5763,8 @@ function Get-DvExportExactMean {
     # (Get-DvExportStageRow); a containment gate reads this instead, so 29 frames at the documented 5 % + 1 ms tolerance and one a hair inside it are not turned INVALID by a mean rounded before it is compared.
     param($Values)
     # (a [decimal], summed exactly: a double mean of repeated decimals is a hair off the decimal it equals; adversary pass A2 on 62dff0fa)
-    $v = @($Values | Where-Object { $null -eq (Get-DvExportTimingProblem $_) } | ForEach-Object { [decimal][double]$_ })
+    # (EXPORT-RENDER-PIPE-TIMING-1 r5, sol r4 B4: a [decimal] value -- the stage log's exact record figure -- is kept as it is; only a double is converted)
+    $v = @($Values | Where-Object { $null -eq (Get-DvExportTimingProblem $_) } | ForEach-Object { if ($_ -is [decimal]) { $_ } else { [decimal][double]$_ } })
     if ($v.Count -eq 0) { return $null }
     $sum = [decimal]0; foreach ($x in $v) { $sum += $x }
     $sum / [decimal]$v.Count
@@ -5268,30 +5827,450 @@ function Test-DvExportCdngProfileRecords {
     [pscustomobject]@{ rows = @($rows); ok = @($ok); problems = @($problems) }
 }
 
+# EXPORT-RENDER-PIPE-TIMING-2 r2 (fable / opus key3 / sol r7 on 18c52966): ONE line grammar for the three batch.log lines the export reader binds: RENDER_START
+# (BatchRunner.cpp:471), RENDER_VERIFIED (:803) and DONE (:821, :1130). A clip is completeBaseName (:324), so it may hold spaces and '=', and container_probe= prints
+# the probe path verbatim, so no field is ever found by searching a line for a marker (a field named again after the probe path, or a clip spelled like a key, defeated
+# that). Each kind is read by POSITION: DONE is peeled from the right (its clip is the non-empty rest); the clip DONE names binds the other two by ordinal prefix; then
+# 'left' is read left to right, one U+0020 apart, each token exactly <key>=<shape>; then 'rest' (out= / container_probe=) takes the rest of the line, from whose right
+# 'right' is peeled. Any other token at a position (a repeat, an unknown or case-changed key, an empty value, a double space) is not in the kind's form.
+$script:ExportBatchLineShapes = @{
+    t = '\A[^\s=]+\z'; u12 = '\A[0-9]{1,12}\z'; u15 = '\A[0-9]{1,15}\z'; u19 = '\A[0-9]{1,19}\z'; WxH = '\A[0-9]{1,9}x[0-9]{1,9}\z'
+    e = '\A[0-9]{1,12}(?:\.[0-9]{1,9})?\z'; scaled = '\A(?:true|false)\z'
+}
+$script:ExportBatchLineGrammar = [ordered]@{
+    DONE            = [pscustomobject]@{ code = 'EXPORT_BATCH_LOG_UNREADABLE'; form = "the batch runner's form (BatchRunner.cpp:821, :1130)"
+                                         left = @(); rest = $null; right = @('exported=u15', 'skipped=u15', 'elapsed=e') }
+    RENDER_START    = [pscustomobject]@{ code = 'EXPORT_PROFILE_ABSENT'; form = "the rendered runner's form (BatchRunner.cpp:471)"
+                                         left = @('codec=t', 'container=t', 'source=WxH', 'output=WxH', 'scaled=scaled', 'fps=t', 'frames=u12', 'cutIn=u12', 'cutOut=u12')
+                                         rest = 'out'; right = @() }
+    RENDER_VERIFIED = [pscustomobject]@{ code = 'EXPORT_OUTPUT_MISMATCH'; form = "the rendered runner's form (BatchRunner.cpp:803)"
+                                         left = @('decoded_frames=u15', 'decoded_duration=t', 'decoded_frame_bytes=u19', 'dimensions=WxH', 'bytes=u19')
+                                         rest = 'container_probe'; right = @('probe_source=t', 'codec=t', 'container=t', 'sar=t', 'dar=t')
+                                         # (r4, sol r3 B1: with no probe the producer prints these six values together and only together, BatchRunner.cpp:810-819;
+                                         # 'unavailable' is a fixed sentinel, never a path, so text after it is a field named again)
+                                         sentinel = [ordered]@{ container_probe = 'unavailable'; probe_source = 'none'; codec = 'unchecked'; container = 'unchecked'; sar = 'unchecked'; dar = 'unchecked' } }
+}
+# (a line of a kind that still holds one of these after its one trailing CR is trimmed is not in the kind's form: the producer writes none of them inside a line)
+$script:ExportBatchLineForbidden = '[\u0000-\u001F\u007F\u0085\u2028\u2029]'
+
+function ConvertFrom-DvBatchLogLine {
+    # (private) One batch.log line of kind $Kind, read by its row of $script:ExportBatchLineGrammar; $Clip is DONE's clip (RENDER_START / RENDER_VERIFIED only).
+    # Returns [pscustomobject]@{ clip; fields; problem }: fields is an ordered dictionary of the value strings in the producer's order, or null and problem the typed
+    # reason, which names the kind, the field number, the key expected there and the token found.
+    param([Parameter(Mandatory)][string]$Kind, [AllowEmptyString()][string]$Line, [AllowNull()][AllowEmptyString()][string]$Clip)
+    $g = $script:ExportBatchLineGrammar[$Kind]
+    $fail = { param($why) [pscustomobject]@{ clip = $null; fields = $null; problem = "$($g.code): $Kind is not in $($g.form): $why" } }
+    $found = { param($tok) $(if ([string]::IsNullOrEmpty($tok)) { 'nothing' } else { "'$tok'" }) }
+    $isField = { param([string]$tok, [string]$spec) $k, $s = $spec.Split('='); $tok.StartsWith("$k=", [StringComparison]::Ordinal) -and [regex]::IsMatch($tok.Substring($k.Length + 1), $script:ExportBatchLineShapes[$s]) }
+    if ([regex]::IsMatch($Line, $script:ExportBatchLineForbidden)) { return (& $fail 'it holds a control or line-separator character (U+0000-U+001F, U+007F, U+0085, U+2028 or U+2029)') }
+    $tag = "[BATCH] $Kind "
+    $values = @{}
+    $field = 0
+    if ($null -eq $g.rest) {
+        if (-not $Line.StartsWith($tag, [StringComparison]::Ordinal)) { return (& $fail 'it expects one space and the clip after the tag') }
+        $body = $Line.Substring($tag.Length)
+    }
+    else {
+        $prefix = "$tag$Clip "
+        if ([string]::IsNullOrEmpty($Clip) -or -not $Line.StartsWith($prefix, [StringComparison]::Ordinal)) {
+            # (a diagnostic only: up to 120 chars of the line after its tag; the verdict is the ordinal prefix above)
+            $after = $(if ($Line.Length -gt $tag.Length) { $Line.Substring($tag.Length) } else { '' })
+            if ($after.Length -gt 120) { $after = $after.Substring(0, 120) }
+            return [pscustomobject]@{ clip = $null; fields = $null
+                                      problem = "EXPORT_OUTPUT_MISMATCH: $Kind is not of the clip DONE names ('$Clip'): the line after its tag reads '$after', and the rendered runner prints both with one baseName (BatchRunner.cpp:324), so it is not this export's" }
+        }
+        $pos = $prefix.Length
+        foreach ($spec in $g.left) {
+            $field++
+            $key = $spec.Split('=')[0]
+            $sp = $Line.IndexOf([char]' ', $pos)
+            $tok = $(if ($sp -ge 0) { $Line.Substring($pos, $sp - $pos) } else { $Line.Substring($pos) })
+            if (-not (& $isField $tok $spec)) { return (& $fail "at field $field it expects $key= and finds $(& $found $tok)") }
+            $values[$key] = $tok.Substring($key.Length + 1)
+            $pos = $(if ($sp -ge 0) { $sp + 1 } else { $Line.Length })
+        }
+        $field++
+        $rest = $Line.Substring($pos)
+        if (-not $rest.StartsWith("$($g.rest)=", [StringComparison]::Ordinal)) {
+            $sp = $rest.IndexOf([char]' ')
+            return (& $fail "at field $field it expects $($g.rest)= and finds $(& $found $(if ($sp -ge 0) { $rest.Substring(0, $sp) } else { $rest }))")
+        }
+        $body = $rest.Substring($g.rest.Length + 1)
+    }
+    $right = @($g.right)
+    for ($i = $right.Count - 1; $i -ge 0; $i--) {
+        $key = $right[$i].Split('=')[0]
+        $at = $body.LastIndexOf([char]' ')
+        $tok = $(if ($at -ge 0) { $body.Substring($at + 1) } else { $body })
+        if (-not (& $isField $tok $right[$i])) { return (& $fail "at field $($field + 1 + $i) it expects $key= and finds $(& $found $tok)") }
+        $values[$key] = $tok.Substring($key.Length + 1)
+        $body = $(if ($at -ge 0) { $body.Substring(0, $at) } else { '' })
+    }
+    if ([string]::IsNullOrEmpty($body)) { return (& $fail $(if ($null -eq $g.rest) { 'it names no clip before exported=' } else { "its $($g.rest)= value is empty" })) }
+    # EXPORT-RENDER-PIPE-TIMING-3 r1 (rule G1, sol r4 B1): DONE's clip is POSITIONAL, the text between the tag and the right-peeled trailer, and is never field-parsed:
+    # completeBaseName (BatchRunner.cpp:324) may hold ' elapsed=1.0' (take elapsed=1.0.MLV), so the r4 clip-token scan refused a legal clip. A repeated triplet moved into
+    # the clip (sol r3 B4) is refused by the clip's WITNESS instead: ProRes RENDER_START / RENDER_VERIFIED's ordinal prefix below, CDNG the manifest's frame leaves
+    # (Get-DvBatchExportBindingProblems). The line alone is ambiguous: no reader-only rule both reads B1 PASS and refuses r3 B4.
+    # r4 (sol r3 B1), rule G3 (unchanged, before G2): the no-probe sentinel binds its trailer both ways, and is the whole value: text after 'unavailable' is a field named
+    # again, not a path
+    $sentinel = $(if ($null -ne $g.PSObject.Properties['sentinel']) { $g.sentinel } else { $null })
+    if ($null -ne $sentinel) {
+        $mark = [string]$sentinel[$g.rest]
+        if ($body.StartsWith("$mark ", [StringComparison]::Ordinal)) {
+            return (& $fail "its $($g.rest)= value is the no-probe sentinel '$mark' followed by $(& $found $body.Substring($mark.Length + 1)); the producer prints the sentinel alone (BatchRunner.cpp:810), so that text is a field named again")
+        }
+        $values[$g.rest] = $body
+        $on = @($sentinel.Keys | Where-Object { [string]::Equals([string]$values[$_], [string]$sentinel[$_], [StringComparison]::Ordinal) })
+        # (TIMING-3 r1, adversary pass 1 A2 on 23d3920a: ANY one of the six no-probe values binds the other five, not only container_probe= / probe_source=: a real probe
+        # with codec=unchecked, container=unchecked, sar=unchecked or dar=unchecked read PASS; the producer prints 'unchecked' only with no probe)
+        if ($on.Count -gt 0) {
+            $off = @($sentinel.Keys | Where-Object { $on -cnotcontains $_ })
+            if ($off.Count -gt 0) {
+                $want = @($sentinel.Keys | ForEach-Object { "$_=$($sentinel[$_])" }) -join ' '
+                return (& $fail "it carries $(@($on | ForEach-Object { "$_=$($sentinel[$_])" }) -join ' ') but $(@($off | ForEach-Object { "$_=$($values[$_])" }) -join ' '); with no probe the producer prints $want together (BatchRunner.cpp:810-819), so the line is no one verification")
+            }
+        }
+    }
+    # EXPORT-RENDER-PIPE-TIMING-3 r1 (rule G2, sol r4 B2 / B3, key3 r4 H2): every field key at most once per line. The verbatim path slot (out= / container_probe=) is
+    # split on single U+0020; a token that starts with <rest key>= (any value), or with <k>= for a key k of the kind's left / right lists and whose remainder is of that
+    # field's shape, is that field named again (`out=C:/a.mov out=D:/out/view-0.mov` and `container_probe=C:/kit/ffprobe.exe dimensions=1280x720 ...` read PASS before).
+    # Domain, fail-closed (INVALID, never PASS): a real path with a space-delimited component that reads as a field of its line in that field's shape is refused; the job
+    # builds both paths under its scratch root from validated tokens (export-stage-job.ps1). DONE has no such slot, and its clip is never scanned (G1 above).
+    if ($null -ne $g.rest) {
+        foreach ($tok in $body.Split([char]' ')) {
+            if ($tok.StartsWith("$($g.rest)=", [StringComparison]::Ordinal)) { return (& $fail "its $($g.rest)= value holds '$tok', which names $($g.rest)= again (the producer writes each field once, at its position)") }
+            foreach ($spec in @(@($g.left) + $right)) {
+                if (& $isField $tok $spec) { return (& $fail "its $($g.rest)= value holds '$tok', which names $($spec.Split('=')[0])= again (the producer writes each field once, at its position)") }
+            }
+        }
+    }
+    if ($null -eq $g.rest) { $Clip = $body } else { $values[$g.rest] = $body }
+    $fields = [ordered]@{}
+    foreach ($spec in @(@($g.left) + @($(if ($null -ne $g.rest) { "$($g.rest)=" })) + $right)) { $key = $spec.Split('=')[0]; $fields[$key] = $values[$key] }
+    [pscustomobject]@{ clip = $Clip; fields = $fields; problem = $null }
+}
+
+function ConvertFrom-DvBatchExportLog {
+    # EXPORT-RENDER-PIPE-TIMING-2 r2: the export's batch.log, read ONCE by the one line grammar above. The text is split once on LF (each line keeps its start offset in the
+    # text and loses ONE trailing CR); a line is of kind K when it starts, ordinal, with '[BATCH] K' and the next char is the line end or not [A-Za-z0-9_], and EVERY line
+    # of a kind counts toward its 'exactly one'. Returns [pscustomobject]@{ done; start; verified }, each [pscustomobject]@{ count; index; clip; fields; problem }: index is
+    # the one line's start offset (null unless count is 1), clip is DONE's clip, fields the ordered value strings (null when the line is not read), problem the one typed
+    # reason or null. RENDER_START and RENDER_VERIFIED are read for DONE's clip; with no one readable DONE line RENDER_START is EXPORT_OUTPUT_MISMATCH and
+    # RENDER_VERIFIED adds its count problem only (DONE's own problem says why).
+    param([AllowNull()][AllowEmptyString()][string]$BatchLogText)
+    $text = [string]$BatchLogText
+    $hits = @{}
+    foreach ($kind in $script:ExportBatchLineGrammar.Keys) { $hits[$kind] = [System.Collections.Generic.List[object]]::new() }
+    $offset = 0
+    foreach ($raw in $text.Split([char]"`n")) {
+        $line = $(if ($raw.EndsWith("`r", [StringComparison]::Ordinal)) { $raw.Substring(0, $raw.Length - 1) } else { $raw })
+        if ($line.StartsWith('[BATCH] ', [StringComparison]::Ordinal)) {
+            foreach ($kind in $script:ExportBatchLineGrammar.Keys) {
+                $tag = "[BATCH] $kind"
+                if ($line.StartsWith($tag, [StringComparison]::Ordinal) -and ($line.Length -eq $tag.Length -or -not [regex]::IsMatch([string]$line[$tag.Length], '\A[A-Za-z0-9_]\z'))) {
+                    $hits[$kind].Add([pscustomobject]@{ index = $offset; line = $line })
+                }
+            }
+        }
+        $offset += $raw.Length + 1
+    }
+    $part = { param($kind) [pscustomobject]@{ count = $hits[$kind].Count; index = $(if ($hits[$kind].Count -eq 1) { $hits[$kind][0].index } else { $null }); clip = $null; fields = $null; problem = $null } }
+    $read = { param($p, $kind, $clip) $r = ConvertFrom-DvBatchLogLine -Kind $kind -Line $hits[$kind][0].line -Clip $clip; $p.clip = $r.clip; $p.fields = $r.fields; $p.problem = $r.problem }
+    $done = & $part 'DONE'; $start = & $part 'RENDER_START'; $verified = & $part 'RENDER_VERIFIED'
+    if ($done.count -ne 1) { $done.problem = "EXPORT_BATCH_LOG_UNREADABLE: batch.log carries $($done.count) DONE line(s); one clip exports exactly one" }
+    else { & $read $done 'DONE' $null }
+    if ($start.count -ne 1) { $start.problem = "EXPORT_PROFILE_ABSENT: batch.log carries $($start.count) RENDER_START line(s); the rendered runner declares one per clip (BatchRunner.cpp:471), so whether export_scale is owed and the frame window are not readable" }
+    elseif ($null -eq $done.clip) { $start.problem = "EXPORT_OUTPUT_MISMATCH: RENDER_START is of no clip DONE names: batch.log carries no one DONE line in the batch runner's form, and the rendered runner prints both with one baseName (BatchRunner.cpp:324), so the declaration is not of this export" }
+    else { & $read $start 'RENDER_START' $done.clip }
+    if ($verified.count -ne 1) { $verified.problem = "EXPORT_OUTPUT_MISMATCH: batch.log carries $($verified.count) RENDER_VERIFIED line(s); the batch's own verification of the .mov must pass exactly once" }
+    elseif ($null -ne $done.clip) { & $read $verified 'RENDER_VERIFIED' $done.clip }
+    [pscustomobject]@{ done = $done; start = $start; verified = $verified }
+}
+# r3 (adversary A3 on c2da7e24): the ProRes producer's codec and container strings (BatchRenderedVideoPlan.h:1184 and :1196) and its fps form (a QLocale English decimal)
+$script:ExportRenderStartCodec = 'prores'
+$script:ExportRenderStartContainer = 'mov'
+# (r3 fix 1, adversary A2 on 070ccd05: QLocale::toString(double) is the general format, so a rate under 1e-4 or from 1e6 is written with QLocale English's exponent, a
+# lower-case e, a sign and at least two digits: 1e-05, 4.29497e+09)
+$script:ExportRenderStartFps = '\A[0-9]{1,6}(?:\.[0-9]{1,9})?(?:e[+-][0-9]{2,3})?\z'
+# (r5, sol r4 B9: the range of a uint32 / uint32 rate, each end as QLocale's six significant digits print it)
+$script:ExportRenderStartFpsMin = [decimal]'0.000000000232831'
+$script:ExportRenderStartFpsMax = [decimal]'4294970000'
+# r3 (adversary A2 on c2da7e24): the typed reason a ProRes run's dual-ISO class is not readable from a timed attempt, and the card that adds the producer's applied signal
+$script:ExportDualIsoAppliedUnknown = 'DUALISO_APPLIED_UNKNOWN'
+$script:ExportDualIsoAppliedSuccessor = 'successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1'
+function Get-DvRenderStartDeclaration {
+    # The one RENDER_START line of a rendered export's batch log, for the clip DONE names: the start part of ConvertFrom-DvBatchExportLog, which already holds it to
+    # exactly one line, to DONE's clip (ordinal prefix: view-0 and a zero-width space is another clip) and to the line grammar. Returns [pscustomobject]@{ problem; scaled;
+    # cutIn; cutOut; frames; index; out; output }: problem is a typed reason (and the rest null) when the part has one, or a parsed value is not the producer's (below), or
+    # its frames= is not cutOut - cutIn + 1 over a 1-based cut; index is the line's offset in the text (the caller holds it before RENDER_VERIFIED and DONE).
+    param([Parameter(Mandatory)]$Start)
+    # (r5, sol r4 B3: out and output are returned too, so the caller binds the declaration to the manifest's file and the verified dimensions)
+    $no = { param($why) [pscustomobject]@{ problem = $why; scaled = $null; cutIn = $null; cutOut = $null; frames = $null; index = $null; out = $null; output = $null } }
+    if ($null -ne $Start.problem) { return (& $no $Start.problem) }
+    $f = $Start.fields
+    $sw, $sh = ([string]$f['source']).Split('x'); $ow, $oh = ([string]$f['output']).Split('x')
+    # r3 (adversary A3 on c2da7e24): the declaration is the ProRes producer's own. BatchRunner.cpp:471-478 prints plan.outputVerificationPlan.expectedCodec / expectedContainer,
+    # which BatchRenderedVideoPlan.cpp:4026-4030 sets from batchRenderedVideoMediaProbeCodecName / ContainerName: for ProRes / Mov those fall through to
+    # BatchRenderedVideoPlan.h:1184 `return "prores";` and :1196 `return "mov";`. Source is getMlvWidth / getMlvHeight and output the frame plan's, which
+    # BatchRenderedVideoPlan.cpp:4502 refuses unless both are above 0; fps is batchRenderedVideoFfmpegFrameRateArgument (BatchRenderedVideoPlan.cpp:4521-4526, QLocale
+    # English toString of the clip's rate): a finite positive decimal. `codec=h264 container=mp4 source=0x0 fps=NaN` read PASS before this: no ProRes export writes it.
+    $codec = [string]$f['codec']; $container = [string]$f['container']
+    if (-not [string]::Equals($codec, $script:ExportRenderStartCodec, [StringComparison]::Ordinal) -or -not [string]::Equals($container, $script:ExportRenderStartContainer, [StringComparison]::Ordinal)) {
+        return (& $no "EXPORT_PROFILE_FOREIGN: RENDER_START declares codec=$codec container=$container; a ProRes export's rendered runner declares codec=$($script:ExportRenderStartCodec) container=$($script:ExportRenderStartContainer) (BatchRenderedVideoPlan.h batchRenderedVideoCodecName / ContainerName), so the declaration is not of this export")
+    }
+    $dims = @($sw, $sh, $ow, $oh | ForEach-Object { [int64]$_ })
+    if (@($dims | Where-Object { $_ -le 0 }).Count -gt 0) {
+        return (& $no "EXPORT_PROFILE_FOREIGN: RENDER_START declares source=$($dims[0])x$($dims[1]) output=$($dims[2])x$($dims[3]); the rendered runner exports a clip with both dimensions above 0 and its frame plan refuses an output that is not (BatchRenderedVideoPlan.cpp), so the declaration is not of this export")
+    }
+    $fpsText = [string]$f['fps']; $fps = [decimal]0
+    if (-not [regex]::IsMatch($fpsText, $script:ExportRenderStartFps) -or -not [decimal]::TryParse($fpsText, ([Globalization.NumberStyles]::AllowDecimalPoint -bor [Globalization.NumberStyles]::AllowExponent), [Globalization.CultureInfo]::InvariantCulture, [ref]$fps) -or $fps -le 0) {
+        return (& $no "EXPORT_PROFILE_FOREIGN: RENDER_START declares fps=$fpsText; the rendered runner declares the clip's frame rate as a finite decimal above 0 (batchRenderedVideoFfmpegFrameRateArgument), so the declaration is not of this export")
+    }
+    # (r5, sol r4 B9: the rate is the clip's uint32 numerator over its uint32 denominator (mlv.h sourceFpsNom / sourceFpsDenom), so it lies in 1/4294967295 .. 4294967295,
+    # printed to six significant digits (QLocale): 2.32831e-10 .. 4.29497e+09. fps=1e+20 is no rate that producer can declare.)
+    if ($fps -lt $script:ExportRenderStartFpsMin -or $fps -gt $script:ExportRenderStartFpsMax) {
+        return (& $no "EXPORT_PROFILE_FOREIGN: RENDER_START declares fps=$fpsText; the rendered runner's rate is a uint32 numerator over a uint32 denominator ($($script:ExportRenderStartFpsMin) .. $($script:ExportRenderStartFpsMax) as it prints them), so the declaration is not of this export")
+    }
+    $n = [int64]$f['frames']; $ci = [int64]$f['cutIn']; $co = [int64]$f['cutOut']
+    # (r2 fix 1, pass 4 A3: the producer's cut is uint32, BatchRunner.cpp:356-357)
+    if ($ci -lt 1 -or $co -lt $ci -or $co -gt [int64][uint32]::MaxValue -or $n -ne ($co - $ci + 1)) {
+        return (& $no "EXPORT_PROFILE_ABSENT: RENDER_START declares frames=$n cutIn=$ci cutOut=$co; the rendered runner declares frames = cutOut - cutIn + 1 over a 1-based uint32 cut, so the frame window is not readable")
+    }
+    # (r2 fix 1, pass 4 A3: an unscaled plan's output IS its source, BatchRenderedVideoPlan.cpp sets scaled whenever it resizes, stretches or aligns; a scaled plan may keep its size)
+    if ([string]$f['scaled'] -ceq 'false' -and ($sw -cne $ow -or $sh -cne $oh)) {
+        return (& $no "EXPORT_PROFILE_ABSENT: RENDER_START declares scaled=false with source=$($sw)x$($sh) but output=$($ow)x$($oh); an unscaled frame plan writes its source size, so whether export_scale is owed is not readable")
+    }
+    [pscustomobject]@{ problem = $null; scaled = ([string]$f['scaled'] -ceq 'true'); cutIn = $ci; cutOut = $co; frames = $n; index = $Start.index
+                       out = [string]$f['out']; output = "$($ow)x$($oh)" }
+}
+
+# EXPORT-RENDER-PIPE-TIMING-3 r1 (rule G1) / r2 (sol r1 blocker, key3 r1 row 2): the rest of a CDNG frame leaf after `<clip>_`, as the batch route names it. The headless
+# route passes CODEC_CNDG_DEFAULT (BatchRunner.cpp:1393), so CdngSequenceExport.cpp:269-271 writes <frame6>.dng and nothing else. The dated form
+# 1_<yy>-<mm>-<dd>_0001_C0000_<frame6>.dng (:275-280) is never written on this route; r1 accepted it, so a standard leaf of clip view-0_1_2024-01-02_0001_C0000 certified a
+# DONE naming view-0. READER-HARDENING-1 r1 (sol r2 B1): the frame is a uint32 (macros.h:35, mlv_object.h:52) that QString::arg pads to width 6 with '0': six
+# digits, or seven to ten with no leading zero; Get-DvBatchExportBindingProblems holds the value to 4294967295. r2's {6,10} took 0000479 and 9999999999.
+$script:ExportCdngFrameLeaf = '\A(?:[0-9]{6}|[1-9][0-9]{6,9})\.dng\z'
+
+function Get-DvBatchExportBindingProblems {
+    # EXPORT-RENDER-PIPE-TIMING-3 r1 (sol r4 B4): the ONE verdict that binds the batch log's lines to this export. The central reader (Get-DvExportEvidence) and the
+    # Bachelor export-stage job (which embeds this function verbatim) both call it, so neither re-derives it. -Batch is the ConvertFrom-DvBatchExportLog result;
+    # -OutputCount, -FirstName and -LastName are the output manifest's count and its first / last record's name (null when absent or not of that type); -ReadStart reads
+    # RENDER_START (a ProRes route). Returns [pscustomobject]@{ problems; decl }:
+    #   (a) G1, the CDNG clip witness: DONE's clip is positional (the text between the tag and the right-peeled trailer), never field-parsed, and every DNG leaf the
+    #       manifest names is <clip>_<frame>.dng, the one form the batch route writes (r2 F1), and both endpoints' stems are that clip (r2 F2: no mixed pair, no other
+    #       clip's leaves). ProRes's witness is RENDER_VERIFIED's ordinal prefix (ConvertFrom-DvBatchLogLine), which both callers require, and RENDER_START's where
+    #       it is read (sol r2 B2: centrally on a pipe route or when present; at the job only when present). No output to bind (no manifest, count 0, a name that
+    #       is not a string) is unbound: no problem here (the callers' own rules refuse a PASS there).
+    #   (b) with -ReadStart: the declaration's problem (Get-DvRenderStartDeclaration) or, when it reads, the producer's line order, its out= leaf against the manifest's .mov
+    #       and its output= against RENDER_VERIFIED's dimensions=; decl is that declaration (the caller keeps scaled= and the frame window on it).
+    # Parity is for failures of THESE bindings only (READER-HARDENING-1 r1, sol r2 B2): the central reader alone holds export_scale and the stage window on decl, so the
+    # job can say EXPORT_CAPTURED where it says INVALID; the receipt stays INVALID by the central re-derivation (Invoke-VenueLeg.ps1:760, :780).
+    # It calls no module-private helper and no git.
+    param([Parameter(Mandatory)]$Batch, [Parameter(Mandatory)][string]$Format, [AllowNull()][object]$OutputCount, [AllowNull()][object]$FirstName,
+          [AllowNull()][object]$LastName, [bool]$ReadStart = $false)
+    $problems = [System.Collections.Generic.List[string]]::new()
+    $decl = $null
+    $clip = $Batch.done.clip
+    # (adversary pass 1 A3 on 23d3920a: the job's generator ValidateSet admits CDNG-LOSSLESS and every job branch compares case-insensitively, so this one does too)
+    if ($Format -eq 'cdng-lossless' -and $clip -is [string] -and ($OutputCount -is [int] -or $OutputCount -is [long]) -and $OutputCount -gt 0) {
+        # (READER-HARDENING-1 r1, sol r2 B1: the frame is a uint32, so its digits are at most 4294967295, as [uint64] on at most ten digits; H1: name both endpoints)
+        $frameInRange = { param([string]$name) $digits = [regex]::Match($name, '([0-9]+)\.dng\z').Groups[1].Value
+                          $digits.Length -ge 1 -and $digits.Length -le 10 -and [uint64]::Parse($digits, [Globalization.CultureInfo]::InvariantCulture) -le [uint64][uint32]::MaxValue }
+        foreach ($leaf in @($FirstName, $LastName)) {
+            if ($leaf -isnot [string]) { continue }
+            $bound = $leaf.StartsWith("$($clip)_", [StringComparison]::Ordinal) -and [regex]::IsMatch($leaf.Substring($clip.Length + 1), $script:ExportCdngFrameLeaf) -and (& $frameInRange $leaf)
+            if (-not $bound) {
+                $problems.Add("EXPORT_BATCH_LOG_UNREADABLE: DONE names the clip '$clip', but output-manifest.json lists '$FirstName' .. '$LastName', and '$leaf' is not how the batch runner names each frame of that clip, $($clip)_<frame>.dng (CdngSequenceExport.cpp:269-280), so the DONE line is not this export's")
+                break
+            }
+        }
+        # (r2 F2, defence in depth, independent of the leaf table: the two endpoints are one clip's frames in one form. Each endpoint's stem, the leaf less its trailing
+        # _<frame>.dng, must be DONE's clip, so a mixed pair or another clip's leaves are the witness problem even if the table is ever widened again)
+        if ($problems.Count -eq 0 -and $FirstName -is [string] -and $LastName -is [string]) {
+            $stemsAreClip = $true
+            foreach ($leaf in @($FirstName, $LastName)) {
+                # (READER-HARDENING-1 r1, sol r2 B1: the writer's frame number here too, width and range, so a re-widened table still refuses 0000479 / 9999999999)
+                $m = [regex]::Match($leaf, '\A(.*)_(?:[0-9]{6}|[1-9][0-9]{6,9})\.dng\z')
+                if (-not $m.Success -or -not [string]::Equals($m.Groups[1].Value, $clip, [StringComparison]::Ordinal) -or -not (& $frameInRange $leaf)) { $stemsAreClip = $false }
+            }
+            if (-not $stemsAreClip) {
+                $problems.Add("EXPORT_BATCH_LOG_UNREADABLE: DONE names the clip '$clip', but output-manifest.json lists '$FirstName' and '$LastName', and the batch runner names each frame of that clip $($clip)_<frame>.dng (CdngSequenceExport.cpp:269-280), so the DONE line is not this export's")
+            }
+        }
+    }
+    if ($ReadStart) {
+        # (moved verbatim from Get-DvExportEvidence's ProRes route, r2 / r5 / r6 / TIMING-2 r4: same messages, same order)
+        $decl = Get-DvRenderStartDeclaration -Start $Batch.start
+        if ($null -ne $decl.problem) { $problems.Add($decl.problem) }
+        else {
+            if ($batch.done.count -eq 1 -and $decl.index -gt $batch.done.index) { $problems.Add('EXPORT_OUTPUT_MISMATCH: batch.log writes RENDER_START after DONE; the rendered runner declares the clip before it exports it, so the declaration is not of this export') }
+            elseif ($batch.verified.count -eq 1 -and ($decl.index -gt $batch.verified.index -or ($batch.done.count -eq 1 -and $batch.verified.index -gt $batch.done.index))) {
+                $problems.Add('EXPORT_OUTPUT_MISMATCH: batch.log does not write RENDER_START, RENDER_VERIFIED and DONE in the order the rendered runner writes them, so they are not one export')
+            }
+            $outLeaf = [regex]::Split([string]$decl.out, '[\\/]')[-1]
+            if ($FirstName -is [string] -and -not [string]::Equals($outLeaf, $FirstName, [StringComparison]::Ordinal)) {
+                $problems.Add("EXPORT_OUTPUT_MISMATCH: RENDER_START declares out=$($decl.out), whose file is '$outLeaf', but output-manifest.json lists '$FirstName', so the declaration is not of this export's .mov")
+            }
+            if ($null -ne $batch.verified.fields -and -not [string]::Equals([string]$batch.verified.fields['dimensions'], [string]$decl.output, [StringComparison]::Ordinal)) {
+                $problems.Add("EXPORT_OUTPUT_MISMATCH: RENDER_START declares output=$($decl.output) but RENDER_VERIFIED decoded dimensions=$($batch.verified.fields['dimensions']), so the declaration and the verification are not of one .mov")
+            }
+        }
+    }
+    [pscustomobject]@{ problems = [string[]]@($problems); decl = $decl }
+}
+
+# EXPORT-RENDER-PIPE-TIMING-1 r2 (adversary A6 on a6f48506): whether a build emits this card's stages, read from that commit's own src/debug/StageTiming.h in the repo this module
+# ships in (read-only git): 'emits' (it defines MLV_STAGE_EXPORT_PIPE_WRITE), 'older' (it does not, or has no such file), 'unknown' (no 40-hex id, no commit of this repo, or git
+# did not answer). Keyed by repo and id, so one process asks git once per build.
+$script:RenderPipeMarkerPath = 'src/debug/StageTiming.h'
+$script:RenderPipeMarker = '#define MLV_STAGE_EXPORT_PIPE_WRITE'
+$script:RenderPipeBuildClassCache = [hashtable]::new([StringComparer]::Ordinal)
+
+function Test-DvRenderPipeMarkerDefined {
+    # (r4, adversary A6 on 7c66c004: a substring search read `# define MLV_STAGE_EXPORT_PIPE_WRITE ...`, legal preprocessor spacing, as 'older', and a header that only
+    # names the define in a comment as 'emits'.) True only when a directive line defines the macro: comments are removed first (block, then line), and the directive may
+    # carry blanks before and after its '#'.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    return ((Get-DvRenderPipeMarkerState $Text) -ceq 'defined')
+}
+
+function Get-DvRenderPipeMarkerState {
+    # (r4 fix 2, adversary A5 on 724d72ff: a directive spliced across lines with a backslash read undefined, and one inside `#if 0` or followed by `#undef` read defined.)
+    # Whether MLV_STAGE_EXPORT_PIPE_WRITE is defined at the end of the header, in the C translation order: line splices are joined first, then comments are removed, then
+    # the directives are read. 'defined' or 'undefined' when every #define / #undef of the macro sits where this model can decide it is live -- no conditional, the
+    # include guard (an outermost #ifndef G whose next directive is #define G), or a literal #if 0 / #if 1 chain with its #elif / #else -- and 'undecidable' otherwise
+    # (a define under #ifdef, an expression, an unbalanced chain), which the caller reads as 'unknown' and never caches.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return 'undefined' }
+    $code = [regex]::Replace($Text, '\\\r?\n', '')
+    $code = [regex]::Replace($code, '(?s)/\*.*?\*/', ' ')
+    $code = [regex]::Replace($code, '//[^\r\n]*', '')
+    $directives = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in ($code -split '\r?\n')) {
+        $m = [regex]::Match($line, '^[ \t]*#[ \t]*([A-Za-z_]+)(.*)$')
+        if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim())) }
+    }
+    $literal = { param($arg) if ($arg -match '^\(?[ \t]*0+[ \t]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t]*[1-9][0-9]*[ \t]*\)?$') { 'on' } else { 'unknown' } }
+    $stack = [System.Collections.Generic.List[hashtable]]::new()
+    $state = 'undefined'
+    for ($i = 0; $i -lt $directives.Count; $i++) {
+        $dir = $directives[$i][0]; $arg = $directives[$i][1]
+        $live = 'on'
+        foreach ($f in $stack) { if ($f.state -ceq 'off') { $live = 'off'; break } elseif ($f.state -ceq 'unknown') { $live = 'unknown' } }
+        if ($dir -ceq 'if') { $s = & $literal $arg; $stack.Add(@{ state = $s; literal = ($s -cne 'unknown'); taken = ($s -ceq 'on') }) }
+        elseif ($dir -ceq 'ifdef') { $stack.Add(@{ state = 'unknown'; literal = $false; taken = $false }) }
+        elseif ($dir -ceq 'ifndef') {
+            $guard = ($stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and $directives[$i + 1][0] -ceq 'define' -and $arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$' -and
+                      $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($arg) + '(?![A-Za-z0-9_])'))
+            $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
+        }
+        elseif ($dir -ceq 'elif' -or $dir -ceq 'else') {
+            if ($stack.Count -eq 0) { return 'undecidable' }
+            $top = $stack[$stack.Count - 1]
+            if (-not $top.literal) { $top.state = 'unknown' }
+            elseif ($top.taken) { $top.state = 'off' }
+            else {
+                $s = $(if ($dir -ceq 'else') { 'on' } else { & $literal $arg })
+                $top.state = $s; $top.taken = ($s -ceq 'on'); if ($s -ceq 'unknown') { $top.literal = $false }
+            }
+        }
+        elseif ($dir -ceq 'endif') { if ($stack.Count -eq 0) { return 'undecidable' }; $stack.RemoveAt($stack.Count - 1) }
+        elseif (($dir -ceq 'define' -or $dir -ceq 'undef') -and $arg -cmatch '^MLV_STAGE_EXPORT_PIPE_WRITE(?![A-Za-z0-9_])') {
+            if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
+            elseif ($live -ceq 'unknown') { $state = 'undecidable' }
+        }
+    }
+    if ($stack.Count -ne 0) { return 'undecidable' }
+    return $state
+}
+
+function Get-DvRenderPipeBuildClass {
+    param([AllowNull()][AllowEmptyString()][string]$BuildId, [string]$RepoRoot = '')
+    if ([string]::IsNullOrEmpty($RepoRoot)) { $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')) }
+    # (r2 fix 1, pass 4 A4: git and the runner accept a commit id in either case, so one build is one class however it is spelled)
+    # (r2 fix 2, adversary A4 on c2da7e24: \z, not $, which also matched before a trailing newline; an id that is present but not one 40-hex token is 'malformed', which
+    # the reader types, never 'unknown')
+    if ([string]::IsNullOrEmpty($BuildId)) { return 'unknown' }
+    if ([string]$BuildId -cnotmatch '\A[0-9a-fA-F]{40}\z') { return 'malformed' }
+    $BuildId = $BuildId.ToLowerInvariant()
+    $key = "$RepoRoot|$BuildId|$($script:RenderPipeMarkerPath)"
+    if ($script:RenderPipeBuildClassCache.ContainsKey($key)) { return $script:RenderPipeBuildClassCache[$key] }
+    # (r2 fix 1, pass 4 A5: only a header that was READ decides a class, and only a decided class is cached: a failed lookup -- no such object yet, a header git could not
+    # read, git not answering -- is 'unknown' this time and is asked again next time, never 'older')
+    $kind = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $BuildId)
+    if ($kind.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($kind.bytes)).Trim() -cne 'commit') { return 'unknown' }
+    $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-p', "${BuildId}:$($script:RenderPipeMarkerPath)")
+    if ($blob.exitCode -eq 0) {
+        # (r4 fix 2, adversary A5: a header whose define this model cannot decide is 'unknown', never cached)
+        $markerState = Get-DvRenderPipeMarkerState (ConvertTo-DvText $blob.bytes)
+        if ($markerState -ceq 'undecidable') { return 'unknown' }
+        $class = $(if ($markerState -ceq 'defined') { 'emits' } else { 'older' })
+    }
+    else {
+        # (r2 fix 2, adversary A4 on c2da7e24: a commit whose tree git READ and found without the header is a build before stage timing, so 'older'; a tree that lists it or
+        # that git could not read is still 'unknown')
+        # (r4, CI DG-GIT-PATHLIST on c7ec3ab8: -z, so the listing is NUL-terminated and never quoted; any byte at all is a listed path)
+        $tree = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('ls-tree', '-z', '--name-only', $BuildId, '--', $script:RenderPipeMarkerPath)
+        if ($tree.exitCode -ne 0 -or $tree.bytes.Length -gt 0) { return 'unknown' }
+        $class = 'older'
+    }
+    $script:RenderPipeBuildClassCache[$key] = $class
+    $class
+}
+
 function Test-DvExportStageLogRecords {
     # The rendered path's stage-timing log against the table above. Returns [pscustomobject]@{ perStage; problems }: perStage[stage][frame] = ms for each stage in
     # $script:ExportRenderedStages. A line that carries the tag and is not exactly one conforming record is a problem; a stage the reader does not know is checked
     # for shape and then ignored (it is another stage's record, not this one's).
+    # (EXPORT-RENDER-PIPE-TIMING-1: the once-per-clip stages in $script:ExportRenderedClipStages are kept apart, one entry per RECORD (frame, ms), never summed, so the
+    # caller can hold each to exactly one record: clipRecords[stage] = list of [pscustomobject]@{ frame; ms })
     param([string]$Text)
     $problems = [System.Collections.Generic.List[string]]::new()
     $perStage = @{}
     foreach ($name in $script:ExportRenderedStages) { $perStage[$name] = @{} }
+    $perStageD = @{}
+    foreach ($name in $script:ExportRenderedStages) { $perStageD[$name] = @{} }
+    $recCount = @{}
+    foreach ($name in $script:ExportRenderedStages) { $recCount[$name] = @{} }
+    $clipRecords = @{}
+    foreach ($name in $script:ExportRenderedClipStages) { $clipRecords[$name] = [System.Collections.Generic.List[object]]::new() }
     $bad = [System.Collections.Generic.List[string]]::new()
+    # r2 (adversary A4 + A5 on a6f48506): the producer writes ONE stream in order (StageTiming.h fprintf + fflush per note), so a record's place in it is evidence too: each
+    # llrawproc_dual_iso note is written right after the llrawproc note of its run (video_mlv.c mlv_note_llrawproc_dual_iso), and the drain and verify notes after every per-frame one
+    $prev = $null                                                  # the conforming record on the tagged line before this one (any stage), $null after a malformed one
+    $dualRecs = [System.Collections.Generic.List[object]]::new()   # each llrawproc_dual_iso record with the record it follows
+    $lastPerFrameLine = 0                                          # the line of the last per-frame record (any stage that is not a once-per-clip one)
+    $seq = [System.Collections.Generic.List[object]]::new()        # every tabled per-frame record in line order (r2 fix 1, pass 4 A2)
     $lineNo = 0
     foreach ($line in ($Text -split "`r?`n")) {
         $lineNo++
         if (-not $line.Contains($script:ExportStageLogTag)) { continue }
         $hit = [regex]::Match($line, $script:ExportStageLogRecord)
         $why = $null
-        if (-not $hit.Success) { $why = 'is not one record of the form frame=N stage=NAME ms=NUMBER' }
+        if (-not $hit.Success) { $why = 'is not one record of the form frame=N stage=NAME ms=NUMBER'; $prev = $null }
         else {
             $ms = [double]::Parse($hit.Groups['ms'].Value, [Globalization.CultureInfo]::InvariantCulture)
+            # (r2 fix 2, adversary A5 on c2da7e24: the record's EXACT figure, [decimal] from its text: the ceiling is held on it (86400000.000000001 parsed to a double rounds onto
+            # the ceiling), and the clip stages are summed from it, so a wall limit is never met by digits the double dropped)
+            $msD = [decimal]::Parse($hit.Groups['ms'].Value, [Globalization.CultureInfo]::InvariantCulture)
             $why = Get-DvExportTimingProblem $ms
+            if ($null -eq $why -and $msD -gt [decimal]$script:ExportTimingMaxMs) { $why = "is past the $($script:ExportTimingMaxMs) ms ceiling" }
+            if ($null -ne $why) { $prev = $null }
             if ($null -eq $why) {
                 $s = $hit.Groups['s'].Value
-                if (-not $perStage.ContainsKey($s)) { continue }
                 $f = $hit.Groups['f'].Value.TrimStart('0'); if ($f -eq '') { $f = '0' }
+                $before = $prev
+                $prev = [pscustomobject]@{ stage = $s; frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo }
+                if ($clipRecords.ContainsKey($s)) { $clipRecords[$s].Add([pscustomobject]@{ frame = $f; ms = $ms; msD = $msD; line = $lineNo }); continue }
+                $lastPerFrameLine = $lineNo   # (r2 fix 1, pass 4 A1: ANY per-frame record, a stage this reader does not table included; the producer writes none after the drain)
+                $seq.Add([pscustomobject]@{ stage = $s; frame = $f; line = $lineNo })   # (r2 fix 2, adversary A1 on c2da7e24: untabled stages are frame records too)
+                if (-not $perStage.ContainsKey($s)) { continue }
+                if ($s -ceq 'llrawproc_dual_iso') { $dualRecs.Add([pscustomobject]@{ frame = $f; msText = $hit.Groups['ms'].Value; line = $lineNo; after = $before }) }
                 $perStage[$s][$f] = $(if ($perStage[$s].ContainsKey($f)) { $perStage[$s][$f] + $ms } else { $ms })
+                # (r5, sol r4 B4: and the EXACT [decimal] sum beside it, which the containment means read: a double keeps about 15 digits, so 3500001.000000401 read as
+                # 3500001.0000004 and passed a limit it is past)
+                $perStageD[$s][$f] = $(if ($perStageD[$s].ContainsKey($f)) { $perStageD[$s][$f] + $msD } else { $msD })
+                $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
             }
         }
         if ($null -ne $why) { $bad.Add("line ${lineNo} $why") }
@@ -5308,7 +6287,64 @@ function Test-DvExportStageLogRecords {
         }
     }
     if ($overflow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($overflow.Count) accumulated per-frame stage timing(s) do not conform (first: $($overflow[0]))") }
-    [pscustomobject]@{ perStage = $perStage; problems = @($problems) }
+    # EXPORT-RENDER-PIPE-TIMING-1 r1 fix 2 (adversary A4 on 33f7a05a): this card's per-frame stages are NOT summed figures: BatchRunner.cpp notes export_scale and
+    # export_pipe_write once per frame, and video_mlv.c notes llrawproc_dual_iso once after each llrawproc record. A repeat would double the work subtracted from the wall (or
+    # turn a 0.000 frame active), so a frame carries exactly one record of each (llrawproc_dual_iso: as many as llrawproc on that frame, one when llrawproc is absent).
+    $repeats = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @('export_scale', 'export_pipe_write', 'llrawproc_dual_iso')) {
+        foreach ($f in @($recCount[$name].Keys | Sort-Object { [int64]$_ })) {
+            $owed = $(if ($name -ceq 'llrawproc_dual_iso' -and $recCount['llrawproc'].ContainsKey($f)) { $recCount['llrawproc'][$f] } else { 1 })
+            if ($recCount[$name][$f] -ne $owed) { $repeats.Add("$name frame $f has $($recCount[$name][$f]) record(s), $owed owed") }
+        }
+    }
+    if ($repeats.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($repeats.Count) frame(s) carry another count of a once-per-frame stage than the producer notes per frame, so no one figure of it is that frame's (first: $($repeats[0]))") }
+    # r2 (adversary A4 on a6f48506): per-frame SUMS lose the pairing (llrawproc 0 / dual-ISO 30 then llrawproc 31 / dual-ISO 0 summed to 31 / 30 and read every frame active). On a frame that
+    # carries llrawproc, each dual-ISO record is the record right after an llrawproc record of that frame and fits inside that one run (the containment slack, in [decimal]); with the
+    # per-frame counts above, every llrawproc run then has its own dual-ISO figure. (A frame with no llrawproc at all keeps the r1 rule: its dual-ISO leaf stands in for it in the sum groups.)
+    $unpaired = [System.Collections.Generic.List[string]]::new()
+    foreach ($d in $dualRecs) {
+        if (-not $perStage['llrawproc'].ContainsKey($d.frame)) { continue }
+        $a = $d.after
+        if ($null -eq $a -or $a.stage -cne 'llrawproc' -or $a.frame -cne $d.frame) { $unpaired.Add("line $($d.line) frame $($d.frame) does not follow an llrawproc record of that frame"); continue }
+        $child = [decimal]::Parse($d.msText, [Globalization.CultureInfo]::InvariantCulture); $parent = [decimal]::Parse($a.msText, [Globalization.CultureInfo]::InvariantCulture)
+        if ($child -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $unpaired.Add("line $($d.line) frame $($d.frame) is $($d.msText) ms inside the $($a.msText) ms llrawproc run it follows (line $($a.line))") }
+    }
+    if ($unpaired.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($unpaired.Count) llrawproc_dual_iso record(s) are not the dual-ISO share of the llrawproc run they follow (video_mlv.c notes it right after each llrawproc note, inside that run) (first: $($unpaired[0]))") }
+    # r2 fix 1 (adversary A2 on 2bd239b8): the frame loop (BatchRunner.cpp:541-567) renders a frame (processed16_total last), then scales it when the plan is scaled, then
+    # writes it to the pipe, and only then starts the next frame, in rising order. When the log carries the pipe or scale stage, that sequence is held: no pipe write or scale
+    # before its frame's processed16_total, no scale after its pipe write, no record of a frame after its pipe write, and each frame closed before the next one renders.
+    # (r2 fix 2, adversary A1 on c2da7e24: as ONE block per frame. video_mlv.c notes processed16_total right after processing, last of the render (video_mlv.c:7656-7661), so after
+    # it only that frame's export_scale and then its export_pipe_write follow; a frame's first record opens its block, and no record of another frame comes before the write closes it)
+    if (@($seq | Where-Object { $_.stage -ceq 'export_pipe_write' -or $_.stage -ceq 'export_scale' }).Count -gt 0) {
+        $order = $null; $closed = @{}; $open = $null; $p16Done = $false; $scaleDone = $false; $lastClosed = $null
+        foreach ($r in $seq) {
+            $at = "line $($r.line) records $($r.stage) for frame $($r.frame)"
+            if ($closed.ContainsKey($r.frame)) { $order = "$at after that frame's export_pipe_write"; break }
+            $isWrite = $r.stage -ceq 'export_pipe_write'; $isScale = $r.stage -ceq 'export_scale'
+            if ($null -eq $open) {
+                if ($isWrite -or $isScale) { $order = "$at before that frame's processed16_total"; break }
+                if ($null -ne $lastClosed -and [int64]$r.frame -le $lastClosed) { $order = "$at after frame $lastClosed was written (frames run one at a time in rising order)"; break }
+                $open = $r.frame; $p16Done = $false; $scaleDone = $false
+            }
+            elseif ($r.frame -cne $open) { $order = "$at while frame $open is not yet written (each frame is written before the next one renders)"; break }
+            if ($isWrite) {
+                if (-not $p16Done) { $order = "$at before that frame's processed16_total"; break }
+                $closed[$open] = $true; $lastClosed = [int64]$open; $open = $null
+            }
+            elseif ($isScale) {
+                if (-not $p16Done -or $scaleDone) { $order = "$at $(if ($scaleDone) { 'twice' } else { "before that frame's processed16_total" })"; break }
+                $scaleDone = $true
+            }
+            # (r5, sol r4 B2: a second processed16_total of an open frame is a second render total, which the sums above add into the timed work; the render notes it once)
+            elseif ($r.stage -ceq 'processed16_total') { if ($p16Done) { $order = "$at twice (the render notes its total once per frame)"; break }; $p16Done = $true }
+            elseif ($p16Done) { $order = "$at after that frame's processed16_total (the render's last note)"; break }
+        }
+        # (r5, sol r4 B2: a frame opened after the last write and never written -- a record of frame 1 after a one-frame cut's write -- is no frame of the loop: the loop writes
+        # every frame it renders before the next one or the drain)
+        if ($null -eq $order -and $null -ne $open) { $order = "frame $open is recorded but never written (no export_pipe_write closes it)" }
+        if ($null -ne $order) { $problems.Add("EXPORT_RECORD_INVALID: stage-timing.log is not in the frame loop's order (render, then export_scale, then export_pipe_write, frame by frame): $order") }
+    }
+    [pscustomobject]@{ perStage = $perStage; perStageD = $perStageD; clipRecords = $clipRecords; lastPerFrameLine = $lastPerFrameLine; problems = @($problems) }
 }
 
 function Get-DvExportEvidence {
@@ -5318,33 +6354,49 @@ function Get-DvExportEvidence {
     stage-timing log, and the output manifest. Runs nothing and opens nothing. Returns [pscustomobject]@{ metrics; stages; problems; classMismatch; classDetail }:
       metrics   flat scalars the leg's criteria read: framesRequested, framesExported, exportFramesSkipped, exportFramesFailed, profileFramesSucceeded (CDNG),
                 profileFramesFailed (CDNG), stageFramesSeen (ProRes), dualIsoActiveFrames, dualIsoClassAgrees, outputFileCount, outputBytes, wallSeconds,
-                exportFps, largestStage, largestStageShare; a metric the format cannot carry is null with <metric>CouldNotCheck naming why;
+                exportFps, largestStage, largestStageShare, and (ProRes only, EXPORT-RENDER-PIPE-TIMING-1) renderPipeTimed; a metric the format or the build cannot
+                carry is null with <metric>CouldNotCheck naming why;
       stages    the per-stage table (denominator, rows with samples / meanMs / medianMs / share, writer rows for CDNG, nesting and residual for ProRes);
       problems  typed reasons the run is no measurement (EXPORT_PROFILE_ABSENT -- also a profile / stage log with no stage figure, EXPORT_OUTPUT_MISMATCH, EXPORT_OUTPUT_NOT_DELETED, EXPORT_PROFILE_FOREIGN, EXPORT_BATCH_LOG_UNREADABLE);
       classMismatch  the run's own dual-ISO evidence disagrees with the leg's dualIsoExpected (CLIP_CLASS_MISMATCH).
     #>
     param([Parameter(Mandatory)][string]$Format, [Parameter(Mandatory)][int]$MaxFrames, [Parameter(Mandatory)][bool]$DualIsoExpected, [string]$ExpectedBuildId = '',
           [AllowNull()][AllowEmptyString()][string]$ProfileText = '', [AllowNull()][AllowEmptyString()][string]$StageLogText = '',
-          [AllowNull()][AllowEmptyString()][string]$BatchLogText = '', [AllowNull()][AllowEmptyString()][string]$OutputManifestText = '')
+          [AllowNull()][AllowEmptyString()][string]$BatchLogText = '', [AllowNull()][AllowEmptyString()][string]$OutputManifestText = '',
+          # EXPORT-RENDER-PIPE-TIMING-1 r1 fix 1 (adversary A2): reproduce the base reader's ProRes metrics and stage table for a stage log that carries none of that card's stages
+          # (a receipt written before it re-derives equal); ignored for CDNG and for any log that carries one of them
+          [switch]$LegacyRenderShape,
+          # r2 (adversary A6 on a6f48506): whether the build named by ExpectedBuildId emits this card's stages. 'derive' (the default, what both callers use) reads it from that
+          # commit's own src/debug/StageTiming.h (Get-DvRenderPipeBuildClass, read-only git); a test may name the class. ProRes only.
+          [ValidateSet('derive', 'emits', 'older', 'unknown')][string]$RenderPipeBuildClass = 'derive')
     $problems = [System.Collections.Generic.List[string]]::new()
     $m = [ordered]@{ framesRequested = $MaxFrames; framesExported = $null; exportFramesSkipped = $null; exportFramesFailed = $null; profileFramesSucceeded = $null
                      profileFramesFailed = $null; stageFramesSeen = $null; dualIsoActiveFrames = $null; dualIsoClassAgrees = $null; outputFileCount = $null; outputBytes = $null
                      wallSeconds = $null; exportFps = $null; largestStage = $null; largestStageShare = $null }
     $classMismatch = $false; $classDetail = $null
-    $wallExact = $null   # the DONE elapsed exactly as the log wrote it, [decimal]; null when there is no single DONE line (the wall gates then have nothing to compare)
+    $wallExact = $null   # the DONE elapsed exactly as the log wrote it plus half its last printed place (r5: the largest wall that figure rounds from), [decimal]; null when there is no single DONE line (the wall gates then have nothing to compare)
     $containmentAdvisory = @()   # (r18's advisory channel, kept EMPTY for the receipt shape the leg runner writes (receipt.export.containmentAdvisory): EXPORT-CDNG-STAGE-CONTAINMENT-1 r1 made the check gate again)
     # -- the batch log: exactly one DONE line for the one clip
     # (r7 A6: the counts are bounded to 15 digits, so a count that does not fit an int64 is no DONE line, typed below, and never an Int64 cast that throws)
-    $done = @([regex]::Matches([string]$BatchLogText, '(?m)^\[BATCH\] DONE (?<base>.+?) exported=(?<e>[0-9]{1,15}) skipped=(?<s>[0-9]{1,15}) elapsed=(?<t>[0-9]{1,12}(?:\.[0-9]{1,9})?)\r?$'))
+    # (EXPORT-RENDER-PIPE-TIMING-2 r2: the batch log is read ONCE, by the one line grammar (ConvertFrom-DvBatchExportLog), for DONE here and RENDER_START / RENDER_VERIFIED
+    # below; DONE is peeled from the right, exported= skipped= elapsed=, and its clip is the rest: the split the anchored DONE regex made, for CDNG too)
+    $batch = ConvertFrom-DvBatchExportLog -BatchLogText ([string]$BatchLogText)
+    $elapsedText = $(if ($null -ne $batch.done.fields) { [string]$batch.done.fields['elapsed'] } else { $null })
     if ([string]::IsNullOrEmpty($BatchLogText)) { $problems.Add('EXPORT_BATCH_LOG_UNREADABLE: batch.log is absent') }
-    elseif ($done.Count -ne 1) { $problems.Add("EXPORT_BATCH_LOG_UNREADABLE: batch.log carries $($done.Count) DONE line(s); one clip exports exactly one") }
+    elseif ($null -ne $batch.done.problem) { $problems.Add($batch.done.problem) }
     else {
-        $m.framesExported = [int64]$done[0].Groups['e'].Value
-        $m.exportFramesSkipped = [int64]$done[0].Groups['s'].Value
+        $m.framesExported = [int64]$batch.done.fields['exported']
+        $m.exportFramesSkipped = [int64]$batch.done.fields['skipped']
         $m.exportFramesFailed = $m.exportFramesSkipped
         # (EXPORT-CDNG-TOTAL-CONTAINMENT-1 r4 B1, opus r3: wallSeconds is the PUBLISHED figure, 6 decimals; the wall gates' limit is built from the exact matched elapsed, up to 9 decimals, never from it)
-        $wallExact = [decimal]::Parse($done[0].Groups['t'].Value, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture)
-        $m.wallSeconds = Get-DvExportRound ([double]::Parse($done[0].Groups['t'].Value, [Globalization.CultureInfo]::InvariantCulture))
+        $wallExact = [decimal]::Parse($elapsedText, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture)
+        # (EXPORT-RENDER-PIPE-TIMING-1 r5, sol r4 B4: the producer ROUNDS its elapsed to the places it prints -- BatchRunner.cpp DONE is QString::arg(ms / 1000.0, 0, 'f', 1), to
+        # the nearest tenth -- so the run's wall is up to half of the last printed place longer than the figure: 348 ms prints elapsed=0.3. The wall gates hold the timed work
+        # inside the LARGEST wall the figure admits, the figure plus half its last place (0.05 s at one decimal, 0.5 s at none), exact in [decimal].)
+        $wallPlaces = $(if ($elapsedText.Contains('.')) { $elapsedText.Split('.')[1].Length } else { 0 })
+        $wallHalfPlace = [decimal]0.5; for ($k = 0; $k -lt $wallPlaces; $k++) { $wallHalfPlace = $wallHalfPlace / [decimal]10 }
+        $wallExact = $wallExact + $wallHalfPlace
+        $m.wallSeconds = Get-DvExportRound ([double]::Parse($elapsedText, [Globalization.CultureInfo]::InvariantCulture))
         $m.exportFps = $(if ($m.wallSeconds -gt 0) { Get-DvExportRound ($m.framesExported / $m.wallSeconds) } else { $null })
     }
     # -- the output manifest the job wrote before it deleted the exported files
@@ -5375,6 +6427,16 @@ function Get-DvExportEvidence {
             $deleted = Get-DvProp $manifest 'deleted'
             if (-not ($deleted -is [bool] -and $deleted)) { $problems.Add('EXPORT_OUTPUT_NOT_DELETED: output-manifest.json does not record the exported footage as deleted from the venue (deleted is not true), so derived owner footage may remain there') }
         }
+    }
+    # EXPORT-RENDER-PIPE-TIMING-3 r1 (rule G1): the manifest's first / last record names, for the one verdict (Get-DvBatchExportBindingProblems) that binds DONE's clip
+    # to its CDNG witness here and RENDER_START on the ProRes route below; the Bachelor job calls the same function with the names it wrote
+    $mFirst = $(if ($null -ne $manifest) { Get-DvProp $manifest 'first' } else { $null }); $mLast = $(if ($null -ne $manifest) { Get-DvProp $manifest 'last' } else { $null })
+    $mFirstName = $(if ($mFirst -is [System.Management.Automation.PSCustomObject]) { Get-DvProp $mFirst 'name' } else { $null })
+    $mLastName = $(if ($mLast -is [System.Management.Automation.PSCustomObject]) { Get-DvProp $mLast 'name' } else { $null })
+    $mCount = $(if ($null -ne $manifest) { Get-DvExportInt64 (Get-DvProp $manifest 'count') } else { $null })
+    if ($Format -ceq 'cdng-lossless') {
+        $bind = Get-DvBatchExportBindingProblems -Batch $batch -Format $Format -OutputCount $mCount -FirstName $mFirstName -LastName $mLastName -ReadStart:$false
+        foreach ($p in $bind.problems) { $problems.Add($p) }
     }
     $stages = $null
     if ($Format -ceq 'cdng-lossless') {
@@ -5468,11 +6530,22 @@ function Get-DvExportEvidence {
     }
     else {
         $m.profileFramesSucceeded = $null; $m['profileFramesSucceededCouldNotCheck'] = 'a ProRes export is timed by the stage-timing log, not the export stage profiler'
-        $why = "$($script:ExportSuccessor): the rendered export path records no dual-ISO stage, so a ProRes leg cannot read its clip's dual-ISO class"
+        $buildClass = $RenderPipeBuildClass.ToLowerInvariant()   # (r2 fix 1, advisory A9: ValidateSet admits any case, so DERIVE derives too)
+        if ($buildClass -ceq 'derive') { $buildClass = Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId }
+        # EXPORT-RENDER-PIPE-TIMING-1: the clip's dual-ISO class and renderPipeTimed are read from the stage log below; a log from an older build (or no log) leaves each
+        # null with its reason and adds NO problem, so a receipt written before that card re-derives the same outcome (the leg's criteria, not the reader, refuse it)
+        $why = "$($script:ExportRenderPipeOlderBuild): the rendered export path records no llrawproc_dual_iso stage, so a ProRes leg cannot read its clip's dual-ISO class"
+        $whyPipe = "$($script:ExportRenderPipeOlderBuild): the rendered export path times no export_pipe_write, export_pipe_drain or export_verify stage"
+        if ([string]::IsNullOrEmpty($StageLogText)) { $why = 'stage-timing.log is absent'; $whyPipe = $why }
         $m['dualIsoActiveFramesCouldNotCheck'] = $why; $m['dualIsoClassAgreesCouldNotCheck'] = $why
-        $verified = @([regex]::Matches([string]$BatchLogText, '(?m)^\[BATCH\] RENDER_VERIFIED \S+ decoded_frames=(?<n>[0-9]{1,15})(?=\s|$)'))   # r15 (pass14 A2): the token ends at whitespace or the line end, so 480.5, 480-1 and 480/2 verify nothing (a word boundary also ends it at '.')
-        if ($verified.Count -ne 1) { $problems.Add("EXPORT_OUTPUT_MISMATCH: batch.log carries $($verified.Count) RENDER_VERIFIED line(s); the batch's own verification of the .mov must pass exactly once") }
-        elseif ($null -ne $m.framesExported -and [int64]$verified[0].Groups['n'].Value -ne $m.framesExported) { $problems.Add("EXPORT_OUTPUT_MISMATCH: the batch verified $($verified[0].Groups['n'].Value) decoded frame(s) but exported $($m.framesExported)") }
+        $m['renderPipeTimed'] = $null; $m['renderPipeTimedCouldNotCheck'] = $whyPipe
+        # EXPORT-RENDER-PIPE-TIMING-2 r2: the one RENDER_VERIFIED line, read by the line grammar (ConvertFrom-DvBatchExportLog) for the clip DONE names (r2 A8: the runner prints
+        # both with the one baseName): exactly one line of the kind, every field once at its position (decoded_frames= .. bytes= left to right, the probe trailer peeled from
+        # the right of the verbatim container_probe= path), each value of its shape (r15: 480.5, 480-1 and 480/2 are no u15), or EXPORT_OUTPUT_MISMATCH; with no one
+        # readable DONE line it adds its count problem only
+        $verified = $batch.verified
+        if ($null -ne $verified.problem) { $problems.Add($verified.problem) }
+        elseif ($null -ne $verified.fields -and $null -ne $m.framesExported -and [int64]$verified.fields['decoded_frames'] -ne $m.framesExported) { $problems.Add("EXPORT_OUTPUT_MISMATCH: the batch verified $($verified.fields['decoded_frames']) decoded frame(s) but exported $($m.framesExported)") }
         if ([string]::IsNullOrEmpty($StageLogText)) { $problems.Add('EXPORT_PROFILE_ABSENT: stage-timing.log is absent') }
         else {
             # r7: ONE schema (Test-DvExportStageLogRecords) -- every line that carries the tag is one conforming record, or the log is INVALID with a typed reason
@@ -5489,19 +6562,44 @@ function Get-DvExportEvidence {
             $batchWall = $(if ($null -ne $m.framesExported -and $m.framesExported -gt 0 -and $null -ne $m.wallSeconds) { Get-DvExportRound ($m.wallSeconds * 1000.0 / $m.framesExported) } else { $null })
             $p16 = Get-DvExportStageRow -Values @($perStage['processed16_total'].Values) -Denominator $null
             $rowsOut = [ordered]@{}
-            foreach ($name in $script:ExportRenderedStages) { $rowsOut[$name] = Get-DvExportStageRow -Values @($perStage[$name].Values) -Denominator $p16.meanMs }
-            $untimed = $(if ($null -ne $batchWall -and $null -ne $p16.meanMs) { Get-DvExportRound ($batchWall - $p16.meanMs) } else { $null })
+            # (EXPORT-RENDER-PIPE-TIMING-1: export_scale and export_pipe_write follow processed16_total, so they are published with no share of it)
+            foreach ($name in $script:ExportRenderedStages) { $rowsOut[$name] = Get-DvExportStageRow -Values @($perStage[$name].Values) -Denominator $(if ($name -cin $script:ExportRenderedOutsideDenominator) { $null } else { $p16.meanMs }) }
+            $clipRecords = $records.clipRecords
+            $clipRowsOut = [ordered]@{}
+            foreach ($name in $script:ExportRenderedClipStages) { $clipRowsOut[$name] = Get-DvExportStageRow -Values @($clipRecords[$name] | ForEach-Object { $_.ms }) -Denominator $null }
+            # EXPORT-RENDER-PIPE-TIMING-1: the TIMED per-frame work is processed16_total plus the per-frame pipe stages plus the once-per-clip stages spread over the exported
+            # frames. A log with none of the pipe stages (a build before that card) times processed16_total alone, exactly as before.
+            $pipePresent = (@($script:ExportRenderedOutsideDenominator | Where-Object { $perStage[$_].Count -gt 0 }).Count + @($script:ExportRenderedClipStages | Where-Object { $clipRecords[$_].Count -gt 0 }).Count) -gt 0
+            $clipSumMs = [decimal]0; foreach ($name in $script:ExportRenderedClipStages) { foreach ($r in $clipRecords[$name]) { $clipSumMs += [decimal]$r.msD } }   # (r2 fix 2, A5: exact)
+            $framesForClip = $(if ($null -ne $m.framesExported -and $m.framesExported -gt 0) { [decimal]$m.framesExported } else { $null })
+            $perStageD = $records.perStageD   # (r5, sol r4 B4: the exact record figures)
+            $exactTimed = Get-DvExportExactMean @($perStageD['processed16_total'].Values)
+            $roundedTimed = $p16.meanMs
+            if ($pipePresent -and $null -ne $exactTimed) {
+                foreach ($name in $script:ExportRenderedOutsideDenominator) {
+                    $e = Get-DvExportExactMean @($perStageD[$name].Values)
+                    if ($null -ne $e) { $exactTimed += $e; $roundedTimed += $rowsOut[$name].meanMs }
+                }
+                if ($null -ne $framesForClip) { $exactTimed += $clipSumMs / $framesForClip; $roundedTimed += [double]($clipSumMs / $framesForClip) }
+                elseif ($clipSumMs -gt 0) { $exactTimed = $null; $roundedTimed = $null }   # (no exported-frame count to spread the clip stages over: nothing to compare)
+            }
+            $untimed = $(if ($null -ne $batchWall -and $null -ne $roundedTimed) { Get-DvExportRound ($batchWall - $roundedTimed) } else { $null })
             # r11 (sol r9 B2 (a)): the measured per-frame work is inside the batch's elapsed (typed INVALID otherwise); a residual the logging precision made slightly negative is 0, never a negative stage
-            $wallContainment = Get-DvExportWallContainmentProblem -WallSeconds $wallExact -Frames $m.framesExported -StageName 'processed16_total' -StageMeanMs (Get-DvExportExactMean @($perStage['processed16_total'].Values))
+            $timedName = $(if ($pipePresent) { 'timed_per_frame (processed16_total + export_scale + export_pipe_write + (export_pipe_drain + export_verify) / frames exported)' } else { 'processed16_total' })
+            $wallContainment = Get-DvExportWallContainmentProblem -WallSeconds $wallExact -Frames $m.framesExported -StageName $timedName -StageMeanMs $exactTimed
             if ($null -ne $wallContainment) { $problems.Add($wallContainment) }
             elseif ($null -ne $untimed -and $untimed -lt 0) { $untimed = 0.0 }
             $disjoint = $(if ($null -ne $rowsOut['debayered_frame'].meanMs -and $null -ne $rowsOut['processing'].meanMs) { Get-DvExportRound ($rowsOut['debayered_frame'].meanMs + $rowsOut['processing'].meanMs) } else { $null })
             $within = $(if ($null -ne $disjoint -and $null -ne $p16.meanMs -and $p16.meanMs -gt 0) { [math]::Abs($disjoint - $p16.meanMs) / $p16.meanMs -le 0.05 } else { $null })
             $largest = @($script:ExportRenderedTopLevel | Where-Object { $null -ne $rowsOut[$_].meanMs } | Sort-Object { -[double]$rowsOut[$_].meanMs } | Select-Object -First 1)
-            $stages = [ordered]@{ denominator = 'processed16_total'; denominatorMeanMs = $p16.meanMs; denominatorMedianMs = $p16.medianMs; rows = $rowsOut; nesting = $script:ExportRenderedNesting
+            $untimedText = $(if ($pipePresent) { "batch wall per frame minus processed16_total, export_scale, export_pipe_write and (export_pipe_drain + export_verify) / frames exported; what is left (clip open, receipt apply, frame plan and ffmpeg start before the first frame, the encoder diagnostics read and the frame-buffer and clip teardown between the drain and the verify, and the publish) is not timed per stage by the app" }
+                             else { "$($script:ExportRenderPipeOlderBuild): batch wall per frame minus processed16_total (clip open, pipe write, ffmpeg back-pressure, finish and verify) is not timed per stage by the app" })
+            $drainVerifyText = $(if ($pipePresent) { 'export_pipe_drain and export_verify are timed once per clip (clipRows) and spread over the exported frames in untimedPerFrameMs' }
+                                 else { "$($script:ExportRenderPipeOlderBuild): the rendered path times no drain or verify stage" })
+            $stages = [ordered]@{ denominator = 'processed16_total'; denominatorMeanMs = $p16.meanMs; denominatorMedianMs = $p16.medianMs; rows = $rowsOut; clipRows = $clipRowsOut; nesting = $script:ExportRenderedNesting
                                   disjointSumMs = $disjoint; disjointWithin5Percent = $within; batchWallPerFrameMs = $batchWall; untimedPerFrameMs = $untimed
-                                  untimed = "$($script:ExportSuccessor): batch wall per frame minus processed16_total (clip open, pipe write, ffmpeg back-pressure, finish and verify) is not timed per stage by the app"
-                                  drainVerify = "$($script:ExportSuccessor): the rendered path times no drain or verify stage"
+                                  untimed = $untimedText
+                                  drainVerify = $drainVerifyText
                                   largestStage = $(if ($largest.Count) { [string]$largest[0] } else { $null }) }
             if ($largest.Count) { $m.largestStage = [string]$largest[0]; $m.largestStageShare = $rowsOut[[string]$largest[0]].share }
             # adversary r2 A2: processed16_total alone is no breakdown; both disjoint children (debayered_frame, processing) must be present and the denominator positive
@@ -5511,7 +6609,7 @@ function Get-DvExportEvidence {
             # decompress, llrawproc) is timed on exactly processed16_total's frames or on none at all (a stage the app did not run is absent, never partial)
             # r8 fix 2 (adversary r8 A1): and each stage's mean is inside the stage that contains it (the rendered stage tree in $script:ExportRenderedContainment)
             $means = @{}
-            foreach ($name in $script:ExportRenderedStages) { $means[$name] = Get-DvExportExactMean @($perStage[$name].Values) }   # (unrounded: sol r1 B3)
+            foreach ($name in $script:ExportRenderedStages) { $means[$name] = Get-DvExportExactMean @($perStageD[$name].Values) }   # (unrounded: sol r1 B3; exact record figures: r5, sol r4 B4)
             $containment = Get-DvExportContainmentProblem -Means $means -Pairs $script:ExportRenderedContainment -SumGroups $script:ExportRenderedSumGroups
             if ($null -ne $containment) { $problems.Add($containment) }
             $p16Frames = $perStage['processed16_total']
@@ -5524,6 +6622,167 @@ function Get-DvExportEvidence {
                 $frames.Count -gt 0 -and ($frames.Count -ne $p16Frames.Count -or @($frames.Keys | Where-Object { -not $p16Frames.ContainsKey($_) }).Count -gt 0) })
             if ($m.stageFramesSeen -gt 0 -and $otherWindow.Count -gt 0) {
                 $problems.Add("EXPORT_STAGE_WINDOW_MISMATCH: stage-timing.log times $($otherWindow -join ' / ') on frames other than the $($p16Frames.Count) processed16_total is timed on, so their shares are of another window")
+            }
+            # EXPORT-RENDER-PIPE-TIMING-1: a once-per-clip stage, when present, is exactly ONE record (a second drain or verify is no one measurement of this clip: two
+            # records are never summed into one) on the last frame processed16_total is timed on (BatchRunner.cpp notes both with cutOut - 1)
+            $lastFrame = $(if ($p16Frames.Count -gt 0) { [string](@($p16Frames.Keys | ForEach-Object { [int64]$_ }) | Measure-Object -Maximum).Maximum } else { $null })
+            foreach ($name in $script:ExportRenderedClipStages) {
+                $recs = @($clipRecords[$name])
+                if ($recs.Count -gt 1) { $problems.Add("EXPORT_RECORD_INVALID: stage-timing.log records $name $($recs.Count) times; a clip runs it exactly once, so no one figure of it is this clip's") }
+                elseif ($recs.Count -eq 1 -and $null -ne $lastFrame -and [string]$recs[0].frame -cne $lastFrame) {
+                    $problems.Add("EXPORT_STAGE_WINDOW_MISMATCH: stage-timing.log records $name on frame $($recs[0].frame), not on the last frame ($lastFrame) processed16_total is timed on, so it is not this window's")
+                }
+                # r2 (adversary A5 on a6f48506): and in the producer's order: the drain after the frame loop (BatchRunner.cpp pipeline.finish), the verify after the drain
+                elseif ($recs.Count -eq 1 -and $recs[0].line -lt $records.lastPerFrameLine) {
+                    $problems.Add("EXPORT_RECORD_INVALID: stage-timing.log records $name on line $($recs[0].line), before the last per-frame record (line $($records.lastPerFrameLine)); the producer notes it once after every frame is written, so it is not this clip's")
+                }
+            }
+            $drainRecs = @($clipRecords['export_pipe_drain']); $verifyRecs = @($clipRecords['export_verify'])
+            if ($drainRecs.Count -eq 1 -and $verifyRecs.Count -eq 1 -and $verifyRecs[0].line -lt $drainRecs[0].line) {
+                $problems.Add("EXPORT_RECORD_INVALID: stage-timing.log records export_verify (line $($verifyRecs[0].line)) before export_pipe_drain (line $($drainRecs[0].line)); the producer verifies the .mov only after the encoder has drained")
+            }
+            # the clip's dual-ISO class: every timed frame carries the figure; 0 ms on every frame = no reconstruction, any frame above 0 = UNKNOWN (r3, fail closed: an attempt's
+            # time is no applied reconstruction; the CDNG profile's active = ms > 0 rule above is EXPORT-VENUE-LEG-1's and is not changed here). Absent: an older build,
+            # null with the reason above and no problem. On another window than processed16_total's: null (the window check above has typed it).
+            $dual = $perStage['llrawproc_dual_iso']
+            if ($dual.Count -gt 0) {
+                $sameWindow = $p16Frames.Count -gt 0 -and $dual.Count -eq $p16Frames.Count -and @($dual.Keys | Where-Object { -not $p16Frames.ContainsKey($_) }).Count -eq 0
+                if (-not $sameWindow) {
+                    $m.dualIsoClassAgrees = $null; $m.dualIsoActiveFrames = $null
+                    $m['dualIsoActiveFramesCouldNotCheck'] = 'llrawproc_dual_iso is not timed on exactly the frames processed16_total is timed on (EXPORT_STAGE_WINDOW_MISMATCH), so the class is not readable'
+                    $m['dualIsoClassAgreesCouldNotCheck'] = $m['dualIsoActiveFramesCouldNotCheck']
+                }
+                else {
+                    # r3 (adversary A2 on c2da7e24): FAIL CLOSED. A time above 0 ms is the dual-ISO ATTEMPT's, never proof the reconstruction applied: llrawproc.c:6019 times
+                    # the attempt and dualiso.c:7484-7487 refuses a receipt's dualIsoInterpolation 2 inside it (the worker then restores the frame and publishes the elapsed
+                    # attempt), and the rendered path publishes no producer signal that it APPLIED. So a frame timed above 0 is no active frame: the class of a run with any
+                    # is a typed UNKNOWN (null, never PASS on dualIsoClassAgrees). A run timed 0 on every frame ran no reconstruction (the class is readable, as before), and
+                    # a no-dual-ISO leg whose run attempted dual-ISO is the class mismatch it was (one was tried where none was owed).
+                    $m.Remove('dualIsoActiveFramesCouldNotCheck'); $m.Remove('dualIsoClassAgreesCouldNotCheck')
+                    $attempted = @($dual.Values | Where-Object { [double]$_ -gt 0 }).Count
+                    if ($attempted -eq 0) {
+                        # r5 (sol r4 B8): a 0.000 figure is a ROUNDED one (StageTiming.h prints %.3f), so an attempt under half a microsecond prints it too: 0 ms on every frame
+                        # proves no frame was RECONSTRUCTED (a reconstruction is far longer), which is the dual-ISO leg's mismatch, but never that no attempt ran, so a
+                        # no-dual-ISO leg's agreement is not readable from it (UNKNOWN until the producer's applied signal, as above)
+                        if ($DualIsoExpected) {
+                            $m.dualIsoActiveFrames = [int64]0
+                            $m.dualIsoClassAgrees = $false
+                            # r6 (sol r5 B8): the detail reports the observed ROUNDED figure and what it shows (no reconstruction), never that no attempt ran
+                            $classMismatch = $true; $classDetail = "CLIP_CLASS_MISMATCH: dualIsoExpected is true but llrawproc_dual_iso reads 0.000 ms on every one of $($p16Frames.Count) timed frame(s); the figure is rounded to the microsecond (StageTiming.h %.3f), so it shows that no frame was reconstructed (a reconstruction takes far longer than half a microsecond), not whether a shorter dual-ISO attempt ran"
+                        }
+                        else {
+                            $zero = "$($script:ExportDualIsoAppliedUnknown): llrawproc_dual_iso reads 0.000 ms on every one of $($p16Frames.Count) timed frame(s), and the figure is rounded to the microsecond (StageTiming.h %.3f), so it cannot show that no dual-ISO attempt ran until the producer publishes an applied signal ($($script:ExportDualIsoAppliedSuccessor))"
+                            $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $zero
+                            $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $zero
+                        }
+                    }
+                    else {
+                        $unknown = "$($script:ExportDualIsoAppliedUnknown): llrawproc_dual_iso is above 0 ms on $attempted of $($p16Frames.Count) timed frame(s), and a time above 0 is the attempt's (llrawproc.c times it, dualiso.c can refuse the reconstruction inside it), so whether dual-ISO was applied is not readable until the producer publishes an applied signal ($($script:ExportDualIsoAppliedSuccessor))"
+                        $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unknown
+                        $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $unknown
+                        if (-not $DualIsoExpected) {
+                            $m.dualIsoClassAgrees = $false; $m.Remove('dualIsoClassAgreesCouldNotCheck')
+                            $classMismatch = $true; $classDetail = "CLIP_CLASS_MISMATCH: dualIsoExpected is false but $attempted of $($p16Frames.Count) timed frame(s) attempted dual-ISO processing (llrawproc_dual_iso above 0 ms)"
+                        }
+                    }
+                }
+            }
+            # renderPipeTimed: the pipe write on every frame processed16_total is timed on, and one drain and one verify. Absent (none of the three): an older build, null.
+            $pipeWrite = $perStage['export_pipe_write']
+            if ($pipeWrite.Count -gt 0 -or $clipRecords['export_pipe_drain'].Count -gt 0 -or $clipRecords['export_verify'].Count -gt 0) {
+                $m.Remove('renderPipeTimedCouldNotCheck')
+                $m.renderPipeTimed = ($p16Frames.Count -gt 0 -and $pipeWrite.Count -eq $p16Frames.Count -and @($pipeWrite.Keys | Where-Object { -not $p16Frames.ContainsKey($_) }).Count -eq 0 `
+                                      -and $clipRecords['export_pipe_drain'].Count -eq 1 -and $clipRecords['export_verify'].Count -eq 1)
+            }
+            # r1 fix 2 (adversary A5 on 33f7a05a): ANY of this card's stages is proof the build emits them all (video_mlv.c notes llrawproc_dual_iso beside every llrawproc note,
+            # BatchRunner.cpp notes the pipe write per frame and the drain and verify once per clip, all under the one MLVAPP_STAGE_TIMING switch), so a log carrying some
+            # and missing another is an INCOMPLETE capture: no older build (the older-build reasons are replaced) and no product result (INVALID, naming what is missing)
+            $cardRequired = @('llrawproc_dual_iso', 'export_pipe_write', 'export_pipe_drain', 'export_verify')
+            $hasStage = { param($n) if ($clipRecords.ContainsKey($n)) { $clipRecords[$n].Count -gt 0 } else { $perStage[$n].Count -gt 0 } }
+            $cardSeen = @(@($cardRequired) + @('export_scale') | Where-Object { & $hasStage $_ })
+            # r2 (adversary A6 on a6f48506): the build identity decides too. A build whose own StageTiming.h defines this card's stages times them all, so a log of that build
+            # with NONE of them is an incomplete capture (a stale or foreign stage log beside this build's batch log), never an older build's reading; and a log carrying them
+            # beside a build that cannot emit them is not that build's log. A build this repo cannot name ('unknown': no 40-hex id, or no commit of it here) keeps the r1 reading.
+            if ($buildClass -ceq 'malformed') {
+                $problems.Add("EXPORT_PROFILE_FOREIGN: the expected build id is not one 40-hex commit id, so stage-timing.log cannot be bound to the build the job ran")
+            }
+            if ($cardSeen.Count -gt 0 -and $buildClass -ceq 'older') {
+                $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($cardSeen -join ' / '), which build $ExpectedBuildId cannot emit (its src/debug/StageTiming.h defines no EXPORT-RENDER-PIPE-TIMING-1 stage), so the log is not the build's the job ran")
+            }
+            $pipeRoute = ($cardSeen.Count -gt 0 -or $buildClass -ceq 'emits')
+            if ($pipeRoute) {
+                $cardMissing = @($cardRequired | Where-Object { -not (& $hasStage $_) })
+                if ($cardMissing.Count -gt 0) {
+                    $incomplete = $(if ($cardSeen.Count -gt 0) { "the capture is incomplete: stage-timing.log carries $($cardSeen -join ' / ') of EXPORT-RENDER-PIPE-TIMING-1 but no $($cardMissing -join ' / '), and a build that times one times them all" }
+                                    else { "the capture is incomplete: build $ExpectedBuildId times every EXPORT-RENDER-PIPE-TIMING-1 stage (its src/debug/StageTiming.h defines them) but stage-timing.log carries no $($cardMissing -join ' / ')" })
+                    $problems.Add("EXPORT_PROFILE_ABSENT: $incomplete, so the run reads no product result")
+                    if ($cardMissing -ccontains 'llrawproc_dual_iso') { $m['dualIsoActiveFramesCouldNotCheck'] = $incomplete; $m['dualIsoClassAgreesCouldNotCheck'] = $incomplete }
+                    if ($null -eq $m.renderPipeTimed) { $m['renderPipeTimedCouldNotCheck'] = $incomplete }
+                }
+            }
+            # EXPORT-RENDER-PIPE-TIMING-2 r4 (sol r3 B3; adversary pass 2 A4 on 2d8e9bf2): on an older or unnamed build with none of this card's stages, a PRESENT
+            # RENDER_START is read too, by the one grammar, the declaration's own checks and the same bindings (order, the manifest's .mov, the verified dimensions, the
+            # timed window: the older producer prints the same line, BatchRunner.cpp:470 on 2b796198, and runs the same loop); an absent one adds nothing there, so a
+            # receipt from a build before the declaration re-derives the same. Only scaled= stays with this card's route: an older build times no export_scale.
+            if ($pipeRoute -or $batch.start.count -gt 0) {
+                # r1 fix 2 (adversary A3 on 33f7a05a): the producer's own RENDER_START line (BatchRunner.cpp:471) declares scaled=true|false; export_scale is timed on every
+                # frame exactly when it is true (the window check above holds a partial one), so a scaled plan with none and an unscaled plan with some are other runs' figures
+                # r2 (adversary A2, A3, A5 on a6f48506): the line is read WHOLE, in the producer's exact field order (Get-DvRenderStartDeclaration), for DONE's clip, before
+                # RENDER_VERIFIED and DONE; and its cut is the frame window: the producer's loop (BatchRunner.cpp:541) times frames cutIn-1 .. cutOut-1 and nothing else
+                # (EXPORT-RENDER-PIPE-TIMING-2 r2: from the batch log's one read, ConvertFrom-DvBatchExportLog; the order check uses each line's parsed start offset)
+                # r5 (sol r4 B3): the declaration is of THIS output. out= is the path the runner publishes the .mov to (BatchRunner.cpp finalPath), and the job's manifest
+                # names the one .mov it found (export-stage-job.ps1 first.name, the file's leaf): another leaf is another export's declaration. RENDER_VERIFIED's dimensions=
+                # are the decoded .mov's (outWidth x outHeight, the frame plan's), so they are the declared output= or the two lines are not one export.
+                # r6 (sol r5 B3): dimensions= is a REQUIRED field read at the producer's token position (BatchRunner.cpp:803 writes it fifth after the tag, between
+                # decoded_frame_bytes= and bytes=), never by a substring scan of the whole line: a line without it at that position is not the producer's verification
+                # of this .mov (INVALID), and text after it (container_probe= prints the probe path verbatim, which may hold ' dimensions=') is never the field
+                # (EXPORT-RENDER-PIPE-TIMING-2 r2: the line grammar holds dimensions= to its one position and shape, so this binds the parsed field; a verification that
+                # failed the grammar has its one problem above and adds nothing here)
+                # EXPORT-RENDER-PIPE-TIMING-3 r1 (sol r4 B4, ONE verdict): the declaration, the order, the out= leaf and the dimensions binding above are
+                # Get-DvBatchExportBindingProblems (moved there verbatim, same messages and order), which the Bachelor job calls too. The two agree on a PRESENT
+                # RENDER_START and on the CDNG witness; they differ on an ABSENT one: this route requires RENDER_START, while the job reads it only when present
+                # (-ReadStart count>0), so the job can say EXPORT_CAPTURED where this reader says INVALID. The receipt still reads INVALID, since the leg's verdict is this
+                # reader's re-derivation (Invoke-VenueLeg.ps1:760-765), and an emitting app always prints RENDER_START on the rendered route (BatchRunner.cpp:471)
+                # (TIMING-3 r2 F3, key3 r1 row 1). scaled= and the frame window stay here, on its decl, only when the declaration reads.
+                # (READER-HARDENING-1 r1, sol r2 B2: "agree" is on the shared bindings only; the scale and window checks below are this reader's alone, so they differ too)
+                $bind = Get-DvBatchExportBindingProblems -Batch $batch -Format $Format -OutputCount $mCount -FirstName $mFirstName -LastName $mLastName -ReadStart:$true
+                $decl = $bind.decl
+                $scale = $perStage['export_scale']
+                foreach ($p in $bind.problems) { $problems.Add($p) }
+                if ($null -eq $decl.problem) {
+                    if ($pipeRoute -and $decl.scaled -and $scale.Count -eq 0) { $problems.Add('EXPORT_PROFILE_ABSENT: RENDER_START declares scaled=true but stage-timing.log times no export_scale; a scaled frame plan times it on every frame') }
+                    elseif ($pipeRoute -and -not $decl.scaled -and $scale.Count -gt 0) { $problems.Add("EXPORT_STAGE_WINDOW_MISMATCH: RENDER_START declares scaled=false but stage-timing.log times export_scale on $($scale.Count) frame(s); an unscaled frame plan runs no scale") }
+                    $lo = $decl.cutIn - 1; $hi = $decl.cutOut - 1
+                    $outside = @($p16Frames.Keys | Where-Object { $k = [int64]$_; $k -lt $lo -or $k -gt $hi })
+                    if ($p16Frames.Count -ne $decl.frames -or $outside.Count -gt 0) {
+                        $problems.Add("EXPORT_STAGE_WINDOW_MISMATCH: stage-timing.log times processed16_total on $($p16Frames.Count) frame(s), $($outside.Count) of them outside frames $lo..$hi; RENDER_START declares cutIn=$($decl.cutIn) cutOut=$($decl.cutOut), and the producer's loop times frames cutIn-1 .. cutOut-1 only, so the log is of another window")
+                    }
+                }
+            }
+        }
+        # r1 fix 1 (adversary A2): the base reader's shape, for old-format evidence only (no log, or a log with none of the new stages). The problems and the outcome are the
+        # same either way (an old-format log adds no problem); only the published metrics and stage table are projected back to the fields and texts the base wrote.
+        # (r2: never for a build that emits this card's stages: its receipt is of this shape, and its log without them is the incomplete capture typed above)
+        if ($LegacyRenderShape -and $buildClass -cne 'emits') {
+            $newStageSeen = $false
+            if (-not [string]::IsNullOrEmpty($StageLogText)) {
+                # r2 (adversary A1 on a6f48506): each filter is wrapped in @(), so zero or one matching stage is an array with a Count under Set-StrictMode -Version Latest
+                # (a bare pipeline result is $null or a scalar, and .Count on it threw PropertyNotFoundStrict)
+                $newStageSeen = @(@('llrawproc_dual_iso') + @($script:ExportRenderedOutsideDenominator) | Where-Object { $perStage[$_].Count -gt 0 }).Count -gt 0 -or
+                                @(@($script:ExportRenderedClipStages) | Where-Object { $clipRecords[$_].Count -gt 0 }).Count -gt 0
+            }
+            if (-not $newStageSeen) {
+                $m.Remove('renderPipeTimed'); $m.Remove('renderPipeTimedCouldNotCheck')
+                $m['dualIsoActiveFramesCouldNotCheck'] = $script:ExportRenderedLegacyDualIso; $m['dualIsoClassAgreesCouldNotCheck'] = $script:ExportRenderedLegacyDualIso
+                if ($null -ne $stages) {
+                    $legacyRows = [ordered]@{}
+                    foreach ($name in $script:ExportRenderedLegacyStages) { $legacyRows[$name] = $stages.rows[$name] }
+                    $stages.rows = $legacyRows
+                    $stages.Remove('clipRows')
+                    $stages.nesting = $script:ExportRenderedLegacyNesting
+                    $stages.untimed = $script:ExportRenderedLegacyUntimed
+                    $stages.drainVerify = $script:ExportRenderedLegacyDrainVerify
+                }
             }
         }
     }
@@ -5541,7 +6800,7 @@ function Get-DvExportOutcome {
     $base = Resolve-DvJobOutcome -ResultToken $ResultToken -ExitCode $ExitCode
     # Only the export's own failure terminals are a product FAIL. A clip-length refusal (the job's RESULT is the gate's verdict), an owner-footage or work-dir
     # refusal, a missing RESULT line or any unknown token falls through Resolve-DvJobOutcome to FAIL; for an export leg that is no measurement: INVALID.
-    if ($base.outcome -eq 'FAIL' -and $ResultToken -cnotin $script:ExportFailResults) {
+    if ($base.outcome -eq 'FAIL' -and -not (Test-DvOrdinalIn $ResultToken $script:ExportFailResults)) {
         $why = $(if ($ResultToken -cin $script:PlayLengthRefusalReasons) { 'the clip failed the export length gate' } else { 'not an export failure terminal' })
         return [pscustomobject]@{ outcome = 'INVALID'; detail = "$(if ([string]::IsNullOrEmpty($ResultToken)) { 'no RESULT line' } else { $ResultToken }) (job exit ${ExitCode}): $why, so it is no product result"; criteria = $null }
     }
@@ -5652,14 +6911,24 @@ function Test-DvExportReceiptValid {
         # r8 (adversary r7 pass A4): the Int64 parse admits 2147483648, and the [int] narrowing below threw before this function could return its typed INVALID
         elseif ($exit -lt [int64][int]::MinValue -or $exit -gt [int64][int]::MaxValue) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json exitCode is outside the 32-bit range a process exit code has') }
         else {
+            # EXPORT-RENDER-PIPE-TIMING-1 r1 fix 1 (adversary A2): a ProRes receipt whose stored metrics carry no renderPipeTimed was written by a reader before that card; over
+            # old-format evidence it is re-derived in that reader's shape (a log that carries one of the new stages is re-derived in the new shape whatever the receipt says)
+            $storedMetrics = Get-DvProp $Receipt 'metrics'
+            # (r1 fix 2, adversary A2 on 33f7a05a: the same metrics parsed -AsHashtable are the same receipt, so an object of either kind, by its key set (Get-DvKeys))
+            # (r4, CI attr3 spliced-body scan on c7ec3ab8: the type test is an if condition, not an assignment's right-hand side, whose engine type literal the scan follows
+            # from every receiver of an unfoldable member name and reads as one that may reach the session state)
+            $legacyShape = $false
+            if (([string]$specExport.format -ceq 'prores') -and ($storedMetrics -is [System.Management.Automation.PSCustomObject] -or $storedMetrics -is [System.Collections.IDictionary]) -and
+                @(Get-DvKeys $storedMetrics) -cnotcontains 'renderPipeTimed') { $legacyShape = $true }
             $ev = Get-DvExportEvidence -Format ([string]$specExport.format) -MaxFrames ([int]$specExport.maxFrames) -DualIsoExpected ([bool]$specExport.dualIsoExpected) -ExpectedBuildId ([string](Get-DvProp $summary 'sourceCommit')) `
-                -ProfileText ([string]$texts['export-profile.json']) -StageLogText ([string]$texts['stage-timing.log']) -BatchLogText ([string]$texts['batch.log']) -OutputManifestText ([string]$texts['output-manifest.json'])
+                -ProfileText ([string]$texts['export-profile.json']) -StageLogText ([string]$texts['stage-timing.log']) -BatchLogText ([string]$texts['batch.log']) -OutputManifestText ([string]$texts['output-manifest.json']) `
+                -LegacyRenderShape:$legacyShape
             if (-not (Test-DvJsonEquivalent (Get-DvProp $Receipt 'metrics') (ConvertFrom-Json (ConvertTo-Json $ev.metrics -Depth 8 -Compress)))) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: the receipt metrics are not the export metrics of the hashed files') }
             if (-not (Test-DvJsonEquivalent (Get-DvProp $exportBlock 'stages') $(if ($null -eq $ev.stages) { $null } else { ConvertFrom-Json (ConvertTo-Json $ev.stages -Depth 8 -Compress) }))) { $Invalid.Add('METRICS_NOT_FROM_EVIDENCE: export.stages is not the stage table of the hashed files') }
             $role = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'role')
             $criteria = Get-DvProp (Get-DvProp (Get-DvProp $contract 'criteria') $role) 'cpu'
             $derived = Get-DvExportOutcome -ResultToken ([string](Get-DvProp $umRun 'resultToken')) -ExitCode ([int]$exit) -Evidence $ev -Criteria $criteria
-            if ($derived.outcome -cnotin @('PASS', 'FAIL')) { $Invalid.Add("OUTCOME_NOT_DERIVABLE: the export evidence derives $($derived.outcome) ($($derived.detail)), which is not a PASS/FAIL signal") }
+            if (-not (Test-DvOrdinalIn $derived.outcome @('PASS', 'FAIL'))) { $Invalid.Add("OUTCOME_NOT_DERIVABLE: the export evidence derives $($derived.outcome) ($($derived.detail)), which is not a PASS/FAIL signal") }
             elseif ($derived.outcome -cne $Outcome) { $Invalid.Add("OUTCOME_NOT_DERIVED: the export evidence and the leg's criteria derive $($derived.outcome) but the receipt says $Outcome") }
         }
     }
@@ -5700,16 +6969,32 @@ function Test-DvReceiptValid {
     #>
     # -OfflineLegSpecBytes (r8): offline test mode only -- the leg spec bytes the runner ran, so a paired-seek block is checked against a spec contract there
     # too (bound to subject.legSpecSha256); production ignores it and reads the committed spec.
-    param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null)
+    # -ReceiptText (R3-RESIDUE-1 A1): the TEXT the receipt object was parsed from. ConvertFrom-Json keeps only the last of two same-name members, so a duplicate
+    # `venue` / `venue.displayPath` member is visible only in the text: with it, a PASS/FAIL receipt that names either twice is INVALID (DISPLAY_PATH_DUPLICATE_MEMBER),
+    # and the DISPLAY_PATH_UNBOUND marker comes from one of two sources (Get-DvReceiptTextDisplayPathFacts). (a) The member scan completes (strict JSON, an object root, within
+    # depth 64; a lone surrogate does not stop it): the marker is owed when ANY venue occurrence in the text carries a displayPath member, and the scan keeps its marker and
+    # its duplicate finding even when the readability check then sets DISPLAY_PATH_TEXT_UNREADABLE. (b) The scan yields no facts (a comment, a trailing comma, depth past 64,
+    # a non-object root, a walk that threw): the marker follows the parsed object alone. In every unreadable case the receipt is INVALID with DISPLAY_PATH_TEXT_UNREADABLE. The file readers
+    # (Invoke-VenueBaseline, New-VenueSheetPair, New-VenueFlavorPair) and Write-DvReceipt pass it; a caller that omits it is judged on the parsed object, as before.
+    param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
     $incomplete = [System.Collections.Generic.List[string]]::new()
     $invalid = [System.Collections.Generic.List[string]]::new()
     $outcome = [string](Get-DvProp $Receipt 'outcome')
     # Case-sensitive on purpose: 'pass' / 'PASS ' is not an outcome the writer can produce, so it is neither a signal nor "no signal".
-    if ($outcome -cnotin $script:OutcomeEnum) { return [pscustomobject]@{ valid = $false; status = 'INVALID'; reasons = @('OUTCOME_UNKNOWN: the receipt outcome is not one of the typed outcomes'); unbound = @() } }
-    if ($outcome -cnotin @('PASS', 'FAIL')) { return [pscustomobject]@{ valid = $true; status = 'NO_SIGNAL'; reasons = @(); unbound = @() } }
+    # adversary-fd0141e8.json A2: ORDINAL ASCII, so 'PA<U+00AD>SS' is neither PASS nor a typed outcome
+    if (-not (Test-DvOrdinalIn $outcome $script:OutcomeEnum)) { return [pscustomobject]@{ valid = $false; status = 'INVALID'; reasons = @('OUTCOME_UNKNOWN: the receipt outcome is not one of the typed outcomes'); unbound = @() } }
+    if (-not (Test-DvOrdinalIn $outcome @('PASS', 'FAIL'))) { return [pscustomobject]@{ valid = $true; status = 'NO_SIGNAL'; reasons = @(); unbound = @() } }
     # Claims the receipt makes that NO hashed artifact carries (fable r1 B1 / sol r1 B3). They are recorded, typed, and never used as a verdict input.
     $unbound = @('CLIP_CONTENT_UNBOUND: subject.clipContentSha256 is computed by the local generator and written to no artifact the venue returns; it is recorded, never trusted',
                  'LEG_IDENTITY_UNBOUND: legId / legSpecSha256 name a committed spec, but no hashed artifact carries them; only the leg TYPE (summary.lookLeg), look flavor, backend, venue, clip and build are bound')
+    # VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2 (r1 adversary pass-3 A5): the display-path block copies the health probe's own report, which no hashed artifact carries
+    if (Test-DvReceiptCarriesDisplayPath $Receipt -ReceiptText $ReceiptText) { $unbound += 'DISPLAY_PATH_UNBOUND: venue.displayPath copies the health probe''s own report and is written to no hashed artifact; it is recorded, never a verdict input' }
+    # R3-RESIDUE-1 A1: a duplicate member only the text can show fails closed (the strict reader types such a receipt malformed; the parsed object kept one of them)
+    $textFacts = Get-DvReceiptTextDisplayPathFacts -ReceiptText $ReceiptText
+    if ($textFacts.duplicate) { $invalid.Add('DISPLAY_PATH_DUPLICATE_MEMBER: the receipt text names venue, or venue.displayPath, more than once; ConvertFrom-Json keeps only the last, so the receipt does not read the way the strict display-path reader reads it') }
+    # R3-R2-RESIDUE-1 A1: text that WAS supplied and the strict reader cannot inspect (deeper than its 64, a comment, a non-object root) cannot be ruled free of a duplicate
+    # member, so the receipt is INVALID: the parsed object's own status is never the answer for it (ConvertFrom-Json reads depth 1024 and accepts comments)
+    if ($textFacts.unreadable) { $invalid.Add('DISPLAY_PATH_TEXT_UNREADABLE: the receipt text is not strict JSON the display-path reader can inspect (System.Text.Json default options: depth 64, no comments, an object root), so a duplicate venue or venue.displayPath member cannot be ruled out') }
 
     $subject = Get-DvProp $Receipt 'subject'
     $clipId = [string](Get-DvProp $subject 'clipId')
@@ -5899,9 +7184,8 @@ function Test-DvReceiptValid {
         $stored = Get-DvProp $Receipt 'playback'
         if ($null -eq $stored) { $incomplete.Add('RECEIPT_FIELD_ABSENT: the receipt carries no playback block (the source-frame verdict)') }
         else {
-            foreach ($f in $script:PlaybackComparedFields) {
-                if (-not (Test-DvJsonEquivalent (Get-DvProp $stored $f) (Get-DvProp $derived $f))) { $invalid.Add("PLAYBACK_NOT_FROM_EVIDENCE: playback.$f is not what the hashed run log and result re-derive") }
-            }
+            # r4 (sol r3 finding 3): both field lists, found by any casing, a case-variant key refused (Get-DvStoredPlaybackFieldProblems)
+            foreach ($p in @(Get-DvStoredPlaybackFieldProblems -Stored $stored -Derived $derived)) { $invalid.Add($p) }
         }
         foreach ($p in @($derived.invalidReasons)) { if ($null -ne $p -and [string]$p -ne '') { $invalid.Add([string]$p) } }
         # the evidence's own identity: the clip, the venue and the build the receipt says it is about
@@ -6128,7 +7412,24 @@ function Test-DvReceiptValid {
                 # the criteria are selected by the backend the HASHED run used (== the receipt's, or this receipt is already INVALID above)
                 $criteria = Get-DvProp (Get-DvProp (Get-DvProp $spec 'criteria') $role) $derivedBackend
                 # r19 (sol r18 B2): the criteria also see the measured conform fields re-derived from the hashed run log; the receipt's metrics stay verbatim
-                $verdict = Test-DvCriteria -Criteria $criteria -Metrics (Get-DvCriteriaMetrics -Metrics $metrics -Playback $derived)
+                $tailVisual = Get-DvTailVisualEvidence -EvidenceDir $ev.dir -LegId ([string]$spec.legId) -ExpectedSha256 ([string](Get-DvProp (Get-DvProp $Receipt 'visual') 'appVisualJsonSha256')) -RecordedFrames (Get-DvProp (Get-DvProp $Receipt 'visual') 'frames')
+                # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r4 (adversary A7 on eabccd6c): a tail file that exists but cannot be re-read is an evidence-validation I/O
+                # failure (Write-DvReceipt tags the throw DVE_EVIDENCE_VALIDATION_IO|<path>), never a silent no-credit that reads as an outcome mismatch
+                $tailUnreadable = [string](Get-DvProp $tailVisual 'unreadablePath')
+                $validatorCriteriaMetrics = Get-DvCriteriaMetrics -Metrics $metrics -Playback $derived -Visual $tailVisual
+                # R6-BURST-CUTOFF-RESIDUE-1 r6 (sol A1 on 9df7d35f): the throw fires only when the criteria asked the tail for a credit (a target unpainted at the
+                # measured close); a fully painted run never reads its tail, so an unreadable tail PNG cannot invalidate it
+                # r6 fix 2 (sol A1 on 806d496b): and only when that credit's own reason IS the unreadable tail (Get-DvTailInFlightCredit returns the reader's refusal
+                # only after every playback gate passed); a credit an earlier gate refused (TAIL_CREDIT_PREP_DROPPED, ...) never needed the file
+                $tailNote = [string](Get-DvProp $validatorCriteriaMetrics 'conformTailInFlightCreditNote')
+                if ($tailUnreadable -ne '' -and $null -ne $validatorCriteriaMetrics.PSObject.Properties['conformTailUnpaintedAtCloseFrames'] -and $tailNote.StartsWith('TAIL_VISUAL_UNREADABLE', [StringComparison]::Ordinal)) { throw "DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence '$tailUnreadable' could not be re-read: $([string](Get-DvProp $tailVisual 'refused'))" }
+                $verdict = Test-DvCriteria -Criteria $criteria -Metrics $validatorCriteriaMetrics
+                # r4 (adversary A8 on eabccd6c): a tail credit the criteria were judged with is on record in the stored outcomeDetail (Invoke-VenueLeg.ps1 appends
+                # Get-DvTailCreditDetail; the writer may only PREFIX it, ADVISORY), so a receipt that drops the suffix is refused, whatever its outcome
+                $tailCreditSuffix = Get-DvTailCreditDetail -CriteriaMetrics $validatorCriteriaMetrics
+                if ($tailCreditSuffix -ne '' -and -not ([string](Get-DvProp $Receipt 'outcomeDetail')).Contains($tailCreditSuffix)) {
+                    $invalid.Add("OUTCOME_DETAIL_TAIL_CREDIT_ABSENT: the evidence grants an in-flight tail credit but the receipt's outcomeDetail does not record it (expected the suffix '$tailCreditSuffix')")
+                }
                 $sheetOk = $true
                 if ([string](Get-DvProp $spec 'legType') -ceq 'look') {
                     $sheet = Join-Path $ev.dir 'contact-sheet\sheet.png'
@@ -6426,6 +7727,14 @@ function New-DvHealthProbeJobText {
     $root = $AgentRoot.Replace("'", "''")
     Import-Module (Join-Path $PSScriptRoot '..\bachelor\AttrCudaArtifacts.psm1')
     $sessionLockedSource = Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaSessionLocked')
+    # EXPORT-KILL-DESCENDANT-CONFIRM-1 r2 (hosted CI, test_a_dynamic_splice_source_embeds_only_bodies_the_scan_already_enumerates): export-stage-job.ps1 embeds these two helpers
+    # by a computed name closure the ATTR-3 spliced-body scan cannot read, and the scan learns a body only from a LITERAL -Name list in a listed splice source. They are listed
+    # here, beside the other read-only venue helper, so the scan reads and clears both bodies (read-only process tables, no write). r7 (sol r6d B3): the probe never calls
+    # them, so the text is discarded and the probe carries neither (test_r7_b3_the_health_probe_carries_no_process_tree_helper_and_the_scan_still_reads_both).
+    # r7b (adversary A4 on 1413e30f): a read that fails here (the module locked between the two extractions) can never cost the probe, which needs neither body.
+    # r2 (sol r1 A3): the listing is a script block that is NEVER invoked: it costs the probe's path nothing (no synchronous source read, nothing to stall or throw), and the scan
+    # still reads its literal -Name list from the file text.
+    $null = { Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone') }
     $body = @"
 `$ErrorActionPreference = 'Stop'
 `$AgentRoot = '$root'
@@ -6462,7 +7771,9 @@ try { Add-Type -AssemblyName System.Windows.Forms; `$probe.displayDevice = [stri
 
 function ConvertFrom-DvProbeStdout([string]$Stdout) {
     foreach ($line in ($Stdout -split "`r?`n")) {
-        if ($line.StartsWith('DVE_PROBE=')) {
+        # r3 (sol r2 DV-PROBE-LINE-ORDINAL-PICK-1): ORDINAL prefix test -- the culture-sensitive one ignores a soft hyphen or a NUL, so a line that only
+        # LOOKS like the probe line was picked and its Substring then cut the wrong characters. The display-path writer picks its line the same way.
+        if ($line.StartsWith('DVE_PROBE=', [System.StringComparison]::Ordinal)) {
             try { return ($line.Substring('DVE_PROBE='.Length) | ConvertFrom-Json) } catch { return $null }
         }
     }
@@ -6520,7 +7831,7 @@ function Resolve-DvJobOutcome {
     if ($reasonSuffix -and $SmokeRefusalReason -in $script:PlayLengthRefusalReasons -and $ResultToken -notin $script:VenueConditionResults -and $ResultToken -notin $script:DeviceUnavailableResults) {
         return [pscustomobject]@{ outcome = 'INVALID'; detail = ($ResultToken + $reasonSuffix) }
     }
-    if ($ResultToken -cin $script:ExportFailResults) { return [pscustomobject]@{ outcome = 'FAIL'; detail = "$ResultToken (job exit $ExitCode)" } }
+    if (Test-DvOrdinalIn $ResultToken $script:ExportFailResults) { return [pscustomobject]@{ outcome = 'FAIL'; detail = "$ResultToken (job exit $ExitCode)" } }
     if ($ResultToken -cin $script:ExportInvalidResults) { return [pscustomobject]@{ outcome = 'INVALID'; detail = "$ResultToken (job exit $ExitCode): the export's stage evidence or output does not bind, so it is no measurement" } }
     if ($ResultToken -cin $script:ExportToolingResults) { return [pscustomobject]@{ outcome = 'VENUE_TOOLING'; detail = "$ResultToken (job exit $ExitCode): the staged package carries no ffmpeg.exe for the rendered export" } }
     if ($ResultToken -eq 'VENUE_NOT_QUIESCENT') { return [pscustomobject]@{ outcome = 'VENUE_NOT_QUIESCENT'; detail = $ResultToken } }
@@ -6698,7 +8009,587 @@ function Get-DvVerbatimMetrics {
 
 # HFR-NATIVE-60FPS-FULLRES-1 r19 (sol r18 B2): the measured conform fields a leg's criteria may name, and the re-derived playback block field each comes from.
 # r29 (adversary A2 on cf403dba): the frozen-tail allowance is no longer a constant (r28's 10); Get-DvCriteriaMetrics derives it from the conform line's ends.
-$script:ConformCriteriaMetrics = [ordered]@{ conformSourceFps = 'conformSourceFps'; conformMaxJump = 'conformMaxJump'; conformAudioSyncRequests = 'conformAudioSyncRequests' }
+$script:ConformCriteriaMetrics = [ordered]@{ conformSourceFps = 'conformSourceFps'; conformMaxJump = 'conformMaxJump'; conformAudioSyncRequests = 'conformAudioSyncRequests'; conformRepeats = 'conformRepeats' }
+
+# EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the most engine targets that may be in flight when an unpinned every-frame run's measured window closes (the
+# engine reaches its last target before the pipeline has presented it). The CPU route holds one target in prep and one rendering behind the last presented frame
+# (231ea06e: 479 rendering, 478 in prep, 477 presented), so 2 is the pipeline's own depth; a longer unpainted tail is a frozen presentation, never in flight.
+$script:TailInFlightCapFrames = 2L
+# R4-RESIDUE-1 (r4 pass-5 A8): the launcher's 32-hex run nonce, anchored with \z (`$` also matches before a final newline: the r4 pass-5 A6 lesson),
+# for the three nonces the tail credit binds: visual.json's run_nonce, result.json's (expectedRunNonce) and the summary line's echo (observedRunNonce)
+$script:TailRunNoncePattern = '^[0-9a-f]{32}\z'
+# R5-RESIDUE-1 (sol r1 B1): the label_bound_basis values that are a paint-path record (the paint that drew the frame recorded its serial), compared ordinally;
+# a forced repaint's pixmap_item_by_construction (painted == label by construction) is not one, so it never earns tail credit
+$script:TailCreditPaintBases = @('gl_window_paint', 'gl_viewport_paint', 'pixmap_composed_paint')
+# r2 (adversary A4 on 9f327333): the diagnostics only Get-DvCriteriaMetrics derives; a verbatim summary.json key of one of these names is dropped, never trusted
+$script:CriteriaDerivedOnlyMetrics = @('conformTailUnpaintedAtCloseFrames', 'conformTailInFlightCreditedFrames', 'conformTailInFlightCreditNote',
+    'conformFrozenTailFrames', 'conformTailAllowanceFrames', 'conformPaintStepsImpliedMaxJump')
+
+function ConvertFrom-DvStrictJsonBytes {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r2 (sol r1 findings 6 and 7). The parsed JSON OBJECT these exact bytes hold, or $null. The caller hashes the same
+    byte array it passes here, so the parsed document is the one the digest binds (a separate hash read and parse read let a file swapped between them lend its
+    content to another file's digest). Refused ($null): bytes that are not UTF-8 (a BOM is allowed), text System.Text.Json does not accept, a root that is not an
+    object (ConvertFrom-Json unwraps a one-element root array into its element), and any object, at any depth, with two members whose names are equal ignoring
+    case (ConvertFrom-Json keeps the last of `"display_frame":478,"display_frame":479`, and Get-DvProp reads names case-insensitively). Pure; never throws.
+    #>
+    param([AllowNull()][byte[]]$Bytes)
+    try {
+        if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return $null }
+        # adversary A6 on 9f327333: UTF-8 only. Byte-order-mark detection read a UTF-16 document; only a UTF-8 BOM is skipped, and invalid UTF-8 throws.
+        $skip = $(if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) { 3 } else { 0 })
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes, $skip, $Bytes.Length - $skip)
+        $doc = [System.Text.Json.JsonDocument]::Parse($text)
+        try {
+            if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+            $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+            $pending.Push($doc.RootElement)
+            while ($pending.Count -gt 0) {
+                $el = $pending.Pop()
+                if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                    foreach ($p in $el.EnumerateObject()) {
+                        if (-not $names.Add($p.Name)) { return $null }
+                        $pending.Push($p.Value)
+                    }
+                }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+            }
+        }
+        finally { $doc.Dispose() }
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+        if ($parsed -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        return $parsed
+    }
+    catch { return $null }
+}
+
+# EVERY-FRAME-TAIL-WRONG-TYPE-FIELD-REFUSAL-1 r1 (Grok CoS #913 G7): every per-row field Get-DvTailVisualEvidence reads from a play capture row, and the JSON type the
+# app writes it as (MainWindow.cpp frameJson.insert: bool, integer, number or string). `source_id` is the only one the app may omit (once the open clip changed).
+$script:TailRowFieldTypes = [ordered]@{
+    saved = 'bool'; play_active = 'bool'; label_bound = 'bool'; painted_serial_valid = 'bool'
+    display_frame = 'integer'; forced_paints_before = 'integer'; serial = 'integer'; painted_serial = 'integer'
+    tail_elapsed_ms = 'number'; label_bound_basis = 'string'; source_id = 'string'
+}
+
+function Get-DvJsonTypeWord {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-WRONG-TYPE-FIELD-REFUSAL-1 r4 (Grok CoS #929 G3, sol pass 3 A1). The JSON type a value read by ConvertFrom-Json HAS, as a word for a reason: null,
+    string, boolean, number, array or object. A [datetime] and a [datetimeoffset] are a JSON string (ConvertFrom-Json turns a date-shaped string into one), and every
+    numeric type ([bigint], [decimal], [single], the integer widths and [double]) is a JSON number. Never calls a method on the value (a JSON object may carry a member
+    named GetType or ToString); pure; never throws.
+    #>
+    param($Value)
+    if ($null -eq $Value) { return 'null' }
+    if (($Value -is [string]) -or ($Value -is [datetime]) -or ($Value -is [datetimeoffset])) { return 'string' }
+    if ($Value -is [bool]) { return 'boolean' }
+    if (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [double]) -or ($Value -is [decimal]) -or ($Value -is [single]) -or ($Value -is [System.Numerics.BigInteger]) -or
+        ($Value -is [int16]) -or ($Value -is [uint16]) -or ($Value -is [uint32]) -or ($Value -is [uint64]) -or ($Value -is [byte]) -or ($Value -is [sbyte])) { return 'number' }
+    if ($Value -is [array]) { return 'array' }
+    return 'object'
+}
+
+function Get-DvJsonReasonTypeWord {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-WRONG-TYPE-FIELD-REFUSAL-1 r5 (Grok CoS #929 G5). The type word a refusal REASON prints for a value the reader did not accept: Get-DvJsonTypeWord, except
+    for a JSON number that has the wanted JSON type but no .NET type the reader takes (the readers take [int], [long] and [double] only). A JSON integer outside Int64 reads
+    as a [BigInteger]; calling it "a JSON number" next to "not a JSON number" or "not a JSON integer" names no cause, so the word is `integer outside Int64`; any other
+    integral .NET width is `integer not held as an int or a long`, and a [decimal] or a [single] is `number not held as a double`. A number that is of the wrong JSON type
+    for the field (a double for an integer field, any number for a bool or string field) stays `number`. Pure; never calls a method on the value; never throws.
+    #>
+    param($Value, [string]$Wanted)
+    $word = Get-DvJsonTypeWord $Value
+    if ($word -ne 'number') { return $word }
+    if (($Value -is [System.Numerics.BigInteger]) -or ($Value -is [uint64]) -or ($Value -is [int16]) -or ($Value -is [uint16]) -or ($Value -is [uint32]) -or ($Value -is [byte]) -or ($Value -is [sbyte])) {
+        # (an integer-shaped number is a wrong type only for a field that is not an integer or number field; there it is a plain `number`)
+        if (($Wanted -ne 'integer') -and ($Wanted -ne 'number')) { return 'number' }
+        $big = [System.Numerics.BigInteger]$Value
+        if (($big -lt [System.Numerics.BigInteger][long]::MinValue) -or ($big -gt [System.Numerics.BigInteger][long]::MaxValue)) { return 'integer outside Int64' }
+        return 'integer not held as an int or a long'
+    }
+    if ((($Value -is [decimal]) -or ($Value -is [single])) -and ($Wanted -eq 'number')) { return 'number not held as a double' }
+    return 'number'
+}
+
+function Get-DvJsonShownValue {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-WRONG-TYPE-FIELD-REFUSAL-1 r4 (Grok CoS #929 G3): a value as a reason shows it, in its JSON form, so a wrong value never reads as a valid one. null and
+    a boolean are the JSON words; a string is its text (40 characters at most); a date-shaped string ConvertFrom-Json turned into a DateTime is `<string>` (its original text
+    is gone and a rendering of the DateTime would be a different text); a double is its round-trip text in the invariant culture with `.0` kept on an integral one (479.0
+    stays `479.0`, never `479`); any other number is its invariant text; an array or an object is `<array>` or `<object>`. Pure; never throws.
+    #>
+    param($Value)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    switch (Get-DvJsonTypeWord $Value) {
+        'null' { return 'null' }
+        'boolean' { return $(if ($Value) { 'true' } else { 'false' }) }
+        'string' {
+            if ($Value -isnot [string]) { return '<string>' }
+            return $(if ($Value.Length -gt 40) { $Value.Substring(0, 40) + '...' } else { $Value })
+        }
+        'number' {
+            $text = $(if ($Value -is [double]) { $Value.ToString('R', $inv) } elseif ($Value -is [single]) { $Value.ToString('R', $inv) } else { ([System.IFormattable]$Value).ToString($null, $inv) })
+            if ((($Value -is [double]) -or ($Value -is [single])) -and ($text -match '^-?[0-9]+$')) { $text += '.0' }
+            return $(if ($text.Length -gt 40) { $text.Substring(0, 40) + '...' } else { $text })
+        }
+        default { return "<$_>" }
+    }
+}
+
+function Get-DvTailRowTypeProblem {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-WRONG-TYPE-FIELD-REFUSAL-1 r1 (Grok CoS #913 G7). A play capture row's ordering or binding field that is PRESENT but of the WRONG JSON type (a
+    string "true" for play_active, "0" for forced_paints_before, a number for label_bound_basis, ...; a JSON null is present and of no type) is read by
+    Get-DvTailVisualEvidence as false or $null, so the row either leaves the credit's order and repeat checks (a hidden paint) or stays counted beside rows the credit
+    credits. Returns the text naming the first such field (and the type found), or $null when every present field has its type. An ABSENT field is no problem here
+    (the credit refuses a row it needs a field of). Pure; never throws.
+    #>
+    param($Row)
+    if ($null -eq $Row -or $null -eq $Row.PSObject) { return $null }
+    foreach ($name in $script:TailRowFieldTypes.Keys) {
+        $property = $Row.PSObject.Properties[$name]
+        if ($null -eq $property) { continue }
+        $value = $property.Value
+        $wanted = [string]$script:TailRowFieldTypes[$name]
+        # r2 (sol A2 on e4958b93): ConvertFrom-Json reads a JSON string that looks like a date ("2026-11-28T00:00:00Z") as a [datetime]; it is still a JSON string, and the
+        # readers below judge it with `-is [string]` (so it never credits); only a number, a boolean, null, an object or an array is a wrong type for a string field
+        $ok = switch ($wanted) {
+            'bool' { $value -is [bool] }
+            'integer' { ($value -is [int]) -or ($value -is [long]) }
+            'number' { ($value -is [int]) -or ($value -is [long]) -or ($value -is [double]) }
+            'string' { ($value -is [string]) -or ($value -is [datetime]) -or ($value -is [datetimeoffset]) }
+        }
+        if (-not $ok) {
+            # r2 (sol A4 on e4958b93): the type is named without calling a method on the value (a JSON object may carry a member named GetType or ToString)
+            # r4 (Grok CoS #929 G3, sol pass 3 A1): the type word and the shown value come from Get-DvJsonTypeWord and Get-DvJsonShownValue (a DateTime is a JSON string, a
+            # BigInteger a JSON number, an integral double shows its `.0`); the refusal above is unchanged
+            # r5 (Grok CoS #929 G5): a number the field's JSON type admits but no accepted .NET type holds (a BigInteger) is named for that cause by Get-DvJsonReasonTypeWord,
+            # never `(a JSON number), not a JSON number`; the refusal is unchanged
+            return "$name=$(Get-DvJsonShownValue $value) (a JSON $(Get-DvJsonReasonTypeWord $value $wanted)), not a JSON $wanted"
+        }
+    }
+    return $null
+}
+
+function Get-DvTailVisualEvidence {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1 (adversary A2, A3 and A9 on cbf6cdba). The post-close tail evidence Get-DvTailInFlightCredit reads, taken from
+    the evidence directory's own visual\app-visual.json (the app's visual-capture record, copied by Read-DvVisualCaptures) and NOT from the receipt's visual
+    block: the file must hash to -ExpectedSha256 (the digest the receipt's visual block stores), carry the app's schema and no error, and name the measured
+    session. Each capture row is typed strictly (a JSON boolean is the only boolean, a JSON number the only number, a kind is compared ordinally, `frames` must
+    be an array) and counts only when its leg-named PNG exists in the evidence directory. Returns $null when any of that fails: no tail evidence is no credit.
+    r2 (sol r1 findings 2, 3, 6 and 7): the file is read ONCE and the digest and the parse are taken from those same bytes (ConvertFrom-DvStrictJsonBytes: a
+    root object, no duplicate member names); a row is labelBound only when the app's label_bound is a JSON true AND its own painted_serial_valid is true AND
+    serial and painted_serial are JSON integers that are equal (the capture's paint is the presentation the row labels: a play_unbound row with serial 484 and
+    painted_serial 483 is not); its pngSha256 is set only when the PNG's bytes decode as a PNG (Get-DvPngImageProblem, the paired-seek reader's check).
+    Adversary A1 on 9f327333: the PNG must also hash to the sha256 the receipt's visual block recorded for that kind and index at collection (-RecordedFrames,
+    the receipt's visual.frames); a PNG replaced since, a capture with no single recorded hash, or no recorded frames at all is not counted. Adversary A2: two
+    play rows with the same kind and index (one PNG on disk for two labels) make the document ambiguous: no tail evidence. A5: schema must be a JSON string
+    and measured_session a JSON integer (an array is not coerced).
+    R4-RESIDUE-1 (r4 pass-5 A8): runNonce is the app's top-level run_nonce when it is a JSON string (else $null; Get-DvTailInFlightCredit judges its form and
+    binds it to the launcher's nonce). The play_first_unbound burst (the unforced captures the app takes before its first forced paint) is read exactly like
+    play_unbound: its own kind-index file name, the duplicate check, its PNG read (typed when unreadable) and the recorded sha.
+    R5-RESIDUE-1 (sol r1 B1): each frame also carries labelBoundBasis, the row's label_bound_basis when it is a JSON string (else $null): where the app's
+    painted serial came from (gl_window_paint, gl_viewport_paint, pixmap_composed_paint, pixmap_item_by_construction or none); Get-DvTailInFlightCredit judges it.
+    Pure apart from reading files; never throws.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$EvidenceDir, [AllowNull()][AllowEmptyString()][string]$LegId, [AllowNull()][AllowEmptyString()][string]$ExpectedSha256,
+          $RecordedFrames = $null)
+    try {
+        if ([string]::IsNullOrWhiteSpace($EvidenceDir) -or [string]::IsNullOrWhiteSpace($LegId) -or [string]::IsNullOrWhiteSpace($ExpectedSha256)) { return $null }
+        # the PNG hashes the receipt recorded, by "kind|index"; a key recorded twice is ambiguous ($null), never either hash
+        $recorded = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        foreach ($r in @($RecordedFrames)) {
+            if ($null -eq $r) { continue }
+            $recKind = Get-DvProp $r 'kind'; $recIndex = Get-DvProp $r 'index'; $recSha = Get-DvProp $r 'sha256'
+            if ($recKind -isnot [string] -or -not (($recIndex -is [int]) -or ($recIndex -is [long]))) { continue }
+            $key = "$recKind|$([int64]$recIndex)"
+            $value = $(if ($recSha -is [string] -and $recSha -cmatch '^[0-9a-f]{64}$') { $recSha } else { $null })
+            if ($recorded.ContainsKey($key)) { $recorded[$key] = $null } else { $recorded[$key] = $value }
+        }
+        $dir = Join-Path $EvidenceDir 'visual'
+        $jsonPath = Join-Path $dir 'app-visual.json'
+        if (-not (Test-Path -LiteralPath $jsonPath -PathType Leaf)) { return $null }
+        # r4 (adversary A7 on eabccd6c): a file that exists but cannot be read (held with FileShare.None) is a TYPED refusal naming the path, never $null
+        # (which erased the I/O cause): no credit, and the receipt validator re-throws it as an evidence-validation I/O failure (Test-DvReceiptValid)
+        $unreadable = { param($path, $err) [pscustomobject]@{ refused = "TAIL_VISUAL_UNREADABLE: '$path' could not be read ($($err.Exception.GetType().Name)), so the post-close tail is not credited"
+                                                              unreadablePath = [string]$path; measuredSession = $null; tailBeginUtc = $null; runNonce = $null; frames = @() } }
+        $refuse = { param($why) [pscustomobject]@{ refused = $why; unreadablePath = $null; measuredSession = $null; tailBeginUtc = $null; runNonce = $null; frames = @() } }
+        try { $jsonBytes = [IO.File]::ReadAllBytes($jsonPath) } catch { return (& $unreadable $jsonPath $_) }
+        if ((Get-DvSha256OfBytes $jsonBytes) -cne $ExpectedSha256.ToLowerInvariant()) { return $null }
+        $app = ConvertFrom-DvStrictJsonBytes -Bytes $jsonBytes
+        if ($null -eq $app) { return $null }
+        $schema = Get-DvProp $app 'schema'
+        # r4 (sol A6 on 560c9642): ordinal and by length; -cne / -ne are culture compares that equate "...v1\u0000" with the schema and "\u0000" with ''
+        if ($schema -isnot [string] -or -not [string]::Equals($schema, 'mlv-app/visual-capture/v1', [StringComparison]::Ordinal)) { return $null }
+        $appError = Get-DvProp $app 'error'
+        if ($appError -isnot [string] -or $appError.Length -ne 0) { return $null }
+        $session = Get-DvProp $app 'measured_session'
+        if (-not (($session -is [int]) -or ($session -is [long]))) { return $null }
+        $sessionNumber = [int64]$session
+        if ($sessionNumber -lt 0) { return $null }
+        $rows = Get-DvProp $app 'frames'
+        if ($rows -isnot [array]) { return $null }
+        # r4 (adversary A2 on eabccd6c): the tail's own start time, compared by Get-DvTailInFlightCredit with the hashed run log's begin record (the run binding)
+        $tailBegin = Get-DvProp $app 'tail_begin_utc'
+        # R4-RESIDUE-1 (r4 pass-5 A8): the launcher's run nonce the app wrote into visual.json; a JSON string only (a number, null or an array is no nonce)
+        $runNonce = Get-DvProp $app 'run_nonce'
+        $frames = [System.Collections.Generic.List[object]]::new()
+        $seenPlay = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $seenFile = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        # R6-BURST-CUTOFF-RESIDUE-1 r10 fix 1 (sol A2 on 4dcd3a13): the earliest tail time of ANY row that is not a play_first_unbound burst row (stop_unbound,
+        # paused, forced play, ...), read before the play-only filter below, so Get-DvTailInFlightCredit can require a credited burst row to precede them all;
+        # a non-burst row with no readable time leaves that order unproven (nonBurstUntimed)
+        $firstNonBurstMs = $null
+        $nonBurstUntimed = $false
+        foreach ($row in $rows) {
+            if ($null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            $rowKind = Get-DvProp $row 'kind'
+            if ($rowKind -is [string] -and [string]::Equals($rowKind, 'play_first_unbound', [StringComparison]::Ordinal)) { continue }
+            $rowMs = Get-DvProp $row 'tail_elapsed_ms'
+            if (($rowMs -is [int] -or $rowMs -is [long] -or $rowMs -is [double]) -and -not [double]::IsNaN([double]$rowMs) -and -not [double]::IsInfinity([double]$rowMs) -and [double]$rowMs -ge 0) {
+                if ($null -eq $firstNonBurstMs -or [double]$rowMs -lt $firstNonBurstMs) { $firstNonBurstMs = [double]$rowMs }
+            }
+            else { $nonBurstUntimed = $true }
+        }
+        foreach ($row in $rows) {
+            if ($null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            $kind = Get-DvProp $row 'kind'
+            $index = Get-DvProp $row 'index'
+            if ($kind -isnot [string]) { continue }
+            # r11 adversary A1 (sol on 6c0a9228): a play row whose index is not a non-negative JSON integer (a string "1") was skipped here, so a repeat it
+            # records never reached the credit's refusal checks; it now refuses the whole tail (typed)
+            if (([string]::Equals($kind, 'play', [StringComparison]::Ordinal) -or [string]::Equals($kind, 'play_unbound', [StringComparison]::Ordinal) -or
+                 [string]::Equals($kind, 'play_first_unbound', [StringComparison]::Ordinal)) -and
+                (-not (($index -is [int]) -or ($index -is [long])) -or [int64]$index -lt 0)) {
+                return (& $refuse "TAIL_VISUAL_ROW_UNREADABLE: a $kind capture carries index=$(Get-DvJsonShownValue $index) (a JSON $(Get-DvJsonReasonTypeWord $index 'integer')), not a non-negative JSON integer, so a paint it records cannot be ordered and the post-close tail is not credited")
+            }
+            # EVERY-FRAME-TAIL-WRONG-TYPE-FIELD-REFUSAL-1 r1 (Grok CoS #913 G7): a play row whose ordering or binding field is PRESENT with the wrong JSON type is
+            # read below as false or $null, so it would leave the credit's order and repeat checks (or be counted beside the rows that credit): it refuses the whole
+            # tail, typed, naming the field, exactly as an unreadable index does above
+            # r2 (sol A1 on e4958b93): the kind is matched ORDINALLY like every other kind compare here (`-ceq` is a culture compare: "play" + U+0000 equals "play")
+            if ([string]::Equals($kind, 'play', [StringComparison]::Ordinal) -or [string]::Equals($kind, 'play_unbound', [StringComparison]::Ordinal) -or
+                [string]::Equals($kind, 'play_first_unbound', [StringComparison]::Ordinal)) {
+                $typeProblem = Get-DvTailRowTypeProblem -Row $row
+                if ($null -ne $typeProblem) {
+                    return (& $refuse "TAIL_VISUAL_ROW_UNREADABLE: the $kind capture $index carries $typeProblem, so a paint it records cannot be ordered or bound and the post-close tail is not credited")
+                }
+            }
+            if (-not (($index -is [int]) -or ($index -is [long]))) { continue }
+            if ([int64]$index -lt 0) { continue }
+            # R4-RESIDUE-1: an unforced kind (play_unbound, or the play_first_unbound burst) is the only kind whose PNG can supply credit
+            $isUnforcedPlay = [string]::Equals($kind, 'play_unbound', [StringComparison]::Ordinal) -or [string]::Equals($kind, 'play_first_unbound', [StringComparison]::Ordinal)
+            $isPlay = [string]::Equals($kind, 'play', [StringComparison]::Ordinal) -or $isUnforcedPlay
+            if (-not $isPlay) { continue }
+            if (-not $seenPlay.Add("$kind|$([int64]$index)")) { return $null }   # adversary A2: one PNG cannot carry two rows' labels
+            # r4 (adversary A3 on eabccd6c): the app names each play capture's file after its own kind and index (MainWindow.cpp `<kind-stem>-<index>.png`), so a
+            # row whose file= is another row's name, or two rows naming one file (one image, two labels), refuses the leg's whole tail credit (typed)
+            $fileName = Get-DvProp $row 'file'
+            $expectedFile = "$($kind.Replace('_', '-'))-$([int64]$index).png"
+            if ($fileName -isnot [string] -or -not [string]::Equals($fileName, $expectedFile, [StringComparison]::Ordinal) -or -not $seenFile.Add($fileName)) {
+                return (& $refuse "TAIL_VISUAL_FILE_AMBIGUOUS: the $kind capture $index names file=$([string]$fileName), not its own $expectedFile (or a file another capture names), so one image could carry two labels and the post-close tail is not credited")
+            }
+            $saved = Get-DvProp $row 'saved'; $active = Get-DvProp $row 'play_active'
+            $display = Get-DvFrameNumber (Get-DvProp $row 'display_frame')
+            $tail = Get-DvProp $row 'tail_elapsed_ms'
+            $tailOk = ($tail -is [int] -or $tail -is [long] -or $tail -is [double]) -and -not [double]::IsNaN([double]$tail) -and -not [double]::IsInfinity([double]$tail) -and [double]$tail -ge 0
+            $png = Join-Path $dir "$LegId-$($kind.Replace('_', '-'))-$index.png"
+            $pngSha = $null
+            # r4 adversary fix 2 (A3 on b6c53917): only an unforced play PNG can supply credit, so only it is read (a locked forced play PNG is no tail evidence I/O).
+            # R6-BURST-CUTOFF-RESIDUE-1 r4 (sol A8 on 560c9642): and only when no forced paint preceded it (forced_paints_before = JSON integer 0): a late
+            # play_unbound PNG after six forced paints can never be credited, so a lock on it is no tail evidence I/O either
+            # r4 pass 2 (sol A1 on b3713c24): and only when EVERY other row-level credit condition holds (label-bound with equal integer serials, a
+            # paint-path basis, a 16-hex source_id, Play active, a display frame and a tail time): a row the credit would refuse anyway is never read.
+            $forcedRaw = Get-DvProp $row 'forced_paints_before'
+            $boundRaw = Get-DvProp $row 'label_bound'; $validRaw = Get-DvProp $row 'painted_serial_valid'
+            $serialRaw = Get-DvProp $row 'serial'; $paintedRaw = Get-DvProp $row 'painted_serial'
+            $basisRaw = Get-DvProp $row 'label_bound_basis'; $sourceRaw = Get-DvProp $row 'source_id'
+            $mayCredit = (($forcedRaw -is [int]) -or ($forcedRaw -is [long])) -and [int64]$forcedRaw -eq 0 -and
+                         ($boundRaw -is [bool]) -and $boundRaw -and ($validRaw -is [bool]) -and $validRaw -and
+                         (($serialRaw -is [int]) -or ($serialRaw -is [long])) -and (($paintedRaw -is [int]) -or ($paintedRaw -is [long])) -and ([int64]$serialRaw -eq [int64]$paintedRaw) -and [int64]$serialRaw -gt 0 -and
+                         ($basisRaw -is [string]) -and (@($script:TailCreditPaintBases | Where-Object { [string]::Equals($basisRaw, $_, [StringComparison]::Ordinal) }).Count -eq 1) -and
+                         ($sourceRaw -is [string]) -and ($sourceRaw -cmatch '^[0-9a-f]{16}\z') -and ($active -is [bool]) -and $active -and $null -ne $display -and $tailOk
+            # r9 (sol A1 on 2cec2ecf): and only when the receipt recorded a hash for it: a row with no (or an ambiguous) recorded sha256 can never be credited,
+            # so a lock on its PNG is no tail evidence I/O and cannot refuse a tail whose other rows prove the credit
+            $recordedSha = $null
+            [void]$recorded.TryGetValue("$kind|$([int64]$index)", [ref]$recordedSha)
+            if ($isUnforcedPlay -and $mayCredit -and $null -ne $recordedSha -and (($saved -is [bool]) -and $saved) -and (Test-Path -LiteralPath $png -PathType Leaf)) {
+                try { $pngBytes = [IO.File]::ReadAllBytes($png) } catch { return (& $unreadable $png $_) }   # r4 (A7): typed, never $null
+                $actualSha = Get-DvSha256OfBytes $pngBytes
+                # adversary A1 on 9f327333: the bytes the receipt recorded at collection, and a decodable PNG
+                if ($null -ne $recordedSha -and $actualSha -ceq $recordedSha -and $null -eq (Get-DvPngImageProblem -Bytes $pngBytes)) { $pngSha = $actualSha }
+            }
+            $bound = Get-DvProp $row 'label_bound'; $serialValid = Get-DvProp $row 'painted_serial_valid'
+            $serial = Get-DvProp $row 'serial'; $paintedSerial = Get-DvProp $row 'painted_serial'
+            # r10 fix 1 (sol A3 on 4dcd3a13, advisory): the app's request serials start at 1, so a serial of 0 or below names no request and binds no label
+            $serialsOk = (($serial -is [int]) -or ($serial -is [long])) -and (($paintedSerial -is [int]) -or ($paintedSerial -is [long])) -and ([int64]$serial -eq [int64]$paintedSerial) -and [int64]$serial -gt 0
+            $labelBound = (($bound -is [bool]) -and $bound) -and (($serialValid -is [bool]) -and $serialValid) -and $serialsOk
+            # r12 fix 1 (sol pass 16 A2 on dea8d70c): the row ASSERTS a bound paint (label_bound and painted_serial_valid true) but its serials are unreadable (a string
+            # "485", unequal or non-positive): labelBound is then false and the credit skipped the row; the credit refuses it by name instead
+            $serialUnreadable = (($bound -is [bool]) -and $bound) -and (($serialValid -is [bool]) -and $serialValid) -and -not $serialsOk
+            # r4 (adversary A1 on eabccd6c): forced_paints_before as a JSON integer, so the credit can admit only a capture taken BEFORE any forced repaint
+            $forced = Get-DvProp $row 'forced_paints_before'
+            # r4 (adversary A2): the app writes source_id only while the capture's clip is still the clip the capture run began on (MainWindow.cpp r7)
+            $sourceId = Get-DvProp $row 'source_id'
+            # R5-RESIDUE-1 (sol r1 B1): where the painted serial came from (MainWindow.cpp paintPresentedFrameForCapture); a JSON string only, judged by the credit
+            $basis = Get-DvProp $row 'label_bound_basis'
+            $frames.Add([pscustomobject]@{ kind = $kind; index = [int64]$index; saved = (($saved -is [bool]) -and $saved); playActive = (($active -is [bool]) -and $active)
+                                           displayFrame = $display; tailElapsedMs = $(if ($tailOk) { [double]$tail } else { $null }); pngSha256 = $pngSha; labelBound = $labelBound; serialUnreadable = $serialUnreadable
+                                           labelBoundBasis = $(if ($basis -is [string]) { $basis } else { $null })
+                                           serial = $(if ($serialsOk) { [int64]$serial } else { $null })
+                                           forcedPaintsBefore = $(if (($forced -is [int]) -or ($forced -is [long])) { [int64]$forced } else { $null })
+                                           sourceId = $(if ($sourceId -is [string] -and $sourceId -cmatch '^[0-9a-f]{16}\z') { $sourceId } else { $null }) })
+        }
+        return [pscustomobject]@{ refused = $null; unreadablePath = $null; measuredSession = [string]$sessionNumber
+                                  tailBeginUtc = $(if ($tailBegin -is [string] -or $tailBegin -is [datetime]) { ConvertTo-DvVisualUtcText $tailBegin } else { $null })
+                                  runNonce = $(if ($runNonce -is [string]) { $runNonce } else { $null }); frames = @($frames)
+                                  firstNonBurstMs = $firstNonBurstMs; nonBurstUntimed = $nonBurstUntimed }
+    }
+    catch { return $null }
+}
+
+function Get-DvTailInFlightCredit {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1. How many of the targets the engine had reached but the presentation had not painted AT THE MEASURED CLOSE does
+    the post-close tail PROVE painted? The conform line is written when the measured window closes, which an unpinned run does on the engine's consumption of its
+    last target, so the pipeline's last targets are still in flight: the line's max_jump (1) never saw them, and the ends-derived reading counted them as a skip.
+    Returns creditedFrames = the number of in-flight targets (last painted + 1 .. Target) the tail SHOWS, when ALL of these hold; otherwise 0 with `reason`
+    naming the first that failed:
+      1. 1 <= Unpainted <= TailInFlightCapFrames (the pipeline's own depth, not a frozen tail);
+      2. the measured summary's prep counters are readable and show no prepared result replaced (prep_replaced_before = prep_replaced_after = 0) and no drop but a
+         presentation-generation change (prep_stale_drops = prep_generation_drops: Play's own start), so no in-flight target was discarded BEFORE the close;
+      3. Visual (Get-DvTailVisualEvidence) is the measured session's capture, and a play capture (saved, label-bound: its paint serial is the presentation it
+         labels, its PNG on disk and decodable, Play still active) shows a display frame EQUAL to that target. display_frame is the app's presentation record
+         (MainWindow.cpp m_lastPresentedRequestContext, set when drawFrameReady presents a request).
+    r2 (fable r1 blocker, sol r1 findings 2-5): r1 credited the LAST target on any capture at or PAST it, unbound or not, with any non-empty PNG; a later frame
+    (480) proves nothing about 479, an unbound capture (serial 484, painted_serial 483) does not show the frame it is labelled with, and a 5-byte "PNG" is no
+    picture. A target the tail never shows exactly stays unpainted: an endpoint sample showing 479 still does not credit 478 (superseded after the close is
+    possible: MainWindow.cpp playbackPrepTaskShouldCompute), and it counts in conformTailUnpaintedFrames until a capture or the app itself shows it.
+    R4-RESIDUE-1 (r4 pass-5 A8): right after the session check, visual.json's run_nonce (Visual.runNonce) must be 32 lowercase hex (`\z`-anchored), else
+    TAIL_VISUAL_NONCE_ABSENT, and ordinal-equal to BOTH Playback.expectedRunNonce (the launcher's, result.json) and Playback.observedRunNonce (the summary
+    line's echo), each itself well-formed, else TAIL_VISUAL_NONCE_MISMATCH: two runs can share a session number and a millisecond tail_begin_utc. The
+    qualifying captures are the unforced kinds play_unbound and play_first_unbound (the app's burst before its first forced paint), each with
+    forced_paints_before = JSON integer 0.
+    R5-RESIDUE-1 (sol r1 B1): a qualifying capture's labelBoundBasis must also be a paint-path record, ordinally one of TailCreditPaintBases: gl_window_paint,
+    gl_viewport_paint (the paintGL() that drew it recorded it) or pixmap_composed_paint (GraphicsZoomView's own record of its last composed paintEvent, the
+    pixmap route's unforced capture). A forced repaint's by-construction basis (pixmap_item_by_construction), none, or anything else never qualifies.
+    R6-BURST-CUTOFF-RESIDUE-1 r11 (A1): the refusal checks (equal-time, burst, behind-close, close-frame, order/repeat) run over every such paint-recording
+    row; saved, the recorded sha256, a decodable PNG and source_id decide only which rows may credit.
+    Pure: no I/O; a missing or malformed input is a reason, never a credit.
+    #>
+    param([Parameter(Mandatory)][int64]$Unpainted, [Parameter(Mandatory)][int64]$Target, $Playback, $Visual)
+    $no = { param($why) [pscustomobject]@{ credited = $false; creditedFrames = 0L; reason = $why } }
+    if ($Unpainted -lt 1) { return (& $no 'no target was unpainted at the measured close') }
+    if ($Unpainted -gt $script:TailInFlightCapFrames) { return (& $no "$Unpainted targets were unpainted at the measured close, more than the pipeline's $($script:TailInFlightCapFrames) in flight: a frozen tail, not credited") }
+    $counts = @{}
+    foreach ($k in 'prepReplacedBefore', 'prepReplacedAfter', 'prepStaleDrops', 'prepGenerationDrops') {
+        $v = $(if ($null -ne $Playback) { ConvertTo-DvInt64 (Get-DvProp $Playback $k) } else { $null })
+        if ($null -eq $v -or $v -lt 0) { return (& $no "the measured session's playback_smoke.summary carries no readable non-negative $k, so a prepared target dropped before it was painted cannot be ruled out") }
+        $counts[$k] = $v
+    }
+    if ($counts['prepReplacedBefore'] -ne 0 -or $counts['prepReplacedAfter'] -ne 0) { return (& $no "a prepared result was replaced (prep_replaced_before=$($counts['prepReplacedBefore']) prep_replaced_after=$($counts['prepReplacedAfter'])): an in-flight target may never have been painted") }
+    # r2 (fable r1 note): the counters differ (either way), so the wording says "differs from", never "exceeds"
+    if ($counts['prepStaleDrops'] -ne $counts['prepGenerationDrops']) { return (& $no "prep_stale_drops=$($counts['prepStaleDrops']) differs from prep_generation_drops=$($counts['prepGenerationDrops']): a prepared result was dropped for a reason other than a presentation-generation change") }
+    # r4 (adversary A6 on eabccd6c): the counters cannot tell Play's own start from a resize that dropped the queued target and reissued it after the close
+    # (MainWindow.cpp invalidatePlaybackPrepGeneration counts both), so ANY dropped prepared result refuses the credit: what the tail shows may be the reissue
+    if ($counts['prepStaleDrops'] -ne 0 -or $counts['prepGenerationDrops'] -ne 0) { return (& $no "TAIL_CREDIT_PREP_DROPPED: prep_stale_drops=$($counts['prepStaleDrops']) prep_generation_drops=$($counts['prepGenerationDrops']): a prepared result was dropped in the measured session, so a target the tail shows may be a reissue of a dropped one, not the in-flight target") }
+    # r4 (adversary A9 on eabccd6c): a paint wait that expired with its frame unpainted (paint_wait_escapes) means the engine moved past an unpainted target
+    # during the measured window; the line's max_jump stands unforgiven. Absent or unreadable is refused the same way (fail closed).
+    $escapes = $(if ($null -ne $Playback) { ConvertTo-DvInt64 (Get-DvProp $Playback 'conformPaintWaitEscapes') } else { $null })
+    if ($null -eq $escapes -or $escapes -lt 0) { return (& $no "TAIL_CREDIT_PAINT_WAIT_ESCAPES: the measured session's playback_smoke.conform line carries no readable non-negative paint_wait_escapes, so an expired paint wait cannot be ruled out") }
+    if ($escapes -gt 0) { return (& $no "TAIL_CREDIT_PAINT_WAIT_ESCAPES: paint_wait_escapes=${escapes}: a paint wait expired with its frame unpainted during the measured window, so the tail is not credited") }
+    if ($null -eq $Visual) { return (& $no 'there is no post-close visual tail the reader can trust (visual.json absent, unbound to the receipt, errored, or malformed)') }
+    $refusedWhy = [string](Get-DvProp $Visual 'refused')
+    if ($refusedWhy -ne '') { return (& $no $refusedWhy) }   # r4 (A3, A7): a typed refusal of the whole tail
+    $summarySession = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'summarySession') } else { '' })
+    if ($summarySession -cnotmatch '^[0-9]+\z' -or -not [string]::Equals([string](Get-DvProp $Visual 'measuredSession'), $summarySession, [StringComparison]::Ordinal)) { return (& $no "the visual capture is of another session (measured_session=$([string](Get-DvProp $Visual 'measuredSession'))), not the measured session $summarySession") }
+    # R4-RESIDUE-1 (r4 pass-5 A8): the tail is THIS run's by its launcher nonce. A session number and a millisecond tail_begin_utc can repeat across runs and
+    # hosts, so another run's genuine visual.json, collected into this run's evidence, matched them; the app now writes MLVAPP_RUN_NONCE into visual.json and it
+    # must equal, ordinally, BOTH the nonce the launcher generated (result.json) and the one the app echoed on its summary line (each itself well-formed)
+    $visualNonce = Get-DvProp $Visual 'runNonce'
+    if ($visualNonce -isnot [string] -or $visualNonce -cnotmatch $script:TailRunNoncePattern) {
+        return (& $no "TAIL_VISUAL_NONCE_ABSENT: visual.json carries no well-formed run_nonce (the launcher's 32 lowercase hex), so the post-close tail cannot be bound to this run and is not credited")
+    }
+    $expectedNonce = $(if ($null -ne $Playback) { Get-DvProp $Playback 'expectedRunNonce' } else { $null })
+    $observedNonce = $(if ($null -ne $Playback) { Get-DvProp $Playback 'observedRunNonce' } else { $null })
+    if ($expectedNonce -isnot [string] -or $expectedNonce -cnotmatch $script:TailRunNoncePattern -or $observedNonce -isnot [string] -or $observedNonce -cnotmatch $script:TailRunNoncePattern -or
+        -not [string]::Equals($visualNonce, $expectedNonce, [StringComparison]::Ordinal) -or -not [string]::Equals($visualNonce, $observedNonce, [StringComparison]::Ordinal)) {
+        return (& $no "TAIL_VISUAL_NONCE_MISMATCH: visual.json's run_nonce=$visualNonce is not both the launcher's nonce for this run (expected=$([string]$expectedNonce)) and the nonce the app echoed on its summary line (observed=$([string]$observedNonce)), so the post-close tail may be another run's and is not credited")
+    }
+    # r4 (adversary A2 on eabccd6c): the tail is THIS run's: the hashed run log's one gui_smoke.visual_capture.begin record names the measured session and the same
+    # tail_begin_utc visual.json carries (another run's genuine visual.json, re-digested into the receipt, carries its own), and no clip_changed record exists
+    $beginSession = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'visualCaptureBeginSession') } else { '' })
+    # (both sides as one round-trip UTC text: ConvertFrom-Json turns an ISO string into a DateTime on some pwsh versions, ConvertTo-DvVisualUtcText)
+    $beginUtc = [string]$(if ($null -ne $Playback) { ConvertTo-DvVisualUtcText (Get-DvProp $Playback 'visualCaptureBeginUtc') } else { '' })
+    $visualBeginUtc = [string](Get-DvProp $Visual 'tailBeginUtc')
+    # r4 (sol A9 on 560c9642): ConvertTo-DvVisualUtcText hands an unparsable token back unchanged, so two equal unreadable tokens compared equal; both sides
+    # must now be readable UTC text. (A6): the session compare is ordinal (a culture compare ignores a NUL).
+    if (-not [string]::Equals($beginSession, $summarySession, [StringComparison]::Ordinal) -or -not (Test-DvTailUtcText $beginUtc) -or -not (Test-DvTailUtcText $visualBeginUtc) -or
+        -not [string]::Equals($beginUtc, $visualBeginUtc, [StringComparison]::Ordinal)) {
+        return (& $no "TAIL_VISUAL_NOT_THIS_RUN: the hashed run log's gui_smoke.visual_capture.begin record (session=$beginSession tail_begin_utc=$beginUtc) does not bind visual.json's tail_begin_utc=$visualBeginUtc to the measured session $summarySession, so the tail may be another run's")
+    }
+    $clipChanged = $(if ($null -ne $Playback) { ConvertTo-DvInt64 (Get-DvProp $Playback 'visualCaptureClipChanged') } else { $null })
+    if ($null -eq $clipChanged -or $clipChanged -ne 0) { return (& $no "TAIL_VISUAL_NOT_THIS_RUN: the run log records the open clip changed during the visual tail (gui_smoke.visual_capture.clip_changed count=$clipChanged), so the tail may be another clip's") }
+    # r4 adversary fix 2 (A7 on b6c53917): a prepared result dropped during the tail (after the begin record) means the captured frame may be a reissue
+    $tailDrops = $(if ($null -ne $Playback) { ConvertTo-DvInt64 (Get-DvProp $Playback 'visualTailPrepDrops') } else { $null })
+    if ($null -eq $tailDrops -or $tailDrops -ne 0) { return (& $no "TAIL_CREDIT_PREP_DROPPED: the run log records $tailDrops playback_prep.invalidate_generation record(s) after the visual-capture begin record (or no readable count; any invalidation counts, a task already computing is in no dropped_* field), so a target the tail shows may be a reissue of a dropped one") }
+    # r2 (fable r1 blocker, sol r1 findings 2, 4 and 5): each in-flight target (last painted + 1 .. Target) is credited only by a qualifying capture showing
+    # EXACTLY that frame (a later frame proves nothing about it), and every such target shown is credited (478 at 126 ms and 479 at 376 ms are two).
+    # r4 (adversary A1 on eabccd6c): a qualifying capture is UNFORCED (play_unbound: the app did not repaint before reading the label) and taken BEFORE any forced
+    # repaint (forced_paints_before=0), so the observer never supplies the paint it credits; a forced play capture repaints a never-painted target (the pixmap
+    # route reports the label's own serial by construction). (A2): it carries a source_id (the app omits it once the open clip changed).
+    $shown = [System.Collections.Generic.SortedSet[int64]]::new()
+    $ordered = [System.Collections.Generic.List[object]]::new()
+    $tailFrames = Get-DvProp $Visual 'frames'   # (assigned, then @()-wrapped: Get-DvProp returns `, $value`, see Read-DvContactFrames)
+    foreach ($f in @($tailFrames)) {
+        if ($null -eq $f) { continue }
+        $display = Get-DvProp $f 'displayFrame'
+        $tailMs = Get-DvProp $f 'tailElapsedMs'
+        $forcedBefore = Get-DvProp $f 'forcedPaintsBefore'
+        # R4-RESIDUE-1: the unforced kinds are play_unbound and the play_first_unbound burst (taken before the first forced paint, so it can qualify)
+        $fKind = [string](Get-DvProp $f 'kind')
+        $unforcedKind = [string]::Equals($fKind, 'play_unbound', [StringComparison]::Ordinal) -or [string]::Equals($fKind, 'play_first_unbound', [StringComparison]::Ordinal)
+        # R5-RESIDUE-1 (sol r1 B1): and its painted serial is a paint-path record (never a forced repaint's by-construction one)
+        $fBasis = Get-DvProp $f 'labelBoundBasis'
+        # r4 (sol A6 on 560c9642): ordinal membership; -cin is a culture compare, which ignores a NUL ("gl_window_paint\u0000" matched)
+        $paintBasis = ($fBasis -is [string]) -and (@($script:TailCreditPaintBases | Where-Object { [string]::Equals($fBasis, $_, [StringComparison]::Ordinal) }).Count -eq 1)
+        # R6-BURST-CUTOFF-RESIDUE-1 r11 (A1, fable r2 / key3 opus r2 / sol r2 on 364df36b): a bound, unforced row that RECORDS a paint (label-bound with a
+        # paint-path basis, a display frame, a painted serial, a tail time, Play active, no forced paint before it) enters every refusal check below
+        # (equal-time, burst, behind-close, close-frame, order/repeat) whether or not it can credit: 364df36b filtered on saved, the recorded sha256, a
+        # decodable PNG and source_id FIRST, so an unsaved second paint of 478 was never seen and 478 and 479 credited over a repeat. Those four decide only
+        # which rows may CREDIT (add to the shown set); a paint-recording row that cannot credit still refuses, or leaves its target uncredited
+        # r12 fix 1 (sol pass 16 A2 on dea8d70c): the same refusal for a row that asserts a bound paint with unreadable serials (the reader's serialUnreadable)
+        if ((Get-DvProp $f 'playActive') -eq $true -and (Get-DvProp $f 'serialUnreadable') -eq $true -and $paintBasis -and
+            $unforcedKind -and $null -ne $forcedBefore -and [int64]$forcedBefore -eq 0) {
+            return (& $no "TAIL_CREDIT_PAINT_ORDER: the $fKind capture $(Get-DvProp $f 'index') asserts a bound paint (label_bound and painted_serial_valid true) but its serial or painted serial is unreadable, so its place in the paint order cannot be told and the tail is not credited")
+        }
+        # r12 adversary A3 (sol on e8011af8): such a row whose display frame or tail time the reader could not read (a string "478", a string "38": normalised to null)
+        # still records a paint, so it is refused here, never dropped from the checks below while the burst's index completeness still passes
+        if ((Get-DvProp $f 'playActive') -eq $true -and (Get-DvProp $f 'labelBound') -eq $true -and $paintBasis -and
+            $unforcedKind -and $null -ne $forcedBefore -and [int64]$forcedBefore -eq 0 -and
+            $null -ne (Get-DvProp $f 'serial') -and ($null -eq $tailMs -or $null -eq $display)) {
+            return (& $no "TAIL_CREDIT_PAINT_ORDER: the bound $fKind capture $(Get-DvProp $f 'index') (serial $(Get-DvProp $f 'serial')) records a paint but its display frame or tail time is unreadable (display frame '$display', tail time '$tailMs'), so its place in the paint order cannot be told and the tail is not credited")
+        }
+        if ((Get-DvProp $f 'playActive') -eq $true -and (Get-DvProp $f 'labelBound') -eq $true -and $paintBasis -and
+            $unforcedKind -and $null -ne $forcedBefore -and [int64]$forcedBefore -eq 0 -and
+            $null -ne (Get-DvProp $f 'serial') -and $null -ne $tailMs -and $null -ne $display) {
+            $ordered.Add($f)
+            $mayCreditRow = (Get-DvProp $f 'saved') -eq $true -and -not [string]::IsNullOrEmpty([string](Get-DvProp $f 'sourceId')) -and
+                            -not [string]::IsNullOrEmpty([string](Get-DvProp $f 'pngSha256'))
+            $d = [int64]$display
+            if ($mayCreditRow -and $d -gt ($Target - $Unpainted) -and $d -le $Target) { [void]$shown.Add($d) }
+        }
+    }
+    # R6-BURST-CUTOFF-RESIDUE-1 r10 (G3, Grok CoS on a95fca2f): two qualifying captures at the same tail_elapsed_ms cannot be ordered, so they are refused
+    # here, explicitly, before any sort: the order checks below never rest on Sort-Object's order between equal keys
+    $atMs = [System.Collections.Generic.Dictionary[double, object]]::new()
+    foreach ($q in $ordered) {
+        $qMs = [double](Get-DvProp $q 'tailElapsedMs')
+        if ($atMs.ContainsKey($qMs)) {
+            return (& $no "TAIL_CREDIT_EQUAL_TIME: two qualifying captures were taken at the same tail time $qMs ms (display frame $(Get-DvProp $atMs[$qMs] 'displayFrame') serial $(Get-DvProp $atMs[$qMs] 'serial') and display frame $(Get-DvProp $q 'displayFrame') serial $(Get-DvProp $q 'serial')), so their paint order cannot be told (a TAIL_CREDIT_PAINT_ORDER refusal) and the tail is not credited")
+        }
+        $atMs[$qMs] = $q
+    }
+    # r10 (sol A2 on a95fca2f): invalidations after burst_end are ignored only for a capture the burst itself took before it: a play_first_unbound row is
+    # credited only when the burst_end record logged it (index below burst_captures) and it was taken before every non-burst capture; any other qualifying
+    # capture needs no invalidation after burst_end at all (fail closed when either count is unreadable)
+    $burstCaptures = $(if ($null -ne $Playback) { ConvertTo-DvInt64 (Get-DvProp $Playback 'visualBurstCaptures') } else { $null })
+    $postBurstDrops = $(if ($null -ne $Playback) { ConvertTo-DvInt64 (Get-DvProp $Playback 'visualPostBurstPrepDrops') } else { $null })
+    # r10 fix 1 (sol A2 on 4dcd3a13): the bound comes from EVERY non-burst row of visual.json (stop_unbound, paused, forced play, ...), which
+    # Get-DvTailVisualEvidence reads before its play-only filter; a non-burst row with no readable time (or no such record at all) proves no order
+    $firstNonBurstRaw = Get-DvProp $Visual 'firstNonBurstMs'
+    $firstNonBurstMs = $(if ($firstNonBurstRaw -is [double] -or $firstNonBurstRaw -is [int] -or $firstNonBurstRaw -is [long]) { [double]$firstNonBurstRaw } else { $null })
+    $nonBurstTimed = (Get-DvProp $Visual 'nonBurstUntimed') -is [bool] -and -not (Get-DvProp $Visual 'nonBurstUntimed')
+    # r11 adversary A1 (sol on 6c0a9228): the app numbers its burst captures 0 .. burst_captures-1 and writes every one (MainWindow.cpp visualBurstCount),
+    # so visual.json's play_first_unbound rows (any of them, saved or not) must be exactly those indices: a missing one may be a repeat or a backward paint
+    if ($null -ne $burstCaptures -and $burstCaptures -ge 0) {
+        $burstIdx = [System.Collections.Generic.SortedSet[int64]]::new()
+        foreach ($f in @($tailFrames)) {
+            if ($null -ne $f -and [string]::Equals([string](Get-DvProp $f 'kind'), 'play_first_unbound', [StringComparison]::Ordinal) -and $null -ne (Get-DvProp $f 'index')) { [void]$burstIdx.Add([int64](Get-DvProp $f 'index')) }
+        }
+        $wholeBurst = ([int64]$burstIdx.Count -eq $burstCaptures) -and ($burstIdx.Count -eq 0 -or ($burstIdx.Min -eq 0 -and $burstIdx.Max -eq ($burstCaptures - 1)))
+        if (-not $wholeBurst) {
+            return (& $no "TAIL_CREDIT_BURST_NOT_LOGGED: the burst_end record logged burst_captures=$burstCaptures but visual.json carries play_first_unbound row(s) $(@($burstIdx) -join ', '), not exactly 0..$($burstCaptures - 1), so a burst capture (a repeat or a backward paint) may be missing and the tail is not credited")
+        }
+    }
+    foreach ($q in $ordered) {
+        $qIndex = Get-DvProp $q 'index'; $qMs = [double](Get-DvProp $q 'tailElapsedMs')
+        if ([string]::Equals([string](Get-DvProp $q 'kind'), 'play_first_unbound', [StringComparison]::Ordinal)) {
+            # r12 adversary A1 (sol on e8011af8): the boundary must EXIST. A visual.json with no non-burst row at all has firstNonBurstMs null and nonBurstUntimed false,
+            # which proved no order for burst captures taken at any time (900 ms, 950 ms), so a null boundary refuses like an untimed one
+            if ($null -eq $burstCaptures -or $burstCaptures -lt 0 -or $null -eq $qIndex -or [int64]$qIndex -ge $burstCaptures -or -not $nonBurstTimed -or $null -eq $firstNonBurstMs -or $qMs -ge $firstNonBurstMs) {
+                return (& $no "TAIL_CREDIT_BURST_NOT_LOGGED: the play_first_unbound capture $qIndex at $qMs ms is not one the burst logged before its end (burst_end burst_captures=$burstCaptures; first non-burst capture at $firstNonBurstMs ms; every non-burst capture timed: $nonBurstTimed), so an invalidation after burst_end may have replaced what it shows and the tail is not credited")
+            }
+        }
+        elseif ($null -eq $postBurstDrops -or $postBurstDrops -ne 0) {
+            return (& $no "TAIL_CREDIT_PREP_DROPPED: the run log records $postBurstDrops playback_prep.invalidate_generation record(s) after the burst_end record (or no readable count), and the qualifying $(Get-DvProp $q 'kind') capture $qIndex at $qMs ms is not a burst capture, so what it shows may be a reissue of a dropped target")
+        }
+    }
+    if ($shown.Count -eq 0) { return (& $no "no play capture (unforced play_unbound or play_first_unbound taken before any forced repaint, saved, label-bound with a paint-path label_bound_basis ($($script:TailCreditPaintBases -join ', '); a forced repaint's by-construction basis never qualifies), bound to its clip by a source_id, its PNG on disk and decodable, Play active) in the post-close tail shows exactly an in-flight target ($(($Target - $Unpainted + 1))..$Target)") }
+    # r4 (adversary A5 on eabccd6c): the qualifying captures, in the order they were taken (tail_elapsed_ms), must show a non-decreasing display frame and paint
+    # serial: 479 at 126 ms then 478 at 376 ms is a backward paint after the close, never two credits. Two captures at the same instant cannot be ordered.
+    $byTime = @($ordered | Sort-Object -Property @{ Expression = { [double](Get-DvProp $_ 'tailElapsedMs') } })
+    # r9 (sol A3 on 2cec2ecf): the order check starts at the measured close, not at the first capture. The last frame painted at the close is
+    # Target - Unpainted (477 for target 479 with 2 in flight), so a qualifying capture showing an EARLIER frame (476) is a backward paint across the
+    # boundary that the measured line never saw: 476, 478, 479 would otherwise credit 478 and 479 as an in-order tail
+    $closeFrame = $Target - $Unpainted
+    $behind = @($byTime | Where-Object { [int64](Get-DvProp $_ 'displayFrame') -lt $closeFrame } | Select-Object -First 1)
+    if ($behind.Count -gt 0) {
+        return (& $no "TAIL_CREDIT_PAINT_ORDER: a qualifying capture shows display frame $(Get-DvProp $behind[0] 'displayFrame') (serial $(Get-DvProp $behind[0] 'serial') at $(Get-DvProp $behind[0] 'tailElapsedMs') ms), earlier than frame $closeFrame, the last painted at the measured close, so the tail shows a backward paint across the close and is not credited")
+    }
+    # r9 fix 2 (sol A2 on 5040821c): a capture of the close frame itself BEFORE a later in-flight frame. The measured close's own paint serial is not on
+    # record, so the capture's serial cannot show it is that same paint rather than a re-present on a new serial (477/483 at the close, then 477/484,
+    # 478/485, 479/486: a repeat the measured conformRepeats never saw). Fail closed: no credit
+    $closeShown = @($byTime | Where-Object { [int64](Get-DvProp $_ 'displayFrame') -eq $closeFrame } | Select-Object -First 1)
+    if ($closeShown.Count -gt 0) {
+        $closeMs = [double](Get-DvProp $closeShown[0] 'tailElapsedMs')
+        $after = @($byTime | Where-Object { [double](Get-DvProp $_ 'tailElapsedMs') -gt $closeMs -and [int64](Get-DvProp $_ 'displayFrame') -gt $closeFrame } | Select-Object -First 1)
+        if ($after.Count -gt 0) {
+            return (& $no "TAIL_CREDIT_PAINT_ORDER: a qualifying capture shows display frame $closeFrame, the last painted at the measured close (serial $(Get-DvProp $closeShown[0] 'serial') at $closeMs ms), before display frame $(Get-DvProp $after[0] 'displayFrame'); the close's own paint serial is not on record, so a re-present of frame $closeFrame (a repeat the measured line never saw) cannot be ruled out and the tail is not credited")
+        }
+    }
+    $lastShownFrame = [int64](@($byTime | ForEach-Object { [int64](Get-DvProp $_ 'displayFrame') }) | Measure-Object -Maximum).Maximum   # (r6, A3: the held end frame)
+    for ($i = 1; $i -lt $byTime.Count; $i++) {
+        $prev = $byTime[$i - 1]; $cur = $byTime[$i]
+        if ([double](Get-DvProp $cur 'tailElapsedMs') -le [double](Get-DvProp $prev 'tailElapsedMs') -or
+            [int64](Get-DvProp $cur 'displayFrame') -lt [int64](Get-DvProp $prev 'displayFrame') -or [int64](Get-DvProp $cur 'serial') -lt [int64](Get-DvProp $prev 'serial') -or
+            # r4 (sol A7 on 560c9642): the app allocates one serial per request and stamps that request's frame, so two frames on one serial are not two paints
+            ([int64](Get-DvProp $cur 'serial') -eq [int64](Get-DvProp $prev 'serial') -and [int64](Get-DvProp $cur 'displayFrame') -ne [int64](Get-DvProp $prev 'displayFrame')) -or
+            # R6-BURST-CUTOFF-RESIDUE-1 r6 (sol A3 on 9df7d35f): one frame on two serials is two render requests painted for it (MainWindow.cpp
+            # m_nextRenderRequestSerial), a re-present. Before a LATER frame it is a repeat the measured conformRepeats never saw (the shown-set collapsed it to one
+            # credit, so every-frame passed over 478, 478, 479); the last frame the tail shows may be held on new serials (the end of playback), never credited twice
+            ([int64](Get-DvProp $cur 'displayFrame') -eq [int64](Get-DvProp $prev 'displayFrame') -and [int64](Get-DvProp $cur 'serial') -ne [int64](Get-DvProp $prev 'serial') -and
+             [int64](Get-DvProp $cur 'displayFrame') -lt $lastShownFrame) -or
+            ([int64](Get-DvProp $cur 'displayFrame') -gt [int64](Get-DvProp $prev 'displayFrame') -and [int64](Get-DvProp $cur 'serial') -le [int64](Get-DvProp $prev 'serial'))) {
+            return (& $no "TAIL_CREDIT_PAINT_ORDER: the qualifying captures are not in paint order (display frame $(Get-DvProp $prev 'displayFrame') serial $(Get-DvProp $prev 'serial') at $(Get-DvProp $prev 'tailElapsedMs') ms, then display frame $(Get-DvProp $cur 'displayFrame') serial $(Get-DvProp $cur 'serial') at $(Get-DvProp $cur 'tailElapsedMs') ms), so the tail may hide a backward paint and is not credited")
+        }
+    }
+    $unproven = @(for ($t = $Target - $Unpainted + 1; $t -le $Target; $t++) { if (-not $shown.Contains($t)) { $t } })
+    $others = $(if ($unproven.Count -gt 0) { "; in-flight target(s) $($unproven -join ', ') are not shown by it and stay unpainted" } else { '' })
+    [pscustomobject]@{ credited = $true; creditedFrames = [int64]$shown.Count
+                       reason = "the post-close visual tail shows display frame(s) $(@($shown) -join ', ') (the engine's last target is $Target) on unforced play captures taken before any forced repaint (saved, label-bound, clip-bound, in paint order, Play active, a decodable PNG, bound to this run's log), with no prepared result replaced or dropped and no paint wait escaped$others" }
+}
+
+function Get-DvTailCreditDetail {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r2 (fable r1 H2, TAIL-CREDIT-RECORDED-IN-RECEIPT-1). The outcomeDetail suffix that records an in-flight tail credit
+    Get-DvCriteriaMetrics applied ('' when none was applied), so a PASS that a credit made is never the fixed "every criterion held" string alone. Pure.
+    #>
+    param($CriteriaMetrics)
+    if ($null -eq $CriteriaMetrics) { return '' }
+    $credited = ConvertTo-DvInt64 (Get-DvProp $CriteriaMetrics 'conformTailInFlightCreditedFrames')
+    if ($null -eq $credited -or $credited -lt 1) { return '' }
+    $atClose = ConvertTo-DvInt64 (Get-DvProp $CriteriaMetrics 'conformTailUnpaintedAtCloseFrames')
+    "; tail in-flight credit: $credited of $atClose target(s) unpainted at the measured close shown painted by the post-close visual tail ($([string](Get-DvProp $CriteriaMetrics 'conformTailInFlightCreditNote')))"
+}
 
 function Get-DvCriteriaMetrics {
     <#
@@ -6711,9 +8602,13 @@ function Get-DvCriteriaMetrics {
     is left absent with a typed <metric>CouldNotCheck, so a criterion naming it FAILS (Test-DvCriteria). A summary.json key of the same name is never
     overwritten by the playback value, and never trusted in its place: the playback value or the CouldNotCheck reason replaces it.
     #>
-    param($Metrics, $Playback)
+    param($Metrics, $Playback, $Visual = $null)   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: -Visual is the receipt's post-close visual block
     $m = [ordered]@{}
     if ($null -ne $Metrics) { foreach ($p in $Metrics.PSObject.Properties) { $m[$p.Name] = $p.Value } }
+    # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r2 (adversary A4 on 9f327333, and its siblings): the fields only THIS function derives are never taken from the
+    # verbatim metrics (Get-DvVerbatimMetrics admits any scalar summary.json key), so a summary claiming conformTailInFlightCreditedFrames=2 is no credit and
+    # never reaches the receipt's detail (Get-DvTailCreditDetail). [ordered] keys compare ignoring case, so every casing is removed.
+    foreach ($derivedOnly in $script:CriteriaDerivedOnlyMetrics) { if ($m.Contains($derivedOnly)) { $m.Remove($derivedOnly) } }
     # HFR-NATIVE-60FPS-FULLRES-1 r24 (r23 adversary A1, DV-CONFORM-CRITERIA-METRICS-PRESENCE-GUARD-1): a conform value counts only when the block
     # says its conform line is PRESENT (a real boolean $true, as Get-DvConformPaceProof requires) and is the MEASURED session's (conformSession
     # equals summarySession, both non-empty). Before r24 a block with conformLinePresent=$false or another session's line still passed its values.
@@ -6722,6 +8617,11 @@ function Get-DvCriteriaMetrics {
     $summarySession = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'summarySession') } else { '' })
     $conformSession = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'conformSession') } else { '' })
     $sameSession = ($summarySession -ne '') -and ($conformSession -ceq $summarySession)
+    # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2): Get-DvPlaybackEvidence leaves out a key the conform line carries twice with different
+    # values, so the value reads absent and the criterion is CouldNotCheck (it FAILS); every such reason names the conflicting keys.
+    $conflictedRaw = $(if ($null -ne $Playback) { Get-DvProp $Playback 'conformConflictingFields' } else { $null })
+    $conflicted = @(@($conflictedRaw) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+    $conflictNote = $(if ($conflicted.Count -gt 0) { " (the playback_smoke.conform line carries $($conflicted -join ', ') more than once with different values, so each is unreadable)" } else { '' })
     foreach ($name in $script:ConformCriteriaMetrics.Keys) {
         $value = $(if ($null -ne $Playback -and $present -and $sameSession) { Get-DvProp $Playback $script:ConformCriteriaMetrics[$name] } else { $null })
         $m[$name] = $value
@@ -6730,7 +8630,7 @@ function Get-DvCriteriaMetrics {
                      elseif (-not $present) { 'no playback_smoke.conform line for the measured session in the run log' }
                      elseif (-not $sameSession) { "the playback_smoke.conform line is for session $conformSession, not the measured session $summarySession" }
                      else { 'the measured session''s playback_smoke.conform line does not carry the field' })
-            $m["${name}CouldNotCheck"] = $why
+            $m["${name}CouldNotCheck"] = $why + $conflictNote
         }
         elseif ($m.Contains("${name}CouldNotCheck")) { $m.Remove("${name}CouldNotCheck") }
     }
@@ -6767,21 +8667,37 @@ function Get-DvCriteriaMetrics {
     $missingEnd = @($ends.Keys | Where-Object { $null -eq $ends[$_] } | Select-Object -First 1)
     $maxJump = ConvertTo-DvInt64 $m['conformMaxJump']
     $backwardMissing = ($null -eq $backward) -or ($backward -lt 0)
+    # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1 (design opus-001 F1 on 231ea06e): an UNPINNED every-frame run closes its measured window when the engine
+    # consumes its last target, so the pipeline's last targets (479 rendering, 478 in prep, 477 painted) are in flight at that close. The app's own line says
+    # max_jump=1, but the ends read as one skipped frame (conformMaxJump=2) and the tail as 2 unpainted. When the post-close visual tail paints them
+    # (Get-DvTailInFlightCredit: bounded depth, no prepared result dropped, a bound play capture showing EXACTLY an in-flight target) each target shown is credited
+    # as painted: the ends are read with them painted. A target the tail never shows exactly, a deeper tail, or a dropped prepared result is credited NOTHING.
+    # conformTailUnpaintedAtCloseFrames keeps the at-close figure and conformTailInFlightCreditedFrames the credit; r2 (fable r1 H2): the leg runner writes both
+    # and the credit note into the receipt's outcomeDetail (Invoke-VenueLeg.ps1, Get-DvTailCreditDetail), so a credit that turns a FAIL into a PASS is on record.
+    $tailCredit = 0L
+    if ($null -ne $Playback -and $present -and $sameSession -and -not $backwardMissing -and $backward -eq 0 -and $null -ne $ends['last_frame'] -and $null -ne $ends['engine_target'] -and
+        [int64]$ends['engine_target'] -gt [int64]$ends['last_frame']) {
+        $atClose = [int64]$ends['engine_target'] - [int64]$ends['last_frame']
+        $credit = Get-DvTailInFlightCredit -Unpainted $atClose -Target ([int64]$ends['engine_target']) -Playback $Playback -Visual $Visual
+        $m['conformTailUnpaintedAtCloseFrames'] = $atClose
+        if ($credit.credited) { $tailCredit = [int64]$credit.creditedFrames; $m['conformTailInFlightCreditedFrames'] = $tailCredit }
+        $m['conformTailInFlightCreditNote'] = $credit.reason
+    }
     if ($null -ne $maxJump -and ($null -eq $coverage -or $null -eq $engineAdvanced -or $missingEnd.Count -gt 0 -or $backwardMissing -or $backward -gt 0)) {
         $m['conformMaxJump'] = $null
         $m['conformMaxJumpCouldNotCheck'] = $(if ($null -eq $coverage) { 'the measured session''s playback_smoke.conform line carries no readable source_advanced (the presented coverage), so a frozen presentation tail cannot be ruled out' }
                                               elseif ($null -eq $engineAdvanced) { 'the run log''s summary carries no readable source_advanced (the engine''s advance), so a frozen presentation tail cannot be ruled out' }
                                               elseif ($missingEnd.Count -gt 0) { "the measured session's playback_smoke.conform line carries no readable non-negative $($missingEnd[0]) (the painted coverage's ends and the engine's last target), so a frozen presentation tail cannot be ruled out" }
                                               elseif ($backwardMissing) { 'the measured session''s playback_smoke.conform line carries no readable non-negative backward (the painted frames'' backward steps), so a seek back cannot be ruled out and the tail cannot be judged' }
-                                              else { "the painted frames stepped backward $backward time(s) (a seek back): engine_target is the engine's high-water target, not its final one, and frames painted before the seek re-count, so a frozen tail cannot be told from a shown one; backward-seek evidence is not judged" })
+                                              else { "the painted frames stepped backward $backward time(s) (a seek back): engine_target is the engine's high-water target, not its final one, and frames painted before the seek re-count, so a frozen tail cannot be told from a shown one; backward-seek evidence is not judged" }) + $conflictNote
     }
     elseif ($null -ne $maxJump) {
-        $first = [int64]$ends['first_frame']; $last = [int64]$ends['last_frame']; $target = [int64]$ends['engine_target']
+        $first = [int64]$ends['first_frame']; $last = [int64]$ends['last_frame'] + $tailCredit; $target = [int64]$ends['engine_target']
         $engineStart = $target - [int64]$engineAdvanced + 1
         $held = [Math]::Min([Math]::Max($target - $last, 0L), 1L)
         $startShown = [Math]::Min([Math]::Max($first - $engineStart, 0L), 1L)
         $allowed = 1L + $held + $startShown
-        $shortfall = [int64]$engineAdvanced - [int64]$coverage
+        $shortfall = [int64]$engineAdvanced - ([int64]$coverage + $tailCredit)
         # Fix iteration 1 (adversary A1 on 88eea505): the coverage counts forward steps, so a seek back re-counts the frames painted again (0..1448,
         # back to 1398, 1398..1448 reads 1498) and the count alone hid 49 unshown tail frames. The ends judge the tail and the head directly: the
         # engine's last target past the last painted frame, beyond the one held target, and the first painted frame past the engine's start,
@@ -6793,7 +8709,70 @@ function Get-DvCriteriaMetrics {
             $m['conformFrozenTailFrames'] = $unshown
             $m['conformTailAllowanceFrames'] = $allowed
         }
+        # r2 adversary fix 2 (A1 on 7c84e75a, its input: presented=478 source_advanced=478 max_jump=1 repeats=0 first_frame=1 last_frame=479
+        # engine_target=479): with no backward step, the painted frames make presented - 1 - repeats forward steps, and those steps cover the
+        # line's source_advanced, so at least one step is ceil(source_advanced / steps) long. 478 paints cannot cover 478 frames one at a time: a
+        # step the line's max_jump did not report, so the line contradicts itself and conformMaxJump is CouldNotCheck (conformPaintStepsImpliedMaxJump
+        # names the step). A line that carries
+        # repeats (every build that does also prints presented; 140 venue conform lines checked, none breaks the bound) but no readable presented,
+        # or a forward advance with no forward step, is a missing number: conformMaxJump is left absent with a typed CouldNotCheck.
+        $presentedRead = $(if ($null -ne $Playback -and $present -and $sameSession) { ConvertTo-DvInt64 (Get-DvProp $Playback 'conformPresented') } else { $null })
+        $repeatsRead = $(if ($null -ne $Playback -and $present -and $sameSession) { ConvertTo-DvInt64 (Get-DvProp $Playback 'conformRepeats') } else { $null })
+        $currentJump = ConvertTo-DvInt64 $m['conformMaxJump']
+        if ($null -ne $repeatsRead -and $null -ne $currentJump) {
+            $steps = $(if ($null -ne $presentedRead -and $presentedRead -ge 0 -and $repeatsRead -ge 0) { $presentedRead - 1 - $repeatsRead } else { $null })
+            if ($null -eq $steps -or ($steps -lt 1 -and [int64]$coverage -gt 0)) {
+                $m['conformMaxJump'] = $null
+                $m['conformMaxJumpCouldNotCheck'] = $(if ($null -eq $steps) { 'the measured session''s playback_smoke.conform line carries repeats but no readable non-negative presented (or a negative repeats), so the painted steps cannot be checked against source_advanced' }
+                                                      else { "the measured session's playback_smoke.conform line says presented=$presentedRead repeats=$repeatsRead (no forward step) but source_advanced=$coverage, so its fields contradict each other" }) + $conflictNote
+            }
+            elseif ($steps -ge 1 -and $steps -gt [int64]$coverage) {
+                # r4 (sol r3 finding 1, fable r3 EVERY-FRAME-CONFORM-LINE-STEPS-EXCEED-ADVANCE-1): the bound has two sides. With no backward step and no
+                # wrap every forward step advances at least one frame, so steps can never exceed source_advanced: 480 paints with repeats=0 over 478
+                # frames make 479 forward steps and hide a repeat. Such a line contradicts itself: conformMaxJump is CouldNotCheck.
+                $m['conformMaxJump'] = $null
+                $m['conformMaxJumpCouldNotCheck'] = "the measured session's playback_smoke.conform line says presented=$presentedRead repeats=$repeatsRead, which is $steps forward step(s), more than the source_advanced=$coverage frames they cover (every forward step advances at least one frame), so its fields contradict each other" + $conflictNote
+            }
+            elseif ($steps -ge 1) {
+                # r4 (sol r3 finding 2, opus r3 blocker): integer arithmetic, never a cast back from [double]. [int64][Math]::Ceiling([double]x / s) cast
+                # 2^63 for x within 512 of Int64.MaxValue and threw, so the leg ended UNRESOLVED RUNNER_ERROR in place of this typed CouldNotCheck.
+                # Here 1 <= steps <= coverage, so the quotient is at most coverage and the +1 only applies when steps >= 2 (quotient <= MaxValue / 2).
+                $remainder = [int64]0
+                $quotient = [Math]::DivRem([int64]$coverage, [int64]$steps, [ref]$remainder)
+                $implied = $(if ($remainder -ne 0) { $quotient + 1 } else { $quotient })
+                if ($implied -gt $currentJump) {
+                    # the line's own max_jump is below the step its counts force: its fields contradict each other (a max_jump=0 line that advanced must
+                    # not be raised into a passing 1), so it is a missing number, never a measured jump
+                    $m['conformMaxJump'] = $null
+                    $m['conformPaintStepsImpliedMaxJump'] = $implied
+                    $m['conformMaxJumpCouldNotCheck'] = "the measured session's playback_smoke.conform line says presented=$presentedRead repeats=$repeatsRead source_advanced=$coverage, so at least one painted step is $implied frames long, but its max_jump reads ${currentJump}, so its fields contradict each other" + $conflictNote
+                }
+            }
+        }
     }
+    # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 (adversary A2 on b56cc731): the engine targets past the LAST painted frame (engine_target - last_frame,
+    # never below 0). conformMaxJump allows one held target (a conform never moves past an unpainted target, so a held one is no skip there), so a run whose
+    # final target was never painted reads max_jump=1; a leg that claims every measured source frame was painted judges this count directly (eq 0). Absent
+    # with a typed CouldNotCheck, so a criterion naming it FAILS, when the measured session's line is absent or another session's, its ends are absent,
+    # unreadable or negative, or it carries no readable non-negative backward or a backward step (a seek back: engine_target is the high-water target).
+    # r2 (key3 opus r1 H1, fable r1 H1): the count is the targets UNPAINTED AT THE MEASURED CLOSE (when the measured session's conform line was written).
+    # The line cannot tell a target still in flight at that close (painted milliseconds later) from one never painted, so this metric never claims
+    # "never painted"; the post-window paint question is EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1. The FAIL rule (eq 0) is unchanged.
+    # r2 (fable r1 H4, sol r1 B2 sibling): ends that contradict each other (last_frame past engine_target: a frame painted beyond the engine's own
+    # high-water target) are unreadable, CouldNotCheck, never clamped to a clean 0.
+    $tailName = 'conformTailUnpaintedFrames'
+    if ($m.Contains("${tailName}CouldNotCheck")) { $m.Remove("${tailName}CouldNotCheck") }
+    $m[$tailName] = $null
+    $tailWhy = $(if ($null -eq $Playback) { 'no playback block was derived from the run log' }
+                 elseif (-not $present) { 'no playback_smoke.conform line for the measured session in the run log' }
+                 elseif (-not $sameSession) { "the playback_smoke.conform line is for session $conformSession, not the measured session $summarySession" }
+                 elseif ($null -eq $ends['last_frame'] -or $null -eq $ends['engine_target']) { 'the measured session''s playback_smoke.conform line carries no readable non-negative last_frame / engine_target, so the unpainted tail cannot be counted' }
+                 elseif ($backwardMissing) { 'the measured session''s playback_smoke.conform line carries no readable non-negative backward, so a seek back cannot be ruled out and the tail cannot be counted' }
+                 elseif ($backward -gt 0) { "the painted frames stepped backward $backward time(s) (a seek back): engine_target is the engine's high-water target, not its final one, so the unpainted tail cannot be counted" }
+                 elseif ([int64]$ends['last_frame'] -gt [int64]$ends['engine_target']) { "the measured session's playback_smoke.conform line carries last_frame=$($ends['last_frame']) past engine_target=$($ends['engine_target']) (a painted frame beyond the engine's own high-water target), so its ends contradict each other and the unpainted tail cannot be counted" }
+                 else { $null })
+    if ($null -eq $tailWhy) { $m[$tailName] = [int64]$ends['engine_target'] - [int64]$ends['last_frame'] - $tailCredit }
+    else { $m["${tailName}CouldNotCheck"] = $tailWhy + $conflictNote }
     [pscustomobject]$m
 }
 
@@ -6884,15 +8863,19 @@ function Write-DvReceipt {
     Returns the path written.
     #>
     param([Parameter(Mandatory)]$Receipt, [Parameter(Mandatory)][string]$ReceiptRoot, [string]$RepoRoot = '', [switch]$OfflineTestMode, [byte[]]$LegSpecBytes = $null)
-    if ($Receipt['outcome'] -notin $script:OutcomeEnum) { throw "DVE_RECEIPT_OUTCOME_INVALID '$($Receipt['outcome'])' is not one of: $($script:OutcomeEnum -join ', ')" }
-    if ($Receipt['outcome'] -in @('PASS', 'FAIL')) {
+    if (-not (Test-DvOrdinalIn $Receipt['outcome'] $script:OutcomeEnum)) { throw "DVE_RECEIPT_OUTCOME_INVALID '$($Receipt['outcome'])' is not one of: $($script:OutcomeEnum -join ', ')" }
+    if (Test-DvOrdinalIn $Receipt['outcome'] @('PASS', 'FAIL')) {
         # The writer never records a signal without its proof, whatever the caller believed: the SAME evidence-bearing validator a
         # reader calls re-derives the admission from the committed blobs and the run from the hashed evidence files.
         # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5 (sol r4 B4): the validator RE-READS the hashed evidence. A throw there (a file held with FileShare.None
         # after collection, one that vanished or turned unreadable) is an evidence-validation failure, never a receipt-destination write failure: it is
         # re-thrown tagged DVE_EVIDENCE_VALIDATION_IO|<path>|<reason> (the path the .NET message quotes), and the runner writes the leg as a typed UNRESOLVED.
         # (r8: -LegSpecBytes, the spec the runner ran, is the paired-still contract in offline test mode only; production reads the committed spec)
-        try { $validity = Test-DvReceiptValid -Receipt $Receipt -RepoRoot $RepoRoot -AllowOfflineTestMode:$OfflineTestMode -OfflineLegSpecBytes $(if ($OfflineTestMode) { $LegSpecBytes } else { $null }) }
+        # R3-RESIDUE-1 A1: the validator also reads the TEXT this receipt serializes to (a dictionary with `venue` in two letter cases writes two members). A
+        # serialization failure leaves the text empty (the validator then judges the object alone) and surfaces, as before, at the write below.
+        $receiptText = ''
+        try { $receiptText = [string](ConvertTo-DvReceiptJson $Receipt 12) } catch { $receiptText = '' }
+        try { $validity = Test-DvReceiptValid -Receipt $Receipt -RepoRoot $RepoRoot -AllowOfflineTestMode:$OfflineTestMode -OfflineLegSpecBytes $(if ($OfflineTestMode) { $LegSpecBytes } else { $null }) -ReceiptText $receiptText }
         catch {
             $reason = ([string]$_.Exception.Message) -replace '\s+', ' '
             $where = $(if ($reason -match "'((?:[A-Za-z]:\\|\\\\)[^']+)'") { $Matches[1] } else { '(validator)' })
@@ -6908,17 +8891,375 @@ function Write-DvReceipt {
     $dir = Join-Path (Join-Path (Join-Path $ReceiptRoot $Receipt['card']) $Receipt['legId']) $Receipt['venue']['name']
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $path = Join-Path $dir ($Receipt['receiptId'] + '.json')
-    $json = ($Receipt | ConvertTo-Json -Depth 12)
+    $json = (ConvertTo-DvReceiptJson $Receipt 12)
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($json + "`n")
     $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)   # CreateNew: never overwrite
     try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the exact bytes just written, so the runner can print it
+    # (DVE_RECEIPT_SHA256=) and its parent binds every later read of the receipt to the receipt this run wrote, never to one swapped in afterwards.
+    $script:DvLastWrittenReceiptSha256 = Get-DvSha256OfBytes $bytes
     $path
 }
 
-Export-ModuleMember -Function Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+# VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R2-NARROW-1 r7 (sol r7 B3, key3 fable r7 B3): initialised at module scope. This module runs Set-StrictMode -Version Latest, so a read of the
+# variable before the first successful Write-DvReceipt threw VariableIsUndefined instead of answering the '' the getter below promises.
+$script:DvLastWrittenReceiptSha256 = ''
+
+function Get-DvLastWrittenReceiptSha256 {
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes Write-DvReceipt last wrote in this session ('' when none).
+    [string]$script:DvLastWrittenReceiptSha256
+}
+
+# --- the display-path block (VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2) -----------------------------
+$script:DisplayPathSchema = 'mlv-app/venue-display-path/v2'
+$script:DisplayPathSource = 'health-probe'
+$script:DisplayPathFields = @('schema', 'source', 'adapters', 'firstAdapterDriverVersion', 'primaryDisplayDevice')
+$script:DisplayPathMaxAdapters = 64
+
+function Test-DvMemberNameIs {
+    # r3 (sol r2 B1): THE case rule for finding a receipt member by name -- ordinal, ANY letter case (PowerShell reads member names case-insensitively, so a
+    # case variant must never hide). The strict reader (Get-DvJsonMembersNamed, over a System.Text.Json element) and the validator's marker lookup
+    # (Get-DvObjectMembersNamed, over a parsed PSCustomObject / Hashtable / OrderedDictionary / ConvertFrom-Json -AsHashtable result) decide a match here
+    # and nowhere else, so "the block is present" and "the marker is owed" cannot disagree about which member is `venue`.
+    param([AllowNull()][string]$Name, [string]$Wanted)
+    [string]::Equals($Name, $Wanted, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-DvJsonMembersNamed {
+    # The members of a System.Text.Json object element whose name matches -Name (Test-DvMemberNameIs). A name that cannot be read back (an escaped lone
+    # surrogate) throws: the caller's catch types the block malformed. -SkipUnreadable (R3-RESIDUE-1 A1, Get-DvReceiptTextDisplayPathFacts) skips such a
+    # member instead: a name that cannot be read back is not `venue` or `displayPath`, so it neither matches nor hides a member that does.
+    param([System.Text.Json.JsonElement]$Element, [string]$Name, [switch]$SkipUnreadable)
+    $hits = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $Element.EnumerateObject()) {
+        $n = $null
+        try { $n = $p.Name } catch { $n = $null }
+        if ($null -eq $n) { if ($SkipUnreadable) { continue }; throw 'a member name cannot be read back' }
+        if (Test-DvMemberNameIs ([string]$n) $Name) { $hits.Add($p) }
+    }
+    $hits.ToArray()   # unrolled to the caller, which collects it with @(): zero, one or more JsonProperty values
+}
+
+function Get-DvObjectMembersNamed {
+    # r3 (sol r2 B1): the VALUES of every member of a parsed receipt object whose name matches -Name (Test-DvMemberNameIs), whatever the representation: an
+    # IDictionary (Hashtable, OrderedDictionary, ConvertFrom-Json -AsHashtable, whose keys are case-SENSITIVE) is walked by its real keys (Get-DvDictionaryKeys),
+    # any other object by its properties. Unlike Get-DvProp it never misses `Venue` beside `venue`, and every case variant is returned. Returns one
+    # [pscustomobject]@{ Name; Value } per member (a $null member value stays a member), unrolled to the caller, which collects it with @().
+    param($Object, [string]$Name)
+    $hits = [System.Collections.Generic.List[object]]::new()
+    if ($null -ne $Object) {
+        if ($Object -is [System.Collections.IDictionary]) {
+            foreach ($k in @(Get-DvDictionaryKeys $Object)) {
+                if (Test-DvMemberNameIs ([string]$k) $Name) { $hits.Add([pscustomobject]@{ Name = [string]$k; Value = $Object[$k] }) }
+            }
+        } else {
+            foreach ($p in $Object.PSObject.Properties) {
+                if (Test-DvMemberNameIs ([string]$p.Name) $Name) { $hits.Add([pscustomobject]@{ Name = [string]$p.Name; Value = $p.Value }) }
+            }
+        }
+    }
+    $hits.ToArray()
+}
+
+function Test-DvJsonTextReadable {
+    # r1 adversary pass-3 A4: every member name and string value under a System.Text.Json element can be read back (an escaped lone surrogate cannot).
+    # Iterative (a work stack), so the document's own depth bound is the only bound.
+    param([System.Text.Json.JsonElement]$Element)
+    $stack = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+    $stack.Push($Element)
+    try {
+        while ($stack.Count -gt 0) {
+            $e = $stack.Pop()
+            if ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                foreach ($p in $e.EnumerateObject()) {
+                    if ($null -eq $p.Name) { return $false }
+                    $stack.Push($p.Value)
+                }
+            } elseif ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+                foreach ($x in $e.EnumerateArray()) { $stack.Push($x) }
+            } elseif ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                if ($null -eq $e.GetString()) { return $false }
+            }
+        }
+    } catch { return $false }
+    $true
+}
+
+function Get-DvReceiptTextDisplayPathFacts {
+    <#
+    .SYNOPSIS
+    R3-RESIDUE-1 A1: what the receipt TEXT says about `venue` and `venue.displayPath`, read with System.Text.Json (the reader's own grammar). ConvertFrom-Json
+    (object and -AsHashtable) keeps only the LAST of two same-name members, so a parsed receipt cannot show a first `venue` block; the text can.
+    Returns [pscustomobject]@{ parsed; unreadable; venueCount; carries; duplicate }:
+      parsed    -- the text is strict JSON with an object root. Not parsed (empty, not strict JSON, an array root): carries and duplicate stay $false, and the
+                   caller keeps what the parsed receipt object says (the text cannot say where a member sits) -- EXCEPT that text which was supplied
+                   (non-empty) and could not be inspected is `unreadable`.
+      unreadable-- R3-R2-RESIDUE-1 A1: non-empty text the strict System.Text.Json reader cannot inspect: not strict JSON (a comment, a trailing comma, more
+                   than its default depth of 64 -- ConvertFrom-Json reads 1024), a root that is not an object, a walk that threw, or a name or string that
+                   cannot be read back (an escaped lone surrogate: Test-DvJsonTextReadable, the check Read-DvReceiptDisplayPath makes). Duplicate members cannot be
+                   ruled out in such a text, so the validator types a PASS/FAIL receipt carrying it INVALID (DISPLAY_PATH_TEXT_UNREADABLE) and never takes the
+                   parsed object's answer. Empty text is not unreadable: it is a caller that did not supply the text, and keeps today's reading.
+      venueCount-- the `venue` members at the root, in any letter case (Test-DvMemberNameIs), a name written with a JSON \u escape for one of its letters included (the parser decodes it).
+      carries   -- ANY venue occurrence that is an object holds a `displayPath` member (any letter case). Two cases. (a) The membership scan completes (strict JSON,
+                   an object root, within depth 64): `carries` and `duplicate` come from the scan, and they are KEPT when the readability check then sets `unreadable`
+                   for a lone surrogate (an unreadable name is skipped by the scan, it is neither `venue` nor `displayPath`). The scan never looks at what the block holds.
+                   (b) The scan yields no facts (a comment, a trailing comma, depth past 64, a non-object root, a walk that threw): `carries` stays $false and the marker
+                   follows the parsed object alone (Test-DvReceiptCarriesDisplayPath). In every unreadable case the receipt is INVALID (DISPLAY_PATH_TEXT_UNREADABLE).
+      duplicate -- `venue` appears more than once, or one venue holds `displayPath` more than once.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    $facts = [pscustomobject]@{ parsed = $false; unreadable = $false; venueCount = 0; carries = $false; duplicate = $false }
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return $facts }
+    $unreadableFacts = [pscustomobject]@{ parsed = $false; unreadable = $true; venueCount = 0; carries = $false; duplicate = $false }
+    $doc = $null
+    # The reader's own options, on purpose (default depth 64): raising the limit here would make this reader read what Read-DvReceiptDisplayPath refuses.
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return $unreadableFacts }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $unreadableFacts }
+        $venues = @(Get-DvJsonMembersNamed -Element $root -Name 'venue' -SkipUnreadable)
+        $carries = $false; $duplicate = ($venues.Count -gt 1)
+        foreach ($v in $venues) {
+            if ($v.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+            $blocks = @(Get-DvJsonMembersNamed -Element $v.Value -Name 'displayPath' -SkipUnreadable).Count
+            if ($blocks -gt 0) { $carries = $true }
+            if ($blocks -gt 1) { $duplicate = $true }
+        }
+        $facts.parsed = $true; $facts.venueCount = $venues.Count; $facts.carries = $carries; $facts.duplicate = $duplicate
+        # luna r1l A1: the reader (Read-DvReceiptDisplayPath) also refuses a text holding any name or string that cannot be read back (an escaped lone surrogate), so the
+        # SAME check decides `unreadable` here. The member walk above skips such a name (it is neither `venue` nor `displayPath`), so carries / duplicate stay as they were.
+        $facts.unreadable = -not (Test-DvJsonTextReadable -Element $root)
+    } catch { $facts = $unreadableFacts }
+    finally { $doc.Dispose() }
+    $facts
+}
+
+function Test-DvReceiptCarriesDisplayPath {
+    # r1 adversary pass-3 A5: does the receipt's venue carry a displayPath member (any letter case)? Presence only, for the validator's UNBOUND list;
+    # the block's content is read by Read-DvReceiptDisplayPath alone. r3 (sol r2 B1): `venue` is found by the reader's own name rule
+    # (Test-DvMemberNameIs, via Get-DvObjectMembersNamed), so `Venue` in a case-sensitive dictionary owes the marker exactly as the reader's `present` says;
+    # when a receipt names venue in two letter cases the reader types it malformed, and the marker is owed if ANY of them carries a displayPath member.
+    # R3-RESIDUE-1 A1: -ReceiptText is the text the receipt was parsed from. The parsed object keeps only the LAST of two same-name members, so the text is
+    # asked too (Get-DvReceiptTextDisplayPathFacts: ANY venue occurrence in a text the strict reader can inspect carrying a displayPath member owes the marker).
+    # Two cases: (a) the membership scan completes (a lone surrogate does not stop it): the marker comes from the scan and is kept even though the receipt is then INVALID
+    # (DISPLAY_PATH_TEXT_UNREADABLE); (b) the scan yields no facts (a comment, a trailing comma, depth past 64, a non-object root, a walk that threw): the marker follows the
+    # parsed object alone. A caller that omits it gets the object's answer alone, as before.
+    param($Receipt, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
+    foreach ($venue in @(Get-DvObjectMembersNamed $Receipt 'venue')) {
+        if (@(Get-DvObjectMembersNamed $venue.Value 'displayPath').Count -gt 0) { return $true }
+    }
+    if (-not [string]::IsNullOrEmpty($ReceiptText)) { if ((Get-DvReceiptTextDisplayPathFacts -ReceiptText $ReceiptText).carries) { return $true } }
+    $false
+}
+
+function Read-DvReceiptDisplayPath {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2: the ONE reader of a leg receipt's `venue.displayPath` block. It reads the receipt TEXT with System.Text.Json
+    and its default, strict options (no comments, no trailing commas, double-quoted names and strings only, depth 64); every string is the text as
+    written. There is no second reader, no fallback to the PowerShell JSON cmdlet and no recovery rewrite. Returns [pscustomobject]@{ state; block; reason }:
+      present   -- block is the typed block: [ordered]@{ schema; source; adapters ([string[]]); firstAdapterDriverVersion; primaryDisplayDevice }
+      malformed -- block $null, reason names why: the text is empty or not strict JSON, the root is not an object, a `venue` or `displayPath` member
+                   appears twice in any letter case, venue is not an object, the block member is not spelled `displayPath`, the block is not an
+                   object, a field is missing, unknown, doubled (any letter case) or of the wrong type, schema/source is not the exact string, the
+                   adapter list is empty or holds more than 64, an adapter name, driver version or display device carries U+FFFD or `?` (the marks of a
+                   text that was not carried as reported), or any name or string cannot be read back. Every exception inside the reader is this state.
+                   The `venue` and `displayPath` members are found in ANY letter case by one rule (Test-DvMemberNameIs), the rule the validator's
+                   DISPLAY_PATH_UNBOUND marker lookup uses too.
+      NO_SIGNAL -- block and reason $null: no `venue` member, or a venue object with no `displayPath` member (every receipt fork/master writes).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return [pscustomobject]@{ state = 'malformed'; block = $null; reason = 'the receipt text is empty' } }
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) }
+    catch { return [pscustomobject]@{ state = 'malformed'; block = $null; reason = 'the receipt text is not strict JSON' } }
+    $why = $null
+    try {
+        $object = [System.Text.Json.JsonValueKind]::Object
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne $object) { $why = 'the receipt root is not an object' }
+        elseif (-not (Test-DvJsonTextReadable -Element $root)) { $why = 'the receipt text holds a name or string that cannot be read back' }
+        else {
+            $venues = @(Get-DvJsonMembersNamed -Element $root -Name 'venue')
+            if ($venues.Count -eq 0) { return [pscustomobject]@{ state = 'NO_SIGNAL'; block = $null; reason = $null } }
+            if ($venues.Count -gt 1) { $why = 'the receipt names venue more than once' }
+            elseif ($venues[0].Value.ValueKind -ne $object) { $why = 'venue is not an object' }
+            else {
+                $members = @(Get-DvJsonMembersNamed -Element $venues[0].Value -Name 'displayPath')
+                if ($members.Count -eq 0) { return [pscustomobject]@{ state = 'NO_SIGNAL'; block = $null; reason = $null } }
+                if ($members.Count -gt 1) { $why = 'venue names displayPath more than once' }
+                # r1 adversary pass-1 A1/A2: every name and string comparison below is ORDINAL (Test-DvOrdinalEqual, an OrdinalIgnoreCase dictionary):
+                # PowerShell's -ceq / -cne / -cnotcontains compare by culture and ignore a NUL, a soft hyphen or a U+034F inside a text.
+                elseif (-not (Test-DvOrdinalEqual $members[0].Name 'displayPath')) { $why = 'the block member is not spelled displayPath' }
+                elseif ($members[0].Value.ValueKind -ne $object) { $why = 'the block is not an object' }
+                else {
+                    $fields = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                    foreach ($p in $members[0].Value.EnumerateObject()) {
+                        $n = $p.Name
+                        if ($null -eq $n) { throw 'a block member name cannot be read back' }
+                        if ($fields.ContainsKey([string]$n)) { $why = 'the block names a field more than once'; break }
+                        if (@($script:DisplayPathFields | Where-Object { Test-DvOrdinalEqual $_ $n }).Count -ne 1) { $why = 'the block carries an unknown field'; break }
+                        $fields[[string]$n] = $p.Value
+                    }
+                    if ($null -eq $why) {
+                        foreach ($f in $script:DisplayPathFields) { if (-not $fields.ContainsKey($f)) { $why = "the block has no $f"; break } }
+                    }
+                    if ($null -eq $why) {
+                        $string = [System.Text.Json.JsonValueKind]::String
+                        $null_ = [System.Text.Json.JsonValueKind]::Null
+                        $adapters = $fields['adapters']
+                        # r1 adversary pass-1 A3 / pass-3 A1: U+FFFD and '?' are the marks of a text that was not carried as it was reported (a decoder
+                        # turns an escaped lone surrogate into U+FFFD; a venue agent that writes its result as ASCII turns a non-ASCII letter into '?'). No
+                        # adapter name, driver version or display device name holds either, so a block string carrying one is malformed, never present evidence.
+                        $lossy = [char[]]@([char]0xFFFD, [char]0x3F)
+                        $nullable = @{}
+                        foreach ($f in @('firstAdapterDriverVersion', 'primaryDisplayDevice')) {
+                            $v = $fields[$f]
+                            if ($v.ValueKind -eq $null_) { $nullable[$f] = $null }
+                            elseif ($v.ValueKind -eq $string) {
+                                $s = [string]$v.GetString()
+                                if ($s.IndexOfAny($lossy) -ge 0) { $why = "$f carries U+FFFD or '?'"; break }
+                                $nullable[$f] = $s
+                            }
+                            else { $why = "$f is neither a string nor null"; break }
+                        }
+                        if ($null -ne $why) { }
+                        elseif ($fields['schema'].ValueKind -ne $string -or -not (Test-DvOrdinalEqual $fields['schema'].GetString() $script:DisplayPathSchema)) { $why = "schema is not $($script:DisplayPathSchema)" }
+                        elseif ($fields['source'].ValueKind -ne $string -or -not (Test-DvOrdinalEqual $fields['source'].GetString() $script:DisplayPathSource)) { $why = "source is not $($script:DisplayPathSource)" }
+                        elseif ($adapters.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { $why = 'adapters is not a list' }
+                        elseif ($adapters.GetArrayLength() -gt $script:DisplayPathMaxAdapters) { $why = "adapters lists more than $($script:DisplayPathMaxAdapters)" }
+                        # r1 adversary pass-3 A3: every Windows host has a video controller (Microsoft Basic Display Adapter at least), so a sample with none is a
+                        # failed controller read, never a venue state: an empty list is malformed.
+                        elseif ($adapters.GetArrayLength() -lt 1) { $why = 'adapters is empty (a sample with no video controller is a failed read)' }
+                        else {
+                            $names = [System.Collections.Generic.List[string]]::new()
+                            foreach ($e in $adapters.EnumerateArray()) {
+                                if ($e.ValueKind -ne $string) { $why = 'an adapter is not a string'; break }
+                                $s = [string]$e.GetString()
+                                if ($s.IndexOfAny($lossy) -ge 0) { $why = "an adapter carries U+FFFD or '?'"; break }
+                                $names.Add($s)
+                            }
+                            if ($null -eq $why) {
+                                return [pscustomobject]@{ state = 'present'; reason = $null; block = [ordered]@{
+                                    schema = $script:DisplayPathSchema
+                                    source = $script:DisplayPathSource
+                                    adapters = [string[]]$names.ToArray()
+                                    firstAdapterDriverVersion = $nullable['firstAdapterDriverVersion']
+                                    primaryDisplayDevice = $nullable['primaryDisplayDevice']
+                                } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        $why = 'the block cannot be read back as written'
+    } finally { $doc.Dispose() }
+    [pscustomobject]@{ state = 'malformed'; block = $null; reason = [string]$why }
+}
+
+function New-DvDisplayPathBlock {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2: the ONE writer of a leg receipt's `venue.displayPath` block. It copies three fields the health probe ALREADY
+    reported (gpuNames from its Win32_VideoController read, driverVersion, displayDevice = Screen.PrimaryScreen.DeviceName) into the block; it reads nothing
+    on the venue, waits on nothing and reads no clock. r1 adversary pass-3 A2: it takes the probe job's stdout TEXT and reads the same `DVE_PROBE=` line
+    ConvertFrom-DvProbeStdout reads (the first one) with System.Text.Json, strict default options, so a key that appears twice or in another letter case,
+    an array root, a comment or a time-looking text is never read the way ConvertFrom-Json reads it. Returns the block the ONE reader
+    (Read-DvReceiptDisplayPath) gives back for it, or $null -- the caller then writes no block and the receipt reads NO_SIGNAL -- when there is no such line,
+    it is not a strict JSON object, gpuNames / driverVersion / displayDevice is missing, doubled or misspelled in case, gpuNames is not a list of strings,
+    a driver or device is neither a string nor null, a string cannot be read back, or the reader does not type the block present. Never throws.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowNull()][AllowEmptyString()][string]$ProbeStdout)
+    try {
+        $json = $null
+        foreach ($line in ($ProbeStdout -split "`r?`n")) {
+            if ($line.StartsWith('DVE_PROBE=', [System.StringComparison]::Ordinal)) { $json = $line.Substring('DVE_PROBE='.Length); break }   # the line ConvertFrom-DvProbeStdout reads (same ordinal test)
+        }
+        if ($null -eq $json) { return $null }
+        $doc = [System.Text.Json.JsonDocument]::Parse($json, [System.Text.Json.JsonDocumentOptions]::new())
+        try {
+            $root = $doc.RootElement
+            if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
+            $got = @{}
+            foreach ($name in @('gpuNames', 'driverVersion', 'displayDevice')) {
+                $hits = @(Get-DvJsonMembersNamed -Element $root -Name $name)
+                if ($hits.Count -ne 1 -or -not (Test-DvOrdinalEqual $hits[0].Name $name)) { return $null }
+                $got[$name] = $hits[0].Value
+            }
+            if ($got['gpuNames'].ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { return $null }
+            $list = [System.Collections.Generic.List[string]]::new()
+            foreach ($e in $got['gpuNames'].EnumerateArray()) {
+                if ($e.ValueKind -ne [System.Text.Json.JsonValueKind]::String) { return $null }
+                $list.Add([string]$e.GetString())
+            }
+            $names = $list.ToArray()
+            $text = @{}
+            foreach ($name in @('driverVersion', 'displayDevice')) {
+                $v = $got[$name]
+                if ($v.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { $text[$name] = $null }
+                elseif ($v.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $text[$name] = [string]$v.GetString() }
+                else { return $null }
+            }
+            $driver = $text['driverVersion']
+            $device = $text['displayDevice']
+        } finally { $doc.Dispose() }
+        $block = [ordered]@{
+            schema = $script:DisplayPathSchema
+            source = $script:DisplayPathSource
+            adapters = [string[]]$names
+            firstAdapterDriverVersion = $driver
+            primaryDisplayDevice = $device
+        }
+        # The writer never writes a block its reader does not type `present`: it hands back the reader's own typed block.
+        $read = Read-DvReceiptDisplayPath -ReceiptText (ConvertTo-DvReceiptJson ([ordered]@{ venue = [ordered]@{ displayPath = $block } }) 6)
+        if (-not (Test-DvOrdinalEqual $read.state 'present')) { return $null }
+        return $read.block
+    } catch { return $null }
+}
+
+function Get-DvAcceptanceVerdict {
+    <#
+    .SYNOPSIS
+    EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B1): the ACCEPTANCE verdict a readout reports for one receipt: PASS, FAIL or NOT_MEASURED.
+    A receipt's raw outcome (PASS / FAIL) is what the committed criteria derived from its evidence; it is an acceptance signal ONLY when the evidence-bearing
+    validator (Test-DvReceiptValid) says VERIFIED. Every other verification is NOT_MEASURED, never a FAIL or a PASS: ADVISORY (VENUE_ANCHOR_ABSENT, standing
+    for every production receipt since the 2026-10-02 narrowing exit), VERIFIED_OFFLINE_TEST (a stub run), INVALID, INCOMPLETE, or none (an outcome that is
+    no PASS/FAIL). A raw PASS with an ADVISORY verification is NOT_MEASURED too. The raw outcome and its criteria failures stay in the result as
+    diagnostics (rawOutcome, outcomeDetail), to be quoted as diagnostics. Before r2 the PR #910 readout reported two advisory Bachelor receipts
+    (a877bb17 cuda, 231ea06e cpu) as acceptance FAILs.
+    -VerificationStatus: the validator's status for this receipt. A reader that has not just validated it re-runs Test-DvReceiptValid; Invoke-VenueLeg
+    passes the status Write-DvReceipt stamped from the validation it ran a moment before.
+    #>
+    param($Receipt, $VerificationStatus = '')
+    $rawValue = Get-DvProp $Receipt 'outcome'
+    $raw = [string]$rawValue
+    # r2 adversary A3 on 7272acb4: ORDINAL comparisons. PowerShell's -ceq / -cin compare under the current culture, which ignores a zero-width
+    # character, so `VERIFIED<U+200B>` or `PASS<U+200B>` was taken for the canonical value. r2 adversary A6 on 7c84e75a: both must BE strings; an
+    # array (@('PASS'), @('VERIFIED')) is no canonical value, never coerced into one.
+    $isSignal = ($rawValue -is [string]) -and ([string]::Equals($raw, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($raw, 'FAIL', [StringComparison]::Ordinal))
+    $measured = $isSignal -and ($VerificationStatus -is [string]) -and [string]::Equals([string]$VerificationStatus, 'VERIFIED', [StringComparison]::Ordinal)
+    $VerificationStatus = $(if ($VerificationStatus -is [string]) { $VerificationStatus } elseif ($null -eq $VerificationStatus) { '' } else { "$(@($VerificationStatus) -join ',') (not a string)" })
+    $reason = $(if ($measured) { $null }
+                elseif (-not $isSignal) { "the receipt outcome '$raw' is no PASS/FAIL measurement" }
+                elseif ([string]::IsNullOrEmpty($VerificationStatus)) { "the raw $raw carries no verification: it is a diagnostic, never an acceptance $raw" }
+                else { "the raw $raw is verified $VerificationStatus, not VERIFIED: it is a diagnostic, never an acceptance $raw" })
+    [pscustomobject]@{
+        verdict = $(if ($measured) { $raw } else { 'NOT_MEASURED' })
+        rawOutcome = $raw
+        verificationStatus = $(if ([string]::IsNullOrEmpty($VerificationStatus)) { $null } else { $VerificationStatus })
+        reason = $reason
+        outcomeDetail = [string](Get-DvProp $Receipt 'outcomeDetail')
+    }
+}
+
+Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
-    Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
+    Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
-    Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, New-DvReceipt, Write-DvReceipt
+    Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
+    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock

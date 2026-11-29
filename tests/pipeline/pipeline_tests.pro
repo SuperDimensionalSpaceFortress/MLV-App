@@ -147,6 +147,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_playback_scaling.cpp \
     $$REPO_ROOT/tests/pipeline/test_crash_forensics.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_infrastructure.cpp \
+    $$REPO_ROOT/tests/pipeline/test_batch_render_stage_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_upstream_sync_hardening.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_parity.cpp \
     $$REPO_ROOT/tests/pipeline/test_cdng_sequence_export.cpp \
@@ -171,6 +172,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_gpu_device_loss_selfheal.cpp \
     $$REPO_ROOT/tests/pipeline/test_visual_capture_source_hash.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_split_timing.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_configure_cache.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp
 
 HEADERS += \

@@ -2008,8 +2008,8 @@ TEST(PlaybackInfoLabel, ScaleFieldPresentedR1BothSurfacesReadTheOneFacts)
 
 // INFO-2 r2 (adversary pass 1 A2 on b056b902, introduced, major): a 24 fps clip, successful handoffs at 8 and 117 ms, observing
 // request ticks at 42 and 126 ms. The meter stamped the TICKS, so it read 126 - 42 = 84 ms = 11.9/24 instead of the 109 ms between
-// the two presentations = 9.2/24. The interval is measured on the stamps recordPresentedFrame takes at the handoff (QTime stays: the
-// clock type belongs to PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1). Frames presented between two steps share the span.
+// the two presentations = 9.2/24. The interval is measured on the stamps recordPresentedFrame takes at the handoff (r22: on the
+// monotonic clock PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 brought in through the master merge). Frames presented between two steps share the span.
 TEST(PlaybackInfoLabel, InfoTwoR2A2TheMeterIntervalIsBetweenPresentationsNotBetweenTheObservingTicks)
 {
     const int handoffA = 8, handoffB = 117, tickA = 42, tickB = 126;
@@ -2023,19 +2023,25 @@ TEST(PlaybackInfoLabel, InfoTwoR2A2TheMeterIntervalIsBetweenPresentationsNotBetw
     ASSERT_EQ(109, playback_fps_meter::presentedIntervalMs(109, 0));
     ASSERT_EQ(0, playback_fps_meter::presentedIntervalMs(0, 4));
     ASSERT_EQ(-86399958, playback_fps_meter::presentedIntervalMs(-86399958, 2));   // a wrap stays negative: stalled
-    // the wiring: the handoff takes the stamp, the meter step reads stamps, and the tick clock (QTime) is not swapped for another type
+    // the wiring: the handoff takes the stamp, the meter step reads stamps. r22 (master merge): PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1
+    // landed, so the stamps take its clock (mlvappMonotonicNow, QElapsedTimer) and the age between them is its stampAgeMs
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString record = functionBody(source, QStringLiteral("void MainWindow::recordPresentedFrame("));
-    ASSERT_TRUE(record.contains(QStringLiteral("m_playbackFpsMeterPresentedStamp = QTime::currentTime();")));
+    ASSERT_TRUE(record.contains(QStringLiteral("m_playbackFpsMeterPresentedStamp = mlvappMonotonicNow();")));
+    ASSERT_FALSE(record.contains(QStringLiteral("QTime::currentTime()")));
     const QString tick = functionBody(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
-    ASSERT_TRUE(tick.contains(QStringLiteral("const QTime presentedStamp = m_playbackFpsMeterPresentedStamp;")));
+    ASSERT_TRUE(tick.contains(QStringLiteral("const QElapsedTimer presentedStamp = m_playbackFpsMeterPresentedStamp;")));
     ASSERT_TRUE(tick.contains(QStringLiteral("m_playbackFpsMeterPrevPresentedStamp = presentedStamp;")));
-    ASSERT_TRUE(tick.contains(QStringLiteral("m_playbackFpsMeterPrevPresentedStamp = QTime();")));   // a restart forgets it
-    ASSERT_FALSE(tick.contains(QStringLiteral("QElapsedTimer")));
-    ASSERT_TRUE(tick.contains(QStringLiteral("static QTime lastDrawTime;")));
+    ASSERT_TRUE(tick.contains(QStringLiteral("m_playbackFpsMeterPrevPresentedStamp.invalidate();")));   // a restart forgets it
+    ASSERT_TRUE(tick.contains(QStringLiteral(
+        "playback_fps_meter::presentedIntervalMs( playback_fps_meter::stampAgeMs( m_playbackFpsMeterPrevPresentedStamp, presentedStamp ),")));
+    ASSERT_FALSE(tick.contains(QStringLiteral("QTime ")));
+    ASSERT_FALSE(tick.contains(QStringLiteral("QTime(")));
+    ASSERT_FALSE(tick.contains(QStringLiteral(".msecsTo(")));
+    ASSERT_TRUE(tick.contains(QStringLiteral("static QElapsedTimer lastDrawTime;")));
     const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
-    ASSERT_TRUE(header.contains(QStringLiteral("QTime m_playbackFpsMeterPresentedStamp;")));
-    ASSERT_TRUE(header.contains(QStringLiteral("QTime m_playbackFpsMeterPrevPresentedStamp;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("QElapsedTimer m_playbackFpsMeterPresentedStamp;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("QElapsedTimer m_playbackFpsMeterPrevPresentedStamp;")));
     // the frames since the last step divide the span (the count the r21 gate already keeps)
     ASSERT_TRUE(tick.contains(QStringLiteral(
         "qMin<quint64>( m_playbackPresentedFrameCount - m_playbackFpsMeterSeenPresentedCount, 1000000 ) );")));
@@ -2313,7 +2319,7 @@ TEST(PlaybackInfoLabel, InfoTwoR5A3bTheLabelStallIsRelativeToTheExpectedFramePer
     // INFO-2 r9 (adversary passes 13 A4 and 14 A3): the same period, and an unpaid debt short of its deadline declines the stall
     const int enteredAt = tick.indexOf(QStringLiteral(
         "const bool stallEntered = playback_info_label::labelFramesStallEntered( ui->actionPlay->isChecked(), hasDraw, presentationAgeWrapped,\n"
-        "                hasDraw ? lastDrawTime.msecsTo( now ) : 0,\n"
+        "                hasDraw ? playback_fps_meter::stampAgeMs( lastDrawTime, now ) : 0,\n"
         "                playback_info_label::labelPaintExpectedFrameMs( getPlaybackFramerate(), m_playbackFpsEmaFrameMs ) )\n"
         "                && !labelStallWaitsForOwedPaint;"));
     const int waitsAt = tick.indexOf(QStringLiteral(
