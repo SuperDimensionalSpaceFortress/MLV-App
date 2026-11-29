@@ -490,7 +490,8 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertLess(fn.index("'-WaitUntilTs'"), fn.index("'-HardCutoffUtc'"), "every argument is placed before the re-read")
         quiet = (tvtg.DV / "Wait-VenueQuiet.ps1").read_text(encoding="utf-8")
         self.assertEqual(quiet.count("if (Test-WaitCutoffRefusesProbe) {"), 3,"all three probe asks (before-write, before-submit, after-probe) go through the one predicate")
-        self.assertIn("(($null -ne $hardCutoff) -and (Get-WaitNowUtc) -ge $hardCutoff) -or", quiet, "the hard cutoff is asked before, and without, the first-probe exemption")
+        self.assertIn("{ if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { return $true }; $null -ne $waitCutoff -and ($null -ne $last", quiet,
+                      "the hard cutoff is asked before, and without, the first-probe exemption")
 
     def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
         # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log

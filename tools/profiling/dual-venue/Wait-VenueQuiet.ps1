@@ -331,7 +331,7 @@ if ($HardCutoffUtc) {
     if ($hardCutoff -lt $deadline) { $deadline = $hardCutoff }
     if ($hardCutoff -lt $gateEnd) { $gateEnd = $hardCutoff }
 }
-function Test-WaitCutoffRefusesProbe { (($null -ne $hardCutoff) -and (Get-WaitNowUtc) -ge $hardCutoff) -or ($null -ne $waitCutoff -and ($null -ne $last -or $script:GateWaited) -and (Get-WaitNowUtc) -ge $waitCutoff) }
+function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { return $true }; $null -ne $waitCutoff -and ($null -ne $last -or $script:GateWaited) -and (Get-WaitNowUtc) -ge $waitCutoff }
 
 # Both directory counts, retried on a read error. Results go to $script:GateQueued / $script:GateRunning ($null = still unreadable after the last attempt):
 # like GateState they are not the function's output, because its GATE_READ_RETRY lines are written to the pipeline.
