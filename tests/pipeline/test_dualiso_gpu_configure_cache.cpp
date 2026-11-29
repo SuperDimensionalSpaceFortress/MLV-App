@@ -1014,8 +1014,9 @@ std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
     // `key.x=...` must not read `1 key.x=...` (the next line starts its own statement).
     bool atLineStart = true;
     bool inDirective = false;
-    for (const char c : code)
+    for (size_t k = 0; k < code.size(); ++k)
     {
+        const char c = code[k];
         if (c == '\r' || c == '\n')
         {
             if (inDirective && (out.empty() || out.back() != '\n')) out.push_back('\n');
@@ -1029,7 +1030,7 @@ std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
             pendingSpace = true;
             continue;
         }
-        if (atLineStart && c == '#') inDirective = true;
+        if (atLineStart && (c == '#' || (c == '%' && k + 1 < code.size() && code[k + 1] == ':'))) inDirective = true;
         atLineStart = false;
         if (pendingSpace && !out.empty() && isIdentChar(out.back()) && isIdentChar(c)) out.push_back(' ');
         pendingSpace = false;
@@ -1083,11 +1084,15 @@ bool definesAPinIdentifier(const std::string & text, const char * needle)
         }
         size_t j = i;
         while (j < pin.size() && isIdentChar(pin[j])) ++j;
-        const std::string directive = "#define " + pin.substr(i, j - i);
-        for (size_t at = text.find(directive); at != std::string::npos; at = text.find(directive, at + 1))
+        // `%:` is the digraph for `#` (r2 adversary pass 5 A1 on 619073d5); the `??=` trigraph is refused by squeezeText
+        for (const char * hash : { "#", "%:" })
         {
-            const size_t after = at + directive.size();
-            if (after >= text.size() || !isIdentChar(text[after])) return true;
+            const std::string directive = std::string(hash) + "define " + pin.substr(i, j - i);
+            for (size_t at = text.find(directive); at != std::string::npos; at = text.find(directive, at + 1))
+            {
+                const size_t after = at + directive.size();
+                if (after >= text.size() || !isIdentChar(text[after])) return true;
+            }
         }
         i = j;
     }
@@ -1227,6 +1232,13 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     ASSERT_TRUE(!hasToken(squeezeText("#define destination decoy\ndestination.lutGeneration = source.lut_generation;\n",
                                       true),
                           destinationPin));
+    // r2 adversary pass 5 A1 on 619073d5: the `%:` digraph spells `#`
+    ASSERT_TRUE(!hasToken(squeezeText("auto decoy = key;\n%:define key (decoy)\nkey.lutGeneration = source.lut_generation;\n"
+                                      "%:undef key\n",
+                                      true),
+                          pin));
+    ASSERT_TRUE(!hasToken(squeezeText("%: define key decoy\nkey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("%:define keyboard 1\nkey.lutGeneration = source.lut_generation;\n", true), pin));
     // ...but a macro whose name merely begins with a pin identifier is a different name
     ASSERT_TRUE(hasToken(squeezeText("#define keyboard 1\nkey.lutGeneration = source.lut_generation;\n", true), pin));
     // r2 adversary pass 4 A2 on f302acdb: the backslash trigraph is a backslash under -std=c++14, so the comment
