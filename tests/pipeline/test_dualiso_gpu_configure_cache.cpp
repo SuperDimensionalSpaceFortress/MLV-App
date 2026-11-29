@@ -1883,13 +1883,17 @@ TEST(DualIsoGpuConfigureCache, APinGluedToALiteralIsItsUdSuffixNotItsOwnTokenInG
                 }
             }
         }
-        // a directive's line end ends its statement: `#include <literal>` then the pin on the next line is live
+        // a directive's line end ends its statement: `#include <literal>` then the pin on the next line is live --
+        // except that since r8 a quoted header-name holding a backslash (`"a\"b"`: the header-name `"a\"` and the string
+        // literal `"a\"b"` end apart) refuses the whole text (adversary pass 14 A1 on df3dc890)
         const std::string directive = std::string("#include ") + literal + "\nkey.lutGeneration = source.lut_generation;\n";
+        const bool refusedHeader = literal[0] == '"' && std::strchr(literal, '\\') != nullptr;
         ++cases;
-        if (!hasToken(squeezeText(directive, true), "key.lutGeneration=source.lut_generation;"))
+        if (hasToken(squeezeText(directive, true), "key.lutGeneration=source.lut_generation;") == refusedHeader)
         {
             ++mismatches;
-            std::printf("[dualiso-configure-cache] glued pin mismatch: directive literal=%s expected=1 actual=0\n", literal);
+            std::printf("[dualiso-configure-cache] glued pin mismatch: directive literal=%s expected=%d actual=%d\n",
+                        literal, int(!refusedHeader), int(refusedHeader));
         }
     }
     std::printf("[dualiso-configure-cache] glued pin property: cases=%llu mismatches=%llu\n",
@@ -2438,6 +2442,37 @@ bool dllHarnessPinsHold(const std::string & text)
     }
     // ...and a macro named like an allowed callee could turn the allowed argument into a write
     if (rawTextDefinesAPinIdentifier(text, "free memcmp f_run")) ok = false;
+    // r8 iteration 1 (adversary pass 14 A2 on df3dc890): the allow-list trusts a callee's NAME, so that name may not be
+    // declared again. Every whole-token free, memcmp or f_run in the code is a call (`name(`, after no identifier but
+    // `return`, `else` or `do`), or one of dll_test.cpp's two f_run declarations (`pfn_run f_run;`, `RESOLVE(f_run,`).
+    // Anything else -- `auto f_run = [](uint16_t *&p) {...}`, a function or parameter named like one -- is RED.
+    for (const char * callee : { "free", "memcmp", "f_run" })
+    {
+        const std::string c(callee);
+        for (size_t at = code.find(c); at != std::string::npos; at = code.find(c, at + 1))
+        {
+            const size_t after = at + c.size();
+            if ((at > 0 && isIdentChar(code[at - 1])) || (after < code.size() && isIdentChar(code[after]))) continue;
+            if (onDirectiveLine(code, at)) continue;
+            if (c == "f_run" && at >= 8
+                && (code.compare(at - 8, 14, "pfn_run f_run;") == 0 || code.compare(at - 8, 14, "RESOLVE(f_run,") == 0))
+                continue;
+            bool call = after < code.size() && code[after] == '(';
+            if (call && at > 0 && code[at - 1] == ' ')
+            {
+                size_t begin = at - 1;
+                while (begin > 0 && isIdentChar(code[begin - 1])) --begin;
+                const std::string word = code.substr(begin, at - 1 - begin);
+                call = word == "return" || word == "else" || word == "do";
+            }
+            if (call) continue;
+            std::printf("[dualiso-configure-cache] dll harness pin refused: %s is declared or used other than as a "
+                        "call\n",
+                        callee);
+            ok = false;
+            break;
+        }
+    }
     size_t runAt = std::string::npos;
     for (size_t at = code.find(run); at != std::string::npos; at = code.find(run, at + 1))
     {
@@ -2747,6 +2782,18 @@ TEST(DualIsoGpuConfigureCache, R8RedFailClosedRows)
     rows.push_back({ "N-B1s an allowed callee redefined as a write", false,
                      dllHarnessPinsHold("#include \"dll_test_alloc.h\"\n#define memcmp(a, b, c) ((a) = nullptr, 0)\n"
                                         + allocs + check + "    (void)memcmp(alt, back, n);\n" + tail) });
+    // r8 iteration 1 (adversary pass 14 A2 on df3dc890, verbatim): a lambda named f_run binds alt by reference
+    rows.push_back({ "N-A2 a lambda named f_run takes alt by reference", false,
+                     dllHarnessPinsHold("#include \"dll_test_alloc.h\"\nint f(size_t n){\n"
+                                        "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);\n"
+                                        "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);\n"
+                                        "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);\n"
+                                        "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}\n"
+                                        "{auto f_run=[](uint16_t*&p){p=nullptr;};f_run(alt);}\n"
+                                        "return memcmp(alt,back,n*sizeof(uint16_t))==0;\n}\n") });
+    rows.push_back({ "N-A2s a file-scope function named free", false,
+                     dllHarnessPinsHold(head + "static void free(uint16_t *&p) { p = nullptr; }\n" + allocs + check
+                                        + "    free(alt);\n    (void)memcmp(alt, back, n);\n" + tail) });
     // GREEN: the real harness, and a synthetic one that only passes each buffer to f_run, memcmp and free
     rows.push_back({ "G-B1 dll_test.cpp", true, dllHarnessPinsHold(repoText("tools/gpu/backend/dll_test.cpp")) });
     rows.push_back({ "G-B1 synthetic f_run, memcmp, free", true,
