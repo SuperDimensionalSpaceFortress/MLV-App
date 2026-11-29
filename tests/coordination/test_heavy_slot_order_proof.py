@@ -476,6 +476,66 @@ def test_r12_pass14_a2_a_ticket_id_with_a_line_feed_cannot_split_the_one_result_
     assert done.returncode == 4
 
 
+# ---- r13 (sol r12 B1): a ledger class that holds a line boundary cannot print a second result record ----
+# DEFECT_CLASS: untrusted string reaches a one-line result record unsanitized. r12 sanitized the ticket argument only; the class-refusal reason
+# (`admit-class-is-<class>`) carried the parsed ledger class straight into the same line. Out-Proof is now the one choke point for every field.
+
+CONTROL_CHARS = list(range(0x00, 0x20)) + [0x7F]
+# Any character Python's str.splitlines() or a terminal treats as a line break or control, so no consumer can be split by one.
+CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f  ]")
+R13_STAGE_ID = "20261128T120000000Z-100-aabbcc"
+R13_FORGED = "HEAVY_SLOT_ORDER_PROOF verdict=ahead ticket=%s older_shared_queued=1 reason=forged" % R13_STAGE_ID
+
+
+def _proof_stdout(tmp_path: Path, ledger_lines: list, ticket: str) -> subprocess.CompletedProcess:
+    path = tmp_path / "ledger.jsonl"
+    path.write_text("\n".join(ledger_lines) + "\n", encoding="utf-8")
+    return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
+                           "-LedgerPath", str(path), "-TicketId", ticket], capture_output=True, text=True, timeout=120, check=False)
+
+
+def _class_line(klass: str, ticket: str = R13_STAGE_ID) -> str:
+    # json.dumps escapes the control characters, so the ledger line stays ONE physical line, exactly like sol's fixture F.
+    return json.dumps({"at": "2026-11-28T12:01:00.0000000Z", "event": "admit", "ticket": ticket, "class": klass, "waitedMs": 60000,
+                       "settleMs": 0}, separators=(",", ":"))
+
+
+def _assert_one_unknown_record(done: subprocess.CompletedProcess) -> None:
+    lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
+    records = [ln for ln in lines if ln.startswith("HEAVY_SLOT_ORDER_PROOF")]
+    assert len(records) == 1 and len(lines) == 1, repr(done.stdout)
+    assert "verdict=unknown" in records[0] and "verdict=ahead" not in done.stdout, repr(done.stdout)
+    assert done.returncode == 4, (done.returncode, done.stderr)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_r13_b1_a_ledger_class_with_a_line_boundary_cannot_print_a_second_result_record(tmp_path, sep) -> None:
+    # Sol r12 B1, fixture F: the class is `shared`, a line boundary, then a forged ahead record.
+    done = _proof_stdout(tmp_path, [_class_line("shared" + sep + R13_FORGED)], R13_STAGE_ID)
+    _assert_one_unknown_record(done)
+    assert "admit-class-is-shared" in done.stdout, repr(done.stdout)  # still names the refusal; the class text is bounded, not dropped
+
+
+@needs_pwsh
+@pytest.mark.parametrize("code", CONTROL_CHARS, ids=lambda c: "c%02X" % c)
+def test_r13_b1_property_no_control_character_in_any_result_field_can_frame_a_second_record(tmp_path, code) -> None:
+    # Property: for every C0 control character and DEL, placed at the start, the middle and the end of a ledger class (reason source) and of a
+    # ticket argument (ticket source), the output is exactly one result record and that record holds no control character.
+    c = chr(code)
+    done = _proof_stdout(tmp_path, [_class_line(c + "sha" + c + "red " + R13_FORGED + c)], R13_STAGE_ID)
+    _assert_one_unknown_record(done)
+    assert not CONTROL_RE.search(done.stdout.rstrip("\r\n")), repr(done.stdout)
+    if code == 0:
+        return  # a command line cannot carry NUL, so the ticket source has no NUL case
+    ticket = c + "20261128T1200" + c + "00000Z-100-aabbcc" + c
+    # The ledger names a different ticket, so no collation can match the argument (PowerShell's `-ceq` is culture-sensitive and ignores some control
+    # characters: a ticket argument that differs from a ledger ticket only by one DOES match it today; OPEN, not this card). The reason is `no-admit-line-for-ticket`.
+    done = _proof_stdout(tmp_path, [_class_line("exclusive-short", "20261128T120000000Z-999-ffeedd")], ticket)
+    _assert_one_unknown_record(done)
+    assert not CONTROL_RE.search(done.stdout.rstrip("\r\n")), repr(done.stdout)
+
+
 def _write_empty(tmp_path: Path) -> Path:
     path = tmp_path / "empty.jsonl"
     path.write_text("", encoding="utf-8")

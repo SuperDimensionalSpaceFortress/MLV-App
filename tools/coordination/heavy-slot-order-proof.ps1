@@ -52,8 +52,16 @@
 param([Parameter(Mandatory)][string]$LedgerPath, [Parameter(Mandatory)][string]$TicketId)
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
+function ConvertTo-OneLine([string]$Value) {
+    # r13 (sol r12 B1): the ONE sanitizer for every field of the result record. Every C0 control character (CR, LF and TAB included), DEL, every C1
+    # control (NEL is 0x85) and the Unicode line and paragraph separators become `_`, so no value from a ticket argument, a parsed ledger field or an
+    # exception message can end the record or start a second one for a reader that splits on any of them (Python splitlines, a terminal, a log shipper).
+    return [regex]::Replace($Value, '[\x00-\x1F\x7F-\x9F  ]', '_')
+}
 function Out-Proof([string]$Verdict, [int]$Code, [string]$Why, [int]$Older = 0) {
-    [Console]::Out.WriteLine(('HEAVY_SLOT_ORDER_PROOF verdict={0} ticket={1} older_shared_queued={2} reason={3}' -f $Verdict, ($TicketId -replace '\s', '_'), $Older, $Why))   # one result line even for a ticket argument holding a line feed (pass 14 A2)
+    # Every interpolated field goes through ConvertTo-OneLine here and nowhere else, so a future reason source cannot reopen the class (pass 14 A2, r13 B1).
+    # The ticket also loses its whitespace, as in r12 (pass 14 A2).
+    [Console]::Out.WriteLine(('HEAVY_SLOT_ORDER_PROOF verdict={0} ticket={1} older_shared_queued={2} reason={3}' -f (ConvertTo-OneLine $Verdict), (ConvertTo-OneLine ($TicketId -replace '\s', '_')), (ConvertTo-OneLine ([string]$Older)), (ConvertTo-OneLine $Why)))
     exit $Code
 }
 function Get-Enq([string]$Id) {
@@ -138,7 +146,9 @@ $admits = foreach ($line in ($text -split "`n")) {
 $stageLines = @($admits | Where-Object { $_.Ticket -ceq $TicketId })
 $stage = $stageLines | Select-Object -First 1
 if (-not $stage) { Out-Proof 'unknown' 4 'no-admit-line-for-ticket' }
-if ($stage.Class -cne 'exclusive-short') { Out-Proof 'unknown' 4 ('admit-class-is-' + $stage.Class) }
+# r13 (sol r12 B1): the class is a ledger value, so only a bounded token of it is echoed: no `=`, space or line boundary survives, and no result-shaped text
+# from the ledger can appear in the record (the sanitizer in Out-Proof is the second layer).
+if ($stage.Class -cne 'exclusive-short') { Out-Proof 'unknown' 4 ('admit-class-is-' + ([regex]::Replace($stage.Class, '[^0-9A-Za-z._-]', '_') -replace '^(.{0,64}).*$', '$1')) }
 # Sibling of A3: a ticket is admitted once, and never before its own id was minted; either one means the ledger or a clock cannot be trusted.
 if (($stageLines.Count -gt 1) -or ($admitCount[$TicketId] -gt 1)) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-ticket' }   # r12 B2: counted from every root admit, valid fields or not
 if (($stage.Enq - $stage.At) -gt $clockTolerance) { Out-Proof 'unknown' 4 'stage-admitted-before-its-own-id' }
