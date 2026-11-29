@@ -6416,6 +6416,7 @@ function Test-DvExportStageLogRecords {
     $decodeAny = [hashtable]::new([StringComparer]::Ordinal)   # (r8 fix 1, adversary f9033c1b A1: frame -> 'raw' / 'llrawproc' -> $true, over EVERY decode of the frame, set aside or not)
     $leafBeforeWindow = [System.Collections.Generic.List[object]]::new()   # (r8 fix 3: raw leaves before the window, judged once the frame's raw_uint16 is known)
     $setAsideRaw = [hashtable]::new([StringComparer]::Ordinal)   # (r9: frame -> raw stage -> the count of its records set aside as another decode's)
+    $parentMinD = [hashtable]::new([StringComparer]::Ordinal)    # (r9, adversary e3d4c3fb A1: "<parent stage>|<frame>" -> its smallest record, [decimal])
     foreach ($t in $tabled) {
         $kind = $(if ($t.stage -ceq 'raw_uint16' -or $t.stage -ceq 'raw_uint16_disk_read' -or $t.stage -ceq 'raw_uint16_decompress') { 'raw' } elseif ($t.stage -ceq 'llrawproc') { 'llrawproc' } else { $null })
         if ($null -ne $kind) { if (-not $decodeAny.ContainsKey($t.frame)) { $decodeAny[$t.frame] = @{} }; $decodeAny[$t.frame][$kind] = $true }
@@ -6448,6 +6449,12 @@ function Test-DvExportStageLogRecords {
         if ($script:ExportRenderDecodeStages -ccontains $s -and $p16Line.ContainsKey($f) -and $t.line -lt $p16Line[$f]) {
             if (-not $renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] = @{} }
             $renderDecodeSum[$f][$s] = $t.msD + $(if ($renderDecodeSum[$f].ContainsKey($s)) { $renderDecodeSum[$f][$s] } else { [decimal]0 })
+        }
+        # (r9, adversary e3d4c3fb A1: a render debayers a frame once, and its decode fits that one record; the per-frame containment reads the frame's SMALLEST parent
+        # record, never the sum below -- debayered_frame 40 and 100 summed to 140 and held a 131 ms decode, PASS with the applied class)
+        if ($s -ceq 'debayered_frame' -or $s -ceq 'processed16_total') {
+            $pk = "$s|$f"
+            if (-not $parentMinD.ContainsKey($pk) -or $t.msD -lt $parentMinD[$pk]) { $parentMinD[$pk] = $t.msD }
         }
         $perStage[$s][$f] = $(if ($perStage[$s].ContainsKey($f)) { $perStage[$s][$f] + $t.ms } else { $t.ms })
         # (r5, sol r4 B4: and the EXACT [decimal] sum beside it, which the containment means read: a double keeps about 15 digits, so 3500001.000000401 read as
@@ -6488,8 +6495,8 @@ function Test-DvExportStageLogRecords {
         $llrName = $(if ($sums.ContainsKey('llrawproc')) { 'llrawproc' } else { 'llrawproc_dual_iso' })
         $decode = $raw + (& $part $llrName)
         $parentName = $(if ($perStageD['debayered_frame'].ContainsKey($f)) { 'debayered_frame' } else { 'processed16_total' })
-        if (-not $perStageD[$parentName].ContainsKey($f)) { continue }
-        $parent = [decimal]$perStageD[$parentName][$f]
+        if (-not $perStageD[$parentName].ContainsKey($f) -or -not $parentMinD.ContainsKey("$parentName|$f")) { continue }
+        $parent = [decimal]$parentMinD["$parentName|$f"]
         # (r8 fix 1, adversary f9033c1b A1: a decode notes its raw read before its llrawproc run, the render's included -- a cache hit still notes raw_uint16 -- so a frame
         # that carries raw-read (or llrawproc) records and has NONE of them in its render decode has had its render's own records set aside as another run's: raw 1, raw
         # 100, an unmarked not_attempted run, then the marked run, set both raw records aside and hid the 100 ms read from the containment. No decode of its own render.)

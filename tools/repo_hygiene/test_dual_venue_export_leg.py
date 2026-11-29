@@ -5501,6 +5501,32 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
             with self.subTest(control=name):
                 self.assertEqual((g["outcome"], g["problems"]), ("PASS", []), g)
 
+    def test_r9_adversary_e3d4c3fb_a1_a_repeated_parent_record_never_widens_the_per_frame_decode_containment(self) -> None:
+        """adversary e3d4c3fb A1 (introduced by the r8 per-frame containment): under the shipped criteria, frame 0's raw_uint16 at 100 and its processed16_total at 156
+        with a second debayered_frame 100 right after its debayered_frame 40 read PASS (active=480, agrees=true): the parent was the SUM of the frame's debayered_frame
+        records (140), which held a 131 ms decode. A render debayers a frame once and its decode fits that one record, so the containment reads the frame's smallest
+        parent record: INVALID, class unread. Sibling: with no debayered_frame record the parent is processed16_total, and a second processed16_total 100 widened it
+        the same way. Controls: the second parent removed (already refused); a repeated 40 ms debayered_frame around a 40 ms decode still PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        clean = piped_stage_log(480, outcome="applied")
+        tag = "[mlv-stage-timing] frame=0 stage="
+        raw0, deb0, p160 = f"{tag}raw_uint16 ms=9.000\n", f"{tag}debayered_frame ms=40.000\n", f"{tag}processed16_total ms=56.000\n"
+        self.assertEqual((clean.count(raw0), clean.count(deb0), clean.count(p160)), (1, 1, 1))
+        big = clean.replace(raw0, raw0.replace("9.000", "100.000")).replace(p160, p160.replace("56.000", "156.000"))
+        nodeb = "".join(l for l in clean.splitlines(keepends=True) if " stage=debayered_frame " not in l)
+        rows = {"adversary repro: debayered_frame 40 then 100, raw_uint16 100": big.replace(deb0, deb0 + deb0.replace("40.000", "100.000")),
+                "debayered_frame 100 then 40, raw_uint16 100": big.replace(deb0, deb0.replace("40.000", "100.000") + deb0),
+                "sibling: no debayered_frame, processed16_total 56 then 100, raw_uint16 100": nodeb.replace(raw0, raw0.replace("9.000", "100.000")).replace(p160, p160 + p160.replace("56.000", "100.000")),
+                "control: the second parent removed (already refused)": big}
+        ok = clean.replace(deb0, deb0 + deb0).replace(p160, p160.replace("56.000", "96.000"))
+        proc, got = evidence_cases([self.ctl(s, buildId=head) for s in rows.values()] + [self.ctl(ok, buildId=head)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("frame 0 decodes" in p for p in g["problems"]), g["problems"])
+        self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), got[-1])
+
 
 ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.
