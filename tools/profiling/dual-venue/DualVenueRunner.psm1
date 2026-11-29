@@ -6409,10 +6409,15 @@ function Test-DvExportStageLogRecords {
     # frame before: so a summed raw_uint16 / llrawproc / llrawproc_dual_iso record of a frame lies AFTER the last pipe write that precedes its processed16_total. One that
     # lies before it -- a marked run moved inside the previous frame's block, which no raw_uint16 window caught when the frame carries no raw stage -- is no producer's.)
     $beforeWindow = [System.Collections.Generic.List[string]]::new()
+    $decodeAny = [hashtable]::new([StringComparer]::Ordinal)   # (r8 fix 1, adversary f9033c1b A1: frame -> 'raw' / 'llrawproc' -> $true, over EVERY decode of the frame, set aside or not)
     foreach ($t in $tabled) {
+        $kind = $(if ($t.stage -ceq 'raw_uint16' -or $t.stage -ceq 'raw_uint16_disk_read' -or $t.stage -ceq 'raw_uint16_decompress') { 'raw' } elseif ($t.stage -ceq 'llrawproc') { 'llrawproc' } else { $null })
+        if ($null -ne $kind) { if (-not $decodeAny.ContainsKey($t.frame)) { $decodeAny[$t.frame] = @{} }; $decodeAny[$t.frame][$kind] = $true }
         if (& $isEarlierDecode $t.frame $t.line) { $earlierDecodeRecords++; continue }
         $s = $t.stage; $f = $t.frame
-        if (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc' -or $s -ceq 'llrawproc_dual_iso') -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
+        # (r8 fix 1, adversary f9033c1b A2: every stage the decode sum below reads, the raw leaves included, is held to the window; the raw_uint16 total alone left a
+        # frame's disk_read + decompress inside the previous frame's block summed and unchecked)
+        if ($script:ExportRenderDecodeStages -ccontains $s -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
             $beforeWindow.Add("line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total")
         }
         # (r8, sol r7 B2 = fable r7 B1: gathered for EVERY frame the render closes, never only for one that carries a raw_uint16 record -- with every raw_uint16* record
@@ -6444,6 +6449,15 @@ function Test-DvExportStageLogRecords {
         $parentName = $(if ($perStageD['debayered_frame'].ContainsKey($f)) { 'debayered_frame' } else { 'processed16_total' })
         if (-not $perStageD[$parentName].ContainsKey($f)) { continue }
         $parent = [decimal]$perStageD[$parentName][$f]
+        # (r8 fix 1, adversary f9033c1b A1: a decode notes its raw read before its llrawproc run, the render's included -- a cache hit still notes raw_uint16 -- so a frame
+        # that carries raw-read (or llrawproc) records and has NONE of them in its render decode has had its render's own records set aside as another run's: raw 1, raw
+        # 100, an unmarked not_attempted run, then the marked run, set both raw records aside and hid the 100 ms read from the containment. No decode of its own render.)
+        $any = $(if ($decodeAny.ContainsKey($f)) { $decodeAny[$f] } else { @{} })
+        $rawSummed = $sums.ContainsKey('raw_uint16') -or $sums.ContainsKey('raw_uint16_disk_read') -or $sums.ContainsKey('raw_uint16_decompress')
+        if (($any.ContainsKey('raw') -and -not $rawSummed) -or ($any.ContainsKey('llrawproc') -and -not $sums.ContainsKey('llrawproc'))) {
+            $uncontained.Add("frame $f decodes with no $(if ($any.ContainsKey('raw') -and -not $rawSummed) { 'raw read' } else { 'llrawproc run' }) of its own render: every such record of the frame is set aside as another decode's, and a decode notes its raw read and llrawproc run itself")
+            continue
+        }
         $from = $(if ($renderDecodeLine.ContainsKey($f) -and $renderDecodeLine[$f] -ne $p16Line[$f]) { "from line $($renderDecodeLine[$f])" } else { 'with no raw_uint16 record of its render' })
         if ($decode -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $uncontained.Add("frame $f decodes $decode ms ($rawName + $llrName $from) inside a $parent ms $parentName") }
     }

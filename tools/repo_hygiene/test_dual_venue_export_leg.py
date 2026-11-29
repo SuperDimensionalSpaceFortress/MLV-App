@@ -5270,6 +5270,42 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
                     self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), g)
         self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), got[-1])
 
+    def test_r8_adversary_f9033c1b_a1_a2_the_renders_own_decode_records_are_never_set_aside_or_left_unwindowed(self) -> None:
+        """A1: frame 0 raw_uint16 1, raw_uint16 100, an unmarked not_attempted run, then the marked applied run with no raw read of its own: the unmarked run's span set
+        both raw records aside, so the 100 ms read escaped the per-frame containment and the read was PASS. A decode notes its own raw read, so a frame that carries
+        raw-read records with none in its render decode is no decode of its own render: INVALID, class unread. Sibling: the same for llrawproc is covered by the
+        marked run's own llrawproc. A2: with both raw_uint16 totals removed, frame 1's disk_read + decompress moved before frame 0's write were summed into frame 1's
+        decode and never held to the window: INVALID now. Controls: the same shapes unmoved / with the render's own raw read read PASS."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        tag = "[mlv-stage-timing] frame=0 stage="
+        tail = [f"{tag}debayered_frame ms=40.000", f"{tag}processing ms=15.000", f"{tag}processed16_total ms=56.000", f"{tag}export_pipe_write ms=10.000",
+                f"{tag}export_pipe_drain ms=100.000", f"{tag}export_verify ms=200.000"]
+        cache = [f"{tag}llrawproc ms=1.000", f"{tag}llrawproc_dual_iso ms=0.000", f"{tag}llrawproc_dual_iso_not_attempted ms=0.000"]
+        render = [f"{tag}llrawproc ms=31.000", f"{tag}llrawproc_dual_iso ms=30.000", f"{tag}llrawproc_dual_iso_applied ms=0.000", f"{tag}llrawproc_dual_iso_render ms=0.000"]
+
+        def one(lines: list) -> dict:
+            return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(lines) + "\n", batch=batch_log(1, elapsed=1.0, verified=1), criteria=[])
+
+        a1 = one([f"{tag}raw_uint16 ms=1.000", f"{tag}raw_uint16 ms=100.000"] + cache + render + tail)
+        a1_ok = one([f"{tag}raw_uint16 ms=1.000"] + cache + [f"{tag}raw_uint16 ms=9.000"] + render + tail)
+        two = "".join(l for l in piped_stage_log(2, outcome="applied").splitlines(keepends=True) if not re.search(r" stage=raw_uint16 ", l))
+        leaves1 = "[mlv-stage-timing] frame=1 stage=raw_uint16_disk_read ms=3.000\n[mlv-stage-timing] frame=1 stage=raw_uint16_decompress ms=5.000\n"
+        write0 = "[mlv-stage-timing] frame=0 stage=export_pipe_write ms=10.000\n"
+        self.assertEqual((two.count(leaves1), two.count(write0)), (1, 1))
+        a2 = two.replace(leaves1, "").replace(write0, leaves1 + write0)
+
+        def two_case(stage: str) -> dict:
+            return prores_case(maxFrames=2, dualIsoExpected=True, buildId=head, stage=stage, batch=batch_log(2, elapsed=1.0, verified=2), criteria=[])
+
+        proc, got = evidence_cases([a1, two_case(a2), a1_ok, two_case(two)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assert_class_unread(got[0], "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("frame 0 decodes with no raw read of its own render" in p for p in got[0]["problems"]), got[0]["problems"])
+        self.assert_class_unread(got[1], "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("inside the block of the frame before it" in p and "raw_uint16_disk_read for frame 1" in p for p in got[1]["problems"]), got[1]["problems"])
+        for g, n in ((got[2], 1), (got[3], 2)):
+            self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"]), ("PASS", [], n), g)
+
     @staticmethod
     def r8_one_frame(runs: list, head: str) -> dict:
         """sol r7 B1's one-frame shape: each run is (outcome word, mark or not); then the render's debayer, processing, total, write, drain and verify."""
