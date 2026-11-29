@@ -25,6 +25,7 @@
 #include <string>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -834,9 +835,17 @@ TEST(DualIsoGpuConfigureCache, AnInPlaceRewriteWithoutAPatternChangeAlsoUploadsT
 namespace
 {
 
+// Any byte >= 0x80 is part of a (UTF-8) identifier, and GCC accepts '$' in one (adversary pass 2 A3 on 3e90456c: an
+// ASCII-only predicate let `αkey.lutGeneration=` satisfy a pin on `key.lutGeneration=`).
 bool isIdentChar(char c)
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+        || static_cast<unsigned char>(c) >= 0x80;
+}
+
+bool isIdentStart(char c)
+{
+    return isIdentChar(c) && !(c >= '0' && c <= '9');
 }
 
 bool isDigitChar(char c)
@@ -850,8 +859,13 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
 {
     // Translation phase 2. GCC also splices a backslash followed by spaces or tabs before the newline (it warns
     // "backslash and newline separated by space"), so that form is spliced too (adversary A2 on fde3d21b).
+    // origOf[k] is the index in `in` of spliced[k], so a raw string can be read from the ORIGINAL text: the standard
+    // reverts phase-2 splices inside a raw string literal (adversary pass 2 A2 on 3e90456c: a global splice manufactured
+    // an early )tag" terminator).
     std::string spliced;
+    std::vector<size_t> origOf;
     spliced.reserve(in.size());
+    origOf.reserve(in.size());
     for (size_t i = 0; i < in.size(); ++i)
     {
         if (in[i] == '\\')
@@ -866,6 +880,7 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
             }
         }
         spliced.push_back(in[i]);
+        origOf.push_back(i);
     }
     std::string out;
     out.reserve(spliced.size());
@@ -875,8 +890,9 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
     {
         const char c = spliced[i];
         // An identifier is one token; when it is a raw-string prefix (R, LR, uR, UR, u8R) directly followed by a
-        // quote, the raw string runs to )delim" whatever it contains (adversary A1 on fde3d21b).
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')
+        // quote, the raw string runs to )delim" whatever it contains (adversary A1 on fde3d21b). Its delimiter and body
+        // are read from the original text, unspliced; '"' is a legal d-char (adversary pass 2 A1 on 3e90456c).
+        if (isIdentStart(c))
         {
             size_t j = i;
             while (j < n && isIdentChar(spliced[j])) ++j;
@@ -886,18 +902,21 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
             if (i < n && spliced[i] == '"'
                 && (ident == "R" || ident == "LR" || ident == "uR" || ident == "UR" || ident == "u8R"))
             {
-                size_t k = i + 1;
-                while (k < n && k - (i + 1) <= 16 && spliced[k] != '(' && spliced[k] != ')' && spliced[k] != '\\'
-                       && spliced[k] != ' ' && spliced[k] != '\t' && spliced[k] != '\n' && spliced[k] != '"')
+                const size_t quote = origOf[i];
+                size_t k = quote + 1;
+                while (k < in.size() && k - (quote + 1) < 16 && in[k] != '(' && in[k] != ')' && in[k] != '\\'
+                       && in[k] != ' ' && in[k] != '\t' && in[k] != '\v' && in[k] != '\f' && in[k] != '\r'
+                       && in[k] != '\n')
                     ++k;
-                if (k < n && spliced[k] == '(')
+                if (k < in.size() && in[k] == '(')
                 {
-                    const std::string closing = ")" + spliced.substr(i + 1, k - (i + 1)) + "\"";
-                    const size_t end = spliced.find(closing, k + 1);
-                    const size_t stop = (end == std::string::npos) ? n : end + closing.size();
+                    const std::string closing = ")" + in.substr(quote + 1, k - (quote + 1)) + "\"";
+                    const size_t end = in.find(closing, k + 1);
+                    const size_t stopOrig = (end == std::string::npos) ? in.size() : end + closing.size();
                     if (literalsAsEmpty) out += "\"\"";
-                    else out += spliced.substr(i, stop - i);
-                    i = stop;
+                    else out += in.substr(quote, stopOrig - quote);
+                    i = size_t(std::lower_bound(origOf.begin() + std::ptrdiff_t(i), origOf.end(), stopOrig)
+                               - origOf.begin());
                 }
             }
             continue;
@@ -1007,7 +1026,21 @@ bool hasToken(const std::string & text, const char * needle)
     {
         if (at == 0) return true;
         const char prev = text[at - 1];
-        if (isIdentChar(prev) || prev == '.') continue;
+        if (isIdentChar(prev))
+        {
+            // The squeeze joins a keyword to the next token (`else key.x=...` reads `elsekey.x=...`): a match right
+            // after a whole `else` or `do` is still its own statement (adversary pass 2 A4 on 3e90456c).
+            bool afterKeyword = false;
+            for (const char * kw : { "else", "do" })
+            {
+                const size_t kl = std::strlen(kw);
+                if (at >= kl && text.compare(at - kl, kl, kw) == 0 && (at == kl || !isIdentChar(text[at - kl - 1])))
+                    afterKeyword = true;
+            }
+            if (afterKeyword) return true;
+            continue;
+        }
+        if (prev == '.') continue;
         if (prev == '>' && at >= 2 && text[at - 2] == '-') continue;
         return true;
     }
@@ -1060,6 +1093,25 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     ASSERT_TRUE(!hasToken(squeezeText("(void)\"key.lutGeneration = source.lut_generation;\";\n", true), pin));
     ASSERT_TRUE(hasToken(squeezeText("{ key.lutGeneration = source.lut_generation; }\n", true), pin));
     ASSERT_TRUE(hasToken(squeezeText("key.lutGeneration = source.lut_generation;\n", true), pin));
+    // adversary pass 2 A1 on 3e90456c: '"' is a legal raw-string d-char, so R""(...)"" is one raw literal
+    ASSERT_TRUE(!hasToken(squeezeText("(void)R\"\"(key.lutGeneration = source.lut_generation;)\"\";\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("(void)R\"\"(x)\"\"; key.lutGeneration = source.lut_generation;\n", true), pin));
+    // adversary pass 2 A2 on 3e90456c: no splice inside a raw string, so a backslash-newline there cannot make an early
+    // )tag" terminator
+    ASSERT_TRUE(!hasToken(squeezeText("(void)R\"tag()ta\\\ng\"; key.lutGeneration = source.lut_generation; )tag\";\n",
+                                      true),
+                          pin));
+    ASSERT_TRUE(hasToken(squeezeText("(void)R\"tag(a\\\nb)tag\"; key.lutGeneration = source.lut_generation;\n", true),
+                         pin));
+    // adversary pass 2 A3 on 3e90456c: a UTF-8 (or '$') identifier prefix is part of the identifier
+    ASSERT_TRUE(!hasToken(squeezeText("auto \xCE\xB1" "key = key; \xCE\xB1" "key.lutGeneration = source.lut_generation;\n",
+                                      true),
+                          pin));
+    ASSERT_TRUE(!hasToken(squeezeText("auto $key = key; $key.lutGeneration = source.lut_generation;\n", true), pin));
+    // adversary pass 2 A4 on 3e90456c: a live assignment right after `else` or `do` still counts
+    ASSERT_TRUE(hasToken(squeezeText("if (false) {} else key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("do key.lutGeneration = source.lut_generation; while (0);\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("myelse key.lutGeneration = source.lut_generation;\n", true), pin));
 }
 
 TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneration)
