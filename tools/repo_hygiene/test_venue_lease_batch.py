@@ -946,6 +946,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         e.update({"FAKE_EVENTS": str(self.events), "FAKE_SHARE": str(self.share), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "FAKE_CAPS_EVENTS": str(self.caps_events)})
         omit = [x for x in env.pop("OMIT_DEFAULTS", "").split(",") if x]
+        inject_listing = bool(env.pop("INJECT_PROCESS_LISTING", ""))   # r18 (sol/fable r17 B1): a case that asserts a CONFIRMED kill injects the process listing (below)
         e.update(env)
         # Bachelor's 30 min cooldown is waited out between batches; the offline cases (a stub um-run) relax it unless they test it. A case may override any default
         # (in extra) or drop one (OMIT_DEFAULTS=-LeaseCooldownSec), which is how a case reads the caps the runner takes from the live probe.
@@ -957,6 +958,15 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 "-RunDir", str(self.run_dir), "-SourceCommit", SHA, "-BuildManifestSha256", MANIFEST, "-ClaimDir", str(self.claims),
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
                 "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *self.offline_switch_args(extra, omit), *extra]
+        if inject_listing:
+            # r18 (sol/fable r17 B1): a kill is confirmed only when the process tree was recorded and seen gone, and the real host census cannot promise that on a loaded host (the chain-runner row read
+            # killConfirmed=False there). The wrapper defines the same injected Get-CimInstance listing the chain-runner and export-leg rows use (test_dual_venue_export_leg.PROCESS_LISTING_FIXTURE) in the SAME
+            # session, then runs the unchanged runner with the same arguments: the module's proof is not widened and the production script is not touched.
+            from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
+            wrapper = self.tmp / "listing-wrapper.ps1"
+            wrapper.write_text(PROCESS_LISTING_FIXTURE + f"& '{self.runner}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+            at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
+            args = [*args[:at], str(wrapper), *args[at + 1:]]
         return args, e
 
     def offline_switch_args(self, extra: tuple, omit: list) -> list[str]:
@@ -6897,7 +6907,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual([x for x in res["legs"] if x["status"] == "NOT_RUN"], [], "the leg is not put back in the queue\n" + out)
 
     def test_legspec_committed_r6_g10_a_leg_killed_at_start_with_a_confirmed_kill_stops_on_the_deadline_and_says_the_child_was_started(self) -> None:
-        r, log = self._g10_leg_run()
+        r, log = self._g10_leg_run(INJECT_PROCESS_LISTING="1")   # r18 (sol/fable r17 B1): a CONFIRMED kill needs the tree seen gone, so the process listing is injected
         out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
         res = batch_result(r.stdout)
         self.assertEqual((r.returncode, res["stopReason"]), (3, "DEADLINE"), out)
@@ -6953,9 +6963,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     # r7 (Grok G11): the ROOM-late KILLED_AT_START branches at the leg launch (lateKind ROOM: the LEASE's sampled end, not the run deadline, was spent between the helper's check and Process.Start). The start-delay seam
     # holds the parent just before Process.Start for as long as the 66 s lease lasts (the run deadline is 10 min away, so lateKind is ROOM and never DEADLINE): the child is started, then killed at once.
-    def _g11_room_late_run(self, specs: list[Path], *extra: str) -> tuple[subprocess.CompletedProcess, str]:
+    def _g11_room_late_run(self, specs: list[Path], *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, str]:
         self._reset_committed_case()
-        r = self.run_batch(specs, "-BoundedChildStartDelaySec", "66", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=600)), *extra, FAKE_LEASE_REMAIN="66,2700")
+        r = self.run_batch(specs, "-BoundedChildStartDelaySec", "66", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=600)), *extra, FAKE_LEASE_REMAIN="66,2700", **env)
         log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
         return r, log
 
@@ -6976,7 +6986,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertTrue([l for l in log.splitlines() if "KILL_UNCONFIRMED" in l and "reason=KILLED_AT_START" in l and "no leg launched" not in l], out)
 
     def test_legspec_committed_r7_g11_a_leg_killed_at_start_for_the_leases_room_with_a_confirmed_kill_ends_the_batch_short_and_the_next_batch_runs_the_rest(self) -> None:
-        r, log = self._g11_room_late_run(self.specs[:2])
+        r, log = self._g11_room_late_run(self.specs[:2], INJECT_PROCESS_LISTING="1")   # r18 (sol/fable r17 B1): a CONFIRMED kill needs the tree seen gone, so the process listing is injected
         out = r.stdout[-3000:] + r.stderr[-2500:] + log[-2500:]
         res = batch_result(r.stdout)
         self.assertEqual(r.returncode, 7, out)
@@ -7059,7 +7069,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 with self.subTest(preflight=label, killFails=fails):
                     self._reset_committed_case()
                     extra = ("-BoundedChildStartDelaySec", "20", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=16)), *(["-BoundedChildKillFails"] if fails else []))
-                    r = self.run_batch(*args[:1], *args[1:], *extra, OMIT_DEFAULTS=self._SKIP if label == "committed-spec" else "")
+                    r = self.run_batch(*args[:1], *args[1:], *extra, OMIT_DEFAULTS=self._SKIP if label == "committed-spec" else "", INJECT_PROCESS_LISTING="" if fails else "1")   # r18 (sol/fable r17 B1): the confirmed-kill case injects the process listing; a kill that fails is unconfirmed whatever the census
                     self._assert_g5_refused(label, r, code)
                     self.assertIn("was started", r.stderr)
                     self.assertIn("killed", r.stderr)
