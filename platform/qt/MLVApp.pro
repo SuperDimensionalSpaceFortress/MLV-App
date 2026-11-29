@@ -120,6 +120,8 @@ win32{
     LIBS += -lgdi32
     # ole32: PLAYBACK-STARTUP-WAIT-PREWARM-1's audio thread initialises COM (CoInitializeEx) for its WASAPI sink.
     LIBS += -lole32
+    # pdh: IN-APP-BATCH-ORCHESTRATOR-PARITY-1's batch queue reads "% Processor Performance" to back off before heat throttling.
+    LIBS += -lpdh
     greaterThan(QT_MAJOR_VERSION, 5){
         QMAKE_CXXFLAGS += -fopenmp -mssse3 -std=c++17 -ftree-vectorize
     }
@@ -324,6 +326,16 @@ SOURCES += \
     ../../src/batch/BatchProgressJson.cpp \
     BatchJobStore.cpp \
     GpuExportProof.cpp \
+    BatchCpuScheduler.cpp \
+    BatchCpuSampler.cpp \
+    BatchWatchFolder.cpp \
+    BatchIngest.cpp \
+    BatchPreflight.cpp \
+    BatchRetryPolicy.cpp \
+    BatchReviewRules.cpp \
+    BatchRunReport.cpp \
+    BatchMoveJournal.cpp \
+    BatchFileRouter.cpp \
     BatchWorkerPool.cpp \
     BatchManager.cpp \
     BatchPanel.cpp \
@@ -600,6 +612,16 @@ HEADERS += MainWindow.h \
     ../../src/batch/ReceiptGradeMapping.h \
     BatchJobStore.h \
     GpuExportProof.h \
+    BatchCpuScheduler.h \
+    BatchCpuSampler.h \
+    BatchWatchFolder.h \
+    BatchIngest.h \
+    BatchPreflight.h \
+    BatchRetryPolicy.h \
+    BatchReviewRules.h \
+    BatchRunReport.h \
+    BatchMoveJournal.h \
+    BatchFileRouter.h \
     BatchWorkerPool.h \
     BatchManager.h \
     BatchPanel.h \

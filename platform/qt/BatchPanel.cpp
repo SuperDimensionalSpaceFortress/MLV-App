@@ -2,10 +2,14 @@
 
 #include "AutomationSettings.h"
 #include "BatchManager.h"
+#include "BatchPreflight.h"
+#include "BatchWatchFolder.h"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QMessageBox>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -17,6 +21,8 @@
 #include <QMimeData>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSet>
+#include <QSpinBox>
 #include <QStandardItemModel>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -98,6 +104,64 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     choices->addWidget( m_naming, 1 );
     layout->addLayout( choices );
 
+    /* Watch folder (IN-APP-BATCH-ORCHESTRATOR-PARITY-1, the orchestrator's input folder): a clip that lands
+     * there is queued once its files stop growing and open cleanly, with the preset and destination above. */
+    QHBoxLayout *watchRow = new QHBoxLayout();
+    QCheckBox *watchOn = new QCheckBox( tr( "Watch folder" ), body );
+    QLineEdit *watchPath = new QLineEdit( body );
+    watchPath->setPlaceholderText( tr( "New clips here are queued automatically" ) );
+    QToolButton *watchBrowse = new QToolButton( body );
+    watchBrowse->setText( QStringLiteral("...") );
+    watchRow->addWidget( watchOn );
+    watchRow->addWidget( watchPath, 1 );
+    watchRow->addWidget( watchBrowse );
+    QCheckBox *route = new QCheckBox( tr( "Move finished clips to Processed / Review / Failed" ), body );
+    route->setToolTip( tr( "After export, a clip from the watch folder moves into a subfolder of it by outcome. Moves "
+                           "never overwrite, and one cut short by a crash is finished or undone at the next start." ) );
+    route->setChecked( automation_settings::openAppSettings()->value( QStringLiteral("batchQueue/routeSources"), false ).toBool() );
+    connect( route, &QCheckBox::toggled, this, []( bool on ) {
+        automation_settings::openAppSettings()->setValue( QStringLiteral("batchQueue/routeSources"), on );
+    } );
+    watchRow->addWidget( route );
+    layout->addLayout( watchRow );
+    if( !m_manager->routeRepairSummary().isEmpty() )
+    {
+        QLabel *repair = new QLabel( m_manager->routeRepairSummary(), body );
+        repair->setWordWrap( true );
+        layout->addWidget( repair );
+    }
+    m_watch = new BatchWatchFolder( this );
+    {
+        auto store = automation_settings::openAppSettings();
+        watchPath->setText( store->value( QStringLiteral("batchQueue/watchFolder") ).toString() );
+        watchOn->setChecked( store->value( QStringLiteral("batchQueue/watchEnabled"), false ).toBool() && !watchPath->text().isEmpty() );
+    }
+    auto applyWatch = [this, watchOn, watchPath]() {
+        auto store = automation_settings::openAppSettings();
+        store->setValue( QStringLiteral("batchQueue/watchFolder"), watchPath->text() );
+        store->setValue( QStringLiteral("batchQueue/watchEnabled"), watchOn->isChecked() );
+        QSet<QString> keys;
+        for( const QueuedJob &q : m_manager->store().jobs() )
+            for( const BatchJobClip &clip : q.job.clips ) keys.insert( BatchWatchRules::clipKey( QFileInfo( clip.path ).completeBaseName() ) );
+        m_watch->setQueuedKeys( keys );
+        m_watch->setFolder( watchPath->text() );
+        m_watch->setEnabled( watchOn->isChecked() && !watchPath->text().isEmpty() );
+    };
+    connect( watchOn, &QCheckBox::toggled, this, applyWatch );
+    connect( watchPath, &QLineEdit::editingFinished, this, applyWatch );
+    connect( watchBrowse, &QToolButton::clicked, this, [this, watchPath, applyWatch]() {
+        const QString dir = QFileDialog::getExistingDirectory( this, tr( "Watch folder" ), watchPath->text() );
+        if( dir.isEmpty() ) return;
+        watchPath->setText( QDir::toNativeSeparators( dir ) );
+        applyWatch();
+    } );
+    connect( m_watch, &BatchWatchFolder::clipsReady, this, [this]( const QList<BatchClipFileSet> &clips ) {
+        QStringList paths;
+        for( const BatchClipFileSet &clip : clips ) paths << clip.mainPath;
+        if( !paths.isEmpty() ) emit clipFilesDropped( paths );
+    } );
+    applyWatch();
+
     /* GPU export (IN-APP-BATCH-GPU-EXPORT-GATE-1): locked until verified bit-exact on this machine. */
     QHBoxLayout *gpuRow = new QHBoxLayout();
     m_gpu = new QCheckBox( tr( "Use GPU for Dual ISO (CUDA)" ), body );
@@ -150,12 +214,50 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     overall->addWidget( m_overallLabel );
     layout->addLayout( overall );
 
+    /* Parallel jobs (IN-APP-BATCH-ORCHESTRATOR-PARITY-1): how many run at once follows CPU load and heat. */
+    QHBoxLayout *resources = new QHBoxLayout();
+    m_maxWorkers = new QSpinBox( body );
+    m_maxWorkers->setRange( 1, 64 );
+    m_maxWorkers->setValue( m_manager->scheduler().maxWorkers );
+    m_maxWorkers->setToolTip( tr( "The most exports that run at once. More start only while the CPU is below the target "
+                                  "and the CPU is not slowing down from heat." ) );
+    m_cpuTarget = new QSpinBox( body );
+    m_cpuTarget->setRange( 20, 100 );
+    m_cpuTarget->setSuffix( QStringLiteral(" %") );
+    m_cpuTarget->setValue( m_manager->scheduler().targetPercent );
+    m_cpuTarget->setToolTip( tr( "Another export starts while CPU use stays more than 10 points below this. Exports run "
+                                 "at below-normal priority, so the computer stays responsive even near 100 %." ) );
+    m_resources = new QLabel( body );
+    resources->addWidget( new QLabel( tr( "Parallel jobs up to" ), body ) );
+    resources->addWidget( m_maxWorkers );
+    resources->addWidget( new QLabel( tr( "CPU target" ), body ) );
+    resources->addWidget( m_cpuTarget );
+    resources->addWidget( m_resources, 1 );
+    layout->addLayout( resources );
+
     QHBoxLayout *queueButtons = new QHBoxLayout();
     m_startQueue = new QPushButton( tr( "Start queue" ), body );
     m_pauseQueue = new QPushButton( tr( "Pause queue" ), body );
     m_cancelAll = new QPushButton( tr( "Cancel all" ), body );
     m_clearFinished = new QPushButton( tr( "Clear finished" ), body );
     for( QPushButton *b : { m_startQueue, m_pauseQueue, m_cancelAll, m_clearFinished } ) queueButtons->addWidget( b );
+    /* Orchestrator parity: automatic retries (resuming from the frames on disk) and the run report. */
+    QSpinBox *retries = new QSpinBox( body );
+    retries->setRange( 0, 10 );
+    retries->setValue( m_manager->maxRetries() );
+    retries->setToolTip( tr( "How many times a failed or stalled export is restarted by itself. CinemaDNG picks up from "
+                             "the frames already written. Setup failures (bad settings, missing DLLs) are never retried." ) );
+    connect( retries, qOverload<int>( &QSpinBox::valueChanged ), m_manager, &BatchManager::setMaxRetries );
+    QPushButton *openReport = new QPushButton( tr( "Open last report" ), body );
+    openReport->setToolTip( tr( "Each time the queue finishes, a run report (Markdown, CSV and JSON) is saved." ) );
+    openReport->setEnabled( false );
+    connect( openReport, &QPushButton::clicked, this, [this]() {
+        QDesktopServices::openUrl( QUrl::fromLocalFile( m_manager->lastReportPath() ) );
+    } );
+    connect( m_manager, &BatchManager::runReportWritten, openReport, [openReport]() { openReport->setEnabled( true ); } );
+    queueButtons->addWidget( new QLabel( tr( "Retries" ), body ) );
+    queueButtons->addWidget( retries );
+    queueButtons->addWidget( openReport );
     queueButtons->addStretch( 1 );
     layout->addLayout( queueButtons );
 
@@ -188,7 +290,7 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     } );
     connect( m_cancel, &QPushButton::clicked, this, [this]() { m_manager->cancelJob( currentJobId() ); } );
     connect( m_retry, &QPushButton::clicked, this, [this]() { m_manager->retryJob( currentJobId() ); } );
-    connect( m_startQueue, &QPushButton::clicked, m_manager, &BatchManager::startQueue );
+    connect( m_startQueue, &QPushButton::clicked, this, &BatchPanel::startQueueChecked );
     connect( m_pauseQueue, &QPushButton::clicked, m_manager, &BatchManager::pauseQueue );
     connect( m_cancelAll, &QPushButton::clicked, m_manager, &BatchManager::cancelAll );
     connect( m_clearFinished, &QPushButton::clicked, m_manager, &BatchManager::clearFinished );
@@ -198,6 +300,10 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateGpuGate );
     connect( m_manager, &BatchManager::gpuProofStatus, m_gpuStatus, &QLabel::setText );
     connect( m_manager, &BatchManager::queueChanged, this, &BatchPanel::updateGpuGate );
+    connect( m_maxWorkers, qOverload<int>( &QSpinBox::valueChanged ), m_manager, &BatchManager::setMaxWorkers );
+    connect( m_cpuTarget, qOverload<int>( &QSpinBox::valueChanged ), m_manager, &BatchManager::setCpuTargetPercent );
+    connect( m_manager, &BatchManager::resourcesChanged, this, &BatchPanel::updateResources );
+    connect( m_manager, &BatchManager::jobChanged, this, &BatchPanel::updateResources );
 
     connect( m_manager, &BatchManager::queueChanged, this, &BatchPanel::rebuildRows );
     connect( m_manager, &BatchManager::jobChanged, this, [this]( const QString &id ) {
@@ -213,6 +319,20 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
 
     rebuildRows();
     updateGpuGate();
+}
+
+void BatchPanel::updateResources()
+{
+    const BatchCpuScheduler &s = m_manager->scheduler();
+    int running = 0;
+    for( const QueuedJob &q : m_manager->store().jobs() )
+        if( q.state == QueuedJobState::Running ) ++running;
+    QString text = tr( "%1 running" ).arg( running );
+    if( m_manager->lastCpuPercent() >= 0.0 ) text += tr( " - CPU %1 %" ).arg( m_manager->lastCpuPercent(), 0, 'f', 0 );
+    if( m_manager->lastPerformancePercent() >= 0.0 ) text += tr( " - speed %1 %" ).arg( m_manager->lastPerformancePercent(), 0, 'f', 0 );
+    if( s.throttling() )
+        text += tr( " - CPU slowing from heat: at most %1 job(s) until it recovers" ).arg( s.thermalCap() );
+    m_resources->setText( text );
 }
 
 bool BatchPanel::gpuExportChecked() const
@@ -236,6 +356,45 @@ void BatchPanel::updateGpuGate()
                               .arg( proof.createdUtc.left( 10 ) ).arg( proof.filesCompared ).arg( proof.gpuFramesTotal() ) );
     else
         m_gpuStatus->setText( tr( "GPU locked: %1." ).arg( why ) );
+}
+
+/* IN-APP-BATCH-ORCHESTRATOR-PARITY-1: preflight before Start (the orchestrator's PreflightValidator).
+ * Blockers stop the start; warnings ask. The CDNG size guess is 1.2x the source clips (16-bit DNG
+ * samples against the clip's packed 12/14-bit raw); other formats give no estimate. */
+void BatchPanel::startQueueChecked()
+{
+    QList<batch_preflight::PreflightInput> inputs;
+    for( const QueuedJob &queued : m_manager->store().jobs() )
+    {
+        if( queued.state != QueuedJobState::Queued ) continue;
+        batch_preflight::PreflightInput input;
+        input.job = queued.job;
+        if( queued.job.exportFormat.compare( QLatin1String( "cdng" ), Qt::CaseInsensitive ) == 0 )
+        {
+            qint64 source = 0;
+            for( const BatchJobClip &clip : queued.job.clips ) source += QFileInfo( clip.path ).size();
+            input.estimatedBytes = source / 5 * 6;
+        }
+        inputs.append( input );
+    }
+    batch_preflight::PreflightOptions options;
+    options.createMissingDirectories = true;
+    const QList<batch_preflight::PreflightIssue> issues =
+        batch_preflight::run( inputs, batch_preflight::realProbes(), options );
+    if( !issues.isEmpty() )
+    {
+        QStringList lines;
+        for( const batch_preflight::PreflightIssue &issue : issues )
+            lines << ( issue.severity == batch_preflight::PreflightSeverity::Blocker ? tr( "Blocker: " ) : tr( "Warning: " ) ) + issue.message;
+        if( batch_preflight::hasBlockers( issues ) )
+        {
+            QMessageBox::warning( this, tr( "Batch queue" ), tr( "The queue cannot start:\n\n" ) + lines.join( QStringLiteral( "\n" ) ) );
+            return;
+        }
+        if( QMessageBox::question( this, tr( "Batch queue" ), lines.join( QStringLiteral( "\n" ) ) + tr( "\n\nStart anyway?" ) ) != QMessageBox::Yes )
+            return;
+    }
+    m_manager->startQueue();
 }
 
 void BatchPanel::verifyGpuExport()

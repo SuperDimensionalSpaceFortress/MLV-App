@@ -140,9 +140,32 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_batch_job_store.cpp \
     $$REPO_ROOT/platform/qt/GpuExportProof.cpp \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.cpp \
-    $$REPO_ROOT/tests/console/test_gpu_export_proof.cpp
+    $$REPO_ROOT/tests/console/test_gpu_export_proof.cpp \
+    $$REPO_ROOT/platform/qt/BatchCpuScheduler.cpp \
+    $$REPO_ROOT/tests/console/test_batch_cpu_scheduler.cpp \
+    $$REPO_ROOT/platform/qt/BatchWatchFolder.cpp \
+    $$REPO_ROOT/platform/qt/BatchIngest.cpp \
+    $$REPO_ROOT/platform/qt/BatchPreflight.cpp \
+    $$REPO_ROOT/platform/qt/BatchRetryPolicy.cpp \
+    $$REPO_ROOT/platform/qt/BatchReviewRules.cpp \
+    $$REPO_ROOT/platform/qt/BatchRunReport.cpp \
+    $$REPO_ROOT/platform/qt/BatchMoveJournal.cpp \
+    $$REPO_ROOT/platform/qt/BatchFileRouter.cpp \
+    $$REPO_ROOT/tests/console/test_batch_file_router.cpp \
+    $$REPO_ROOT/tests/console/test_batch_retry_review_report.cpp \
+    $$REPO_ROOT/tests/console/test_batch_preflight.cpp \
+    $$REPO_ROOT/tests/console/test_batch_watch_folder.cpp
 
 HEADERS += \
+    $$REPO_ROOT/platform/qt/BatchCpuScheduler.h \
+    $$REPO_ROOT/platform/qt/BatchWatchFolder.h \
+    $$REPO_ROOT/platform/qt/BatchIngest.h \
+    $$REPO_ROOT/platform/qt/BatchPreflight.h \
+    $$REPO_ROOT/platform/qt/BatchRetryPolicy.h \
+    $$REPO_ROOT/platform/qt/BatchReviewRules.h \
+    $$REPO_ROOT/platform/qt/BatchRunReport.h \
+    $$REPO_ROOT/platform/qt/BatchMoveJournal.h \
+    $$REPO_ROOT/platform/qt/BatchFileRouter.h \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/platform/qt/FpmNameValidator.h \
