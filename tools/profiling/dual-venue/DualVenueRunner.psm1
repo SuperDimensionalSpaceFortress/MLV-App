@@ -7082,7 +7082,8 @@ function Get-DvExportEvidence {
             # uncontained or repeated record, a misplaced clip stage or an out-of-order write each make the log no producer's, so its signal is no class either)
             $invalid = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_RECORD_INVALID', [StringComparison]::Ordinal) })
             if ($records.recordInvalid -gt 0) { $unread = "EXPORT_RECORD_INVALID: $($records.recordInvalid) stage-timing record(s) do not conform, so no record of the log, the dual-ISO signal's included, is read as the producer's and the class is not readable" }
-            elseif ($invalid.Count -gt 0) { $unread = "EXPORT_RECORD_INVALID: stage-timing.log is not the producer's record ($($invalid.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable" }
+            # (a class an earlier typed rule already left unread keeps that rule's reason -- DUALISO_OUTCOME_WINDOW_MISMATCH names the frames -- never this generic one)
+            elseif ($invalid.Count -gt 0 -and ($null -ne $m.dualIsoActiveFrames -or $null -ne $m.dualIsoClassAgrees)) { $unread ="EXPORT_RECORD_INVALID: stage-timing.log is not the producer's record ($($invalid.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable" }
             elseif ($foreign.Count -gt 0) { $unread = "EXPORT_PROFILE_FOREIGN: stage-timing.log is not bound to build $ExpectedBuildId, so its dual-ISO signal is not this run's and the class is not readable" }
             if ($dualSeen -and $null -ne $unread) {
                 $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unread
