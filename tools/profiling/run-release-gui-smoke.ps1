@@ -2668,17 +2668,25 @@ if ($loopVerdict.invalid) {
 if ($LaunchOnlyProbe -and ($playbackStartLine -or $summaryLine)) {
     $validationFailures += "LAUNCH_ONLY_PROBE_PLAYED: the app logged a playback session during a launch-only probe."
 }
+# r10 (adversary A3): the counters below are read EXACTLY (Get-GuiSmokeExactCounter) before any comparison; an unreadable or oversized
+# one is a typed failure naming it, never an [int]/[int64] cast that throws under $ErrorActionPreference = 'Stop'.
 if (-not $LaunchOnlyProbe) {
     if ($null -eq $presentedFrames) {
         $validationFailures += "Playback summary did not report presented_frames."
     }
-    elseif ([int]$presentedFrames -lt 2) {
+    elseif (-not (Get-GuiSmokeExactCounter -Value $presentedFrames).ok) {
+        $validationFailures += "Playback summary presented_frames=$presentedFrames is not an exact integer ($((Get-GuiSmokeExactCounter -Value $presentedFrames).reason))."
+    }
+    elseif ((Get-GuiSmokeExactCounter -Value $presentedFrames).value -lt 2) {
         $validationFailures += "Playback-quality evidence requires at least 2 presented frames; observed $presentedFrames."
     }
     if ($null -eq $firstPresentedFrame -or $null -eq $lastPresentedFrame) {
         $validationFailures += "Playback summary did not report first and last presented frame ids."
     }
-    elseif ([int64]$firstPresentedFrame -eq [int64]$lastPresentedFrame) {
+    elseif (-not (Get-GuiSmokeExactCounter -Value $firstPresentedFrame).ok -or -not (Get-GuiSmokeExactCounter -Value $lastPresentedFrame).ok) {
+        $validationFailures += "Playback summary first_presented_frame=$firstPresentedFrame last_presented_frame=$lastPresentedFrame is not an exact integer frame id."
+    }
+    elseif ((Get-GuiSmokeExactCounter -Value $firstPresentedFrame).value -eq (Get-GuiSmokeExactCounter -Value $lastPresentedFrame).value) {
         $validationFailures += "Displayed playback did not advance: first and last presented frame are both $firstPresentedFrame."
     }
     if ($null -eq $skippedOrUnpresentedRatio) {
@@ -3169,7 +3177,9 @@ $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomo
     lastPresentedFrame = $lastPresentedFrame
     displayedFrameAdvanced = ($null -ne $firstPresentedFrame -and
         $null -ne $lastPresentedFrame -and
-        [int64]$firstPresentedFrame -ne [int64]$lastPresentedFrame)
+        (Get-GuiSmokeExactCounter -Value $firstPresentedFrame).ok -and
+        (Get-GuiSmokeExactCounter -Value $lastPresentedFrame).ok -and
+        (Get-GuiSmokeExactCounter -Value $firstPresentedFrame).value -ne (Get-GuiSmokeExactCounter -Value $lastPresentedFrame).value)
     skippedOrUnpresentedRatio = $skippedOrUnpresentedRatio
     maxSkippedOrUnpresentedRatio = $MaxSkippedOrUnpresentedRatio
     cpuPaceInformational = [bool]$CpuPlayPaceInformational

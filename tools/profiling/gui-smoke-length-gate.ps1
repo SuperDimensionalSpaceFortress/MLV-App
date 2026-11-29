@@ -621,7 +621,7 @@ function Test-GuiSmokeIntegerLiteral {
     fraction of zeros only, an optional exponent. A parser rounds a long fraction ("599.99999999999999999999999999999" -> 600), after which
     "is it integral" is true of a value the receipt never held; only the text can say. r8b (adversary 820377cc A1): the exponent counts --
     "59999999999999999999999999999999e-29" is a fraction, "6.48e2" and "648e0" are 648. The digits and the exponent are evaluated
-    EXACTLY (BigInteger), so no parser rounding can hide a fraction. A text of more than 400 digits of exponent is not an integer here.
+    EXACTLY (BigInteger), so no parser rounding can hide a fraction. An exponent of more than four digits is not an integer here.
     #>
     param([AllowNull()][string]$Text)
     if ($null -eq $Text) { return $false }
@@ -956,6 +956,10 @@ function Get-GuiSmokeSourceFramesVerdictCore {
     $advancedRead = Get-GuiSmokeExactCounter -Value $advanced
     $requiredRead = Get-GuiSmokeExactCounter -Value $required
     $overrideRead = Get-GuiSmokeExactCounter -Value $fpsOverride -Min ([int64][int]::MinValue) -Max ([int64][int]::MaxValue)
+    # r10 (adversary A2): the decision below compares the values the exact read produced, not a cast of the original text -- a
+    # decimal text such as "9007199254741040.0" would otherwise pass through a double and round.
+    if ($advancedRead.present -and $advancedRead.ok) { $advanced = $advancedRead.value }
+    if ($requiredRead.present -and $requiredRead.ok) { $required = $requiredRead.value }
     # HFR-10S-1: the floor is the clip's own, Get-GuiSmokeMinPlaySeconds of native_fps (10 s at >= 50 fps, else 20 s).
     $floorSeconds = Get-GuiSmokeMinPlaySeconds -NativeFps $nativeFps
     if ($null -eq $Summary) {
@@ -978,7 +982,7 @@ function Get-GuiSmokeSourceFramesVerdictCore {
     if ($null -ne $Summary -and $null -ne $nativeFps -and ((& $nonFinite $nativeFps) -or [double]$nativeFps -le 0)) {
         $failures += "INVALID_SOURCE_FRAMES: native_fps=$nativeFps; the clip's native frame rate is unknown, so 20 s of footage cannot be measured."
     } elseif ($null -ne $Summary -and $null -ne $nativeFps -and $null -ne $required -and $requiredRead.ok -and [int64]$required -gt 0 -and
-              [double]$required -lt [Math]::Ceiling($floorSeconds * [double]$nativeFps - 0.02)) {
+              [Numerics.BigInteger]$requiredRead.value -lt [Numerics.BigInteger][Math]::Min([Math]::Ceiling($floorSeconds * [double]$nativeFps - 0.02), 9223372036854775808.0)) {
         $failures += "INVALID_SOURCE_FRAMES: required_source_frames=$required is under ceil($floorSeconds s x native_fps=$nativeFps); the Play was admitted for less than $floorSeconds s of source footage."
     }
     # ENFORCE-4: the pace and override fields are REQUIRED, not optional extras of a source-frame count.
