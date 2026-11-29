@@ -1091,6 +1091,9 @@ std::string squeezeText(const std::string & rawText, bool literalsAsEmpty = fals
     // right after it is still at its line start. Drop it first, or `\xEF\xBB\xBF#pragma (pin)` reads as code.
     const std::string text = rawText.compare(0, 3, "\xEF\xBB\xBF") == 0 ? rawText.substr(3) : rawText;
     if (containsTrigraph(text)) return std::string();
+    // r6 iteration 2 (pass 12 A1 on 5a80f00e): GCC ignores a NUL byte, so `\` NUL newline is still a splice. Rather
+    // than model which bytes GCC drops, a text holding any NUL is refused like a trigraph (the guarded files hold none).
+    if (text.find('\0') != std::string::npos) return std::string();
     const std::string code = spliceAndStripComments(text, literalsAsEmpty);
     std::string out;
     out.reserve(code.size());
@@ -2370,6 +2373,27 @@ bool dllHarnessPinsHold(const std::string & text)
                     names[a]);
         ok = false;
     }
+    // r6 iteration 2 (pass 12 A2 on 5a80f00e): nor may a buffer be assigned again (`alt = dll_test_alloc...;` after the
+    // check), or have its address taken (`&alt` lets anything write it): the declaration is its only `=` in the code.
+    for (size_t a = 0; a < 3; ++a)
+    {
+        const std::string name(names[a]);
+        size_t assigns = 0;
+        bool addressTaken = false;
+        for (size_t at = code.find(name); at != std::string::npos; at = code.find(name, at + 1))
+        {
+            const size_t after = at + name.size();
+            if ((at > 0 && isIdentChar(code[at - 1])) || (after < code.size() && isIdentChar(code[after]))) continue;
+            if (onDirectiveLine(code, at)) continue;
+            if (after < code.size() && code[after] == '=' && (after + 1 >= code.size() || code[after + 1] != '='))
+                ++assigns;
+            if (at > 0 && code[at - 1] == '&' && (at < 2 || code[at - 2] != '&')) addressTaken = true;
+        }
+        if (assigns == 1 && !addressTaken) continue;
+        std::printf("[dualiso-configure-cache] dll harness pin refused: %s is assigned %llu times or has its address "
+                    "taken\n", names[a], static_cast<unsigned long long>(assigns));
+        ok = false;
+    }
     const std::string run = std::string(pins[0].codeNeedle) + pins[1].codeNeedle + pins[2].codeNeedle + checkNeedle;
     if (!hasCode(code, run.c_str()))
     {
@@ -2529,6 +2553,17 @@ TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
     rows.push_back({ "N16 pass11 A5 shadowing inner block uses alt before its check", false,
                      dllHarnessPinsHold("#include \"dll_test_alloc.h\"\nint f(size_t n) {\n" + shadowAllocs + shadowCheck
                                         + "{\n" + shadowAllocs + "alt[0] = 0;\n" + shadowCheck + "}\nreturn 0;\n}\n") });
+    // r6 iteration 2 rows: r6 adversary pass 12 A1, A2 on 5a80f00e, verbatim inputs (A2 on the synthetic harness)
+    rows.push_back({ "N17 pass12 A1 backslash NUL newline splices a line comment", false,
+                     tokenPinHoldsOnRaw(replaced818(std::string("// disabled \\") + '\0'
+                                                    + "\nkey.lutGeneration = source.lut_generation;\n"),
+                                        pin818) });
+    rows.push_back({ "N18 pass12 A2 reallocation after the check, used unchecked", false,
+                     dllHarnessPinsHold(head + allocs + check
+                                        + "    free(alt); alt = dll_test_alloc_u16_zeroed(n, \"alt\", malloc); alt[0] = 0;\n"
+                                        + tail) });
+    rows.push_back({ "N19 pass12 A2 sibling: the address of back escapes", false,
+                     dllHarnessPinsHold(head + allocs + check + "    uint16_t **pp = &back; *pp = 0;\n" + tail) });
     rows.push_back({ "G5 extern \"C\" { function } with the pin and no directive", true,
                      tokenPinHoldsOnRaw("extern \"C\" {\nvoid guard_probe() <%\nkey.lutGeneration = source.lut_generation;\n"
                                         "%>\n}\n",
