@@ -467,9 +467,10 @@ function Invoke-UmRunByHardCutoff([object[]]$CallArgs) {
     if (Test-HardCutoffPassed) { $ps.Dispose(); return [pscustomobject]@{ timedOut = $false; notStarted = $true; out = @() } }
     $h = $ps.BeginInvoke()
     $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
-    if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ timedOut = $true; out = @() } }
+    if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ timedOut = $true; notStarted = $false; out = @() } }
     try { $res = @($ps.EndInvoke($h)) } catch { $e = $_.Exception; while ($null -ne $e.InnerException) { $e = $e.InnerException }; throw [string]$e.Message } finally { $ps.Dispose() }
-    [pscustomobject]@{ timedOut = $false; out = $res }
+    # adversary-915c99c5.json A2: EVERY result object carries .notStarted (a caller's Set-StrictMode -Version 2 makes reading an absent property throw)
+    [pscustomobject]@{ timedOut = $false; notStarted = $false; out = $res }
 }
 function Stop-AtHardCutoffBeforeVerdict {
     if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) {
@@ -1809,6 +1810,9 @@ while ($true) {
     if (Test-WaitCutoffRefusesProbe) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-write: the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     $jobId = 'venue-quiet-probe-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
     $jobFile = Join-Path $WorkDir "$jobId.job.ps1"
+    # adversary-915c99c5.json A1: the hard cutoff is asked AFTER the write's preparation (the job id and path above), immediately before the write: a caller suspended during the
+    # preparation until past it starts no write (nothing is written or submitted; after a measured reading the refusal is that reading's verdict refusal, else exit 3)
+    if (Test-HardCutoffPassed) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-job-write job=$jobId (not written, not submitted): the caller's -HardCutoffUtc/-HardCutoffTs passed while the job file was being prepared"; if ($null -ne $last) { break }; exit 3 }
     [IO.File]::WriteAllText($jobFile, $probeText, [Text.UTF8Encoding]::new($false))
     $probe = $null; $why = $null; $whyKind = $null; $rawPath = $null; $rawErr = $null
     if (Test-WaitCutoffRefusesProbe) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-submit job=$jobId (written, not submitted): the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
@@ -1828,7 +1832,7 @@ while ($true) {
     # Without one the call runs in-process exactly as before. The call is $script:UmRunWorker (r9 pass 3, adversary-bab29ded.json A2).
     $umArgs = @($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter)
     try {
-        $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })
+        $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; notStarted = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })
         # r9 pass 3 (adversary-bab29ded.json A1): past the cutoff the report is stdout only and the exit 3 is Write-UmRunWaitsCutoff's own (no log append, nothing after it)
         if ($umRes.notStarted) { Write-UmRunWaitsCutoff "(written, not submitted): the caller's -HardCutoffUtc/-HardCutoffTs passed while the um-run call was being prepared, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
         if ($umRes.timedOut) { Write-UmRunWaitsCutoff "(submitted, not answered by the cutoff): um-run was still running at the caller's -HardCutoffUtc/-HardCutoffTs (a stall inside it, or its wall clock stepped), no reading published" -PastCutoff }
@@ -1837,10 +1841,9 @@ while ($true) {
         $line = @(([string]$r.stdout) -split "`r?`n" | Where-Object { $_ -like 'VENUE_QUIET=*' }) | Select-Object -Last 1
         if ($line) {
             # RAW RETENTION: the probe's line, verbatim, before it is parsed (an unparseable line is evidence too); a write failure never changes the verdict
-            # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked immediately before the write. A parent that resumed past the cutoff after a completed um-run starts no write: the reading is
-            # not published either (the after-probe ask below refuses it), so no raw evidence is kept for it
-            if (Test-HardCutoffPassed) { $rawErr = 'not written: the hard cutoff had passed' }
-            else { try { $rawPath = Join-Path $WorkDir "$jobId.json"; [IO.File]::WriteAllText($rawPath, $line.Substring('VENUE_QUIET='.Length), [Text.UTF8Encoding]::new($false)) } catch { $rawErr = [string]$_.Exception.Message; $rawPath = $null } }
+            # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling, then adversary-915c99c5.json A1): asked immediately before the write, AFTER its path is prepared. A parent that resumed (or was suspended
+            # during the preparation) past the cutoff starts no write: the reading is not published either (the after-probe ask below refuses it), so no raw evidence is kept for it
+            try { $rawPath = Join-Path $WorkDir "$jobId.json"; if (Test-HardCutoffPassed) { throw 'not written: the hard cutoff had passed' }; [IO.File]::WriteAllText($rawPath, $line.Substring('VENUE_QUIET='.Length), [Text.UTF8Encoding]::new($false)) } catch { $rawErr = [string]$_.Exception.Message; $rawPath = $null }
             $probe = $line.Substring('VENUE_QUIET='.Length) | ConvertFrom-Json
         } else { $why = "no VENUE_QUIET line (exit $($r.exitCode))"; $whyKind = 'no-VENUE_QUIET-line' }
     } catch { $why = [string]$_.Exception.Message; $whyKind = 'probe-failed' }

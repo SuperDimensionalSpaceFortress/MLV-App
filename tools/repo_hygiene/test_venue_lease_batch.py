@@ -1793,6 +1793,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "GATE_CUTOFF:before-verdict",   # r8 (adversary-0058c874.json A1): Stop-AtHardCutoffBeforeVerdict, one report spelling shared by both verdict asks
             "GATE_CUTOFF:um-run-waits",     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): too little left before the hard cutoff for um-run's cut waits
             "GATE_CUTOFF:gate-read",        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (sol S1, adversary-6b6d0739.json A1): the queue gate's share reads reached the hard cutoff
+            "GATE_CUTOFF:startup",          # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r1 (adversary-23f9e1d1.json A2): an expired hard cutoff creates nothing (the work dir's creation is behind the ask)
+            "GATE_CUTOFF:before-job-write", # LEGS-2 r1 (adversary-915c99c5.json A1): the cutoff passed while the job file was being prepared, nothing written
             "VENUE_QUIET_UNKNOWN", "FOREIGN_FLOOR", "$verdict",
         ]), mono)
         # every other waitedSec report (GATE_BUSY) subtracts $t0 from $now, which is itself Get-WaitNowUtc (asserted above): no third spelling

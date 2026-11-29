@@ -1255,6 +1255,94 @@ exit $LASTEXITCODE
         self.assertRegex(out, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=after-probe", out)
         self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
 
+    def _seamed_quiet_tree(self, name: str, old: str, new: str) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(old), 1, f"the seam anchor is one statement: {old!r}")
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(old, new)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": [{"samples": [1, 1, 1]}]}), encoding="utf-8")
+        return quiet, root
+
+    @staticmethod
+    def _hold_until(until: datetime) -> str:
+        return ("$wvqU = [DateTimeOffset]::Parse('" + until.isoformat() + "', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime; "
+                "$wvqMs = ($wvqU - [DateTime]::UtcNow).TotalMilliseconds; if ($wvqMs -gt 0) { Start-Sleep -Milliseconds ([int]$wvqMs) }")
+
+    def test_r12_adv_915c99c5_a1_a_caller_suspended_during_the_write_preparation_starts_no_write_past_the_hard_cutoff(self) -> None:
+        # adversary-915c99c5.json A1: the cutoff was asked BEFORE the statements that prepare each write (the job file's Join-Path, the raw file's Join-Path), so a caller suspended during
+        # that preparation until past the cutoff started WriteAllText after it. The seam holds the caller right after the preparation, until 2 s past a cutoff 14 s out: the job file
+        # (case job) / the raw evidence (case raw) is NOT written, the refusal is exit 3 and nothing is published (the job case submits nothing).
+        cases = (
+            ("job", '    $jobFile = Join-Path $WorkDir "$jobId.job.ps1"\n', r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-job-write", 0),
+            ("raw", '$rawPath = Join-Path $WorkDir "$jobId.json"; ', r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=after-probe", 1),
+        )
+        for name, anchor, want_line, want_calls in cases:
+            with self.subTest(case=name):
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=14)).replace(microsecond=0)
+                hold = self._hold_until(cutoff + timedelta(seconds=2))
+                quiet, root = self._seamed_quiet_tree(f"915c99c5-a1-{name}", anchor, anchor + ("    " if name == "job" else "") + hold + ("\n" if name == "job" else "; "))
+                share = self.case / f"empty-share-915c99c5-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-915c99c5-{name}"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share), "-AllowShareOverride",
+                        "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0",
+                        "-HardCutoffUtc", utc_iso(cutoff)]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                out, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, out)
+                self.assertEqual(p.returncode, 3, out)
+                self.assertEqual(len(self.umrun_call_starts(root)), want_calls, out)
+                self.assertEqual(sorted(f.name for f in work.glob("*.job.ps1" if name == "job" else "*.json")), [], f"a file was written after the hard cutoff: {out}")
+                self.assertRegex(out, want_line, out)
+                self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
+
+    def test_r12_adv_915c99c5_a2_a_successful_ordinary_probe_is_read_under_strict_mode_with_or_without_a_hard_cutoff(self) -> None:
+        # adversary-915c99c5.json A2: the ordinary (no hard cutoff) um-run result object had no .notStarted, and `$umRes.notStarted` throws under Set-StrictMode -Version 2 (which a caller's
+        # scope hands to this script): the valid response was lost (probe-failed: note=...'notStarted' cannot be found). Every result object of the call carries .notStarted. The
+        # script as a whole is not strict-mode clean (its v1 fake probe has no .cores), and that is not this finding: the rows assert that the um-run hand-off itself reads cleanly.
+        import re
+        # (1) the subject's own Invoke-UmRunByHardCutoff under strict mode: all three result shapes (completed, not started, timed out) carry every property the main loop reads
+        for name, offset, worker, want in (("completed", "60", "{ 'ok' }", (False, False)), ("not-started", "-5", "{ 'ok' }", (True, False)), ("timed-out", "1", "{ Start-Sleep -Seconds 6; 'late' }", (False, True))):
+            with self.subTest(case=f"unit-{name}"):
+                script = (
+                    "Set-StrictMode -Version 2\n" + self.lift("Test-HardCutoffPassed", "Invoke-UmRunByHardCutoff")
+                    + f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
+                    f"$script:UmRunWorker = {worker}\n"
+                    "$r = Invoke-UmRunByHardCutoff @()\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ notStarted = $r.notStarted; timedOut = $r.timedOut; outCount = @($r.out).Count })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertEqual((got["notStarted"], got["timedOut"]), want, got)
+        # (2) the whole script under strict mode, a strict-safe fake um-run: the probe's PROBE line never carries a note about .notStarted, with or without a hard cutoff
+        for name, extra in (("no-cutoff", []), ("hard-cutoff-ahead", ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=300))])):
+            with self.subTest(case=name):
+                quiet, root = self.fake_umrun_tree(f"915c99c5-a2-{name}", [{"samples": [1, 1, 1]}])
+                (root / "um-run.ps1").write_text(self.FAKE_UMRUN.replace("if ($step.stallUntilUtc)", "if ($step.PSObject.Properties['stallUntilUtc'])"), encoding="utf-8")
+                share = self.case / f"empty-share-915c99c5-a2-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-915c99c5-a2-{name}"
+                args = ["-Venue", "bachelor", "-WorkDir", f"'{work}'", "-AgentShare", f"'{share}'", "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1",
+                        "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *[f"'{e}'" if e.startswith("20") else e for e in extra]]
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"Set-StrictMode -Version 2; & '{quiet}' " + " ".join(args)],
+                                   capture_output=True, text=True, timeout=120)
+                text = r.stdout + r.stderr
+                self.assertEqual(len(self.umrun_call_starts(root)), 1, text)
+                self.assertNotIn("notStarted", text, f"the um-run result was read with a property it does not carry: {text}")
+                self.assertNotRegex(text, r"probe-failed|no VENUE_QUIET line", text)
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = src[src.index("function Invoke-UmRunByHardCutoff"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        self.assertEqual(len(re.findall(r"\[pscustomobject\]@\{ timedOut = ", fn)), 3, fn)
+        self.assertEqual(len(re.findall(r"\[pscustomobject\]@\{ timedOut = \$(?:true|false); notStarted = ", fn)), 3, "a result object of Invoke-UmRunByHardCutoff has no .notStarted")
+        self.assertIn("[pscustomobject]@{ timedOut = $false; notStarted = $false; out = @(& $script:UmRunWorker @umArgs) }", src)
+
     def test_r12_adv_23f9e1d1_class_every_new_step_asks_the_cutoff_first_in_source_order(self) -> None:
         # the class pinned in source order (the behaviour rows above fail first; this keeps a later edit from moving a step back in front of its ask)
         import re
@@ -1285,9 +1373,14 @@ exit $LASTEXITCODE
             at = b.index("BeginInvoke()")
             self.assertTrue(0 < at - b.rindex("Test-HardCutoffPassed", 0, at) < 160, f"{fn}: the cutoff is not asked immediately before the launch")
             self.assertGreater(b.index("Test-HardCutoffPassed"), b.index("AddScript"), f"{fn}: the ask is before the runspace preparation")
-        # (d) the raw-evidence write is asked
-        raw = src.index('try { $rawPath = Join-Path $WorkDir')
-        self.assertTrue(0 < raw - src.rindex("Test-HardCutoffPassed", 0, raw) < 400, "the raw-evidence write has no cutoff ask in front of it")
+        # (d) the raw-evidence write and the job-file write are asked AFTER their path preparation (adversary-915c99c5.json A1), immediately before the write
+        raw = src.index('$rawPath = Join-Path $WorkDir')
+        raw_line = src[raw:src.index("\n", raw)]
+        self.assertRegex(raw_line, r'^\$rawPath = Join-Path \$WorkDir "\$jobId\.json"; if \(Test-HardCutoffPassed\) \{ throw [^}]*\}; \[IO\.File\]::WriteAllText\(\$rawPath,')
+        job = src.index('    $jobFile = Join-Path $WorkDir "$jobId.job.ps1"\n')
+        after = src[job:src.index("[IO.File]::WriteAllText($jobFile, $probeText", job)]
+        self.assertIn("if (Test-HardCutoffPassed) {", after)
+        self.assertIn("phase=before-job-write", after)
 
     def test_r11_sol_s2_a_job_file_write_that_blocks_past_the_hard_cutoff_ends_exit_3_and_submits_nothing(self) -> None:
         # sol S2 on b73beafc, NARROWED by the hub: the hard-cutoff contract is "no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the
