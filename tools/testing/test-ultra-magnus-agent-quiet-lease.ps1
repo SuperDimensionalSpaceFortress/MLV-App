@@ -5951,11 +5951,12 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     # shorten the gap below the collection's 125 s. A2: a gap of 120.042 s must read over 120 (rounded up, never to the nearest 120.0), so the
     # strict "-gt LeaseRenewStaleSec" guards refuse it. Both drive the REAL Update-QuietLeaseRenew + Get-QuietLeaseRenewOkGapSec on a virtual clock.
     # Pass 2 A4: the helper itself rounds a sub-tick excess up too (asserted where the round-up case runs).
-    if ((Test-Case 'renew-gap-round-up') -and $batchLifted -contains 'ConvertTo-RenewGapCeilingSec') {
+    if ((Test-CaseSelected 'renew-gap-round-up') -and $batchLifted -contains 'ConvertTo-RenewGapCeilingSec') {
         Assert-True ((ConvertTo-RenewGapCeilingSec 120.00000001) -gt 120 -and (ConvertTo-RenewGapCeilingSec 120.0) -eq 120.0 -and (ConvertTo-RenewGapCeilingSec 119.91) -eq 120.0) "renew-gap-round-up: ConvertTo-RenewGapCeilingSec rounds up to 0.1 s ($(ConvertTo-RenewGapCeilingSec 120.00000001), $(ConvertTo-RenewGapCeilingSec 120.0), $(ConvertTo-RenewGapCeilingSec 119.91))"
     }
     foreach ($gc in @(@{ name = 'renew-gap-clock-step'; exitSec = 105.02; nowSec = 125.0; minGap = 125.0 }, @{ name = 'renew-gap-round-up'; exitSec = 120.042; nowSec = 120.042; minGap = 120.05 })) {
-        if (-not (Test-Case $gc.name)) { continue }
+        if (-not (Test-CaseSelected $gc.name)) { continue }
+        Write-SuiteProgress $gc.name   # r3: each iteration is its own case, announced once
         $gcSaved = @{ q = $script:QuietLease; w = $script:QuietLeaseWaiting; b = $script:LeaseBatch }
         try {
             $gcOut = & {
@@ -6178,7 +6179,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     # the renew starts at t0+60; the wall steps +70 s from t0+61 (heavy-slot.py records wall t0+131) to before the exit at t0+65; collected at t0+66.
     # Base measures to the collection (66 s) and r4 to the exit stamp (65 s): neither demoted, although heavy-slot.py's record gap is 131 s. FLIPPED in
     # r5 (the same defect as A2): the record's own wall time reads 131 s and the job is demoted. RED on base a7278cbd and on 75fc6509.
-    if ((Test-Case 'renew-gap-reverted-step-base-neighbour') -or (Test-Case 'renew-gap-reverted-step-known-limit')) {
+    if ((Test-CaseSelected 'renew-gap-reverted-step-base-neighbour') -or (Test-CaseSelected 'renew-gap-reverted-step-known-limit')) {
+        Write-SuiteProgress 'renew-gap-reverted-step-base-neighbour'   # r3 adversary-af420429 A1: the scenario this block runs, announced once
         $kn = Invoke-RcCase -QuerySec 0 -ExitAfterSec 5 -Rc 0 -PrevWall $rcT0 -WalkStartWall $rcT0.AddSeconds(60) -MonoAdvanceToWalk 60 -NoWalk -PreTickSec 6 -RecordWallStepSec 70 -RecordWallStepAtSec 1
         $knTxt = $kn | ConvertTo-Json -Compress -Depth 4
         Assert-True ($kn.ok -eq 1 -and [Math]::Abs([double]$kn.recordWalls[0] - 131) -lt 0.01 -and [Math]::Abs($kn.atMonoSec - 66) -lt 0.01) "renew-gap-reverted-step-base-neighbour: heavy-slot.py recorded the renew at wall t0+131 and the agent collected it (ok) at t0+66: $knTxt"
@@ -6276,7 +6278,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     $psVariants = @('setup-stall', 'pair-stall')
     $psResults = [ordered]@{}
     foreach ($psVariant in $psVariants) {
-    if (Test-Case 'renew-gap-prestart-stall-no-false-stop') {
+    if (Test-CaseSelected 'renew-gap-prestart-stall-no-false-stop') {
+        Write-SuiteProgress "renew-gap-prestart-stall-no-false-stop-$psVariant"   # r3 adversary-af420429 A1: one line per variant, named by variant
         Reset-Case @{ request = 'active' }
         Sync-FakeStatus
         $psRealStart = ${function:Start-HeavySlotCli}
@@ -6361,7 +6364,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         $psResults[$psVariant] = $psOut
     }
     }
-    if (Test-Case 'renew-gap-prestart-stall-no-false-stop') {
+    if (Test-CaseSelected 'renew-gap-prestart-stall-no-false-stop') {
         Assert-True ($psResults.Count -eq 2) "renew-gap-prestart-stall-no-false-stop: both variants ran ($(@($psResults.Keys) -join ','))"
         $results.renewGapPrestartStallNoFalseStop = $psResults
     }
@@ -6384,7 +6387,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         [pscustomobject]@{ case = 'renew-gap-exhausted-start-pair-stale-demotes'; name = 'wall-step'; record = $true; collect1 = 96.2; wallStep = 100.0 })
     $exResults = [ordered]@{}
     foreach ($exV in $exVariants) {
-        if (-not (Test-Case $exV.case)) { continue }
+        if (-not (Test-CaseSelected $exV.case)) { continue }
+        Write-SuiteProgress "$($exV.case)-$($exV.name)"   # r3 adversary-af420429 A1: one line per variant, named by variant
         Reset-Case @{ request = 'active' }
         Sync-FakeStatus
         $exRealStart = ${function:Start-HeavySlotCli}

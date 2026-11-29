@@ -784,6 +784,18 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
         steps = re.findall(r"(?m)^SUITE-PROGRESS quiet-lease case=(\S+) elapsedMs=\d+\s*$", proc.stderr)
         self.assertEqual(steps, ["suite-start", "suite-setup-done", "group-queuedjob-setup", "notafter-queuedjob-pregate",
                                  "lease-start-post-start-cleanup-throws"], proc.stderr[-3000:])
+        # adversary-af420429 A1: a shared block (`(Test-Case 'a') -or (Test-Case 'b')`) re-announced a case that had already run and then ran
+        # a different scenario under its name, and a variant loop announced its case once per variant. Each step is now named once, by what
+        # runs: the known-limit case, then the base-neighbour scenario its shared block runs, then each variant of a variant case.
+        script = ("try { & '" + str(quiet).replace("'", "''") + "' -Only 'renew-gap-reverted-step-known-limit','renew-gap-exhausted-start-pair-stale-demotes' | Out-Null }\n"
+                  "catch { [Console]::Error.WriteLine('THREW: ' + $_.Exception.Message); exit 1 }\n"
+                  "exit 0\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        steps = re.findall(r"(?m)^SUITE-PROGRESS quiet-lease case=(\S+) elapsedMs=\d+\s*$", proc.stderr)
+        self.assertEqual(steps, ["suite-start", "suite-setup-done", "renew-gap-reverted-step-known-limit", "renew-gap-reverted-step-base-neighbour",
+                                 "renew-gap-exhausted-start-pair-stale-demotes-late-collect",
+                                 "renew-gap-exhausted-start-pair-stale-demotes-wall-step"], proc.stderr[-3000:])
 
     def test_each_sub_suite_announces_its_cases_on_stderr_only(self) -> None:
         # r3: the progress line is on stderr (the fifo parses each suite's stdout as its JSON result), written by one helper that Test-Case
@@ -798,6 +810,10 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
             self.assertIn("$selected = Test-CaseSelected $Name", selector, leaf)
             self.assertIn("if ($selected) { Write-SuiteProgress $Name }", selector, leaf)
             self.assertNotRegex(text, r"Where-Object \{ Test-Case ", f"{leaf}: a group gate announces cases it has not reached")
+            # adversary-af420429 A1: a compound condition or a loop-body gate through the announcing Test-Case names a step twice or wrongly.
+            self.assertNotRegex(text, r"\(Test-Case [^()]*\)\s*-(?:or|and)\b|-(?:or|and)\s*\(Test-Case ", f"{leaf}: a compound gate uses Test-CaseSelected")
+            self.assertNotRegex(text, r"(?m)^[ \t]*foreach \([^\n]*\)[ \t]*\{[ \t]*\n[ \t]*if \((?:-not \()?Test-Case ",
+                                f"{leaf}: a variant loop announces each variant by name, not its case once per variant")
         # adversary-f3464a28 A1: the original cases (the full-run-only region before the not-after cases) announce every section they run.
         quiet = (FIFO_TEST.parent / "test-ultra-magnus-agent-quiet-lease.ps1").read_text(encoding="utf-8")
         region = quiet[quiet.index("  if ($Only.Count -eq 0) {   # the original cases run only in a full run"):quiet.index("# ================================================================ not-after r1")]
