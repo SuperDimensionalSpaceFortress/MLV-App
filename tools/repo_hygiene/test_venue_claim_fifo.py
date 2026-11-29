@@ -1054,6 +1054,81 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertNotIn("GATE_CUTOFF", text)
         self.assertRegex(text, r"(?m)^QUIET mean=1\.0% ", text)
 
+    # ---------------------------------------------------------------- r8 (adversary-0058c874.json A1): a log write that stalls AFTER the last cutoff ask
+    # The hard cutoff was asked before the job file, before um-run and when the probe's answer came back, but nothing asked it after the PROBE / raw / percore log writes, so a stalled
+    # -GateLog append (a UNC log) carried a verdict out past -HardCutoffUtc. The stall is injected into a COPY of the script (production never sets it): Write-Gate, after it has
+    # printed a line that matches $env:WVQ_STALL_PATTERN, sleeps until $env:WVQ_STALL_UNTIL, as a blocked Add-Content would.
+    STALL_ANCHOR = "function Write-Gate([string]$Line) {\n    Write-Output $Line\n"
+    STALL_TEXT = ("    if ($env:WVQ_STALL_PATTERN -and $Line -match $env:WVQ_STALL_PATTERN) {\n"
+                  "        $ms = ([DateTimeOffset]::Parse($env:WVQ_STALL_UNTIL, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime - [DateTime]::UtcNow).TotalMilliseconds\n"
+                  "        if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) }\n"
+                  "    }\n")
+
+    def stalled_log_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(self.STALL_ANCHOR), 1, "the stall seam anchors on Write-Gate's first statement")
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        return quiet, root
+
+    def test_r8_adv_0058c874_a1_no_verdict_is_published_after_a_log_write_that_stalled_past_the_hard_cutoff(self) -> None:
+        # A1's input: an empty queue, a valid probe answered BEFORE the cutoff (asserted from the fake's call log, else this is not A1's case), then the PROBE line's log write stalls past
+        # -HardCutoffUtc. Before the fix the next statements published QUIET (waitedSec past the cutoff) and exited 0. Now every verdict exit asks the hard cutoff last:
+        # GATE_CUTOFF phase=before-verdict, exit 3, and no QUIET / COOLDOWN_UNMET / VENUE_QUIET_UNKNOWN line. The sibling verdict exits (:1715 break, :1731 UNKNOWN, :1736 verdict)
+        # and the sibling writes (the raw line :1713) are each a case; the control keeps the cutoff ahead of the same stall and still publishes.
+        cases = (
+            ("quiet-probe-line", [1, 1, 1], r"^PROBE ", 14, r"(?m)^QUIET mean=", 3),
+            ("quiet-raw-line", [1, 1, 1], r"^  raw ", 14, r"(?m)^QUIET mean=", 3),
+            ("unknown-probe-line", [1, 1], r"^PROBE ", 14, r"(?m)^VENUE_QUIET_UNKNOWN ", 3),
+            ("busy-probe-line", [50, 50, 50], r"^PROBE ", 14, r"(?m)^COOLDOWN_UNMET mean=", 3),
+            ("control-cutoff-ahead", [1, 1, 1], r"^PROBE ", 90, None, 0),
+        )
+        for name, samples, pattern, cutoff_sec, banned, want_exit in cases:
+            with self.subTest(case=name):
+                share = self.case / f"empty-share-a1-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                stall_until = cutoff + timedelta(seconds=3) if banned else datetime.now(timezone.utc) + timedelta(seconds=6)
+                quiet, root = self.stalled_log_tree(f"a1-{name}", [{"samples": samples}])
+                work = self.case / f"quiet-work-a1-{name}"
+                work.mkdir()
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     env={**os.environ, "WVQ_STALL_PATTERN": pattern, "WVQ_STALL_UNTIL": stall_until.isoformat()})
+                text, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, text)
+                starts = self.umrun_call_starts(root)
+                self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted: {text}")
+                self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"the probe started too close to the cutoff (host too slow for this case): {starts} {text}")
+                self.assertRegex(text, r"(?m)^PROBE venue-quiet-probe-", "the probe's log line was never written")
+                if banned is None:
+                    self.assertEqual(p.returncode, 0, text)
+                    self.assertRegex(text, r"(?m)^QUIET mean=1\.0% ", text)
+                    self.assertNotIn("GATE_CUTOFF", text)
+                    continue
+                self.assertNotRegex(text, banned, f"a verdict was published after a log write that stalled past the hard cutoff: {text}")
+                self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-verdict", text)
+                self.assertEqual(p.returncode, want_exit, text)
+
+    def test_r8_adv_0058c874_a1_the_hard_cutoff_is_the_last_statement_before_each_verdict_is_printed(self) -> None:
+        # the class, pinned in order (the runtime cases above cannot reach the FOREIGN_FLOOR write): outside the probe loop, the hard cutoff is asked straight after the loop (before the
+        # UNKNOWN verdict) and again after the FOREIGN_FLOOR log write, as the statement directly before the QUIET / COOLDOWN_UNMET line.
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        tail = src[src.index("\n}\n# UNKNOWN is not a measured busy venue"):]
+        ask = "Stop-AtHardCutoffBeforeVerdict"
+        self.assertEqual(tail.count(ask), 2, tail)
+        self.assertLess(tail.index(ask), tail.index("VENUE_QUIET_UNKNOWN mean=UNKNOWN"))
+        self.assertLess(tail.index("FOREIGN_FLOOR owners="), tail.rindex(ask))
+        self.assertTrue(tail[tail.rindex(ask):].lstrip().startswith(ask + "\nWrite-Gate \"$verdict mean="), tail[tail.rindex(ask):][:200])
+        self.assertIn("function Stop-AtHardCutoffBeforeVerdict", src)
+
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
         # ToLocalTime), so no deadline, gate end, retry check or recheck can compare local DateTimes again

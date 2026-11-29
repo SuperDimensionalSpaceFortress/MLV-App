@@ -356,6 +356,16 @@ if ($null -ne $hardCutoff) {
     if ($hardCutoff -lt $gateEnd) { $gateEnd = $hardCutoff }
 }
 function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { return $true }; $null -ne $waitCutoff -and ($null -ne $last -or $script:GateWaited) -and (Get-WaitNowUtc) -ge $waitCutoff }
+# r8 (adversary-0058c874.json A1): the asks above all sit BEFORE the probe's answer is logged, and the PROBE / raw / percore / FOREIGN_FLOOR log writes can stall (a UNC -GateLog), so a verdict
+# was printed and exited past -HardCutoffUtc/-HardCutoffTs. This is the hard-cutoff half of Test-WaitCutoffRefusesProbe (the soft -WaitUntil* cutoff never refuses a reading already taken: the
+# first probe is the caller's own dispatch), asked as the last statement before any verdict line is printed: past it nothing is published, GATE_CUTOFF, exit 3 (the GATE_BUSY code every
+# caller reads as "no probe verdict"). The reading's raw line and PROBE line stay in the log as evidence.
+function Stop-AtHardCutoffBeforeVerdict {
+    if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) {
+        Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-verdict: the caller's -HardCutoffUtc/-HardCutoffTs passed before the verdict was printed, no verdict published"
+        exit 3
+    }
+}
 
 # Both directory counts, retried on a read error. Results go to $script:GateQueued / $script:GateRunning ($null = still unreadable after the last attempt):
 # like GateState they are not the function's output, because its GATE_READ_RETRY lines are written to the pipeline.
@@ -1727,12 +1737,14 @@ while ($true) {
     Start-Sleep -Seconds $RecheckSec
 }
 # UNKNOWN is not a measured busy venue: it gets its own typed verdict and exit code (6), so a caller can never read it as COOLDOWN_UNMET (exit 0, proceed).
+Stop-AtHardCutoffBeforeVerdict   # r8 (adversary-0058c874.json A1): after the PROBE / raw / percore log writes, before any verdict line (UNKNOWN, QUIET, COOLDOWN_UNMET)
 if ($last.decision.state -ceq 'UNKNOWN') {
     Write-Gate "VENUE_QUIET_UNKNOWN mean=UNKNOWN threshold=$ThresholdPercent% waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) reason=$($last.whyKind)$(if ($last.why) { " note=$($last.why)" })"
     exit 6
 }
 if ($null -ne $foreignFloor) { Write-Gate "FOREIGN_FLOOR owners=$($foreignFloor.owners -join ',') floorMean=$(Format-Mean $foreignFloor.floorMean) waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) probes=$($foreignFloor.probes)" }
 $verdict = $(if ($last.decision.state -ceq 'QUIET') { 'QUIET' } else { 'COOLDOWN_UNMET' })
+Stop-AtHardCutoffBeforeVerdict
 Write-Gate "$verdict mean=$(Format-Mean $last.decision.mean) threshold=$ThresholdPercent% waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds)"
 $topIdMap = $(if ($null -ne $last.probe) { Get-IdentityRowMap $last.probe } else { $null })
 if ($null -ne $last.probe) { foreach ($p in @($last.probe.top)) { Write-Gate (("  top {0} pid={1} cpuSeconds={2}" -f $p.name, $p.pid, $p.cpuSeconds) + $(if ($null -ne $topIdMap -and $null -ne $p.pid -and $topIdMap.ContainsKey("$($p.pid)")) { Get-IdentSuffix $topIdMap["$($p.pid)"] $true } else { '' })) } }

@@ -1789,6 +1789,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             tags.append(tag)
         self.assertEqual(sorted(tags), sorted([
             "GATE_CUTOFF:before-write", "GATE_CUTOFF:before-submit", "GATE_CUTOFF:after-probe",
+            "GATE_CUTOFF:before-verdict",   # r8 (adversary-0058c874.json A1): Stop-AtHardCutoffBeforeVerdict, one report spelling shared by both verdict asks
             "VENUE_QUIET_UNKNOWN", "FOREIGN_FLOOR", "$verdict",
         ]), mono)
         # every other waitedSec report (GATE_BUSY) subtracts $t0 from $now, which is itself Get-WaitNowUtc (asserted above): no third spelling
