@@ -46,7 +46,7 @@ def _admit(enq: datetime, at: datetime, suffix: str, klass: str, label: str = SH
 
 
 def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: dict = None, receipts: bool = True,
-         receipt_text: dict = None) -> tuple:
+         receipt_text: dict = None, strict: bool = False) -> tuple:
     path = ledger or tmp_path / "ledger.jsonl"
     if ledger is None:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -62,8 +62,13 @@ def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: 
                 body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
                 text = (receipt_text or {}).get(t)  # r12: a test may replace a receipt's text (wrong ticket, no ticket, array root)
                 (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body) if text is None else text, encoding="utf-8")
-    done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
-                           "-LedgerPath", str(path), "-TicketId", ticket], capture_output=True, text=True, timeout=120, check=False)
+    if strict:  # r19 (pass 22 A1): a caller that ran Set-StrictMode -Version Latest before the call; the script inherits it
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                f"Set-StrictMode -Version Latest; & '{SCRIPT}' -LedgerPath '{path}' -TicketId '{ticket}'; exit $LASTEXITCODE"]
+    else:
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
+                "-LedgerPath", str(path), "-TicketId", ticket]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=120, check=False)
     found = [ln for ln in done.stdout.splitlines() if ln.startswith("HEAVY_SLOT_ORDER_PROOF ")]
     assert len(found) == 1, done.stdout + done.stderr
     fields = dict(re.findall(r"(\w+)=(\S+)", found[0]))
@@ -111,6 +116,42 @@ def test_tickets_that_do_not_prove_an_order_stay_order_unobserved(tmp_path, name
     _, other = _admit(T0 + timedelta(minutes=enq_min), T0 + timedelta(minutes=admit_min), "200", klass)
     lines = [stage_line, other] if admit_min > 1 else [other, stage_line]  # physical order = admit order
     assert _run(tmp_path, lines, stage)[:2] == ("ORDER_UNOBSERVED", 3), name
+
+
+def _strict_ledgers() -> dict:
+    # Each ledger is judged twice (default mode, and under an inherited Set-StrictMode -Version Latest); the two must give one verdict.
+    stage, stage_line = _stage(0, 1)
+    _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
+    no_at = json.loads(older_line)
+    del no_at["at"]  # a young shared admit with no `at`: unusable-stamp, never a bare property error
+    no_timing = json.loads(older_line)
+    del no_timing["waitedMs"], no_timing["settleMs"]  # absent fields: the loose bounds
+    float_timing = json.loads(older_line)
+    float_timing["waitedMs"] = 904000.5  # a fraction and an exponent: the other branches of the literal reader
+    float_timing["settleMs"] = 1e0
+    return {
+        "ahead-integer-timings": [stage_line, older_line],
+        "orders-unobserved": [stage_line],
+        "rival-without-at": [stage_line, json.dumps(no_at, separators=(",", ":"))],
+        "rival-without-timing-fields": [stage_line, json.dumps(no_timing, separators=(",", ":"))],
+        "rival-with-fraction-and-exponent": [stage_line, json.dumps(float_timing, separators=(",", ":"))],
+    }, stage
+
+
+@needs_pwsh
+def test_r19_integer_timings_give_the_same_verdict_under_inherited_strict_mode(tmp_path) -> None:
+    # pass 22 A1: `$Matches[3].Length` threw under Set-StrictMode -Version Latest when a timing literal had no fraction (the ordinary integer
+    # case), so ahead/0 printed as unknown/4 for a caller that had set strict mode.
+    ledgers, stage = _strict_ledgers()
+    got_strict, got_plain = {}, {}
+    for name, lines in ledgers.items():
+        for store, strict in ((got_plain, False), (got_strict, True)):
+            sub = tmp_path / f"{name}-{'strict' if strict else 'plain'}"
+            sub.mkdir()
+            verdict, code, fields = _run(sub, lines, stage, strict=strict)
+            store[name] = (verdict, code, fields["reason"])
+    assert got_plain["ahead-integer-timings"][:2] == ("ahead", 0)
+    assert got_strict == got_plain
 
 
 @needs_pwsh

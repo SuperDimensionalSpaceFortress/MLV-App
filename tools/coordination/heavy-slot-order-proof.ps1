@@ -55,6 +55,8 @@
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$LedgerPath, [Parameter(Mandatory)][string]$TicketId)
+# r19 (pass 22 A1): the verdict is the same under an inherited Set-StrictMode -Version Latest as without it. Every read of a value that can be absent (a regex
+# group, a ledger property) goes through [string] or PSObject.Properties[...], never a bare .Length or .name on a possibly-null value.
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
 function ConvertTo-OneLine([string]$Value) {
@@ -111,7 +113,7 @@ function Get-NumExact([string]$Line, [string]$Name) {
     } catch { return $bad }
     if (-not $present) { return $absent }
     if ($null -eq $raw -or $raw -cnotmatch '^(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$') { return $bad }
-    $neg = ($Matches[1] -ceq '-'); $digits = ($Matches[2] + $Matches[3]).TrimStart('0'); $fracLen = $Matches[3].Length
+    $neg = ($Matches[1] -ceq '-'); $digits = ($Matches[2] + $Matches[3]).TrimStart('0'); $fracLen = ([string]$Matches[3]).Length   # r19 (pass 22 A1): group 3 is absent for an integer literal; $null.Length throws under an inherited Set-StrictMode -Version Latest
     if ($digits.Length -eq 0) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }   # -0, -0.0 and 0.0e5 are exactly zero
     if ($neg) { return $bad }
     $e = [System.Numerics.BigInteger]::Zero
@@ -199,7 +201,8 @@ $admits = foreach ($line in ($text -split "`n")) {
     $key = [string]$r.ticket
     $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
     $enq = Get-Enq ([string]$r.ticket)
-    $at = $r.at
+    # r19 (pass 22 A1 sweep): `$r.at` on a line with no `at` property throws under an inherited Set-StrictMode -Version Latest; read it through PSObject.Properties.
+    $atp = $r.PSObject.Properties['at']; $at = $null; if ($atp) { $at = $atp.Value }
     # r13 pass 15 A3: ConvertFrom-Json gives Kind Utc for `...Z` and Local for `+hh:mm` (both name an instant) but Unspecified for a stamp with no zone, which
     # ToUniversalTime() would read in the HOST's zone. heavy-slot always writes `Z`, so any other shape (no zone, an array, a string the converter left alone)
     # is an unusable stamp: the host's zone must never decide an order.
