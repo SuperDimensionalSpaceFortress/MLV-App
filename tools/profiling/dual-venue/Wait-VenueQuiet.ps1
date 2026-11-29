@@ -362,11 +362,12 @@ function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitN
 # caller reads as "no probe verdict"). The reading's raw line and PROBE line stay in the log as evidence.
 # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): the asks above end BEFORE um-run is entered, and um-run's own synchronous waits (run -TimeoutSec 120, queue
 # -MaxQueueWaitSec 300, claimed grace -MaxClaimedWaitSec 120, heavy-slot admission -MaxAdmissionWaitSec) were not bounded by the hard cutoff: a probe submitted just before it held the
-# caller ~25 s past it (an unclaimed job ~300 s). With a hard cutoff the four waits are cut so that their SUM, plus $UmRunSlackSec for um-run's polls, the result read and the process
-# start, fits in the whole seconds left; none is ever raised above its default. Under $UmRunProbeMinSec of run budget (the 3-sample probe job and a poll) plus one queue second and
-# the slack, nothing is submitted ($null: the caller ends as at the before-submit ask). Without a hard cutoff the defaults pass unchanged.
-$UmRunSlackSec = 5
-$UmRunProbeMinSec = 20
+# caller ~25 s past it (an unclaimed job ~300 s). With a hard cutoff the four waits are cut so that their SUM, plus $UmRunSlackSec for um-run's last poll (-PollSeconds 3), its result
+# read (0.4 s) and the call itself, fits in the whole seconds left; none is ever raised above its default. Under $UmRunProbeMinSec of run budget plus one queue second and the slack,
+# nothing is submitted ($null: GATE_CUTOFF phase=um-run-waits, as the before-submit ask ends). A run budget cut below what the probe job takes ends it unanswered on the agent, which
+# this script reads as VENUE_QUIET_UNKNOWN (not measured), never as a reading. Without a hard cutoff the defaults pass unchanged.
+$UmRunSlackSec = 4
+$UmRunProbeMinSec = 5
 function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
     $w = [ordered]@{ TimeoutSec = 120; MaxQueueWaitSec = 300; MaxClaimedWaitSec = 120; MaxAdmissionWaitSec = $AdmissionSec }
     if ($null -eq $LeftSec) { return $w }
@@ -1707,7 +1708,7 @@ while ($true) {
     }
     # r9 (adversary-c270ccf0.json A1): um-run's own waits are cut to the time left before the hard cutoff, read here, the last clock read before um-run (Get-UmRunProbeWaits)
     $umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds } else { $null }) $MaxAdmissionWaitSec
-    if ($null -eq $umWaits) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-submit job=$jobId (written, not submitted): under $($UmRunProbeMinSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    if ($null -eq $umWaits) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId (written, not submitted): under $($UmRunProbeMinSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     try {
         $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec $umWaits.TimeoutSec -MaxQueueWaitSec $umWaits.MaxQueueWaitSec -MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }

@@ -895,7 +895,8 @@ exit $LASTEXITCODE
         self.assertIn("$umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds }", loop, "the time left is read after the last ask, right before um-run")
         self.assertIn("if ($null -eq $umWaits) { Write-Gate \"GATE_CUTOFF quiet-probe $Venue", loop, "too little left submits nothing")
         rng = random.Random(20261129)
-        lefts = [Fraction(-5), Fraction(0), Fraction(999, 1000), Fraction(5), Fraction(25), Fraction(259, 10), Fraction(26), Fraction(53, 2), Fraction(27), Fraction(40),
+        lefts = [Fraction(-5), Fraction(0), Fraction(999, 1000), Fraction(5), Fraction(9), Fraction(99, 10), Fraction(10), Fraction(21, 2), Fraction(11), Fraction(14),
+                 Fraction(25), Fraction(259, 10), Fraction(26), Fraction(53, 2), Fraction(27), Fraction(40),
                  Fraction(245), Fraction(250), Fraction(545), Fraction(546), Fraction(7745), Fraction(10 ** 6)]
         lefts += [Fraction(rng.randrange(-2000, 1_000_000), 1000) for _ in range(40)] + [Fraction(rng.randrange(0, 9000)) for _ in range(20)]
         cases = [(left, adm) for adm in (7200, 60, 1) for left in lefts]
