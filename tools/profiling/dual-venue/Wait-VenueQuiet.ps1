@@ -360,6 +360,27 @@ function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitN
 # was printed and exited past -HardCutoffUtc/-HardCutoffTs. This is the hard-cutoff half of Test-WaitCutoffRefusesProbe (the soft -WaitUntil* cutoff never refuses a reading already taken: the
 # first probe is the caller's own dispatch), asked as the last statement before any verdict line is printed: past it nothing is published, GATE_CUTOFF, exit 3 (the GATE_BUSY code every
 # caller reads as "no probe verdict"). The reading's raw line and PROBE line stay in the log as evidence.
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): the asks above end BEFORE um-run is entered, and um-run's own synchronous waits (run -TimeoutSec 120, queue
+# -MaxQueueWaitSec 300, claimed grace -MaxClaimedWaitSec 120, heavy-slot admission -MaxAdmissionWaitSec) were not bounded by the hard cutoff: a probe submitted just before it held the
+# caller ~25 s past it (an unclaimed job ~300 s). With a hard cutoff the four waits are cut so that their SUM, plus $UmRunSlackSec for um-run's polls, the result read and the process
+# start, fits in the whole seconds left; none is ever raised above its default. Under $UmRunProbeMinSec of run budget (the 3-sample probe job and a poll) plus one queue second and
+# the slack, nothing is submitted ($null: the caller ends as at the before-submit ask). Without a hard cutoff the defaults pass unchanged.
+$UmRunSlackSec = 5
+$UmRunProbeMinSec = 20
+function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
+    $w = [ordered]@{ TimeoutSec = 120; MaxQueueWaitSec = 300; MaxClaimedWaitSec = 120; MaxAdmissionWaitSec = $AdmissionSec }
+    if ($null -eq $LeftSec) { return $w }
+    $b = [long][Math]::Floor([Math]::Max(-1.0, [Math]::Min(31536000.0, [double]$LeftSec))) - $UmRunSlackSec
+    if ($b -lt $UmRunProbeMinSec + 1) { return $null }
+    # the run budget first (half the room, at least the probe's minimum, never past 120), then the queue, the claimed grace and the admission wait from what is left (each at least 0)
+    $half = [long][Math]::Floor($b / 2.0)
+    $w.TimeoutSec = [int][Math]::Min(120L, [Math]::Max([long]$UmRunProbeMinSec, $half))
+    $rest = $b - $w.TimeoutSec
+    $w.MaxQueueWaitSec = [int][Math]::Min(300L, $rest); $rest -= $w.MaxQueueWaitSec
+    $w.MaxClaimedWaitSec = [int][Math]::Min(120L, $rest); $rest -= $w.MaxClaimedWaitSec
+    $w.MaxAdmissionWaitSec = [int][Math]::Min([long]$AdmissionSec, $rest)
+    $w
+}
 function Stop-AtHardCutoffBeforeVerdict {
     if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) {
         Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-verdict: the caller's -HardCutoffUtc/-HardCutoffTs passed before the verdict was printed, no verdict published"
@@ -1684,8 +1705,11 @@ while ($true) {
         $naUtc = [DateTime]::UtcNow; $naTs = [Diagnostics.Stopwatch]::GetTimestamp()
         $umNotAfter['NotAfterUtc'] = (Get-HardCutoffNotAfterUtc $hardWallUtc $HardCutoffTs $naUtc $naTs ([double][Diagnostics.Stopwatch]::Frequency)).ToString('o')
     }
+    # r9 (adversary-c270ccf0.json A1): um-run's own waits are cut to the time left before the hard cutoff, read here, the last clock read before um-run (Get-UmRunProbeWaits)
+    $umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds } else { $null }) $MaxAdmissionWaitSec
+    if ($null -eq $umWaits) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-submit job=$jobId (written, not submitted): under $($UmRunProbeMinSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     try {
-        $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec 120 -MaxQueueWaitSec 300 -MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec @umNotAfter 6>$null)
+        $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec $umWaits.TimeoutSec -MaxQueueWaitSec $umWaits.MaxQueueWaitSec -MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
         $line = @(([string]$r.stdout) -split "`r?`n" | Where-Object { $_ -like 'VENUE_QUIET=*' }) | Select-Object -Last 1
         if ($line) {

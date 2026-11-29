@@ -359,9 +359,11 @@ class ThermalGateModuleTests(unittest.TestCase):
                      "$startTs = [Diagnostics.Stopwatch]::GetTimestamp()",
                      # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6/r7 (adversary-bc0614c0.json A1, adversary-8e715b8d.json A2): the run deadline as the child's hard cutoff, on the wall clock and on the
                      # counter (in memory), and the deadline's own re-read as the last statement before the start (a clock read, no file or share)
-                     "if ($null -ne $ThermalState) {", "$qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
+                     # r9 (hosted CI): $hasDeadline (a thermal probe with the batch's deadline), and the counter instant raised to 1 by a comparison (in memory)
+                     "if ($hasDeadline) {", "$qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
+                     "$hcEndTs = $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency); if ($hcEndTs -lt 1L) { $hcEndTs = 1L }",
                      "$qArgs += @('-HardCutoffTs', ", "}",
-                     "if ($null -ne $ThermalState -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
+                     "if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
         while after and after[0].lstrip().startswith(in_memory):
             after.pop(0)
         self.assertTrue(after and after[0].lstrip().startswith("$captured = @(& $pwshExe @qArgs *>&1"), after[:1])

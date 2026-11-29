@@ -1944,14 +1944,21 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # share): an expired wait dispatches nothing and the caller skips on the reading it already has
     # r6 (adversary r5 A1): the quiet-wait allowance is made HERE too, from the same clock reading, after every check that can stall: min(-ProbeMaxWaitSec, the lease room left
     # (Get-ProbeLaunchVerdict), the cap left). Fixed at the loop top, a stall in between dispatched a wait that outlived the cap.
+    # r9 (hosted CI, idle_end_r8_adv_a1): the -DeadlineUtc bounds below (the whole-seconds cut, the hard cutoff, the last re-read) apply when the batch has a deadline, which the
+    # script always sets (:387, the 6 h default). A probe called without one (its unit harness) is bounded by the cap alone, as before the deadline cut: a missing $deadline
+    # was read as 63e9 s in the past (a $null minus a DateTime), so every thermal re-probe was refused as expired and none placed its wait end. Only $null is "no deadline": any
+    # other value (a DateTime, a start cap's instant) keeps every bound, so a deadline of an unexpected type is never skipped.
+    $hasDeadline = ($null -ne $ThermalState) -and ($null -ne $deadline); $dlLeftSec = [long]::MaxValue
     if ($null -ne $ThermalState) {
         $el = Get-ThermalElapsedSec $ThermalState -Ceiling
         $wait = [int][Math]::Max(0, [Math]::Min($wait, $ThermalWaitCapSec - $el))
         # adversary-ad551b0e.json A1: nor past -DeadlineUtc. The poll / busy sleeps are cut to the WHOLE seconds left before it, so a re-probe can start with under a second left (a 0 s sleep)
         # and its guards, its queue wait and its job then run past the deadline with the lease held. The wait is cut to the whole seconds left, read now, and less than one whole second
         # left admits no re-probe at all (the same typed skip the cap makes; the loop top then ends the batch DEADLINE).
-        $dlLeftSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
-        $wait = [int][Math]::Max(0L, [Math]::Min([long]$wait, $dlLeftSec))
+        if ($hasDeadline) {
+            $dlLeftSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+            $wait = [int][Math]::Max(0L, [Math]::Min([long]$wait, $dlLeftSec))
+        }
     }
     $qArgs[$qArgs.IndexOf('-MaxWaitSec') + 1] = [string]$wait
     if ($null -ne $ThermalState -and ($dlLeftSec -lt 1 -or -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow)) {
@@ -1974,13 +1981,16 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # instant goes to the child as -HardCutoffUtc, which has no first-probe exemption. Under a whole second left nothing starts: the typed skip, on the reading already taken.
     # r7 (adversary-8e715b8d.json A2): and the same instant on the MONOTONIC counter the child shares (-HardCutoffTs), so a wall clock stepped back during the child's startup cannot un-expire
     # it. The counter is read BEFORE the wall clock, so a pause between the two only makes the instant earlier.
-    if ($null -ne $ThermalState) {
+    # r9 (hosted CI, preflight_r10 lint): the counter instant is built without a [Math]::Max on an integer first operand: the clamped seconds left are a double, the ticks a long, and
+    # an instant below 1 is raised to 1 by a plain comparison (the child reads 0 or less as "no counter cutoff").
+    if ($hasDeadline) {
         $qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))
         $hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec = ($deadline - [DateTime]::UtcNow).TotalSeconds
-        $qArgs += @('-HardCutoffTs', [string][Math]::Max(1L, $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency)))
+        $hcEndTs = $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency); if ($hcEndTs -lt 1L) { $hcEndTs = 1L }
+        $qArgs += @('-HardCutoffTs', [string]$hcEndTs)
     }
     $startTs = [Diagnostics.Stopwatch]::GetTimestamp()   # r4 pass 2 (adversary A1): the probe's dispatch, the latest instant provably before its agent jobs (the idle anchor)
-    if ($null -ne $ThermalState -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
+    if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)

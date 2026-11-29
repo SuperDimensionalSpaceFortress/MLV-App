@@ -578,18 +578,22 @@ $declared = @(Get-ParamNames (Get-Ast $UmRun) '*')
         self.assertEqual(r["missing"], ["-NoSuchProbeParameter"])
 
     def test_r3_the_probe_forwards_its_admission_bound_to_um_run(self) -> None:
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): the bound reaches um-run through Get-UmRunProbeWaits, which passes it unchanged without a hard cutoff and
+        # cuts it (never raises it) with one; the forward is the call's $umWaits.MaxAdmissionWaitSec built from the probe's own $MaxAdmissionWaitSec
         r = self.ast_json(self.UMRUN_CALL_PS, str(QUIET), str(UM_RUN))
-        self.assertIn("MaxAdmissionWaitSec=$MaxAdmissionWaitSec", r["pairs"], "the um-run call must pass the probe's own -MaxAdmissionWaitSec through (um-run's default is 7200 s)")
+        self.assertIn("MaxAdmissionWaitSec=$umWaits.MaxAdmissionWaitSec", r["pairs"], "the um-run call must pass the probe's own -MaxAdmissionWaitSec through (um-run's default is 7200 s)")
+        self.assertRegex(QUIET.read_text(encoding="utf-8"), r"\$umWaits = Get-UmRunProbeWaits .*\) \$MaxAdmissionWaitSec\n", "the waits are built from the probe's own -MaxAdmissionWaitSec")
         self.assertIn("MaxAdmissionWaitSec", r["declared"])
         self.assertEqual(r["missing"], [], "the um-run call passes a parameter um-run.ps1 does not declare")
 
     def test_r3_mutation_a_probe_that_does_not_forward_the_bound_is_caught(self) -> None:
         # r7: the call also carries @umNotAfter (the hard cutoff as the job's -NotAfterUtc; adversary-8e715b8d.json A1), after the forwarded bound
-        call = "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec @umNotAfter 6>$null)"
-        for new in ("-MaxClaimedWaitSec 120 @umNotAfter 6>$null)", "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec 7200 @umNotAfter 6>$null)"):
+        # r9 (adversary-c270ccf0.json A1): the forwarded bound is the cut one, $umWaits.MaxAdmissionWaitSec
+        call = "-MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)"
+        for new in ("-MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec @umNotAfter 6>$null)", "-MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec 7200 @umNotAfter 6>$null)"):
             mut = self.mutant_copy(QUIET, call, new)
             r = self.ast_json(self.UMRUN_CALL_PS, str(mut), str(UM_RUN))
-            self.assertNotIn("MaxAdmissionWaitSec=$MaxAdmissionWaitSec", r["pairs"], f"mutant {new!r} must not look like a forward")
+            self.assertNotIn("MaxAdmissionWaitSec=$umWaits.MaxAdmissionWaitSec", r["pairs"], f"mutant {new!r} must not look like a forward")
 
     def run_real_probe(self, *extra: str) -> subprocess.CompletedProcess:
         """The REAL Wait-VenueQuiet.ps1, Live set, against a share that does not exist: it stops at GATE_UNREADABLE (exit 4) before any probe job is written or
@@ -873,6 +877,60 @@ exit $LASTEXITCODE
         self.assertIn("'-HardCutoffTs'", fn)
         self.assertLess(fn.index("'-HardCutoffUtc'"), fn.index("'-HardCutoffTs'"))
         self.assertLess(fn.index("'-HardCutoffTs'"), fn.index("$captured = @(& $pwshExe @qArgs"))
+
+    def test_adversary_c270ccf0_a1_um_runs_own_waits_end_by_the_hard_cutoff_checked_against_an_exact_oracle(self) -> None:
+        # adversary-c270ccf0.json A1: the hard cutoff was asked only BEFORE um-run and after it returned; um-run's own synchronous waits (-TimeoutSec 120, -MaxQueueWaitSec 300,
+        # -MaxClaimedWaitSec 120, the admission wait) were fixed, so a probe submitted with 5 s left held the caller ~25 s past the cutoff (an unclaimed job ~300 s). The call now passes
+        # Get-UmRunProbeWaits' four waits, built from the time left read right before it. Property: for generated time-left values (an exact oracle, integer floor of a Fraction), either
+        # nothing is submitted (too little left for the probe's minimum run, one queue second and the slack) or the four waits plus the slack fit in the whole seconds left, none above its
+        # default; with no hard cutoff, or with room for every default, the defaults pass unchanged.
+        import random
+        from fractions import Fraction
+        quiet = QUIET.read_text(encoding="utf-8")
+        call = quiet[quiet.index("$out = @(& $umRun "):]
+        call = call[:call.index("\n")]
+        for p in ("TimeoutSec", "MaxQueueWaitSec", "MaxClaimedWaitSec", "MaxAdmissionWaitSec"):
+            self.assertIn(f"-{p} $umWaits.{p} ", call, "each of um-run's waits is the cut one")
+        loop = quiet[quiet.rindex("if (Test-WaitCutoffRefusesProbe) {", 0, quiet.index("$out = @(& $umRun ")):quiet.index("$out = @(& $umRun ")]
+        self.assertIn("$umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds }", loop, "the time left is read after the last ask, right before um-run")
+        self.assertIn("if ($null -eq $umWaits) { Write-Gate \"GATE_CUTOFF quiet-probe $Venue", loop, "too little left submits nothing")
+        rng = random.Random(20261129)
+        lefts = [Fraction(-5), Fraction(0), Fraction(999, 1000), Fraction(5), Fraction(25), Fraction(259, 10), Fraction(26), Fraction(53, 2), Fraction(27), Fraction(40),
+                 Fraction(245), Fraction(250), Fraction(545), Fraction(546), Fraction(7745), Fraction(10 ** 6)]
+        lefts += [Fraction(rng.randrange(-2000, 1_000_000), 1000) for _ in range(40)] + [Fraction(rng.randrange(0, 9000)) for _ in range(20)]
+        cases = [(left, adm) for adm in (7200, 60, 1) for left in lefts]
+        ps_cases = ", ".join(f"@({float(left)!r}, {adm})" for left, adm in cases)
+        script = (
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
+            "$rows = @(foreach ($c in @(" + ps_cases + ")) { $w = Get-UmRunProbeWaits ([double]$c[0]) ([int]$c[1]); if ($null -eq $w) { $null } else { [pscustomobject]$w } })\n"
+            "$none = Get-UmRunProbeWaits $null 7200\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slack = $UmRunSlackSec; min = $UmRunProbeMinSec; rows = $rows; none = [pscustomobject]$none })\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        defaults = lambda adm: {"TimeoutSec": 120, "MaxQueueWaitSec": 300, "MaxClaimedWaitSec": 120, "MaxAdmissionWaitSec": adm}  # noqa: E731
+        self.assertEqual(got["none"], defaults(7200), "no hard cutoff: the defaults, unchanged")
+        slack, minimum = got["slack"], got["min"]
+        self.assertGreaterEqual(slack, 1)
+        self.assertEqual(len(got["rows"]), len(cases))
+        for (left, adm), w in zip(cases, got["rows"]):
+            whole = left.numerator // left.denominator   # the exact whole seconds left
+            with self.subTest(left=str(left), adm=adm):
+                if w is None:
+                    self.assertLess(whole - slack, minimum + 1, f"refused with room for the probe: {whole} s left")
+                    continue
+                self.assertGreaterEqual(whole - slack, minimum + 1, f"submitted with too little left: {whole} s, {w}")
+                self.assertLessEqual(sum(w.values()) + slack, whole, f"um-run's waits outlive the hard cutoff: {whole} s left, {w}")
+                for k, d in defaults(adm).items():
+                    self.assertLessEqual(w[k], d, f"{k} raised above its default: {w}")
+                    self.assertGreaterEqual(w[k], 0, w)
+                self.assertGreaterEqual(w["TimeoutSec"], minimum, w)
+                self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
+                if whole >= slack + 120 + 300 + 120 + adm:
+                    self.assertEqual(w, defaults(adm), "room for every default: unchanged")
 
     def test_adversary_30a7d87c_a1_the_jobs_not_after_is_a_real_wall_instant_checked_against_an_exact_oracle(self) -> None:
         # adversary-30a7d87c.json A1: the job's notAfterUtc was $hardCutoff, an instant in the child's synthetic frame ($t0 plus the time since $t0Ts). A pause between the $t0Ts and $t0 reads
