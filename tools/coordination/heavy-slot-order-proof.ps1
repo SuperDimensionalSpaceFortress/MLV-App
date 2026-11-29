@@ -36,7 +36,7 @@
                    stage's id stamp), or there is none. Never a success.
   unknown          exit 4: ledger missing or unreadable or holding unusable numbers, a non-empty ledger line that is not one JSON object (the
                    reason names the line; only a ROOT `event` of `admit` is an admission, r12), no admit line for the ticket, a duplicate admit
-                   line (for the stage or for any competitor, at any spacing), a receipt that is not ONE object naming the ticket it is the
+                   line (for the stage or for any competitor, at any spacing), a young admit line whose `at` is unusable (unusable-stamp), a receipt that is not ONE object naming the ticket it is the
                    receipt for (receipt-not-one-object / receipt-ticket-missing / receipt-ticket-mismatch), an
                    admit class other than exclusive-short, an unordered competitor, contradictory timing on a line, a competitor whose `at`
                    stamp disagrees with its physical order against the stage's (a clock stepped back: contradictory-chronology), a domain
@@ -53,7 +53,7 @@ param([Parameter(Mandatory)][string]$LedgerPath, [Parameter(Mandatory)][string]$
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
 function Out-Proof([string]$Verdict, [int]$Code, [string]$Why, [int]$Older = 0) {
-    [Console]::Out.WriteLine(('HEAVY_SLOT_ORDER_PROOF verdict={0} ticket={1} older_shared_queued={2} reason={3}' -f $Verdict, $TicketId, $Older, $Why))
+    [Console]::Out.WriteLine(('HEAVY_SLOT_ORDER_PROOF verdict={0} ticket={1} older_shared_queued={2} reason={3}' -f $Verdict, ($TicketId -replace '\s', '_'), $Older, $Why))   # one result line even for a ticket argument holding a line feed (pass 14 A2)
     exit $Code
 }
 function Get-Enq([string]$Id) {
@@ -101,6 +101,7 @@ function Get-Domain([string]$Ticket) {
 }
 try {
 $idx = 0
+$unstamped = New-Object System.Collections.Generic.List[object]
 $admitCount = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)   # ticket -> root admit events naming it, counted BEFORE any field validity filter (r12 B2)
 $admits = foreach ($line in ($text -split "`n")) {
     $idx++
@@ -116,7 +117,10 @@ $admits = foreach ($line in ($text -split "`n")) {
     $enq = Get-Enq ([string]$r.ticket)
     $at = $r.at
     if ($at -is [DateTime]) { $at = $at.ToUniversalTime() } else { $p = [DateTime]::MinValue; if ([DateTime]::TryParse([string]$at, $inv, 'AssumeUniversal,AdjustToUniversal', [ref]$p)) { $at = $p } else { $at = $null } }
-    if (-not ($enq -and $at)) { continue }
+    # An id that is no heavy-slot id has no age to judge (skipped, as before). A usable id with an unusable `at` is a ticket that may have competed:
+    # remember it, and a young one makes the verdict unknown below instead of vanishing from the competitor set (r12, pass 14 A1).
+    if (-not $enq) { continue }
+    if (-not $at) { $unstamped.Add([pscustomobject]@{ Ticket = [string]$r.ticket; Enq = $enq; Idx = $idx }); continue }
     # Bounds from the line's own fields (see .DESCRIPTION). Without both waitedMs and settleMs the upper bounds are the admit stamp itself.
     $w = Get-Num $r 'waitedMs'; $s = Get-Num $r 'settleMs'
     $acqHi = $at; $acqLo = $enq; $enqHi = $at; $enqLo = $enq
@@ -139,6 +143,7 @@ if ($stage.Class -cne 'exclusive-short') { Out-Proof 'unknown' 4 ('admit-class-i
 if (($stageLines.Count -gt 1) -or ($admitCount[$TicketId] -gt 1)) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-ticket' }   # r12 B2: counted from every root admit, valid fields or not
 if (($stage.Enq - $stage.At) -gt $clockTolerance) { Out-Proof 'unknown' 4 'stage-admitted-before-its-own-id' }
 $young = [TimeSpan]::FromMinutes(60)
+foreach ($u in $unstamped) { if (($stage.At - $u.Enq) -lt $young) { Out-Proof 'unknown' 4 ('admit-line-{0}-unusable-stamp' -f $u.Idx) } }
 if ($stage.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' }
 $rivals = @($admits | Where-Object { $_.Class -ceq 'shared' -and $_.Ticket -cne $stage.Ticket -and ($stage.At - $_.Enq) -lt $young })
 # r12 B2: a competitor admitted twice (at any spacing, with any fields) cannot be a witness; an earlier occurrence that is ignored must not leave a second to supply it.

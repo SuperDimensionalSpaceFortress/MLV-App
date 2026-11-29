@@ -455,6 +455,33 @@ def test_r12_inv2_sibling_a_duplicated_rival_with_an_unusable_second_stamp_still
     assert (verdict, code) == ("unknown", 4)
 
 
+# ---- r12 pass 14 A1/A2 (adversary a4914752): an admission skipped as unusable must not leave the verdict to the others ----
+
+@needs_pwsh
+@pytest.mark.parametrize("middle_at", ["null", '"not-a-time"', None])
+def test_r12_pass14_a1_a_young_root_admit_with_an_unusable_stamp_makes_the_verdict_unknown(tmp_path, middle_at) -> None:
+    # The pass 14 A1 input (at:null); the siblings are an unparseable `at` and a missing `at`.
+    ticket = "20261128T115500000Z-300-aabbcc"
+    body = '"event":"admit","ticket":"%s","class":"shared","waitedMs":60000,"settleMs":0' % ticket
+    middle = "{" + ('"at":%s,' % middle_at if middle_at is not None else "") + body + "}"
+    verdict, code, fields = _run(tmp_path, [R12_S, middle, R12_R], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4) and "unusable-stamp" in fields["reason"], fields
+
+
+@needs_pwsh
+def test_r12_pass14_a2_a_ticket_id_with_a_line_feed_cannot_split_the_one_result_line(tmp_path) -> None:
+    done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT), "-LedgerPath",
+                           str(_write_empty(tmp_path)), "-TicketId", "x\ny"], capture_output=True, text=True, timeout=120, check=False)
+    assert len([ln for ln in done.stdout.splitlines() if ln.strip()]) == 1, done.stdout
+    assert done.returncode == 4
+
+
+def _write_empty(tmp_path: Path) -> Path:
+    path = tmp_path / "empty.jsonl"
+    path.write_text("", encoding="utf-8")
+    return path
+
+
 # ---- wording rows (supplement): the corrected claims at all three sites ----
 
 SITES = {
