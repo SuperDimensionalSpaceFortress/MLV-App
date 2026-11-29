@@ -368,14 +368,18 @@ function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitN
 # this script reads as VENUE_QUIET_UNKNOWN (not measured), never as a reading. Without a hard cutoff the defaults pass unchanged.
 $UmRunSlackSec = 4
 $UmRunProbeMinSec = 5
+$UmRunProbeRunSec = 40
 function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
     $w = [ordered]@{ TimeoutSec = 120; MaxQueueWaitSec = 300; MaxClaimedWaitSec = 120; MaxAdmissionWaitSec = $AdmissionSec }
     if ($null -eq $LeftSec) { return $w }
     $b = [long][Math]::Floor([Math]::Max(-1.0, [Math]::Min(31536000.0, [double]$LeftSec))) - $UmRunSlackSec
     if ($b -lt $UmRunProbeMinSec + 1) { return $null }
     # the run budget first (half the room, at least the probe's minimum, never past 120), then the queue, the claimed grace and the admission wait from what is left (each at least 0)
+    # r9 (adversary-9da9fdab.json A2): the probe job itself takes about $UmRunProbeRunSec (three counter sets 12 s apart, then the attribution reads), so with room for that and a
+    # queue second the run budget is at least that much; with less, it is all the room but one queue second (a probe that cannot finish ends unanswered: UNKNOWN, never a reading)
     $half = [long][Math]::Floor($b / 2.0)
-    $w.TimeoutSec = [int][Math]::Min(120L, [Math]::Max([long]$UmRunProbeMinSec, $half))
+    $runFloor = $(if ($b -ge $UmRunProbeRunSec + 1) { [long]$UmRunProbeRunSec } else { $b - 1 })
+    $w.TimeoutSec = [int][Math]::Min(120L, [Math]::Max([Math]::Max([long]$UmRunProbeMinSec, $runFloor), $half))
     $rest = $b - $w.TimeoutSec
     $w.MaxQueueWaitSec = [int][Math]::Min(300L, $rest); $rest -= $w.MaxQueueWaitSec
     $w.MaxClaimedWaitSec = [int][Math]::Min(120L, $rest); $rest -= $w.MaxClaimedWaitSec

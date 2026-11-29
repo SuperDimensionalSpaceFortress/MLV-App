@@ -907,11 +907,11 @@ exit $LASTEXITCODE
         ps_cases = ", ".join(f"@({float(left)!r}, {adm})" for left, adm in cases)
         script = (
             "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
-            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
             ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
             "$rows = @(foreach ($c in @(" + ps_cases + ")) { $w = Get-UmRunProbeWaits ([double]$c[0]) ([int]$c[1]); if ($null -eq $w) { $null } else { [pscustomobject]$w } })\n"
             "$none = Get-UmRunProbeWaits $null 7200\n"
-            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slack = $UmRunSlackSec; min = $UmRunProbeMinSec; rows = $rows; none = [pscustomobject]$none })\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slack = $UmRunSlackSec; min = $UmRunProbeMinSec; run = $UmRunProbeRunSec; rows = $rows; none = [pscustomobject]$none })\n"
         )
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -934,6 +934,12 @@ exit $LASTEXITCODE
                     self.assertGreaterEqual(w[k], 0, w)
                 self.assertGreaterEqual(w["TimeoutSec"], minimum, w)
                 self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
+                # adversary-9da9fdab.json A2: with room for the probe job's own run (three samples 12 s apart and the reads) and a queue second, the run budget covers it;
+                # with less, the run budget is all the room but that queue second
+                if whole - slack >= got["run"] + 1:
+                    self.assertGreaterEqual(w["TimeoutSec"], min(120, got["run"]), f"the run budget is cut below the probe job's own run: {whole} s left, {w}")
+                else:
+                    self.assertEqual(w["TimeoutSec"], whole - slack - 1, f"under the probe's run time the run budget is not all the room but one queue second: {w}")
                 if whole >= slack + 120 + 300 + 120 + adm:
                     self.assertEqual(w, defaults(adm), "room for every default: unchanged")
 
