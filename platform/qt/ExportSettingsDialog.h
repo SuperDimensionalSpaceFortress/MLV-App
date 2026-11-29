@@ -35,7 +35,8 @@ public:
                                   bool exportAudio = true,
                                   bool heightLocked = false,
                                   uint8_t smooth = 0,
-                                  bool hdrBlending = false);
+                                  bool hdrBlending = false,
+                                  bool lookSidecar = false);
     ~ExportSettingsDialog();
     uint8_t encoderSetting(void);
     uint8_t encoderOption(void);
@@ -49,6 +50,8 @@ public:
     bool isHeightLocked(void);
     uint8_t smoothSetting(void);
     bool hdrBlending(void);
+    /* CDNG-LOOK-ASSIST-SIDECAR-1: "Include Look Assist look (sidecar)", default off. */
+    bool isLookSidecarEnabled(void);
 
 private slots:
     void on_pushButtonClose_clicked();

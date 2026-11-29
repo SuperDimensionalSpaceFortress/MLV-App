@@ -104,7 +104,8 @@ void ReceiptGradeApplier::applyDebayer(ReceiptSettings *receipt, mlvObject_t *ml
 
 ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
                                                    mlvObject_t *mlvObject,
-                                                   processingObject_t *processing)
+                                                   processingObject_t *processing,
+                                                   bool touchClip)
 {
     using namespace receipt_grade;
     ReceiptGradeResult result;
@@ -275,16 +276,22 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     }
 
     /* ---- Chromatic aberration ---- */
-    setMlvCaCorrectionRed( mlvObject, caCorrection( receipt->caRed() ) );
-    setMlvCaCorrectionBlue( mlvObject, caCorrection( receipt->caBlue() ) );
+    if( touchClip )
+    {
+        setMlvCaCorrectionRed( mlvObject, caCorrection( receipt->caRed() ) );
+        setMlvCaCorrectionBlue( mlvObject, caCorrection( receipt->caBlue() ) );
+    }
     processingSetCaDesaturate( processing, receipt->caDesaturate() );
     processingSetCaRadius( processing, receipt->caRadius() );
 
     /* ---- Stabilisation is an ffmpeg filter pass in the GUI export, not a processing stage ---- */
     if( receipt->vidStabEnabled() ) result.unsupported << QStringLiteral("vidstab");
 
-    resetMlvCache( mlvObject );
-    resetMlvCachedFrame( mlvObject );
+    if( touchClip )
+    {
+        resetMlvCache( mlvObject );
+        resetMlvCachedFrame( mlvObject );
+    }
     return result;
 }
 

@@ -470,6 +470,11 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("count"));
     parser.addOption(maxFramesOpt);
 
+    QCommandLineOption lookSidecarOpt(
+        QStringLiteral("look-sidecar"),
+        QStringLiteral("CinemaDNG: also write each clip's Look Assist look as a .cube LUT and notes file beside its DNG folder. The DNG frames are unchanged."));
+    parser.addOption(lookSidecarOpt);
+
     QCommandLineOption exportFormatOpt(
         QStringLiteral("export-format"),
         QStringLiteral("Batch export format: cdng (Cinema DNG frame sequence) or rendered (encoded video). Both are supported."),
@@ -835,6 +840,7 @@ static int runBatch(QCoreApplication &app)
     BatchContext::setUseDefaultReceipt(useDefaultReceipt);
     BatchContext::setResumeEnabled(resume);
     BatchContext::setMaxFrames(static_cast<uint32_t>(maxFrames));
+    BatchContext::setLookSidecar(parser.isSet(lookSidecarOpt));
     BatchContext::setCdngCodecOffset(cdngCodecOffset);
     BatchContext::setExportFormatRequest(exportRequest);
     BatchContext::setRenderedVideoRenderSettings(renderedSettings);

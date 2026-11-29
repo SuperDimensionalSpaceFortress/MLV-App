@@ -973,6 +973,7 @@ private:
     double m_frameRate;
     bool m_tryToSyncAudio;
     bool m_audioExportEnabled;
+    bool m_lookSidecarEnabled = false; /* CDNG-LOOK-ASSIST-SIDECAR-1: Look Assist .cube beside CDNG exports */
     bool m_hdrExport;
     bool m_exportAbortPressed;
     // r3: an export job whose open a busy prep task refused is retried, not dropped.

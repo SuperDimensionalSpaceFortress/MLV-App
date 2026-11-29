@@ -95,6 +95,7 @@ private:
     QPushButton *m_cancelAll;
     QPushButton *m_clearFinished;
     QCheckBox *m_gpu;
+    QCheckBox *m_lookSidecar;
     QPushButton *m_verifyGpu;
     QLabel *m_gpuStatus;
     QSpinBox *m_maxWorkers;

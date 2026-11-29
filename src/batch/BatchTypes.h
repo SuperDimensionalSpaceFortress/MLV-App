@@ -62,6 +62,7 @@ struct BatchJob
     bool skipErrors = false;
     bool resume = false;
     uint32_t maxFrames = 0;
+    bool lookSidecar = false;    /* CDNG: write the Look Assist .cube beside each DNG folder (--look-sidecar) */
     bool loaded = false;         /* true once read from a job file */
 };
 
@@ -74,6 +75,7 @@ struct ProcessResult
     int framesSkipped = 0;
     int gpuFrames = 0;   /* exported frames whose Dual ISO reconstruction came from the trusted GPU path */
     double elapsedSeconds = 0.0;
+    QString outputFolder; /* the clip's DNG folder, once created (CDNG-LOOK-ASSIST-SIDECAR-1 writes beside it) */
 };
 
 #endif // BATCHTYPES_H

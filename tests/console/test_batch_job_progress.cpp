@@ -13,6 +13,7 @@
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchProgressJson.h"
 
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -135,6 +136,28 @@ TEST(BatchJob, ProducesTheTypedBatchFlags)
     ASSERT_EQ(std::string("rendered"), s(args.value(format + 1)));
     ASSERT_TRUE(args.contains(QStringLiteral("--skip-errors")));
     ASSERT_TRUE(!args.contains(QStringLiteral("--resume")));
+    ASSERT_TRUE(!args.contains(QStringLiteral("--look-sidecar")));
+}
+
+/* CDNG-LOOK-ASSIST-SIDECAR-1: "lookSidecar" is off unless a job says so, survives the job file, and becomes the
+ * typed --look-sidecar flag the runner validates. */
+TEST(BatchJob, LookSidecarIsOptInAndRoundTrips)
+{
+    BatchJob job = sampleJob();
+    ASSERT_FALSE(job.lookSidecar);
+    ASSERT_TRUE(!batch_job::toJsonObject(job).contains(QStringLiteral("lookSidecar")));
+
+    job.lookSidecar = true;
+    BatchJob back;
+    QString error;
+    ASSERT_TRUE(batch_job::fromJson(batch_job::toJson(job), &back, &error));
+    ASSERT_TRUE(back.lookSidecar);
+    ASSERT_TRUE(batch_job::toBatchArguments(back).contains(QStringLiteral("--look-sidecar")));
+
+    QJsonObject o = batch_job::toJsonObject(job);
+    o.remove(QStringLiteral("lookSidecar"));
+    ASSERT_TRUE(batch_job::fromJson(QJsonDocument(o).toJson(), &back, &error));
+    ASSERT_FALSE(back.lookSidecar);
 }
 
 TEST(BatchProgressJson, TranslatesEveryRunnerLine)

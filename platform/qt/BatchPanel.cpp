@@ -177,6 +177,13 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     gpuRow->addWidget( m_gpuStatus, 1 );
     layout->addLayout( gpuRow );
 
+    /* CDNG-LOOK-ASSIST-SIDECAR-1: the Look Assist look beside each CinemaDNG folder (job "lookSidecar"). */
+    m_lookSidecar = new QCheckBox( tr( "Include Look Assist look (sidecar)" ), body );
+    m_lookSidecar->setToolTip( tr( "CinemaDNG jobs only. Writes each clip's Look Assist look as a .cube LUT and a notes "
+                                   "file beside its DNG folder, as a starting point in Resolve or another NLE. The DNG "
+                                   "frames stay raw and byte-identical." ) );
+    layout->addWidget( m_lookSidecar );
+
     /* Job controls. */
     QHBoxLayout *jobButtons = new QHBoxLayout();
     m_add = new QPushButton( tr( "Add selected clips" ), body );
@@ -296,6 +303,7 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     connect( m_clearFinished, &QPushButton::clicked, m_manager, &BatchManager::clearFinished );
     connect( m_tree, &QTreeWidget::itemSelectionChanged, this, &BatchPanel::updateButtons );
     connect( m_gpu, &QCheckBox::toggled, this, &BatchPanel::saveChoices );
+    connect( m_lookSidecar, &QCheckBox::toggled, this, &BatchPanel::saveChoices );
     connect( m_verifyGpu, &QPushButton::clicked, this, &BatchPanel::verifyGpuExport );
     connect( m_manager, &BatchManager::gpuProofChanged, this, &BatchPanel::updateGpuGate );
     connect( m_manager, &BatchManager::gpuProofStatus, m_gpuStatus, &QLabel::setText );
@@ -314,7 +322,13 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
 
     {
         auto store = automation_settings::openAppSettings();
-        m_gpu->setChecked( store->value( QStringLiteral("batchQueue/gpuExport"), false ).toBool() );
+        /* Read both before setting either: each toggle saves every choice. */
+        const bool gpuExport = store->value( QStringLiteral("batchQueue/gpuExport"), false ).toBool();
+        const bool lookSidecar = store->value( QStringLiteral("batchQueue/lookSidecar"), false ).toBool();
+        m_lookSidecar->blockSignals( true );
+        m_lookSidecar->setChecked( lookSidecar );
+        m_lookSidecar->blockSignals( false );
+        m_gpu->setChecked( gpuExport );
     }
 
     rebuildRows();
@@ -433,6 +447,7 @@ bool BatchPanel::jobTemplate( BatchJob *job, QString *error ) const
     job->renderedCodec = p.renderedCodec;
     job->renderedContainer = p.renderedContainer;
     job->namingRule = m_naming->text().trimmed().isEmpty() ? QStringLiteral("{clip}") : m_naming->text().trimmed();
+    job->lookSidecar = m_lookSidecar->isChecked() && p.format == QLatin1String("cdng");
     return true;
 }
 
@@ -540,6 +555,7 @@ void BatchPanel::saveChoices()
     store->setValue( QStringLiteral("batchQueue/destination"), m_destination->text().trimmed() );
     store->setValue( QStringLiteral("batchQueue/naming"), m_naming->text().trimmed() );
     store->setValue( QStringLiteral("batchQueue/gpuExport"), m_gpu->isChecked() );
+    store->setValue( QStringLiteral("batchQueue/lookSidecar"), m_lookSidecar->isChecked() );
 }
 
 QStringList BatchPanel::droppedClipPaths( const QMimeData *mime )

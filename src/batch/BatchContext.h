@@ -34,6 +34,10 @@ public:
     static void setResumeEnabled(bool enabled);
     static bool resumeEnabled();
 
+    /* --look-sidecar: write the Look Assist .cube beside each CDNG folder (CDNG-LOOK-ASSIST-SIDECAR-1). */
+    static void setLookSidecar(bool enabled);
+    static bool lookSidecar();
+
     static void setMaxFrames(uint32_t frames);
     static uint32_t maxFrames();
 
@@ -64,6 +68,7 @@ private:
     static bool s_useDefaultReceipt;
     static bool s_resumeEnabled;
     static uint32_t s_maxFrames;
+    static bool s_lookSidecar;
     static int s_cdngCodecOffset;
     static BatchExportFormatRequest s_exportFormatRequest;
     static BatchRenderedVideoRenderSettings s_renderedVideoRenderSettings;
