@@ -169,7 +169,7 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
     @classmethod
     def _spec(cls, name: str, generator_args: dict, backends: list[str] | None = None) -> Path:
         p = cls.tmp / f"{name}.json"
-        p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": backends or ["cpu", "cuda"], "scaleFactor": 1,
+        p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": backends if backends is not None else ["cpu", "cuda"], "scaleFactor": 1,
                                  "generatorArgs": generator_args}), encoding="utf-8")
         return p
 
