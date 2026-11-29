@@ -1119,7 +1119,7 @@ class VenueChainImportResolvesTests(unittest.TestCase):
 
     def test_adversary_r1b_a1_every_profiling_import_of_venuechain_resolves_each_named_function(self) -> None:
         import re
-        pattern = re.compile(r"Import-Module \(Join-Path \$PSScriptRoot 'dual-venue\\VenueChain\.psm1'\) -Function (.+?) -DisableNameChecking")
+        pattern = re.compile(r"Import-Module \(Join-Path \$PSScriptRoot 'dual-venue[\\/]VenueChain\.psm1'\) -Function (.+?) -DisableNameChecking")
         sites = []
         for script in sorted((ROOT / "tools" / "profiling").glob("*.ps1")):
             for m in pattern.finditer(script.read_text(encoding="utf-8")):

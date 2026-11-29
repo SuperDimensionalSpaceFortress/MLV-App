@@ -420,7 +420,8 @@ try {
             [pscustomobject]@{ Path = [IO.Path]::GetFullPath([string]$held[0]); Bytes = $held[1]; InRoot = ($null -ne (Get-FpsRelativeUnderRoot -Root $runRootResolved -Path ([string]$held[0]))) }
         })
     $diskFiles = [System.Collections.Generic.List[object]]::new()
-    foreach ($diskFile in @(Get-ChildItem -LiteralPath $runRootResolved -Recurse -File | Sort-Object FullName)) {
+    # r8 (CI C2): -Force, because PowerShell on Linux and macOS treats every dot-leading name as hidden and Get-ChildItem skips it without -Force, so a regular file named like ".pkg-evidence.txt" left the packet there.
+    foreach ($diskFile in @(Get-ChildItem -LiteralPath $runRootResolved -Recurse -File -Force | Sort-Object FullName)) {
         $diskPath = $diskFile.FullName
         $relative = Get-RelativeArtifactPath -Root $runRootResolved -Path $diskPath
         $segments = @($relative.Split('/'))
