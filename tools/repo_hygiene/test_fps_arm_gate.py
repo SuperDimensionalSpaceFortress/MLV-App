@@ -3126,8 +3126,12 @@ class EnvelopePreemptR1ResidueTests(_Probe):
             "\\\\?\\C:\\fixture\\input.json.", "\\\\?\\C:\\fixture\\input.json ", "\\\\?\\C:\\fixture\\..\\input.json", "\\\\?\\C:\\fixture\\.\\input.json",
             "\\\\?\\C:\\fixture.\\input.json", "\\\\?\\C:\\fixture\\\\input.json", "\\\\?\\C:/fixture/input.json", "\\\\.\\C:\\fixture\\input.json.",
             "\\\\?\\UNC\\srv\\share\\a.", "\\\\.\\UNC\\srv\\share\\a ", "\\\\?\\UNC\\srv\\share\\..\\a",
+            # adversary cd0b62fe A1: a legacy DOS device name is the device in the plain spelling (any case, with an extension, with spaces before it, in any component)
+            "\\\\?\\C:\\fixture\\reports\\NUL.md", "\\\\?\\C:\\fixture\\nul", "\\\\?\\C:\\fixture\\Com1 .txt", "\\\\?\\C:\\fixture\\LPT9.log", "\\\\?\\C:\\fixture\\CONIN$", "\\\\?\\C:\\aux\\a.md",
+            "\\\\?\\UNC\\srv\\share\\PRN.txt",
         ]
         reduce = {
+            "\\\\?\\C:\\fixture\\nullable.md": "C:\\fixture\\nullable.md", "\\\\?\\C:\\fixture\\com10.md": "C:\\fixture\\com10.md", "\\\\?\\C:\\fixture\\a.nul": "C:\\fixture\\a.nul",
             "\\\\?\\C:\\fixture\\input.json": "C:\\fixture\\input.json", "\\\\.\\C:\\fixture\\input.json": "C:\\fixture\\input.json",
             "\\\\?\\UNC\\srv\\share\\a\\b.md": "\\\\srv\\share\\a\\b.md", "\\\\.\\UNC\\srv\\share\\a\\b.md": "\\\\srv\\share\\a\\b.md",
         }

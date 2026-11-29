@@ -148,6 +148,8 @@ function ConvertTo-PlainFilePath {
         if ($Rest.Contains('/')) { return $false }
         foreach ($component in $Rest.Split([char]92)) {
             if ($component.Length -eq 0 -or $component.EndsWith('.') -or $component.EndsWith(' ')) { return $false }
+            # r2 (adversary cd0b62fe A1): a legacy DOS device name (NUL, NUL.md, COM1 .txt, CONIN$) is the device in the plain spelling and a file only in the device one
+            if ($component -imatch '^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$) *(\..*)?$') { return $false }
         }
         $true
     }
@@ -606,6 +608,9 @@ try {
         $destinationParent = Split-Path -Parent $destination
         if ($destinationParent) { New-Item -ItemType Directory -Force -Path $destinationParent | Out-Null }
     }
+    # r2 (adversary cd0b62fe A2): the destinations are asked again now that their folders exist and just before the first move, so a junction retargeted at the input's folder while the summarizers ran
+    # is refused here; the window left is the moves themselves (a binding that survives to the move needs handle-relative publication: successor card BENCH-LIGHT-ARM-GAIN-GATES-1-PKG-PUBLISH-BIND-1).
+    Assert-OutputPathsAreSafe -Summary $summaryFullPath -SummaryBytes $summaryBytes -Comparison $comparison -Outputs ([ordered]@{ "Markdown report" = $ReportPath; "JSON report" = $jsonReportPath; "packet" = $packetFullPath; "manifest" = $manifestPath })
     # (sol 5add23cf A4: [IO.File]::Move replaces a FILE at the destination and throws for a directory, where Move-Item puts the file inside the directory and the manifest would name the directory)
     [IO.File]::Move((Join-Path $privateDir "proof-report.md"), $ReportPath, $true)
     [IO.File]::Move((Join-Path $privateDir "proof-report.json"), $jsonReportPath, $true)
