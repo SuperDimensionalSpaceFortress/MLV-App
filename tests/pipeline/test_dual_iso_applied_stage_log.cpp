@@ -29,6 +29,7 @@
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -210,7 +211,8 @@ TEST(DualIsoAppliedOutcome, PreviewModeReportsWhetherTheRowscaleApplied)
 
 // r4 (adversary 25ae968d A6): constant rows repeating lo, lo, hi, hi pass the interlace detection, but every
 // histogram is one bin, so no point passes diso_get_preview's outlier filter: weight 0, a and b NaN. That run
-// rowscaled with NaN and returned 1 (APPLIED). No fit is no preview: NOT_APPLIED, and the frame stays as decoded.
+// rowscaled with NaN and returned 1 (APPLIED). No fit is no preview: NOT_APPLIED, and no rowscale is written, so a
+// frame that is not restricted-range stays as decoded (the LJ92 row below pins the restricted-range case).
 TEST(DualIsoAppliedOutcome, PreviewWithNoRegressionSampleIsNotApplied)
 {
     MlvPipelineFixture fixture;
@@ -241,6 +243,87 @@ TEST(DualIsoAppliedOutcome, PreviewWithNoRegressionSampleIsNotApplied)
     }
     ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), outcome);
     ASSERT_TRUE(out == rows);   // no rowscale ran: the frame is the decode
+}
+
+// r11 (sol r10 A2, verbatim repro): the same no-fit preview on a restricted-range lossless frame, LJ92 flag SET. RAWI
+// 64x64, pitch 64, 14 bits, black 2048, white 4095, valid mode 2, ISO 100/800, pattern 0, raw fixes on, individual
+// corrections off; pixels[y*64+x] = (y%4<2) ? 2457 : 2867. llrawproc.c range-scales the frame (scale_restricted_range:
+// span 2047 -> bd 11, no digital-gain bit below ISO 6400, white 2047*8 = 16376, ratio 14328/2047) and resets the
+// output levels BEFORE the preview, then the preview refuses (one-bin histograms, no regression sample). The run is
+// NOT_APPLIED and no rowscale is written, but the frame is the range-scaled one (4911/7781), not the decode: no
+// restore is made on a preview refusal (hub ruling r11: the claim is scoped, no pixel-restore path is added).
+TEST(DualIsoAppliedOutcome, RestrictedRangePreviewWithNoRegressionSampleIsNotAppliedAndStaysRangeScaled)
+{
+    MlvPipelineFixture fixture;
+    open_dual_iso_outcome_fixture(fixture);
+    llrpSetDualIsoMode(fixture.video(), 2);
+    mlvObject_t * video = fixture.video();
+    const int width = fixture.width();
+    const int height = fixture.height();
+    const int low_iso = (std::min)(video->llrawproc->diso1, video->llrawproc->diso2);
+    const int high_iso = (std::max)(video->llrawproc->diso1, video->llrawproc->diso2);
+    if (width != 64 || height != 64 || video->RAWI.raw_info.bits_per_pixel != 14
+        || video->RAWI.raw_info.black_level != 2048 || video->RAWI.raw_info.white_level != 4095
+        || low_iso != 100 || high_iso != 800)
+    {
+        std::fprintf(stderr, "fixture %dx%d pitch=%d bits=%d black=%d white=%d iso=%d/%d\n", width, height,
+                     video->RAWI.raw_info.pitch, video->RAWI.raw_info.bits_per_pixel, video->RAWI.raw_info.black_level,
+                     video->RAWI.raw_info.white_level, video->llrawproc->diso1, video->llrawproc->diso2);
+    }
+    ASSERT_EQ(64, width);
+    ASSERT_EQ(64, height);
+    ASSERT_EQ(14, video->RAWI.raw_info.bits_per_pixel);
+    ASSERT_EQ(2048, video->RAWI.raw_info.black_level);
+    ASSERT_EQ(4095, video->RAWI.raw_info.white_level);
+    ASSERT_EQ(100, low_iso);
+    ASSERT_EQ(800, high_iso);
+    ASSERT_TRUE((video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) != 0);   // kept SET: the restricted-range path
+
+    std::vector<uint16_t> rows(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+    for (std::size_t i = 0; i < rows.size(); ++i)
+    {
+        const std::size_t y = i / static_cast<std::size_t>(width);
+        rows[i] = (y % 4 < 2) ? 2457 : 2867;
+    }
+    video->llrawproc->diso_pattern = 0;
+    llrpResetLastOutputLevelsForCurrentThread();
+    std::vector<uint16_t> out;
+    const int outcome = run_dual_iso_outcome(fixture, false, rows, out);
+    if (outcome != LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED)
+    {
+        std::fprintf(stderr, "outcome=%d pattern=%d\n", outcome, video->llrawproc->diso_pattern);
+    }
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), outcome);
+
+    // Exact oracle in integers: scaled = round((p - 2048) * 14328 / 2047 + 2048), round half up.
+    const auto range_scaled = [](int p) { return ((p - 2048) * 2 * 14328 + 2047) / (2 * 2047) + 2048; };
+    ASSERT_EQ(4911, range_scaled(2457));
+    ASSERT_EQ(7781, range_scaled(2867));
+    int mismatches = 0;
+    for (std::size_t i = 0; i < out.size(); ++i)
+    {
+        const std::size_t y = i / static_cast<std::size_t>(width);
+        const uint16_t expected = (y % 4 < 2) ? 4911 : 7781;
+        if (out[i] != expected && mismatches++ < 4)
+        {
+            std::fprintf(stderr, "pixel %zu (y=%zu): got %d expected %d\n", i, y, out[i], expected);
+        }
+    }
+    ASSERT_EQ(0, mismatches);   // range-scaled, not the decode and not rowscaled
+    ASSERT_FALSE(out == rows);
+
+    // The levels the run left the frame at agree with the range-scaled pixels: black kept, white the scaled 16376.
+    int bit_depth = -1;
+    int black_level = -1;
+    int white_level = -1;
+    ASSERT_EQ(1, llrpLastOutputLevelsForCurrentThread(video, &bit_depth, &black_level, &white_level));
+    if (bit_depth != 14 || black_level != 2048 || white_level != 16376)
+    {
+        std::fprintf(stderr, "levels bits=%d black=%d white=%d\n", bit_depth, black_level, white_level);
+    }
+    ASSERT_EQ(14, bit_depth);
+    ASSERT_EQ(2048, black_level);
+    ASSERT_EQ(16376, white_level);
 }
 
 TEST(DualIsoAppliedOutcome, ResetIsUnknownAndSaveRestoreRoundTripsTheOutcome)

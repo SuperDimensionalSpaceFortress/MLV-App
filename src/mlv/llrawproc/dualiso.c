@@ -1827,7 +1827,10 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
     /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 (adversary 25ae968d A6): when no histogram point passes the
      * outlier filter above, data_num and weight are 0, the means are 0/0 (NaN), and so are a and b. Rowscaling
      * with them writes undefined pixels and returned 1, which llrawproc.c reports as APPLIED. No fit is no
-     * preview: return 0 before the rowscale, so the frame stays as decoded and the run is NOT_APPLIED. */
+     * preview: return 0 before the rowscale, and the run is NOT_APPLIED. This function leaves the frame as it
+     * received it. r11 (sol r10 A2): that is the decode EXCEPT on a restricted-range (LJ92) frame, which the
+     * caller has already range-scaled (llrawproc.c scale_restricted_range, before this call) with the reset
+     * levels: there the refused frame stays range-scaled, not as decoded. No restore is made on refusal. */
     if( !(weight > 0) || !isfinite(a) || !isfinite(b) )
     {
         return 0;
