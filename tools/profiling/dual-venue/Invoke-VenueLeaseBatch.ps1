@@ -1633,7 +1633,9 @@ function Get-ExportBudgetRefusal([string]$Path) {
     $script:SpecUnpaced[$digestKey] = ($unpacedArg -is [bool] -and $unpacedArg)
     # adversary-9c232bf4.json A1: a scalar call with no -Backend plans backend '' and Invoke-VenueLeg then runs the FIRST backend the spec lists (Invoke-VenueLeg.ps1:326, the same expression)
     $specBackends = Get-DvProp $spec 'backends'   # (assigned first: Get-DvProp returns `, $value`, and @(Get-DvProp ...) would hold the whole array as ONE element)
-    $script:SpecFirstBackend[$digestKey] = [string]@($specBackends)[0]
+    # adversary-9bed3018.json A2: a spec whose backends list is empty passed the shape check; indexing [0] of it threw an unhandled 'Index was outside the bounds of the array.' where the scalar call
+    # used to get its typed refusal (BAD_BACKEND / the generator's). No first backend is '' (a leg with no known backend is not an unpaced CPU leg), never an exception.
+    $script:SpecFirstBackend[$digestKey] = $(if (@($specBackends).Count -gt 0) { [string]@($specBackends)[0] } else { '' })
     if ([string](Get-DvProp $spec 'legType') -cne 'export') { return '', '' }
     $export = Get-DvProp $spec 'export'
     $clipId = [string](Get-DvProp $spec 'clipId'); $format = [string](Get-DvProp $export 'format'); $frames = Get-DvProp $export 'maxFrames'
@@ -3041,6 +3043,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         # clock now (the sleep is no longer the one planned before the append), and the wait the row records is the elapsed time, not the cap. When the append used up the rest of the
                         # cap there is nothing to sleep; when the allowance or the room no longer covers the rest, the leg is skipped as before (never admitted on a wait that ended early).
                         $capLeftNow = [int][Math]::Max(0, [int]$ThermalWaitCapSec - (Get-ThermalElapsedSec $th))
+                        # adversary-9bed3018.json A1: whichever way the checks below go (admitted after the rest, or skipped because the rest no longer fits), the wait the receipt and the log carry is
+                        # the elapsed one, the stall included
+                        $elapsedAfterLog = [int][Math]::Max([int]$gs.waitSec, (Get-ThermalElapsedSec $th -Ceiling))
+                        $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $elapsedAfterLog; remainingSec = 0 }
+                        $th.waitSec = $elapsedAfterLog
                         $roomAfterLog = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
                         if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1) {
                             if ($capLeftNow -gt 0) { Start-Sleep -Seconds $capLeftNow }

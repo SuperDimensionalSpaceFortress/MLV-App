@@ -393,6 +393,27 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertLess(cap_wait.index("Get-IdleAllowanceSec"), cap_wait.index("Start-Sleep"), "the idle allowance is read again after the log, before the sleep")
         self.assertNotIn("waitSec = [int]$ThermalWaitCapSec", cap_wait, "the recorded wait is never the cap by assignment")
 
+    def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
+        # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log
+        # kept the wait read BEFORE the stall. The elapsed wait is stored before any of those checks, so every branch below it carries it.
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        cap_wait = src[src.index('L "START_HEAT_CAP_WAIT'):src.index("if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec")]
+        stored = cap_wait.index("$th.waitSec = $elapsedAfterLog")
+        self.assertLess(cap_wait.index("waitSec = $elapsedAfterLog"), stored)
+        self.assertLess(stored, cap_wait.index("$roomAfterLog = "), "stored before the room / allowance checks, so the skip branch carries it")
+        self.assertLess(stored, cap_wait.index("Start-Sleep"))
+
+    def test_adversary_pass4_a2_a_spec_with_no_backends_gets_no_unhandled_exception_from_the_class_cache(self) -> None:
+        # adversary-9bed3018.json A2: backends [] passes the shape check; [string]@($specBackends)[0] threw 'Index was outside the bounds of the array.' in the cache write, ThermalWaitCapSec 0 included.
+        spec = self._spec("empty-backends", {"unpaced": False}, backends=[])
+        for cap in ("0", "120"):
+            with self.subTest(cap=cap):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                r = self.run_batch([spec], "-ThermalWaitCapSec", cap, FAKE_HEAT="0", FAKE_MEAN="63.7")
+                self.assertNotIn("Index was outside the bounds of the array", r.stdout + r.stderr)
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("[string]@($specBackends)[0]\n", src.replace("{ [string]@($specBackends)[0] }", ""), "the first-backend read is guarded by the count")
+
     def test_a_second_leg_gets_its_own_decision(self) -> None:
         # leg 1 cool, leg 2 warm then cool: each row carries its own decision (r1's order effect is per leg)
         r = self.run_batch([self.unpaced, self.unpaced_b], "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="63.7,72.2,72.2,60.0")
