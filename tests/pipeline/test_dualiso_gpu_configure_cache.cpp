@@ -2458,6 +2458,8 @@ bool dllHarnessPinsHold(const std::string & text)
                 && (code.compare(at - 8, 14, "pfn_run f_run;") == 0 || code.compare(at - 8, 14, "RESOLVE(f_run,") == 0))
                 continue;
             bool call = after < code.size() && code[after] == '(';
+            // r8 iteration 2 (adversary pass 15 A1 on 2b390af7): `void *free(` and `T &free(` declare, never call
+            if (call && at > 0 && (code[at - 1] == '*' || code[at - 1] == '&')) call = false;
             if (call && at > 0 && code[at - 1] == ' ')
             {
                 size_t begin = at - 1;
@@ -2794,6 +2796,14 @@ TEST(DualIsoGpuConfigureCache, R8RedFailClosedRows)
     rows.push_back({ "N-A2s a file-scope function named free", false,
                      dllHarnessPinsHold(head + "static void free(uint16_t *&p) { p = nullptr; }\n" + allocs + check
                                         + "    free(alt);\n    (void)memcmp(alt, back, n);\n" + tail) });
+    // r8 iteration 2 (adversary pass 15 A1 on 2b390af7, verbatim): a pointer-returning function named free
+    rows.push_back({ "N-A1p15 a pointer-returning function named free", false,
+                     dllHarnessPinsHold("#include \"dll_test_alloc.h\"\nstatic void *free(uint16_t *&p){p=nullptr;return nullptr;}\n"
+                                        "int f(size_t n){uint16_t *alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);"
+                                        "uint16_t *alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);"
+                                        "uint16_t *back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);"
+                                        "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}"
+                                        "free(alt);return memcmp(alt,back,n*sizeof(uint16_t))==0;}\n") });
     // GREEN: the real harness, and a synthetic one that only passes each buffer to f_run, memcmp and free
     rows.push_back({ "G-B1 dll_test.cpp", true, dllHarnessPinsHold(repoText("tools/gpu/backend/dll_test.cpp")) });
     rows.push_back({ "G-B1 synthetic f_run, memcmp, free", true,
