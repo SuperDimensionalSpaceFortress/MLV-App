@@ -260,7 +260,8 @@ if ($GateLog) {
 $expectedHost = [string]$table.venues.$Venue.expectedHost
 if (-not $expectedHost) { Stop-Usage "VENUE_HOST_UNKNOWN venues.json names no expectedHost for '$Venue': a probe answer could not be attributed to it" }
 $umRun = Join-Path $here '..\um-run.ps1'
-New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r1 (adversary-23f9e1d1.json A2): the work dir is created AFTER the hard cutoff is parsed and asked (see the startup ask below), not here: created here
+# it ran before an expired -HardCutoffUtc/-HardCutoffTs was even read, so a caller already past its end still made a directory (a share write on a UNC -WorkDir).
 
 function Write-Gate([string]$Line) {
     Write-Output $Line
@@ -282,6 +283,9 @@ function Add-GateLogLineByHardCutoff([string]$Line) {
         $ps = $script:GateLogPs
         $ps.Commands.Clear(); $ps.Streams.Error.Clear()
         [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)
+        # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked AFTER the runspace is prepared and immediately before it is launched, so a cutoff that passed while it was prepared (or while the
+        # caller was held after an earlier call) starts no append: the line is dropped and the log is given up, as for an append still running at the cutoff
+        if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }
         $h = $ps.BeginInvoke()
         $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
         if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }
@@ -304,11 +308,18 @@ function Write-GateRefusal([string]$Line) {
 # '<name>.stale-<ticks>' or '<name>.corrupt-<ticks>' and never lists it again (ultra-magnus-agent.ps1 Get-MarkerTempFiles), so it is not a running job.
 # Counting it held the gate at running=1 for every lane after the job had ended (2026-10-13 23:00Z). A live '<id>.started.json' and an unresolved tmp still count.
 $setAsideRecordPattern = '\.(stale|corrupt)-\d+$'
+# LEGS-2 r1 (adversary-23f9e1d1.json A1): the hard cutoff is asked immediately before EACH share operation in here (the existence probe, the share-root probe, the listing), not once
+# before the call: a Test-Path that returned past the cutoff was followed by a Get-ChildItem that STARTED a share read after it. A step already in flight finishes; $null is returned
+# in place of the next one, and Read-GateCounts reads a $null past the cutoff as the cutoff's refusal (GATE_CUTOFF phase=gate-read, exit 3), never GATE_UNREADABLE.
 function Get-GateCount([string]$Dir, [string]$Filter, [bool]$MustExist, [string]$ExcludePattern = '') {
+    if (Test-HardCutoffPassed) { return $null }
     if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
-        if ($MustExist -or -not (Test-Path -LiteralPath $agentShare -PathType Container)) { return $null }
+        if ($MustExist) { return $null }
+        if (Test-HardCutoffPassed) { return $null }
+        if (-not (Test-Path -LiteralPath $agentShare -PathType Container)) { return $null }
         return 0
     }
+    if (Test-HardCutoffPassed) { return $null }
     try {
         if ($Filter) { return @(Get-ChildItem -LiteralPath $Dir -Filter $Filter -ErrorAction Stop).Count }
         return @(Get-ChildItem -LiteralPath $Dir -ErrorAction Stop | Where-Object { -not $ExcludePattern -or $_.Name -notmatch $ExcludePattern }).Count
@@ -387,6 +398,14 @@ if ($null -ne $hardCutoff) {
     if ($hardCutoff -lt $gateEnd) { $gateEnd = $hardCutoff }
 }
 function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { return $true }; $null -ne $waitCutoff -and ($null -ne $last -or $script:GateWaited) -and (Get-WaitNowUtc) -ge $waitCutoff }
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r1 (adversary-23f9e1d1.json A1, A2), THE ONE RULE for the hard-cutoff contract: the cutoff is PARSED before anything is written, and asked
+# immediately BEFORE each new share read / write / runspace launch (Get-GateCount's three share operations, the gate-log and um-run runspace launches, the job-file and raw-evidence writes,
+# the work dir's creation), never once before a run of them. A step already in flight finishes; the refusal that follows it is exit 3. The hard half only: the soft -WaitUntil* cutoff
+# never stops a step (Test-WaitCutoffRefusesProbe keeps that rule, the caller's own first probe included).
+function Test-HardCutoffPassed { $null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff }
+# the startup ask: an expired -HardCutoffUtc/-HardCutoffTs creates nothing and reads nothing (GATE_CUTOFF phase=startup, exit 3, stdout only)
+if (Test-HardCutoffPassed) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=startup: the caller's -HardCutoffUtc/-HardCutoffTs had passed before the work dir was created, nothing created, read or submitted"; exit 3 }
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 # r8 (adversary-0058c874.json A1): the asks above all sit BEFORE the probe's answer is logged, and the PROBE / raw / percore / FOREIGN_FLOOR log writes can stall (a UNC -GateLog), so a verdict
 # was printed and exited past -HardCutoffUtc/-HardCutoffTs. This is the hard-cutoff half of Test-WaitCutoffRefusesProbe (the soft -WaitUntil* cutoff never refuses a reading already taken: the
 # first probe is the caller's own dispatch), asked as the last statement before any verdict line is printed: past it nothing is published, GATE_CUTOFF, exit 3 (the GATE_BUSY code every
@@ -444,6 +463,8 @@ function Invoke-UmRunByHardCutoff([object[]]$CallArgs) {
     $ps = [PowerShell]::Create()
     [void]$ps.AddScript($script:UmRunWorker.ToString())
     foreach ($a in $CallArgs) { [void]$ps.AddArgument($a) }
+    # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked after the runspace is prepared and immediately before the launch: past the cutoff um-run is NOT called (.notStarted, nothing submitted)
+    if (Test-HardCutoffPassed) { $ps.Dispose(); return [pscustomobject]@{ timedOut = $false; notStarted = $true; out = @() } }
     $h = $ps.BeginInvoke()
     $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
     if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ timedOut = $true; out = @() } }
@@ -1809,13 +1830,17 @@ while ($true) {
     try {
         $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })
         # r9 pass 3 (adversary-bab29ded.json A1): past the cutoff the report is stdout only and the exit 3 is Write-UmRunWaitsCutoff's own (no log append, nothing after it)
+        if ($umRes.notStarted) { Write-UmRunWaitsCutoff "(written, not submitted): the caller's -HardCutoffUtc/-HardCutoffTs passed while the um-run call was being prepared, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
         if ($umRes.timedOut) { Write-UmRunWaitsCutoff "(submitted, not answered by the cutoff): um-run was still running at the caller's -HardCutoffUtc/-HardCutoffTs (a stall inside it, or its wall clock stepped), no reading published" -PastCutoff }
         $out = @($umRes.out)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
         $line = @(([string]$r.stdout) -split "`r?`n" | Where-Object { $_ -like 'VENUE_QUIET=*' }) | Select-Object -Last 1
         if ($line) {
             # RAW RETENTION: the probe's line, verbatim, before it is parsed (an unparseable line is evidence too); a write failure never changes the verdict
-            try { $rawPath = Join-Path $WorkDir "$jobId.json"; [IO.File]::WriteAllText($rawPath, $line.Substring('VENUE_QUIET='.Length), [Text.UTF8Encoding]::new($false)) } catch { $rawErr = [string]$_.Exception.Message; $rawPath = $null }
+            # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked immediately before the write. A parent that resumed past the cutoff after a completed um-run starts no write: the reading is
+            # not published either (the after-probe ask below refuses it), so no raw evidence is kept for it
+            if (Test-HardCutoffPassed) { $rawErr = 'not written: the hard cutoff had passed' }
+            else { try { $rawPath = Join-Path $WorkDir "$jobId.json"; [IO.File]::WriteAllText($rawPath, $line.Substring('VENUE_QUIET='.Length), [Text.UTF8Encoding]::new($false)) } catch { $rawErr = [string]$_.Exception.Message; $rawPath = $null } }
             $probe = $line.Substring('VENUE_QUIET='.Length) | ConvertFrom-Json
         } else { $why = "no VENUE_QUIET line (exit $($r.exitCode))"; $whyKind = 'no-VENUE_QUIET-line' }
     } catch { $why = [string]$_.Exception.Message; $whyKind = 'probe-failed' }

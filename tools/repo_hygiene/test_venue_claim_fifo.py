@@ -821,8 +821,10 @@ exit $LASTEXITCODE
                 if refused:
                     self.assertEqual(written, [], f"a probe job was written past the hard cutoff: {text}")
                     self.assertEqual(sorted(q.name for q in (share / "inbox").iterdir()), [], text)
-                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff not even the queue gate's share read starts, so the refusal is the gate's (phase=gate-read)
-                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read", text)
+                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff not even the queue gate's share read starts. LEGS-2 r1 (adversary-23f9e1d1.json A2): a cutoff already past at
+                    # entry is refused at the STARTUP ask, before the work dir is created (phase=startup), so the gate is never reached
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", text)
+                    self.assertFalse(work.exists(), f"the work dir was created past the hard cutoff: {text}")
                 else:
                     self.assertEqual(len(written), 1, f"the first measurement was refused with no hard cutoff in the past: {text}")
                     self.assertNotIn("GATE_CUTOFF", text)
@@ -852,8 +854,10 @@ exit $LASTEXITCODE
                 written = sorted(q.name for q in work.glob("venue-quiet-probe-*.job.ps1")) if work.exists() else []
                 if refused:
                     self.assertEqual(written, [], f"a probe job was written past the monotonic hard cutoff: {text}")
-                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff no share read starts either, so the queue gate refuses first (phase=gate-read)
-                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read", text)
+                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff no share read starts either. LEGS-2 r1 (adversary-23f9e1d1.json A2): an expired counter cutoff is refused at the
+                    # STARTUP ask, before the work dir is created (phase=startup)
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", text)
+                    self.assertFalse(work.exists(), f"the work dir was created past the hard cutoff: {text}")
                 else:
                     self.assertEqual(len(written), 1, f"the first measurement was refused with the monotonic hard cutoff still ahead: {text}")
                     self.assertNotIn("GATE_CUTOFF", text)
@@ -1095,6 +1099,195 @@ exit $LASTEXITCODE
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(out.stdout.strip().splitlines()[-1], "reads=0 cutoff=True", out.stdout)
+
+    # ---------------------------------------------------------------- LEGS-2 r1 (adversary-23f9e1d1.json A1, A2)
+    # DEFECT_CLASS: a cutoff check placed before (not between) the steps that consume the room. ONE rule at every step boundary: parse the cutoff first, and ask it immediately
+    # before EACH new share read / write / runspace launch. A step already in flight finishes; the refusal after it is exit 3.
+    @staticmethod
+    def lift(*names: str) -> str:
+        """PowerShell that dot-sources the named functions of the subject (taken from its AST). A name the subject does not define is skipped, so a RED run fails on behaviour."""
+        out = "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+        for n in names:
+            out += ("$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq '" + n + "' }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) }\n")
+        return out
+
+    def test_r12_adv_23f9e1d1_a1_no_share_read_starts_between_a_test_path_and_the_get_child_item_after_the_hard_cutoff(self) -> None:
+        # adversary-23f9e1d1.json A1: Read-GateCounts asked the cutoff before the inbox Get-GateCount, but inside it Test-Path (line 308) returned at 00:01:05Z, past a 00:01:00Z cutoff, and
+        # Get-ChildItem (313) then STARTED a share read after it (the same for running\'s second Test-Path, 309). The subject's own Get-GateCount, Read-GateCounts and Wait-QueueGate
+        # run with Test-Path / Get-ChildItem faked (a fake clock that Test-Path advances): no Test-Path or Get-ChildItem call starts at or after the cutoff, the state is CUTOFF (exit 3).
+        past = "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)"
+        cases = (
+            # name, ReadAttempts, {Test-Path call number: clock after it}, {call number: value}, want
+            ("a1-inbox-test-path-ends-past-attempts-3", 3, {1: past}, {}, "CUTOFF"),
+            ("a1-inbox-test-path-ends-past-attempts-1", 1, {1: past}, {}, "CUTOFF"),
+            ("running-test-path-ends-past-true", 1, {2: past}, {}, "CUTOFF"),
+            ("running-test-path-ends-past-false-no-share-probe", 1, {2: past}, {2: "$false"}, "CUTOFF"),
+            ("control-both-before-cutoff", 1, {}, {}, "CLEAR"),
+        )
+        for name, attempts, advance, value, want in cases:
+            with self.subTest(case=name):
+                adv = "@{ " + "; ".join(f"{k} = {v}" for k, v in advance.items()) + " }" if advance else "@{}"
+                val = "@{ " + "; ".join(f"{k} = {v}" for k, v in value.items()) + " }" if value else "@{}"
+                script = (
+                    self.lift("Test-HardCutoffPassed", "Get-GateCount", "Read-GateCounts", "Wait-QueueGate")
+                    + "$script:clock = [DateTime]::new(2026, 11, 29, 0, 0, 59, [DateTimeKind]::Utc); $t0 = $script:clock.AddSeconds(-56)\n"
+                    "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $gateEnd = $hardCutoff\n"
+                    f"$tpAdvance = {adv}; $tpValue = {val}; $script:tp = 0\n"
+                    f"$Venue = 'bachelor'; $agentShare = '\\\\fake\\share'; $ReadAttempts = {attempts}; $ReadBackoffSec = 2; $GatePollSec = 1; $setAsideRecordPattern = 'x'; $script:GateWaited = $false\n"
+                    "$script:ev = [System.Collections.Generic.List[string]]::new()\n"
+                    "function Get-WaitNowUtc { $script:clock }\n"
+                    "function Test-Path { param($LiteralPath, $PathType) $script:tp++; $n = $script:tp; $script:ev.Add('TESTPATH ' + $LiteralPath.Split('\\')[-1] + ' ' + $script:clock.ToString('HH:mm:ss'))\n"
+                    "    if ($tpAdvance.ContainsKey($n)) { $script:clock = $tpAdvance[$n] }; if ($tpValue.ContainsKey($n)) { $tpValue[$n] } else { $true } }\n"
+                    "function Get-ChildItem { param($LiteralPath, $Filter, $ErrorAction) $script:ev.Add('GCI ' + $LiteralPath.Split('\\')[-1] + ' ' + $script:clock.ToString('HH:mm:ss')) }\n"
+                    "function Write-Gate([string]$Line) { $script:ev.Add('LOG ' + $Line.Split(' ')[0]) }\n"
+                    "function Write-GateRefusal([string]$Line) { $script:ev.Add('REFUSE ' + $Line) }\n"
+                    "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:ev.Add('SLEEP ' + $Seconds + ' at ' + $script:clock.ToString('HH:mm:ss')); $script:clock = $script:clock.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }\n"
+                    "Wait-QueueGate 'quiet-probe'\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $script:GateState; ev = @($script:ev) })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                ev = got["ev"]
+                late = [e for e in ev if e.split(" ")[0] in ("TESTPATH", "GCI") and e.split(" ")[2] >= "00:01:00"]
+                self.assertEqual(late, [], f"a share operation started at or after the hard cutoff: {ev}")
+                self.assertEqual(got["state"], want, ev)
+                self.assertFalse([e for e in ev if e.startswith("SLEEP")], ev)
+                if want == "CUTOFF":
+                    self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=gate-read" in e for e in ev), ev)
+                    self.assertFalse([e for e in ev if e.startswith("REFUSE GATE_UNREADABLE")], ev)
+                else:
+                    self.assertEqual(sum(1 for e in ev if e.startswith("GCI")), 2, f"the control must still read both directories: {ev}")
+
+    def test_r12_adv_23f9e1d1_a2_nothing_is_created_before_the_hard_cutoff_is_parsed_and_asked(self) -> None:
+        # adversary-23f9e1d1.json A2: `New-Item -ItemType Directory -Force -Path $WorkDir` ran at line 263, before the cutoff was parsed (359) or asked. The real script, -WorkDir absent:
+        # an expired -HardCutoffUtc / -HardCutoffTs is GATE_CUTOFF exit 3 and the directory is NOT created; an unparseable -HardCutoffUtc / -WaitUntilUtc is USAGE exit 2 and it is not
+        # created either (the cutoff is parsed first). The control (no cutoff, an unreadable share) still creates it and ends exit 4.
+        share = self.case / "empty-share-23f9e1d1-a2"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        cases = (
+            ("expired-utc", ["-HardCutoffUtc", "2000-01-01T00:00:00Z"], 3, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", False),
+            ("expired-counter", ["-HardCutoffTs", "1"], 3, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", False),
+            ("unparseable-hard-cutoff", ["-HardCutoffUtc", "not-an-instant"], 2, r"(?m)^USAGE -HardCutoffUtc 'not-an-instant' is not an ISO 8601 instant", False),
+            ("unparseable-wait-until", ["-WaitUntilUtc", "not-an-instant"], 2, r"(?m)^USAGE -WaitUntilUtc 'not-an-instant' is not an ISO 8601 instant", False),
+            ("control-no-cutoff", [], 4, r"(?m)^GATE_UNREADABLE quiet-probe bachelor ", True),
+        )
+        for name, extra, want_rc, want_text, want_dir in cases:
+            with self.subTest(case=name):
+                work = self.case / f"absent-work-23f9e1d1-{name}"
+                self.assertFalse(work.exists())
+                use_share = share if not want_dir else self.case / "no-such-share-23f9e1d1"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(use_share),
+                        "-AllowShareOverride", "-MaxWaitSec", "30", "-MaxGateSec", "30", "-GatePollSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                text, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, text)
+                self.assertEqual(p.returncode, want_rc, text)
+                self.assertRegex(text, want_text, text)
+                self.assertEqual(work.exists(), want_dir, f"the work dir {'was not' if want_dir else 'was'} created: {text}")
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r12_adv_23f9e1d1_a2_sibling_the_gate_log_runspace_and_the_um_run_runspace_are_not_launched_past_the_hard_cutoff(self) -> None:
+        # A2's siblings (:285, :447): a runspace launched when the cutoff has already passed (the clock read past it after a completed call, or while the runspace was prepared) started
+        # a gate-log append / the um-run call anyway. The subject's own Add-GateLogLineByHardCutoff and Invoke-UmRunByHardCutoff, with the clock past the cutoff at the ask: the append
+        # file is not created, the um-run worker does not run (result .notStarted), and the control (the clock well before the cutoff) still does both.
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        appender = [l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")]
+        self.assertEqual(len(appender), 1)
+        for name, offset, want in (("past-cutoff", "-5", False), ("control-before-cutoff", "60", True)):
+            with self.subTest(case=name):
+                log = self.case / f"gate-23f9e1d1-{name}.log"
+                marker = self.case / f"umrun-23f9e1d1-{name}.marker"
+                script = (
+                    self.lift("Test-HardCutoffPassed", "Add-GateLogLineByHardCutoff", "Invoke-UmRunByHardCutoff")
+                    + appender[0] + "\n"
+                    "$script:GateLogPs = $null; $script:GateLogGivenUp = $false\n"
+                    f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
+                    f"$GateLog = '{log}'; $markerPath = '{marker}'\n"
+                    "$script:UmRunWorker = { param($m) [IO.File]::WriteAllText($m, 'ran'); 'ok' }\n"
+                    "Add-GateLogLineByHardCutoff 'a gate line'\n"
+                    "$r = Invoke-UmRunByHardCutoff @($markerPath)\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ logExists = (Test-Path -LiteralPath $GateLog); markerExists = (Test-Path -LiteralPath $markerPath); timedOut = [bool]$r.timedOut; notStarted = [bool]$r.PSObject.Properties['notStarted'] -and [bool]$r.notStarted })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertEqual(got["logExists"], want, f"gate-log append {'did not run' if want else 'ran past the cutoff'}: {got}")
+                self.assertEqual(got["markerExists"], want, f"um-run worker {'did not run' if want else 'ran past the cutoff'}: {got}")
+                self.assertEqual(got["notStarted"], not want, got)
+                self.assertFalse(got["timedOut"], got)
+        # the main loop reads that result as a refusal that submitted nothing: exit 3 (or the earlier reading's verdict refusal), never a probe answer
+        self.assertIn("if ($umRes.notStarted) {", src)
+        self.assertRegex(src, r"if \(\$umRes\.notStarted\) \{ Write-UmRunWaitsCutoff \"\(written, not submitted\)[^\n]*if \(\$null -ne \$last\) \{ break \}; exit 3 \}")
+
+    def test_r12_adv_23f9e1d1_a2_sibling_a_probe_answer_read_after_the_cutoff_is_not_written_as_raw_evidence(self) -> None:
+        # A2's sibling (:1818): um-run answered before the cutoff, the parent resumed after it (a seam holds it there), and the raw-evidence write STARTED anyway. The real script beside a
+        # fake um-run, the seam holding the parent from the um-run return until 2 s past the cutoff: no raw file is written, the refusal is exit 3 and nothing is published.
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        marker = "            # RAW RETENTION:"
+        self.assertEqual(text.count(marker), 1, "the raw-evidence write has one marker comment")
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=14)).replace(microsecond=0)
+        until = cutoff + timedelta(seconds=2)
+        seam = ("            $wvqUntil = [DateTimeOffset]::Parse('" + until.isoformat() + "', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime\n"
+                "            $wvqMs = ($wvqUntil - [DateTime]::UtcNow).TotalMilliseconds; if ($wvqMs -gt 0) { Start-Sleep -Milliseconds ([int]$wvqMs) }\n")
+        root = self.case / "fake-tree-23f9e1d1-raw"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(marker, seam + marker)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": [{"samples": [1, 1, 1]}]}), encoding="utf-8")
+        share = self.case / "empty-share-23f9e1d1-raw"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        work = self.case / "quiet-work-23f9e1d1-raw"
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share), "-AllowShareOverride",
+                "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0",
+                "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, hung = self.run_reaped(p, 120)
+        self.assertFalse(hung, out)
+        starts = self.umrun_call_starts(root)
+        self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted (before the cutoff): {out}")
+        self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"um-run was called too close to the cutoff (host too slow for this case): {starts} {out}")
+        self.assertEqual(p.returncode, 3, out)
+        self.assertEqual(sorted(f.name for f in work.glob("*.json")), [], f"the probe's raw evidence was written after the hard cutoff: {out}")
+        self.assertRegex(out, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=after-probe", out)
+        self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
+
+    def test_r12_adv_23f9e1d1_class_every_new_step_asks_the_cutoff_first_in_source_order(self) -> None:
+        # the class pinned in source order (the behaviour rows above fail first; this keeps a later edit from moving a step back in front of its ask)
+        import re
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        def body(name: str) -> str:
+            i = src.index(f"function {name}")
+            return src[i:src.index("\n}\n", i) + 3]
+
+        self.assertRegex(src, r"(?m)^function Test-HardCutoffPassed \{ \$null -ne \$hardCutoff -and \(Get-WaitNowUtc\) -ge \$hardCutoff \}$")
+        # (a) the cutoff is parsed before the work dir exists, and asked immediately before it is created
+        mk = src.index("New-Item -ItemType Directory -Force -Path $WorkDir")
+        self.assertEqual(src.count("New-Item -ItemType Directory -Force -Path $WorkDir"), 1)
+        self.assertGreater(mk, src.index("$hardCutoff = $hco.UtcDateTime"), "the work dir is created before the hard cutoff is parsed")
+        self.assertGreater(mk, src.index("$hardCutoff = $hts"), "the work dir is created before the counter cutoff is read")
+        self.assertRegex(src[:mk].rstrip().splitlines()[-1], r"^if \(Test-HardCutoffPassed\) \{ Write-GateRefusal \".*phase=startup.*\"; exit 3 \}$", "the creation is not directly behind the cutoff ask")
+        # (b) Get-GateCount asks before each of its share operations
+        gc = body("Get-GateCount")
+        ops = [m.start() for m in re.finditer(r"(Test-Path|Get-ChildItem) -LiteralPath", gc)]
+        asks = [m.start() for m in re.finditer(r"Test-HardCutoffPassed", gc)]
+        self.assertEqual(len(ops), 4, gc)
+        for o in ops:
+            self.assertTrue(any(0 < o - a < 300 for a in asks), f"a share operation in Get-GateCount has no cutoff ask just before it: {gc[o - 80:o + 40]!r}")
+        # (c) each runspace is asked after its preparation and immediately before BeginInvoke
+        for fn in ("Add-GateLogLineByHardCutoff", "Invoke-UmRunByHardCutoff"):
+            b = body(fn)
+            self.assertEqual(b.count("BeginInvoke()"), 1, b)
+            at = b.index("BeginInvoke()")
+            self.assertTrue(0 < at - b.rindex("Test-HardCutoffPassed", 0, at) < 160, f"{fn}: the cutoff is not asked immediately before the launch")
+            self.assertGreater(b.index("Test-HardCutoffPassed"), b.index("AddScript"), f"{fn}: the ask is before the runspace preparation")
+        # (d) the raw-evidence write is asked
+        raw = src.index('try { $rawPath = Join-Path $WorkDir')
+        self.assertTrue(0 < raw - src.rindex("Test-HardCutoffPassed", 0, raw) < 400, "the raw-evidence write has no cutoff ask in front of it")
 
     def test_r11_sol_s2_a_job_file_write_that_blocks_past_the_hard_cutoff_ends_exit_3_and_submits_nothing(self) -> None:
         # sol S2 on b73beafc, NARROWED by the hub: the hard-cutoff contract is "no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the
