@@ -319,12 +319,25 @@ $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
 # by line endings (an autocrlf checkout) is still the real one, so it is refused every offline seam, -SkipCommittedSpecPreflight among them.
 function Get-NormalisedFileSha256([string]$Path) { Get-DvLegSpecSha256 ([IO.File]::ReadAllBytes($Path)) }
 # (pass 5 A1: the path is the one PowerShell resolved, the one Test-Path above accepted: a RELATIVE -UmRunScript is relative to PowerShell's location, which Set-Location moves and .NET's current directory does not)
-$umRunFull = (Resolve-Path -LiteralPath $UmRunScript).ProviderPath
+# r19 (adversary r19 pass 29 A1, A2): the three script paths were made full with Resolve-Path, which asks the file system before any bound or -DeadlineUtc governs the run (a share that held the request held the
+# batch past the deadline), and which threw outside any catch (a script gone between the Test-Path above and the resolve was exit 1 with a raw error, not the typed BATCH_USAGE exit 2). They are made full
+# LEXICALLY now: PowerShell's own path resolution (its location, a PSDrive, a provider-qualified spelling: the same reading Resolve-Path gives) with no file-system call, then .NET's GetFullPath (lexical too).
+# A spelling that names no file-system path (Env:\x, a registry value: Test-Path calls such an item a leaf) or that cannot be resolved is the typed BATCH_USAGE. Existence is still the Test-Path above.
+function Resolve-ScriptPathLexically([string]$Path) {
+    $provider = $null; $drive = $null; $full = $null; $why = ''
+    try {
+        $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+        if ($null -eq $provider -or $provider.Name -cne 'FileSystem') { $why = "it names no file-system path (provider $(if ($provider) { $provider.Name } else { 'unknown' }))" } else { $full = [IO.Path]::GetFullPath($p) }
+    } catch { $why = "it could not be resolved ($($_.Exception.Message -replace '\s+', ' '))" }
+    if ($why -or -not $full) { Stop-Usage "no script at '$Path': $(if ($why) { $why } else { 'it resolved to no path' })" }
+    $full
+}
+$umRunFull = Resolve-ScriptPathLexically $UmRunScript
 # r3 (adversary pass 8 A1): the file that is checked is the file that RUNS. A relative script path is relative to PowerShell's location, which a child process (the leg, the quiet probe) does not inherit: it starts
 # in the PROCESS directory, so the spelled path would name another file there, after the claim and the lease. Every script is handed on as the full path PowerShell resolved.
 $UmRunScript = $umRunFull
-$QuietScript = (Resolve-Path -LiteralPath $QuietScript).ProviderPath
-$LegScript = (Resolve-Path -LiteralPath $LegScript).ProviderPath
+$QuietScript = Resolve-ScriptPathLexically $QuietScript
+$LegScript = Resolve-ScriptPathLexically $LegScript
 # r3 (adversary r2 pass 6 A1, the 4th run of one class: raw bytes -> line-ending-normalised hash -> BOM -> ...; r3 pass 7 A2: the same BOM defeated every other seam): ANY byte test of "is this the real
 # um-run" is defeated by one more byte-level change, so the bytes are no longer the last word. A run is production-shaped ("real") unless BOTH stand-ins are stand-ins by LOCATION: each resolves (the path
 # PowerShell resolved, every link on the way followed) to a directory outside every git work tree, found by a .git entry on the way up AND by git itself (rev-parse --is-inside-work-tree, through the module's
@@ -461,7 +474,7 @@ $script:CommittedSpecPreflightOn = -not $SkipCommittedSpecPreflight
 # as spelled, except that a RELATIVE root is made absolute against PowerShell's location (lexically: no file-system work here, before -DeadlineUtc), because the bounded child starts in the PROCESS directory (pass 8 A2); '' = the repo the leg script resolves for itself
 # (r4 fix, adversary r4 pass 10 A3: IsPathFullyQualified, not IsPathRooted -- `\repo` is rooted with no drive, which the child resolves on the PROCESS directory's drive)
 $script:CommittedSpecRepoRoot = $(if ($CommittedSpecRepoRoot -and -not [IO.Path]::IsPathFullyQualified($CommittedSpecRepoRoot)) { [IO.Path]::GetFullPath($CommittedSpecRepoRoot, (Get-Location).ProviderPath) } else { $CommittedSpecRepoRoot })
-$script:CommittedSpecLegScript = (Resolve-Path -LiteralPath $LegScript).ProviderPath   # the file Test-Path accepted above, as PowerShell resolved it (a leaf, not the ..\..\.. root, which the bounded child resolves)
+$script:CommittedSpecLegScript = $LegScript   # the file Test-Path accepted above, as PowerShell resolved it at start-up (a leaf, not the ..\..\.. root, which the bounded child resolves; r19 A1/A2 sibling: no second file-system resolve)
 if ($umRunIsReal -and $CommittedSpecScript) { Stop-Usage '-CommittedSpecScript is an offline test seam: with the real um-run.ps1 the committed-spec preflight always runs Test-LegSpecCommitted.ps1' }
 $script:CommittedSpecScript = $(if ($CommittedSpecScript) { [IO.Path]::GetFullPath($CommittedSpecScript, (Get-Location).ProviderPath) } else { Join-Path $here 'Test-LegSpecCommitted.ps1' })   # (pass 8: a relative seam script is run by a child that starts in the PROCESS directory, so it is handed on as the path PowerShell's location gives it)
 if (-not $ExportBudgetScript) { $ExportBudgetScript = Join-Path $here '..\bachelor\export-stage-job.ps1' }

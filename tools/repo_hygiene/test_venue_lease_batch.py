@@ -7167,6 +7167,45 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                     self.assertIn(tail, r.stderr)
                     self.assertNotIn("was not started", r.stderr)
 
+    def _run_with_resolve_path_stub(self, stub_body: str, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, float]:
+        """r19 (adversary r19 pass 29 A1, A2): the unchanged runner, run in a session whose Resolve-Path is a stub (stub_body runs first; a path it lets through is resolved by the real cmdlet)."""
+        args, e = self.batch_cmd(None, *extra, **env)
+        wrapper = self.case / "resolve-path-stub.ps1"
+        wrapper.write_text("function global:Resolve-Path {\n    [CmdletBinding()] param([string]$LiteralPath)\n" + stub_body
+                           + "    Microsoft.PowerShell.Management\\Resolve-Path -LiteralPath $LiteralPath\n}\n" + f"& '{self.runner}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
+        args = [*args[:at], str(wrapper), *args[at + 1:]]
+        t0 = time.monotonic()
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        return r, time.monotonic() - t0
+
+    def test_legspec_committed_r19_a1_a_script_path_on_a_share_that_holds_its_resolution_never_holds_the_batch(self) -> None:
+        """r19 (adversary r19 pass 29 A1): -UmRunScript / -QuietScript / -LegScript were made full with Resolve-Path, which asks the file system, before any bound or -DeadlineUtc governs the run: a share
+        that held the request held the batch past the deadline. The startup resolution is lexical now, so a file system that would hold it is never asked; the existence check stays Test-Path."""
+        self._reset_committed_case()
+        marker = self.case / "resolve-held.txt"
+        stub = (f"    if ($LiteralPath -like '*fake-leg.ps1' -or $LiteralPath -like '*fake-quiet.ps1' -or $LiteralPath -like '*fake-umrun.ps1') {{ [IO.File]::WriteAllText('{marker}', $LiteralPath); [Threading.Thread]::Sleep(75000) }}\n")
+        r, sec = self._run_with_resolve_path_stub(stub, "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=30)))
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertFalse(marker.exists(), "a script path was resolved through the file system at start-up: " + (marker.read_text(encoding="utf-8") if marker.exists() else "") + "\n" + out)
+        self.assertLess(sec, 60.0, "the run was held past its 30 s -DeadlineUtc by a start-up path resolution\n" + out)
+
+    def test_legspec_committed_r19_a2_a_script_path_whose_resolution_fails_is_never_an_untyped_start_up_crash(self) -> None:
+        """r19 (adversary r19 pass 29 A2): a script that Test-Path accepted and that is gone (or unreadable) by the time it was resolved made Resolve-Path throw outside any catch: exit 1 with a raw error, not the
+        typed BATCH_USAGE exit 2. The resolution no longer asks the file system, so it cannot fail that way; a spelling that names no file-system path is the typed BATCH_USAGE."""
+        self._reset_committed_case()
+        r, _sec = self._run_with_resolve_path_stub("    if ($LiteralPath -like '*fake-leg.ps1') { throw [IO.FileNotFoundException]::new('r19 stub: the leg script is gone') }\n")
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertNotIn("r19 stub", out, "the start-up resolution threw outside any catch")
+        self.assertEqual(r.returncode, 0, "the run goes on: nothing at start-up asks the file system to resolve the leg script\n" + out)
+        # a spelling Test-Path calls a leaf but that names no file: an environment variable (the Environment provider's items are leaves)
+        self._reset_committed_case()
+        args, e = self.batch_cmd(None, MLV_R19_NOT_A_SCRIPT="x")
+        args[args.index("-QuietScript") + 1] = "Env:\\MLV_R19_NOT_A_SCRIPT"   # (batch_cmd always names the stand-in quiet script: its value is replaced, not given twice)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertIn("BATCH_USAGE no script at 'Env:\\MLV_R19_NOT_A_SCRIPT': it names no file-system path", r.stderr)
+
     def test_legspec_committed_r6_g10_sweep_a_leg_killed_at_the_lease_end_with_an_unconfirmed_kill_stops_the_run(self) -> None:
         # FIELD_SWEEP: the leg's killConfirmed was never read, so a tree kill that could not be confirmed ended the batch LEASE_EXPIRED and the next batch opened a lease with the child possibly still running
         self.addCleanup(self._kill_fake_leg_pids)
