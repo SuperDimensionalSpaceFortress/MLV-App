@@ -382,6 +382,23 @@ function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
     $w.MaxAdmissionWaitSec = [int][Math]::Min([long]$AdmissionSec, $rest)
     $w
 }
+# r9 pass 2 (adversary-84291577.json A1): the one report spelling of both um-run refusals (too little left for its waits; still running at the cutoff)
+function Write-UmRunWaitsCutoff([string]$Detail) {
+    Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail"
+}
+# r9 pass 2 (adversary-84291577.json A1): the um-run call on its own runspace, waited for until the hard cutoff on the monotonic clock (WaitOne; Get-WaitNowUtc is $t0 plus the Stopwatch
+# time since $t0Ts). Past it: .timedOut, the runspace is asked to stop and is not waited for (a thread blocked in share I/O ends with this process). Else .out is the call's output, and a
+# terminating error inside um-run is rethrown with its own message, as the in-process call threw it.
+function Invoke-UmRunByHardCutoff([scriptblock]$Call, [object[]]$CallArgs) {
+    $ps = [PowerShell]::Create()
+    [void]$ps.AddScript($Call.ToString())
+    foreach ($a in $CallArgs) { [void]$ps.AddArgument($a) }
+    $h = $ps.BeginInvoke()
+    $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
+    if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ timedOut = $true; out = @() } }
+    try { $res = @($ps.EndInvoke($h)) } catch { $e = $_.Exception; while ($null -ne $e.InnerException) { $e = $e.InnerException }; throw [string]$e.Message } finally { $ps.Dispose() }
+    [pscustomobject]@{ timedOut = $false; out = $res }
+}
 function Stop-AtHardCutoffBeforeVerdict {
     if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) {
         Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-verdict: the caller's -HardCutoffUtc/-HardCutoffTs passed before the verdict was printed, no verdict published"
@@ -1708,9 +1725,21 @@ while ($true) {
     }
     # r9 (adversary-c270ccf0.json A1): um-run's own waits are cut to the time left before the hard cutoff, read here, the last clock read before um-run (Get-UmRunProbeWaits)
     $umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds } else { $null }) $MaxAdmissionWaitSec
-    if ($null -eq $umWaits) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId (written, not submitted): under $($UmRunProbeMinSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
-    try {
+    if ($null -eq $umWaits) { Write-UmRunWaitsCutoff "(written, not submitted): under $($UmRunProbeMinSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    # r9 pass 2 (adversary-84291577.json A1): the cut waits bound um-run's own polling, not a stall inside it (a share-root GetAttributes, a job copy) or its wall-clock deadlines
+    # (a clock stepped back stretches them). With a hard cutoff the call runs on its own runspace and is waited for on the MONOTONIC clock only until the cutoff (Invoke-UmRunByHardCutoff);
+    # past it nothing is read or published (GATE_CUTOFF phase=um-run-waits, exit 3, or a measured earlier reading's verdict, which Stop-AtHardCutoffBeforeVerdict then refuses too).
+    # Without one the call runs in-process exactly as before.
+    $umCall = {
+        param($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter)
         $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec $umWaits.TimeoutSec -MaxQueueWaitSec $umWaits.MaxQueueWaitSec -MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)
+        $out
+    }
+    $umArgs = @($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter)
+    try {
+        $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $umCall @umArgs) } } else { Invoke-UmRunByHardCutoff $umCall $umArgs })
+        if ($umRes.timedOut) { Write-UmRunWaitsCutoff "(submitted, not answered by the cutoff): um-run was still running at the caller's -HardCutoffUtc/-HardCutoffTs (a stall inside it, or its wall clock stepped), no reading published"; if ($null -ne $last) { break }; exit 3 }
+        $out = @($umRes.out)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
         $line = @(([string]$r.stdout) -split "`r?`n" | Where-Object { $_ -like 'VENUE_QUIET=*' }) | Select-Object -Last 1
         if ($line) {
