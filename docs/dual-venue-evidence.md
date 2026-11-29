@@ -574,6 +574,15 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
         `EXPORT_PROFILE_FOREIGN`. The same rule applies to outcome markers beside a build without the applied-signal macro. In both cases the class is null.
       * **Linear reader.** The stage-log reader indexes writes, other-run spans and render-decode sums in single passes. Its cost grows linearly with the record
         count, so a 100,000-frame window no longer means 10 billion comparisons.
+    * **r8 (sol r7 B1, B2 = fable r7 B1).** Two more rules:
+      * **Per-frame render containment never depends on one optional stage.** Every frame the render closes is held, whether or not it has a `raw_uint16` record. The
+        decode is built from the stages present: `raw_uint16`, or else its `disk_read` + `decompress`; plus `llrawproc`, or else its `llrawproc_dual_iso` leaf. One frame
+        whose decode does not fit its `debayered_frame` (`processed16_total` when it has none) is `EXPORT_RECORD_INVALID` and the class is unread. A mean over the other
+        frames never hides it.
+      * **Ambiguous attribution.** The render-decode mark is a separate record, so a same-frame run written between a run's outcome and its mark would make the mark
+        follow the wrong run. An unmarked run of a frame that attempted dual-ISO (`applied` or `not_applied`) before that frame's mark is
+        `EXPORT_RECORD_INVALID: DUALISO_ATTRIBUTION_AMBIGUOUS`. The class is then a typed null, never PASS and never FAIL. A `not_attempted` unmarked run (the cache threads'
+        start-up pass) is still set aside. A native record that joins the outcome and the mark is the successor card `EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1`.
     From r5 a run timed `0.000` on every frame is not read as agreement on a **no**-dual-ISO leg either: the figure is rounded to the microsecond (`StageTiming.h` `%.3f`),
     so an attempt under half a microsecond prints it too. That leg's `dualIsoClassAgrees` is null with `DUALISO_APPLIED_UNKNOWN`, while a dual-ISO leg's all-zero run is still
     `CLIP_CLASS_MISMATCH` (no reconstruction takes under half a microsecond).

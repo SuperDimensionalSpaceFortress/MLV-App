@@ -5308,6 +5308,11 @@ $script:ExportDualIsoRenderMarkMissing = 'DUALISO_RENDER_MARK_MISSING'
 $script:ExportDualIsoRenderMacro = 'MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER'
 # r6 (sol r5 B1): every dual-ISO stage the producer writes (StageTiming.h); a tagged record named like one and not in this list is a malformed signal record
 $script:ExportDualIsoKnownStages = @(@('llrawproc_dual_iso') + $script:ExportDualIsoOutcomeStages + @($script:ExportDualIsoRenderMark))
+# r8 (sol r7 B1): an UNMARKED run of a frame that attempted dual-ISO (applied / not_applied) before that frame's render-decode mark leaves the mark's run ambiguous: the
+# reader cannot tell which run the separate mark closes, so the class is a typed null (the atomic record is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's)
+$script:ExportDualIsoAttributionAmbiguous = 'DUALISO_ATTRIBUTION_AMBIGUOUS'
+# r8 (sol r7 B2 = fable r7 B1): the render decode's stages, summed per frame apart, so the per-frame containment is built from the ones present
+$script:ExportRenderDecodeStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'llrawproc_dual_iso')
 $script:ExportSuccessor = 'EXPORT-RENDER-PIPE-TIMING-1'
 $script:ExportRenderPipeOlderBuild = "a build before $($script:ExportSuccessor)"
 # r1 fix 1 (adversary A2 on 00a7cf09): the BASE reader's ProRes shape (2b796198), reproduced exactly for a receipt written before this card over old-format evidence
@@ -6318,6 +6323,7 @@ function Test-DvExportStageLogRecords {
     $markBad = [System.Collections.Generic.List[string]]::new()
     $markRunLine = [hashtable]::new([StringComparer]::Ordinal)   # frame -> the llrawproc line of its first marked run
     $markedOutcomeLines = @{}                                     # the outcome marker lines a valid mark follows
+    $lastMarkLine = [hashtable]::new([StringComparer]::Ordinal)  # r8: frame -> the line of its last valid render-decode mark
     foreach ($mk in $renderMarkRecs) {
         $at = "line $($mk.line) records $($script:ExportDualIsoRenderMark) for frame $($mk.frame)"
         $o = $mk.after
@@ -6328,6 +6334,7 @@ function Test-DvExportStageLogRecords {
         if ($null -eq $d -or $d.stage -cne 'llrawproc_dual_iso' -or $d.frame -cne $mk.frame -or $null -eq $run -or $run.stage -cne 'llrawproc' -or $run.frame -cne $mk.frame) { $markBad.Add("$at after an outcome marker (line $($o.line)) that does not close one llrawproc run of that frame (llrawproc, then llrawproc_dual_iso, then the marker)"); continue }
         if (-not $p16Line.ContainsKey($mk.frame) -or $mk.line -gt $p16Line[$mk.frame]) { $markBad.Add("$at with no processed16_total of that frame after it; the mark is written only inside the render's getMlvProcessedFrame16, which the frame's processed16_total closes"); continue }
         $markedOutcomeLines[$o.line] = $true
+        $lastMarkLine[$mk.frame] = $mk.line
         if (-not $markRunLine.ContainsKey($mk.frame)) { $markRunLine[$mk.frame] = $run.line }
     }
     # (r4 fix 1, adversary 25ae968d A3: and the loop thread decodes frame N only after it wrote the frame before, so the render decode is the frame's last raw_uint16
@@ -6408,8 +6415,12 @@ function Test-DvExportStageLogRecords {
         if (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc' -or $s -ceq 'llrawproc_dual_iso') -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
             $beforeWindow.Add("line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total")
         }
-        if (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc') -and $renderDecodeLine.ContainsKey($f) -and $t.line -lt $p16Line[$f]) {
-            $renderDecodeSum[$f] = $t.msD + $(if ($renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] } else { [decimal]0 })
+        # (r8, sol r7 B2 = fable r7 B1: gathered for EVERY frame the render closes, never only for one that carries a raw_uint16 record -- with every raw_uint16* record
+        # removed no frame was held, and the mean diluted one frame's 100 ms llrawproc inside its 40 ms debayered_frame. Each decode stage is kept apart, so the decode is
+        # built below from the stages that ARE present.)
+        if ($script:ExportRenderDecodeStages -ccontains $s -and $p16Line.ContainsKey($f) -and $t.line -lt $p16Line[$f]) {
+            if (-not $renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] = @{} }
+            $renderDecodeSum[$f][$s] = $t.msD + $(if ($renderDecodeSum[$f].ContainsKey($s)) { $renderDecodeSum[$f][$s] } else { [decimal]0 })
         }
         $perStage[$s][$f] = $(if ($perStage[$s].ContainsKey($f)) { $perStage[$s][$f] + $t.ms } else { $t.ms })
         # (r5, sol r4 B4: and the EXACT [decimal] sum beside it, which the containment means read: a double keeps about 15 digits, so 3500001.000000401 read as
@@ -6419,15 +6430,24 @@ function Test-DvExportStageLogRecords {
     }
     if ($beforeWindow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($beforeWindow.Count) record(s) summed into a frame's render decode lie inside the block of the frame before it, and the one frame loop decodes a frame only after it wrote the one before (first: $($beforeWindow[0]))") }
     $uncontained = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in @($renderDecodeLine.Keys | Sort-Object { [int64]$_ })) {
+    # (r8, sol r7 B2 = fable r7 B1: over every frame the render closes ($p16Line), never keyed on one optional stage: the raw read is raw_uint16, or its disk_read +
+    # decompress leaves when the total is absent; llrawproc is llrawproc, or its dual-ISO leaf when it is absent (the stage tree's own stand-ins, the sum groups). One
+    # frame past its parent's limit is EXPORT_RECORD_INVALID, never diluted by a mean over the other frames.)
+    foreach ($f in @($p16Line.Keys | Sort-Object { [int64]$_ })) {
         # (r6, sol r5 B3: read from the one pass above, never a rescan of every timing record per frame)
-        $decode = $(if ($renderDecodeSum.ContainsKey($f)) { [decimal]$renderDecodeSum[$f] } else { [decimal]0 })
+        $sums = $(if ($renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] } else { @{} })
+        $part = { param($n) if ($sums.ContainsKey($n)) { [decimal]$sums[$n] } else { [decimal]0 } }
+        $rawName = $(if ($sums.ContainsKey('raw_uint16')) { 'raw_uint16' } else { 'raw_uint16_disk_read + raw_uint16_decompress' })
+        $raw = $(if ($sums.ContainsKey('raw_uint16')) { & $part 'raw_uint16' } else { (& $part 'raw_uint16_disk_read') + (& $part 'raw_uint16_decompress') })
+        $llrName = $(if ($sums.ContainsKey('llrawproc')) { 'llrawproc' } else { 'llrawproc_dual_iso' })
+        $decode = $raw + (& $part $llrName)
         $parentName = $(if ($perStageD['debayered_frame'].ContainsKey($f)) { 'debayered_frame' } else { 'processed16_total' })
         if (-not $perStageD[$parentName].ContainsKey($f)) { continue }
         $parent = [decimal]$perStageD[$parentName][$f]
-        if ($decode -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $uncontained.Add("frame $f decodes $decode ms (raw_uint16 + llrawproc from line $($renderDecodeLine[$f])) inside a $parent ms $parentName") }
+        $from = $(if ($renderDecodeLine.ContainsKey($f) -and $renderDecodeLine[$f] -ne $p16Line[$f]) { "from line $($renderDecodeLine[$f])" } else { 'with no raw_uint16 record of its render' })
+        if ($decode -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $uncontained.Add("frame $f decodes $decode ms ($rawName + $llrName $from) inside a $parent ms $parentName") }
     }
-    if ($uncontained.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($uncontained.Count) frame(s) carry no decode of their own render: the last decode before processed16_total does not fit inside that render's debayered_frame, so it is an earlier decode's (first: $($uncontained[0]))") }
+    if ($uncontained.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($uncontained.Count) frame(s) carry no decode of their own render: the decode summed before processed16_total does not fit inside that render's debayered_frame (processed16_total when it has none), so it is no work of that render (first: $($uncontained[0]))") }
     # r8 (adversary r7 A2, Dot): a frame's repeated records for one stage are SUMMED above, and the sum is the value every mean, median and share reads, so it is a timing too:
     # two lines that each conform can add up past the ceiling, and Get-DvExportStageRow would then drop that frame without a word (a stage with no sample, a share of null,
     # and the frame still counted by the window check). Each accumulated per-frame value is held to the same domain as one record, per stage that carries it.
@@ -6511,6 +6531,19 @@ function Test-DvExportStageLogRecords {
         $outcomes[$o.frame] = $(if (-not $outcomes.ContainsKey($o.frame) -or $outcomes[$o.frame] -ceq $word) { $word } else { 'mixed' })
     }
     if ($outcomeBad.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($outcomeBad.Count) dual-ISO outcome marker(s) are not the producer's (video_mlv.c writes exactly one 0.000 marker right after each llrawproc_dual_iso record, of its frame) (first: $($outcomeBad[0]))") }
+    # r8 (sol r7 B1): the render-decode mark is a SEPARATE record after its run's outcome marker, so a same-frame run written between the two makes the mark follow the
+    # wrong run (render run R not_applied, a run C applied, then R's mark read PASS; reversed, a false FAIL). The reader cannot tell which run a mark closes when an
+    # UNMARKED run of that frame that attempted dual-ISO (applied / not_applied) lies before the frame's render-decode mark, so it certifies neither: a typed null class,
+    # never PASS and never FAIL. A not_attempted unmarked run (the MLV cache threads' start-up pass, frames 0..11 of m16-1243 and 0..31 of m16-1456) decides no
+    # attempt and is still set aside. The atomic native record that removes the ambiguity is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's.
+    $ambiguous = [System.Collections.Generic.List[string]]::new()
+    foreach ($o in $outcomeRecs) {
+        if ($markedOutcomeLines.ContainsKey($o.line) -or $script:ExportDualIsoOutcomeWord[$o.stage] -ceq 'not_attempted') { continue }
+        if ($lastMarkLine.ContainsKey($o.frame) -and $o.line -lt $lastMarkLine[$o.frame]) {
+            $ambiguous.Add("line $($o.line) records $($o.stage) for frame $($o.frame), an unmarked run that attempted dual-ISO before that frame's render-decode mark (line $($lastMarkLine[$o.frame]))")
+        }
+    }
+    if ($ambiguous.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($script:ExportDualIsoAttributionAmbiguous): $($ambiguous.Count) dual-ISO outcome marker(s) of a run the render did not mark lie before their frame's render-decode mark, so which run that mark closes is not readable (first: $($ambiguous[0]))") }
     $outcomeUnmarked = [hashtable]::new([StringComparer]::Ordinal)
     if ($outcomeRecs.Count -gt 0) { foreach ($d in $dualRecs) { if (-not $markedDualLines.ContainsKey($d.line)) { $outcomeUnmarked[$d.frame] = $true } } }
     if ($markBad.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($markBad.Count) render-decode mark(s) are not the producer's (video_mlv.c writes one 0.000 $($script:ExportDualIsoRenderMark) right after the outcome marker of each llrawproc run made inside the render's getMlvProcessedFrame16) (first: $($markBad[0]))") }
@@ -6573,6 +6606,7 @@ function Test-DvExportStageLogRecords {
     [pscustomobject]@{ perStage = $perStage; perStageD = $perStageD; clipRecords = $clipRecords; lastPerFrameLine = $lastPerFrameLine; problems = @($problems)
                        outcomeRecords = $outcomeRecs.Count; outcomeInvalid = $outcomeBad.Count + $markBad.Count; outcomes = $outcomes; outcomeUnmarked = $outcomeUnmarked
                        outcomeOtherRunMarkers = $otherRunMarkers; renderMarks = $renderMarkRecs.Count; renderMarkMissing = $markMissing.Count
+                       outcomeAmbiguous = $ambiguous.Count; outcomeAmbiguousFirst = $(if ($ambiguous.Count -gt 0) { $ambiguous[0] } else { $null })
                        recordInvalid = $bad.Count }
 }
 
@@ -6897,6 +6931,12 @@ function Get-DvExportEvidence {
                     if ($records.outcomeInvalid -gt 0) {
                         # (a marker that is not the producer's is typed INVALID above; the class it would carry is not read from the rest, so it never reads true beside it)
                         $why = "EXPORT_RECORD_INVALID: $($records.outcomeInvalid) dual-ISO outcome marker(s) are not the producer's, so the applied signal and the class are not readable"
+                        $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $why
+                        $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $why
+                    }
+                    elseif ($records.outcomeAmbiguous -gt 0) {
+                        # (r8, sol r7 B1: the typed INVALID above names it; the class is a typed null with that reason, never PASS and never FAIL)
+                        $why = "$($script:ExportDualIsoAttributionAmbiguous): $($records.outcomeAmbiguous) unmarked run(s) that attempted dual-ISO lie before their frame's render-decode mark, so the run the mark closes, and the class, are not readable (first: $($records.outcomeAmbiguousFirst))"
                         $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $why
                         $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $why
                     }
