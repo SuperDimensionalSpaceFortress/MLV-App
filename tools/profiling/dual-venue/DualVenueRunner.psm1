@@ -6266,7 +6266,9 @@ function Test-DvExportStageLogRecords {
             if ($null -eq $why -and $msD -gt [decimal]$script:ExportTimingMaxMs) { $why = "is past the $($script:ExportTimingMaxMs) ms ceiling" }
             # (r6, sol r5 B1: a stage spelled like the dual-ISO signal that is none of its records -- llrawproc_dual_iso_appplied, llrawproc_dualiso_applied -- is no
             # other stage's record the reader may skip: it is a malformed signal record, so the log is INVALID and its class is not read)
-            if ($null -eq $why -and $hit.Groups['s'].Value -cmatch '\Allrawproc_dual_?iso' -and -not ($script:ExportDualIsoKnownStages -ccontains $hit.Groups['s'].Value)) {
+            # (r7, adversary 789ab80f A2: "spelled like" is read with every underscore dropped -- llrawproc_dual__iso_not_applied, llrawproc__dual_iso_not_applied and
+            # llrawprocdualiso_applied are that signal's spellings too -- never by one separator pattern a doubled underscore steps past)
+            if ($null -eq $why -and ($hit.Groups['s'].Value -creplace '_', '').StartsWith('llrawprocdualiso', [StringComparison]::Ordinal) -and -not ($script:ExportDualIsoKnownStages -ccontains $hit.Groups['s'].Value)) {
                 $why = "names stage $($hit.Groups['s'].Value), which is no dual-ISO stage the producer writes ($($script:ExportDualIsoKnownStages -join ', '))"
             }
             if ($null -ne $why) { $prev = $null; $prevByFrame.Clear() }
@@ -6396,9 +6398,16 @@ function Test-DvExportStageLogRecords {
     $isEarlierDecode = { param($f, $line) $startupOnly.ContainsKey($f) -or ($earlierEnd.ContainsKey($f) -and $line -le $earlierEnd[$f]) -or (& $inOtherRun $f $line) }
     $earlierDecodeRecords = 0
     $renderDecodeSum = [hashtable]::new([StringComparer]::Ordinal)   # (r6, sol r5 B3: each frame's render-decode sum, gathered in this one pass)
+    # (r7, adversary 789ab80f A3: a record summed into a frame's render decode is the render's own work, and the one frame loop renders frame N only after it wrote the
+    # frame before: so a summed raw_uint16 / llrawproc / llrawproc_dual_iso record of a frame lies AFTER the last pipe write that precedes its processed16_total. One that
+    # lies before it -- a marked run moved inside the previous frame's block, which no raw_uint16 window caught when the frame carries no raw stage -- is no producer's.)
+    $beforeWindow = [System.Collections.Generic.List[string]]::new()
     foreach ($t in $tabled) {
         if (& $isEarlierDecode $t.frame $t.line) { $earlierDecodeRecords++; continue }
         $s = $t.stage; $f = $t.frame
+        if (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc' -or $s -ceq 'llrawproc_dual_iso') -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
+            $beforeWindow.Add("line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total")
+        }
         if (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc') -and $renderDecodeLine.ContainsKey($f) -and $t.line -lt $p16Line[$f]) {
             $renderDecodeSum[$f] = $t.msD + $(if ($renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] } else { [decimal]0 })
         }
@@ -6408,6 +6417,7 @@ function Test-DvExportStageLogRecords {
         $perStageD[$s][$f] = $(if ($perStageD[$s].ContainsKey($f)) { $perStageD[$s][$f] + $t.msD } else { $t.msD })
         $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
     }
+    if ($beforeWindow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($beforeWindow.Count) record(s) summed into a frame's render decode lie inside the block of the frame before it, and the one frame loop decodes a frame only after it wrote the one before (first: $($beforeWindow[0]))") }
     $uncontained = [System.Collections.Generic.List[string]]::new()
     foreach ($f in @($renderDecodeLine.Keys | Sort-Object { [int64]$_ })) {
         # (r6, sol r5 B3: read from the one pass above, never a rescan of every timing record per frame)
@@ -7068,7 +7078,11 @@ function Get-DvExportEvidence {
             $dualSeen = $perStage['llrawproc_dual_iso'].Count -gt 0 -or $records.outcomeRecords -gt 0 -or $records.renderMarks -gt 0
             $foreign = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_PROFILE_FOREIGN', [StringComparison]::Ordinal) })
             $unread = $null
+            # (r7, adversary 789ab80f A1: EVERY EXPORT_RECORD_INVALID the read typed counts, not only the lexical ones: a frame with no dual-ISO record of its own run, an
+            # uncontained or repeated record, a misplaced clip stage or an out-of-order write each make the log no producer's, so its signal is no class either)
+            $invalid = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_RECORD_INVALID', [StringComparison]::Ordinal) })
             if ($records.recordInvalid -gt 0) { $unread = "EXPORT_RECORD_INVALID: $($records.recordInvalid) stage-timing record(s) do not conform, so no record of the log, the dual-ISO signal's included, is read as the producer's and the class is not readable" }
+            elseif ($invalid.Count -gt 0) { $unread = "EXPORT_RECORD_INVALID: stage-timing.log is not the producer's record ($($invalid.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable" }
             elseif ($foreign.Count -gt 0) { $unread = "EXPORT_PROFILE_FOREIGN: stage-timing.log is not bound to build $ExpectedBuildId, so its dual-ISO signal is not this run's and the class is not readable" }
             if ($dualSeen -and $null -ne $unread) {
                 $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unread

@@ -5124,8 +5124,99 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertLess(big["ms"], 120000.0, (small["ms"], big["ms"]))
         self.assertLess(big["ms"], 15.0 * small["ms"], (small["ms"], big["ms"]))
 
+    @staticmethod
+    def q24(stage: str | None = None) -> dict:
+        # (r7: the adversary 789ab80f control Q -- a 24-frame applied cut with no criteria; no buildId, so no header lookup)
+        return prores_case(maxFrames=24, dualIsoExpected=True, stage=piped_stage_log(24, outcome="applied") if stage is None else stage,
+                           batch=batch_log(24, verified=24), criteria=[])
 
-ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
+    def test_r7_adversary_789ab80f_a1_every_typed_record_failure_leaves_the_class_unread(self) -> None:
+        """A1: two records of frame 30 (raw_uint16, llrawproc) ahead of frame 0 read INVALID (an llrawproc run with no dual-ISO record) while dualIsoActiveFrames=24 and
+        dualIsoClassAgrees=true were still published: the r6 rule counted only the lexical failures. Its siblings are every other semantic EXPORT_RECORD_INVALID the
+        reader types (a repeated drain, verify before drain, a write repeated, a dual-ISO share past its llrawproc run): each one leaves the class unread."""
+        clean = piped_stage_log(24, outcome="applied")
+        tag = "[mlv-stage-timing] frame="
+        drain = f"{tag}23 stage=export_pipe_drain ms=100.000\n"
+        verify = f"{tag}23 stage=export_verify ms=200.000\n"
+        write3 = f"{tag}3 stage=export_pipe_write ms=10.000\n"
+        self.assertEqual((clean.count(drain), clean.count(verify), clean.count(write3)), (1, 1, 1))
+        rows = {
+            "frame-30 run with no dual-ISO record (sol input)": f"{tag}30 stage=raw_uint16 ms=9.000\n{tag}30 stage=llrawproc ms=31.000\n" + clean,
+            "drain twice": clean.replace(drain, drain + drain),
+            "verify before drain": clean.replace(drain + verify, verify + drain),
+            "a write twice": clean.replace(write3, write3 + write3),
+            "dual-ISO past its llrawproc run": piped_stage_log(24, outcome="applied", dual_iso_ms=40.0),
+        }
+        proc, got = evidence_cases([self.q24(s) for s in rows.values()] + [self.q24()])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+        self.assertEqual((got[-1]["outcome"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", 24), got[-1])   # (the control: Q itself)
+
+    # (r7, A2: every stage the producer writes for the dual-ISO signal; a generated spelling equal to one of these is no misspelling)
+    DUAL_ISO_KNOWN = ("llrawproc_dual_iso", "llrawproc_dual_iso_applied", "llrawproc_dual_iso_not_applied", "llrawproc_dual_iso_not_attempted", "llrawproc_dual_iso_render")
+
+    def test_r7_adversary_789ab80f_a2_a_dual_iso_spelling_with_any_underscores_is_a_malformed_signal_record(self) -> None:
+        """A2: llrawproc_dual__iso_not_applied and llrawproc__dual_iso_not_applied passed the record grammar, missed the r6 `llrawproc_dual_?iso` prefix and were
+        skipped as some other stage: PASS with the class published. The differential half generates spellings (underscores added, doubled or dropped at seeded
+        random places in the producer's own names) and checks each one against an exact Python oracle: with every underscore dropped it starts llrawprocdualiso and
+        it is none of the producer's names -> INVALID, typed as no dual-ISO stage the producer writes, and the class unread."""
+        import random
+        rng = random.Random(789)
+        names = ["llrawproc_dual__iso_not_applied", "llrawproc__dual_iso_not_applied", "llrawprocdualiso_applied", "llrawproc_dualiso_render"]
+        while len(names) < 12:
+            base = list(rng.choice(self.DUAL_ISO_KNOWN))
+            for _ in range(rng.randint(1, 3)):
+                k = rng.randrange(1, len(base))
+                if base[k] == "_" and rng.random() < 0.5:
+                    del base[k]
+                else:
+                    base.insert(k, "_")
+            n = "".join(base)
+            if re.fullmatch(r"[a-z0-9_]{1,64}", n) and n not in names:
+                names.append(n)
+        oracle = [n.replace("_", "").startswith("llrawprocdualiso") and n not in self.DUAL_ISO_KNOWN for n in names]
+        self.assertTrue(all(oracle[:4]), names[:4])
+        clean = piped_stage_log(24, outcome="applied")
+        mk0 = self.RENDER_MARK.format(0) + "\n"
+        self.assertEqual(clean.count(mk0), 1)
+        proc, got = evidence_cases([self.q24(clean.replace(mk0, mk0 + f"[mlv-stage-timing] frame=0 stage={n} ms=0.000\n")) for n in names] + [self.q24()])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, n, signal in zip(got, names, oracle):
+            if not signal:
+                continue   # (a generated name that IS one of the producer's: a second record of it, typed by the r3-r6 rows, not this one)
+            with self.subTest(stage=n):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("no dual-ISO stage the producer writes" in p for p in g["problems"]), (n, g["problems"]))
+        self.assertGreaterEqual(sum(oracle), 10, list(zip(names, oracle)))
+        self.assertEqual((got[-1]["outcome"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", 24), got[-1])
+
+    def test_r7_adversary_789ab80f_a3_a_marked_run_inside_the_previous_frames_block_is_refused(self) -> None:
+        """A3: with every raw_uint16* record removed, frame 1's marked run (llrawproc, llrawproc_dual_iso, its applied marker, its render-decode mark) moved to just after
+        frame 0's debayered_frame -- before frame 0's write -- read PASS: no raw_uint16 window held it, and the marked run is no other run. The one frame loop decodes
+        frame 1 only after it wrote frame 0, so a summed render-decode record before that write is INVALID and the class unread. Sibling row: the same move with the
+        raw stages kept (already refused, as no decode of frame 1's own render). Control: the raw stages removed and nothing moved still reads PASS."""
+        clean = piped_stage_log(24, outcome="applied")
+        noraw = "".join(l for l in clean.splitlines(keepends=True) if not re.search(r" stage=raw_uint16\S* ", l))
+        tag = "[mlv-stage-timing] frame="
+        run1 = (f"{tag}1 stage=llrawproc ms=31.000\n{tag}1 stage=llrawproc_dual_iso ms=30.000\n{tag}1 stage=llrawproc_dual_iso_applied ms=0.000\n"
+                + self.RENDER_MARK.format(1) + "\n")
+        deb0 = f"{tag}0 stage=debayered_frame ms=40.000\n"
+
+        def moved(text: str) -> str:
+            self.assertEqual((text.count(run1), text.count(deb0)), (1, 1))
+            return text.replace(run1, "").replace(deb0, deb0 + run1)
+
+        proc, got = evidence_cases([self.q24(moved(noraw)), self.q24(moved(clean)), self.q24(noraw)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assert_class_unread(got[0], "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("inside the block of the frame before it" in p for p in got[0]["problems"]), got[0]["problems"])
+        self.assert_class_unread(got[1], "EXPORT_RECORD_INVALID")
+        self.assertEqual((got[2]["outcome"], got[2]["metrics"]["dualIsoActiveFrames"]), ("PASS", 24), got[2])
+
+
+ARTIFACTS_MODULE = ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.
 TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 90' -NoNewWindow -PassThru; "
                      "Set-Content -LiteralPath '{pid_file}' -Value ('' + $c.Id + ' ' + $c.StartTime.ToFileTimeUtc()); Start-Sleep 90")
