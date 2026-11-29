@@ -278,8 +278,11 @@ TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
                   "1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
     }
 
+    /* The fixture receipt has allowCreativeAdjustments off, which (as in the GUI) makes the engine ignore
+     * saturation and vibrance; the sweep turns it on so every stage is measured. */
     MlvPipelineFixture base;
     ASSERT_TRUE(openGraded(&base));
+    base.receipt().setAllowCreativeAdjustments(true);
     ReceiptGradeApplier::applyGrade(&base.receipt(), base.video(), base.processing());
     const std::vector<uint16_t> reference = base.renderFrame16(0);
 
@@ -306,21 +309,35 @@ TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
         { "white-balance", [](ReceiptSettings &r) { r.setTemperature(3000); r.setTint(40); } },
     };
 
+    /* Every stage is measured before anything fails, so one dead stage cannot hide another. */
+    std::string dead;
     for( const Stage &stage : stages )
     {
         MlvPipelineFixture graded;
         ASSERT_TRUE(openGraded(&graded));
+        graded.receipt().setAllowCreativeAdjustments(true);
         stage.change(graded.receipt());
         const ReceiptGradeResult result =
             ReceiptGradeApplier::applyGrade(&graded.receipt(), graded.video(), graded.processing());
         ASSERT_TRUE(result.unsupported.isEmpty());
         const int changed = countDifferentSamples(reference, graded.renderFrame16(0));
-        if( changed <= 0 )
-        {
-            ::minitest::fail(__FILE__, __LINE__, "grade stage changes the rendered frame",
-                             std::string("stage=") + stage.name + " changed=" + std::to_string(changed));
-        }
+        if( changed <= 0 ) dead += std::string(dead.empty() ? "" : ",") + stage.name;
     }
+    ASSERT_EQ(std::string(), dead);
+}
+
+TEST(ReceiptGradeEngine, CreativeAdjustmentsOffIgnoresSaturationLikeTheGui)
+{
+    /* The other side of the switch: with it off, saturation is a no-op in the headless engine too. */
+    MlvPipelineFixture plain;
+    MlvPipelineFixture saturated;
+    ASSERT_TRUE(openGraded(&plain));
+    ASSERT_TRUE(openGraded(&saturated));
+    ASSERT_TRUE(!plain.receipt().allowCreativeAdjustments());
+    saturated.receipt().setSaturation(-80);
+    ReceiptGradeApplier::applyGrade(&plain.receipt(), plain.video(), plain.processing());
+    ReceiptGradeApplier::applyGrade(&saturated.receipt(), saturated.video(), saturated.processing());
+    ASSERT_EQ(0, countDifferentSamples(plain.renderFrame16(0), saturated.renderFrame16(0)));
 }
 
 TEST(ReceiptGradeEngine, UnsupportedStagesAreReported)
