@@ -410,6 +410,26 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         cap_wait = src[src.index('L "START_HEAT_CAP_WAIT'):src.index("if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec")]
         self.assertLess(cap_wait.index("$deadline"), cap_wait.index("Start-Sleep"), "the deadline is read before the sleep, after the append that may have stalled")
 
+    def test_adversary_ec9076a5_a1_a_thermal_poll_sleep_never_runs_past_the_run_deadline(self) -> None:
+        # adversary-ec9076a5.json A1: the base read a 75.4 C unpaced CPU start as clear; this card makes it WAIT, and the poll sleep of that wait (and the busy-retry sleep inside it) was
+        # bounded by the cap and the agent's idle allowance but not by -DeadlineUtc: a 30 s poll with 2 s left held the lease ~28 s past it. The deadline is moved to 1 s ahead at the
+        # THERMAL_WAIT append; the next log line (the next probe, or the batch's deadline stop) must follow within a few seconds, not after the 30 s poll.
+        from datetime import datetime
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner('L "THERMAL_WAIT leg=', '$deadline = [DateTime]::UtcNow.AddSeconds(1); L "THERMAL_WAIT leg=')
+        self.run_batch([self.unpaced], "-ThermalWaitCapSec", "120", "-ThermalPollSec", "30", "-ThermalRequeueMax", "0", FAKE_HEAT="0", FAKE_MEAN="75.4")
+        lines = self.log().splitlines()
+        at = [n for n, l in enumerate(lines) if " THERMAL_WAIT leg=" in l]
+        self.assertTrue(at and at[0] + 1 < len(lines), "the wait was entered and a line follows it (else this test proves nothing)")
+        stamp = lambda l: datetime.strptime(l.split(" ", 1)[0], "%Y-%m-%dT%H:%M:%SZ")
+        gap = (stamp(lines[at[0] + 1]) - stamp(lines[at[0]])).total_seconds()
+        self.assertLess(gap, 10, f"the poll sleep ran past the run deadline: {gap} s between {lines[at[0]][:60]} and {lines[at[0] + 1][:60]}")
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        poll = src[src.index('L "THERMAL_WAIT leg='):src.index("                    continue\n                }\n                # item 11")]
+        self.assertLess(poll.index("$deadline - [DateTime]::UtcNow"), poll.index("Start-Sleep"), "the poll sleep is cut to what is left before -DeadlineUtc")
+        busy = src[src.index("$busySleep = [int][Math]::Max(1,"):src.index("Start-Sleep -Seconds $busySleep")]
+        self.assertIn("$deadline - [DateTime]::UtcNow", busy, "so is the busy-retry sleep of a thermal wait")
+
     def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
         # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log
         # kept the wait read BEFORE the stall. The elapsed wait is stored before any of those checks, so every branch below it carries it.
