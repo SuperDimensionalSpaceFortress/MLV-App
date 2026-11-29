@@ -2484,8 +2484,10 @@ TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
     // fable r5 V2: the header-name's /* erased a live forbidden line, so the negative pin read clean
     const std::string v2 = cpp + "\nvoid r6v2()\n{\n#if __has_include(<x/*y>)\n#endif\n"
                                  "    key.isBright[i] = source.is_bright[i]; // */\n}\n";
-    rows.push_back({ "N4 V2 forbidden line stays visible", true,
-                     has(squeezeText(v2, true), "key.isBright[i]=source.is_bright[i];") });
+    // r8: the header-name holding /* is now refused (an empty view), which a negative guard reads RED like a match
+    const std::string v2view = squeezeText(v2, true);
+    rows.push_back({ "N4 V2 forbidden line stays visible or the view is refused", true,
+                     v2view.empty() || has(v2view, "key.isBright[i]=source.is_bright[i];") });
 
     // A2 verbatim: `#define other (*this)` right before operator=='s return, `#undef other` after it
     const std::string ret = "return raw2ev == other.raw2ev";
@@ -2574,7 +2576,9 @@ TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
     rows.push_back({ "G2 RenderFrameThread.h guard path", true,
                      codePinHoldsOnRaw(hdr, "&&lutGeneration==other.lutGeneration") });
     rows.push_back({ "G3 in-order harness", true, dllHarnessPinsHold(head + allocs + check + tail) });
-    rows.push_back({ "G4 #include <a/*b> then the pin in a function", true,
+    // r8 (key3 r7, FAIL CLOSED): in a skipped group the compiler lexes this /* as a comment opener, so a header-name
+    // holding one is refused everywhere; this former GREEN control is now RED by design
+    rows.push_back({ "G4 #include <a/*b> then the pin in a function (refused since r8)", false,
                      tokenPinHoldsOnRaw("#include <a/*b>\nvoid f()\n{\n    key.lutGeneration = source.lut_generation;\n}\n",
                                         pin818) });
 
@@ -2591,42 +2595,180 @@ TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
     ASSERT_EQ(size_t(0), failed);
 }
 
+// ---- r8 RED rows (sol r7 pass13-A1: four write forms x three buffers; key3 r7 V3, V4, V5; r8 sibling sweep) -------
+// Each row is the guard path a product test runs. On 4070e8ab the N rows FAIL; on r8 all PASS.
+TEST(DualIsoGpuConfigureCache, R8RedFailClosedRows)
+{
+    struct Row
+    {
+        std::string id;
+        bool expected;
+        bool actual;
+    };
+    std::vector<Row> rows;
+    const std::string head = "#include \"dll_test_alloc.h\"\n";
+    const std::string allocs = "int f(size_t n) {\n"
+                               "    uint16_t *alt = dll_test_alloc_u16_zeroed(n, \"alt\", malloc);\n"
+                               "    uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
+                               "    uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n";
+    const std::string check = "    if (!alt || !alt_ref || !back) { free(alt); free(alt_ref); free(back); return 4; }\n";
+    const std::string tail = "    return 0;\n}\n";
+    // B1: sol pass13-A1, every bypass form for EACH buffer, after the checked allocation run
+    for (const char * name : { "alt", "alt_ref", "back" })
+    {
+        const std::string b(name);
+        const std::string forms[4][2] = {
+            { "parenthesized allocation",
+              "    free(" + b + "); (" + b + ") = dll_test_alloc_u16_zeroed(n, \"" + b + "\", malloc); " + b + "[0] = 0;\n" },
+            { "parenthesized address", "    uint16_t **slot = &(" + b + "); *slot = nullptr; " + b + "[0] = 0;\n" },
+            { "reference binding", "    uint16_t *&slot = " + b + "; slot = nullptr; " + b + "[0] = 0;\n" },
+            { "compound write", "    " + b + " += n; " + b + "[0] = 0;\n" },
+        };
+        for (const auto & form : forms)
+            rows.push_back({ "N-B1 " + b + " " + form[0], false,
+                             dllHarnessPinsHold(head + allocs + check + form[1] + tail) });
+    }
+    // r8 sibling sweep of B1 (key3 r7 hardening siblings, and the comma operator): each writes, binds or escapes a
+    // buffer after its check, or hides the write in a macro
+    rows.push_back({ "N-B1s outer alt{nullptr} shadowed by an inner checked run, used outside", false,
+                     dllHarnessPinsHold(head + "int f(size_t n) {\n    uint16_t *alt{nullptr};\n    {\n"
+                                        + allocs.substr(allocs.find('\n') + 1) + check + "    }\n    alt[0] = 0;\n"
+                                        + tail) });
+    rows.push_back({ "N-B1s bitand address", false,
+                     dllHarnessPinsHold(head + allocs + check + "    uint16_t **pp = bitand back; *pp = 0;\n" + tail) });
+    rows.push_back({ "N-B1s increment", false, dllHarnessPinsHold(head + allocs + check + "    alt++;\n" + tail) });
+    rows.push_back({ "N-B1s comma operator write", false,
+                     dllHarnessPinsHold(head + allocs + check + "    (0, alt) = nullptr; alt[0] = 0;\n" + tail) });
+    rows.push_back({ "N-B1s by-reference call", false,
+                     dllHarnessPinsHold(head + allocs + check + "    std::swap(alt, back);\n" + tail) });
+    rows.push_back({ "N-B1s token-pasted write after the check", false,
+                     dllHarnessPinsHold("#include \"dll_test_alloc.h\"\n#define JOIN(a,b) a##b\n" + allocs + check
+                                        + "    JOIN(al,t) = nullptr;\n" + tail) });
+    // GREEN: the real harness, and a synthetic one that only passes each buffer to f_run, memcmp and free
+    rows.push_back({ "G-B1 dll_test.cpp", true, dllHarnessPinsHold(repoText("tools/gpu/backend/dll_test.cpp")) });
+    rows.push_back({ "G-B1 synthetic f_run, memcmp, free", true,
+                     dllHarnessPinsHold(head + allocs + check
+                                        + "    if (f_run(b, &frame, h_in, IGPU_OUT_CPU16, alt, 0) != 0) { return 5; }\n"
+                                          "    const int same = memcmp(alt, alt_ref, n * sizeof(uint16_t)) == 0;\n"
+                                          "    (void)memcmp(back, alt, n);\n    free(alt);\n    free(alt_ref);\n"
+                                          "    free(back);\n    (void)same;\n"
+                                        + tail) });
+
+    // B2: key3 r7 V3, V4, V5, on RenderFrameThread.cpp with the live :818 statement deleted
+    const std::string cpp = repoTextOf("platform/qt/RenderFrameThread.cpp");
+    ASSERT_TRUE(!cpp.empty());
+    const std::string line818 = "key.lutGeneration = source.lut_generation;";
+    const size_t at818 = cpp.find(line818);
+    ASSERT_TRUE(at818 != std::string::npos);
+    const std::string deleted818 = cpp.substr(0, at818) + cpp.substr(at818 + line818.size());
+    const char * const pin818 = "key.lutGeneration=source.lut_generation;";
+    rows.push_back({ "N-B2 V4 #define body holds __has_include(<x/*y>)", false,
+                     tokenPinHoldsOnRaw("#define GUARD_PROBE __has_include(<x/*y>)\n"
+                                        "key.lutGeneration = source.lut_generation;\n// */\n" + deleted818,
+                                        pin818) });
+    rows.push_back({ "N-B2 V3 header-name not closed on its line", false,
+                     tokenPinHoldsOnRaw("#if __has_include(<x/*y\nkey.lutGeneration = source.lut_generation;\n*/ >)\n"
+                                        "#endif\n" + deleted818,
+                                        pin818) });
+    rows.push_back({ "N-B2 V5 unevaluated #elif __has_include(<x/*y>)", false,
+                     tokenPinHoldsOnRaw("#if 1\n#elif __has_include(<x/*y>)\nkey.lutGeneration = source.lut_generation;\n"
+                                        "// */\n#endif\n" + deleted818,
+                                        pin818) });
+    // r8 sibling sweep of B2: a skipped group never forms a header-name, so its /* opens a comment there
+    rows.push_back({ "N-B2s #include <x/*y> in a skipped group", false,
+                     tokenPinHoldsOnRaw("#if 0\n#include <x/*y>\n#endif\nkey.lutGeneration = source.lut_generation;\n"
+                                        "*/\n#endif\n" + deleted818,
+                                        pin818) });
+    // RED on both heads; pins the r8 backslash refusal (a string literal and a quoted header-name end differently)
+    rows.push_back({ "N-B2s quoted header-name with a backslash", false,
+                     tokenPinHoldsOnRaw("#include \"a\\\" /*\nkey.lutGeneration = source.lut_generation;\n*/\n"
+                                        + deleted818,
+                                        pin818) });
+    // GREEN: clean header-names on #if lines (the MainWindow.cpp form), and the real file
+    rows.push_back({ "G-B2 RenderFrameThread.cpp", true, tokenPinHoldsOnRaw(cpp, pin818) });
+    rows.push_back({ "G-B2 #if __has_include(<a/b.h>) at file scope", true,
+                     tokenPinHoldsOnRaw("#if __has_include(<a/b.h>)\n#endif\n" + cpp, pin818) });
+    rows.push_back({ "G-B2 #if defined(__has_include) / #if __has_include(\"x.h\")", true,
+                     tokenPinHoldsOnRaw("#if defined(__has_include)\n#  if __has_include(\"build_buildinfo.h\")\n#  endif\n"
+                                        "#endif\n" + cpp,
+                                        pin818) });
+
+    size_t failed = 0;
+    for (const Row & row : rows)
+    {
+        const bool pass = row.actual == row.expected;
+        failed += pass ? 0 : 1;
+        std::printf("[red-row] r8 %s expected=%d actual=%d %s\n", row.id.c_str(), int(row.expected), int(row.actual),
+                    pass ? "PASS" : "FAIL");
+    }
+    std::printf("[red-row] r8 failed=%llu of %llu\n", static_cast<unsigned long long>(failed),
+                static_cast<unsigned long long>(rows.size()));
+    ASSERT_EQ(size_t(0), failed);
+}
+
 // r6 property (FIX-ROUND-CLASS-SWEEP-1 item 4): generated header-names holding every comment and quote opener, after
 // every include spelling, at file scope. Oracle: the header-name is one opaque token, so the pin in the function after
 // it holds exactly when no `#define key` line follows the header-name.
 TEST(DualIsoGpuConfigureCache, AHeaderNameIsOneOpaqueTokenInGeneratedInputs)
 {
-    const char * const leads[] = { "#include ", "# include ", "%:include ", "#  include_next ", "#if __has_include(",
-                                   "#if __has_include (", "#if __has_include( ", "%:if __has_include_next(",
-                                   // r6 iteration 1 (pass 11 A2): a block comment where a space may stand
-                                   "#if __has_include /**/ (", "#if __has_include(/* c */", "#include/**/",
-                                   "# /**/ include " };
-    const char * const payloads[] = { "x/*y", "a//b", "a'b", "x*/y", "p/*q*/r", "a/b", "c", "/*" };
+    // r8 (key3 r7 V3-V5): the oracle is no longer "one opaque token". The compiler forms a header-name only in an
+    // executed #include or an evaluated #if/#elif, so the guard REFUSES (pin false) any header-name candidate whose
+    // two readings differ: one not closed on its line, a `<...>` holding a comment opener or a quote, a `"..."` holding
+    // a backslash, or `__has_include` anywhere but an #if/#elif line. Everywhere else the pin holds exactly when no
+    // `#define key` line follows. `ifLine` false marks the V4 lead (a #define body).
+    struct Lead
+    {
+        const char * text;
+        const char * suffix;
+        bool ifLine;
+    };
+    const Lead leads[] = { { "#include ", "", true }, { "# include ", "", true }, { "%:include ", "", true },
+                           { "#  include_next ", "", true }, { "#if __has_include(", ")\n#endif", true },
+                           { "#if __has_include (", ")\n#endif", true }, { "#if __has_include( ", ")\n#endif", true },
+                           { "%:if __has_include_next(", ")\n#endif", true },
+                           // r6 iteration 1 (pass 11 A2): a block comment where a space may stand
+                           { "#if __has_include /**/ (", ")\n#endif", true },
+                           { "#if __has_include(/* c */", ")\n#endif", true }, { "#include/**/", "", true },
+                           { "# /**/ include ", "", true },
+                           // r8: key3 r7 V4 (a #define body) and V5 (an #elif after a taken #if)
+                           { "#define GUARD_PROBE __has_include(", ")", false },
+                           { "#if 1\n#elif __has_include(", ")\n#endif", true } };
+    const char * const payloads[] = { "x/*y", "a//b", "a'b", "x*/y", "p/*q*/r", "a/b", "c", "/*", "a\\b" };
+    const auto risky = [](const std::string & payload, bool quoted) {
+        if (quoted) return payload.find('\\') != std::string::npos;
+        return payload.find("/*") != std::string::npos || payload.find("//") != std::string::npos
+               || payload.find('"') != std::string::npos || payload.find('\'') != std::string::npos;
+    };
     size_t cases = 0;
     size_t mismatches = 0;
-    for (const char * lead : leads)
+    for (const Lead & lead : leads)
     {
-        const bool isIf = std::strstr(lead, "if") != nullptr;
         for (const char * payload : payloads)
         {
             for (int quoted = 0; quoted < 2; ++quoted)
             {
-                for (int withDefine = 0; withDefine < 2; ++withDefine)
+                // r8 (key3 r7 V3): closed == 0 moves the closer and the suffix past the pin, onto a later line
+                for (int closed = 0; closed < 2; ++closed)
                 {
-                    std::string input = std::string(lead) + (quoted ? "\"" : "<") + payload + (quoted ? "\"" : ">");
-                    if (isIf) input += ")\n#endif";
-                    input += "\n";
-                    if (withDefine) input += "#define key (decoy)\n";
-                    input += "// */\nvoid f()\n{\n    key.lutGeneration = source.lut_generation;\n}\n";
-                    const bool expected = withDefine == 0;
-                    const bool actual = hasToken(squeezeText(input, true), "key.lutGeneration=source.lut_generation;");
-                    ++cases;
-                    if (actual != expected)
+                    for (int withDefine = 0; withDefine < 2; ++withDefine)
                     {
-                        ++mismatches;
-                        std::printf("[dualiso-configure-cache] header-name mismatch: lead=\"%s\" payload=%s quoted=%d "
-                                    "define=%d expected=%d actual=%d\n",
-                                    lead, payload, quoted, withDefine, int(expected), int(actual));
+                        const std::string closer = std::string(quoted ? "\"" : ">") + lead.suffix;
+                        std::string input = std::string(lead.text) + (quoted ? "\"" : "<") + payload;
+                        if (closed) input += closer;
+                        input += "\n";
+                        if (withDefine) input += "#define key (decoy)\n";
+                        input += "// */\nvoid f()\n{\n    key.lutGeneration = source.lut_generation;\n}\n";
+                        if (!closed) input += "*/ " + closer + "\n";
+                        const bool expected = lead.ifLine && closed && !risky(payload, quoted != 0) && withDefine == 0;
+                        const bool actual = hasToken(squeezeText(input, true), "key.lutGeneration=source.lut_generation;");
+                        ++cases;
+                        if (actual != expected)
+                        {
+                            ++mismatches;
+                            std::printf("[dualiso-configure-cache] header-name mismatch: lead=\"%s\" payload=%s "
+                                        "quoted=%d closed=%d define=%d expected=%d actual=%d\n",
+                                        lead.text, payload, quoted, closed, withDefine, int(expected), int(actual));
+                        }
                     }
                 }
             }
@@ -2635,7 +2777,7 @@ TEST(DualIsoGpuConfigureCache, AHeaderNameIsOneOpaqueTokenInGeneratedInputs)
     std::printf("[dualiso-configure-cache] header-name property: cases=%llu mismatches=%llu\n",
                 static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
     ASSERT_EQ(size_t(0), mismatches);
-    ASSERT_EQ(size_t(12 * 8 * 2 * 2), cases);
+    ASSERT_EQ(size_t(14 * 9 * 2 * 2 * 2), cases);
 }
 
 // ---- r22 (sol r21 #1): the warm-output reuse gate after a native configure whose count is not yet published -------
