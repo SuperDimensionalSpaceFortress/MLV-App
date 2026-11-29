@@ -329,6 +329,13 @@ class SlowWmiBracketCollectionTests(_ProbeCase):
     functions = ["Get-HostLoadSystemTimes", "Get-HostLoadSnapshot", "Get-HostLoadNonSubjectCpuLoadPercent", "Get-HostLoadVerdict"]
     preamble = COMPARE_PREAMBLE
 
+    def _install_wmi_mock(self, mock: str) -> None:
+        # The mock is appended to the probe script (dot-sourced by run.ps1) instead of being joined to the leg snippet with a python `+`: test_hidden_spawn_flags
+        # reads a `+` of named strings that holds a Start-Process as a run-time built launch it cannot prove hidden (NamedTestFixtureTests, lines 349/357 at r1),
+        # while the snippet below stays one literal that is judged on its own text (-WindowStyle Hidden).
+        with self.probe.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + mock)
+
     @unittest.skipUnless(os.name == "nt", "needs the Windows-only GetSystemTimes syscall (systemTimesCollected)")
     def test_red_a_bracket_on_a_wmi_slower_than_two_seconds_is_collected(self) -> None:
         # RED at the old default (-OperationTimeoutSec 2: COLLECTED=False, ERROR=collection failed: CimException), GREEN at the new one.
@@ -346,7 +353,8 @@ class SlowWmiBracketCollectionTests(_ProbeCase):
     def test_a_collected_quiet_leg_through_a_slow_wmi_is_counted(self) -> None:
         # the whole path: real brackets and interior sample -> the smoke's own verdict -> the block the smoke writes -> VenueChain's strict reader. Bar 100 so only
         # coverage (never this host's own load) can make it unknown.
-        proc = self.run_snippet(_SLOW_WMI_MOCK + _LEG_SNAPSHOTS)
+        self._install_wmi_mock(_SLOW_WMI_MOCK)
+        proc = self.run_snippet(_LEG_SNAPSHOTS)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("BEFORE_COLLECTED=True AFTER_COLLECTED=True DURING_COLLECTED=True", proc.stdout)
         self.assertIn("STANDING=quiet PROVISIONAL=False COLLECTED=True", proc.stdout)
@@ -354,9 +362,9 @@ class SlowWmiBracketCollectionTests(_ProbeCase):
 
     def test_an_uncollected_bracket_is_still_unknown_and_not_counted(self) -> None:
         # a WMI that never answers: the brackets read collected=false, the standing is unknown and the leg is refused as REFERENCE_PROVISIONAL. Holds on every OS.
-        proc = self.run_snippet(_DEAD_WMI_MOCK + _LEG_SNAPSHOTS) if os.name == "nt" else self.run_snippet(
-            _DEAD_WMI_MOCK
-            + "$before = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectNotYetStarted\n"
+        self._install_wmi_mock(_DEAD_WMI_MOCK)
+        proc = self.run_snippet(_LEG_SNAPSHOTS) if os.name == "nt" else self.run_snippet(
+            "$before = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectNotYetStarted\n"
             "$after = Get-HostLoadSnapshot -TopProcessCount 3\n"
             "$block = [pscustomobject]@{ before = $before; during = @(); after = $after; state = 'unknown'; provisional = $true; reason = 'x' }\n"
             "$standing = ConvertFrom-VenueSmokeHostLoad -HostLoad $block\n"
