@@ -393,6 +393,23 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertLess(cap_wait.index("Get-IdleAllowanceSec"), cap_wait.index("Start-Sleep"), "the idle allowance is read again after the log, before the sleep")
         self.assertNotIn("waitSec = [int]$ThermalWaitCapSec", cap_wait, "the recorded wait is never the cap by assignment")
 
+    def test_adversary_ea4fbc7e_a1_the_cap_rest_sleep_never_runs_past_the_run_deadline(self) -> None:
+        # adversary-ea4fbc7e.json A1: the rest-of-the-cap sleep consulted the agent's idle allowance and the lease room but not -DeadlineUtc, so a leg warm at the cap's edge slept up to
+        # ~60 s past an explicit deadline with the lease held. Cap 10 s, probes about 5-8 s (the budget is spent at ~6 s, rest ~4 s): the run deadline is moved to 1 s ahead just before the
+        # START_HEAT_CAP_WAIT append, so the rest no longer fits before it. The leg is then NOT admitted on a wait that ended early: it is skipped and re-queued as when the room is short.
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner('L "START_HEAT_CAP_WAIT leg=', '$deadline = [DateTime]::UtcNow.AddSeconds(1); L "START_HEAT_CAP_WAIT leg=')
+        r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "10", "-ThermalPollSec", "2", "-ThermalRequeueMax", "0", FAKE_PROBE_SLEEP="4", FAKE_HEAT="0", FAKE_MEAN="75.4")
+        self.assertIn("START_HEAT_CAP_WAIT", self.log(), "the rest of the cap was planned (else this test proves nothing)")
+        self.assertEqual([x for x in self.kinds() if x.startswith("LEG:")], [], "a leg is never launched on a cap rest that cannot end before -DeadlineUtc")
+        [b] = self.batches()
+        self.assertEqual(len(b["legs"]), 1, f"the leg is skipped on a typed row, not slept on past the deadline and lost: {b['legs']} / {b.get('endReason')}")
+        [row] = b["legs"]
+        self.assertEqual((row["status"], row["counted"], row["outcome"]), ("THERMAL_HOT_SKIPPED", False, "NOT_RUN"), row)
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        cap_wait = src[src.index('L "START_HEAT_CAP_WAIT'):src.index("if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec")]
+        self.assertLess(cap_wait.index("$deadline"), cap_wait.index("Start-Sleep"), "the deadline is read before the sleep, after the append that may have stalled")
+
     def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
         # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log
         # kept the wait read BEFORE the stall. The elapsed wait is stored before any of those checks, so every branch below it carries it.

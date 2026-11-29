@@ -3037,7 +3037,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 if ($null -ne $startDec -and $startDec.decision -cin @('CAP_HIT_WARM', 'CAP_HIT_UNKNOWN') -and [int]$gs.waitSec -lt $ThermalWaitCapSec) {
                     $capLeft = [int]($ThermalWaitCapSec - [int]$gs.waitSec)
                     $roomNow = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
-                    if ($capLeft -le [long](Get-IdleAllowanceSec) -and ($roomNow - $capLeft - $legBudget) -ge 1) {
+                    # adversary-ea4fbc7e.json A1: the rest of the cap also ends before -DeadlineUtc (the launch below ends the batch DEADLINE at or after it, so a sleep that ran past it would only lose the leg)
+                    if ($capLeft -le [long](Get-IdleAllowanceSec) -and ($roomNow - $capLeft - $legBudget) -ge 1 -and [DateTime]::UtcNow.AddSeconds($capLeft + 1) -lt $deadline) {
                         L "START_HEAT_CAP_WAIT leg=$($leg.name) batch=$batchNo verdict=$startVerdict waitSec=$($gs.waitSec) capSec=$ThermalWaitCapSec capLeftSec=$capLeft (no further re-probe fits inside the cap: the rest of it is waited out, then the leg runs tagged)"
                         # adversary-b51c2634.json A2 / A3: the log append above may have stalled, so what is left of the cap, of the agent's idle allowance and of the lease room is read AGAIN with the
                         # clock now (the sleep is no longer the one planned before the append), and the wait the row records is the elapsed time, not the cap. When the append used up the rest of the
@@ -3049,7 +3050,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $elapsedAfterLog; remainingSec = 0 }
                         $th.waitSec = $elapsedAfterLog
                         $roomAfterLog = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
-                        if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1) {
+                        # (the deadline is read again here too: the append above may have stalled, and a stalled one must not start a sleep that ends past -DeadlineUtc)
+                        if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1 -and [DateTime]::UtcNow.AddSeconds($capLeftNow + 1) -lt $deadline) {
                             if ($capLeftNow -gt 0) { Start-Sleep -Seconds $capLeftNow }
                             $waitedSec = [int][Math]::Max([int]$ThermalWaitCapSec, (Get-ThermalElapsedSec $th -Ceiling))
                             $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $waitedSec; remainingSec = 0 }
