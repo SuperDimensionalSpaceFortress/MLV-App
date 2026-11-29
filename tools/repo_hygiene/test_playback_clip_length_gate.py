@@ -956,6 +956,8 @@ _OVERRUN_2397 = dict(_OVERRUN_BASE, total_frames=1200, clip_seconds=50.05, requi
 
 # (name, summary fields, window, launch_only, require_window_stop, clip_frames, expect invalid, expect PLAY_OVERRAN_WINDOW,
 #  expect INVALID_LOOPED)
+_HUGE_WINDOW = 400000000000000000     # seconds; x 24 fps = 9.6e18 frames, past every exact count the exactness rows below use
+_HUGE_CLIP = 1000000000000000000      # clip_seconds that keeps `clip under max(floor, window)` quiet for that window
 OVERRUN_CASES = [
     ("O1 F1 8bcdb433, true count", _OVERRUN_F1, 25, False, True, 2859, True, True, False),
     ("O2 F1 with the recorded 1671 count", _OVERRUN_F1, 25, False, True, 1671, True, True, False),
@@ -981,22 +983,27 @@ OVERRUN_CASES = [
     ("O10 a counter of 9e15", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=9000000000000000),
      25, False, True, 1200, True, True, False),
     # adversary f408901c A2: past 2^53 a double cannot hold the difference (49 frames read as 48); the overrun is exact.
+    # r10: the rows whose REQUIREMENT is a huge exact count carry a window and a clip length that count is consistent with
+    # (_HUGE_WINDOW x 24 fps covers it), because the loop verdict now refuses a requirement past ceil(window x native fps).
     ("O11 an exact overrun past 2^53", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=9007199254741041,
-                                             required_source_frames=9007199254740992), 25, False, True, 1200, True, True, False),
+                                             required_source_frames=9007199254740992, clip_seconds=_HUGE_CLIP), _HUGE_WINDOW, False, True, 1200, True, True, False),
     ("O11 the same at the tolerance", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=9007199254741040,
-                                            required_source_frames=9007199254740992), 25, False, True, 1200, False, False, False),
+                                            required_source_frames=9007199254740992, clip_seconds=_HUGE_CLIP), _HUGE_WINDOW, False, True, 1200, False, False, False),
     # r5 (sol r1 B1): the same exactness for a counter printed in DECIMAL form. The parser used to read "...1041.0" as a double
     # (9007199254741040), so a 49-frame overrun read as 48 and passed.
     ("O12 a decimal-form overrun past 2^53", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254741041.0",
-                                                   required_source_frames=9007199254740992), 25, False, True, 1200, True, True, False),
+                                                   required_source_frames=9007199254740992, clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, True, True, False),
     ("O12 the decimal form at the tolerance", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254741040.0",
-                                                    required_source_frames="9007199254740992.0"), 25, False, True, 1200, False, False, False),
+                                                    required_source_frames="9007199254740992.0", clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, False, False, False),
     # r5 (sol r1 B3): a counter outside the signed 64-bit range is a typed verdict, never an exception that loses it (exit 43).
     ("O13 a counter past signed 64", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=9223372036854775808),
      25, False, True, 1200, True, True, False),
     ("O14 a requirement past signed 64 is an unknown window",
-     dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=9223372036854775810, required_source_frames=9223372036854775808),
-     25, False, True, 1200, True, False, False),
+     dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=9223372036854775810, required_source_frames=9223372036854775808,
+          clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, True, False, False),
     ("O15 a wrap count past signed 64 is a wrap", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=648,
                                                        wrap_count=9223372036854775808), 25, False, True, 1200, True, False, True),
     ("O16 an fps override past signed 64 is an override", dict(_OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced=648,
@@ -1019,14 +1026,17 @@ OVERRUN_CASES = [
         first_presented_frame="9.007199254740991e15", last_presented_frame="9.007199254740990e15"),
      25, False, True, 1200, True, False, True),
     ("O21 a counter read as 2^53 is refused, not rounded into a pass", dict(
-        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740993e0", required_source_frames=9007199254740944),
-     25, False, True, 1200, True, False, False),
+        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740993e0", required_source_frames=9007199254740944,
+        clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, True, False, False),
     ("O22 an exact double below 2^53 keeps its 49-frame overrun", dict(
-        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740991e0", required_source_frames=9007199254740942),
-     25, False, True, 1200, True, True, False),
+        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740991e0", required_source_frames=9007199254740942,
+        clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, True, True, False),
     ("O22 the same at the tolerance", dict(
-        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740990e0", required_source_frames=9007199254740942),
-     25, False, True, 1200, False, False, False),
+        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740990e0", required_source_frames=9007199254740942,
+        clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, False, False, False),
     # r8 (adversary 3701447f A1): the same endpoints spelled as whole-number doubles (the exponent form of an integer literal), where
     # only the exact read of the double (not the text check) tells 9007199254740991 from 9007199254740990.
     ("O25 reversed endpoints spelled as whole doubles are a wrap", dict(
@@ -1034,8 +1044,9 @@ OVERRUN_CASES = [
         first_presented_frame="9007199254740991e0", last_presented_frame="9007199254740990e0"),
      25, False, True, 1200, True, False, True),
     ("O25 a counter one frame short of the requirement is short, not rounded up", dict(
-        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740989e0", required_source_frames=9007199254740990),
-     25, False, True, 1200, True, False, False),
+        _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="9007199254740989e0", required_source_frames=9007199254740990,
+        clip_seconds=_HUGE_CLIP),
+     _HUGE_WINDOW, False, True, 1200, True, False, False),
     # r8b (adversary 820377cc A1): the exponent counts -- a fraction written with a negative exponent is not an integer.
     ("O26 a fractional counter in negative-exponent form is refused", dict(
         _OVERRUN_2397, native_fps=24, pace_fps=24, source_advanced="59999999999999999999999999999999e-29"),

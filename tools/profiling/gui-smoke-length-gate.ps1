@@ -1123,6 +1123,14 @@ function Get-GuiSmokeLoopVerdict {
         if ($RequireWindowStop -and $null -ne $overrunAdvanced -and $null -ne $overrunRequired -and $null -ne $overrunFps -and
             $overrunRequired -ge 1 -and $overrunFps -gt 0) {
             $tolerance = [Math]::Ceiling($script:GuiSmokePlayOverrunToleranceSeconds * $overrunFps)
+            # r10 (adversary cfd11300 A1): the receipt's own requirement is ceil(window x NATIVE fps) (one frame of slack for the fps the app
+            # prints to 3 decimals). A requirement past that is not the window asked for, and an overrun measured against it would let a
+            # Play of 2x the window read as clean (advanced = required = 1200 for a 25 s window at 24 fps).
+            $windowFrames = [Math]::Ceiling($WindowSeconds * [double]$overrunFps)
+            $frameWhole = { param($v) $(if ($v -is [decimal]) { $v } else { [double]$v }).ToString('0', [Globalization.CultureInfo]::InvariantCulture) }
+            if ([double]$overrunRequired -gt ($windowFrames + 1)) {
+                $failures += "PLAY_OVERRAN_WINDOW: required_source_frames=$(& $frameWhole $overrunRequired) is past ceil(window=$WindowSeconds s x native_fps=$overrunFps)=$(& $frameWhole $windowFrames); the receipt's requirement is not the window requested, so the Play ran past it."
+            }
             $overrun = $overrunAdvanced - $overrunRequired
             if ($overrun -gt $tolerance) {
                 $overranWindow = $true
@@ -1228,7 +1236,7 @@ function Get-GuiSmokeProfileReceiptSummary {
     # binary's receipt -- which has no admission field -- skipped the oracle and exited 0).
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-    try { $document = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json } catch { return $null }
+    try { $rawJson = Get-Content -LiteralPath $Path -Raw; $document = $rawJson | ConvertFrom-Json } catch { return $null }
     if ($null -eq $document -or $null -eq $document.PSObject.Properties['metadata'] -or $null -eq $document.metadata) { return $null }
     $m = $document.metadata
     $get = { param($name) if ($m.PSObject.Properties[$name]) { $m.$name } else { $null } }
@@ -1239,6 +1247,14 @@ function Get-GuiSmokeProfileReceiptSummary {
     foreach ($pair in @(@('source_advanced', 'source_advanced'), @('required_source_frames', 'required_source_frames'),
                         @('native_fps', 'native_fps'), @('pace_fps', 'pace_fps'), @('wrap_count', 'play_wrap_count'))) {
         $value = & $get $pair[1]
+        # r10 (adversary cfd11300 A2): ConvertFrom-Json hands a long fraction ("479.99999999999999999999999999999") back as the double 480,
+        # which the exact reader then accepts as an integer the receipt never held. A COUNT whose own JSON text is not an integer literal
+        # stays that text, so the exact reader refuses it (native_fps / pace_fps are legitimately fractional and are left alone).
+        if ($value -is [double] -and @('source_advanced', 'required_source_frames', 'wrap_count') -contains $pair[0]) {
+            foreach ($literal in [regex]::Matches($rawJson, '"' + [regex]::Escape($pair[1]) + '"\s*:\s*(-?[0-9][0-9.eE+-]*)')) {
+                if (-not (Test-GuiSmokeIntegerLiteral -Text $literal.Groups[1].Value)) { $value = $literal.Groups[1].Value; break }
+            }
+        }
         if ($null -ne $value) { $summary[$pair[0]] = $value }
     }
     $override = & $get 'fps_override_active'
@@ -1252,6 +1268,11 @@ function Get-GuiSmokeProfileReceiptSummary {
         $summary['wrapped'] = if ($wrapRead.ok) { [int]($wrapRead.value -gt 0) } else { 1 }
     }
     $admitted = & $get 'programmatic_play_admitted'
+    if ($admitted -is [double]) {
+        foreach ($literal in [regex]::Matches($rawJson, '"programmatic_play_admitted"\s*:\s*(-?[0-9][0-9.eE+-]*)')) {
+            if (-not (Test-GuiSmokeIntegerLiteral -Text $literal.Groups[1].Value)) { $admitted = $literal.Groups[1].Value; break }
+        }
+    }
     if ($null -ne $admitted) {
         $admittedRead = Get-GuiSmokeExactCounter -Value $admitted
         $summary['play_admitted'] = if ($admittedRead.ok) { $admittedRead.value } else { $admitted }

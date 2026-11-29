@@ -79,6 +79,68 @@ class DecisionIsOnTheExactValuesTests(unittest.TestCase):
         self.assertTrue(verdict["invalid"], verdict)
         self.assertFalse(_source_frames(source_advanced=480, required_source_frames=480)["invalid"])
 
+    def _overrun_verdict(self, window: int, **fields: object) -> dict:
+        base = dict(run_nonce=RUN_NONCE, source_advanced=1200, required_source_frames=1200, native_fps=24, pace_fps=24, fps_override=0,
+                    wrapped=0, wrap_count=0, clip_seconds=50, total_frames=1200, presented_frames=1000, first_presented_frame=0,
+                    last_presented_frame=1199)
+        base.update(fields)
+        proc = _pwsh(f". {_q(GATE)}; $s = {_q(json.dumps(base))} | ConvertFrom-Json; "
+                     f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ClipFrames 1200 -ExpectedRunNonce {_q(RUN_NONCE)} "
+                     "-RequireWindowStop $true | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_r10_a1_a_requirement_past_the_window_is_not_a_clean_play(self) -> None:
+        # 1200 source frames at 24 fps is 50 s; a receipt that requires 1200 for a 25 s window has enlarged its own window.
+        verdict = self._overrun_verdict(25)
+        self.assertTrue(verdict["invalid"], verdict)
+        self.assertIn("PLAY_OVERRAN_WINDOW", json.dumps(verdict["failures"]))
+
+    def test_r10_a1_the_requirement_of_the_window_asked_for_is_clean(self) -> None:
+        self.assertFalse(self._overrun_verdict(25, source_advanced=600, required_source_frames=600, presented_frames=600,
+                                               last_presented_frame=599)["invalid"])
+        # one frame of slack for the fps the app prints to 3 decimals; two is a different window
+        self.assertFalse(self._overrun_verdict(25, source_advanced=601, required_source_frames=601, presented_frames=600,
+                                               last_presented_frame=599)["invalid"])
+        self.assertTrue(self._overrun_verdict(25, source_advanced=602, required_source_frames=602, presented_frames=600,
+                                              last_presented_frame=599)["invalid"])
+
+    def _profile_summary(self, metadata: dict) -> dict:
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="profile-receipt-") as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            receipt.write_text(json.dumps({"metadata": metadata}), encoding="utf-8")
+            proc = _pwsh(f". {_q(GATE)}; $s = Get-GuiSmokeProfileReceiptSummary -Path {_q(receipt)}; "
+                         f"Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(RUN_NONCE)} | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_r10_a2_a_profile_receipt_fraction_the_json_parser_rounded_is_refused(self) -> None:
+        # ConvertFrom-Json reads 479.99999999999999999999999999999 as the double 480; only the receipt's own text knows it was a fraction.
+        metadata = dict(run_nonce=RUN_NONCE, native_fps=24, pace_fps=24, fps_override_active=False, play_wrap_count=0,
+                        programmatic_play_admitted=1, required_source_frames=480)
+        import tempfile
+        for field, literal in (("source_advanced", "479.99999999999999999999999999999"),
+                               ("required_source_frames", "480.00000000000000000000000000001")):
+            with self.subTest(field):
+                with tempfile.TemporaryDirectory(prefix="profile-receipt-") as tmp:
+                    body = dict(metadata, source_advanced=480)
+                    raw = json.dumps({"metadata": body}).replace(f'"{field}": 480', f'"{field}": {literal}')
+                    self.assertIn(literal, raw)
+                    receipt = Path(tmp) / "receipt.json"
+                    receipt.write_text(raw, encoding="utf-8")
+                    proc = _pwsh(f". {_q(GATE)}; $s = Get-GuiSmokeProfileReceiptSummary -Path {_q(receipt)}; "
+                                 f"Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(RUN_NONCE)} | ConvertTo-Json -Compress -Depth 4")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                verdict = json.loads(proc.stdout)
+                self.assertTrue(verdict["invalid"], verdict)
+                self.assertIn("is not an exact integer", json.dumps(verdict["failures"]))
+
+    def test_r10_a2_an_ordinary_profile_receipt_is_still_clean(self) -> None:
+        verdict = self._profile_summary(dict(run_nonce=RUN_NONCE, source_advanced=480, required_source_frames=480, native_fps=23.976,
+                                             pace_fps=23.976, fps_override_active=False, play_wrap_count=0, programmatic_play_admitted=1))
+        self.assertFalse(verdict["invalid"], verdict)
+
     def _mutant_source_frames(self, old: str, new: str, **fields: object) -> dict:
         text = GATE.read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertEqual(text.count(old), 1, f"mutation anchor missing: {old}")
