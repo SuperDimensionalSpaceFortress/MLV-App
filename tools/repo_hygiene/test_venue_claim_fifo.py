@@ -1052,11 +1052,29 @@ exit $LASTEXITCODE
             self.assertLess(gate.index("$script:GateWaited = $true"), gate.index(sleep))
         loop = src[src.index("    Wait-QueueGate 'quiet-probe'"):]
         write_at = loop.index("[IO.File]::WriteAllText($jobFile")
-        call_at = loop.index("& $umRun -ScriptPath $jobFile")
         checks = [m.start() for m in re.finditer(re.escape("if (Test-WaitCutoffRefusesProbe) {"), loop)]
         self.assertTrue(any(c < write_at for c in checks), "no cutoff check between the gate's CLEAR and the job-file write")
-        self.assertTrue(any(write_at < c < call_at for c in checks), "no cutoff check between the job-file write and the um-run submission")
-        self.assertEqual(loop.count("& $umRun "), 1, "a second submission site needs its own cutoff check")
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (hosted CI 46273499162; r9 pass 3, adversary-bab29ded.json A2, moved the call): um-run is called ONLY inside the top-level
+        # $script:UmRunWorker literal, and the loop submits a probe at exactly two sites, the in-process worker call (no hard cutoff) and Invoke-UmRunByHardCutoff (with one), which
+        # runs that literal's text on its own runspace. Each submission site sits after the job-file write AND after a cutoff check that follows it; a cutoff check moved after
+        # either site, or a third site, fails here.
+        self.assertEqual(src.count("& $umRun "), 1, "um-run has one call site: the worker literal")
+        worker = src[src.index("$script:UmRunWorker = {"):]
+        worker = worker[:worker.index("\n}\n") + 3]
+        self.assertIn("& $umRun -ScriptPath $jobFile ", worker, "the one um-run call is inside the worker literal")
+        self.assertEqual(src.count("& $script:UmRunWorker"), 1, "the worker runs in-process at one site")
+        self.assertEqual(src.count("$script:UmRunWorker.ToString()"), 1, "the worker's text goes to one runspace")
+        runner = src[src.index("function Invoke-UmRunByHardCutoff"):]
+        runner = runner[:runner.index("\n}\n") + 3]
+        self.assertIn("$script:UmRunWorker.ToString()", runner, "the runspace runs the worker literal")
+        self.assertEqual(len(re.findall(r"Invoke-UmRunByHardCutoff\s+\$", src)), 1, "the runspace call has one site")
+        sites = [loop.index("& $script:UmRunWorker @umArgs"), loop.index("Invoke-UmRunByHardCutoff $umArgs")]
+        for site in sites:
+            self.assertLess(write_at, site, "a probe is submitted before its job file is written")
+            self.assertTrue(any(write_at < c < site for c in checks), f"no cutoff check between the job-file write and the submission at loop offset {site}")
+        # and the hard cutoff's last ask (too little left for um-run's waits) sits between that check and both sites
+        waits_at = loop.index("if ($null -eq $umWaits) {")
+        self.assertTrue(any(write_at < c < waits_at for c in checks) and waits_at < min(sites), "the um-run waits refusal is not between the cutoff check and the submission")
 
     # ---------------------------------------------------------------- r12 (adversary-7fdbd64d.json A2): a um-run stall after the last cutoff check
     # The real Wait-VenueQuiet.ps1, copied with venues.json and its sibling modules, beside a FAKE um-run.ps1 (the script resolves '..\um-run.ps1' from its own folder). The
@@ -1254,6 +1272,136 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertLess(tail.index("FOREIGN_FLOOR owners="), tail.rindex(ask))
         self.assertTrue(tail[tail.rindex(ask):].lstrip().startswith(ask + "\nWrite-Gate \"$verdict mean="), tail[tail.rindex(ask):][:200])
         self.assertIn("function Stop-AtHardCutoffBeforeVerdict", src)
+
+    # ---------------------------------------------------------------- r10 (adversary-656e2caf.json A1): a refusal line's -GateLog append
+    # A hard-cutoff refusal with time still left (Wait-VenueQuiet.ps1 :1744, too little for um-run's waits) went through Write-Gate, whose synchronous Add-Content to -GateLog could
+    # throw (another process holding the log with FileShare.None: the uncaught error ended the script with exit 1, which the batch reads as VENUE_QUIET_UNKNOWN, code 6, instead of the
+    # typed exit 3) or stall (a network append: the caller held ~30 s past the cutoff). Siblings: the before-write / before-submit / after-probe / before-verdict GATE_CUTOFF lines and
+    # GATE_BUSY. Two seams on a COPY of the script (production never sets them), in Write-Gate: WVQ_LOCK_AFTER opens the log with FileShare.None right after a matching line has been
+    # appended (the finding's "after the initial GATE append, another process holds GateLog"), WVQ_LOCK_BEFORE right before a matching line's own append; the r8 stall seam
+    # (WVQ_STALL_PATTERN / WVQ_STALL_UNTIL) models the slow append.
+    LOCK_AFTER_ANCHOR = "    if ($GateLog) { $Line | Add-Content -LiteralPath $GateLog }\n"
+
+    @staticmethod
+    def lock_seam(env: str) -> str:
+        return (f"    if ($env:{env} -and $GateLog -and $Line -match $env:{env} -and -not (Test-Path variable:script:WvqLock)) {{ $script:WvqLock = [IO.File]::Open($GateLog, "
+                "[IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }\n")
+
+    def seamed_log_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(self.STALL_ANCHOR), 1, "the stall seam anchors on Write-Gate's first statement")
+        self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1, "the lock seam anchors on Write-Gate's append")
+        text = text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT + self.lock_seam("WVQ_LOCK_BEFORE"))
+        text = text.replace(self.LOCK_AFTER_ANCHOR, self.LOCK_AFTER_ANCHOR + self.lock_seam("WVQ_LOCK_AFTER"))
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, text)
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        return quiet, root
+
+    def test_r10_adv_656e2caf_a1_a_refusal_keeps_exit_3_and_the_hard_cutoff_whatever_its_gate_log_does(self) -> None:
+        # One row per shape. um-run-waits: an empty queue and a hard cutoff 9 s out, so the gate clears at once and the last ask before um-run finds under 10 s left (nothing is
+        # submitted). gate-busy: a queue that stays busy, so the gate ends GATE_BUSY at its end (the hard cutoff, or -MaxGateSec with no cutoff at all). Each must exit 3 with its
+        # refusal line on stdout, submit nothing, and (with a hard cutoff) return within 6 s of it. Before r10 the held rows exited 1 and the stalled rows ended ~30 s past the cutoff.
+        um_line = r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)"
+        busy_line = r"(?m)^GATE_BUSY quiet-probe waitedSec=\d+"
+        cases = (
+            # name, queue busy, hard cutoff seconds out (None: no cutoff, -MaxGateSec 3), seam env, the refusal line
+            ("um-run-waits-log-held", False, 9, {"WVQ_LOCK_AFTER": r"^GATE quiet-probe "}, um_line),
+            ("um-run-waits-append-stalls", False, 9, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, um_line),
+            ("gate-busy-append-stalls", True, 8, {"WVQ_STALL_PATTERN": r"^GATE_BUSY "}, busy_line),
+            ("gate-busy-log-held-no-cutoff", True, None, {"WVQ_LOCK_BEFORE": r"^GATE_BUSY "}, busy_line),
+        )
+        for name, busy, cutoff_sec, env, want_line in cases:
+            with self.subTest(case=name):
+                share = self.case / f"share-656e2caf-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                if busy:
+                    (share / "inbox" / "someone-else.job.ps1").write_text("# queued by another lane\n", encoding="utf-8")
+                quiet, root = self.seamed_log_tree(f"656e2caf-{name}", [{"samples": [1, 1, 1]}])
+                work = self.case / f"quiet-work-656e2caf-{name}"
+                work.mkdir()
+                extra = ["-MaxGateSec", "240"]
+                cutoff = None
+                if cutoff_sec is not None:
+                    cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                    extra += ["-HardCutoffUtc", utc_iso(cutoff)]
+                else:
+                    extra = ["-MaxGateSec", "3"]
+                seam_env = dict(env)
+                if "WVQ_STALL_PATTERN" in seam_env:
+                    seam_env["WVQ_STALL_UNTIL"] = (cutoff + timedelta(seconds=30)).isoformat()
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *extra]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **seam_env})
+                text, hung = self.run_reaped(p, 120)
+                ended = datetime.now(timezone.utc)
+                self.assertFalse(hung, text)
+                self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted: {text}")
+                if not busy:
+                    self.assertRegex(text, r"(?m)^GATE quiet-probe bachelor queued=0 running=0 ", f"the gate never cleared (host too slow for this case): {text}")
+                    self.assertNotRegex(text, r"(?m)^GATE_CUTOFF .* phase=before-write", f"the cutoff passed before the gate cleared (host too slow for this case): {text}")
+                self.assertEqual(p.returncode, 3, f"the refusal's gate-log append changed the typed exit 3: {text}")
+                self.assertRegex(text, want_line, text)
+                if cutoff is not None:
+                    self.assertLess(ended, cutoff + timedelta(seconds=6), f"the refusal's gate-log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r10_adv_656e2caf_a1_sibling_an_unreadable_share_keeps_exit_4_whatever_its_gate_log_does(self) -> None:
+        # the typed exit-4 refusal (GATE_UNREADABLE then DECISION UNKNOWN): the log is taken with FileShare.None right before the GATE_UNREADABLE append, with no cutoff (the
+        # best-effort append: the line is printed, its append fails, and so does DECISION UNKNOWN's) and with a hard cutoff 30 s out (stdout only: no append is tried). At
+        # 656e2caf the held append (Write-Gate, :445) ended the script with exit 1. Both keep exit 4 and both lines on stdout.
+        for name, env, extra in (("held-at-unreadable-no-cutoff", {"WVQ_LOCK_BEFORE": r"^GATE_UNREADABLE "}, []),
+                                 ("held-at-unreadable-hard-cutoff", {"WVQ_LOCK_BEFORE": r"^GATE_UNREADABLE "},
+                                  ["-HardCutoffUtc", utc_iso((datetime.now(timezone.utc) + timedelta(seconds=30)).replace(microsecond=0))])):
+            with self.subTest(case=name):
+                quiet, root = self.seamed_log_tree(f"656e2caf-{name}", [{"samples": [1, 1, 1]}])
+                work = self.case / f"quiet-work-656e2caf-{name}"
+                work.mkdir()
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(self.case / f"no-such-share-{name}"), "-AllowShareOverride", "-MaxWaitSec", "240", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **env})
+                text, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, text)
+                self.assertEqual(self.umrun_call_starts(root), [], text)
+                self.assertEqual(p.returncode, 4, f"the refusal's gate-log append changed the typed exit 4: {text}")
+                self.assertRegex(text, r"(?m)^GATE_UNREADABLE quiet-probe bachelor ", text)
+                self.assertRegex(text, r"(?m)^DECISION UNKNOWN mean=UNKNOWN", text)
+
+    def test_r10_adv_656e2caf_a1_every_refusal_line_has_one_writer_that_never_appends_under_a_hard_cutoff(self) -> None:
+        # the class (A1's siblings :420, :1729, :1734, :1773, and GATE_BUSY in Wait-QueueGate): every GATE_BUSY / GATE_CUTOFF line the script prints goes through Write-GateRefusal,
+        # whose hard-cutoff branch writes stdout only and returns before any append, and whose other branch cannot let an append error out of it
+        import re
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        start = src.index("$probeText = @'")
+        outside = src[:start] + src[src.index("\n'@", start):]
+        writers = re.findall(r"([\w-]+)\s+\"(?:GATE_BUSY|GATE_CUTOFF) ", outside)
+        self.assertGreaterEqual(len(writers), 6, writers)
+        self.assertEqual(set(writers), {"Write-GateRefusal"}, f"a refusal line is written by something other than Write-GateRefusal: {writers}")
+        # the other typed refusals (exit 4: GATE_UNREADABLE then DECISION UNKNOWN; exit 5: HOST_MISMATCH) have the same writer
+        typed = re.findall(r"([\w-]+)\s+[\"'](GATE_UNREADABLE|DECISION UNKNOWN|HOST_MISMATCH) ", outside)
+        self.assertEqual(sorted(k for _, k in typed), ["DECISION UNKNOWN", "GATE_UNREADABLE", "HOST_MISMATCH"], typed)
+        self.assertEqual({w for w, _ in typed}, {"Write-GateRefusal"}, f"a typed refusal is written by something other than Write-GateRefusal: {typed}")
+        for phase in ("phase=before-write", "phase=before-submit", "phase=after-probe", "phase=before-verdict", "phase=um-run-waits"):
+            self.assertIn(phase, outside)
+        fn = src[src.index("function Write-GateRefusal"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        body = fn.splitlines()[1:-1]
+        self.assertTrue(body[0].strip().startswith("if ($null -ne $hardCutoff -or -not $GateLog) {"), fn)
+        self.assertIn("Write-Output $Line", body[0])
+        self.assertTrue(body[0].rstrip().endswith("return }"), fn)
+        self.assertNotRegex(body[0], r"Add-Content|Write-Gate\b|AppendAll|Out-File|Set-Content", fn)
+        self.assertEqual(len(body), 2, fn)
+        self.assertRegex(body[1], r"^\s*try \{ Write-Gate \$Line \} catch \{", fn)
+        # the um-run cutoff report's -PastCutoff branch exits 3 itself, after the same writer
+        um = src[src.index("function Write-UmRunWaitsCutoff"):]
+        um = um[:um.index("\n}\n") + 3]
+        self.assertNotRegex(um, r"(?m)^\s*Write-Gate\b|\bWrite-Gate \"", um)
+        self.assertIn("exit 3", um)
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,

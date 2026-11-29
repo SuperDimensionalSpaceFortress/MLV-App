@@ -1781,7 +1781,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         mono = [ln for ln in wvq.replace("\r\n", "\n").splitlines() if not ln.strip().startswith("#") and "(Get-WaitNowUtc) - $t0).TotalSeconds" in ln]
         tags = []
         for ln in mono:
-            m = re.search(r'Write-Gate "(\$verdict|[A-Z_]+)', ln)
+            # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): a refusal report is written by Write-GateRefusal (stdout only under a hard cutoff), a verdict by Write-Gate
+            m = re.search(r'Write-Gate(?:Refusal)? "(\$verdict|[A-Z_]+)', ln)
             self.assertIsNotNone(m, ln)
             tag = m.group(1)
             if tag == "GATE_CUTOFF":

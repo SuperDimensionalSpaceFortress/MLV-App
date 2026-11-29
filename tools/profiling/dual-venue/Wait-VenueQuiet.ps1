@@ -266,6 +266,15 @@ function Write-Gate([string]$Line) {
     Write-Output $Line
     if ($GateLog) { $Line | Add-Content -LiteralPath $GateLog }
 }
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): the ONE writer of a refusal line (GATE_BUSY, every GATE_CUTOFF phase), each followed by exit 3 (the code every
+# caller reads as "no probe verdict") or by the break to an earlier reading's verdict. Through Write-Gate, the synchronous -GateLog append (a share) could throw (another process holding
+# the log with FileShare.None: the uncaught error's exit 1, which the batch reads as VENUE_QUIET_UNKNOWN, code 6, instead of exit 3) or stall (a network append held the caller about
+# 30 s past -HardCutoffUtc/-HardCutoffTs). The other typed refusals (GATE_UNREADABLE and DECISION UNKNOWN, exit 4; HOST_MISMATCH, exit 5) had the same append, so they are written
+# here too. With a hard cutoff the line therefore goes to stdout only, whatever time is left (the caller's captured stdout keeps it; the gate log does not get it). Without one there is no cutoff to hold past, so the append stays, best-effort: a failure loses the log line (one stderr note), never the exit code.
+function Write-GateRefusal([string]$Line) {
+    if ($null -ne $hardCutoff -or -not $GateLog) { try { Write-Output $Line } catch { }; return }
+    try { Write-Gate $Line } catch { try { [Console]::Error.WriteLine("gate log line not written: $($_.Exception.Message)") } catch { } }
+}
 
 # One directory count, or $null when the directory cannot be read: an unreachable share is NOT an empty queue. The inbox must exist; running\ may
 # legitimately be absent while the share itself is readable (nothing has run), so only a read error on an existing running\ is unreadable.
@@ -389,11 +398,11 @@ function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
 # r9 pass 2 (adversary-84291577.json A1): the one report spelling of both um-run refusals (too little left for its waits; still running at the cutoff)
 # r9 pass 3 (adversary-bab29ded.json A1): -PastCutoff (um-run still running AT the hard cutoff) writes the line to stdout only and exits 3 itself: the -GateLog append can stall on a
 # share or throw (a sharing violation), and either held the caller past the cutoff or lost the exit 3. The gate log does not get that one line; the caller's captured stdout does.
+# r10 (adversary-656e2caf.json A1): both refusals are hard-cutoff refusals, so both go through Write-GateRefusal (stdout only; the too-little-left one, with time still left, had kept
+# the -GateLog append and so could lose the exit 3 or hold the caller past the cutoff). -PastCutoff still exits 3 itself.
 function Write-UmRunWaitsCutoff([string]$Detail, [switch]$PastCutoff) {
-    if (-not $PastCutoff) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail"; return }
-    $now = Get-WaitNowUtc
-    try { Write-Output "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]($now - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail" } catch { }
-    exit 3
+    Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail"
+    if ($PastCutoff) { exit 3 }
 }
 # r9 pass 3 (adversary-bab29ded.json A2): the um-run call, a { } literal of this file (its only writer), run in-process without a hard cutoff and on Invoke-UmRunByHardCutoff's runspace
 # with one. It calls um-run.ps1 beside this folder (the one launch, the same call as before) and nothing else.
@@ -417,7 +426,7 @@ function Invoke-UmRunByHardCutoff([object[]]$CallArgs) {
 }
 function Stop-AtHardCutoffBeforeVerdict {
     if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) {
-        Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-verdict: the caller's -HardCutoffUtc/-HardCutoffTs passed before the verdict was printed, no verdict published"
+        Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-verdict: the caller's -HardCutoffUtc/-HardCutoffTs passed before the verdict was printed, no verdict published"
         exit 3
     }
 }
@@ -442,13 +451,13 @@ function Wait-QueueGate([string]$Name) {
         Read-GateCounts $Name
         $q = $script:GateQueued; $r = $script:GateRunning
         if ($null -eq $q -or $null -eq $r) {
-            Write-Gate "GATE_UNREADABLE $Name $Venue share=$agentShare inboxReadable=$($null -ne $q) runningReadable=$($null -ne $r) $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
+            Write-GateRefusal "GATE_UNREADABLE $Name $Venue share=$agentShare inboxReadable=$($null -ne $q) runningReadable=$($null -ne $r) $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
             $script:GateState = 'UNREADABLE'; return
         }
         Write-Gate "GATE $Name $Venue queued=$q running=$r $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
         if ($q -eq 0 -and $r -eq 0) { $script:GateState = 'CLEAR'; return }
         $now = Get-WaitNowUtc
-        if ($now -gt $gateEnd) { Write-Gate "GATE_BUSY $Name waitedSec=$([int]($now - $t0).TotalSeconds)"; $script:GateState = 'BUSY'; return }
+        if ($now -gt $gateEnd) { Write-GateRefusal "GATE_BUSY $Name waitedSec=$([int]($now - $t0).TotalSeconds)"; $script:GateState = 'BUSY'; return }
         # (the poll never sleeps past the end of the gate, so the wait ends when the deadline does)
         $script:GateWaited = $true
         Start-Sleep -Milliseconds ([int][Math]::Max(10.0, [Math]::Min([double]($GatePollSec * 1000), ($gateEnd - $now).TotalMilliseconds + 10)))
@@ -1721,17 +1730,17 @@ $last = $null
 $floorMeans = @(); $foreignFloor = $null
 while ($true) {
     Wait-QueueGate 'quiet-probe'
-    if ($script:GateState -ceq 'UNREADABLE') { Write-Gate 'DECISION UNKNOWN mean=UNKNOWN'; exit 4 }
+    if ($script:GateState -ceq 'UNREADABLE') { Write-GateRefusal 'DECISION UNKNOWN mean=UNKNOWN'; exit 4 }
     if ($script:GateState -cne 'CLEAR') { exit 3 }
     # r11 (adversary-d38e2ab8.json A1): asked after the gate's CLEAR and again as the last statement before um-run (the job-file write can stall on a UNC -WorkDir). Past the
     # caller's cutoff a busy probe already measured ends on its own reading (break: COOLDOWN_UNMET / UNKNOWN, as at the recheck below); none measured yet ends GATE_CUTOFF, exit 3.
     # (7fdbd64d A1: never the first probe of a gate that cleared at its first read; see Test-WaitCutoffRefusesProbe)
-    if (Test-WaitCutoffRefusesProbe) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-write: the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    if (Test-WaitCutoffRefusesProbe) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-write: the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     $jobId = 'venue-quiet-probe-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
     $jobFile = Join-Path $WorkDir "$jobId.job.ps1"
     [IO.File]::WriteAllText($jobFile, $probeText, [Text.UTF8Encoding]::new($false))
     $probe = $null; $why = $null; $whyKind = $null; $rawPath = $null; $rawErr = $null
-    if (Test-WaitCutoffRefusesProbe) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-submit job=$jobId (written, not submitted): the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    if (Test-WaitCutoffRefusesProbe) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-submit job=$jobId (written, not submitted): the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     # r7 (adversary-8e715b8d.json A1): the asks above and below cannot bound a stall INSIDE um-run (its share-root read) after the last ask: the job is then dropped past the cutoff, and the
     # after-probe ask cannot unpublish it. A hard cutoff is therefore also the job's own notAfterUtc (um-run -NotAfterUtc, the claim's meta.json): an agent that sees the job late refuses it.
     $umNotAfter = @{}
@@ -1763,14 +1772,14 @@ while ($true) {
     # HOST ECHO: the probe reports the machine it ran on. An acknowledged alias of ANOTHER host's share (or any share that is not this venue's) would measure that
     # host, so the answer must come from this venue's expectedHost (case-insensitive) before any verdict is printed for it.
     if ($null -ne $probe -and [string]$probe.host -ne $expectedHost) {
-        Write-Gate "HOST_MISMATCH $jobId $Venue probe host='$([string]$probe.host)' is not expectedHost '$expectedHost': no verdict is printed for '$Venue' $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
+        Write-GateRefusal "HOST_MISMATCH $jobId $Venue probe host='$([string]$probe.host)' is not expectedHost '$expectedHost': no verdict is printed for '$Venue' $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
         exit 5
     }
     # r12 (adversary-7fdbd64d.json A2): the two checks above end before um-run is entered, and um-run's own I/O (a heartbeat read, the job's placement) can stall past the
     # caller's cutoff and still publish the job. So the cutoff is asked a third time, on this host's monotonic clock, when the probe's answer is back: a probe this script WAITED
     # for whose answer arrives past the cutoff is NOT this gate's measurement. It ends as the before-write check does (after a measured busy probe, that earlier reading's
     # verdict; none measured, GATE_CUTOFF exit 3). Its raw line above is kept as evidence. The caller's own first probe (7fdbd64d A1) is published whenever it ends.
-    if (Test-WaitCutoffRefusesProbe) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=after-probe job=$jobId (submitted, its reading not published): the caller's -WaitUntilUtc/-WaitUntilTs passed before the probe answered"; if ($null -ne $last) { break }; exit 3 }
+    if (Test-WaitCutoffRefusesProbe) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=after-probe job=$jobId (submitted, its reading not published): the caller's -WaitUntilUtc/-WaitUntilTs passed before the probe answered"; if ($null -ne $last) { break }; exit 3 }
     $samples = $(if ($null -ne $probe) { @($probe.samples) } else { @() })
     $d =Get-VenueQuietDecision -Samples $samples -Threshold $ThresholdPercent
     # BUSIEST FAST CORE: always evaluated for a v2 probe (or any probe once enforcing) so the line can be logged; it changes the decision only under -PerCoreEnforce, only for a
