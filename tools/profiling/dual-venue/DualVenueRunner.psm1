@@ -6417,10 +6417,16 @@ function Test-DvExportStageLogRecords {
     $leafBeforeWindow = [System.Collections.Generic.List[object]]::new()   # (r8 fix 3: raw leaves before the window, judged once the frame's raw_uint16 is known)
     $setAsideRaw = [hashtable]::new([StringComparer]::Ordinal)   # (r9: frame -> raw stage -> the count of its records set aside as another decode's)
     $parentMinD = [hashtable]::new([StringComparer]::Ordinal)    # (r9, adversary e3d4c3fb A1: "<parent stage>|<frame>" -> its smallest record, [decimal])
+    $renderInEarlier = [System.Collections.Generic.List[string]]::new()   # (r9 fix 2, adversary 8a5659ed A1)
     foreach ($t in $tabled) {
         $kind = $(if ($t.stage -ceq 'raw_uint16' -or $t.stage -ceq 'raw_uint16_disk_read' -or $t.stage -ceq 'raw_uint16_decompress') { 'raw' } elseif ($t.stage -ceq 'llrawproc') { 'llrawproc' } else { $null })
         if ($null -ne $kind) { if (-not $decodeAny.ContainsKey($t.frame)) { $decodeAny[$t.frame] = @{} }; $decodeAny[$t.frame][$kind] = $true }
-        if (& $isEarlierDecode $t.frame $t.line) {
+        # (r9 fix 2, adversary 8a5659ed A1: only a DECODE record is ever set aside as an earlier decode's -- a cache thread writes no debayer, processing or total -- so a
+        # render record of the frame inside an earlier decode's span (debayered_frame 1, or processing 80000000, before the cache run) is no producer's: typed below,
+        # and still summed into its stage, never dropped)
+        $earlierSpan = & $isEarlierDecode $t.frame $t.line
+        if ($earlierSpan -and -not (& $isDecodeStage $t.stage)) { $renderInEarlier.Add("line $($t.line) records $($t.stage) for frame $($t.frame)") }
+        elseif ($earlierSpan) {
             $earlierDecodeRecords++
             # (r9, sol r8 OPEN c1825be5-A1, folds EXPORT-RENDER-DUALISO-OTHER-RUN-SPAN-AMBIGUOUS-1: a decode notes ONE read of each raw stage, a cache thread's included,
             # so a render frame whose set-aside records -- an unmarked other-run span, or the earlier decode before its render-decode raw_uint16 -- hold MORE than one of
@@ -6463,6 +6469,7 @@ function Test-DvExportStageLogRecords {
         $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
     }
     foreach ($lb in $leafBeforeWindow) { if (-not ($renderDecodeSum.ContainsKey($lb.frame) -and $renderDecodeSum[$lb.frame].ContainsKey('raw_uint16'))) { $beforeWindow.Add($lb.text) } }
+    if ($renderInEarlier.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($renderInEarlier.Count) render record(s) lie inside an earlier decode's span of their frame (before the frame's render decode), and a cache thread's decode writes no render record, so no producer wrote them there (first: $($renderInEarlier[0]))") }
     if ($beforeWindow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($beforeWindow.Count) record(s) summed into a frame's render decode lie inside the block of the frame before it, and the one frame loop decodes a frame only after it wrote the one before (first: $($beforeWindow[0]))") }
     $uncontained = [System.Collections.Generic.List[string]]::new()
     $spanAmbiguous = [System.Collections.Generic.List[string]]::new()   # (r9, sol r8 OPEN c1825be5-A1)

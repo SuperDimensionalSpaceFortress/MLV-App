@@ -5501,6 +5501,32 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
             with self.subTest(control=name):
                 self.assertEqual((g["outcome"], g["problems"]), ("PASS", []), g)
 
+    def test_r9_adversary_8a5659ed_a1_a_render_record_inside_an_earlier_decodes_span_is_never_set_aside(self) -> None:
+        """adversary 8a5659ed A1: debayered_frame 1 (sibling: processing 80000000) written before a cache thread's run (raw_uint16 9, llrawproc 1, its not_attempted
+        run), then the render's marked applied run, read PASS (active=1, agrees=true, debayer mean 40, processing mean 15): the earlier-decode span set the render record
+        aside with the decode records. A cache thread writes no render record, so only decode stages are set aside: a render record there is EXPORT_RECORD_INVALID,
+        class unread, and stays in its stage. Control: the same log without that record PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        t = self.R9_TAG
+        body = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000",
+                f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000", f"{t}llrawproc_dual_iso_applied ms=0.000",
+                f"{t}llrawproc_dual_iso_render ms=0.000", f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000",
+                f"{t}export_pipe_write ms=10.000", f"{t}export_pipe_drain ms=100.000", f"{t}export_verify ms=200.000"]
+
+        def one(lines: list) -> dict:
+            return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(lines) + "\n", batch=batch_log(1, elapsed=1.0, verified=1),
+                               criteria=[{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}])
+
+        rows = {"debayered_frame 1 before the cache run (adversary repro)": f"{t}debayered_frame ms=1.000",
+                "processing 80000000 before the cache run (sibling)": f"{t}processing ms=80000000.000"}
+        proc, got = evidence_cases([one([first] + body) for first in rows.values()] + [one(body)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("render record(s) lie inside an earlier decode's span" in p for p in g["problems"]), g["problems"])
+        self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), got[-1])
+
     def test_r9_adversary_e3d4c3fb_a1_a_repeated_parent_record_never_widens_the_per_frame_decode_containment(self) -> None:
         """adversary e3d4c3fb A1 (introduced by the r8 per-frame containment): under the shipped criteria, frame 0's raw_uint16 at 100 and its processed16_total at 156
         with a second debayered_frame 100 right after its debayered_frame 40 read PASS (active=480, agrees=true): the parent was the SUM of the frame's debayered_frame
