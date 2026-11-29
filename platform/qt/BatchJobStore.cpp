@@ -1,0 +1,333 @@
+#include "BatchJobStore.h"
+
+#include "AtomicFileReplace.h"
+#include "../../src/batch/BatchJob.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QUuid>
+
+BatchJobStore::BatchJobStore( const QString &directory )
+    : m_directory( directory )
+{
+}
+
+QString BatchJobStore::queueFilePath() const
+{
+    return QDir( m_directory ).filePath( QStringLiteral("queue.json") );
+}
+
+QString BatchJobStore::jobFilePath( const QString &id ) const
+{
+    return QDir( m_directory ).filePath( QStringLiteral("jobs/%1.json").arg( id ) );
+}
+
+QString BatchJobStore::receiptPathFor( const QString &id, int clipIndex ) const
+{
+    return QDir( m_directory ).filePath( QStringLiteral("jobs/%1/clip%2.marxml").arg( id ).arg( clipIndex + 1 ) );
+}
+
+QString BatchJobStore::stateName( QueuedJobState state )
+{
+    switch( state )
+    {
+    case QueuedJobState::Queued:    return QStringLiteral("queued");
+    case QueuedJobState::Running:   return QStringLiteral("running");
+    case QueuedJobState::Paused:    return QStringLiteral("paused");
+    case QueuedJobState::Done:      return QStringLiteral("done");
+    case QueuedJobState::Failed:    return QStringLiteral("failed");
+    case QueuedJobState::Cancelled: return QStringLiteral("cancelled");
+    }
+    return QStringLiteral("queued");
+}
+
+QueuedJobState BatchJobStore::stateFromName( const QString &name )
+{
+    if( name == QLatin1String("running") )   return QueuedJobState::Running;
+    if( name == QLatin1String("paused") )    return QueuedJobState::Paused;
+    if( name == QLatin1String("done") )      return QueuedJobState::Done;
+    if( name == QLatin1String("failed") )    return QueuedJobState::Failed;
+    if( name == QLatin1String("cancelled") ) return QueuedJobState::Cancelled;
+    return QueuedJobState::Queued;
+}
+
+bool BatchJobStore::isFinished( QueuedJobState state )
+{
+    return state == QueuedJobState::Done || state == QueuedJobState::Failed || state == QueuedJobState::Cancelled;
+}
+
+bool BatchJobStore::load( QString *error )
+{
+    m_jobs.clear();
+    QFile file( queueFilePath() );
+    if( !file.exists() ) return true;
+    if( !file.open( QIODevice::ReadOnly ) )
+    {
+        if( error ) *error = QStringLiteral("cannot read %1").arg( queueFilePath() );
+        return false;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson( file.readAll(), &parseError );
+    if( !doc.isObject() )
+    {
+        if( error ) *error = QStringLiteral("queue file is not JSON (%1)").arg( parseError.errorString() );
+        return false;
+    }
+    const QJsonObject root = doc.object();
+    if( root.value( QStringLiteral("schema") ).toString() != QLatin1String( kSchema ) )
+    {
+        if( error ) *error = QStringLiteral("unsupported queue schema '%1'").arg( root.value( QStringLiteral("schema") ).toString() );
+        return false;
+    }
+    const QJsonArray jobs = root.value( QStringLiteral("jobs") ).toArray();
+    for( const QJsonValue &value : jobs )
+    {
+        const QJsonObject o = value.toObject();
+        QueuedJob q;
+        QString jobError;
+        if( !batch_job::fromJson( QJsonDocument( o.value( QStringLiteral("job") ).toObject() ).toJson(), &q.job, &jobError ) )
+            continue; /* a damaged entry is dropped, the rest of the queue survives */
+        if( q.job.id.isEmpty() || indexOf( q.job.id ) >= 0 ) continue;
+        q.state = stateFromName( o.value( QStringLiteral("state") ).toString() );
+        if( q.state == QueuedJobState::Running ) q.state = QueuedJobState::Paused;
+        q.framesDone = static_cast<qint64>( o.value( QStringLiteral("framesDone") ).toDouble() );
+        q.framesTotal = static_cast<qint64>( o.value( QStringLiteral("framesTotal") ).toDouble() );
+        q.estimateTotal = static_cast<qint64>( o.value( QStringLiteral("estimateTotal") ).toDouble( q.framesTotal ) );
+        q.exitCode = o.value( QStringLiteral("exitCode") ).toInt( -1 );
+        q.message = o.value( QStringLiteral("message") ).toString();
+        m_jobs.append( q );
+    }
+    return true;
+}
+
+bool BatchJobStore::save( QString *error ) const
+{
+    QJsonArray jobs;
+    for( const QueuedJob &q : m_jobs )
+    {
+        QJsonObject o;
+        o.insert( QStringLiteral("job"), batch_job::toJsonObject( q.job ) );
+        o.insert( QStringLiteral("state"), stateName( q.state ) );
+        o.insert( QStringLiteral("framesDone"), static_cast<double>( q.framesDone ) );
+        o.insert( QStringLiteral("framesTotal"), static_cast<double>( q.framesTotal ) );
+        o.insert( QStringLiteral("estimateTotal"), static_cast<double>( q.estimateTotal ) );
+        o.insert( QStringLiteral("exitCode"), q.exitCode );
+        o.insert( QStringLiteral("message"), q.message );
+        jobs.append( o );
+    }
+    QJsonObject root;
+    root.insert( QStringLiteral("schema"), QLatin1String( kSchema ) );
+    root.insert( QStringLiteral("jobs"), jobs );
+    QDir().mkpath( m_directory );
+    if( !writeAtomically( queueFilePath(), QJsonDocument( root ).toJson( QJsonDocument::Indented ) ) )
+    {
+        if( error ) *error = QStringLiteral("cannot write %1").arg( queueFilePath() );
+        return false;
+    }
+    return true;
+}
+
+bool BatchJobStore::writeJobFile( const QueuedJob &job, QString *error ) const
+{
+    const QString path = jobFilePath( job.job.id );
+    QDir().mkpath( QFileInfo( path ).absolutePath() );
+    if( !writeAtomically( path, batch_job::toJson( job.job ) ) )
+    {
+        if( error ) *error = QStringLiteral("cannot write %1").arg( path );
+        return false;
+    }
+    return true;
+}
+
+QString BatchJobStore::newJobId()
+{
+    QString id;
+    do
+    {
+        id = QStringLiteral("%1-%2")
+                 .arg( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmss") ) )
+                 .arg( QUuid::createUuid().toString( QUuid::Id128 ).left( 8 ) );
+    } while( indexOf( id ) >= 0 );
+    return id;
+}
+
+int BatchJobStore::indexOf( const QString &id ) const
+{
+    for( int i = 0; i < m_jobs.size(); ++i ) if( m_jobs.at( i ).job.id == id ) return i;
+    return -1;
+}
+
+QueuedJob *BatchJobStore::find( const QString &id )
+{
+    const int i = indexOf( id );
+    return i < 0 ? nullptr : &m_jobs[i];
+}
+
+bool BatchJobStore::add( const BatchJob &job, qint64 estimatedFrames, QString *error )
+{
+    if( job.id.isEmpty() || indexOf( job.id ) >= 0 )
+    {
+        if( error ) *error = QStringLiteral("job id is empty or already queued");
+        return false;
+    }
+    if( job.clips.isEmpty() )
+    {
+        if( error ) *error = QStringLiteral("job has no clips");
+        return false;
+    }
+    QueuedJob q;
+    q.job = job;
+    q.framesTotal = estimatedFrames > 0 ? estimatedFrames : 0;
+    q.estimateTotal = q.framesTotal;
+    m_jobs.append( q );
+    return true;
+}
+
+bool BatchJobStore::remove( const QString &id )
+{
+    const int i = indexOf( id );
+    if( i < 0 ) return false;
+    m_jobs.removeAt( i );
+    return true;
+}
+
+bool BatchJobStore::move( const QString &id, int delta )
+{
+    const int from = indexOf( id );
+    if( from < 0 ) return false;
+    const int to = from + delta;
+    if( to < 0 || to >= m_jobs.size() || to == from ) return false;
+    m_jobs.move( from, to );
+    return true;
+}
+
+QString BatchJobStore::nextQueued() const
+{
+    for( const QueuedJob &q : m_jobs ) if( q.state == QueuedJobState::Queued ) return q.job.id;
+    return QString();
+}
+
+void BatchJobStore::resetRun( QueuedJob *job )
+{
+    job->clipDone.clear();
+    job->clipTotal.clear();
+    job->framesDone = 0;
+    job->framesTotal = job->estimateTotal;
+    job->fps = 0.0;
+    job->etaMs = -1;
+    job->rateStartMs = -1;
+    job->rateStartFrames = 0;
+    job->exitCode = -1;
+    job->message.clear();
+}
+
+bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
+{
+    const QString kind = event.value( QStringLiteral("event") ).toString();
+    const QString clip = event.value( QStringLiteral("clip") ).toString();
+    const qint64 ms = static_cast<qint64>( event.value( QStringLiteral("ms") ).toDouble( -1 ) );
+
+    if( kind == QLatin1String("frame") )
+    {
+        const qint64 done = static_cast<qint64>( event.value( QStringLiteral("frame") ).toDouble() );
+        const qint64 total = static_cast<qint64>( event.value( QStringLiteral("total") ).toDouble() );
+        job->clipDone.insert( clip, done );
+        if( total > 0 ) job->clipTotal.insert( clip, total );
+
+        qint64 sumDone = 0;
+        for( qint64 v : job->clipDone ) sumDone += v;
+        qint64 sumTotal = 0;
+        for( qint64 v : job->clipTotal ) sumTotal += v;
+        /* Clips the child has not reached yet keep their share of the estimate. */
+        const int clipsSeen = job->clipTotal.size();
+        const int clipCount = job->job.clips.size();
+        if( clipCount > clipsSeen && job->estimateTotal > 0 && clipCount > 0 )
+            sumTotal += job->estimateTotal * ( clipCount - clipsSeen ) / clipCount;
+        job->framesDone = sumDone;
+        job->framesTotal = qMax( sumTotal, sumDone );
+
+        if( ms >= 0 )
+        {
+            if( job->rateStartMs < 0 )
+            {
+                job->rateStartMs = ms;
+                job->rateStartFrames = sumDone;
+            }
+            else if( ms > job->rateStartMs )
+            {
+                job->fps = ( sumDone - job->rateStartFrames ) * 1000.0 / double( ms - job->rateStartMs );
+                job->etaMs = job->fps > 0.0
+                    ? static_cast<qint64>( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
+            }
+        }
+        return true;
+    }
+    if( kind == QLatin1String("done") )
+    {
+        const qint64 exported = static_cast<qint64>( event.value( QStringLiteral("exported") ).toDouble() );
+        const qint64 skipped = static_cast<qint64>( event.value( QStringLiteral("skipped") ).toDouble() );
+        if( exported + skipped > 0 )
+        {
+            job->clipDone.insert( clip, exported + skipped );
+            job->clipTotal.insert( clip, exported + skipped );
+        }
+        return true;
+    }
+    if( kind == QLatin1String("fail") )
+    {
+        job->message = event.value( QStringLiteral("error") ).toString();
+        return true;
+    }
+    if( kind == QLatin1String("error") )
+    {
+        job->message = event.value( QStringLiteral("message") ).toString();
+        return true;
+    }
+    return false;
+}
+
+qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )
+{
+    qint64 total = 0;
+    for( const QueuedJob &q : jobs )
+    {
+        if( q.state == QueuedJobState::Cancelled ) continue;
+        total += qMax( q.framesTotal, q.framesDone );
+    }
+    return total;
+}
+
+qint64 BatchJobStore::cumulativeFramesDone( const QList<QueuedJob> &jobs )
+{
+    qint64 done = 0;
+    for( const QueuedJob &q : jobs )
+    {
+        if( q.state == QueuedJobState::Cancelled ) continue;
+        if( q.state == QueuedJobState::Done ) done += qMax( q.framesTotal, q.framesDone );
+        else if( q.state == QueuedJobState::Failed ) done += qMax( q.framesTotal, q.framesDone ); /* settled */
+        else done += q.framesDone;
+    }
+    return done;
+}
+
+double BatchJobStore::cumulativeFraction( const QList<QueuedJob> &jobs )
+{
+    const qint64 total = cumulativeFramesTotal( jobs );
+    if( total <= 0 ) return 0.0;
+    const double f = double( cumulativeFramesDone( jobs ) ) / double( total );
+    return f < 0.0 ? 0.0 : ( f > 1.0 ? 1.0 : f );
+}
+
+qint64 BatchJobStore::cumulativeEtaMs( const QList<QueuedJob> &jobs )
+{
+    double fps = 0.0;
+    for( const QueuedJob &q : jobs ) if( q.state == QueuedJobState::Running ) fps += q.fps;
+    if( fps <= 0.0 ) return -1;
+    const qint64 remaining = cumulativeFramesTotal( jobs ) - cumulativeFramesDone( jobs );
+    return remaining <= 0 ? 0 : static_cast<qint64>( remaining * 1000.0 / fps );
+}

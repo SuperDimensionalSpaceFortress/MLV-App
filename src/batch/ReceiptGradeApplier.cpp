@@ -1,0 +1,319 @@
+#include "ReceiptGradeApplier.h"
+
+#include "ReceiptApplier.h"
+#include "ReceiptGradeMapping.h"
+#include "CdngSequenceExport.h"
+#include "../../platform/qt/ReceiptSettings.h"
+
+#include <QColor>
+#include <QFileInfo>
+#include <QVector>
+
+#include <vector>
+
+/* Curves::setConfiguration / HueVsDiagram::setConfiguration, without the widget: the string holds up to
+ * maxLines lines, each "x;y;x;y;..." and lines separated by '?'. An empty string, or one that runs out
+ * before maxLines, leaves the remaining lines out (the widget keeps whatever it already had; the headless
+ * processing object keeps its defaults). */
+QList<QVector<float>> ReceiptGradeApplier::parseCurveConfiguration(const QString &configIn, int maxLines)
+{
+    QList<QVector<float>> lines;
+    QString config = configIn;
+    for( int i = 0; i < maxLines; i++ )
+    {
+        if( config.size() <= 0 ) break;
+        QVector<float> line;
+        while( config.size() > 0 && !config.startsWith( QLatin1Char('?') ) )
+        {
+            QString val = config.left( config.indexOf( QLatin1Char(';') ) );
+            config.remove( 0, config.indexOf( QLatin1Char(';') ) + 1 );
+            const float valueX = val.toFloat();
+            val = config.left( config.indexOf( QLatin1Char(';') ) );
+            config.remove( 0, config.indexOf( QLatin1Char(';') ) + 1 );
+            const float valueY = val.toFloat();
+            line.append( valueX );
+            line.append( valueY );
+        }
+        config.remove( 0, 1 ); /* the '?' */
+        lines.append( line );
+    }
+    return lines;
+}
+
+static void splitPoints( const QVector<float> &line, std::vector<float> *xs, std::vector<float> *ys )
+{
+    xs->clear();
+    ys->clear();
+    for( int i = 0; i + 1 < line.size(); i += 2 )
+    {
+        xs->push_back( line.at( i ) );
+        ys->push_back( line.at( i + 1 ) );
+    }
+}
+
+static void applyGradationCurve( processingObject_t *processing, const QString &config )
+{
+    /* Curves.cpp: white, red, green, blue -> LINENR_W 0, LINENR_R 1, LINENR_G 2, LINENR_B 3. */
+    const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 4 );
+    std::vector<float> xs, ys;
+    for( int channel = 0; channel < lines.size(); channel++ )
+    {
+        splitPoints( lines.at( channel ), &xs, &ys );
+        if( xs.empty() ) continue;
+        processingSetGCurve( processing, static_cast<int>( xs.size() ), xs.data(), ys.data(),
+                             static_cast<uint8_t>( channel ) );
+    }
+}
+
+static void applyHueVsCurve( processingObject_t *processing, const QString &config, uint8_t channel )
+{
+    /* HueVsDiagram.cpp: HueVsHue 0, HueVsSaturation 1, HueVsLuminance 2, LuminanceVsSaturation 3. */
+    const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
+    if( lines.isEmpty() ) return;
+    std::vector<float> xs, ys;
+    splitPoints( lines.first(), &xs, &ys );
+    if( xs.empty() ) return;
+    processingSetHueVsCurves( processing, static_cast<int>( xs.size() ), xs.data(), ys.data(), channel );
+}
+
+static QByteArray localPathBytes( const QString &path )
+{
+#ifdef Q_OS_UNIX
+    return path.toUtf8();
+#else
+    return path.toLatin1();
+#endif
+}
+
+void ReceiptGradeApplier::applyDebayer(ReceiptSettings *receipt, mlvObject_t *mlvObject)
+{
+    switch( receipt->debayer() )
+    {
+        case ReceiptSettings::None:     setMlvUseNoneDebayer( mlvObject );      break;
+        case ReceiptSettings::Simple:   setMlvUseSimpleDebayer( mlvObject );    break;
+        case ReceiptSettings::Bilinear: setMlvDontAlwaysUseAmaze( mlvObject );  break;
+        case ReceiptSettings::LMMSE:    setMlvUseLmmseDebayer( mlvObject );     break;
+        case ReceiptSettings::IGV:      setMlvUseIgvDebayer( mlvObject );       break;
+        case ReceiptSettings::AMaZE:    setMlvAlwaysUseAmaze( mlvObject );      break;
+        case ReceiptSettings::AHD:      setMlvUseAhdDebayer( mlvObject );       break;
+        case ReceiptSettings::RCD:      setMlvUseRcdDebayer( mlvObject );       break;
+        case ReceiptSettings::DCB:      setMlvUseDcbDebayer( mlvObject );       break;
+        default:                                                                break;
+    }
+}
+
+ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
+                                                   mlvObject_t *mlvObject,
+                                                   processingObject_t *processing)
+{
+    using namespace receipt_grade;
+    ReceiptGradeResult result;
+    if( !receipt || !mlvObject || !processing ) return result;
+
+    /* ---- setSliders order: exposure, contrast, pivot ---- */
+    processingSetExposureStops( processing, exposureStops( receipt->exposure() ) );
+    processingSetSimpleContrast( processing, contrast( receipt->contrast() ) );
+    processingSetPivot( processing, pivot( receipt->pivot() ) );
+
+    /* ---- White balance: -1 = first load, read the clip's as-shot balance (setWhiteBalanceFromMlv) ---- */
+    if( receipt->temperature() == -1 )
+    {
+        int temperature = 6000;
+        int tintValue = 0;
+        ReceiptApplier::asShotWhiteBalanceControls( mlvObject, &temperature, &tintValue );
+        receipt->setTemperature( temperature );
+        receipt->setTint( tintValue );
+    }
+    if( receipt->camMatrixUsed() == -1 )
+    {
+        receipt->setCamMatrixUsed( isMcrawLoaded( mlvObject ) ? 0 : 1 );
+    }
+    switch( receipt->camMatrixUsed() )
+    {
+        case 0:  processingDontUseCamMatrix( processing );  break;
+        case 2:  processingUseCamMatrixDanne( processing ); break;
+        default: processingUseCamMatrix( processing );      break;
+    }
+    processingSetWhiteBalanceKelvin( processing, receipt->temperature() );
+    processingSetWhiteBalanceTint( processing, tint( receipt->tint() ) );
+
+    processingSetClarity( processing, clarity( receipt->clarity() ) );
+    processingSetVibrance( processing, vibrance( receipt->vibrance() ) );
+    processingSetSaturation( processing, saturation( receipt->saturation() ) );
+
+    processingSetDCFactor( processing, dcFactor( receipt->ds() ) );
+    processingSetDCRange( processing, dcRange( receipt->dr() ) );
+    processingSetLCFactor( processing, lcFactor( receipt->ls() ) );
+    processingSetLCRange( processing, lcRange( receipt->lr() ) );
+    processingSetLightening( processing, lightening( receipt->lightening() ) );
+    processingSetShadows( processing, shadows( receipt->shadows() ) );
+    processingSetHighlights( processing, highlights( receipt->highlights() ) );
+
+    /* ---- Curves ---- */
+    applyGradationCurve( processing, receipt->gradationCurve() );
+    applyHueVsCurve( processing, receipt->hueVsHue(), 0 );
+    applyHueVsCurve( processing, receipt->hueVsSaturation(), 1 );
+    applyHueVsCurve( processing, receipt->hueVsLuminance(), 2 );
+    applyHueVsCurve( processing, receipt->lumaVsSaturation(), 3 );
+
+    /* ---- Linear gradient (enable, exposure, contrast, then the mask from start/angle/length) ---- */
+    processingSetGradientEnable( processing, receipt->isGradientEnabled() );
+    processingSetGradientExposure( processing, exposureGradientStops( receipt->gradientExposure() ) );
+    processingSetSimpleContrastGradient( processing, contrastGradient( receipt->gradientContrast() ) );
+    {
+        double endX = 0.0, endY = 0.0;
+        gradientEndPoint( receipt->gradientStartX(), receipt->gradientStartY(),
+                          receipt->gradientAngle(), receipt->gradientLength(), &endX, &endY );
+        processingSetGradientMask( processing,
+                                   getMlvWidth( mlvObject ), getMlvHeight( mlvObject ),
+                                   (float)endX, (float)endY,
+                                   (float)receipt->gradientStartX(), (float)receipt->gradientStartY() );
+    }
+
+    /* ---- Detail ---- */
+    processingSetSharpening( processing, sharpening( receipt->sharpen() ) );
+    processingSetSharpenMasking( processing, receipt->shMasking() );
+    processingSetChromaBlurRadius( processing, receipt->chromaBlur() );
+
+    if( receipt->isHighlightReconstruction() ) processingEnableHighlightReconstruction( processing );
+    else processingDisableHighlightReconstruction( processing );
+    if( receipt->isChromaSeparation() ) processingEnableChromaSeparation( processing );
+    else processingDisableChromaSeparation( processing );
+
+    /* ---- Profile chain: profile (0 = keep), then tonemap / gamut / transfer function / gamma overrides ---- */
+    if( receipt->profile() != 0 )
+    {
+        processingSetImageProfile( processing, receipt->profile() - 1 );
+    }
+    if( receipt->tonemap() != -1 ) processingSetTonemappingFunction( processing, receipt->tonemap() );
+    if( receipt->gamut() != -1 ) processingSetGamut( processing, receipt->gamut() );
+    if( !receipt->transferFunction().isEmpty() )
+    {
+        QByteArray tf = localPathBytes( receipt->transferFunction() );
+        processingSetTransferFunction( processing, tf.data() );
+    }
+    processingSetGamma( processing, gamma( receipt->gamma() ) );
+    {
+        /* The gamma handler writes the engine's transfer function back into the line edit, whose handler
+         * sets it again: reproduce the round trip so the resulting string is the same. */
+        QByteArray tf = QByteArray( processingGetTransferFunction( processing ) );
+        processingSetTransferFunction( processing, tf.data() );
+    }
+
+    if( receipt->allowCreativeAdjustments() ) processingAllowCreativeAdjustments( processing );
+    else processingDontAllowCreativeAdjustments( processing );
+    /* The EXR checkbox is inverted in the GUI handler: checked = EXR mode OFF. */
+    if( !receipt->exrMode() ) processingEnableExr( processing );
+    else processingDisableExr( processing );
+    if( receipt->agx() ) processingEnableAgX( processing );
+    else processingDisableAgX( processing );
+
+    /* ---- Denoise and grain ---- */
+    processingSetDenoiserStrength( processing, receipt->denoiserStrength() );
+    processingSetDenoiserWindow( processing, denoiserWindowFromComboIndex( receipt->denoiserWindow() - 2 ) );
+    processingSetRbfDenoiserLuma( processing, receipt->rbfDenoiserLuma() );
+    processingSetRbfDenoiserChroma( processing, receipt->rbfDenoiserChroma() );
+    processingSetRbfDenoiserRange( processing, receipt->rbfDenoiserRange() );
+    processingSetGrainStrength( processing, receipt->grainStrength() );
+    processingSetGrainLumaWeight( processing, receipt->grainLumaWeight() );
+
+    /* ---- Toning (hue slider 0..255 through HSL, as on_horizontalSliderTone_valueChanged) ---- */
+    {
+        QColor color;
+        color.setHslF( receipt->tone() / 255.0, 1.0, 0.5 );
+        processingSetToning( processing, color.red(), color.green(), color.blue(), receipt->toningStrength() );
+    }
+
+    /* ---- LUT ---- */
+    if( receipt->lutEnabled() ) processingEnableLut( processing );
+    else processingDisableLut( processing );
+    {
+        const QString lutName = receipt->lutName();
+        if( QFileInfo( lutName ).exists() && lutName.endsWith( QStringLiteral(".cube"), Qt::CaseInsensitive ) )
+        {
+            QByteArray lutBytes = localPathBytes( lutName );
+            char errorMessage[256] = { 0 };
+            if( load_lut( processing->lut, lutBytes.data(), errorMessage ) < 0 )
+            {
+                unload_lut( processing->lut );
+                result.warnings << QStringLiteral("LUT failed to load: %1 (%2)").arg( lutName, QString( errorMessage ) );
+                if( receipt->lutEnabled() ) result.unsupported << QStringLiteral("lut-unloadable:%1").arg( lutName );
+            }
+        }
+        else
+        {
+            unload_lut( processing->lut );
+            if( receipt->lutEnabled() && !lutName.isEmpty() )
+            {
+                result.warnings << QStringLiteral("LUT file not found: %1").arg( lutName );
+                result.unsupported << QStringLiteral("lut-missing:%1").arg( lutName );
+            }
+        }
+    }
+    processingSetLutStrength( processing, receipt->lutStrength() );
+
+    /* ---- Film filter ---- */
+    if( receipt->filterEnabled() ) processingEnableFilters( processing );
+    else processingDisableFilters( processing );
+    filterObjectSetFilter( processing->filter, receipt->filterIndex() );
+    filterObjectSetFilterStrength( processing->filter, filterStrength( receipt->filterStrength() ) );
+
+    /* ---- Vignette (mask drawn with the GUI's stretch pair) ---- */
+    {
+        /* The effective stretch the runners export with (first-load de-squeeze included), which is what
+         * setSliders puts in the stretch combos the vignette handler reads. */
+        double stretchX = 1.0, stretchY = 1.0;
+        CdngSequenceExport::effectiveStretchFactors( receipt->stretchFactorX(), receipt->stretchFactorY(),
+                                                     getMlvAspectRatio( mlvObject ), &stretchX, &stretchY );
+        processingSetVignetteStrength( processing, vignetteStrength( receipt->vignetteStrength() ) );
+        processingSetVignetteMask( processing,
+                                   getMlvWidth( mlvObject ), getMlvHeight( mlvObject ),
+                                   vignetteRadius( receipt->vignetteRadius() ),
+                                   vignetteShape( receipt->vignetteShape() ),
+                                   vignetteStretchX( stretchX, stretchY ),
+                                   vignetteStretchY( stretchY ) );
+    }
+
+    /* ---- Chromatic aberration ---- */
+    setMlvCaCorrectionRed( mlvObject, caCorrection( receipt->caRed() ) );
+    setMlvCaCorrectionBlue( mlvObject, caCorrection( receipt->caBlue() ) );
+    processingSetCaDesaturate( processing, receipt->caDesaturate() );
+    processingSetCaRadius( processing, receipt->caRadius() );
+
+    /* ---- Stabilisation is an ffmpeg filter pass in the GUI export, not a processing stage ---- */
+    if( receipt->vidStabEnabled() ) result.unsupported << QStringLiteral("vidstab");
+
+    resetMlvCache( mlvObject );
+    resetMlvCachedFrame( mlvObject );
+    return result;
+}
+
+QString ReceiptGradeApplier::gradeFingerprint(processingObject_t *p)
+{
+    if( !p ) return QString();
+    return QStringLiteral("[BATCH] GRADE exposure=%1 contrast=%2 pivot=%3 kelvin=%4 tint=%5 clarity=%6"
+                          " vibrance=%7 saturation=%8 shadows=%9 highlights=%10 sharpen=%11 camMatrix=%12"
+                          " gamut=%13 tonemap=%14 gamma=%15 lut=%16 filter=%17 vignette=%18 exr=%19 agx=%20"
+                          " transfer=%21\n")
+        .arg( processingGetExposureStops( p ), 0, 'f', 4 )
+        .arg( processingGetSimpleContrast( p ), 0, 'f', 4 )
+        .arg( processingGetPivot( p ), 0, 'f', 4 )
+        .arg( processingGetWhiteBalanceKelvin( p ), 0, 'f', 1 )
+        .arg( processingGetWhiteBalanceTint( p ), 0, 'f', 2 )
+        .arg( processingGetClarity( p ), 0, 'f', 4 )
+        .arg( processingGetVibrance( p ), 0, 'f', 4 )
+        .arg( processingGetSaturation( p ), 0, 'f', 4 )
+        .arg( p->shadows_highlights.shadows, 0, 'f', 4 )
+        .arg( p->shadows_highlights.highlights, 0, 'f', 4 )
+        .arg( p->sharpen, 0, 'f', 4 )
+        .arg( p->use_cam_matrix )
+        .arg( processingGetGamut( p ) )
+        .arg( processingGetTonemappingFunction( p ) )
+        .arg( processingGetGamma( p ), 0, 'f', 4 )
+        .arg( p->lut_on )
+        .arg( p->filter_on )
+        .arg( p->vignette_strength )
+        .arg( p->exr_mode )
+        .arg( p->AgX )
+        .arg( QString::fromLatin1( processingGetTransferFunction( p ) ) );
+}

@@ -1,4 +1,5 @@
 #include "BatchLogger.h"
+#include "BatchProgressJson.h"
 
 #include <QFile>
 #include <QDir>
@@ -33,9 +34,20 @@ void BatchLogger::init(const QString &logPath)
 
 void BatchLogger::out(const QString &line)
 {
-    QTextStream o(stdout);
-    o << line;
-    o.flush();
+    if( BatchProgressJson::enabled() )
+    {
+        /* --progress-json: stdout is the JSON event stream; the human line moves to stderr. */
+        QTextStream e(stderr);
+        e << line;
+        e.flush();
+        BatchProgressJson::emitText(line);
+    }
+    else
+    {
+        QTextStream o(stdout);
+        o << line;
+        o.flush();
+    }
 
     if( s_logOpen )
     {
@@ -49,6 +61,13 @@ void BatchLogger::err(const QString &line)
     QTextStream e(stderr);
     e << line;
     e.flush();
+
+    /* --progress-json: typed problems are events too (the help text and other stderr prose are not). */
+    if( BatchProgressJson::enabled()
+     && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") ) ) )
+    {
+        BatchProgressJson::emitText(line.section( QLatin1Char('\n'), 0, 0 ));
+    }
 
     if( s_logOpen )
     {

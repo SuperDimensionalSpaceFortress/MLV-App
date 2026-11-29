@@ -1,0 +1,338 @@
+/* BATCH-RECEIPT-ENGINE-UNIFY-1: the headless grade half of the receipt engine, against the real engine and
+ * the tiny dual-ISO fixture clip.
+ *
+ *  - HandlerTranscriptionPixelParity: a richly graded receipt applied by ReceiptGradeApplier renders the
+ *    SAME pixels as the GUI's setSliders handler sequence written out literally here (the handler formulas
+ *    as they read before they moved to ReceiptGradeMapping.h). A drift in either is a red test.
+ *  - EveryGradeStageChangesPixels: each grade stage the headless path used to skip (contrast, saturation,
+ *    curves, LUT, filters, sharpening, vignette, CA, toning, gradient, ...) changes the rendered frame, so
+ *    none of them is silently a no-op in a batch export.
+ *  - UnsupportedStagesAreReported: vidstab and a missing LUT file come back as unsupported, never silent.
+ *
+ * The GUI-window parity (the real MainWindow::setSliders against the headless engine) is
+ * `MLVApp --receipt-parity`, which needs a desktop session and is refused on the hub VM. */
+
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "mlv_pipeline_fixture.h"
+
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/ReceiptGradeApplier.h"
+#include "../../src/batch/ReceiptGradeMapping.h"
+#include "../../src/batch/ReceiptApplier.h"
+
+#include <QColor>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
+#include <cmath>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr const char *kReceipt = "tests/fixtures/receipts/tiny_dual_iso_preview.marxml";
+
+bool openGraded(MlvPipelineFixture *fixture)
+{
+    QString error;
+    if( !fixture->openTinyDualIso(&error) ) return false;
+    if( !fixture->loadReceipt(QString::fromLatin1(kReceipt), &error) ) return false;
+    fixture->receipt().setLookAssistEnabled(false);
+    return fixture->applyReceipt(&error);
+}
+
+void richGrade(ReceiptSettings &r)
+{
+    r.setExposure(35);
+    r.setContrast(30);
+    r.setPivot(60);
+    r.setTemperature(4700);
+    r.setTint(15);
+    r.setCamMatrixUsed(1);
+    r.setClarity(20);
+    r.setVibrance(-15);
+    r.setSaturation(25);
+    r.setDs(30);
+    r.setDr(50);
+    r.setLs(20);
+    r.setLr(60);
+    r.setLightening(10);
+    r.setShadows(40);
+    r.setHighlights(-35);
+    r.setGradationCurve(QStringLiteral("0;0;0.4;0.5;1;1;?0;0;1;0.9;?0;0;1;1;?0;0.05;1;1;?"));
+    r.setHueVsHue(QStringLiteral("0;0;0.3;0.2;0.6;-0.1;1;0;"));
+    r.setHueVsSaturation(QStringLiteral("0;0;0.5;0.3;1;0;"));
+    r.setGradientEnabled(true);
+    r.setGradientExposure(-80);
+    r.setGradientContrast(20);
+    r.setGradientStartX(40);
+    r.setGradientStartY(30);
+    r.setGradientAngle(450);
+    r.setGradientLength(60);
+    r.setSharpen(60);
+    r.setShMasking(20);
+    r.setChromaSeparation(true);
+    r.setChromaBlur(2);
+    r.setTone(90);
+    r.setToningStrength(30);
+    r.setFilterEnabled(true);
+    r.setFilterIndex(1);
+    r.setFilterStrength(70);
+    r.setVignetteStrength(-40);
+    r.setVignetteRadius(60);
+    r.setVignetteShape(30);
+    r.setCaRed(8);
+    r.setCaBlue(-6);
+    r.setCaDesaturate(40);
+    r.setCaRadius(2);
+    r.setGrainStrength(10);
+}
+
+/* The GUI handler sequence setSliders fires, written out with the handler bodies as they were in
+ * MainWindow.cpp before BATCH-RECEIPT-ENGINE-UNIFY-1 (independent of ReceiptGradeMapping.h on purpose). */
+void guiHandlerTranscription(ReceiptSettings &r, mlvObject_t *video, processingObject_t *p)
+{
+    processingSetExposureStops( p, r.exposure() / 100.0 + 1.2 );
+    processingSetSimpleContrast( p, r.contrast() / 100.0 );
+    processingSetPivot( p, r.pivot() / 100.0 );
+    if( r.camMatrixUsed() == 0 ) processingDontUseCamMatrix( p );
+    else if( r.camMatrixUsed() == 2 ) processingUseCamMatrixDanne( p );
+    else processingUseCamMatrix( p );
+    processingSetWhiteBalanceKelvin( p, r.temperature() );
+    processingSetWhiteBalanceTint( p, r.tint() / 10.0 );
+    processingSetClarity( p, r.clarity() / 100.0 );
+    processingSetVibrance( p, pow( ( r.vibrance() + 100 ) / 200.0 * 2.0, log( 3.6 ) / log( 2.0 ) ) );
+    processingSetSaturation( p, pow( ( r.saturation() + 100 ) / 200.0 * 2.0, log( 3.6 ) / log( 2.0 ) ) );
+    processingSetDCFactor( p, r.ds() * 22.5 / 100.0 );
+    processingSetDCRange( p, r.dr() / 100.0 );
+    processingSetLCFactor( p, r.ls() * 11.2 / 100.0 );
+    processingSetLCRange( p, r.lr() / 100.0 );
+    processingSetLightening( p, r.lightening() * 0.6 / 100.0 );
+    processingSetShadows( p, r.shadows() * 1.5 / 100.0 );
+    processingSetHighlights( p, r.highlights() * 1.5 / 100.0 );
+    {
+        /* Curves widget: white, red, green, blue, each line set with all its points. */
+        const float w_x[] = { 0.f, 0.4f, 1.f }, w_y[] = { 0.f, 0.5f, 1.f };
+        const float r_x[] = { 0.f, 1.f }, r_y[] = { 0.f, 0.9f };
+        const float g_x[] = { 0.f, 1.f }, g_y[] = { 0.f, 1.f };
+        const float b_x[] = { 0.f, 1.f }, b_y[] = { 0.05f, 1.f };
+        processingSetGCurve( p, 3, const_cast<float*>( w_x ), const_cast<float*>( w_y ), 0 );
+        processingSetGCurve( p, 2, const_cast<float*>( r_x ), const_cast<float*>( r_y ), 1 );
+        processingSetGCurve( p, 2, const_cast<float*>( g_x ), const_cast<float*>( g_y ), 2 );
+        processingSetGCurve( p, 2, const_cast<float*>( b_x ), const_cast<float*>( b_y ), 3 );
+        const float hh_x[] = { 0.f, 0.3f, 0.6f, 1.f }, hh_y[] = { 0.f, 0.2f, -0.1f, 0.f };
+        const float hs_x[] = { 0.f, 0.5f, 1.f }, hs_y[] = { 0.f, 0.3f, 0.f };
+        processingSetHueVsCurves( p, 4, const_cast<float*>( hh_x ), const_cast<float*>( hh_y ), 0 );
+        processingSetHueVsCurves( p, 3, const_cast<float*>( hs_x ), const_cast<float*>( hs_y ), 1 );
+    }
+    processingSetGradientEnable( p, r.isGradientEnabled() );
+    processingSetGradientExposure( p, r.gradientExposure() / 100.0 );
+    processingSetSimpleContrastGradient( p, r.gradientContrast() / 100.0 );
+    {
+        const double a = r.gradientAngle() / 10.0 * M_PI / 180.0;
+        const double endX = r.gradientStartX() + r.gradientLength() * sin( a );
+        const double endY = r.gradientStartY() - r.gradientLength() * cos( a );
+        processingSetGradientMask( p, getMlvWidth( video ), getMlvHeight( video ), (float)endX, (float)endY,
+                                   (float)r.gradientStartX(), (float)r.gradientStartY() );
+    }
+    processingSetSharpening( p, r.sharpen() / 100.0 );
+    processingSetSharpenMasking( p, r.shMasking() );
+    processingSetChromaBlurRadius( p, r.chromaBlur() );
+    if( r.isHighlightReconstruction() ) processingEnableHighlightReconstruction( p );
+    else processingDisableHighlightReconstruction( p );
+    if( r.isChromaSeparation() ) processingEnableChromaSeparation( p );
+    else processingDisableChromaSeparation( p );
+    if( r.profile() != 0 ) processingSetImageProfile( p, r.profile() - 1 );
+    if( r.tonemap() != -1 ) processingSetTonemappingFunction( p, r.tonemap() );
+    if( r.gamut() != -1 ) processingSetGamut( p, r.gamut() );
+    if( !r.transferFunction().isEmpty() )
+    {
+        QByteArray tf = r.transferFunction().toLatin1();
+        processingSetTransferFunction( p, tf.data() );
+    }
+    processingSetGamma( p, r.gamma() / 100.0 );
+    {
+        QByteArray tf = QByteArray( processingGetTransferFunction( p ) );
+        processingSetTransferFunction( p, tf.data() );
+    }
+    if( r.allowCreativeAdjustments() ) processingAllowCreativeAdjustments( p );
+    else processingDontAllowCreativeAdjustments( p );
+    if( !r.exrMode() ) processingEnableExr( p );
+    else processingDisableExr( p );
+    if( r.agx() ) processingEnableAgX( p );
+    else processingDisableAgX( p );
+    processingSetDenoiserStrength( p, r.denoiserStrength() );
+    processingSetDenoiserWindow( p, r.denoiserWindow() );
+    processingSetRbfDenoiserLuma( p, r.rbfDenoiserLuma() );
+    processingSetRbfDenoiserChroma( p, r.rbfDenoiserChroma() );
+    processingSetRbfDenoiserRange( p, r.rbfDenoiserRange() );
+    processingSetGrainStrength( p, r.grainStrength() );
+    processingSetGrainLumaWeight( p, r.grainLumaWeight() );
+    {
+        QColor color;
+        color.setHslF( r.tone() / 255.0, 1.0, 0.5 );
+        processingSetToning( p, color.red(), color.green(), color.blue(), r.toningStrength() );
+    }
+    if( r.lutEnabled() ) processingEnableLut( p );
+    else processingDisableLut( p );
+    unload_lut( p->lut );
+    processingSetLutStrength( p, r.lutStrength() );
+    if( r.filterEnabled() ) processingEnableFilters( p );
+    else processingDisableFilters( p );
+    filterObjectSetFilter( p->filter, r.filterIndex() );
+    filterObjectSetFilterStrength( p->filter, r.filterStrength() / 100.0 );
+    {
+        double sx = 1.0, sy = 1.0;
+        CdngSequenceExport::effectiveStretchFactors( r.stretchFactorX(), r.stretchFactorY(),
+                                                     getMlvAspectRatio( video ), &sx, &sy );
+        const bool v033 = std::fabs( sy - 0.3333 ) < 0.0001;
+        processingSetVignetteStrength( p, r.vignetteStrength() * 1.27 );
+        processingSetVignetteMask( p, getMlvWidth( video ), getMlvHeight( video ),
+                                   r.vignetteRadius() / 100.0, r.vignetteShape() / 100.0,
+                                   v033 ? sx * 3.0 : sx, v033 ? 1.0 : sy );
+    }
+    setMlvCaCorrectionRed( video, r.caRed() / 10.0 );
+    setMlvCaCorrectionBlue( video, r.caBlue() / 10.0 );
+    processingSetCaDesaturate( p, r.caDesaturate() );
+    processingSetCaRadius( p, r.caRadius() );
+    resetMlvCache( video );
+    resetMlvCachedFrame( video );
+}
+
+int countDifferentSamples(const std::vector<uint16_t> &a, const std::vector<uint16_t> &b)
+{
+    if( a.size() != b.size() ) return -1;
+    int n = 0;
+    for( size_t i = 0; i < a.size(); ++i ) if( a[i] != b[i] ) ++n;
+    return n;
+}
+
+} // namespace
+
+TEST(ReceiptGradeEngine, ParsesCurveConfigurationLikeTheWidgets)
+{
+    const QList<QVector<float>> lines =
+        ReceiptGradeApplier::parseCurveConfiguration(QStringLiteral("0;0;0.5;0.7;1;1;?0;0;1;1;?"), 4);
+    ASSERT_EQ(2, lines.size());
+    ASSERT_EQ(6, lines.at(0).size());
+    ASSERT_NEAR(0.7f, lines.at(0).at(3), 1e-6f);
+    ASSERT_EQ(4, lines.at(1).size());
+    ASSERT_EQ(0, ReceiptGradeApplier::parseCurveConfiguration(QString(), 4).size());
+}
+
+TEST(ReceiptGradeEngine, MappingMatchesTheHandlerFormulas)
+{
+    ASSERT_NEAR(1.2, receipt_grade::exposureStops(0), 1e-12);
+    ASSERT_NEAR(1.55, receipt_grade::exposureStops(35), 1e-12);
+    ASSERT_NEAR(1.0, receipt_grade::saturation(0), 1e-12);
+    ASSERT_NEAR(3.6, receipt_grade::saturation(100), 1e-9);
+    ASSERT_NEAR(0.45, receipt_grade::shadows(30), 1e-12);
+    ASSERT_NEAR(6.75, receipt_grade::dcFactor(30), 1e-12);
+    ASSERT_NEAR(-50.8, receipt_grade::vignetteStrength(-40), 1e-9);
+    ASSERT_NEAR(3.0, receipt_grade::vignetteStretchX(1.0, 0.3333), 1e-12);
+    ASSERT_NEAR(1.0, receipt_grade::vignetteStretchY(0.3333), 1e-12);
+    double ex = 0.0, ey = 0.0;
+    receipt_grade::gradientEndPoint(10, 20, 900, 5, &ex, &ey);
+    ASSERT_NEAR(15.0, ex, 1e-9);
+    ASSERT_NEAR(20.0, ey, 1e-9);
+}
+
+TEST(ReceiptGradeEngine, HandlerTranscriptionPixelParity)
+{
+    MlvPipelineFixture headless;
+    MlvPipelineFixture gui;
+    ASSERT_TRUE(openGraded(&headless));
+    ASSERT_TRUE(openGraded(&gui));
+
+    richGrade(headless.receipt());
+    richGrade(gui.receipt());
+
+    const ReceiptGradeResult result =
+        ReceiptGradeApplier::applyGrade(&headless.receipt(), headless.video(), headless.processing());
+    ASSERT_TRUE(result.unsupported.isEmpty());
+    guiHandlerTranscription(gui.receipt(), gui.video(), gui.processing());
+
+    ASSERT_EQ(ReceiptGradeApplier::gradeFingerprint(gui.processing()).toStdString(),
+              ReceiptGradeApplier::gradeFingerprint(headless.processing()).toStdString());
+    const std::vector<uint16_t> a = headless.renderFrame16(0);
+    const std::vector<uint16_t> b = gui.renderFrame16(0);
+    ASSERT_EQ(0, countDifferentSamples(a, b));
+}
+
+TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    /* A 2-point cube LUT that swaps red and blue. */
+    const QString lutPath = QDir(dir.path()).filePath(QStringLiteral("swap.cube"));
+    {
+        QFile lut(lutPath);
+        ASSERT_TRUE(lut.open(QIODevice::WriteOnly | QIODevice::Text));
+        lut.write("LUT_3D_SIZE 2\n"
+                  "0 0 0\n0 0 1\n0 1 0\n0 1 1\n"
+                  "1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
+    }
+
+    MlvPipelineFixture base;
+    ASSERT_TRUE(openGraded(&base));
+    ReceiptGradeApplier::applyGrade(&base.receipt(), base.video(), base.processing());
+    const std::vector<uint16_t> reference = base.renderFrame16(0);
+
+    struct Stage { const char *name; std::function<void(ReceiptSettings &)> change; };
+    const std::vector<Stage> stages = {
+        { "contrast",   [](ReceiptSettings &r) { r.setContrast(60); } },
+        { "saturation", [](ReceiptSettings &r) { r.setSaturation(-80); } },
+        { "vibrance",   [](ReceiptSettings &r) { r.setVibrance(70); } },
+        { "shadows",    [](ReceiptSettings &r) { r.setShadows(80); } },
+        { "highlights", [](ReceiptSettings &r) { r.setHighlights(-80); } },
+        { "clarity",    [](ReceiptSettings &r) { r.setClarity(80); } },
+        { "curve",      [](ReceiptSettings &r) { r.setGradationCurve(QStringLiteral("0;0;0.5;0.8;1;1;?")); } },
+        { "hue-vs-sat", [](ReceiptSettings &r) { r.setHueVsSaturation(QStringLiteral("0;-0.9;0.5;-0.9;1;-0.9;")); } },
+        { "lut",        [lutPath](ReceiptSettings &r) { r.setLutEnabled(true); r.setLutName(lutPath); r.setLutStrength(100); } },
+        { "filter",     [](ReceiptSettings &r) { r.setFilterEnabled(true); r.setFilterIndex(1); r.setFilterStrength(100); } },
+        { "sharpening", [](ReceiptSettings &r) { r.setSharpen(100); } },
+        { "vignette",   [](ReceiptSettings &r) { r.setVignetteStrength(-100); r.setVignetteRadius(30); } },
+        { "ca",         [](ReceiptSettings &r) { r.setCaRed(30); r.setCaBlue(-30); } },
+        { "toning",     [](ReceiptSettings &r) { r.setTone(40); r.setToningStrength(80); } },
+        { "gradient",   [](ReceiptSettings &r) { r.setGradientEnabled(true); r.setGradientExposure(-200);
+                                                 r.setGradientStartX(0); r.setGradientStartY(0);
+                                                 r.setGradientAngle(1800); r.setGradientLength(40); } },
+        { "exposure",   [](ReceiptSettings &r) { r.setExposure(150); } },
+        { "white-balance", [](ReceiptSettings &r) { r.setTemperature(3000); r.setTint(40); } },
+    };
+
+    for( const Stage &stage : stages )
+    {
+        MlvPipelineFixture graded;
+        ASSERT_TRUE(openGraded(&graded));
+        stage.change(graded.receipt());
+        const ReceiptGradeResult result =
+            ReceiptGradeApplier::applyGrade(&graded.receipt(), graded.video(), graded.processing());
+        ASSERT_TRUE(result.unsupported.isEmpty());
+        const int changed = countDifferentSamples(reference, graded.renderFrame16(0));
+        if( changed <= 0 )
+        {
+            ::minitest::fail(__FILE__, __LINE__, "grade stage changes the rendered frame",
+                             std::string("stage=") + stage.name + " changed=" + std::to_string(changed));
+        }
+    }
+}
+
+TEST(ReceiptGradeEngine, UnsupportedStagesAreReported)
+{
+    MlvPipelineFixture graded;
+    ASSERT_TRUE(openGraded(&graded));
+    graded.receipt().setVidstabEnabled(true);
+    graded.receipt().setLutEnabled(true);
+    graded.receipt().setLutName(QStringLiteral("does-not-exist.cube"));
+    const ReceiptGradeResult result =
+        ReceiptGradeApplier::applyGrade(&graded.receipt(), graded.video(), graded.processing());
+    ASSERT_TRUE(result.unsupported.contains(QStringLiteral("vidstab")));
+    bool lutReported = false;
+    for( const QString &u : result.unsupported ) if( u.startsWith(QStringLiteral("lut-missing:")) ) lutReported = true;
+    ASSERT_TRUE(lutReported);
+}

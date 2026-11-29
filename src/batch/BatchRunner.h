@@ -44,7 +44,8 @@ private:
      * Returns ProcessResult. */
     static ProcessResult exportSingleFile(const QString &mlvPath,
                                           const QString &outputRoot,
-                                          ReceiptSettings *receipt);
+                                          ReceiptSettings *receipt,
+                                          const QString &outputName = QString());
 
     /* Export ONE clip to ONE rendered-video file (E4-1, H.264 first).
      *

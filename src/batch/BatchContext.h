@@ -4,6 +4,7 @@
 #include <QString>
 #include <cstdint>
 #include "BatchRenderedVideoPlan.h"
+#include "BatchTypes.h"
 
 /* Static singleton holding batch-mode flags.
  * Set once at startup from CLI args, read throughout the codebase.
@@ -48,6 +49,11 @@ public:
 
     static void setRenderedVideoFfmpegExecutable(const QString &executable);
     static QString renderedVideoFfmpegExecutable();
+
+    /* --job <job.json>: the clip set, per-clip receipts, cut override and naming rule. */
+    static void setJob(const BatchJob &job);
+    static BatchJob job();
+    static bool hasJob();
 
 private:
     BatchContext() = delete; /* Pure static — no instances */

@@ -2,8 +2,11 @@
 #include "CdngSequenceExport.h"
 #include "BatchContext.h"
 #include "BatchLogger.h"
+#include "BatchJob.h"
+#include "BatchProgressJson.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
+#include "ReceiptGradeApplier.h"
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
 
@@ -380,25 +383,33 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
 
-    /* Debayer. ReceiptApplier does not set it because CDNG writes Bayer data and never
-     * debayers; a rendered export does, so this mirrors the receipt-driven branch of
-     * MainWindow::startExportPipe verbatim. (The GUI's m_exportDebayerMode override has
-     * no CLI surface, so the receipt IS the headless authority.) */
-    switch( receipt->debayer() )
+    /* Look Assist rewrites grade fields of the receipt (exposure, white balance, curve), as the GUI's
+     * setSliders does before export, so it runs before the grade half is applied. */
+    ReceiptApplier::applyHeadlessLookAssist( receipt, mlvObject, processingObject,
+                                             CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+
+    /* BATCH-RECEIPT-ENGINE-UNIFY-1: the grade half of the receipt (contrast, saturation, curves, LUT,
+     * filters, sharpening, vignette, CA, ...) through the engine the GUI handlers share. A grade stage the
+     * headless path cannot honour refuses the job (exit 5) rather than exporting a different picture. */
+    const ReceiptGradeResult grade = ReceiptGradeApplier::applyGrade( receipt, mlvObject, processingObject );
+    for( const QString &warning : grade.warnings )
+        BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, warning ) );
+    if( !grade.unsupported.isEmpty() )
     {
-        case ReceiptSettings::None:     setMlvUseNoneDebayer( mlvObject );      break;
-        case ReceiptSettings::Simple:   setMlvUseSimpleDebayer( mlvObject );    break;
-        case ReceiptSettings::Bilinear: setMlvDontAlwaysUseAmaze( mlvObject );  break;
-        case ReceiptSettings::LMMSE:    setMlvUseLmmseDebayer( mlvObject );     break;
-        case ReceiptSettings::IGV:      setMlvUseIgvDebayer( mlvObject );       break;
-        case ReceiptSettings::AMaZE:    setMlvAlwaysUseAmaze( mlvObject );      break;
-        case ReceiptSettings::AHD:      setMlvUseAhdDebayer( mlvObject );       break;
-        case ReceiptSettings::RCD:      setMlvUseRcdDebayer( mlvObject );       break;
-        case ReceiptSettings::DCB:      setMlvUseDcbDebayer( mlvObject );       break;
-        default:                                                                break;
+        BatchLogger::err( QStringLiteral("[BATCH] ERROR: RECEIPT_UNSUPPORTED %1 stages=%2. The headless rendered export cannot reproduce these receipt stages; export this clip from the GUI or remove them from the receipt.\n")
+            .arg( baseName, grade.unsupported.join( QLatin1Char(',') ) ) );
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return 5;
     }
 
+    /* Debayer. ReceiptApplier does not set it because CDNG writes Bayer data and never
+     * debayers; a rendered export does (the receipt-driven branch of MainWindow::startExportPipe;
+     * the GUI's m_exportDebayerMode override has no CLI surface, so the receipt IS the authority). */
+    ReceiptGradeApplier::applyDebayer( receipt, mlvObject );
+
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
+    BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
     double stretchX = STRETCH_H_100;
@@ -580,6 +591,7 @@ int BatchRunner::exportRenderedVideoFile(
         /* Progress on a bounded cadence so a long clip stays legible in a log file
          * without emitting one line per frame. */
         if( BatchContext::isVerbose()
+         || BatchProgressJson::enabled()
          || framesWritten == 1
          || framesWritten == framesToExport
          || ( framesWritten % 25 ) == 0 )
@@ -825,6 +837,41 @@ int BatchRunner::exportRenderedVideoFile(
     return 0;
 }
 
+/* --job: the receipt, cut range and output name clip `index` exports with. The clip's own receipt wins over
+ * the job receipt; a job cut range wins over the receipt's. Returns 0, or the exit code to fail the clip with
+ * (5 an unreadable clip receipt, 2 an unusable output name). */
+static int prepareJobClip( const BatchJob &job,
+                           int index,
+                           const ReceiptSettings &jobReceipt,
+                           ReceiptSettings *clipReceipt,
+                           QString *outputName )
+{
+    *clipReceipt = jobReceipt;
+    const BatchJobClip &clip = job.clips.at( index );
+    if( !clip.receiptPath.isEmpty() )
+    {
+        ReceiptSettings own;
+        QString errMsg;
+        if( !ReceiptLoader::loadFromFile( clip.receiptPath, &own, &errMsg ) )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: clip %1 receipt: %2\n").arg( index + 1 ).arg( errMsg ));
+            return 5;
+        }
+        BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=clip path=%1\n").arg( clip.receiptPath ));
+        *clipReceipt = own;
+    }
+    if( job.cutIn > 0 ) clipReceipt->setCutIn( job.cutIn );
+    if( job.cutOut > 0 ) clipReceipt->setCutOut( job.cutOut );
+    QString nameError;
+    *outputName = batch_job::outputNameFor( job, index, &nameError );
+    if( outputName->isEmpty() )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg( nameError ));
+        return 2;
+    }
+    return 0;
+}
+
 int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 {
     QElapsedTimer totalTimer;
@@ -988,8 +1035,24 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     /* Collect list of .mlv files to process */
     QStringList mlvFiles;
     QFileInfo inputInfo(inputPath);
+    const bool jobMode = BatchContext::hasJob();
+    const BatchJob job = BatchContext::job();
 
-    if( inputInfo.isFile() )
+    if( jobMode )
+    {
+        /* --job: the clip set is the job's, in its order (the --input the job expanded to is its first clip). */
+        for( const BatchJobClip &clip : job.clips )
+        {
+            const QFileInfo clipInfo( clip.path );
+            if( !clipInfo.isFile() || clipInfo.suffix().compare( QStringLiteral("mlv"), Qt::CaseInsensitive ) != 0 )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: Job clip is not a readable MLV file: %1\n").arg( clip.path ));
+                return 3;
+            }
+            mlvFiles << clipInfo.absoluteFilePath();
+        }
+    }
+    else if( inputInfo.isFile() )
     {
         if( inputPath.endsWith( QStringLiteral(".mlv"), Qt::CaseInsensitive ) )
             mlvFiles << inputPath;
@@ -1022,67 +1085,118 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 
     if( renderedVideoRequested )
     {
-        const QString mlvPath = mlvFiles.first();
-        const QString baseName = QFileInfo(mlvPath).completeBaseName();
-        const BatchRenderedVideoJobPlan basePlan =
-            batchRenderedVideoJobPlanFromRequest(
-                mlvPath,
-                outputPath,
-                exportRequest,
-                mlvFiles.size(),
-                renderSettings,
-                ffmpegBinaryPlan,
-                mediaProbeBinaryPlan);
+        /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: rendered video for every clip of the run (a folder --input or a
+         * job), one output file per clip, each through the same single-clip exporter. A folder needs a
+         * directory --output; an explicit output FILE still takes exactly one clip (the output plan refuses
+         * more). One clip behaves exactly as before, exit code included. */
+        const int clipCount = mlvFiles.size();
+        int succeeded = 0;
+        int failed = 0;
+        int lastFailureExit = 0;
+        int singleClipExit = 0;
 
-        if( !basePlan.preflightReady )
+        for( int clipIndex = 0; clipIndex < clipCount; ++clipIndex )
         {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
-                .arg(baseName)
-                .arg(mlvFiles.size())
-                .arg(batchRenderedVideoJobPlanSummary(basePlan)));
-            return 2;
+            const QString mlvPath = mlvFiles.at( clipIndex );
+            const QString baseName = QFileInfo(mlvPath).completeBaseName();
+            ReceiptSettings clipReceipt = receipt;
+            QString clipOutput = outputPath;
+            int clipExit = 0;
+
+            if( jobMode )
+            {
+                QString outputName;
+                clipExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
+                if( clipExit == 0 )
+                {
+                    /* The planned target's extension, then the job's name for the clip in its directory. */
+                    const BatchRenderedVideoJobPlan namingPlan =
+                        batchRenderedVideoJobPlanFromRequest( mlvPath, outputPath, exportRequest, 1,
+                                                              renderSettings, ffmpegBinaryPlan, mediaProbeBinaryPlan );
+                    QString extension = namingPlan.target.extension;
+                    if( !extension.isEmpty() && !extension.startsWith( QLatin1Char('.') ) )
+                        extension.prepend( QLatin1Char('.') );
+                    clipOutput = QDir::cleanPath( QDir( outputPath ).filePath( outputName + extension ) );
+                }
+            }
+
+            BatchRenderedVideoJobPlan basePlan;
+            if( clipExit == 0 )
+            {
+                basePlan = batchRenderedVideoJobPlanFromRequest(
+                    mlvPath,
+                    clipOutput,
+                    exportRequest,
+                    jobMode ? 1 : clipCount,
+                    renderSettings,
+                    ffmpegBinaryPlan,
+                    mediaProbeBinaryPlan);
+
+                if( !basePlan.preflightReady )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
+                        .arg(baseName)
+                        .arg(clipCount)
+                        .arg(batchRenderedVideoJobPlanSummary(basePlan)));
+                    return 2;
+                }
+
+                /* The binary plan treats a non-empty NAME as command-ready even when nothing was
+                 * found, so an --rendered-ffmpeg typo would otherwise survive preflight and only
+                 * surface as a failed spawn (exit 4, "export failure"). It is a usage error:
+                 * report it as one, name what was searched, and exit 2 before touching the clip. */
+                if( !batchRenderedVideoFfmpegBinaryPlanUsableAtPreflight( ffmpegBinaryPlan ) )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video export cannot find ffmpeg. requested=%1 resolved=%2 searched=%3. Pass --rendered-ffmpeg <path-to-ffmpeg> or put ffmpeg on PATH.\n")
+                        .arg(ffmpegBinaryPlan.requestedExecutable,
+                             ffmpegBinaryPlan.resolvedExecutable,
+                             batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
+                    return 2;
+                }
+
+                BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
+                           .arg( clipCount == 1 ? inputPath : mlvPath )
+                           .arg( basePlan.outputPlan.outputPath )
+                           .arg( batchExportFormatName( exportRequest.format ) )
+                           .arg( batchRenderedVideoCodecName( exportRequest.renderedCodec ) )
+                           .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) )
+                           .arg( ffmpegBinaryPlan.resolvedExecutable ));
+
+                QElapsedTimer clipTimer;
+                clipTimer.start();
+                clipExit = BatchRunner::exportRenderedVideoFile(
+                    mlvPath, &clipReceipt, basePlan, renderSettings );
+                if( clipExit != 0 && clipCount > 1 )
+                {
+                    BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
+                               .arg( baseName ).arg( clipExit )
+                               .arg( clipTimer.elapsed() / 1000.0, 0, 'f', 1 ));
+                }
+            }
+
+            if( clipCount == 1 ) singleClipExit = clipExit;
+            if( clipExit == 0 )
+            {
+                succeeded++;
+            }
+            else
+            {
+                failed++;
+                lastFailureExit = clipExit;
+                if( !BatchContext::skipErrors() ) break;
+            }
         }
-
-        /* The binary plan treats a non-empty NAME as command-ready even when nothing was
-         * found, so an --rendered-ffmpeg typo would otherwise survive preflight and only
-         * surface as a failed spawn (exit 4, "export failure"). It is a usage error:
-         * report it as one, name what was searched, and exit 2 before touching the clip. */
-        if( !batchRenderedVideoFfmpegBinaryPlanUsableAtPreflight( ffmpegBinaryPlan ) )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video export cannot find ffmpeg. requested=%1 resolved=%2 searched=%3. Pass --rendered-ffmpeg <path-to-ffmpeg> or put ffmpeg on PATH.\n")
-                .arg(ffmpegBinaryPlan.requestedExecutable,
-                     ffmpegBinaryPlan.resolvedExecutable,
-                     batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
-            return 2;
-        }
-
-        /* E4-1 is deliberately ONE clip to ONE output path. A folder of clips would need
-         * per-clip output naming, a queue and restart semantics, all of which the roadmap
-         * defers to E4-2 -- so refuse rather than silently exporting only the first. */
-        if( mlvFiles.size() != 1 )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video export takes exactly one clip. found=%1 input=%2. Point --input at a single .mlv file.\n")
-                .arg(mlvFiles.size()).arg(inputPath));
-            return 2;
-        }
-
-        BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
-                   .arg( inputPath )
-                   .arg( basePlan.outputPlan.outputPath )
-                   .arg( batchExportFormatName( exportRequest.format ) )
-                   .arg( batchRenderedVideoCodecName( exportRequest.renderedCodec ) )
-                   .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) )
-                   .arg( ffmpegBinaryPlan.resolvedExecutable ));
-
-        const int renderedExit = BatchRunner::exportRenderedVideoFile(
-            mlvPath, &receipt, basePlan, renderSettings );
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
-        BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=%1 failed=%2 total_elapsed=%3\n")
-                   .arg( renderedExit == 0 ? 1 : 0 )
-                   .arg( renderedExit == 0 ? 0 : 1 )
+        BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
+                   .arg( clipCount )
+                   .arg( succeeded )
+                   .arg( failed )
                    .arg( totalElapsedRendered, 0, 'f', 1 ));
-        return renderedExit;
+        if( clipCount == 1 ) return singleClipExit;
+        if( failed == 0 ) return 0;
+        if( !BatchContext::skipErrors() ) return lastFailureExit;
+        return 1;
     }
 
     /* Ensure output directory exists */
@@ -1116,15 +1230,25 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     int succeeded = 0;
     int failed = 0;
 
-    for( const QString &mlvPath : mlvFiles )
+    for( int clipIndex = 0; clipIndex < mlvFiles.size(); ++clipIndex )
     {
+        const QString &mlvPath = mlvFiles.at( clipIndex );
         /* ReceiptApplier mutates clip-local runtime decisions (Dual ISO state,
          * raw levels, and headless Look Assist). Keep those derivations scoped
          * to the MLV being exported so batch directories get one look per clip. */
         ReceiptSettings clipReceipt = receipt;
-        ProcessResult res = exportSingleFile( mlvPath, outputPath, &clipReceipt );
-
         QString baseName = QFileInfo(mlvPath).completeBaseName();
+        ProcessResult res;
+        int prepExit = 0;
+        if( jobMode )
+        {
+            QString outputName;
+            prepExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
+            if( prepExit == 0 ) baseName = outputName;
+            else res.errorMessage = QStringLiteral("job clip setup failed (exit %1)").arg( prepExit );
+        }
+        if( prepExit == 0 )
+            res = exportSingleFile( mlvPath, outputPath, &clipReceipt, baseName );
         if( res.success )
         {
             BatchLogger::out(QStringLiteral("[BATCH] DONE %1 exported=%2 skipped=%3 elapsed=%4\n")
@@ -1150,7 +1274,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
                            .arg( mlvFiles.size() ).arg( succeeded ).arg( failed )
                            .arg( totalTimer.elapsed() / 1000.0, 0, 'f', 1 ));
-                return 4;
+                /* A job clip that could not be set up keeps its own class (5 receipt, 2 naming), as the
+                 * same receipt given by --receipt would. */
+                return prepExit != 0 ? prepExit : 4;
             }
         }
     }
@@ -1166,10 +1292,12 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 
 ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                             const QString &outputRoot,
-                                            ReceiptSettings *receipt)
+                                            ReceiptSettings *receipt,
+                                            const QString &outputName)
 {
     ProcessResult result;
-    QString baseName = QFileInfo(mlvPath).completeBaseName();
+    /* The output folder and frame-file stem: the clip's base name unless a job named it. */
+    QString baseName = outputName.isEmpty() ? QFileInfo(mlvPath).completeBaseName() : outputName;
 
     /* Open MLV file using the C API — same as MainWindow::openMlv() */
     int mlvErr = MLV_ERR_NONE;

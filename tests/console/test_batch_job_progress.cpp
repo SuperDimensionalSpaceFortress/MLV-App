@@ -1,0 +1,208 @@
+/* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: the job file reader/writer and the --progress-json translator.
+ *
+ *  - a job document round-trips through toJson/fromJson unchanged;
+ *  - malformed jobs (no clips, no output, wrong schema) are refused with a reason;
+ *  - naming rules expand {clip} {index} {index:N} {job}, and a name that would leave the destination is refused;
+ *  - toBatchArguments produces the typed flags the runner then validates as if they had been typed;
+ *  - every [BATCH] text line the runner emits translates to the documented event with numeric fields typed.
+ *
+ * Clip paths here carry no extension: the job reader does not look at it (the runner checks it). */
+
+#include "../common/minitest.h"
+
+#include "../../src/batch/BatchJob.h"
+#include "../../src/batch/BatchProgressJson.h"
+
+#include <QJsonObject>
+#include <QString>
+#include <QStringList>
+
+#include <string>
+
+namespace {
+
+BatchJob sampleJob()
+{
+    BatchJob job;
+    job.id = QStringLiteral("job-1");
+    job.name = QStringLiteral("Day 2");
+    BatchJobClip a; a.path = QStringLiteral("C:/clips/A001"); a.receiptPath = QStringLiteral("C:/r/A001.marxml");
+    BatchJobClip b; b.path = QStringLiteral("C:/clips/A002"); b.outputName = QStringLiteral("hero");
+    job.clips << a << b;
+    job.outputPath = QStringLiteral("D:/out");
+    job.exportFormat = QStringLiteral("rendered");
+    job.renderedCodec = QStringLiteral("prores");
+    job.renderedContainer = QStringLiteral("mov");
+    job.renderedResizeWidth = 1920;
+    job.renderedResizeHeight = 1080;
+    job.cutIn = 3;
+    job.cutOut = 40;
+    job.namingRule = QStringLiteral("{job}_{index:3}_{clip}");
+    job.skipErrors = true;
+    job.maxFrames = 12;
+    return job;
+}
+
+std::string s(const QString &q) { return q.toStdString(); }
+
+} // namespace
+
+TEST(BatchJob, RoundTripsThroughJson)
+{
+    const BatchJob job = sampleJob();
+    BatchJob back;
+    QString error;
+    ASSERT_TRUE(batch_job::fromJson(batch_job::toJson(job), &back, &error));
+    ASSERT_EQ(2, back.clips.size());
+    ASSERT_EQ(s(job.clips.at(0).path), s(back.clips.at(0).path));
+    ASSERT_EQ(s(job.clips.at(0).receiptPath), s(back.clips.at(0).receiptPath));
+    ASSERT_EQ(std::string("hero"), s(back.clips.at(1).outputName));
+    ASSERT_EQ(s(job.outputPath), s(back.outputPath));
+    ASSERT_EQ(std::string("rendered"), s(back.exportFormat));
+    ASSERT_EQ(1920, back.renderedResizeWidth);
+    ASSERT_EQ(3, (int)back.cutIn);
+    ASSERT_EQ(40, (int)back.cutOut);
+    ASSERT_TRUE(back.skipErrors);
+    ASSERT_EQ(12, (int)back.maxFrames);
+    ASSERT_EQ(s(job.namingRule), s(back.namingRule));
+    /* Re-serialising the parsed job gives the same document. */
+    ASSERT_EQ(batch_job::toJson(job).toStdString(), batch_job::toJson(back).toStdString());
+}
+
+TEST(BatchJob, AcceptsPlainStringClips)
+{
+    BatchJob job;
+    QString error;
+    ASSERT_TRUE(batch_job::fromJson(
+        QByteArray("{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\"}"), &job, &error));
+    ASSERT_EQ(1, job.clips.size());
+    ASSERT_EQ(std::string("cdng"), s(job.exportFormat));
+    ASSERT_EQ(std::string("{clip}"), s(job.namingRule));
+}
+
+TEST(BatchJob, RefusesIncompleteJobs)
+{
+    const char *bad[] = {
+        "not json",
+        "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[],\"output\":\"D:/o\"}",
+        "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A\"]}",
+        "{\"schema\":\"other/9\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\"}",
+    };
+    for( const char *doc : bad )
+    {
+        BatchJob job;
+        QString error;
+        ASSERT_TRUE(!batch_job::fromJson(QByteArray(doc), &job, &error));
+        ASSERT_TRUE(!error.isEmpty());
+    }
+}
+
+TEST(BatchJob, ExpandsNamingRules)
+{
+    ASSERT_EQ(std::string("Day 2_007_A001"),
+              s(batch_job::expandNamingRule(QStringLiteral("{job}_{index:3}_{clip}"), QStringLiteral("A001"), 7,
+                                            QStringLiteral("Day 2"))));
+    ASSERT_EQ(std::string("A001-2-{odd}"),
+              s(batch_job::expandNamingRule(QStringLiteral("{clip}-{index}-{odd}"), QStringLiteral("A001"), 2,
+                                            QString())));
+
+    const BatchJob job = sampleJob();
+    QString error;
+    ASSERT_EQ(std::string("Day 2_001_A001"), s(batch_job::outputNameFor(job, 0, &error)));
+    ASSERT_EQ(std::string("hero"), s(batch_job::outputNameFor(job, 1, &error)));
+
+    BatchJob escape = sampleJob();
+    for( const char *bad : { "../x", "a/b", "a\\b", "..", "C:x" } )
+    {
+        escape.clips[1].outputName = QString::fromLatin1(bad);
+        error.clear();
+        ASSERT_TRUE(batch_job::outputNameFor(escape, 1, &error).isEmpty());
+        ASSERT_TRUE(!error.isEmpty());
+    }
+}
+
+TEST(BatchJob, ProducesTheTypedBatchFlags)
+{
+    const QStringList args = batch_job::toBatchArguments(sampleJob());
+    const int input = args.indexOf(QStringLiteral("--input"));
+    ASSERT_TRUE(input >= 0);
+    ASSERT_EQ(std::string("C:/clips/A001"), s(args.value(input + 1)));
+    const int output = args.indexOf(QStringLiteral("--output"));
+    ASSERT_TRUE(output >= 0);
+    ASSERT_EQ(std::string("D:/out"), s(args.value(output + 1)));
+    const int format = args.indexOf(QStringLiteral("--export-format"));
+    ASSERT_TRUE(format >= 0);
+    ASSERT_EQ(std::string("rendered"), s(args.value(format + 1)));
+    ASSERT_TRUE(args.contains(QStringLiteral("--skip-errors")));
+    ASSERT_TRUE(!args.contains(QStringLiteral("--resume")));
+}
+
+TEST(BatchProgressJson, TranslatesEveryRunnerLine)
+{
+    QJsonObject o = BatchProgressJson::translate(QStringLiteral("[BATCH] FILE A001 frames=48"));
+    ASSERT_EQ(std::string("file"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("A001"), s(o.value("clip").toString()));
+    ASSERT_TRUE(o.value("frames").isDouble());
+    ASSERT_EQ(48, o.value("frames").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] FRAME A001 12/48"));
+    ASSERT_EQ(std::string("frame"), s(o.value("event").toString()));
+    ASSERT_EQ(12, o.value("frame").toInt());
+    ASSERT_EQ(48, o.value("total").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_PROGRESS A001 frames=5/48"));
+    ASSERT_EQ(std::string("frame"), s(o.value("event").toString()));
+    ASSERT_EQ(5, o.value("frame").toInt());
+    ASSERT_EQ(48, o.value("total").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] DONE A001 exported=48 skipped=0 elapsed=3.25"));
+    ASSERT_EQ(std::string("done"), s(o.value("event").toString()));
+    ASSERT_EQ(48, o.value("exported").toInt());
+    ASSERT_NEAR(3.25, o.value("elapsed").toDouble(), 1e-9);
+
+    o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] FAIL A002 error=disk full on D exported=3 skipped=1 elapsed=0.5"));
+    ASSERT_EQ(std::string("fail"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("disk full on D"), s(o.value("error").toString()));
+    ASSERT_EQ(3, o.value("exported").toInt());
+    ASSERT_EQ(1, o.value("skipped").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 total_elapsed=3.75"));
+    ASSERT_EQ(std::string("complete"), s(o.value("event").toString()));
+    ASSERT_EQ(1, o.value("failed").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] GRADE exposure=1.2 transfer=sRGB"));
+    ASSERT_EQ(std::string("fingerprint"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("grade"), s(o.value("kind").toString()));
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] ERROR: RECEIPT_UNSUPPORTED A001 stages=vidstab"));
+    ASSERT_EQ(std::string("error"), s(o.value("event").toString()));
+    ASSERT_TRUE(o.value("message").toString().contains(QStringLiteral("vidstab")));
+
+    /* Paths and output names with spaces stay whole (the smoke run's START input was cut at "C:/!Layi"). */
+    o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] START input=C:/My Clips/A output=D:/Out Dir resume=false max-frames=3"));
+    ASSERT_EQ(std::string("start"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("C:/My Clips/A"), s(o.value("input").toString()));
+    ASSERT_EQ(std::string("D:/Out Dir"), s(o.value("output").toString()));
+    ASSERT_EQ(3, o.value("max-frames").toInt());
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] FRAME Day 2_001_A001 7/9"));
+    ASSERT_EQ(std::string("Day 2_001_A001"), s(o.value("clip").toString()));
+    ASSERT_EQ(7, o.value("frame").toInt());
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] DONE Day 2_001_A001 exported=9 skipped=0 elapsed=1.5"));
+    ASSERT_EQ(std::string("Day 2_001_A001"), s(o.value("clip").toString()));
+    ASSERT_EQ(9, o.value("exported").toInt());
+    o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] FAIL Day 2 error=write failed: x=1 exported=0 skipped=0 elapsed=0.2"));
+    ASSERT_EQ(std::string("Day 2"), s(o.value("clip").toString()));
+    ASSERT_EQ(std::string("write failed: x=1"), s(o.value("error").toString()));
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] RESUME Day 2 already_complete existing=9 highestSuffix=8"));
+    ASSERT_EQ(std::string("resume"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("Day 2"), s(o.value("clip").toString()));
+    ASSERT_EQ(std::string("already_complete"), s(o.value("state").toString()));
+    ASSERT_EQ(9, o.value("existing").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("free text without a prefix"));
+    ASSERT_EQ(std::string("log"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("free text without a prefix"), s(o.value("text").toString()));
+}

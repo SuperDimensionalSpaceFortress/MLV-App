@@ -1,0 +1,176 @@
+/* IN-APP-BATCH-QUEUE-1: the persistent batch queue's state and progress arithmetic.
+ *
+ *  - the queue survives a save/load round trip in order, and a job that was Running comes back Paused;
+ *  - add refuses an empty or duplicate id; move and remove keep the order right;
+ *  - frame events drive per-job frames, fps and ETA;
+ *  - the cumulative bar is weighted by frames (a long clip moves it more), counts Done jobs as complete
+ *    and leaves Cancelled ones out. */
+
+#include "../common/minitest.h"
+
+#include "../../platform/qt/BatchJobStore.h"
+
+#include <QDir>
+#include <QFile>
+#include <QJsonObject>
+#include <QTemporaryDir>
+
+#include <string>
+
+namespace {
+
+BatchJob makeJob(const QString &id, const QString &clipPath)
+{
+    BatchJob job;
+    job.id = id;
+    job.name = id;
+    BatchJobClip clip;
+    clip.path = clipPath;
+    job.clips << clip;
+    job.outputPath = QStringLiteral("D:/out");
+    return job;
+}
+
+QJsonObject frameEvent(qint64 done, qint64 total, qint64 ms)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("event"), QStringLiteral("frame"));
+    o.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    o.insert(QStringLiteral("frame"), static_cast<double>(done));
+    o.insert(QStringLiteral("total"), static_cast<double>(total));
+    o.insert(QStringLiteral("ms"), static_cast<double>(ms));
+    return o;
+}
+
+} // namespace
+
+TEST(BatchJobStore, PersistsTheQueueInOrder)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QString error;
+    {
+        BatchJobStore store(dir.path());
+        ASSERT_TRUE(store.add(makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A")), 100, &error));
+        ASSERT_TRUE(store.add(makeJob(QStringLiteral("b"), QStringLiteral("C:/c/B")), 50, &error));
+        ASSERT_TRUE(store.add(makeJob(QStringLiteral("c"), QStringLiteral("C:/c/C")), 10, &error));
+        store.find(QStringLiteral("b"))->state = QueuedJobState::Running;
+        store.find(QStringLiteral("b"))->framesDone = 20;
+        store.find(QStringLiteral("c"))->state = QueuedJobState::Failed;
+        store.find(QStringLiteral("c"))->message = QStringLiteral("exit 5: receipt");
+        ASSERT_TRUE(store.move(QStringLiteral("c"), -2));
+        ASSERT_TRUE(store.save(&error));
+        ASSERT_TRUE(store.writeJobFile(*store.find(QStringLiteral("a")), &error));
+        ASSERT_TRUE(QFile::exists(store.jobFilePath(QStringLiteral("a"))));
+    }
+    BatchJobStore back(dir.path());
+    ASSERT_TRUE(back.load(&error));
+    ASSERT_EQ(3, back.count());
+    ASSERT_EQ(std::string("c"), back.at(0).job.id.toStdString());
+    ASSERT_EQ(std::string("a"), back.at(1).job.id.toStdString());
+    ASSERT_EQ(std::string("b"), back.at(2).job.id.toStdString());
+    ASSERT_TRUE(back.at(2).state == QueuedJobState::Paused); /* was Running when the app stopped */
+    ASSERT_EQ(20, (int)back.at(2).framesDone);
+    ASSERT_EQ(50, (int)back.at(2).framesTotal);
+    ASSERT_TRUE(back.at(0).state == QueuedJobState::Failed);
+    ASSERT_EQ(std::string("exit 5: receipt"), back.at(0).message.toStdString());
+    ASSERT_EQ(std::string("a"), back.nextQueued().toStdString());
+}
+
+TEST(BatchJobStore, MissingQueueIsEmptyAndBadQueueIsAnError)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QString error;
+    BatchJobStore store(dir.path());
+    ASSERT_TRUE(store.load(&error));
+    ASSERT_EQ(0, store.count());
+
+    QFile file(store.queueFilePath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write("{\"schema\":\"something-else/2\",\"jobs\":[]}");
+    file.close();
+    ASSERT_TRUE(!store.load(&error));
+    ASSERT_TRUE(!error.isEmpty());
+}
+
+TEST(BatchJobStore, AddMoveRemove)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    ASSERT_TRUE(!store.add(makeJob(QString(), QStringLiteral("C:/c/A")), 0, &error));
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A")), 0, &error));
+    ASSERT_TRUE(!store.add(makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A")), 0, &error));
+    BatchJob noClips = makeJob(QStringLiteral("z"), QStringLiteral("C:/c/Z"));
+    noClips.clips.clear();
+    ASSERT_TRUE(!store.add(noClips, 0, &error));
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("b"), QStringLiteral("C:/c/B")), 0, &error));
+    ASSERT_TRUE(!store.move(QStringLiteral("a"), -1));
+    ASSERT_TRUE(store.move(QStringLiteral("a"), +1));
+    ASSERT_EQ(std::string("b"), store.at(0).job.id.toStdString());
+    ASSERT_TRUE(store.remove(QStringLiteral("b")));
+    ASSERT_TRUE(!store.remove(QStringLiteral("b")));
+    ASSERT_EQ(1, store.count());
+    const QString id1 = store.newJobId();
+    ASSERT_TRUE(!id1.isEmpty());
+    ASSERT_TRUE(store.indexOf(id1) < 0);
+}
+
+TEST(BatchJobStore, FrameEventsDriveFramesFpsAndEta)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A")), 90, &error));
+    QueuedJob *q = store.find(QStringLiteral("a"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 1000)));
+    ASSERT_EQ(1, (int)q->framesDone);
+    ASSERT_EQ(100, (int)q->framesTotal); /* the child's own total replaces the estimate */
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(21, 100, 3000)));
+    ASSERT_NEAR(10.0, q->fps, 1e-9);     /* 20 frames in 2 s */
+    ASSERT_EQ(7900, (int)q->etaMs);      /* 79 frames left at 10 fps */
+
+    QJsonObject fail;
+    fail.insert(QStringLiteral("event"), QStringLiteral("fail"));
+    fail.insert(QStringLiteral("error"), QStringLiteral("disk full"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fail));
+    ASSERT_EQ(std::string("disk full"), q->message.toStdString());
+
+    QJsonObject log;
+    log.insert(QStringLiteral("event"), QStringLiteral("log"));
+    ASSERT_TRUE(!BatchJobStore::applyEvent(q, log));
+
+    BatchJobStore::resetRun(q);
+    ASSERT_EQ(0, (int)q->framesDone);
+    ASSERT_EQ(90, (int)q->framesTotal);
+    ASSERT_EQ(-1, (int)q->etaMs);
+}
+
+TEST(BatchJobStore, CumulativeBarIsWeightedByFrames)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("long"), QStringLiteral("C:/c/L")), 900, &error));
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("short"), QStringLiteral("C:/c/S")), 100, &error));
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("gone"), QStringLiteral("C:/c/G")), 5000, &error));
+    store.find(QStringLiteral("gone"))->state = QueuedJobState::Cancelled;
+
+    /* The short clip finished: 100 of 1000 frames, not one job of two. */
+    store.find(QStringLiteral("short"))->state = QueuedJobState::Done;
+    ASSERT_NEAR(0.1, BatchJobStore::cumulativeFraction(store.jobs()), 1e-9);
+
+    /* Halfway through the long clip. */
+    QueuedJob *l = store.find(QStringLiteral("long"));
+    l->state = QueuedJobState::Running;
+    l->framesDone = 450;
+    ASSERT_NEAR(0.55, BatchJobStore::cumulativeFraction(store.jobs()), 1e-9);
+    ASSERT_EQ(550, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+    ASSERT_EQ(1000, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
+
+    ASSERT_EQ(-1, (int)BatchJobStore::cumulativeEtaMs(store.jobs()));
+    l->fps = 45.0;
+    ASSERT_EQ(10000, (int)BatchJobStore::cumulativeEtaMs(store.jobs())); /* 450 frames at 45 fps */
+
+    BatchJobStore empty(QStringLiteral("unused"));
+    ASSERT_NEAR(0.0, BatchJobStore::cumulativeFraction(empty.jobs()), 1e-12);
+}

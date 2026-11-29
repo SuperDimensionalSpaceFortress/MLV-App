@@ -1,0 +1,259 @@
+#include "BatchProgressJson.h"
+
+#include <QElapsedTimer>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QStringList>
+#include <QTextStream>
+
+#include <cstdio>
+#ifdef _WIN32
+#include <io.h>
+#define BPJ_DUP _dup
+#define BPJ_DUP2 _dup2
+#define BPJ_FILENO _fileno
+#define BPJ_FDOPEN _fdopen
+#else
+#include <unistd.h>
+#define BPJ_DUP dup
+#define BPJ_DUP2 dup2
+#define BPJ_FILENO fileno
+#define BPJ_FDOPEN fdopen
+#endif
+
+static bool s_enabled = false;
+static qint64 s_seq = 0;
+static FILE *s_jsonOut = nullptr;
+static QElapsedTimer &progressClock()
+{
+    static QElapsedTimer timer;
+    if( !timer.isValid() ) timer.start();
+    return timer;
+}
+
+void BatchProgressJson::setEnabled( bool enabled )
+{
+    s_enabled = enabled;
+    progressClock();
+    if( enabled && !s_jsonOut )
+    {
+        /* Keep the real stdout for the JSON stream only, and point file descriptor 1 at stderr, so a printf
+         * anywhere in the engine (the camera-matrix dumps, decoder diagnostics) can never land in the middle
+         * of the event stream a reader parses line by line. */
+        fflush( stdout );
+        const int jsonFd = BPJ_DUP( BPJ_FILENO( stdout ) );
+        if( jsonFd >= 0 ) s_jsonOut = BPJ_FDOPEN( jsonFd, "w" );
+        if( s_jsonOut ) BPJ_DUP2( BPJ_FILENO( stderr ), BPJ_FILENO( stdout ) );
+    }
+}
+
+bool BatchProgressJson::enabled()
+{
+    return s_enabled;
+}
+
+void BatchProgressJson::resetForTests()
+{
+    s_seq = 0;
+    progressClock().restart();
+}
+
+/* "12" -> 12, "1.5" -> 1.5, anything else stays a string. */
+static QJsonValue typedValue( const QString &raw )
+{
+    bool ok = false;
+    const qlonglong i = raw.toLongLong( &ok );
+    if( ok ) return QJsonValue( static_cast<double>( i ) );
+    const double d = raw.toDouble( &ok );
+    if( ok ) return QJsonValue( d );
+    return QJsonValue( raw );
+}
+
+/* Where each " key=" starts: a value runs up to the next one, so a path or an output name with spaces in
+ * it ("input=C:/My Clips/A") stays whole. */
+static const QRegularExpression &keyPattern()
+{
+    static const QRegularExpression re( QStringLiteral("(?:^| )([A-Za-z_][A-Za-z0-9_-]*)=") );
+    return re;
+}
+
+/* The text before the first key=value ("<clip> k=v ..." -> "<clip>"), trimmed. */
+static QString beforeFirstKey( const QString &rest, QString *afterOut )
+{
+    const QRegularExpressionMatch m = keyPattern().match( rest );
+    if( !m.hasMatch() )
+    {
+        if( afterOut ) afterOut->clear();
+        return rest.trimmed();
+    }
+    if( afterOut ) *afterOut = rest.mid( m.capturedStart( 0 ) ).trimmed();
+    return rest.left( m.capturedStart( 0 ) ).trimmed();
+}
+
+/* key=value pairs; a value may contain spaces. */
+static void addKeyValues( QJsonObject *o, const QString &rest )
+{
+    QRegularExpressionMatchIterator it = keyPattern().globalMatch( rest );
+    QList<QRegularExpressionMatch> matches;
+    while( it.hasNext() ) matches.append( it.next() );
+    for( int i = 0; i < matches.size(); ++i )
+    {
+        const QRegularExpressionMatch &m = matches.at( i );
+        const QString key = m.captured( 1 );
+        const int valueStart = m.capturedEnd( 0 );
+        const int valueEnd = i + 1 < matches.size() ? matches.at( i + 1 ).capturedStart( 0 ) : rest.size();
+        const QString value = rest.mid( valueStart, valueEnd - valueStart ).trimmed();
+        /* "frames=12/40" -> frame 12, total 40 */
+        const int slash = value.indexOf( QLatin1Char('/') );
+        if( key == QStringLiteral("frames") && slash > 0 )
+        {
+            o->insert( QStringLiteral("frame"), typedValue( value.left( slash ) ) );
+            o->insert( QStringLiteral("total"), typedValue( value.mid( slash + 1 ) ) );
+            continue;
+        }
+        o->insert( key, typedValue( value ) );
+    }
+}
+
+QJsonObject BatchProgressJson::translate( const QString &lineIn )
+{
+    QString line = lineIn;
+    while( line.endsWith( QLatin1Char('\n') ) || line.endsWith( QLatin1Char('\r') ) ) line.chop( 1 );
+    QJsonObject o;
+
+    static const QString prefix = QStringLiteral("[BATCH] ");
+    if( !line.startsWith( prefix ) )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("log") );
+        o.insert( QStringLiteral("text"), line );
+        return o;
+    }
+    const QString body = line.mid( prefix.size() );
+    const int sp = body.indexOf( QLatin1Char(' ') );
+    const QString tag = sp < 0 ? body : body.left( sp );
+    const QString rest = sp < 0 ? QString() : body.mid( sp + 1 );
+    /* For "<TAG> <clip> k=v ..." lines: the clip name (which may contain spaces), then the key=values. */
+    QString afterClip;
+    QString clip = beforeFirstKey( rest, &afterClip );
+
+    if( tag == QStringLiteral("START") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("start") );
+        addKeyValues( &o, rest );
+    }
+    else if( tag == QStringLiteral("FILE") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("file") );
+        o.insert( QStringLiteral("clip"), clip );
+        addKeyValues( &o, afterClip );
+    }
+    else if( tag == QStringLiteral("FRAME") )
+    {
+        /* "[BATCH] FRAME <clip> <done>/<total>": the count is the last token. */
+        o.insert( QStringLiteral("event"), QStringLiteral("frame") );
+        const QString trimmed = rest.trimmed();
+        const int sp3 = trimmed.lastIndexOf( QLatin1Char(' ') );
+        const QString count = sp3 < 0 ? trimmed : trimmed.mid( sp3 + 1 );
+        o.insert( QStringLiteral("clip"), sp3 < 0 ? QString() : trimmed.left( sp3 ) );
+        const int slash = count.indexOf( QLatin1Char('/') );
+        if( slash > 0 )
+        {
+            o.insert( QStringLiteral("frame"), typedValue( count.left( slash ) ) );
+            o.insert( QStringLiteral("total"), typedValue( count.mid( slash + 1 ) ) );
+        }
+    }
+    else if( tag == QStringLiteral("RENDER_PROGRESS") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("frame") );
+        o.insert( QStringLiteral("clip"), clip );
+        addKeyValues( &o, afterClip );
+    }
+    else if( tag == QStringLiteral("RESUME") )
+    {
+        /* "[BATCH] RESUME <clip> <state> k=v ...": the state is the last word before the first key. */
+        o.insert( QStringLiteral("event"), QStringLiteral("resume") );
+        const int sp3 = clip.lastIndexOf( QLatin1Char(' ') );
+        o.insert( QStringLiteral("state"), sp3 < 0 ? clip : clip.mid( sp3 + 1 ) );
+        o.insert( QStringLiteral("clip"), sp3 < 0 ? QString() : clip.left( sp3 ) );
+        addKeyValues( &o, afterClip );
+    }
+    else if( tag == QStringLiteral("FINGERPRINT") || tag == QStringLiteral("GRADE") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("fingerprint") );
+        o.insert( QStringLiteral("kind"), tag == QStringLiteral("GRADE") ? QStringLiteral("grade") : QStringLiteral("raw") );
+        addKeyValues( &o, rest );
+    }
+    else if( tag == QStringLiteral("DONE") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("done") );
+        o.insert( QStringLiteral("clip"), clip );
+        addKeyValues( &o, afterClip );
+    }
+    else if( tag == QStringLiteral("FAIL") )
+    {
+        /* "[BATCH] FAIL <clip> error=<free text> exported=N skipped=N elapsed=S": the error text is free, so
+         * the clip ends at " error=" and the counters are matched from the end. */
+        o.insert( QStringLiteral("event"), QStringLiteral("fail") );
+        const int errorAt = rest.indexOf( QStringLiteral(" error=") );
+        const QString failRest = errorAt < 0 ? afterClip : rest.mid( errorAt + 1 );
+        o.insert( QStringLiteral("clip"), errorAt < 0 ? clip : rest.left( errorAt ).trimmed() );
+        static const QRegularExpression re( QStringLiteral("^error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$") );
+        const QRegularExpressionMatch m = re.match( failRest );
+        if( m.hasMatch() )
+        {
+            o.insert( QStringLiteral("error"), m.captured( 1 ) );
+            o.insert( QStringLiteral("exported"), typedValue( m.captured( 2 ) ) );
+            o.insert( QStringLiteral("skipped"), typedValue( m.captured( 3 ) ) );
+            o.insert( QStringLiteral("elapsed"), typedValue( m.captured( 4 ) ) );
+        }
+        else
+        {
+            o.insert( QStringLiteral("error"), failRest.startsWith( QStringLiteral("error=") ) ? failRest.mid( 6 ) : failRest );
+        }
+    }
+    else if( tag == QStringLiteral("COMPLETE") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("complete") );
+        addKeyValues( &o, rest );
+    }
+    else if( tag == QStringLiteral("ERROR:") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("error") );
+        o.insert( QStringLiteral("message"), rest );
+    }
+    else if( tag == QStringLiteral("WARNING") || tag == QStringLiteral("WARNING:") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("warning") );
+        o.insert( QStringLiteral("message"), rest );
+    }
+    else if( tag.startsWith( QStringLiteral("RENDER_") ) )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("render") );
+        o.insert( QStringLiteral("stage"), tag.mid( 7 ).toLower() );
+        o.insert( QStringLiteral("clip"), clip );
+        addKeyValues( &o, afterClip );
+    }
+    else
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("log") );
+        o.insert( QStringLiteral("text"), line );
+    }
+    return o;
+}
+
+void BatchProgressJson::emitText( const QString &text )
+{
+    const QStringList lines = text.split( QLatin1Char('\n') );
+    FILE *out = s_jsonOut ? s_jsonOut : stdout;
+    for( const QString &line : lines )
+    {
+        if( line.trimmed().isEmpty() ) continue;
+        QJsonObject event = translate( line );
+        event.insert( QStringLiteral("seq"), static_cast<double>( ++s_seq ) );
+        event.insert( QStringLiteral("ms"), static_cast<double>( progressClock().elapsed() ) );
+        QByteArray bytes = QJsonDocument( event ).toJson( QJsonDocument::Compact );
+        bytes.append( '\n' );
+        fwrite( bytes.constData(), 1, static_cast<size_t>( bytes.size() ), out );
+    }
+    fflush( out );
+}

@@ -110,6 +110,8 @@ SOURCES += \
     $$REPO_ROOT/src/dng/dng_reader.c \
     $$REPO_ROOT/platform/mlv_blender/MLVBlender.c \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
+    $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
+    $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
     $$REPO_ROOT/src/batch/BatchPrompts.cpp \
     $$REPO_ROOT/src/batch/CdngSequenceExport.cpp \
@@ -118,6 +120,7 @@ SOURCES += \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
+    $$REPO_ROOT/src/batch/ReceiptGradeApplier.cpp \
     $$REPO_ROOT/src/librtprocess/src/include/librtprocesswrapper.cpp \
     $$REPO_ROOT/src/librtprocess/src/demosaic/ahd.cc \
     $$REPO_ROOT/src/librtprocess/src/demosaic/amaze.cc \
@@ -173,7 +176,8 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_visual_capture_source_hash.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_split_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_configure_cache.cpp \
-    $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp
+    $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
+    $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp
 
 HEADERS += \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \

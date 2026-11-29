@@ -1,6 +1,7 @@
 #include "CdngSequenceExport.h"
 #include "BatchContext.h"
 #include "BatchLogger.h"
+#include "BatchProgressJson.h"
 #include "BatchPrompts.h"
 #include "WorkerThreadCount.h"
 #include "../../platform/qt/ExportProcess.h"
@@ -384,7 +385,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
                 break;
             }
         }
-        else if( BatchContext::isBatchMode() && verbose )
+        else if( BatchContext::isBatchMode() && ( verbose || BatchProgressJson::enabled() ) )
         {
             BatchLogger::out(QStringLiteral("[BATCH] FRAME %1 %2/%3\n")
                        .arg( clipBaseName )
