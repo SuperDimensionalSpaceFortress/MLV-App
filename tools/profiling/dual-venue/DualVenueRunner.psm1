@@ -6442,8 +6442,16 @@ function Test-DvExportStageLogRecords {
         # (r6, sol r5 B3: read from the one pass above, never a rescan of every timing record per frame)
         $sums = $(if ($renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] } else { @{} })
         $part = { param($n) if ($sums.ContainsKey($n)) { [decimal]$sums[$n] } else { [decimal]0 } }
+        # (r8 fix 2, adversary 8cbc37ae A1: the leaves are held inside their own raw_uint16 on the frame too -- a 100 ms disk_read beside a 9 ms raw_uint16 read PASS on the
+        # mean -- and the decode reads the larger of the total and its leaves, so neither one hides the other)
+        $leaves = (& $part 'raw_uint16_disk_read') + (& $part 'raw_uint16_decompress')
+        if ($sums.ContainsKey('raw_uint16') -and ($sums.ContainsKey('raw_uint16_disk_read') -or $sums.ContainsKey('raw_uint16_decompress')) -and
+            $leaves -gt (& $part 'raw_uint16') * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) {
+            $uncontained.Add("frame $f decodes its raw read in $leaves ms of raw_uint16_disk_read + raw_uint16_decompress inside a $(& $part 'raw_uint16') ms raw_uint16")
+            continue
+        }
         $rawName = $(if ($sums.ContainsKey('raw_uint16')) { 'raw_uint16' } else { 'raw_uint16_disk_read + raw_uint16_decompress' })
-        $raw = $(if ($sums.ContainsKey('raw_uint16')) { & $part 'raw_uint16' } else { (& $part 'raw_uint16_disk_read') + (& $part 'raw_uint16_decompress') })
+        $raw = $(if ($sums.ContainsKey('raw_uint16')) { [decimal][math]::Max((& $part 'raw_uint16'), $leaves) } else { $leaves })
         $llrName = $(if ($sums.ContainsKey('llrawproc')) { 'llrawproc' } else { 'llrawproc_dual_iso' })
         $decode = $raw + (& $part $llrName)
         $parentName = $(if ($perStageD['debayered_frame'].ContainsKey($f)) { 'debayered_frame' } else { 'processed16_total' })

@@ -5250,7 +5250,13 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         rows = {"sol repro: raw stages removed, frame 0 llrawproc 100": at(noraw, "100.000"),
                 "raw_uint16 total removed, its leaves kept (3 + 5 + 100)": at(nototal, "100.000"),
                 "raw stages kept (already refused)": at(clean, "100.000"),
-                "llrawproc absent, its dual-ISO leaf 50 stands in (9 + 50)": leaf}
+                "llrawproc absent, its dual-ISO leaf 50 stands in (9 + 50)": leaf,
+                # (r8 fix 2, adversary 8cbc37ae A1: the leaves inside their own raw_uint16 on the frame, never only on the mean)
+                "frame 0 disk_read 100 inside raw_uint16 9": clean.replace("frame=0 stage=raw_uint16_disk_read ms=3.000", "frame=0 stage=raw_uint16_disk_read ms=100.000"),
+                "frame 0 decompress 100 inside raw_uint16 9": clean.replace("frame=0 stage=raw_uint16_decompress ms=5.000", "frame=0 stage=raw_uint16_decompress ms=100.000"),
+                "frame 0 disk_read 6 + decompress 6 inside raw_uint16 9": clean.replace("frame=0 stage=raw_uint16_disk_read ms=3.000", "frame=0 stage=raw_uint16_disk_read ms=6.000")
+                                                                               .replace("frame=0 stage=raw_uint16_decompress ms=5.000", "frame=0 stage=raw_uint16_decompress ms=6.000")}
+        self.assertEqual(sum(1 for k in list(rows)[-3:] if rows[k] == clean), 0)
         limit = Fraction(40) * Fraction(105, 100) + 1 + Fraction(4, 10_000_000)
         probes = ["42.999", "43.000", "43.000000", "43.001", "43.010", "44.000", "60.000", "99.999"]
         cases = [self.ctl(s, buildId=head) for s in rows.values()] + [self.ctl(at(noraw, p), buildId=head) for p in probes] + [self.ctl(noraw, buildId=head)]
