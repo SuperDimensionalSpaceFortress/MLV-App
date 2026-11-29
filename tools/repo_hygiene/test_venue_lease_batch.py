@@ -7206,6 +7206,31 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 2, r.stdout[-1500:] + r.stderr[-1500:])
         self.assertIn("BATCH_USAGE no script at 'Env:\\MLV_R19_NOT_A_SCRIPT': it names no file-system path", r.stderr)
 
+    def test_legspec_committed_r19_pass30_a2_a_stand_in_um_run_that_cannot_be_read_is_the_typed_usage_refusal(self) -> None:
+        """r19 fix 2 (adversary r19 pass 30 A2): the um-run script's hash read (real or stand-in) ran outside any catch, so a script locked or gone after the Test-Path check was exit 1 with a raw error."""
+        self._reset_committed_case()
+        um = self.case / "locked-umrun.ps1"
+        um.write_text(FAKE_UMRUN, encoding="utf-8")
+        args, e = self.batch_cmd(None)
+        args[args.index("-UmRunScript") + 1] = str(um)
+        wrapper = self.case / "lock-wrapper.ps1"
+        wrapper.write_text(f"$lock = [IO.File]::Open('{um}', 'Open', 'Read', 'None')\n& '{self.runner}' @args\n$code = $LASTEXITCODE; $lock.Dispose(); exit $code\n", encoding="utf-8")
+        at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
+        args = [*args[:at], str(wrapper), *args[at + 1:]]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertIn(f"BATCH_USAGE no script at '{um}': it could not be read to tell the real um-run.ps1 from a stand-in", r.stderr)
+
+    def test_legspec_committed_r19_pass30_a3_a_start_before_instant_given_with_an_offset_is_read_in_utc(self) -> None:
+        """r19 fix 2 (adversary r19 pass 30 A3): -StartBeforeUtc given with an offset binds as a local-kind DateTime and was compared with [DateTime]::UtcNow as it stood, so on a host west of UTC an instant
+        10 minutes ahead read as hours past (DEADLINE: nothing started). It is read in UTC. (On a host whose zone is UTC the two readings agree, so the row is RED only west or east of UTC.)"""
+        body = (f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = $null; Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+                "$at = [DateTimeOffset]::UtcNow.AddMinutes(10).ToOffset([TimeSpan]::FromHours(-6)).ToString('o')\n"
+                f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','exit 0') -TimeoutSec 60 -StartBeforeUtc $at\n"
+                "'{0}|{1}|{2}' -f $r.started, $r.reason, $r.exit\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.stdout.strip().splitlines()[-1:], ["True||0"], r.stdout[-1500:] + r.stderr[-1500:])
+
     def test_legspec_committed_r6_g10_sweep_a_leg_killed_at_the_lease_end_with_an_unconfirmed_kill_stops_the_run(self) -> None:
         # FIELD_SWEEP: the leg's killConfirmed was never read, so a tree kill that could not be confirmed ended the batch LEASE_EXPIRED and the next batch opened a lease with the child possibly still running
         self.addCleanup(self._kill_fake_leg_pids)

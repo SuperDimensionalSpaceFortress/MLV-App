@@ -321,13 +321,15 @@ function Get-NormalisedFileSha256([string]$Path) { Get-DvLegSpecSha256 ([IO.File
 # (pass 5 A1: the path is the one PowerShell resolved, the one Test-Path above accepted: a RELATIVE -UmRunScript is relative to PowerShell's location, which Set-Location moves and .NET's current directory does not)
 # r19 (adversary r19 pass 29 A1, A2): the three script paths were made full with Resolve-Path, which asks the file system before any bound or -DeadlineUtc governs the run (a share that held the request held the
 # batch past the deadline), and which threw outside any catch (a script gone between the Test-Path above and the resolve was exit 1 with a raw error, not the typed BATCH_USAGE exit 2). They are made full
-# LEXICALLY now: PowerShell's own path resolution (its location, a PSDrive, a provider-qualified spelling: the same reading Resolve-Path gives) with no file-system call, then .NET's GetFullPath (lexical too).
+# LEXICALLY now: PowerShell's own path resolution (its location, a PSDrive, a provider-qualified spelling: the same reading Resolve-Path gives) with no file-system call.
 # A spelling that names no file-system path (Env:\x, a registry value: Test-Path calls such an item a leaf) or that cannot be resolved is the typed BATCH_USAGE. Existence is still the Test-Path above.
 function Resolve-ScriptPathLexically([string]$Path) {
     $provider = $null; $drive = $null; $full = $null; $why = ''
     try {
         $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
-        if ($null -eq $provider -or $provider.Name -cne 'FileSystem') { $why = "it names no file-system path (provider $(if ($provider) { $provider.Name } else { 'unknown' }))" } else { $full = [IO.Path]::GetFullPath($p) }
+        # (r19 fix 2, adversary r19 pass 30 A1: NOT [IO.Path]::GetFullPath, which expands a short name with a tilde through GetLongPathNameW, a file-system call; PowerShell's own resolution
+        # already gives the full path with every . and .. folded, and leaves a short name as spelled)
+        if ($null -eq $provider -or $provider.Name -cne 'FileSystem') { $why = "it names no file-system path (provider $(if ($provider) { $provider.Name } else { 'unknown' }))" } else { $full = $p }
     } catch { $why = "it could not be resolved ($($_.Exception.Message -replace '\s+', ' '))" }
     if ($why -or -not $full) { Stop-Usage "no script at '$Path': $(if ($why) { $why } else { 'it resolved to no path' })" }
     $full
@@ -399,7 +401,10 @@ function Get-OfflineSeamLocationRefusal {
     } finally { foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
     ''
 }
-$umRunIsReal = ($umRunFull -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-NormalisedFileSha256 $umRunFull) -ceq (Get-NormalisedFileSha256 $realUmRun))
+# (r19 fix 2, adversary r19 pass 30 A2: a script gone or locked after the Test-Path above made the hash read throw outside any catch, exit 1; it is the typed BATCH_USAGE)
+$umRunIsReal = $false
+try { $umRunIsReal = ($umRunFull -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-NormalisedFileSha256 $umRunFull) -ceq (Get-NormalisedFileSha256 $realUmRun)) }
+catch { Stop-Usage "no script at '$UmRunScript': it could not be read to tell the real um-run.ps1 from a stand-in ($($_.Exception.Message -replace '\s+', ' '))" }
 $locationRefusal = ''
 if (-not $umRunIsReal) {
     # r4 fix (adversary r4 pass 10 A2): the location walk is file-system work and runs BEFORE -DeadlineUtc is read below, where nothing else holds it, so it runs on a bounded worker (the module's
@@ -491,6 +496,9 @@ $script:ExportBudgetPreflightCleanupMs = 1500   # (adversary r11 A6: the one bud
 function Invoke-BatchBoundedChild {
     param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList, [Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock, [Parameter(Mandatory)][double]$EndSec,
           [Parameter(Mandatory)][DateTime]$StartBeforeUtc, [int]$CleanupWaitMs = 15000, [double]$CapSec = 86400, [Nullable[DateTime]]$NotAfterUtc = $null)
+    # r19 (adversary r19 pass 30 A3 sibling): both instants are compared with [DateTime]::UtcNow, so they are read in UTC (an offset-bound value is local-kind)
+    $StartBeforeUtc = $StartBeforeUtc.ToUniversalTime()
+    if ($null -ne $NotAfterUtc) { $NotAfterUtc = ([DateTime]$NotAfterUtc).ToUniversalTime() }   # (PowerShell unwraps a Nullable: the variable holds the DateTime itself, it has no .Value)
     if ($BoundedChildLaunchDelaySec -gt 0) { [Threading.Thread]::Sleep($BoundedChildLaunchDelaySec * 1000) }
     $leftSec = $EndSec - $Clock.Elapsed.TotalSeconds
     # r11 (adversary r11 pass 23 A6): the cap is applied to the DOUBLE before any integer conversion, so a sub-second -CapSec (0.9) is a bound of 0 (no room), never rounded up to the one-second launch minimum

@@ -2633,6 +2633,9 @@ function Invoke-VenueBoundedProcess {
     # asked for, and by the module tests). A value a caller never typed, one that $PSDefaultParameterValues (a profile, a wrapper) binds to the parameter, is indistinguishable from one it typed (both read as bound), so the
     # production guard cannot sit on the parameter: no caller of this function, in this repo or outside it, can inherit a delay or a failing kill into a production child.
     if ($env:MLV_VENUE_BOUNDED_TEST_SEAMS -cne '1') { $TestStartDelayMs = 0; $TestKillThrows = [switch]::new($false); $TestAfterStartDelayMs = 0; $TestBeforeWaitDelayMs = 0; $TestBeforeDrainDelayMs = 0 }
+    # r19 (adversary r19 pass 30 A3): a -StartBeforeUtc given with an offset ('2026-11-29T14:00:00-06:00') binds as a LOCAL-kind DateTime, and comparing it with [DateTime]::UtcNow compares two clock faces, an
+    # offset's worth of hours apart. Every comparison below reads the instant in UTC (a Utc-kind value is unchanged; an Unspecified one is read as local, as .NET does).
+    if ($null -ne $StartBeforeUtc) { $StartBeforeUtc = ([DateTime]$StartBeforeUtc).ToUniversalTime() }   # (PowerShell unwraps a Nullable: the variable holds the DateTime itself, it has no .Value)
     # r6 fix (adversary r6 pass 15 A1, A2): right after Process.Start the child is also late when the caller's SAMPLED END is already used up (lateKind ROOM, as a passed -StartBeforeUtc is lateKind DEADLINE): it is killed at
     # once and reported KILLED_AT_START, so nothing runs on with no room. And a child that exited on its own is no answer when the wait began with no room left (WaitForExit(0) is true for an exited child): it is timedOut,
     # exit $null, never accepted. -TestAfterStartDelayMs (held right after Process.Start's late check) stands in for a parent descheduled between the launch and the wait.
