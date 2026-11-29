@@ -34,7 +34,10 @@
                    stage's admit (the ledger carries no exact enqueue stamp).
   ORDER_UNOBSERVED exit 3: every competitor was proved younger, or proved to hold the slot already (acquire upper bound at or before the
                    stage's id stamp), or there is none. Never a success.
-  unknown          exit 4: ledger missing or unreadable or holding unusable numbers, no admit line for the ticket, a duplicate admit line, an
+  unknown          exit 4: ledger missing or unreadable or holding unusable numbers, a non-empty ledger line that is not one JSON object (the
+                   reason names the line; only a ROOT `event` of `admit` is an admission, r12), no admit line for the ticket, a duplicate admit
+                   line (for the stage or for any competitor, at any spacing), a receipt that is not ONE object naming the ticket it is the
+                   receipt for (receipt-not-one-object / receipt-ticket-missing / receipt-ticket-mismatch), an
                    admit class other than exclusive-short, an unordered competitor, contradictory timing on a line, a competitor whose `at`
                    stamp disagrees with its physical order against the stage's (a clock stepped back: contradictory-chronology), a domain
                    that is unverified or mixed, or an older shared ticket appended BEFORE the stage. Never read as ahead.
@@ -69,6 +72,10 @@ function Get-Num($Rec, [string]$Name) {
     if ($p -and ($p.Value -is [int] -or $p.Value -is [long] -or $p.Value -is [double]) -and -not [double]::IsNaN([double]$p.Value) -and $p.Value -ge 0 -and $p.Value -le 2678400000) { return [double]$p.Value }
     return $null
 }
+function Test-JsonObject($Value) {
+    # ConvertFrom-Json wraps every value in a PSObject, so `-is [pscustomobject]` is true for arrays, numbers and strings too (r12): test the runtime type.
+    return ($null -ne $Value -and $Value.GetType().FullName -ceq 'System.Management.Automation.PSCustomObject')
+}
 $clockTolerance = [TimeSpan]::FromSeconds(1)
 function Get-Domain([string]$Ticket) {
     # "<slotName>|<slotCount>" from the ticket's own receipt (finished) or held record (running), beside the ledger; $null when neither says.
@@ -79,8 +86,14 @@ function Get-Domain([string]$Ticket) {
         if (-not [IO.File]::Exists($f)) { continue }
         try {
             $fs = [IO.File]::Open($f, 'Open', 'Read', [IO.FileShare]'ReadWrite,Delete')
-            try { $j = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json -ErrorAction Stop } finally { $fs.Dispose() }
+            # -NoEnumerate: a singleton array stays an array and is refused below, never unwrapped into the object it holds (r12 B3).
+            try { $j = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } finally { $fs.Dispose() }
         } catch { continue }
+        # r12 B3 (pass 13 A3): the record must be ONE object that names the ticket it is the record for; otherwise its slot domain says nothing about it.
+        if (-not (Test-JsonObject $j)) { Out-Proof 'unknown' 4 'receipt-not-one-object' }
+        $own = $j.PSObject.Properties['ticket']
+        if (-not $own -or $own.Value -isnot [string] -or -not $own.Value) { Out-Proof 'unknown' 4 'receipt-ticket-missing' }
+        if ($own.Value -cne $Ticket) { Out-Proof 'unknown' 4 'receipt-ticket-mismatch' }
         $n = $j.PSObject.Properties['slotCount']; $name = $j.PSObject.Properties['slotName']
         if ($n -and $name -and ($n.Value -is [int] -or $n.Value -is [long]) -and $name.Value -is [string] -and $name.Value) { return ('{0}|{1}' -f $name.Value, $n.Value) }
     }
@@ -88,10 +101,18 @@ function Get-Domain([string]$Ticket) {
 }
 try {
 $idx = 0
+$admitCount = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)   # ticket -> root admit events naming it, counted BEFORE any field validity filter (r12 B2)
 $admits = foreach ($line in ($text -split "`n")) {
     $idx++
-    if (-not $line.Contains('"event":"admit"')) { continue }
-    try { $r = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    # r12 B1 (pass 13 A1): the ledger is JSON, so read the parsed ROOT `event`. A substring match took a nested metadata.event and skipped
+    # `"event": "admit"`. A non-empty line that is not one JSON object is no evidence either way, so the verdict is unknown, never a silent skip.
+    try { $r = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $r = $null }
+    if (-not (Test-JsonObject $r)) { Out-Proof 'unknown' 4 ('ledger-line-{0}-not-a-json-object' -f $idx) }
+    $ev = $r.PSObject.Properties['event']
+    if (-not ($ev -and $ev.Value -is [string] -and $ev.Value -ceq 'admit')) { continue }
+    $key = [string]$r.ticket
+    $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
     $enq = Get-Enq ([string]$r.ticket)
     $at = $r.at
     if ($at -is [DateTime]) { $at = $at.ToUniversalTime() } else { $p = [DateTime]::MinValue; if ([DateTime]::TryParse([string]$at, $inv, 'AssumeUniversal,AdjustToUniversal', [ref]$p)) { $at = $p } else { $at = $null } }
@@ -115,11 +136,13 @@ $stage = $stageLines | Select-Object -First 1
 if (-not $stage) { Out-Proof 'unknown' 4 'no-admit-line-for-ticket' }
 if ($stage.Class -cne 'exclusive-short') { Out-Proof 'unknown' 4 ('admit-class-is-' + $stage.Class) }
 # Sibling of A3: a ticket is admitted once, and never before its own id was minted; either one means the ledger or a clock cannot be trusted.
-if ($stageLines.Count -gt 1) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-ticket' }
+if (($stageLines.Count -gt 1) -or ($admitCount[$TicketId] -gt 1)) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-ticket' }   # r12 B2: counted from every root admit, valid fields or not
 if (($stage.Enq - $stage.At) -gt $clockTolerance) { Out-Proof 'unknown' 4 'stage-admitted-before-its-own-id' }
 $young = [TimeSpan]::FromMinutes(60)
 if ($stage.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' }
 $rivals = @($admits | Where-Object { $_.Class -ceq 'shared' -and $_.Ticket -cne $stage.Ticket -and ($stage.At - $_.Enq) -lt $young })
+# r12 B2: a competitor admitted twice (at any spacing, with any fields) cannot be a witness; an earlier occurrence that is ignored must not leave a second to supply it.
+foreach ($c in $rivals) { if ($admitCount[$c.Ticket] -gt 1) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-competitor' } }
 foreach ($c in $rivals) { if ($c.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' } }
 # A3: the physical append order is the admit order; an `at` stamp that disagrees with it (beyond a 1 s race between two writers) is a stepped
 # clock, and nothing is proved from either clock then.

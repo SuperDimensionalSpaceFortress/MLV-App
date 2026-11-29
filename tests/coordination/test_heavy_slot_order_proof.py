@@ -42,7 +42,8 @@ def _admit(enq: datetime, at: datetime, suffix: str, klass: str, label: str = SH
     return ticket, json.dumps(line, separators=(",", ":"))
 
 
-def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: dict = None, receipts: bool = True) -> tuple:
+def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: dict = None, receipts: bool = True,
+         receipt_text: dict = None) -> tuple:
     path = ledger or tmp_path / "ledger.jsonl"
     if ledger is None:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -54,7 +55,8 @@ def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: 
                 except (ValueError, KeyError, TypeError):
                     continue
                 body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
-                (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body), encoding="utf-8")
+                text = (receipt_text or {}).get(t)  # r12: a test may replace a receipt's text (wrong ticket, no ticket, array root)
+                (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body) if text is None else text, encoding="utf-8")
     done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
                            "-LedgerPath", str(path), "-TicketId", ticket], capture_output=True, text=True, timeout=120, check=False)
     found = [ln for ln in done.stdout.splitlines() if ln.startswith("HEAVY_SLOT_ORDER_PROOF ")]
@@ -134,7 +136,8 @@ def test_unknown_when_the_ledger_contradicts_itself(tmp_path) -> None:
 def test_the_proof_tolerates_garbage_lines_and_a_blank_tail(tmp_path) -> None:
     stage, stage_line = _stage(0, 1)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
-    assert _run(tmp_path, ["", "{broken", stage_line, '{"event":"admit","ticket":"x"}', older_line, ""], stage)[:2] == ("ahead", 0)
+    # r12: a non-empty line that is not JSON is no longer skipped (see the r12 rows below); blank lines and a root admit with an unusable id still are.
+    assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x"}', older_line, ""], stage)[:2] == ("ahead", 0)
 
 
 # ---- r9: pass 9 A1-A3 (DEFECT_CLASS: precedence judged from the wrong clock) ----
@@ -340,6 +343,116 @@ def test_sibling_a_stage_without_timing_fields_never_proves_not_ahead(tmp_path) 
     stage_line = _raw("2026-11-28T12:03:00.0000000Z", stage, "exclusive-short")
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=0.5), "200", "shared")
     assert _run(tmp_path, [older_line, stage_line], stage)[:2] == ("unknown", 4)
+
+
+# ---- r12: pass 13 A1-A3 = sol r11 blockers B1-B3 (DEFECT_CLASS: JSON evidence read as text; identity not bound to the requested ticket) ----
+# The inputs are sol's r11 table (review-pr931-sol-r11-20261128T2327Z/sol-001.last.txt), built from its literal fixtures S and R.
+
+R12_S = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"20261128T120000000Z-100-aabbcc","class":"exclusive-short","waitedMs":60000,"settleMs":0}'
+R12_R = '{"at":"2026-11-28T12:05:00.0000000Z","event":"admit","ticket":"20261128T115000000Z-200-aabbcc","class":"shared","waitedMs":900000,"settleMs":0}'
+R12_S_ID = "20261128T120000000Z-100-aabbcc"
+R12_R_ID = "20261128T115000000Z-200-aabbcc"
+R12_BODY = '"slotName":"Global\\\\HeavySlot","slotCount":1'  # the JSON text Global\\HeavySlot, as sol wrote it
+
+
+def _both_receipts(text_for) -> dict:
+    return {R12_S_ID: text_for(R12_S_ID), R12_R_ID: text_for(R12_R_ID)}
+
+
+@needs_pwsh
+def test_r12_inv1_ordinary_row_s_then_ordinary_r_is_ahead(tmp_path) -> None:
+    assert _run(tmp_path, [R12_S, R12_R], R12_S_ID)[:2] == ("ahead", 0)
+
+
+@needs_pwsh
+def test_r12_inv1_a_nested_metadata_admit_inside_a_root_exit_is_never_an_admission(tmp_path) -> None:
+    nested = R12_R.replace('"event":"admit"', '"event":"exit","metadata":{"event":"admit"}')
+    assert nested != R12_R
+    verdict, code, _ = _run(tmp_path, [R12_S, nested], R12_S_ID)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)  # S alone: the nested admit supplies no witness
+
+
+@needs_pwsh
+def test_r12_inv1_a_spaced_root_admit_is_still_an_admission(tmp_path) -> None:
+    spaced = R12_R.replace('"event":"admit"', '"event": "admit"')
+    assert spaced != R12_R
+    assert _run(tmp_path, [R12_S, spaced], R12_S_ID)[:2] == ("ahead", 0)  # it was skipped as text, so the witness vanished
+
+
+@needs_pwsh
+def test_r12_inv2_ordinary_row_s_s_r_is_a_duplicate_stage_admit(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_S, R12_R], R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "duplicate-admit-line-for-ticket")
+
+
+@needs_pwsh
+def test_r12_inv2_a_spaced_duplicate_of_the_stage_admit_still_refuses(tmp_path) -> None:
+    dup = R12_S.replace('"event":"admit"', '"event": "admit"')
+    assert dup != R12_S
+    verdict, code, fields = _run(tmp_path, [R12_S, dup, R12_R], R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "duplicate-admit-line-for-ticket")
+
+
+@needs_pwsh
+def test_r12_inv2_an_earlier_rival_occurrence_cannot_leave_a_second_one_to_supply_the_witness(tmp_path) -> None:
+    first = '{"at":"2026-11-28T11:59:50.0000000Z","event":"admit","ticket":"%s","class":"shared","waitedMs":590000,"settleMs":0}' % R12_R_ID
+    verdict, code, _ = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4)
+
+
+@needs_pwsh
+def test_r12_inv3_receipts_naming_another_ticket_are_not_the_requested_tickets_domain(tmp_path) -> None:
+    body = '{"ticket":"UNRELATED",' + R12_BODY + "}"
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID, receipt_text=_both_receipts(lambda t: body))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-ticket-mismatch")
+
+
+@needs_pwsh
+def test_r12_inv3_receipts_without_a_ticket_are_not_the_requested_tickets_domain(tmp_path) -> None:
+    body = "{" + R12_BODY + "}"
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID, receipt_text=_both_receipts(lambda t: body))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-ticket-missing")
+
+
+@needs_pwsh
+def test_r12_inv3_a_singleton_array_receipt_is_never_unwrapped(tmp_path) -> None:
+    body = '[{"ticket":"UNRELATED",' + R12_BODY + "}]"
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID, receipt_text=_both_receipts(lambda t: body))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-not-one-object")
+
+
+@needs_pwsh
+def test_r12_inv3_sibling_a_singleton_array_with_the_right_ticket_is_still_not_one_object(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID,
+                                 receipt_text=_both_receipts(lambda t: '[{"ticket":"%s",%s}]' % (t, R12_BODY)))
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-not-one-object")
+
+
+@needs_pwsh
+def test_r12_inv3_sibling_receipts_naming_their_own_tickets_still_prove_ahead(tmp_path) -> None:
+    verdict, code, _ = _run(tmp_path, [R12_S, R12_R], R12_S_ID, receipt_text=_both_receipts(lambda t: '{"ticket":"%s",%s}' % (t, R12_BODY)))
+    assert (verdict, code) == ("ahead", 0)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("bad", ["{broken", "[1]", "5", "null", '"str"'])
+def test_r12_inv1_a_non_empty_ledger_line_that_is_not_a_json_object_is_unknown_and_names_its_line(tmp_path, bad) -> None:
+    verdict, code, fields = _run(tmp_path, [R12_S, bad, R12_R], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4) and re.search(r"line-2\b", fields["reason"]), (bad, fields)
+
+
+@needs_pwsh
+def test_r12_inv2_sibling_a_duplicate_stage_admit_whose_second_line_has_an_unusable_stamp_still_refuses(tmp_path) -> None:
+    bad_at = R12_S.replace("2026-11-28T12:01:00.0000000Z", "not-a-time")
+    verdict, code, fields = _run(tmp_path, [R12_S, bad_at, R12_R], R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "duplicate-admit-line-for-ticket")
+
+
+@needs_pwsh
+def test_r12_inv2_sibling_a_duplicated_rival_with_an_unusable_second_stamp_still_refuses(tmp_path) -> None:
+    bad_at = R12_R.replace("2026-11-28T12:05:00.0000000Z", "not-a-time")
+    verdict, code, _ = _run(tmp_path, [R12_S, R12_R, bad_at], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4)
 
 
 # ---- wording rows (supplement): the corrected claims at all three sites ----
