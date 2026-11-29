@@ -831,7 +831,7 @@ TEST(DualIsoGpuConfigureCache, AnInPlaceRewriteWithoutAPatternChangeAlsoUploadsT
 // commented mention failed a negative one. Precedent: stripComments in tests/console/test_export_receipt_debayer_wiring.cpp
 // (:95-103), which this extends with a lexer that skips string and char literals, so "//" or "/*" inside a literal is
 // never taken for a comment. Order: splice backslash-newlines (as translation phase 2 does), strip comments, then drop
-// whitespace.
+// whitespace, keeping one space where it separates two identifier or number tokens (r2 F1).
 namespace
 {
 
@@ -872,9 +872,10 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
         {
             size_t j = i + 1;
             while (j < in.size() && (in[j] == ' ' || in[j] == '\t' || in[j] == '\f' || in[j] == '\v')) ++j;
-            if (j < in.size() && in[j] == '\r') ++j;
-            if (j < in.size() && in[j] == '\n')
+            // A line ends at LF, CRLF or a lone CR (GCC reads all three as a newline; r2 F2, adversary pass 3 A2).
+            if (j < in.size() && (in[j] == '\n' || in[j] == '\r'))
             {
+                if (in[j] == '\r' && j + 1 < in.size() && in[j + 1] == '\n') ++j;
                 i = j;
                 continue;
             }
@@ -956,7 +957,7 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                     ++i;
                     continue;
                 }
-                if (d == c || d == '\n')   // closed, or an unterminated literal ends at its line
+                if (d == c || d == '\n' || d == '\r')   // closed, or an unterminated literal ends at its line
                 {
                     out.push_back(d);
                     break;
@@ -967,7 +968,8 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
         }
         if (c == '/' && i + 1 < spliced.size() && spliced[i + 1] == '/')
         {
-            while (i < spliced.size() && spliced[i] != '\n') ++i;
+            // a lone CR ends the line comment too, so live code after it stays (r2 F2, adversary pass 3 A2)
+            while (i < spliced.size() && spliced[i] != '\n' && spliced[i] != '\r') ++i;
             continue;
         }
         if (c == '/' && i + 1 < spliced.size() && spliced[i + 1] == '*')
@@ -983,14 +985,27 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
     return out;
 }
 
+// Whitespace is dropped, EXCEPT that one space is kept where it separates two identifier/number tokens: the token
+// boundary is decided before the whitespace goes (r2 F1). Without it `else key.x=...` and the single identifier
+// `elsekey.x=...` squeezed to the same text, so hasToken could not tell a keyword from an identifier prefix (sol r1,
+// key3 r1, adversary pass 3 A1 on 6ebd2080: `dokey`, `elsekey`, `dodestination`, `elsedestination`). So
+// `struct LutSnapshotKey {` reads `struct LutSnapshotKey{` and `return 4;` reads `return 4;`.
 std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
 {
     const std::string code = spliceAndStripComments(text, literalsAsEmpty);
     std::string out;
     out.reserve(code.size());
+    bool pendingSpace = false;
     for (const char c : code)
     {
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out.push_back(c);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v')
+        {
+            pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace && !out.empty() && isIdentChar(out.back()) && isIdentChar(c)) out.push_back(' ');
+        pendingSpace = false;
+        out.push_back(c);
     }
     return out;
 }
@@ -1017,31 +1032,30 @@ bool has(const std::string & text, const char * needle)
     return text.find(needle) != std::string::npos;
 }
 
-// A POSITIVE code pin: the needle must start a token of its own, so `decoy_key.lutGeneration=...` or
-// `other.key.lutGeneration=...` does not satisfy a pin on `key.lutGeneration=...` (adversary A3 on fde3d21b). Negative
-// pins keep the plain has(), which is the stricter reading for them.
+// A POSITIVE code pin: the needle must start a token of its own, so `decoy_key.lutGeneration=...`, `dokey.lutGeneration=`,
+// `other.key.lutGeneration=...`, `p->key.lutGeneration=...` or `ns::key.lutGeneration=...` does not satisfy a pin on
+// `key.lutGeneration=...` (adversary A3 on fde3d21b; r2 F1/F2). The squeeze keeps one space between two identifier
+// tokens, so an identifier character right before the match always means the match is the tail of a longer identifier.
+// After a kept space, the token before must be `else` or `do` (a statement may follow them; adversary pass 2 A4 on
+// 3e90456c). Negative pins keep the plain has(), which is the stricter reading for them.
 bool hasToken(const std::string & text, const char * needle)
 {
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
     {
         if (at == 0) return true;
         const char prev = text[at - 1];
-        if (isIdentChar(prev))
+        if (isIdentChar(prev)) continue;
+        if (prev == ' ')
         {
-            // The squeeze joins a keyword to the next token (`else key.x=...` reads `elsekey.x=...`): a match right
-            // after a whole `else` or `do` is still its own statement (adversary pass 2 A4 on 3e90456c).
-            bool afterKeyword = false;
-            for (const char * kw : { "else", "do" })
-            {
-                const size_t kl = std::strlen(kw);
-                if (at >= kl && text.compare(at - kl, kl, kw) == 0 && (at == kl || !isIdentChar(text[at - kl - 1])))
-                    afterKeyword = true;
-            }
-            if (afterKeyword) return true;
+            size_t begin = at - 1;
+            while (begin > 0 && isIdentChar(text[begin - 1])) --begin;
+            const std::string word = text.substr(begin, at - 1 - begin);
+            if (word == "else" || word == "do") return true;
             continue;
         }
         if (prev == '.') continue;
         if (prev == '>' && at >= 2 && text[at - 2] == '-') continue;
+        if (prev == ':' && at >= 2 && text[at - 2] == ':') continue;
         return true;
     }
     return false;
@@ -1112,6 +1126,118 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     ASSERT_TRUE(hasToken(squeezeText("if (false) {} else key.lutGeneration = source.lut_generation;\n", true), pin));
     ASSERT_TRUE(hasToken(squeezeText("do key.lutGeneration = source.lut_generation; while (0);\n", true), pin));
     ASSERT_TRUE(!hasToken(squeezeText("myelse key.lutGeneration = source.lut_generation;\n", true), pin));
+    // r2 F1 (sol r1, key3 r1, adversary pass 3 A1 on 6ebd2080): an identifier that merely BEGINS with do/else is one
+    // token, not a keyword plus the pin's identifier
+    ASSERT_TRUE(!hasToken(squeezeText("auto dokey = key; dokey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("auto elsekey = key; elsekey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("// key.lutGeneration = source.lut_generation;\n"
+                                      "auto dokey = key; dokey.lutGeneration = source.lut_generation;\n",
+                                      true),
+                          pin));
+    const char * destinationPin = "destination.lutGeneration=source.lut_generation;";
+    ASSERT_TRUE(!hasToken(squeezeText("auto dodestination = destination; dodestination.lutGeneration = source.lut_generation;\n",
+                                      true),
+                          destinationPin));
+    ASSERT_TRUE(!hasToken(squeezeText("auto elsedestination = destination; elsedestination.lutGeneration = "
+                                      "source.lut_generation;\n",
+                                      true),
+                          destinationPin));
+    ASSERT_TRUE(!hasToken(squeezeText("elsedestination.isBright[i] = source.is_bright[i];\n", true),
+                          "destination.isBright[i]=source.is_bright[i];"));
+    ASSERT_TRUE(!hasToken(squeezeText("dodestination->lut_generation = source.lutGeneration;\n", true),
+                          "destination->lut_generation=source.lutGeneration;"));
+    // the keyword is still a keyword across any whitespace or a comment, and the pin still matches after it
+    ASSERT_TRUE(hasToken(squeezeText("else\n    key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("do/**/key.lutGeneration = source.lut_generation; while (0);\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("else destination.lutGeneration = source.lut_generation;\n", true), destinationPin));
+    // r2 F2 (adversary pass 3 A2): a lone CR ends a line comment, so the live line after it is kept
+    ASSERT_TRUE(hasToken(squeezeText("// note\rkey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(has(squeezeText("// note\rk=1;\n"), "k=1;"));
+    // ...and a backslash before a lone CR is a continuation, as GCC reads it
+    ASSERT_TRUE(!hasToken(squeezeText("// note \\\rkey.lutGeneration = source.lut_generation;\n", true), pin));
+    // r2 F2 (key3 r1): a namespace-qualified name is not the pin's own token
+    ASSERT_TRUE(!hasToken(squeezeText("ns::key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("ns :: key.lutGeneration = source.lut_generation;\n", true), pin));
+    // a single colon (a label or a case) is not a qualifier
+    ASSERT_TRUE(hasToken(squeezeText("case 1: key.lutGeneration = source.lut_generation;\n", true), pin));
+}
+
+// r2 F1 property test: generated inputs against an oracle computed from the GENERATOR's structure (what precedes the
+// pin's identifier, and what separates them), not from the squeezed text. Every lead x separator x pin combination.
+TEST(DualIsoGpuConfigureCache, TheTokenPinMatchesExactlyWhenTheGeneratedPinStartsItsOwnToken)
+{
+    enum LeadKind { Start, Punct, Keyword, Word, Qualifier, LineComment, ContinuedLineComment };
+    struct Lead
+    {
+        const char * text;
+        LeadKind kind;
+    };
+    const Lead leads[] = {
+        { "", Start },          { ";", Punct },          { "{", Punct },          { "}", Punct },
+        { ")", Punct },         { "case 1:", Punct },     { "else", Keyword },     { "do", Keyword },
+        { "myelse", Word },     { "elsewhere", Word },    { "_do", Word },         { "do_", Word },
+        { "x", Word },          { "auto", Word },         { "return", Word },      { "$", Word },
+        { "\xCE\xB1", Word },   { "7", Word },            { "ns::", Qualifier },   { "other.", Qualifier },
+        { "p->", Qualifier },   { "// note", LineComment }, { "// note \\", ContinuedLineComment },
+    };
+    struct Separator
+    {
+        const char * text;
+        bool lineBreak;
+    };
+    const Separator separators[] = {
+        { "", false },     { " ", false },      { "\t", false },     { "\n", true },      { "\r\n", true },
+        { "\r", true },    { "  \n\t", true },  { "/**/", false },   { "/* c */", false },
+    };
+    struct Pin
+    {
+        const char * identifier;
+        const char * needle;
+    };
+    const Pin pins[] = {
+        { "key", "key.lutGeneration=source.lut_generation;" },
+        { "destination", "destination.lutGeneration=source.lut_generation;" },
+    };
+    size_t cases = 0;
+    size_t mismatches = 0;
+    for (const Lead & lead : leads)
+    {
+        for (const Separator & sep : separators)
+        {
+            for (const Pin & p : pins)
+            {
+                bool expected = false;
+                switch (lead.kind)
+                {
+                case Start:
+                case Punct: expected = true; break;
+                case Qualifier: expected = false; break;
+                // no separator: the lead and the identifier are ONE identifier (dokey); with one, only a keyword
+                // may precede a statement
+                case Keyword: expected = sep.text[0] != '\0'; break;
+                case Word: expected = false; break;
+                // the comment runs to the line end (LF, CRLF or a lone CR); a comment opened inside it is still it
+                case LineComment: expected = sep.lineBreak; break;
+                // the backslash splices the line end, so the pin is inside the comment
+                case ContinuedLineComment: expected = false; break;
+                }
+                const std::string input = std::string(lead.text) + sep.text + p.identifier
+                    + ".lutGeneration = source.lut_generation;\n";
+                const bool actual = hasToken(squeezeText(input, true), p.needle);
+                ++cases;
+                if (actual != expected)
+                {
+                    ++mismatches;
+                    std::printf("[dualiso-configure-cache] token pin mismatch: lead=\"%s\" sep=%u pin=%s expected=%d actual=%d\n",
+                                lead.text, unsigned(&sep - separators), p.identifier, int(expected), int(actual));
+                }
+            }
+        }
+    }
+    std::printf("[dualiso-configure-cache] token pin property: cases=%llu mismatches=%llu\n",
+                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
+    ASSERT_EQ(size_t(0), mismatches);
+    ASSERT_EQ(size_t(23 * 9 * 2), cases);
 }
 
 TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneration)
@@ -1119,12 +1245,12 @@ TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneratio
     const std::string header = squeezedCode("platform/qt/RenderFrameThread.h");
     ASSERT_TRUE(!header.empty());
     // the snapshot cache key holds it and compares it (a stale snapshot is never served for rewritten tables)
-    ASSERT_TRUE(hasToken(header, "structLutSnapshotKey{"));
+    ASSERT_TRUE(hasToken(header, "struct LutSnapshotKey{"));
     ASSERT_TRUE(has(header, "&&lutGeneration==other.lutGeneration"));
     // one member in the snapshot cache key, one in the texture state the presenter reads
     size_t members = 0;
-    for (size_t at = header.find("uint64_tlutGeneration=0;"); at != std::string::npos;
-         at = header.find("uint64_tlutGeneration=0;", at + 1))
+    for (size_t at = header.find("uint64_t lutGeneration=0;"); at != std::string::npos;
+         at = header.find("uint64_t lutGeneration=0;", at + 1))
         ++members;
     ASSERT_EQ(size_t(2), members);
 }
@@ -1397,7 +1523,7 @@ TEST(DualIsoGpuConfigureCache, TheDllHarnessChecksEveryBufferAllocationBeforeUsi
     ASSERT_TRUE(has(src, "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);"));
     ASSERT_TRUE(has(src, "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);"));
     ASSERT_TRUE(has(src, "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);"));
-    ASSERT_TRUE(has(src, "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return4;}"));
+    ASSERT_TRUE(has(src, "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}"));
 }
 
 // ---- r22 (sol r21 #1): the warm-output reuse gate after a native configure whose count is not yet published -------
@@ -1824,9 +1950,9 @@ TEST(DualIsoGpuConfigureCache, TheLastRunAccessorReportsTheNotchTheRunSawNotTheL
     setPattern(failing, 1, 0, 0, 1);
     failing.black_level = 64;
     ASSERT_EQ(0, runState(failing));
-    int liveFlagProbe = -2;
-    llrpFakeGpuBackendReducedIsoNotchStateForTesting(&liveFlagProbe, nullptr, nullptr, nullptr);
-    ASSERT_EQ(1, liveFlagProbe);   // the fake's own last-run record did not move either
+    int lastRunFlagAfterFailure = -2;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(&lastRunFlagAfterFailure, nullptr, nullptr, nullptr);
+    ASSERT_EQ(1, lastRunFlagAfterFailure);   // the fake's own last-run record did not move either
     notch = -1;
     int seenAfter[4] = { -1, -1, -1, -1 };
     ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(&w, &h, &bl, &wh, seenAfter, nullptr, nullptr, nullptr,
@@ -1858,9 +1984,12 @@ TEST(DualIsoGpuConfigureCache, TheLastRunAccessorReportsTheNotchTheRunSawNotTheL
 
 // ---- DUALISO-LUT-STAMP-END-TO-END-TEST-1: the REAL LUT writers stamp the state ----------------------------------
 // The in-place-rewrite rows above hand-stamp a fake table. This drives the real diso_prepare_gpu_recon_state on ONE
-// scratch, so ensure_scratch_ev_lut, the mix-curve slot claim, build_fullres_curve_float_as_double and fast_randn_init
-// rewrite their tables in place, and checks end to end that a table served under an unchanged (pointer, generation) never
-// changed its contents, and that an unchanged frame state costs the backend nothing.
+// scratch, so ensure_scratch_ev_lut, the mix-curve slot claim and build_fullres_curve_float_as_double rewrite their
+// tables in place, and checks end to end that a table served under an unchanged (pointer, generation) never changed its
+// contents, and that an unchanged frame state costs the backend nothing. fast_randn_init is NOT driven here: the fixture
+// never calls it, so the randn05 table (hashed and compared because dither is on) never changes and its writer's stamp
+// is not exercised (r2 F3, key3/fable r1). Nor does deleting any ONE writer's stamp go RED, because a black-level change
+// rewrites several tables at once (disclosed; successor DUALISO-LUT-STAMP-PER-WRITER-ISOLATION-1).
 #include "../../src/mlv/llrawproc/dualiso.h"
 #include <QtGlobal>
 
