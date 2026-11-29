@@ -834,8 +834,22 @@ TEST(DualIsoGpuConfigureCache, AnInPlaceRewriteWithoutAPatternChangeAlsoUploadsT
 namespace
 {
 
-std::string spliceAndStripComments(const std::string & in)
+bool isIdentChar(char c)
 {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool isDigitChar(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+// literalsAsEmpty: a string or char literal is emitted as its quotes only ("" / ''), so a positive code pin cannot be
+// satisfied by text inside a literal (adversary A3 on fde3d21b). Raw strings are emitted as R"" the same way.
+std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty = false)
+{
+    // Translation phase 2. GCC also splices a backslash followed by spaces or tabs before the newline (it warns
+    // "backslash and newline separated by space"), so that form is spliced too (adversary A2 on fde3d21b).
     std::string spliced;
     spliced.reserve(in.size());
     for (size_t i = 0; i < in.size(); ++i)
@@ -843,6 +857,7 @@ std::string spliceAndStripComments(const std::string & in)
         if (in[i] == '\\')
         {
             size_t j = i + 1;
+            while (j < in.size() && (in[j] == ' ' || in[j] == '\t' || in[j] == '\f' || in[j] == '\v')) ++j;
             if (j < in.size() && in[j] == '\r') ++j;
             if (j < in.size() && in[j] == '\n')
             {
@@ -855,23 +870,79 @@ std::string spliceAndStripComments(const std::string & in)
     std::string out;
     out.reserve(spliced.size());
     size_t i = 0;
-    while (i < spliced.size())
+    const size_t n = spliced.size();
+    while (i < n)
     {
         const char c = spliced[i];
+        // An identifier is one token; when it is a raw-string prefix (R, LR, uR, UR, u8R) directly followed by a
+        // quote, the raw string runs to )delim" whatever it contains (adversary A1 on fde3d21b).
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')
+        {
+            size_t j = i;
+            while (j < n && isIdentChar(spliced[j])) ++j;
+            const std::string ident = spliced.substr(i, j - i);
+            out += ident;
+            i = j;
+            if (i < n && spliced[i] == '"'
+                && (ident == "R" || ident == "LR" || ident == "uR" || ident == "UR" || ident == "u8R"))
+            {
+                size_t k = i + 1;
+                while (k < n && k - (i + 1) <= 16 && spliced[k] != '(' && spliced[k] != ')' && spliced[k] != '\\'
+                       && spliced[k] != ' ' && spliced[k] != '\t' && spliced[k] != '\n' && spliced[k] != '"')
+                    ++k;
+                if (k < n && spliced[k] == '(')
+                {
+                    const std::string closing = ")" + spliced.substr(i + 1, k - (i + 1)) + "\"";
+                    const size_t end = spliced.find(closing, k + 1);
+                    const size_t stop = (end == std::string::npos) ? n : end + closing.size();
+                    if (literalsAsEmpty) out += "\"\"";
+                    else out += spliced.substr(i, stop - i);
+                    i = stop;
+                }
+            }
+            continue;
+        }
+        // A pp-number is one token, so a C++14 digit separator (1'000, 0xFF'FF) never opens a char literal
+        // (adversary A1 on fde3d21b).
+        if (isDigitChar(c) || (c == '.' && i + 1 < n && isDigitChar(spliced[i + 1])))
+        {
+            size_t j = i + 1;
+            while (j < n)
+            {
+                const char d = spliced[j];
+                if (isIdentChar(d) || d == '.') ++j;
+                else if (d == '\'' && j + 1 < n && isIdentChar(spliced[j + 1])) ++j;
+                else if ((d == '+' || d == '-') && (spliced[j - 1] == 'e' || spliced[j - 1] == 'E'
+                                                    || spliced[j - 1] == 'p' || spliced[j - 1] == 'P')) ++j;
+                else break;
+            }
+            out += spliced.substr(i, j - i);
+            i = j;
+            continue;
+        }
         if (c == '"' || c == '\'')
         {
             out.push_back(c);
             ++i;
-            while (i < spliced.size())
+            while (i < n)
             {
                 const char d = spliced[i++];
-                out.push_back(d);
-                if (d == '\\' && i < spliced.size())
+                if (d == '\\' && i < n)
                 {
-                    out.push_back(spliced[i++]);
+                    if (!literalsAsEmpty)
+                    {
+                        out.push_back(d);
+                        out.push_back(spliced[i]);
+                    }
+                    ++i;
                     continue;
                 }
-                if (d == c || d == '\n') break;   // closed, or an unterminated literal ends at its line
+                if (d == c || d == '\n')   // closed, or an unterminated literal ends at its line
+                {
+                    out.push_back(d);
+                    break;
+                }
+                if (!literalsAsEmpty) out.push_back(d);
             }
             continue;
         }
@@ -893,9 +964,9 @@ std::string spliceAndStripComments(const std::string & in)
     return out;
 }
 
-std::string squeezeText(const std::string & text)
+std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
 {
-    const std::string code = spliceAndStripComments(text);
+    const std::string code = spliceAndStripComments(text, literalsAsEmpty);
     std::string out;
     out.reserve(code.size());
     for (const char c : code)
@@ -913,9 +984,34 @@ std::string squeezedSource(const char * relativePath)
     return squeezeText(std::string(bytes.constData(), size_t(bytes.size())));
 }
 
+// The same, with every literal's contents dropped: the view the CODE pins read (a mention inside a string is not code).
+std::string squeezedCode(const char * relativePath)
+{
+    QFile file(repo_file_path(QString::fromLatin1(relativePath)));
+    if (!file.open(QIODevice::ReadOnly)) return std::string();
+    const QByteArray bytes = file.readAll();
+    return squeezeText(std::string(bytes.constData(), size_t(bytes.size())), true);
+}
+
 bool has(const std::string & text, const char * needle)
 {
     return text.find(needle) != std::string::npos;
+}
+
+// A POSITIVE code pin: the needle must start a token of its own, so `decoy_key.lutGeneration=...` or
+// `other.key.lutGeneration=...` does not satisfy a pin on `key.lutGeneration=...` (adversary A3 on fde3d21b). Negative
+// pins keep the plain has(), which is the stricter reading for them.
+bool hasToken(const std::string & text, const char * needle)
+{
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+    {
+        if (at == 0) return true;
+        const char prev = text[at - 1];
+        if (isIdentChar(prev) || prev == '.') continue;
+        if (prev == '>' && at >= 2 && text[at - 2] == '-') continue;
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -942,14 +1038,36 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     // live code is kept, and whitespace is still squeezed out of it
     ASSERT_TRUE(has(squeezeText("k = 1;\n"), "k=1;"));
     ASSERT_TRUE(has(squeezeText("/* c */ k = 1; // tail\n"), "k=1;"));
+    // adversary A1 on fde3d21b: a digit separator is part of its number, not a char literal, so the comment after
+    // it is still a comment
+    const char * pin = "key.lutGeneration=source.lut_generation;";
+    ASSERT_TRUE(!has(squeezeText("(void)1'000; // key.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(!has(squeezeText("(void)0xFF'FF; // key.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(has(squeezeText("x = 1'000; k=1;\n"), "x=1'000;k=1;"));
+    // adversary A1 on fde3d21b: a raw string runs to )delim" whatever it holds (a lone quote included)
+    ASSERT_TRUE(!has(squeezeText("(void)R\"tag(\")tag\"; // key.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(has(squeezeText("s = R\"(a//b)\"; k=1;\n"), "R\"(a//b)\";k=1;"));
+    ASSERT_TRUE(has(squeezeText("s = u8R\"x(/*)x\"; k=1;\n"), "u8R\"x(/*)x\";k=1;"));
+    // prefixed char and string literals still lex as literals
+    ASSERT_TRUE(has(squeezeText("c = L'\"'; k=1; s = u8\"//\"; j=2;\n"), "L'\"';k=1;s=u8\"//\";j=2;"));
+    // adversary A2 on fde3d21b: a backslash, spaces or tabs, then the newline is still a continuation (GCC splices it)
+    ASSERT_TRUE(!has(squeezeText("// disabled \\ \nkey.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(!has(squeezeText("// disabled \\\t \r\nkey.lutGeneration = source.lut_generation;\r\n"), pin));
+    // adversary A3 on fde3d21b: a positive pin needs its own token, and the code view does not read literal contents
+    ASSERT_TRUE(!hasToken(squeezeText("auto decoy_key = key; decoy_key.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("other.key.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("p->key.lutGeneration = source.lut_generation;\n"), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("(void)\"key.lutGeneration = source.lut_generation;\";\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("{ key.lutGeneration = source.lut_generation; }\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("key.lutGeneration = source.lut_generation;\n", true), pin));
 }
 
 TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneration)
 {
-    const std::string header = squeezedSource("platform/qt/RenderFrameThread.h");
+    const std::string header = squeezedCode("platform/qt/RenderFrameThread.h");
     ASSERT_TRUE(!header.empty());
     // the snapshot cache key holds it and compares it (a stale snapshot is never served for rewritten tables)
-    ASSERT_TRUE(has(header, "structLutSnapshotKey{"));
+    ASSERT_TRUE(hasToken(header, "structLutSnapshotKey{"));
     ASSERT_TRUE(has(header, "&&lutGeneration==other.lutGeneration"));
     // one member in the snapshot cache key, one in the texture state the presenter reads
     size_t members = 0;
@@ -961,13 +1079,13 @@ TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneratio
 
 TEST(DualIsoGpuConfigureCache, TheSnapshotBuilderAndThePresenterCopyTheLutGenerationFromTheSourceState)
 {
-    const std::string source = squeezedSource("platform/qt/RenderFrameThread.cpp");
+    const std::string source = squeezedCode("platform/qt/RenderFrameThread.cpp");
     ASSERT_TRUE(!source.empty());
-    ASSERT_TRUE(has(source, "key.lutGeneration=source.lut_generation;"));
-    ASSERT_TRUE(has(source, "destination.lutGeneration=source.lut_generation;"));
-    const std::string mainWindow = squeezedSource("platform/qt/MainWindow.cpp");
+    ASSERT_TRUE(hasToken(source, "key.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(hasToken(source, "destination.lutGeneration=source.lut_generation;"));
+    const std::string mainWindow = squeezedCode("platform/qt/MainWindow.cpp");
     ASSERT_TRUE(!mainWindow.empty());
-    ASSERT_TRUE(has(mainWindow, "destination->lut_generation=source.lutGeneration;"));
+    ASSERT_TRUE(hasToken(mainWindow, "destination->lut_generation=source.lutGeneration;"));
 }
 
 // adversary r13 A1: the snapshot cache key must NOT hold the ISO pattern. The snapshot is a memcpy of the source LUT
@@ -976,7 +1094,7 @@ TEST(DualIsoGpuConfigureCache, TheSnapshotBuilderAndThePresenterCopyTheLutGenera
 // re-uploads the unchanged tables (the very work this card removes), on the Qt texture-present route.
 TEST(DualIsoGpuConfigureCache, ThePatternIsNotPartOfTheSnapshotCacheKeyButStaysOnTheTextureState)
 {
-    const std::string header = squeezedSource("platform/qt/RenderFrameThread.h");
+    const std::string header = squeezedCode("platform/qt/RenderFrameThread.h");
     ASSERT_TRUE(!header.empty());
     ASSERT_TRUE(!has(header, "&&isBright==other.isBright"));
     // exactly one isBright member is left: the texture state's, which the presenter reads
@@ -985,11 +1103,11 @@ TEST(DualIsoGpuConfigureCache, ThePatternIsNotPartOfTheSnapshotCacheKeyButStaysO
          at = header.find("std::array<int,4>isBright{{0,0,0,0}};", at + 1))
         ++members;
     ASSERT_EQ(size_t(1), members);
-    const std::string source = squeezedSource("platform/qt/RenderFrameThread.cpp");
+    const std::string source = squeezedCode("platform/qt/RenderFrameThread.cpp");
     ASSERT_TRUE(!source.empty());
     ASSERT_TRUE(!has(source, "key.isBright[i]=source.is_bright[i];"));
     // the per-frame pattern still reaches the texture state on every call, hit or miss
-    ASSERT_TRUE(has(source, "destination.isBright[i]=source.is_bright[i];"));
+    ASSERT_TRUE(hasToken(source, "destination.isBright[i]=source.is_bright[i];"));
 }
 
 // ---- the count on a configure event belongs to its own call (adversary r13 A1, second pass) -------------------------
