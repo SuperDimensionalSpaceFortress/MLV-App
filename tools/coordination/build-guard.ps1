@@ -119,7 +119,7 @@
 #     stage's and that ticket's heavy-slot receipts (<ledger dir>\receipts|held\<ticket>.json) both name one slotName with slotCount 1.
 #     `not-ahead` is retired (r9 fix 2): the admit line cannot show an older shared ticket was still queued at the stage's enqueue, so that case
 #     prints unknown (exit 4). A competitor the bounds cannot order, a duplicate or early stage line, a missing or mixed slot domain, and an
-#     append order that contradicts the `at` stamps all print unknown too. With no competitor it prints ORDER_UNOBSERVED (exit 3). Only ahead
+#     append order that contradicts the `at` stamps on any admit line from the stage's or a rival's first line to the last all print unknown too. With no competitor it prints ORDER_UNOBSERVED (exit 3). Only ahead
 #     is a success; exact enqueue/acquire stamps are the queued card HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1.
 #   - A heavy-slot call inside a build action does not pass through (the holder is a child of this guard,
 #     not an ancestor of the action), so it would wait for its own guard: do not nest one there.

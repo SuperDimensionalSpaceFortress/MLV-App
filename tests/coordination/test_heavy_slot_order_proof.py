@@ -143,7 +143,9 @@ def test_the_proof_tolerates_garbage_lines_and_a_blank_tail(tmp_path) -> None:
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
     # r12: a non-empty line that is not JSON is no longer skipped (see the r12 rows below); blank lines and a root admit with an unusable id (a string
     # ticket and class, no heavy-slot id stamp) still are. r15 pass 16 A1: the same line WITHOUT a class is an unattributable admission: unknown.
-    assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x","class":"shared"}', older_line, ""], stage)[:2] == ("ahead", 0)
+    # r17 F1: such a line with no `at` is skipped only OUTSIDE the span the verdict reads; between the stage and its rival it is unusable-stamp.
+    assert _run(tmp_path, ["", '{"event":"admit","ticket":"x","class":"shared"}', stage_line, older_line, ""], stage)[:2] == ("ahead", 0)
+    assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x","class":"shared"}', older_line, ""], stage)[:2] == ("unknown", 4)
     assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x"}', older_line, ""], stage)[:2] == ("unknown", 4)
 
 
@@ -950,6 +952,91 @@ def test_r16_pass19_a1_control_two_rivals_in_stamp_order_still_read_ahead(tmp_pa
     in_order = R16_P19_R2.replace('"at":"2026-11-28T12:04:00', '"at":"2026-11-28T12:06:00').replace('"waitedMs":540000', '"waitedMs":660000')
     verdict, code, fields = _run(tmp_path, [R12_S, R12_R, in_order], R12_S_ID, receipts=False)
     assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "2"), fields
+
+
+# ---- r17 F1 (adversary pass 20 A1; sol/fable/opus-key3 r16 CR): every stamped admit line in the span the verdict reads is walked ----
+# DEFECT_CLASS: a line filter (shared, young, heavy-slot id) applied BEFORE a chronology judgement, so a clock step on a line the filter drops
+# goes unseen. The span is the stage's and its rivals' first to last line; lines outside it are not walked (a whole-ledger walk would let one
+# historical step poison every later proof, fable r16).
+
+R17_MID_ID = "20261128T115500000Z-300-aabbcc"
+R17_MID = '{"at":"2026-11-28T12:00:30.0000000Z","event":"admit","ticket":"%s","class":"exclusive","waitedMs":60000,"settleMs":0}' % R17_MID_ID
+R17_OLD_SHARED_ID = "20261128T105500000Z-300-aabbcc"   # 66 min before the stage's 12:01 admit: not a rival
+
+
+def _r17_mid(at: str = "12:00:30", klass: str = "exclusive", ticket: str = R17_MID_ID) -> str:
+    return (R17_MID.replace('"at":"2026-11-28T12:00:30', '"at":"2026-11-28T%s' % at)
+            .replace('"class":"exclusive"', '"class":"%s"' % klass).replace(R17_MID_ID, ticket))
+
+
+def _r17_receipts(tmp_path: Path) -> None:
+    _three_receipts(tmp_path)
+    for t in (R17_OLD_SHARED_ID,):
+        (tmp_path / "receipts" / f"{t}.json").write_text('{"ticket":"%s",%s}' % (t, R12_BODY), encoding="utf-8")
+
+
+@needs_pwsh
+@pytest.mark.parametrize("middle", [
+    _r17_mid(),                                                    # fable's table row 7: stage 12:01, exclusive 12:00:30, shared 12:05
+    _r17_mid(klass="exclusive-short"),
+    _r17_mid(klass="shared", ticket=R17_OLD_SHARED_ID),            # an old shared middle (id 10:55), outside the rival filter by age
+    _r17_mid(klass="EXCLUSIVE"),
+    _r17_mid(ticket="not-a-heavy-slot-id"),                        # no heavy-slot id: it never reached the admit list at all
+], ids=["exclusive", "exclusive-short", "old-shared", "exclusive-capitals", "no-heavy-slot-id"])
+def test_r17_f1_a_clock_step_on_an_in_span_line_that_is_not_read_is_unknown_never_ahead(tmp_path, middle) -> None:
+    # The adversary's literal ledger: the middle line passes every per-line check, is no rival, and was never walked, so cb872b09 printed ahead/0.
+    _r17_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, [R12_S, middle, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("middle", [
+    _r17_mid(ticket=R17_OLD_SHARED_ID, klass="shared").replace('"at":"2026-11-28T12:00:30.0000000Z"', '"at":"2026-11-28T12:00:30"'),   # no zone
+    _r17_mid(ticket=R17_OLD_SHARED_ID, klass="shared").replace('"at":"2026-11-28T12:00:30.0000000Z"', '"at":["2026-11-28T12:02:00Z"]'),
+    _r17_mid(ticket="not-a-heavy-slot-id").replace('"at":"2026-11-28T12:00:30.0000000Z"', '"at":"soon"'),
+    _r17_mid(ticket="not-a-heavy-slot-id").replace('"at":"2026-11-28T12:00:30.0000000Z",', ''),                                      # no `at`
+], ids=["old-no-zone", "old-array", "no-id-garbage", "no-id-absent"])
+def test_r17_f1_an_in_span_admit_line_with_an_unusable_at_is_unknown(tmp_path, middle) -> None:
+    # A line inside the span whose `at` cannot be read cannot be shown to be in order (a young one was unusable-stamp already, r12 pass 14 A1).
+    _r17_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, [R12_S, middle, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "admit-line-2-unusable-stamp"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("lines", [
+    [_r17_mid(at="12:00:50"), _r17_mid(at="12:00:20", ticket="20261128T115400000Z-301-aabbcc"), R12_S, R12_R],   # a step before the span
+    [R12_S, R12_R, _r17_mid(at="12:00:00")],                                                                       # a step after the span
+    [_r17_mid(at="12:00:30").replace('"at":"2026-11-28T12:00:30.0000000Z"', '"at":"2026-11-28T12:00:30"').replace(R17_MID_ID, R17_OLD_SHARED_ID), R12_S, R12_R],  # old unusable `at` before it
+    [R12_S, _r17_mid(at="12:02:00"), R12_R],                                                                       # an in-span line in order
+], ids=["step-before-span", "step-after-span", "unusable-at-before-span", "in-span-in-order"])
+def test_r17_f1_control_a_step_outside_the_span_or_an_in_order_middle_keeps_the_old_verdict(tmp_path, lines) -> None:
+    _r17_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, receipts=False)
+    assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("klass", ["exclusive", "exclusive-short", "old-shared"])
+@pytest.mark.parametrize("pos", [0, 1, 2])
+@pytest.mark.parametrize("at", ["12:00:00", "12:03:00", "12:10:00"])
+def test_r17_f1_property_the_verdict_matches_an_exact_span_oracle_for_every_placement(tmp_path, klass, pos, at) -> None:
+    # Property row: one extra admit line X at every position around the stage S (12:01) and rival R (12:05), at three stamps. Oracle, exact:
+    # X is walked iff it sits between S and R (pos 1), and the verdict is contradictory-chronology iff the stamps S, X, R then go back somewhere.
+    ticket = R17_OLD_SHARED_ID if klass == "old-shared" else R17_MID_ID
+    x = _r17_mid(at=at, klass="shared" if klass == "old-shared" else klass, ticket=ticket)
+    lines = [R12_S, R12_R]
+    lines.insert(pos, x)
+    stamps = {"S": "12:01:00", "X": at, "R": "12:05:00"}
+    span = ["S", "X", "R"] if pos == 1 else ["S", "R"]
+    reversed_in_span = any(stamps[a] > stamps[b] for a, b in zip(span, span[1:]))
+    _r17_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID, receipts=False)
+    if reversed_in_span:
+        assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-chronology"), (lines, fields)
+    else:
+        assert (verdict, code, fields["older_shared_queued"]) == ("ahead", 0, "1"), (lines, fields)
 
 
 def _write_empty(tmp_path: Path) -> Path:

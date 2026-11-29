@@ -42,8 +42,9 @@
                    reason names the line; only a ROOT `event` of `admit` is an admission, r12), no admit line for the ticket, a duplicate admit
                    line (for the stage or for any competitor, at any spacing), a young admit line whose `at` is unusable (unusable-stamp), a receipt that is not ONE object naming the ticket it is the
                    receipt for (receipt-not-one-object / receipt-ticket-missing / receipt-ticket-mismatch), an
-                   admit class other than exclusive-short, an unordered competitor, contradictory timing on a line, a competitor whose `at`
-                   stamp disagrees with its physical order against the stage's (a clock stepped back: contradictory-chronology), a domain
+                   admit class other than exclusive-short, an unordered competitor, contradictory timing on a line, an `at` stamp that steps
+                   back in append order on ANY admit line (any class, age or id) from the first to the last line the verdict reads, stage and
+                   rivals (a clock stepped back: contradictory-chronology; an unusable `at` there is unusable-stamp; r17), a domain
                    that is unverified or mixed, or an older shared ticket appended BEFORE the stage. Never read as ahead.
   `not-ahead` is retired (pass 11 A1): to prove an older shared ticket was still QUEUED when the stage enqueued, the ledger would need its
   acquire time from below, and the admit line has none (waitedMs is read after the acquire). That case now prints unknown
@@ -159,6 +160,7 @@ try {
 $idx = 0
 $unstamped = New-Object System.Collections.Generic.List[object]
 $badLines = New-Object System.Collections.Generic.List[int]   # r16 (INV-10): every root admit line whose timing heavy-slot could not have written
+$stampLines = New-Object System.Collections.Generic.List[object]   # r17 F1: Idx and `at` (null when unusable) of EVERY root admit line, in append order
 $admitCount = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)   # ticket -> root admit events naming it, counted BEFORE any field validity filter (r12 B2)
 $admits = foreach ($line in ($text -split "`n")) {
     $idx++
@@ -202,6 +204,8 @@ $admits = foreach ($line in ($text -split "`n")) {
     # ToUniversalTime() would read in the HOST's zone. heavy-slot always writes `Z`, so any other shape (no zone, an array, a string the converter left alone)
     # is an unusable stamp: the host's zone must never decide an order.
     if ($at -is [DateTime] -and $at.Kind -ne [DateTimeKind]::Unspecified) { $at = $at.ToUniversalTime() } else { $at = $null }
+    # r17 F1 (pass 20 A1): every root admit line's stamp, whatever its class, age or id, is kept for the chronology walk, BEFORE any filter below.
+    $stampLines.Add([pscustomobject]@{ Idx = $idx; At = $at })
     # An id that is no heavy-slot id has no age to judge (skipped, as before). A usable id with an unusable `at` is a ticket that may have competed:
     # remember it, and a young one makes the verdict unknown below instead of vanishing from the competitor set (r12, pass 14 A1).
     if (-not $enq) { continue }
@@ -249,8 +253,16 @@ foreach ($c in $rivals) { if ($c.Bad) { Out-Proof 'unknown' 4 'contradictory-tim
 # r16 pass 19 A1: EVERY pair of lines the verdict reads (the stage and each rival), not only rival against stage: in append order the `at` stamps
 # must never go back, so two rivals whose stamps contradict their own append order are unknown too.
 # Any disagreement counts, however small: two writers racing inside the tolerance cannot say who was admitted first.
+# r17 F1 (pass 20 A1): the walk covers EVERY root admit line from the first to the last line the verdict reads (stage and rivals), whatever its
+# class (exclusive, exclusive-short, shared of any age), and whether or not it carries a heavy-slot id: a clock step on a line the rival filter
+# drops is still a clock step between two lines it reads. An in-span line whose `at` cannot be read cannot be shown in order, so it is unknown.
+# Lines outside the span are not walked: a whole-ledger walk would let one historical step poison every later proof (fable r16).
+$readIdx = @(@($stage) + $rivals | ForEach-Object { $_.Idx })
+$spanLo = ($readIdx | Measure-Object -Minimum).Minimum; $spanHi = ($readIdx | Measure-Object -Maximum).Maximum
 $latestAt = $null
-foreach ($c in @(@($stage) + $rivals | Sort-Object -Property Idx)) {
+foreach ($c in $stampLines) {
+    if ($c.Idx -lt $spanLo -or $c.Idx -gt $spanHi) { continue }
+    if ($null -eq $c.At) { Out-Proof 'unknown' 4 ('admit-line-{0}-unusable-stamp' -f $c.Idx) }
     if ($null -ne $latestAt -and $c.At -lt $latestAt) { Out-Proof 'unknown' 4 'contradictory-chronology' }
     if ($null -eq $latestAt -or $c.At -gt $latestAt) { $latestAt = $c.At }
 }
