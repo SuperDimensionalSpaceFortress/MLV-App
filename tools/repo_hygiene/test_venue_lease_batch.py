@@ -1792,6 +1792,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "GATE_CUTOFF:before-write", "GATE_CUTOFF:before-submit", "GATE_CUTOFF:after-probe",
             "GATE_CUTOFF:before-verdict",   # r8 (adversary-0058c874.json A1): Stop-AtHardCutoffBeforeVerdict, one report spelling shared by both verdict asks
             "GATE_CUTOFF:um-run-waits",     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): too little left before the hard cutoff for um-run's cut waits
+            "GATE_CUTOFF:read-retry",       # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (sol S1): the share read retry's sleep would end past the hard cutoff
             "VENUE_QUIET_UNKNOWN", "FOREIGN_FLOOR", "$verdict",
         ]), mono)
         # every other waitedSec report (GATE_BUSY) subtracts $t0 from $now, which is itself Get-WaitNowUtc (asserted above): no third spelling

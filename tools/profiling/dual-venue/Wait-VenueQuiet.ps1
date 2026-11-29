@@ -394,23 +394,27 @@ function Test-WaitCutoffRefusesProbe { if ($null -ne $hardCutoff -and (Get-WaitN
 # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): the asks above end BEFORE um-run is entered, and um-run's own synchronous waits (run -TimeoutSec 120, queue
 # -MaxQueueWaitSec 300, claimed grace -MaxClaimedWaitSec 120, heavy-slot admission -MaxAdmissionWaitSec) were not bounded by the hard cutoff: a probe submitted just before it held the
 # caller ~25 s past it (an unclaimed job ~300 s). With a hard cutoff the four waits are cut so that their SUM, plus $UmRunSlackSec for um-run's last poll (-PollSeconds 3), its result
-# read (0.4 s) and the call itself, fits in the whole seconds left; none is ever raised above its default. Under $UmRunProbeMinSec of run budget plus one queue second and the slack,
-# nothing is submitted ($null: GATE_CUTOFF phase=um-run-waits, as the before-submit ask ends). A run budget cut below what the probe job takes ends it unanswered on the agent, which
-# this script reads as VENUE_QUIET_UNKNOWN (not measured), never as a reading. Without a hard cutoff the defaults pass unchanged.
+# read (0.4 s) and the call itself, fits in the whole seconds left; none is ever raised above its default. Under the measured probe runtime ($UmRunProbeRunSec, r11) plus one queue
+# second and the slack, nothing is submitted ($null: GATE_CUTOFF phase=um-run-waits, exit 3, as the before-submit ask ends), so the run budget is never cut below what the probe job
+# takes. Without a hard cutoff the defaults pass unchanged.
 $UmRunSlackSec = 4
 $UmRunProbeMinSec = 5
-$UmRunProbeRunSec = 40
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (key3 opus B1 on b73beafc): the MEASURED probe runtime, not an estimate. Source: the seven Bachelor quiet probes of
+# lane-BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1-r1-20261128T1245Z (batch\quiet-01..06-*.out.txt), submit (GATE line) to answer (PROBE line): 63, 66, 74, 80, 81, 84 and 128 s
+# (identity cost alone total=25700-69190 ms on top of 24 s of sampling). p90, linear interpolation over the seven: 84 + 0.4 * (128 - 84) = 101.6, rounded up to 102 s. It stays
+# under um-run's 120 s run default, so the default budget still covers it. The r9 value of 40 s cut a thermal re-probe below its own run: um-run gave up UNRESOLVED, the gate exited 6
+# (VENUE_QUIET_UNKNOWN) and the batch stopped PROBE_VENUE_QUIET_UNKNOWN instead of DEADLINE.
+$UmRunProbeRunSec = 102
 function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
     $w = [ordered]@{ TimeoutSec = 120; MaxQueueWaitSec = 300; MaxClaimedWaitSec = 120; MaxAdmissionWaitSec = $AdmissionSec }
     if ($null -eq $LeftSec) { return $w }
     $b = [long][Math]::Floor([Math]::Max(-1.0, [Math]::Min(31536000.0, [double]$LeftSec))) - $UmRunSlackSec
-    if ($b -lt $UmRunProbeMinSec + 1) { return $null }
-    # the run budget first (half the room, at least the probe's minimum, never past 120), then the queue, the claimed grace and the admission wait from what is left (each at least 0)
-    # r9 (adversary-9da9fdab.json A2): the probe job itself takes about $UmRunProbeRunSec (three counter sets 12 s apart, then the attribution reads), so with room for that and a
-    # queue second the run budget is at least that much; with less, it is all the room but one queue second (a probe that cannot finish ends unanswered: UNKNOWN, never a reading)
+    # r11 (key3 B1): FAIL CLOSED on room. Under the measured probe runtime plus one queue second (plus the slack) nothing is submitted ($null: GATE_CUTOFF phase=um-run-waits,
+    # exit 3, which the batch reads as GATE_BUSY and then ends DEADLINE at its loop top), never a probe cut below its own run (that ended exit 6, VENUE_QUIET_UNKNOWN)
+    if ($b -lt [Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec) + 1) { return $null }
+    # the run budget first (half the room, at least the measured probe runtime, never past 120), then the queue, the claimed grace and the admission wait from what is left (each at least 0)
     $half = [long][Math]::Floor($b / 2.0)
-    $runFloor = $(if ($b -ge $UmRunProbeRunSec + 1) { [long]$UmRunProbeRunSec } else { $b - 1 })
-    $w.TimeoutSec = [int][Math]::Min(120L, [Math]::Max([Math]::Max([long]$UmRunProbeMinSec, $runFloor), $half))
+    $w.TimeoutSec = [int][Math]::Min(120L, [Math]::Max([long][Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec), $half))
     $rest = $b - $w.TimeoutSec
     $w.MaxQueueWaitSec = [int][Math]::Min(300L, $rest); $rest -= $w.MaxQueueWaitSec
     $w.MaxClaimedWaitSec = [int][Math]::Min(120L, $rest); $rest -= $w.MaxClaimedWaitSec
@@ -455,7 +459,12 @@ function Stop-AtHardCutoffBeforeVerdict {
 
 # Both directory counts, retried on a read error. Results go to $script:GateQueued / $script:GateRunning ($null = still unreadable after the last attempt):
 # like GateState they are not the function's output, because its GATE_READ_RETRY lines are written to the pipeline.
+# r11 (sol S1 on b73beafc): the retry delay was admitted BEFORE the GATE_READ_RETRY append, and an append that returned at the hard cutoff was still followed by the whole sleep and
+# more share reads (30 s past it). The cutoff is asked again AFTER the append and BEFORE the sleep: a sleep that would end past -HardCutoffUtc/-HardCutoffTs is not taken, nothing
+# more is read, and $script:GateReadCutoff tells Wait-QueueGate to refuse (GATE_CUTOFF phase=read-retry, exit 3). The append itself is a step already in flight: it finishes, and the
+# refusal follows it (r11 S2: no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the refusal follows it with exit 3).
 function Read-GateCounts([string]$Name) {
+    $script:GateReadCutoff = $false
     for ($attempt = 1; $true; $attempt++) {
         $script:GateQueued = Get-GateCount "$agentShare\inbox" '*.job.ps1' $true
         $script:GateRunning = Get-GateCount "$agentShare\running" '' $false $setAsideRecordPattern
@@ -464,6 +473,9 @@ function Read-GateCounts([string]$Name) {
         if ((Get-WaitNowUtc).AddSeconds($delay) -gt $deadline) { return }   # no time left for another try: report what is known
         Write-Gate "GATE_READ_RETRY $Name $Venue attempt=$($attempt + 1)/$ReadAttempts inboxReadable=$($null -ne $script:GateQueued) runningReadable=$($null -ne $script:GateRunning) $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
         $script:GateWaited = $true
+        $sleepEnd = (Get-WaitNowUtc).AddSeconds($delay)   # read AFTER the append: an append that stalled shortens the room, never adds to it
+        if ($null -ne $hardCutoff -and $sleepEnd -ge $hardCutoff) { $script:GateReadCutoff = $true; return }
+        if ($sleepEnd -gt $deadline) { return }   # the soft end too (-MaxWaitSec, -WaitUntil*): report what is known, as the check before the append does
         if ($delay -gt 0) { Start-Sleep -Seconds $delay }
     }
 }
@@ -471,6 +483,11 @@ function Read-GateCounts([string]$Name) {
 function Wait-QueueGate([string]$Name) {
     while ($true) {
         Read-GateCounts $Name
+        # r11 (sol S1): the read retry reached the hard cutoff: no sleep, no further read, no probe (the main loop exits 3 on any state but CLEAR / UNREADABLE)
+        if ($script:GateReadCutoff) {
+            Write-GateRefusal "GATE_CUTOFF $Name $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=read-retry: the caller's -HardCutoffUtc/-HardCutoffTs leaves no room for the share read retry's sleep, no probe submitted"
+            $script:GateState = 'CUTOFF'; return
+        }
         $q = $script:GateQueued; $r = $script:GateRunning
         if ($null -eq $q -or $null -eq $r) {
             Write-GateRefusal "GATE_UNREADABLE $Name $Venue share=$agentShare inboxReadable=$($null -ne $q) runningReadable=$($null -ne $r) $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
@@ -1757,6 +1774,10 @@ while ($true) {
     # r11 (adversary-d38e2ab8.json A1): asked after the gate's CLEAR and again as the last statement before um-run (the job-file write can stall on a UNC -WorkDir). Past the
     # caller's cutoff a busy probe already measured ends on its own reading (break: COOLDOWN_UNMET / UNKNOWN, as at the recheck below); none measured yet ends GATE_CUTOFF, exit 3.
     # (7fdbd64d A1: never the first probe of a gate that cleared at its first read; see Test-WaitCutoffRefusesProbe)
+    # r11 (sol S2 on b73beafc), THE HARD-CUTOFF CONTRACT, stated narrowly: no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the
+    # refusal follows it with exit 3. The job-file write below, the startup directory creation, the queue reads and the raw-evidence write are such steps: one that blocks past the
+    # cutoff (a UNC -WorkDir) holds the caller until it returns, and the next ask then refuses (here: GATE_CUTOFF phase=before-submit, exit 3, nothing submitted). Bounding the I/O
+    # itself is not claimed here; it is the VENUE-BOUNDED-CHILD-JOB-OBJECT-TREE-KILL-1 / VENUE-QUIET-HARD-CUTOFF-SHARE-IO-BOUND-1 card class.
     if (Test-WaitCutoffRefusesProbe) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-write: the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     $jobId = 'venue-quiet-probe-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
     $jobFile = Join-Path $WorkDir "$jobId.job.ps1"
@@ -1772,7 +1793,7 @@ while ($true) {
     }
     # r9 (adversary-c270ccf0.json A1): um-run's own waits are cut to the time left before the hard cutoff, read here, the last clock read before um-run (Get-UmRunProbeWaits)
     $umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds } else { $null }) $MaxAdmissionWaitSec
-    if ($null -eq $umWaits) { Write-UmRunWaitsCutoff "(written, not submitted): under $($UmRunProbeMinSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    if ($null -eq $umWaits) { Write-UmRunWaitsCutoff "(written, not submitted): under $([Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec) + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     # r9 pass 2 (adversary-84291577.json A1): the cut waits bound um-run's own polling, not a stall inside it (a share-root GetAttributes, a job copy) or its wall-clock deadlines
     # (a clock stepped back stretches them). With a hard cutoff the call runs on its own runspace and is waited for on the MONOTONIC clock only until the cutoff (Invoke-UmRunByHardCutoff);
     # past it nothing is read or published (GATE_CUTOFF phase=um-run-waits, exit 3, or a measured earlier reading's verdict, which Stop-AtHardCutoffBeforeVerdict then refuses too).

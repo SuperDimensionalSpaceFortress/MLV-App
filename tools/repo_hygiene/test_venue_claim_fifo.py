@@ -918,7 +918,9 @@ exit $LASTEXITCODE
         got = json.loads(out.stdout.strip().splitlines()[-1])
         defaults = lambda adm: {"TimeoutSec": 120, "MaxQueueWaitSec": 300, "MaxClaimedWaitSec": 120, "MaxAdmissionWaitSec": adm}  # noqa: E731
         self.assertEqual(got["none"], defaults(7200), "no hard cutoff: the defaults, unchanged")
-        slack, minimum = got["slack"], got["min"]
+        slack = got["slack"]
+        # r11 (key3 B1): the refusal floor is the MEASURED probe runtime (never a run budget cut below it), so "too little left" is under that plus a queue second and the slack
+        minimum = max(got["min"], got["run"])
         self.assertGreaterEqual(slack, 1)
         self.assertEqual(len(got["rows"]), len(cases))
         for (left, adm), w in zip(cases, got["rows"]):
@@ -927,21 +929,147 @@ exit $LASTEXITCODE
                 if w is None:
                     self.assertLess(whole - slack, minimum + 1, f"refused with room for the probe: {whole} s left")
                     continue
-                self.assertGreaterEqual(whole - slack, minimum + 1, f"submitted with too little left: {whole} s, {w}")
+                self.assertGreaterEqual(whole - slack, minimum + 1, f"submitted with too little left for the measured probe run: {whole} s, {w}")
                 self.assertLessEqual(sum(w.values()) + slack, whole, f"um-run's waits outlive the hard cutoff: {whole} s left, {w}")
                 for k, d in defaults(adm).items():
                     self.assertLessEqual(w[k], d, f"{k} raised above its default: {w}")
                     self.assertGreaterEqual(w[k], 0, w)
                 self.assertGreaterEqual(w["TimeoutSec"], minimum, w)
                 self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
-                # adversary-9da9fdab.json A2: with room for the probe job's own run (three samples 12 s apart and the reads) and a queue second, the run budget covers it;
-                # with less, the run budget is all the room but that queue second
-                if whole - slack >= got["run"] + 1:
-                    self.assertGreaterEqual(w["TimeoutSec"], min(120, got["run"]), f"the run budget is cut below the probe job's own run: {whole} s left, {w}")
-                else:
-                    self.assertEqual(w["TimeoutSec"], whole - slack - 1, f"under the probe's run time the run budget is not all the room but one queue second: {w}")
+                # adversary-9da9fdab.json A2, r11 key3 B1: every submitted probe's run budget covers the measured probe run (a probe cut below it ended exit 6, not DEADLINE)
+                self.assertGreaterEqual(w["TimeoutSec"], got["run"], f"the run budget is cut below the probe job's measured run: {whole} s left, {w}")
                 if whole >= slack + 120 + 300 + 120 + adm:
                     self.assertEqual(w, defaults(adm), "room for every default: unchanged")
+
+    # submit (GATE line) to answer (PROBE line), in seconds, of the seven Bachelor quiet probes in
+    # .claude-state/fleet-runs/lane-BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1-r1-20261128T1245Z/batch/quiet-01..06-*.out.txt (key3 opus r10 B1 quoted the same receipts)
+    MEASURED_BACHELOR_PROBE_SEC = (63, 80, 128, 66, 81, 74, 84)
+
+    def test_r11_key3_b1_the_probe_run_budget_is_the_measured_runtime_or_nothing_is_submitted(self) -> None:
+        # key3 opus B1 on b73beafc: Get-UmRunProbeWaits sized the cut run budget from a 40 s estimate, but Bachelor probes take 63-128 s, so with 100 s left before -HardCutoffUtc the
+        # probe got TimeoutSec 48, um-run gave up UNRESOLVED, the gate exited 6 (VENUE_QUIET_UNKNOWN) and the batch stopped PROBE_VENUE_QUIET_UNKNOWN instead of DEADLINE. Catalogue row:
+        # -HardCutoffUtc now+100 s on Bachelor -> run budget >= the measured runtime, or nothing is submitted (GATE_CUTOFF phase=um-run-waits, exit 3); never exit 6.
+        import math
+        from fractions import Fraction
+        s = sorted(self.MEASURED_BACHELOR_PROBE_SEC)
+        pos = Fraction(9, 10) * (len(s) - 1)
+        lo = pos.numerator // pos.denominator
+        p90 = s[lo] + (pos - lo) * (s[lo + 1] - s[lo])   # exact linear-interpolation p90
+        lefts = (100, 105, 106, 107, 110, 150, 209, 210, 250, 700, 10 ** 6)
+        script = (
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
+            "$rows = @(foreach ($l in @(" + ", ".join(str(x) for x in lefts) + ")) { $w = Get-UmRunProbeWaits ([double]$l) 7200; if ($null -eq $w) { 'null' } else { [string]$w.TimeoutSec } })\n"
+            "ConvertTo-Json -Compress -InputObject ([ordered]@{ slack = $UmRunSlackSec; run = $UmRunProbeRunSec; rows = $rows })\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        run, slack = got["run"], got["slack"]
+        self.assertGreaterEqual(run, math.ceil(p90), f"the probe runtime constant is below the measured Bachelor p90 ({float(p90)} s): {run}")
+        self.assertLessEqual(run, 120, "the measured runtime fits um-run's 120 s run default")
+        for left, row in zip(lefts, got["rows"]):
+            with self.subTest(left=left):
+                if left - slack < run + 1:
+                    self.assertEqual(row, "null", f"{left} s left is under the measured run plus a queue second and the slack, yet a probe would be submitted: TimeoutSec {row}")
+                else:
+                    self.assertNotEqual(row, "null", f"{left} s left has room for the measured run, yet nothing is submitted")
+                    self.assertGreaterEqual(int(row), run, f"{left} s left: the run budget is cut below the measured probe run")
+        # the process row: the real script (its own measured constant), a fake um-run, -HardCutoffUtc now+100 s. Nothing is submitted, exit 3, never exit 6 / VENUE_QUIET_UNKNOWN
+        share = self.case / "empty-share-r11-b1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        quiet, root = self.fake_umrun_tree("r11-b1", [{"samples": [1, 1, 1]}], measured_runtime=True)
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=100)).replace(microsecond=0)
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r11-b1"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        text, hung = self.run_reaped(proc, 120)
+        self.assertFalse(hung, text)
+        self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted with too little room for its measured run: {text}")
+        self.assertEqual(proc.returncode, 3, f"too little room for the measured probe run must end exit 3 (DEADLINE at the batch), never 6: {text}")
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+        # and the batch reads that exit 3 as GATE_BUSY (a retry whose loop top ends DEADLINE), never as VENUE_QUIET_UNKNOWN (exit 6, PROBE_VENUE_QUIET_UNKNOWN)
+        batch = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("        3 { 'GATE_BUSY' }", batch)
+
+    def test_r11_sol_s1_a_read_retry_append_that_reaches_the_hard_cutoff_takes_no_sleep(self) -> None:
+        # sol S1 on b73beafc: Read-GateCounts admitted its retry delay BEFORE the GATE_READ_RETRY append, so an append that returned at the hard cutoff was still followed by the
+        # 30 s sleep and two more share reads (at cutoff + 30 s). Sol's fake-clock case, run on the subject's own Read-GateCounts and Wait-QueueGate (taken from the script's AST):
+        # start 00:00:03Z, cutoff 00:01:00Z, -ReadAttempts 2, -ReadBackoffSec 30, the first reads unreadable. A retry append that ends at (or 10 s before) the cutoff takes no sleep,
+        # reads nothing more and refuses GATE_CUTOFF phase=read-retry (state CUTOFF: the main loop's exit 3). The control (the append returns at once) still sleeps and reads CLEAR.
+        for name, stall_to, want in (("append-to-cutoff", "$hardCutoff", "CUTOFF"), ("append-to-cutoff-less-10s", "$hardCutoff.AddSeconds(-10)", "CUTOFF"), ("control-immediate", "$null", "CLEAR")):
+            with self.subTest(case=name):
+                script = (
+                    "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-GateCounts' }, $true).Extent.Text))\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Wait-QueueGate' }, $true).Extent.Text))\n"
+                    "$script:clock = [DateTime]::new(2026, 11, 29, 0, 0, 3, [DateTimeKind]::Utc); $t0 = $script:clock\n"
+                    "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $gateEnd = $hardCutoff\n"
+                    f"$stallTo = {stall_to}\n"
+                    "$Venue = 'bachelor'; $agentShare = '\\\\fake\\share'; $ReadAttempts = 2; $ReadBackoffSec = 30; $GatePollSec = 1; $setAsideRecordPattern = 'x'; $script:GateWaited = $false\n"
+                    "$script:ev = [System.Collections.Generic.List[string]]::new(); $script:reads = 0\n"
+                    "function Get-WaitNowUtc { $script:clock }\n"
+                    "function Get-GateCount { param($Dir, $Filter, $MustExist, $ExcludePattern) $script:reads++; $script:ev.Add('READ ' + $script:clock.ToString('HH:mm:ss')); if ($script:reads -le 2) { return $null }; 0 }\n"
+                    "function Write-Gate([string]$Line) { $script:ev.Add('LOG ' + $Line.Split(' ')[0]); if ($Line -like 'GATE_READ_RETRY*' -and $null -ne $stallTo) { $script:clock = $stallTo } }\n"
+                    "function Write-GateRefusal([string]$Line) { $script:ev.Add('REFUSE ' + $Line) }\n"
+                    "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:ev.Add('SLEEP ' + $Seconds + ' at ' + $script:clock.ToString('HH:mm:ss')); $script:clock = $script:clock.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }\n"
+                    "Wait-QueueGate 'quiet-probe'\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $script:GateState; ev = @($script:ev); end = $script:clock.ToString('HH:mm:ss') })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                ev = got["ev"]
+                self.assertEqual(got["state"], want, ev)
+                if want == "CLEAR":
+                    self.assertIn("SLEEP 30 at 00:00:03", ev, "the control's retry must still sleep its backoff")
+                    continue
+                self.assertFalse([e for e in ev if e.startswith("SLEEP")], f"a retry sleep was taken after an append that left no room before the hard cutoff: {ev}")
+                self.assertEqual(sum(1 for e in ev if e.startswith("READ")), 2, f"the share was read again after the cutoff: {ev}")
+                self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=read-retry" in e for e in ev), ev)
+                self.assertLessEqual(got["end"], "00:01:00", f"the gate returned past the hard cutoff: {got}")
+        # the main loop exits 3 on that state (any state but CLEAR / UNREADABLE), so the probe is never written
+        src = QUIET.read_text(encoding="utf-8")
+        self.assertIn("    if ($script:GateState -cne 'CLEAR') { exit 3 }", src)
+
+    def test_r11_sol_s2_a_job_file_write_that_blocks_past_the_hard_cutoff_ends_exit_3_and_submits_nothing(self) -> None:
+        # sol S2 on b73beafc, NARROWED by the hub: the hard-cutoff contract is "no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the
+        # refusal follows it with exit 3". The seam blocks the job-file write (a UNC -WorkDir) from before the cutoff until 5 s past it: the caller waits for the write (it is not
+        # claimed bounded), then refuses GATE_CUTOFF phase=before-submit, exit 3, with um-run never called and no reading published. A pin: b73beafc already held exit 3 here.
+        write = "    [IO.File]::WriteAllText($jobFile, $probeText, [Text.UTF8Encoding]::new($false))\n"
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(write), 1, "the job-file write is one statement")
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=12)).replace(microsecond=0)
+        until = cutoff + timedelta(seconds=5)
+        seam = ("    $wvqWriteUntil = [DateTimeOffset]::Parse('" + until.isoformat() + "', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime\n"
+                "    $wvqMs = ($wvqWriteUntil - [DateTime]::UtcNow).TotalMilliseconds; if ($wvqMs -gt 0) { Start-Sleep -Milliseconds ([int]$wvqMs) }\n")
+        root = self.case / "fake-tree-r11-s2"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(write, seam + write)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": [{"samples": [1, 1, 1]}]}), encoding="utf-8")
+        share = self.case / "empty-share-r11-s2"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r11-s2"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, hung = self.run_reaped(p, 120)
+        ended = datetime.now(timezone.utc)
+        self.assertFalse(hung, out)
+        self.assertEqual(p.returncode, 3, out)
+        self.assertRegex(out, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-submit job=venue-quiet-probe-\S+ \(written, not submitted\)", out)
+        self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted after a job-file write that ended past the hard cutoff: {out}")
+        self.assertEqual(sorted(q.name for q in (share / "inbox").iterdir()), [], out)
+        self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
+        self.assertGreaterEqual(ended, until, "the seam's write must have run to its end (past the cutoff) for this to be S2's case")
+        self.assertLess(ended, until + timedelta(seconds=8), f"the refusal did not follow the in-flight write promptly: ended {ended.isoformat()} write ended {until.isoformat()}")
 
     def test_adversary_84291577_a1_an_um_run_that_stalls_past_the_hard_cutoff_does_not_hold_the_caller(self) -> None:
         # adversary-84291577.json A1: the cut waits bound um-run's own polling, not a stall inside it (a 30 s share-root read) nor its wall-clock deadlines, so the synchronous call held
@@ -1097,10 +1225,21 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
 [pscustomobject]@{ stdout = "VENUE_QUIET=$probe"; exitCode = 0 }
 """
 
-    def fake_umrun_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (key3 B1): Wait-VenueQuiet's $UmRunProbeRunSec is the MEASURED Bachelor probe runtime (102 s), and under it plus a queue second and
+    # the slack nothing is submitted. The fake um-run below answers at once, so a copy that runs it gets the fake's own runtime (5 s), or every short-cutoff case would refuse its probe.
+    FAKE_PROBE_RUN_SEC = 5
+
+    def fake_job_runtime(self, text: str) -> str:
+        import re
+        new, n = re.subn(r"(?m)^\$UmRunProbeRunSec = \d+$", f"$UmRunProbeRunSec = {self.FAKE_PROBE_RUN_SEC}", text.replace("\r\n", "\n"))
+        self.assertEqual(n, 1, "the probe runtime is one top-level assignment")
+        return new
+
+    def fake_umrun_tree(self, name: str, steps: list[dict], measured_runtime: bool = False) -> tuple[Path, Path]:
         root = self.case / f"fake-tree-{name}"
         dv = root / "dual-venue"
-        quiet = copy_with_siblings(QUIET, dv)
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        quiet = copy_with_siblings(QUIET, dv, text if measured_runtime else self.fake_job_runtime(text))
         (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
         (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
         (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
@@ -1213,7 +1352,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertEqual(text.count(self.STALL_ANCHOR), 1, "the stall seam anchors on Write-Gate's first statement")
         root = self.case / f"fake-tree-{name}"
         dv = root / "dual-venue"
-        quiet = copy_with_siblings(QUIET, dv, text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT))
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT)))
         (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
         (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
         (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
@@ -1295,7 +1434,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         text = text.replace(self.LOCK_AFTER_ANCHOR, self.LOCK_AFTER_ANCHOR + self.lock_seam("WVQ_LOCK_AFTER"))
         root = self.case / f"fake-tree-{name}"
         dv = root / "dual-venue"
-        quiet = copy_with_siblings(QUIET, dv, text)
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text))
         (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
         (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
         (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
@@ -1368,7 +1507,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
             text = text.replace(self.LOCK_AFTER_ANCHOR, "    if ($GateLog) { $text = $Line; " + self.APPEND_STALL + "$Line | Add-Content -LiteralPath $GateLog }\n")
         root = self.case / f"fake-tree-{name}"
         dv = root / "dual-venue"
-        quiet = copy_with_siblings(QUIET, dv, text)
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text))
         (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
         (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
         (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
