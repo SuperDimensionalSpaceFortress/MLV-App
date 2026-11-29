@@ -2436,6 +2436,8 @@ bool dllHarnessPinsHold(const std::string & text)
         std::printf("[dualiso-configure-cache] dll harness pin refused: the harness holds a token paste\n");
         ok = false;
     }
+    // ...and a macro named like an allowed callee could turn the allowed argument into a write
+    if (rawTextDefinesAPinIdentifier(text, "free memcmp f_run")) ok = false;
     size_t runAt = std::string::npos;
     for (size_t at = code.find(run); at != std::string::npos; at = code.find(run, at + 1))
     {
@@ -2742,6 +2744,9 @@ TEST(DualIsoGpuConfigureCache, R8RedFailClosedRows)
     rows.push_back({ "N-B1s token-pasted write after the check", false,
                      dllHarnessPinsHold("#include \"dll_test_alloc.h\"\n#define JOIN(a,b) a##b\n" + allocs + check
                                         + "    JOIN(al,t) = nullptr;\n" + tail) });
+    rows.push_back({ "N-B1s an allowed callee redefined as a write", false,
+                     dllHarnessPinsHold("#include \"dll_test_alloc.h\"\n#define memcmp(a, b, c) ((a) = nullptr, 0)\n"
+                                        + allocs + check + "    (void)memcmp(alt, back, n);\n" + tail) });
     // GREEN: the real harness, and a synthetic one that only passes each buffer to f_run, memcmp and free
     rows.push_back({ "G-B1 dll_test.cpp", true, dllHarnessPinsHold(repoText("tools/gpu/backend/dll_test.cpp")) });
     rows.push_back({ "G-B1 synthetic f_run, memcmp, free", true,
