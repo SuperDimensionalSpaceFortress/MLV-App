@@ -853,6 +853,19 @@ bool isDigitChar(char c)
     return c >= '0' && c <= '9';
 }
 
+// r6: true when the text emitted so far ends, at `pos`, in a directive's name: only blanks (a comment was emitted as a
+// space) back to a `#` or `%:`, and only blanks before that back to a line start.
+bool isDirectiveNameAt(const std::string & out, size_t pos)
+{
+    size_t k = pos;
+    while (k > 0 && (out[k - 1] == ' ' || out[k - 1] == '\t' || out[k - 1] == '\f' || out[k - 1] == '\v')) --k;
+    if (k >= 1 && out[k - 1] == '#') --k;
+    else if (k >= 2 && out[k - 2] == '%' && out[k - 1] == ':') k -= 2;
+    else return false;
+    while (k > 0 && (out[k - 1] == ' ' || out[k - 1] == '\t' || out[k - 1] == '\f' || out[k - 1] == '\v')) --k;
+    return k == 0 || out[k - 1] == '\n' || out[k - 1] == '\r';
+}
+
 // literalsAsEmpty: a string or char literal is emitted as its quotes only ("" / ''), so a positive code pin cannot be
 // satisfied by text inside a literal (adversary A3 on fde3d21b). Raw strings are emitted as R"" the same way.
 std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty = false)
@@ -908,6 +921,38 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
             const std::string ident = spliced.substr(i, j - i);
             out += ident;
             i = j;
+            // r6 (r5 adversary pass 10 A1, fable r5 V1/V2): a header-name after `#include` (`include_next`, `import`)
+            // or `__has_include(` is ONE opaque token, as the compiler lexes it, so a quote or comment opener inside
+            // `<x/*y>` or `<a"b>` never opens a comment or a string here.
+            if (ident == "__has_include" || ident == "__has_include_next"
+                || ((ident == "include" || ident == "include_next" || ident == "import")
+                    && isDirectiveNameAt(out, out.size() - ident.size())))
+            {
+                size_t k = i;
+                const auto skipBlanks = [&]() {
+                    while (k < n && (spliced[k] == ' ' || spliced[k] == '\t' || spliced[k] == '\f' || spliced[k] == '\v'))
+                        ++k;
+                };
+                skipBlanks();
+                bool headerNameNext = true;
+                if (ident[0] == '_')
+                {
+                    if (k < n && spliced[k] == '(') { ++k; skipBlanks(); }
+                    else headerNameNext = false;
+                }
+                if (headerNameNext && k < n && (spliced[k] == '<' || spliced[k] == '"'))
+                {
+                    const char close = spliced[k] == '<' ? '>' : '"';
+                    size_t e = k + 1;
+                    while (e < n && spliced[e] != close && spliced[e] != '\n' && spliced[e] != '\r') ++e;
+                    const bool closed = e < n && spliced[e] == close;
+                    out += spliced.substr(i, k - i);
+                    if (close == '"' && literalsAsEmpty) out += "\"\"";
+                    else out += spliced.substr(k, (closed ? e + 1 : e) - k);
+                    i = closed ? e + 1 : e;
+                }
+                continue;
+            }
             if (i < n && spliced[i] == '"'
                 && (ident == "R" || ident == "LR" || ident == "uR" || ident == "UR" || ident == "u8R"))
             {
@@ -1097,7 +1142,8 @@ bool has(const std::string & text, const char * needle)
 // key.x = ...` still assigns, r2 adversary pass 4 A3). Negative pins keep the plain has(), which is the stricter reading
 // for them.
 //
-// A text that #defines any identifier the needle names never satisfies it: `#define key (decoy)` turns the literal pin
+// A squeezed text that #defines any identifier the needle names does not satisfy it (the r6 raw-text scan,
+// rawTextDefinesAPinIdentifier, also catches a define the lexer misreads): `#define key (decoy)` turns the literal pin
 // into an assignment to something else (r2 adversary pass 4 A1 on f302acdb). Macros that DISCARD their argument and
 // `#if 0` blocks are the dead-code class (successor DUALISO-WIRING-GUARD-DEAD-CODE-1), not handled here.
 bool definesAPinIdentifier(const std::string & text, const char * needle)
@@ -1130,7 +1176,8 @@ bool definesAPinIdentifier(const std::string & text, const char * needle)
 // r5 F1 (adversary pass 8 A1 on 6de132a7): a match on a preprocessor directive line is directive text, never the pin's
 // code. The squeeze puts every directive on a squeezed line of its own (a newline before it and after it), so the line
 // holding `at` is a directive exactly when its first character is `#` or the `%:` digraph. That one rule covers a
-// header-name (`#include <..>`, `__has_include(<..>)`), an unknown `#pragma`, `#error`, `#warning` and `#line`. A pin
+// header-name (`#include <..>`, `__has_include(<..>)`; lexed as one token since r6), an unknown `#pragma`, `#error`,
+// `#warning` and `#line`. A pin
 // inside a `#define` body is refused too: that fails closed (the guarded files assign the pins in plain code).
 bool onDirectiveLine(const std::string & text, size_t at)
 {
@@ -1139,9 +1186,193 @@ bool onDirectiveLine(const std::string & text, size_t at)
     return text.compare(lineStart, 1, "#") == 0 || text.compare(lineStart, 2, "%:") == 0;
 }
 
+// ---- r6 FAIL CLOSED (r5 adversary pass 10 A1, A2; sol r5 blockers) -----------------------------------------------
+// The guards do not try to out-lex the preprocessor. A pin match is refused when a preprocessor directive sits inside
+// the match's guarded block: the outermost brace block around it that is not a namespace or extern "C" scope (a
+// function body, or a class body in a header). A `#define`, `#undef`, `#if`, `#include` or `__has_include` there can
+// redirect or hide what the pin reads, so the pin goes RED with a typed message. The guarded product blocks hold none.
+bool lineIsDirective(const std::string & text, size_t lineStart)
+{
+    return text.compare(lineStart, 1, "#") == 0 || text.compare(lineStart, 2, "%:") == 0;
+}
+
+bool isScopeBlockOpener(const std::string & text, size_t open)
+{
+    size_t b = open;
+    while (b > 0 && text[b - 1] != ';' && text[b - 1] != '{' && text[b - 1] != '}') --b;
+    std::string head = text.substr(b, open - b);
+    for (;;)
+    {
+        size_t s = 0;
+        while (s < head.size() && (head[s] == '\n' || head[s] == ' ')) ++s;
+        head.erase(0, s);
+        if (!lineIsDirective(head, 0)) break;
+        const size_t nl = head.find('\n');
+        head = nl == std::string::npos ? std::string() : head.substr(nl + 1);
+    }
+    const auto startsWord = [&](const char * w) {
+        const size_t len = std::strlen(w);
+        return head.compare(0, len, w) == 0 && (head.size() == len || !isIdentChar(head[len]));
+    };
+    return startsWord("namespace") || startsWord("inline namespace") || head.compare(0, 7, "extern\"") == 0;
+}
+
+// The guarded block of `at`, as [open, close]; false when `at` is in no such block (file or namespace scope).
+// Braces on a directive line are directive text and are not counted; an unclosed block runs to the end of the text.
+bool guardedBlockOf(const std::string & text, size_t at, size_t & open, size_t & close)
+{
+    std::vector<size_t> stack;
+    open = std::string::npos;
+    close = std::string::npos;
+    bool decided = false;
+    bool lineStart = true;
+    for (size_t k = 0; k < text.size(); ++k)
+    {
+        if (!decided && k >= at)
+        {
+            decided = true;
+            for (const size_t o : stack)
+            {
+                if (!isScopeBlockOpener(text, o))
+                {
+                    open = o;
+                    break;
+                }
+            }
+            if (open == std::string::npos) return false;
+        }
+        const char c = text[k];
+        if (lineStart && lineIsDirective(text, k))
+        {
+            const size_t nl = text.find('\n', k);
+            if (nl == std::string::npos) break;
+            k = nl;
+            continue;   // lineStart stays true after the newline
+        }
+        lineStart = c == '\n';
+        if (c == '{') stack.push_back(k);
+        else if (c == '}' && !stack.empty())
+        {
+            const size_t o = stack.back();
+            stack.pop_back();
+            if (decided && o == open)
+            {
+                close = k;
+                return true;
+            }
+        }
+    }
+    if (!decided || open == std::string::npos) return false;
+    close = text.size();
+    return true;
+}
+
+bool directiveInGuardedBlock(const std::string & text, size_t at, const char * needle)
+{
+    size_t open = 0;
+    size_t close = 0;
+    if (!guardedBlockOf(text, at, open, close)) return false;
+    for (size_t nl = text.find('\n', open); nl != std::string::npos && nl + 1 < close; nl = text.find('\n', nl + 1))
+    {
+        if (lineIsDirective(text, nl + 1))
+        {
+            std::printf("[dualiso-configure-cache] wiring pin refused: preprocessor directive inside the guarded block "
+                        "pin=%s\n", needle);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Translation phase 2 only (the same splice rule as spliceAndStripComments), for the raw-text define scan.
+std::string spliceOnly(const std::string & in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        if (in[i] == '\\')
+        {
+            size_t j = i + 1;
+            while (j < in.size() && (in[j] == ' ' || in[j] == '\t' || in[j] == '\f' || in[j] == '\v')) ++j;
+            if (j < in.size() && (in[j] == '\n' || in[j] == '\r'))
+            {
+                if (in[j] == '\r' && j + 1 < in.size() && in[j + 1] == '\n') ++j;
+                i = j;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+// r6 (pass 10 A1, A2): `define` or `undef` followed by an identifier the pin names, ANYWHERE in the raw text -- in code,
+// a comment, a literal or a header-name alike. The scan does not lex comments or literals, so no lexer desync can hide
+// a redirect from it; a prose mention fails closed (the guarded files hold none).
+bool rawTextDefinesAPinIdentifier(const std::string & raw, const char * needle)
+{
+    std::vector<std::string> ids;
+    const std::string pin(needle);
+    for (size_t i = 0; i < pin.size();)
+    {
+        if (!isIdentStart(pin[i]))
+        {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < pin.size() && isIdentChar(pin[j])) ++j;
+        ids.push_back(pin.substr(i, j - i));
+        i = j;
+    }
+    const std::string text = spliceOnly(raw);
+    for (size_t k = 0; k < text.size();)
+    {
+        if (!isIdentChar(text[k]))
+        {
+            ++k;
+            continue;
+        }
+        size_t j = k;
+        while (j < text.size() && isIdentChar(text[j])) ++j;
+        const std::string word = text.substr(k, j - k);
+        k = j;
+        if (word != "define" && word != "undef") continue;
+        size_t m = j;
+        for (;;)
+        {
+            while (m < text.size() && (text[m] == ' ' || text[m] == '\t' || text[m] == '\f' || text[m] == '\v')) ++m;
+            if (text.compare(m, 2, "/*") != 0) break;
+            const size_t end = text.find("*/", m + 2);
+            m = end == std::string::npos ? text.size() : end + 2;
+        }
+        size_t e = m;
+        while (e < text.size() && isIdentChar(text[e])) ++e;
+        const std::string name = text.substr(m, e - m);
+        if (std::find(ids.begin(), ids.end(), name) != ids.end())
+        {
+            std::printf("[dualiso-configure-cache] wiring pin refused: raw text holds %s %s pin=%s\n", word.c_str(),
+                        name.c_str(), needle);
+            return true;
+        }
+    }
+    return false;
+}
+
 // A positive pin read without the token rule (an operator-led fragment like `&&lutGeneration==...`) still never
-// matches directive text (r5 sibling sweep of pass 8 A1).
+// matches directive text (r5 sibling sweep of pass 8 A1), and is refused when a directive sits in its guarded block (r6).
 bool hasCode(const std::string & text, const char * needle)
+{
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+    {
+        if (!onDirectiveLine(text, at)) return !directiveInGuardedBlock(text, at, needle);
+    }
+    return false;
+}
+
+// The r5 reading without the r6 block rule, for a SOURCE view only (literal text kept, so braces cannot be counted).
+bool hasCodeOutsideDirectives(const std::string & text, const char * needle)
 {
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
     {
@@ -1150,13 +1381,16 @@ bool hasCode(const std::string & text, const char * needle)
     return false;
 }
 
-// A member count reads code matches only, so a directive copy cannot stand in for a removed member.
+// A member count reads code matches only, so a directive copy cannot stand in for a removed member. A match with a
+// directive in its guarded block makes the count size_t(-1), which no expected count equals (r6).
 size_t countCode(const std::string & text, const char * needle)
 {
     size_t n = 0;
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
     {
-        if (!onDirectiveLine(text, at)) ++n;
+        if (onDirectiveLine(text, at)) continue;
+        if (directiveInGuardedBlock(text, at, needle)) return size_t(-1);
+        ++n;
     }
     return n;
 }
@@ -1177,7 +1411,8 @@ bool hasToken(const std::string & text, const char * needle)
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
     {
         if (onDirectiveLine(text, at)) continue;
-        if (at == 0) return true;
+        // r6: a token match with a directive in its guarded block refuses the whole pin (fail closed)
+        if (at == 0) return !directiveInGuardedBlock(text, at, needle);
         const char prev = text[at - 1];
         if (isIdentChar(prev)) continue;
         if (prev == ' ')
@@ -1185,7 +1420,7 @@ bool hasToken(const std::string & text, const char * needle)
             size_t begin = at - 1;
             while (begin > 0 && isIdentChar(text[begin - 1])) --begin;
             const std::string word = text.substr(begin, at - 1 - begin);
-            if (word == "else" || word == "do" || word == "return") return true;
+            if (word == "else" || word == "do" || word == "return") return !directiveInGuardedBlock(text, at, needle);
             continue;
         }
         if (prev == '.') continue;
@@ -1197,9 +1432,40 @@ bool hasToken(const std::string & text, const char * needle)
         if (prev == '"' || prev == '\'') continue;
         if (prev == '>' && at >= 2 && text[at - 2] == '-') continue;
         if (prev == ':' && at >= 2 && text[at - 2] == ':') continue;
-        return true;
+        return !directiveInGuardedBlock(text, at, needle);
     }
     return false;
+}
+
+std::string repoTextOf(const char * relativePath)
+{
+    QFile file(repo_file_path(QString::fromLatin1(relativePath)));
+    if (!file.open(QIODevice::ReadOnly)) return std::string();
+    const QByteArray bytes = file.readAll();
+    return std::string(bytes.constData(), size_t(bytes.size()));
+}
+
+// r6: the whole guard for one positive pin on a file's RAW text: no define/undef of a pin identifier anywhere in it,
+// then the pin on the code view (which also refuses a directive in the guarded block).
+bool tokenPinHoldsOnRaw(const std::string & raw, const char * needle)
+{
+    if (rawTextDefinesAPinIdentifier(raw, needle)) return false;
+    const std::string code = squeezeText(raw, true);
+    return !code.empty() && hasToken(code, needle);
+}
+
+bool codePinHoldsOnRaw(const std::string & raw, const char * needle)
+{
+    if (rawTextDefinesAPinIdentifier(raw, needle)) return false;
+    const std::string code = squeezeText(raw, true);
+    return !code.empty() && hasCode(code, needle);
+}
+
+size_t codePinCountOnRaw(const std::string & raw, const char * needle)
+{
+    if (rawTextDefinesAPinIdentifier(raw, needle)) return size_t(-1);
+    const std::string code = squeezeText(raw, true);
+    return code.empty() ? size_t(-1) : countCode(code, needle);
 }
 
 } // namespace
@@ -1692,6 +1958,11 @@ TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneratio
     ASSERT_TRUE(hasCode(header, "&&lutGeneration==other.lutGeneration"));
     // one member in the snapshot cache key, one in the texture state the presenter reads (code matches only, r5)
     ASSERT_EQ(size_t(2), countCode(header, "uint64_t lutGeneration=0;"));
+    // r6 (pass 10 A2): the same pins on the raw text, where a define/undef of a pin identifier anywhere refuses them
+    const std::string headerRaw = repoTextOf("platform/qt/RenderFrameThread.h");
+    ASSERT_TRUE(tokenPinHoldsOnRaw(headerRaw, "struct LutSnapshotKey{"));
+    ASSERT_TRUE(codePinHoldsOnRaw(headerRaw, "&&lutGeneration==other.lutGeneration"));
+    ASSERT_EQ(size_t(2), codePinCountOnRaw(headerRaw, "uint64_t lutGeneration=0;"));
 }
 
 TEST(DualIsoGpuConfigureCache, TheSnapshotBuilderAndThePresenterCopyTheLutGenerationFromTheSourceState)
@@ -1712,6 +1983,18 @@ TEST(DualIsoGpuConfigureCache, TheSnapshotBuilderAndThePresenterCopyTheLutGenera
     const std::string mainWindowHeader = squeezedCode("platform/qt/MainWindow.h");
     ASSERT_TRUE(!mainWindowHeader.empty());
     ASSERT_TRUE(!definesAPinIdentifier(mainWindowHeader, "destination->lut_generation=source.lutGeneration;"));
+    // r6 (pass 10 A1): the raw-text scan on every file the pins read, so a lexer desync cannot hide a redirect
+    const std::string sourceRaw = repoTextOf("platform/qt/RenderFrameThread.cpp");
+    const std::string headerRaw = repoTextOf("platform/qt/RenderFrameThread.h");
+    const std::string mainWindowRaw = repoTextOf("platform/qt/MainWindow.cpp");
+    const std::string mainWindowHeaderRaw = repoTextOf("platform/qt/MainWindow.h");
+    ASSERT_TRUE(tokenPinHoldsOnRaw(sourceRaw, "key.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(tokenPinHoldsOnRaw(sourceRaw, "destination.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(tokenPinHoldsOnRaw(mainWindowRaw, "destination->lut_generation=source.lutGeneration;"));
+    ASSERT_TRUE(!rawTextDefinesAPinIdentifier(headerRaw, "key.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(!rawTextDefinesAPinIdentifier(headerRaw, "destination.lutGeneration=source.lut_generation;"));
+    ASSERT_TRUE(!rawTextDefinesAPinIdentifier(headerRaw, "destination->lut_generation=source.lutGeneration;"));
+    ASSERT_TRUE(!rawTextDefinesAPinIdentifier(mainWindowHeaderRaw, "destination->lut_generation=source.lutGeneration;"));
 }
 
 // adversary r13 A1: the snapshot cache key must NOT hold the ISO pattern. The snapshot is a memcpy of the source LUT
@@ -1730,6 +2013,11 @@ TEST(DualIsoGpuConfigureCache, ThePatternIsNotPartOfTheSnapshotCacheKeyButStaysO
     ASSERT_TRUE(!has(source, "key.isBright[i]=source.is_bright[i];"));
     // the per-frame pattern still reaches the texture state on every call, hit or miss
     ASSERT_TRUE(hasToken(source, "destination.isBright[i]=source.is_bright[i];"));
+    // r6: the positive pin and the member count on the raw text too
+    ASSERT_TRUE(tokenPinHoldsOnRaw(repoTextOf("platform/qt/RenderFrameThread.cpp"),
+                                   "destination.isBright[i]=source.is_bright[i];"));
+    ASSERT_EQ(size_t(1), codePinCountOnRaw(repoTextOf("platform/qt/RenderFrameThread.h"),
+                                           "std::array<int,4>isBright{{0,0,0,0}};"));
 }
 
 // ---- the count on a configure event belongs to its own call (adversary r13 A1, second pass) -------------------------
@@ -1986,9 +2274,58 @@ bool dllHarnessPinsHold(const std::string & text)
     if (!ok) std::printf("[dualiso-configure-cache] dll harness pin missing: #include\"dll_test_alloc.h\"\n");
     for (const Pin & p : pins)
     {
-        if (hasCode(code, p.codeNeedle) && hasCode(src, p.srcNeedle)) continue;
+        // the block rule reads the code view only: in the source view a brace inside a literal would misplace blocks
+        if (!rawTextDefinesAPinIdentifier(text, p.codeNeedle) && hasCode(code, p.codeNeedle)
+            && hasCodeOutsideDirectives(src, p.srcNeedle))
+            continue;
         std::printf("[dualiso-configure-cache] dll harness pin missing: %s\n", p.srcNeedle);
         ok = false;
+    }
+    // r6 (r5 adversary pass 10 A3): presence is not order. In the code view, each allocation's first use (any whole-token
+    // mention of its name after its own statement) must be the rejection check itself, so `alt[0]=0;` between the
+    // allocation and the check is RED, and so is a check placed before the allocations.
+    const char * const checkNeedle = pins[3].codeNeedle;
+    size_t checkAt = std::string::npos;
+    for (size_t at = code.find(checkNeedle); at != std::string::npos; at = code.find(checkNeedle, at + 1))
+    {
+        if (!onDirectiveLine(code, at))
+        {
+            checkAt = at;
+            break;
+        }
+    }
+    const char * const names[] = { "alt", "alt_ref", "back" };
+    for (size_t a = 0; a < 3; ++a)
+    {
+        size_t allocAt = std::string::npos;
+        for (size_t at = code.find(pins[a].codeNeedle); at != std::string::npos; at = code.find(pins[a].codeNeedle, at + 1))
+        {
+            if (!onDirectiveLine(code, at))
+            {
+                allocAt = at;
+                break;
+            }
+        }
+        if (allocAt == std::string::npos || checkAt == std::string::npos) continue;   // already reported missing
+        const size_t allocEnd = allocAt + std::strlen(pins[a].codeNeedle);
+        const std::string name(names[a]);
+        size_t firstUse = std::string::npos;
+        for (size_t at = code.find(name, allocEnd); at != std::string::npos; at = code.find(name, at + 1))
+        {
+            const bool startsToken = at == 0 || !isIdentChar(code[at - 1]);
+            const bool endsToken = at + name.size() >= code.size() || !isIdentChar(code[at + name.size()]);
+            if (startsToken && endsToken)
+            {
+                firstUse = at;
+                break;
+            }
+        }
+        if (checkAt < allocEnd || firstUse < checkAt)
+        {
+            std::printf("[dualiso-configure-cache] dll harness pin refused: %s is used before its rejection check\n",
+                        names[a]);
+            ok = false;
+        }
     }
     return ok;
 }
@@ -2036,6 +2373,148 @@ TEST(DualIsoGpuConfigureCache, TheDllHarnessChecksEveryBufferAllocationBeforeUsi
                                       "    uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
                                       "    uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n"
                                     + check + tail));
+}
+
+// ---- r6 RED rows (r5 adversary pass 10 A1, A2, A3; sol r5 blockers; fable r5 V1, V2) ----------------------------
+// Each row is the guard path a product test runs, on the verbatim repro. On d2ff2643 the N rows FAIL; on r6 all PASS.
+TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
+{
+    struct Row
+    {
+        const char * id;
+        bool expected;
+        bool actual;
+    };
+    std::vector<Row> rows;
+    const std::string cpp = repoTextOf("platform/qt/RenderFrameThread.cpp");
+    const std::string hdr = repoTextOf("platform/qt/RenderFrameThread.h");
+    ASSERT_TRUE(!cpp.empty());
+    ASSERT_TRUE(!hdr.empty());
+    const std::string line818 = "key.lutGeneration = source.lut_generation;";
+    const size_t at818 = cpp.find(line818);
+    ASSERT_TRUE(at818 != std::string::npos);
+    const auto replaced818 = [&](const std::string & with) {
+        return cpp.substr(0, at818) + with + cpp.substr(at818 + line818.size());
+    };
+    const char * const pin818 = "key.lutGeneration=source.lut_generation;";
+
+    // A1 verbatim: the header-name's /* hid `#define key (decoy)`, so the compiler assigned decoy
+    const std::string a1 = replaced818("auto decoy=key;\n#if __has_include(<x/*y>)\n#endif\n#define key (decoy)\n// */\n"
+                                       "key.lutGeneration=source.lut_generation;\n#undef key");
+    rows.push_back({ "N1 A1 verbatim, guard path", false, tokenPinHoldsOnRaw(a1, pin818) });
+    rows.push_back({ "N2 A1 verbatim, code view alone", false, hasToken(squeezeText(a1, true), pin818) });
+    // fable r5 V1: a quote in the header-name swallowed the /* that comments the wiring line out
+    const std::string v1 = replaced818("\n#if __has_include(<a\"b>) /*\nkey.lutGeneration = source.lut_generation;\n*/\n"
+                                       "#endif\n");
+    rows.push_back({ "N3 V1 quote in header-name, guard path", false, tokenPinHoldsOnRaw(v1, pin818) });
+    // fable r5 V2: the header-name's /* erased a live forbidden line, so the negative pin read clean
+    const std::string v2 = cpp + "\nvoid r6v2()\n{\n#if __has_include(<x/*y>)\n#endif\n"
+                                 "    key.isBright[i] = source.is_bright[i]; // */\n}\n";
+    rows.push_back({ "N4 V2 forbidden line stays visible", true,
+                     has(squeezeText(v2, true), "key.isBright[i]=source.is_bright[i];") });
+
+    // A2 verbatim: `#define other (*this)` right before operator=='s return, `#undef other` after it
+    const std::string ret = "return raw2ev == other.raw2ev";
+    const std::string last = "&& lutGeneration == other.lutGeneration;";
+    const size_t r = hdr.find(ret);
+    ASSERT_TRUE(r != std::string::npos);
+    const size_t l = hdr.find(last, r);
+    ASSERT_TRUE(l != std::string::npos);
+    const std::string a2 = hdr.substr(0, r) + "\n#define other (*this)\n" + hdr.substr(r, l + last.size() - r)
+        + "\n#undef other\n" + hdr.substr(l + last.size());
+    rows.push_back({ "N5 A2 verbatim, guard path", false,
+                     codePinHoldsOnRaw(a2, "&&lutGeneration==other.lutGeneration") });
+    rows.push_back({ "N6 A2 verbatim, code view alone", false,
+                     hasCode(squeezeText(a2, true), "&&lutGeneration==other.lutGeneration") });
+    // A2 sibling: a directive copy in the struct body redirects the member count
+    const size_t member = hdr.find("uint64_t lutGeneration = 0;");
+    ASSERT_TRUE(member != std::string::npos);
+    const std::string a2count = hdr.substr(0, member) + "\n#if 1\n#endif\n" + hdr.substr(member);
+    rows.push_back({ "N7 A2 sibling, countCode with a directive in the block", false,
+                     codePinCountOnRaw(a2count, "uint64_t lutGeneration=0;") == size_t(2) });
+
+    // A3 verbatim: a use of alt between the allocations and the check
+    const std::string head = "#include \"dll_test_alloc.h\"\n";
+    const std::string allocs = "int f(size_t n) {\n"
+                               "    uint16_t *alt = dll_test_alloc_u16_zeroed(n, \"alt\", malloc);\n"
+                               "    uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
+                               "    uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n";
+    const std::string check = "    if (!alt || !alt_ref || !back) { free(alt); free(alt_ref); free(back); return 4; }\n";
+    const std::string tail = "    return 0;\n}\n";
+    rows.push_back({ "N8 A3 verbatim alt[0]=0 before the check", false,
+                     dllHarnessPinsHold(head + allocs + "    alt[0] = 0;\n" + check + tail) });
+    rows.push_back({ "N9 A3 sibling memset(back) before the check", false,
+                     dllHarnessPinsHold(head + allocs + "    memset(back, 0, n);\n" + check + tail) });
+    rows.push_back({ "N10 A3 sibling check before the allocations", false,
+                     dllHarnessPinsHold(head + "int f(size_t n) {\n    uint16_t *alt = 0, *alt_ref = 0, *back = 0;\n"
+                                        + check + allocs.substr(allocs.find('\n') + 1) + tail) });
+    rows.push_back({ "N11 A3 sibling #define alt in the harness", false,
+                     dllHarnessPinsHold(head + "#define alt alt_ref\n" + allocs + check + tail) });
+
+    // GREEN controls: the real product files, the in-order harness, and a header-name holding /* at file scope
+    rows.push_back({ "G1 RenderFrameThread.cpp guard path", true, tokenPinHoldsOnRaw(cpp, pin818) });
+    rows.push_back({ "G2 RenderFrameThread.h guard path", true,
+                     codePinHoldsOnRaw(hdr, "&&lutGeneration==other.lutGeneration") });
+    rows.push_back({ "G3 in-order harness", true, dllHarnessPinsHold(head + allocs + check + tail) });
+    rows.push_back({ "G4 #include <a/*b> then the pin in a function", true,
+                     tokenPinHoldsOnRaw("#include <a/*b>\nvoid f()\n{\n    key.lutGeneration = source.lut_generation;\n}\n",
+                                        pin818) });
+
+    size_t failed = 0;
+    for (const Row & row : rows)
+    {
+        const bool pass = row.actual == row.expected;
+        failed += pass ? 0 : 1;
+        std::printf("[red-row] r6 %s expected=%d actual=%d %s\n", row.id, int(row.expected), int(row.actual),
+                    pass ? "PASS" : "FAIL");
+    }
+    std::printf("[red-row] r6 failed=%llu of %llu\n", static_cast<unsigned long long>(failed),
+                static_cast<unsigned long long>(rows.size()));
+    ASSERT_EQ(size_t(0), failed);
+}
+
+// r6 property (FIX-ROUND-CLASS-SWEEP-1 item 4): generated header-names holding every comment and quote opener, after
+// every include spelling, at file scope. Oracle: the header-name is one opaque token, so the pin in the function after
+// it holds exactly when no `#define key` line follows the header-name.
+TEST(DualIsoGpuConfigureCache, AHeaderNameIsOneOpaqueTokenInGeneratedInputs)
+{
+    const char * const leads[] = { "#include ", "# include ", "%:include ", "#  include_next ", "#if __has_include(",
+                                   "#if __has_include (", "#if __has_include( ", "%:if __has_include_next(" };
+    const char * const payloads[] = { "x/*y", "a//b", "a'b", "x*/y", "p/*q*/r", "a/b", "c", "/*" };
+    size_t cases = 0;
+    size_t mismatches = 0;
+    for (const char * lead : leads)
+    {
+        const bool isIf = std::strstr(lead, "if") != nullptr;
+        for (const char * payload : payloads)
+        {
+            for (int quoted = 0; quoted < 2; ++quoted)
+            {
+                for (int withDefine = 0; withDefine < 2; ++withDefine)
+                {
+                    std::string input = std::string(lead) + (quoted ? "\"" : "<") + payload + (quoted ? "\"" : ">");
+                    if (isIf) input += ")\n#endif";
+                    input += "\n";
+                    if (withDefine) input += "#define key (decoy)\n";
+                    input += "// */\nvoid f()\n{\n    key.lutGeneration = source.lut_generation;\n}\n";
+                    const bool expected = withDefine == 0;
+                    const bool actual = hasToken(squeezeText(input, true), "key.lutGeneration=source.lut_generation;");
+                    ++cases;
+                    if (actual != expected)
+                    {
+                        ++mismatches;
+                        std::printf("[dualiso-configure-cache] header-name mismatch: lead=\"%s\" payload=%s quoted=%d "
+                                    "define=%d expected=%d actual=%d\n",
+                                    lead, payload, quoted, withDefine, int(expected), int(actual));
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[dualiso-configure-cache] header-name property: cases=%llu mismatches=%llu\n",
+                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
+    ASSERT_EQ(size_t(0), mismatches);
+    ASSERT_EQ(size_t(8 * 8 * 2 * 2), cases);
 }
 
 // ---- r22 (sol r21 #1): the warm-output reuse gate after a native configure whose count is not yet published -------
