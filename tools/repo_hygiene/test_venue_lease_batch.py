@@ -7330,6 +7330,40 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             code = "\n".join(line for line in text[start:text.index("\n}\n", start)].splitlines() if not line.strip().startswith("#"))   # (a comment that names an operator is not one)
             self.assertNotRegex(code, r"\s-(?:[ic]?eq|[ic]?ne|match|notmatch)\s", f"{fn}: a culture-dependent or case-folding comparison")
 
+    def test_legspec_committed_r20_fix2_a1_a_spec_read_handed_a_stale_bound_starts_nothing_past_the_deadline(self) -> None:
+        """r20 fix 2 (adversary r20 pass 33 A1, introduced): Read-SpecBytesWithin was handed a RELATIVE bound its caller computed earlier (Get-SpecReadBoundSec), so a parent descheduled between that and the read
+        started the read with the stale allowance after -DeadlineUtc and waited it out. It reads the absolute end ($script:deadline less 2 s) and the C# side re-reads the clock right before Task.Run."""
+        spec = Path(tempfile.mkdtemp(prefix="r20-f2-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                # the input: a 30 s bound sampled while room was left, and a deadline that passed before the read (the descheduled parent); then the control, a deadline far away
+                "$deadline = [DateTime]::UtcNow.AddSeconds(-1); $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '" + psq(spec) + "' 30 1500; \"past|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\"\n"
+                "$deadline = [DateTime]::UtcNow.AddSeconds(600); $r = Read-SpecBytesWithin '" + psq(spec) + "' 30; \"far|$($r.state)\"\n"
+                "$deadline = [DateTime]::UtcNow.AddSeconds(3.5); $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '" + psq(spec) + "' 30 10000; \"near|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\"\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = {line.split("|")[0]: line.split("|")[1:] for line in r.stdout.splitlines() if "|" in line}
+        self.assertEqual(set(got), {"past", "far", "near"}, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertEqual(got["past"][0], "TIMEOUT", "a read was started after -DeadlineUtc on a bound sampled before it")
+        self.assertLess(int(got["past"][1]), 1000, "the stale bound was waited out")
+        self.assertEqual(got["far"][0], "OK")
+        self.assertEqual(got["near"][0], "TIMEOUT")
+        self.assertLess(int(got["near"][1]), 3500, "the wait ended at the absolute end less the 2 s reserve, not at the 30 s bound")
+
+    def test_legspec_committed_r20_fix2_a2_the_root_state_is_read_again_after_the_census_and_before_the_kill(self) -> None:
+        """r20 fix 2 (adversary r20 pass 33 A2, introduced): Invoke-VenueBoundedProcess read "the root had exited before the kill" once, before the cleanup census that can block for seconds, so a root that exited
+        during the census was killed as an exited root and still reported killScope 'tree', confirmed. It is read again as the last statement before the kill."""
+        text = MODULE.read_text(encoding="utf-8")
+        start = text.index("function Invoke-VenueBoundedProcess")
+        code = text[start:text.index("\nfunction ", start + 10)]
+        census = code.index("$tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id")
+        reread = code.index("$rootExitedBeforeKill = $rootExitedBeforeKill -or [bool]$p.HasExited")
+        kill = code.index("try { $p.Kill($true) }")
+        self.assertLess(census, reread)
+        self.assertLess(reread, kill)
+        self.assertNotRegex(code[reread:kill].split("\n", 1)[1], r"(?m)^\s*[^#\s].*Get-AttrCuda", "no census runs between the second reading and the kill")
+
     def test_legspec_committed_r20_the_string_fold_agrees_with_an_exact_oracle(self) -> None:
         """r20 (FIX-ROUND-CLASS-SWEEP-1 item 4): Join-ScriptPathSegments, the string fold of . and .. that replaced the provider resolver, checked against ntpath.normpath on generated full paths."""
         import ntpath

@@ -1830,12 +1830,19 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # r19 (sol r18 B2): a leg spec's bytes read on a pool thread and given up on after $BoundSec, so a share that stopped answering cannot hold the caller past -DeadlineUtc (a
     # synchronous ReadAllBytes could, before any remaining-room check ran). state OK (bytes), FAILED (error: the read threw) or TIMEOUT (no answer in the bound, or no bound left).
     # $DelayMs is the offline -ExportBudgetSpecReadDelaySec seam (0 in production).
-    if (-not ('VenueLeaseBatchBoundedRead' -as [type])) {
+    # r20 fix 2 (adversary r20 pass 33 A1, introduced; every caller is a sibling: :1676, :1759, :1874, :1918, the committed-spec preflight, the shape check, the plan read): $BoundSec is RELATIVE and was
+    # computed when the caller evaluated its argument, so a parent descheduled between that and the read started it with the stale allowance, after -DeadlineUtc. The read is also handed the ABSOLUTE end
+    # (-DeadlineUtc less the 2 s refusal reserve, from $script:deadline: no Get-Variable a caller's defaults can blank) and the C# side re-reads the clock right before Task.Run: past that end no read starts
+    # (TIMEOUT), and the wait is the lesser of the bound and what is left of the end. A guard worker has no $script:deadline (end 0): its own budget bounds it, as before.
+    $endUtcTicks = [long]0
+    if ($script:deadline -is [datetime]) { $endUtcTicks = $script:deadline.AddSeconds(-2.0).Ticks }
+    if (-not ('VenueLeaseBatchBoundedReadAbs' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
-public static class VenueLeaseBatchBoundedRead {
-    public static int ReadWithin(string path, int delayMs, int timeoutMs, out byte[] bytes, out string error) {
+public static class VenueLeaseBatchBoundedReadAbs {
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long endUtcTicks, out byte[] bytes, out string error) {
         bytes = null; error = null;
+        if (endUtcTicks > 0) { long leftMs = (endUtcTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; if (leftMs < timeoutMs) { timeoutMs = (int)Math.Max(0L, leftMs); } }
         if (timeoutMs <= 0) { return 2; }
         System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } return System.IO.File.ReadAllBytes(path); });
         try { if (!t.Wait(timeoutMs)) { return 2; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
@@ -1848,7 +1855,7 @@ public static class VenueLeaseBatchBoundedRead {
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($full, $DelayMs, $ms, [ref]$b, [ref]$e)
+    $rc = [VenueLeaseBatchBoundedReadAbs]::ReadWithin($full, $DelayMs, $ms, $endUtcTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
