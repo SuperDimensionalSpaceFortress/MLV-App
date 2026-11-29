@@ -1947,9 +1947,14 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     if ($null -ne $ThermalState) {
         $el = Get-ThermalElapsedSec $ThermalState -Ceiling
         $wait = [int][Math]::Max(0, [Math]::Min($wait, $ThermalWaitCapSec - $el))
+        # adversary-ad551b0e.json A1: nor past -DeadlineUtc. The poll / busy sleeps are cut to the WHOLE seconds left before it, so a re-probe can start with under a second left (a 0 s sleep)
+        # and its guards, its queue wait and its job then run past the deadline with the lease held. The wait is cut to the whole seconds left, read now, and less than one whole second
+        # left admits no re-probe at all (the same typed skip the cap makes; the loop top then ends the batch DEADLINE).
+        $dlLeftSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+        $wait = [int][Math]::Max(0L, [Math]::Min([long]$wait, $dlLeftSec))
     }
     $qArgs[$qArgs.IndexOf('-MaxWaitSec') + 1] = [string]$wait
-    if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow) {
+    if ($null -ne $ThermalState -and ($dlLeftSec -lt 1 -or -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow)) {
         return [pscustomobject]@{ expiredBeforeDispatch = $true }
     }
     # r5 pass 1 A2: the probe's output is CAPTURED, not redirected to the file: a `*>` file redirect opens (creates) the file after the admission above, and that open can stall on a share (a

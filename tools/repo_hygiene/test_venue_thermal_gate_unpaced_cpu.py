@@ -443,6 +443,21 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         [b] = self.batches()
         self.assertEqual(b["endReason"], "DEADLINE", b.get("endDetail"))
 
+    def test_adversary_ad551b0e_a1_a_thermal_reprobe_with_under_a_second_to_the_deadline_is_never_dispatched(self) -> None:
+        # adversary-ad551b0e.json A1: the poll sleep is cut to the WHOLE seconds left before -DeadlineUtc, so with 0.7 s left it was 0 and the loop dispatched a re-probe (its guards, queue wait
+        # and job then ran past the deadline with the lease held); Invoke-QuietProbe's admission knew the cap but not the deadline. The deadline is moved, once, to 0.7 s ahead at the
+        # THERMAL_WAIT append: no probe may follow it (the typed skip is made on the reading already taken), and the batch ends before any further QUIET line.
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner('L "THERMAL_WAIT leg=', "if (-not $dlOnce) { $dlOnce = $true; $deadline = [DateTime]::UtcNow.AddMilliseconds(700) }; " + 'L "THERMAL_WAIT leg=')
+        self.run_batch([self.unpaced], "-ThermalWaitCapSec", "120", "-ThermalPollSec", "30", "-ThermalRequeueMax", "0", FAKE_HEAT="0", FAKE_MEAN="75.4")
+        lines = self.log().splitlines()
+        at = [n for n, l in enumerate(lines) if " THERMAL_WAIT leg=" in l]
+        self.assertTrue(at, "the wait was entered (else this test proves nothing)")
+        after = [l for l in lines[at[0] + 1:] if " QUIET leg=" in l]
+        self.assertEqual(after, [], "a re-probe was dispatched with under a second left before -DeadlineUtc")
+        [b] = self.batches()
+        self.assertEqual([row["status"] for row in b["legs"]], ["THERMAL_HOT_SKIPPED"], b["legs"])
+
     def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
         # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log
         # kept the wait read BEFORE the stall. The elapsed wait is stored before any of those checks, so every branch below it carries it.
