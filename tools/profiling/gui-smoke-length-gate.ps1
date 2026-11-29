@@ -1118,9 +1118,13 @@ function Get-GuiSmokeLoopVerdict {
         # not turn a 2^54 count into a double before it is compared.
         $advancedExactSource = $overrunAdvanced
         $requiredExactSource = $overrunRequired
-        $exactWhole = { param($v)    # the least whole number >= v, as a BigInteger; a double is held to +-2^63 so it never converts an infinity
+        # The least whole number >= v, as a BigInteger (a finite double of any size converts exactly). An infinite double (only a difference
+        # or a product can overflow; the reads above are finite) is +-2^1025, past every finite double, so it never throws a conversion.
+        $exactWhole = { param($v)
             if ($v -is [decimal]) { [Numerics.BigInteger][Math]::Ceiling($v) }
-            else { [Numerics.BigInteger][Math]::Ceiling([Math]::Max([Math]::Min([double]$v, 9223372036854775808.0), -9223372036854775808.0)) } }
+            elseif ([double]::IsPositiveInfinity([double]$v)) { [Numerics.BigInteger]::Pow([Numerics.BigInteger]2, 1025) }
+            elseif ([double]::IsNegativeInfinity([double]$v)) { -[Numerics.BigInteger]::Pow([Numerics.BigInteger]2, 1025) }
+            else { [Numerics.BigInteger][Math]::Ceiling([double]$v) } }
         # One numeric type for all three: PowerShell turns a decimal-and-double operation into decimal, which overflows.
         if (@($overrunAdvanced, $overrunRequired, $overrunFps | Where-Object { $_ -is [double] }).Count -gt 0) {
             if ($null -ne $overrunAdvanced) { $overrunAdvanced = [double]$overrunAdvanced }
@@ -1134,13 +1138,15 @@ function Get-GuiSmokeLoopVerdict {
             # prints to 3 decimals). A requirement past that is not the window asked for, and an overrun measured against it would let a
             # Play of 2x the window read as clean (advanced = required = 1200 for a 25 s window at 24 fps).
             # r11 (adversary c99c0084 A3): compared as BigInteger, like the footage floor (a double compare reads a 2-frame excess at
-            # 18014398509482002 as equal). The window is capped at 2^63 so the conversion never sees an infinity; a decimal or a double
-            # converts exactly, and ceil(required) > window + 1 is the same test as required > window + 1 for a whole window.
-            $windowFrames = [Math]::Min([Math]::Ceiling($WindowSeconds * [double]$overrunFps), 9223372036854775808.0)
-            $windowFramesExact = [Numerics.BigInteger]$windowFrames
+            # 18014398509482002 as equal). A decimal or a double converts exactly, and ceil(required) > window + 1 is the same test as
+            # required > window + 1 for a whole window. The window is NOT capped (a cap at 2^63 would shrink a 9.6e18-frame window and call a
+            # 2^63 requirement past it, OVERRUN_CASES O14); a window that overflows a double to infinity holds every finite requirement.
+            $windowFrames = [Math]::Ceiling($WindowSeconds * [double]$overrunFps)
+            $windowFinite = -not [double]::IsInfinity($windowFrames) -and -not [double]::IsNaN($windowFrames)
+            $windowFramesExact = if ($windowFinite) { [Numerics.BigInteger]$windowFrames } else { $null }
             $requiredFramesExact = & $exactWhole $requiredExactSource
             $frameWhole = { param($v) $(if ($v -is [decimal]) { $v } else { [double]$v }).ToString('0', [Globalization.CultureInfo]::InvariantCulture) }
-            if ($requiredFramesExact -gt $windowFramesExact + 1) {
+            if ($windowFinite -and $requiredFramesExact -gt $windowFramesExact + 1) {
                 $failures += "PLAY_OVERRAN_WINDOW: required_source_frames=$(& $frameWhole $requiredExactSource) is past ceil(window=$WindowSeconds s x native_fps=$overrunFps)=$windowFramesExact; the receipt's requirement is not the window requested, so the Play ran past it."
             }
             # r11 (A3 sibling): the overrun is the exact difference of the exact reads (decimal when both are), and overrun > tolerance is

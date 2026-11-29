@@ -453,9 +453,24 @@ class OverrunBoundIsExactR11Tests(unittest.TestCase):
                                        source_advanced=18014398509482001, required_source_frames=18014398509482001)
         self.assertNotIn("PLAY_OVERRAN_WINDOW", failures)
 
+    def test_r11_a3_the_window_is_never_capped_below_its_size(self) -> None:
+        # 4e17 s x 24 fps = 9.6e18 frames. A 2^63 requirement is inside it (OVERRUN_CASES O14); 1e19 is past it, and neither side may be
+        # clamped to 2^63 to make them meet.
+        inside = self._loop_failures("400000000000000000", source_advanced=9223372036854775808, required_source_frames=9223372036854775808,
+                                     clip_seconds=1000000000000000000)
+        self.assertNotIn("is past ceil(window=", inside)
+        past = self._loop_failures("400000000000000000", source_advanced=10000000000000000000, required_source_frames=10000000000000000000,
+                                   clip_seconds=1000000000000000000)
+        self.assertIn("is past ceil(window=", past)
+
+    def test_r11_a3_a_window_that_overflows_a_double_holds_every_requirement_and_never_throws(self) -> None:
+        failures = self._loop_failures("25", native_fps=1e308, pace_fps=1e308, source_advanced=1e300, required_source_frames=1e300)
+        self.assertNotIn("is past ceil(window=", failures)
+
     def test_r11_a3_sibling_the_overrun_past_2_54_is_exact_with_a_fractional_fps(self) -> None:
-        # 59.94 fps is a double; it must not turn the 2^54 counts into doubles before their difference is taken (121 > 120 tolerance,
-        # which a double difference rounds to 120). The window is wide, so only the overrun itself decides.
+        # A guard, not a RED row: 59.94 fps reads as a decimal, so the counts stay decimal on c99c0084 too. It pins that the 2^54 counts are
+        # never differenced as doubles (121 > 120 tolerance, which a double difference rounds to 120). The window is wide, so only the
+        # overrun itself decides.
         over = self._loop_failures("1000000000000000", native_fps=59.94, pace_fps=59.94,
                                    source_advanced=18014398509482121, required_source_frames=18014398509482000)
         self.assertIn("the measured Play ran past its window", over)
