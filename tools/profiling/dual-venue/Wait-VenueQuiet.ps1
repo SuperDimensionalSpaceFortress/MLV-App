@@ -461,14 +461,21 @@ function Stop-AtHardCutoffBeforeVerdict {
 # like GateState they are not the function's output, because its GATE_READ_RETRY lines are written to the pipeline.
 # r11 (sol S1 on b73beafc): the retry delay was admitted BEFORE the GATE_READ_RETRY append, and an append that returned at the hard cutoff was still followed by the whole sleep and
 # more share reads (30 s past it). The cutoff is asked again AFTER the append and BEFORE the sleep: a sleep that would end past -HardCutoffUtc/-HardCutoffTs is not taken, nothing
-# more is read, and $script:GateReadCutoff tells Wait-QueueGate to refuse (GATE_CUTOFF phase=read-retry, exit 3). The append itself is a step already in flight: it finishes, and the
+# more is read, and $script:GateReadCutoff tells Wait-QueueGate to refuse (GATE_CUTOFF phase=gate-read, exit 3). The append itself is a step already in flight: it finishes, and the
 # refusal follows it (r11 S2: no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the refusal follows it with exit 3).
+# r11 pass 2 (adversary-6b6d0739.json A1): the same contract for the share reads themselves. No read STARTS after the hard cutoff (not the inbox read of an attempt, not the running
+# read after an inbox read that ended past it), and a reading left unreadable once the cutoff has passed is the cutoff's refusal (exit 3), not GATE_UNREADABLE (exit 4, which the
+# batch stops on as PROBE_GATE_UNREADABLE). A read already in flight finishes first.
 function Read-GateCounts([string]$Name) {
     $script:GateReadCutoff = $false
     for ($attempt = 1; $true; $attempt++) {
+        if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { $script:GateQueued = $null; $script:GateRunning = $null; $script:GateReadCutoff = $true; return }
         $script:GateQueued = Get-GateCount "$agentShare\inbox" '*.job.ps1' $true
+        if ($null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { $script:GateRunning = $null; $script:GateReadCutoff = $true; return }
         $script:GateRunning = Get-GateCount "$agentShare\running" '' $false $setAsideRecordPattern
-        if (($null -ne $script:GateQueued -and $null -ne $script:GateRunning) -or $attempt -ge $ReadAttempts) { return }
+        $readable = $null -ne $script:GateQueued -and $null -ne $script:GateRunning
+        if (-not $readable -and $null -ne $hardCutoff -and (Get-WaitNowUtc) -ge $hardCutoff) { $script:GateReadCutoff = $true; return }
+        if ($readable -or $attempt -ge $ReadAttempts) { return }
         $delay = $ReadBackoffSec * $attempt
         if ((Get-WaitNowUtc).AddSeconds($delay) -gt $deadline) { return }   # no time left for another try: report what is known
         Write-Gate "GATE_READ_RETRY $Name $Venue attempt=$($attempt + 1)/$ReadAttempts inboxReadable=$($null -ne $script:GateQueued) runningReadable=$($null -ne $script:GateRunning) $([DateTime]::UtcNow.ToString('HH:mm:ssZ'))"
@@ -483,9 +490,9 @@ function Read-GateCounts([string]$Name) {
 function Wait-QueueGate([string]$Name) {
     while ($true) {
         Read-GateCounts $Name
-        # r11 (sol S1): the read retry reached the hard cutoff: no sleep, no further read, no probe (the main loop exits 3 on any state but CLEAR / UNREADABLE)
+        # r11 (sol S1, then adversary-6b6d0739.json A1): the share reads reached the hard cutoff: no sleep, no further read, no probe (the main loop exits 3 on any state but CLEAR / UNREADABLE)
         if ($script:GateReadCutoff) {
-            Write-GateRefusal "GATE_CUTOFF $Name $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=read-retry: the caller's -HardCutoffUtc/-HardCutoffTs leaves no room for the share read retry's sleep, no probe submitted"
+            Write-GateRefusal "GATE_CUTOFF $Name $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=gate-read: the caller's -HardCutoffUtc/-HardCutoffTs passed during the queue gate's share reads (or leaves no room for a read retry's sleep), no probe submitted"
             $script:GateState = 'CUTOFF'; return
         }
         $q = $script:GateQueued; $r = $script:GateRunning

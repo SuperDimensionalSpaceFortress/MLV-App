@@ -821,7 +821,8 @@ exit $LASTEXITCODE
                 if refused:
                     self.assertEqual(written, [], f"a probe job was written past the hard cutoff: {text}")
                     self.assertEqual(sorted(q.name for q in (share / "inbox").iterdir()), [], text)
-                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write", text)
+                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff not even the queue gate's share read starts, so the refusal is the gate's (phase=gate-read)
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read", text)
                 else:
                     self.assertEqual(len(written), 1, f"the first measurement was refused with no hard cutoff in the past: {text}")
                     self.assertNotIn("GATE_CUTOFF", text)
@@ -851,7 +852,8 @@ exit $LASTEXITCODE
                 written = sorted(q.name for q in work.glob("venue-quiet-probe-*.job.ps1")) if work.exists() else []
                 if refused:
                     self.assertEqual(written, [], f"a probe job was written past the monotonic hard cutoff: {text}")
-                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write", text)
+                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff no share read starts either, so the queue gate refuses first (phase=gate-read)
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read", text)
                 else:
                     self.assertEqual(len(written), 1, f"the first measurement was refused with the monotonic hard cutoff still ahead: {text}")
                     self.assertNotIn("GATE_CUTOFF", text)
@@ -1030,11 +1032,69 @@ exit $LASTEXITCODE
                     continue
                 self.assertFalse([e for e in ev if e.startswith("SLEEP")], f"a retry sleep was taken after an append that left no room before the hard cutoff: {ev}")
                 self.assertEqual(sum(1 for e in ev if e.startswith("READ")), 2, f"the share was read again after the cutoff: {ev}")
-                self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=read-retry" in e for e in ev), ev)
+                self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=gate-read" in e for e in ev), ev)
                 self.assertLessEqual(got["end"], "00:01:00", f"the gate returned past the hard cutoff: {got}")
         # the main loop exits 3 on that state (any state but CLEAR / UNREADABLE), so the probe is never written
         src = QUIET.read_text(encoding="utf-8")
         self.assertIn("    if ($script:GateState -cne 'CLEAR') { exit 3 }", src)
+
+    def test_r11_adv_6b6d0739_a1_no_share_read_starts_after_the_hard_cutoff_and_an_unreadable_gate_past_it_is_exit_3(self) -> None:
+        # adversary-6b6d0739.json A1 (introduced by r11's narrowed contract): the inbox read began at 00:00:59Z and returned unreadable at 00:01:05Z, past a 00:01:00Z cutoff; the
+        # running read then STARTED after the cutoff, and the unreadable result routed to GATE_UNREADABLE (exit 4, the batch's PROBE_GATE_UNREADABLE) instead of the cutoff's exit 3.
+        # Run on the subject's own Read-GateCounts and Wait-QueueGate with a fake clock: no read starts at or after the cutoff, the state is CUTOFF (exit 3), never UNREADABLE.
+        # Cases: A1's input with -ReadAttempts 3 and 1; the running read ending past the cutoff unreadable; a cutoff already past at entry (no read at all); and a control.
+        cases = (
+            # name, ReadAttempts, inbox read end ($null = no stall), running read end, inbox value, running value, want state
+            ("a1-attempts-3", 3, "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)", "$null", "$null", "$null", "CUTOFF"),
+            ("a1-attempts-1", 1, "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)", "$null", "$null", "$null", "CUTOFF"),
+            ("running-read-ends-past-unreadable", 1, "$null", "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)", "0", "$null", "CUTOFF"),
+            ("control-unreadable-before-cutoff", 1, "$null", "$null", "$null", "$null", "UNREADABLE"),
+            ("control-clear-before-cutoff", 1, "$null", "$null", "0", "0", "CLEAR"),
+        )
+        for name, attempts, inbox_end, running_end, inbox_val, running_val, want in cases:
+            with self.subTest(case=name):
+                script = (
+                    "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-GateCounts' }, $true).Extent.Text))\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Wait-QueueGate' }, $true).Extent.Text))\n"
+                    "$script:clock = [DateTime]::new(2026, 11, 29, 0, 0, 59, [DateTimeKind]::Utc); $t0 = $script:clock.AddSeconds(-56)\n"
+                    "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $gateEnd = $hardCutoff\n"
+                    f"$inboxEnd = {inbox_end}; $runningEnd = {running_end}; $inboxVal = {inbox_val}; $runningVal = {running_val}\n"
+                    f"$Venue = 'bachelor'; $agentShare = '\\\\fake\\share'; $ReadAttempts = {attempts}; $ReadBackoffSec = 2; $GatePollSec = 1; $setAsideRecordPattern = 'x'; $script:GateWaited = $false\n"
+                    "$script:ev = [System.Collections.Generic.List[string]]::new()\n"
+                    "function Get-WaitNowUtc { $script:clock }\n"
+                    "function Get-GateCount { param($Dir, $Filter, $MustExist, $ExcludePattern) $inbox = $Dir -like '*\\inbox'; $script:ev.Add('READ ' + $(if ($inbox) { 'inbox' } else { 'running' }) + ' ' + $script:clock.ToString('HH:mm:ss'))\n"
+                    "    $end = $(if ($inbox) { $inboxEnd } else { $runningEnd }); if ($null -ne $end) { $script:clock = $end }; if ($inbox) { $inboxVal } else { $runningVal } }\n"
+                    "function Write-Gate([string]$Line) { $script:ev.Add('LOG ' + $Line.Split(' ')[0]) }\n"
+                    "function Write-GateRefusal([string]$Line) { $script:ev.Add('REFUSE ' + $Line) }\n"
+                    "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:ev.Add('SLEEP ' + $Seconds + ' at ' + $script:clock.ToString('HH:mm:ss')); $script:clock = $script:clock.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }\n"
+                    "Wait-QueueGate 'quiet-probe'\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $script:GateState; ev = @($script:ev) })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                ev = got["ev"]
+                self.assertEqual(got["state"], want, ev)
+                late = [e for e in ev if e.startswith("READ ") and e.split(" ")[2] >= "00:01:00"]
+                self.assertEqual(late, [], f"a share read started at or after the hard cutoff: {ev}")
+                self.assertFalse([e for e in ev if e.startswith("SLEEP")], ev)
+                if want == "CUTOFF":
+                    self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=gate-read" in e for e in ev), ev)
+                    self.assertFalse([e for e in ev if e.startswith("REFUSE GATE_UNREADABLE")], ev)
+        # the cutoff already past at entry: no read at all
+        script = (
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+            ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-GateCounts' }, $true).Extent.Text))\n"
+            "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $script:reads = 0; $ReadAttempts = 3; $ReadBackoffSec = 2\n"
+            "function Get-WaitNowUtc { $hardCutoff.AddSeconds(1) }\n"
+            "function Get-GateCount { $script:reads++; 0 }\n"
+            "Read-GateCounts 'quiet-probe'\n"
+            "\"reads=$($script:reads) cutoff=$($script:GateReadCutoff)\"\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "reads=0 cutoff=True", out.stdout)
 
     def test_r11_sol_s2_a_job_file_write_that_blocks_past_the_hard_cutoff_ends_exit_3_and_submits_nothing(self) -> None:
         # sol S2 on b73beafc, NARROWED by the hub: the hard-cutoff contract is "no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the
@@ -1446,11 +1506,14 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         # refusal line on stdout, submit nothing, and (with a hard cutoff) return within 6 s of it. Before r10 the held rows exited 1 and the stalled rows ended ~30 s past the cutoff.
         um_line = r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)"
         busy_line = r"(?m)^GATE_BUSY quiet-probe waitedSec=\d+"
+        # r11 pass 2 (adversary-6b6d0739.json A1): a busy gate polls up to the hard cutoff, and the share read after that poll no longer starts (no new step after the cutoff), so
+        # the busy row with a cutoff ends on the gate's own cutoff refusal; still exit 3, still on stdout whatever the log does. The stall seam matches that line now.
+        gate_read_line = r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read"
         cases = (
             # name, queue busy, hard cutoff seconds out (None: no cutoff, -MaxGateSec 3), seam env, the refusal line
             ("um-run-waits-log-held", False, 9, {"WVQ_LOCK_AFTER": r"^GATE quiet-probe "}, um_line),
             ("um-run-waits-append-stalls", False, 9, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, um_line),
-            ("gate-busy-append-stalls", True, 8, {"WVQ_STALL_PATTERN": r"^GATE_BUSY "}, busy_line),
+            ("gate-busy-append-stalls", True, 8, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, gate_read_line),
             ("gate-busy-log-held-no-cutoff", True, None, {"WVQ_LOCK_BEFORE": r"^GATE_BUSY "}, busy_line),
         )
         for name, busy, cutoff_sec, env, want_line in cases:
