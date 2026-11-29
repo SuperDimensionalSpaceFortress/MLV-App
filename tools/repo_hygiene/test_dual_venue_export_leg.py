@@ -3809,6 +3809,43 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                     # that verifies as the ORIGINAL receipt; the point here is that the reader itself raises no window problem
                     self.assertFalse(any("EXPORT_STAGE_WINDOW_MISMATCH" in x for x in got["reasons"]), got)
 
+    def test_r9_sol_r8_c1825be5_a1_an_ambiguous_other_run_span_is_invalid_at_write_and_in_the_receipt_rederivation(self) -> None:
+        """EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r9 (sol r8 OPEN c1825be5-A1) through the WRITER (Invoke-VenueLeg collection) and the receipt VALIDATOR (the replay at
+        Test-DvReceiptValid's Get-DvExportEvidence call): frame 0 of a 30-frame applied ProRes log carries raw_uint16 1 and 100 and an unmarked not_attempted run before
+        the render's marked run, whose own raw_uint16 is gone (its disk_read + decompress kept). Written, the receipt is INVALID typed DUALISO_OTHER_RUN_SPAN_AMBIGUOUS
+        (never PASS); a good receipt whose hashed stage log is rewritten to that log does not verify. Control: the render's own raw_uint16 kept writes PASS and verifies."""
+        spec = self.export_spec(EXPORT_LEGS[1], maxframes=30)
+        tag = "[mlv-stage-timing] frame=0 stage="
+        clean = piped_stage_log(30, outcome="applied")
+        disk0, raw0 = f"{tag}raw_uint16_disk_read ms=3.000\n", f"{tag}raw_uint16 ms=9.000\n"
+        self.assertEqual((clean.count(disk0), clean.count(raw0)), (1, 1))
+        span = (f"{tag}raw_uint16 ms=1.000\n{tag}raw_uint16 ms=100.000\n{tag}llrawproc ms=1.000\n{tag}llrawproc_dual_iso ms=0.000\n"
+                f"{tag}llrawproc_dual_iso_not_attempted ms=0.000\n")
+        control = clean.replace(disk0, span + disk0)
+        ambiguous = control.replace(raw0, "")
+        self.write_export_artifacts(30, fmt="prores", stage=control)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        self.assertEqual(self.validate(good, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        self.write_export_artifacts(30, fmt="prores", stage=ambiguous)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS", receipt["outcomeDetail"])
+        self.assertIsNone(receipt["metrics"]["dualIsoClassAgrees"], receipt["metrics"])
+        work = self.tmp / "ev-r9-span-ambiguous"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(Path(good["evidence"]["localEvidenceDir"]), work)
+        raw = ambiguous.encode("utf-8")
+        (work / "export" / "stage-timing.log").write_bytes(raw)
+        r = json.loads(json.dumps(good))
+        r["export"]["files"]["stage-timing.log"] = hashlib.sha256(raw).hexdigest()
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertTrue(any("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS" in x for x in got["reasons"]), got)
+
     def test_adversary_r1_a2_a_receipt_the_base_reader_wrote_still_rederives(self) -> None:
         """adversary r1 A2 (00a7cf09): a ProRes receipt written before EXPORT-RENDER-PIPE-TIMING-1 (old-format stage log, the base leg criteria) stores the BASE reader's metrics and
         stage table; the new reader added two metric fields, changed two reasons and the stage rows, so the unchanged evidence re-derived METRICS_NOT_FROM_EVIDENCE: INVALID. The
@@ -5353,8 +5390,119 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIn("DUALISO_NOT_APPLIED", failed["detail"])
         self.assertEqual((cache["outcome"], cache["problems"], cache["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), cache)
 
+    # ---- r9: sol r8 CHANGES_REQUESTED on f2626fc0, OPEN c1825be5-A1 (folds EXPORT-RENDER-DUALISO-OTHER-RUN-SPAN-AMBIGUOUS-1)
+    R9_TAG = "[mlv-stage-timing] frame=0 stage="
+    R9_RAW = ("raw_uint16", "raw_uint16_disk_read", "raw_uint16_decompress")
 
-ARTIFACTS_MODULE = ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
+    @classmethod
+    def r9_one_frame(cls, discarded: list, render_raw: list, head: str) -> dict:
+        """sol r8's one-frame shape: the `discarded` raw reads (stage, ms), an unmarked not_attempted run (llrawproc 1, dual-ISO 0, its marker), the `render_raw`
+        reads (stage, ms) the render keeps, the render's marked applied run, then its debayer (40), processing, total, write, drain and verify; criterion
+        dualIsoClassAgrees eq true."""
+        t = cls.R9_TAG
+        out = [f"{t}{s} ms={ms}" for s, ms in discarded]
+        out += [f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000"]
+        out += [f"{t}{s} ms={ms}" for s, ms in render_raw]
+        out += [f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000", f"{t}llrawproc_dual_iso_applied ms=0.000", f"{t}llrawproc_dual_iso_render ms=0.000",
+                f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000", f"{t}export_pipe_write ms=10.000",
+                f"{t}export_pipe_drain ms=100.000", f"{t}export_verify ms=200.000"]
+        return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(out) + "\n", batch=batch_log(1, elapsed=1.0, verified=1),
+                           criteria=[{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}])
+
+    def assert_span_ambiguous(self, g: dict, stage: str) -> None:
+        self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS" in p and f"{stage} record(s)" in p for p in g["problems"]), (stage, g["problems"]))
+
+    def test_r9_sol_r8_c1825be5_a1_an_other_run_span_with_more_than_one_raw_read_of_a_stage_is_ambiguous(self) -> None:
+        """sol r8 (OPEN c1825be5-A1): raw_uint16 1, raw_uint16 100, an unmarked not_attempted run, the render's disk_read 3 + decompress 5, then its marked applied run
+        read PASS (active=1, agrees=true, raw_uint16 samples 0): the unmarked run's span set both raw_uint16 records aside and the surviving leaves stood in for the
+        discarded total. Siblings: disk_read 1 / 100 or decompress 1 / 100 set aside beside the render's raw_uint16 9. A cache thread's decode notes ONE read of each
+        raw stage, so a span holding more than one, of a stage the render does not note itself, may hold the render's own read: EXPORT_RECORD_INVALID typed
+        DUALISO_OTHER_RUN_SPAN_AMBIGUOUS, class unread, never PASS. Controls: the same inputs with the render's own read of that stage PASS; a span with exactly one
+        raw read reads as before (PASS). Differential half: every raw stage x 0..3 records set aside x the render owning that stage or not, against the oracle
+        `ambiguous iff count > 1 and not owned`."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        rows = {"raw_uint16 1 / 100 set aside, leaves 3 + 5 kept (sol repro)":
+                ([("raw_uint16", "1.000"), ("raw_uint16", "100.000")], [("raw_uint16_disk_read", "3.000"), ("raw_uint16_decompress", "5.000")], "raw_uint16"),
+                "disk_read 1 / 100 set aside, raw_uint16 9 kept (sibling)":
+                ([("raw_uint16_disk_read", "1.000"), ("raw_uint16_disk_read", "100.000")], [("raw_uint16", "9.000")], "raw_uint16_disk_read"),
+                "decompress 1 / 100 set aside, raw_uint16 9 kept (sibling)":
+                ([("raw_uint16_decompress", "1.000"), ("raw_uint16_decompress", "100.000")], [("raw_uint16", "9.000")], "raw_uint16_decompress")}
+        controls = {"raw_uint16 1 / 100 set aside, the render's own raw_uint16 9 kept": ([("raw_uint16", "1.000"), ("raw_uint16", "100.000")],
+                                                                                         [("raw_uint16_disk_read", "3.000"), ("raw_uint16_decompress", "5.000"), ("raw_uint16", "9.000")]),
+                    "disk_read 1 / 100 set aside, the render's own disk_read 3 kept": ([("raw_uint16_disk_read", "1.000"), ("raw_uint16_disk_read", "100.000")],
+                                                                                       [("raw_uint16_disk_read", "3.000"), ("raw_uint16", "9.000")]),
+                    "decompress 1 / 100 set aside, the render's own decompress 5 kept": ([("raw_uint16_decompress", "1.000"), ("raw_uint16_decompress", "100.000")],
+                                                                                         [("raw_uint16_decompress", "5.000"), ("raw_uint16", "9.000")]),
+                    "one raw_uint16 set aside, leaves kept (a cache thread's one read)": ([("raw_uint16", "1.000")], [("raw_uint16_disk_read", "3.000"), ("raw_uint16_decompress", "5.000")]),
+                    "one disk_read set aside, raw_uint16 kept": ([("raw_uint16_disk_read", "100.000")], [("raw_uint16", "9.000")])}
+        grid = []
+        for s in self.R9_RAW:
+            for k in range(4):
+                for owned in (False, True):
+                    base = {"raw_uint16_disk_read": "3.000", "raw_uint16_decompress": "5.000", "raw_uint16": "9.000"}
+                    if not owned:
+                        del base[s]
+                    grid.append((s, k, owned, [(s, f"{1 + 50 * j}.000") for j in range(k)], list(base.items())))
+        cases = ([self.r9_one_frame(d, r, head) for d, r, _ in rows.values()] + [self.r9_one_frame(d, r, head) for d, r in controls.values()]
+                 + [self.r9_one_frame(d, r, head) for _, _, _, d, r in grid])
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, (name, (_, _, stage)) in zip(got, rows.items()):
+            with self.subTest(row=name):
+                self.assert_span_ambiguous(g, stage)
+        for g, name in zip(got[len(rows):], controls):
+            with self.subTest(control=name):
+                self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"], g["metrics"]["dualIsoClassAgrees"]), ("PASS", [], 1, True), g)
+        for g, (s, k, owned, _, _) in zip(got[len(rows) + len(controls):], grid):
+            with self.subTest(stage=s, set_aside=k, owned=owned):
+                if k > 1 and not owned:   # (the oracle)
+                    self.assert_span_ambiguous(g, s)
+                else:
+                    self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), g)
+        self.assertEqual(sum(1 for s, k, owned, _, _ in grid if k > 1 and not owned), 6)
+
+    def test_r9_sweep_siblings_set_aside_reads_split_over_runs_or_before_the_render_decode_are_ambiguous_too(self) -> None:
+        """r9 SIBLING_SWEEP (the class: a set-aside that lets a surviving stage satisfy the raw-read presence check). (1) sol's two raw_uint16 reads split over two
+        unmarked not_attempted runs, one each, beside the render's leaves only, read PASS with the applied class: the count is per frame, over every record set aside,
+        never per span. (2) The earlier-decode set-aside (every record before the render-decode raw_uint16, through the last llrawproc run) in a log with no outcome
+        marker: disk_read 1 and 100 set aside beside the render's raw_uint16 9 read PASS (no class). Both INVALID typed DUALISO_OTHER_RUN_SPAN_AMBIGUOUS. Controls: the
+        same shapes with one read set aside PASS."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        t = self.R9_TAG
+        tail = [f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000", f"{t}export_pipe_write ms=10.000",
+                f"{t}export_pipe_drain ms=100.000", f"{t}export_verify ms=200.000"]
+        cache = [f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000"]
+        render = [f"{t}raw_uint16_disk_read ms=3.000", f"{t}raw_uint16_decompress ms=5.000", f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000",
+                  f"{t}llrawproc_dual_iso_applied ms=0.000", f"{t}llrawproc_dual_iso_render ms=0.000"]
+        legacy_render = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000"]
+        legacy_cache = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000"]
+
+        def one(lines: list, criteria: list, **over) -> dict:
+            return prores_case(maxFrames=1, dualIsoExpected=True, stage="\n".join(lines) + "\n", batch=batch_log(1, elapsed=1.0, verified=1), criteria=criteria,
+                               **({"buildId": head} | over))
+
+        # (the legacy shape carries no outcome marker, which a build of this head refuses as EXPORT_PROFILE_ABSENT; it is read as the fixtures' older build's)
+        older = {"buildId": BUILD_ID}
+        agrees = [{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}]
+        rows = {"raw_uint16 1 and 100 split over two unmarked runs": (one([f"{t}raw_uint16 ms=1.000"] + cache + [f"{t}raw_uint16 ms=100.000"] + cache + render + tail, agrees), "raw_uint16"),
+                "legacy log: disk_read 1 and 100 before the render-decode raw_uint16": (one([f"{t}raw_uint16_disk_read ms=1.000", f"{t}raw_uint16_disk_read ms=100.000"]
+                                                                                             + legacy_cache + legacy_render + tail, [], **older), "raw_uint16_disk_read")}
+        controls = {"one raw_uint16 in one unmarked run, then another run with none": one([f"{t}raw_uint16 ms=1.000"] + cache + cache + render + tail, agrees),
+                    "legacy log: one disk_read before the render-decode raw_uint16": one([f"{t}raw_uint16_disk_read ms=100.000"] + legacy_cache + legacy_render + tail, [], **older)}
+        proc, got = evidence_cases([c for c, _ in rows.values()] + list(controls.values()))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, (name, (_, stage)) in zip(got, rows.items()):
+            with self.subTest(row=name):
+                self.assertEqual(g["outcome"], "INVALID", g)
+                self.assertTrue(any("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS" in p and f"{stage} record(s)" in p for p in g["problems"]), (stage, g["problems"]))
+                self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g["metrics"])
+        for g, name in zip(got[len(rows):], controls):
+            with self.subTest(control=name):
+                self.assertEqual((g["outcome"], g["problems"]), ("PASS", []), g)
+
+
+ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.
 TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 90' -NoNewWindow -PassThru; "
                      "Set-Content -LiteralPath '{pid_file}' -Value ('' + $c.Id + ' ' + $c.StartTime.ToFileTimeUtc()); Start-Sleep 90")

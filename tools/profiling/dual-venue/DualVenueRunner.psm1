@@ -5313,6 +5313,10 @@ $script:ExportDualIsoKnownStages = @(@('llrawproc_dual_iso') + $script:ExportDua
 $script:ExportDualIsoAttributionAmbiguous = 'DUALISO_ATTRIBUTION_AMBIGUOUS'
 # r8 (sol r7 B2 = fable r7 B1): the render decode's stages, summed per frame apart, so the per-frame containment is built from the ones present
 $script:ExportRenderDecodeStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress', 'llrawproc', 'llrawproc_dual_iso')
+# r9 (sol r8 OPEN c1825be5-A1): the raw-read stages, each noted once per decode; a render frame whose set-aside records hold more than one of a stage the render does
+# not note itself is DUALISO_OTHER_RUN_SPAN_AMBIGUOUS (EXPORT_RECORD_INVALID, class unread), never a PASS read from the surviving stages
+$script:ExportRenderRawReadStages = @('raw_uint16', 'raw_uint16_disk_read', 'raw_uint16_decompress')
+$script:ExportDualIsoOtherRunSpanAmbiguous = 'DUALISO_OTHER_RUN_SPAN_AMBIGUOUS'
 $script:ExportSuccessor = 'EXPORT-RENDER-PIPE-TIMING-1'
 $script:ExportRenderPipeOlderBuild = "a build before $($script:ExportSuccessor)"
 # r1 fix 1 (adversary A2 on 00a7cf09): the BASE reader's ProRes shape (2b796198), reproduced exactly for a receipt written before this card over old-format evidence
@@ -6411,10 +6415,22 @@ function Test-DvExportStageLogRecords {
     $beforeWindow = [System.Collections.Generic.List[string]]::new()
     $decodeAny = [hashtable]::new([StringComparer]::Ordinal)   # (r8 fix 1, adversary f9033c1b A1: frame -> 'raw' / 'llrawproc' -> $true, over EVERY decode of the frame, set aside or not)
     $leafBeforeWindow = [System.Collections.Generic.List[object]]::new()   # (r8 fix 3: raw leaves before the window, judged once the frame's raw_uint16 is known)
+    $setAsideRaw = [hashtable]::new([StringComparer]::Ordinal)   # (r9: frame -> raw stage -> the count of its records set aside as another decode's)
     foreach ($t in $tabled) {
         $kind = $(if ($t.stage -ceq 'raw_uint16' -or $t.stage -ceq 'raw_uint16_disk_read' -or $t.stage -ceq 'raw_uint16_decompress') { 'raw' } elseif ($t.stage -ceq 'llrawproc') { 'llrawproc' } else { $null })
         if ($null -ne $kind) { if (-not $decodeAny.ContainsKey($t.frame)) { $decodeAny[$t.frame] = @{} }; $decodeAny[$t.frame][$kind] = $true }
-        if (& $isEarlierDecode $t.frame $t.line) { $earlierDecodeRecords++; continue }
+        if (& $isEarlierDecode $t.frame $t.line) {
+            $earlierDecodeRecords++
+            # (r9, sol r8 OPEN c1825be5-A1, folds EXPORT-RENDER-DUALISO-OTHER-RUN-SPAN-AMBIGUOUS-1: a decode notes ONE read of each raw stage, a cache thread's included,
+            # so a render frame whose set-aside records -- an unmarked other-run span, or the earlier decode before its render-decode raw_uint16 -- hold MORE than one of
+            # a raw stage holds a read of no one decode, the render's own possibly; judged per frame below, once the render's own sums are known. A start-up frame is
+            # no render frame. The root writer fix is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's.)
+            if ($script:ExportRenderRawReadStages -ccontains $t.stage -and -not $startupOnly.ContainsKey($t.frame)) {
+                if (-not $setAsideRaw.ContainsKey($t.frame)) { $setAsideRaw[$t.frame] = @{} }
+                $setAsideRaw[$t.frame][$t.stage] = 1 + $(if ($setAsideRaw[$t.frame].ContainsKey($t.stage)) { $setAsideRaw[$t.frame][$t.stage] } else { 0 })
+            }
+            continue
+        }
         $s = $t.stage; $f = $t.frame
         # (r8 fix 1, adversary f9033c1b A2: the raw leaves are held to the window too when they stand in for an absent raw_uint16 total -- with both totals removed,
         # frame 1's disk_read + decompress inside frame 0's block were summed and unchecked. r8 fix 3: ONLY then, decided after the pass: beside the frame's own
@@ -6442,12 +6458,22 @@ function Test-DvExportStageLogRecords {
     foreach ($lb in $leafBeforeWindow) { if (-not ($renderDecodeSum.ContainsKey($lb.frame) -and $renderDecodeSum[$lb.frame].ContainsKey('raw_uint16'))) { $beforeWindow.Add($lb.text) } }
     if ($beforeWindow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($beforeWindow.Count) record(s) summed into a frame's render decode lie inside the block of the frame before it, and the one frame loop decodes a frame only after it wrote the one before (first: $($beforeWindow[0]))") }
     $uncontained = [System.Collections.Generic.List[string]]::new()
+    $spanAmbiguous = [System.Collections.Generic.List[string]]::new()   # (r9, sol r8 OPEN c1825be5-A1)
     # (r8, sol r7 B2 = fable r7 B1: over every frame the render closes ($p16Line), never keyed on one optional stage: the raw read is raw_uint16, or its disk_read +
     # decompress leaves when the total is absent; llrawproc is llrawproc, or its dual-ISO leaf when it is absent (the stage tree's own stand-ins, the sum groups). One
     # frame past its parent's limit is EXPORT_RECORD_INVALID, never diluted by a mean over the other frames.)
     foreach ($f in @($p16Line.Keys | Sort-Object { [int64]$_ })) {
         # (r6, sol r5 B3: read from the one pass above, never a rescan of every timing record per frame)
         $sums = $(if ($renderDecodeSum.ContainsKey($f)) { $renderDecodeSum[$f] } else { @{} })
+        # (r9, sol r8 OPEN c1825be5-A1: a raw stage set aside more than once on the frame, which the render's own decode does not note, may be the render's own read;
+        # the stages that survive never stand in for it -- raw_uint16 1 and 100 set aside beside the render's disk_read 3 + decompress 5 read PASS with no raw_uint16)
+        if ($setAsideRaw.ContainsKey($f)) {
+            foreach ($rs in $script:ExportRenderRawReadStages) {
+                if ($setAsideRaw[$f].ContainsKey($rs) -and $setAsideRaw[$f][$rs] -gt 1 -and -not $sums.ContainsKey($rs)) {
+                    $spanAmbiguous.Add("frame ${f} sets aside $($setAsideRaw[$f][$rs]) $rs record(s) as another decode's, and its render decode notes no $rs of its own")
+                }
+            }
+        }
         $part = { param($n) if ($sums.ContainsKey($n)) { [decimal]$sums[$n] } else { [decimal]0 } }
         # (r8 fix 2, adversary 8cbc37ae A1: the leaves are held inside their own raw_uint16 on the frame too -- a 100 ms disk_read beside a 9 ms raw_uint16 read PASS on the
         # mean -- and the decode reads the larger of the total and its leaves, so neither one hides the other)
@@ -6476,6 +6502,7 @@ function Test-DvExportStageLogRecords {
         $from = $(if ($renderDecodeLine.ContainsKey($f) -and $renderDecodeLine[$f] -ne $p16Line[$f]) { "from line $($renderDecodeLine[$f])" } else { 'with no raw_uint16 record of its render' })
         if ($decode -gt $parent * $script:ExportStageContainToleranceD + $script:ExportStageContainSlackD + $script:ExportStageContainEpsilonD) { $uncontained.Add("frame $f decodes $decode ms ($rawName + $llrName $from) inside a $parent ms $parentName") }
     }
+    if ($spanAmbiguous.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($script:ExportDualIsoOtherRunSpanAmbiguous): $($spanAmbiguous.Count) raw read(s) of a frame's render decode are not readable: the frame's records set aside as another decode's (an unmarked other-run span, or the earlier decode before its render-decode raw_uint16) hold more than one record of a raw stage the render does not note itself, and a decode notes one read of each, so one of them may be the render's own and no surviving stage stands in for it (first: $($spanAmbiguous[0]))") }
     if ($uncontained.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($uncontained.Count) frame(s) carry no decode of their own render: the decode summed before processed16_total does not fit inside that render's debayered_frame (processed16_total when it has none), so it is no work of that render (first: $($uncontained[0]))") }
     # r8 (adversary r7 A2, Dot): a frame's repeated records for one stage are SUMMED above, and the sum is the value every mean, median and share reads, so it is a timing too:
     # two lines that each conform can add up past the ceiling, and Get-DvExportStageRow would then drop that frame without a word (a stage with no sample, a share of null,
