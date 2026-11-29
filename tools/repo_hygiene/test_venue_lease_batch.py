@@ -10027,6 +10027,31 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(json.loads(out.stdout), {"answered": True, "value": 42, "unanswered": False, "noBound": True}, out.stdout + out.stderr)
 
+    def test_artifact_preflight_r4_deadline_r10_a_probe_answer_seen_after_the_absolute_deadline_is_never_acted_on(self) -> None:
+        # R4-DEADLINE-RESIDUE-1 r10 (sol r9 blocker on 6043f3e4): Invoke-ProbeWithin bounded its worker by the stopwatch only and handed Invoke-VenueBoundedRead no -EndUtc, so with
+        # -DeadlineUtc 30 s away the wall clock could step past -DeadlineUtc after dispatch and an answer observed after it was still acted on (answered=true). The helpers are lifted out of
+        # the runner with VenueChain loaded; its UTC seam (VenueTestUtcNowScript) steps the clock 120 s once the worker has started (an AppDomain flag the worker sets), and the worker answers
+        # 1.5 s later, well inside the stopwatch bound. Expected: no answer (the absolute end), counted as unanswered. Control: the same probe with no clock step is answered.
+        source = RUNNER.read_text(encoding="utf-8")
+        m = re.search(r"^function Get-ProbeBoundSec \{.*?^\}\r?\n.*?^function Invoke-ProbeWithin\(.*?^\}\r?\n", source, re.S | re.M)
+        self.assertIsNotNone(m, "the probe helpers moved: update this case")
+        module = str(MODULE).replace("'", "''")
+        script = (f"Import-Module '{module}' -Force -DisableNameChecking\n"
+                  "$DeadlineUtc = 'set'; $script:ProbeUnanswered = $false; $script:deadline = [DateTime]::UtcNow.AddSeconds(30)\n" + m.group(0) +
+                  "\n& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { if ([AppDomain]::CurrentDomain.GetData('DVT_R10_UTC_STEPPED')) { [DateTime]::UtcNow.AddSeconds(120) } else { [DateTime]::UtcNow } } }\n"
+                  "$c = Invoke-ProbeWithin { param($a) 'control' } @{}\n"
+                  "$controlUnanswered = $script:ProbeUnanswered; $script:ProbeUnanswered = $false\n"
+                  "$r = Invoke-ProbeWithin { param($a) [Threading.Thread]::Sleep(300); [AppDomain]::CurrentDomain.SetData('DVT_R10_UTC_STEPPED', $true); [Threading.Thread]::Sleep(1500); 'late' } @{}\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ controlAnswered = [bool]$c.answered; controlValue = [string]@($c.value)[-1]; controlUnanswered = [bool]$controlUnanswered\n"
+                  "    answered = [bool]$r.answered; value = [string]@($r.value)[-1]; error = [string]$r.error; unanswered = [bool]$script:ProbeUnanswered }))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual((got["controlAnswered"], got["controlValue"], got["controlUnanswered"]), (True, "control", False), out.stdout + out.stderr)
+        self.assertFalse(got["answered"], f"an answer observed after -DeadlineUtc (the wall clock stepped past it after dispatch) was acted on: {got}")
+        self.assertRegex(got["error"], r"caller's absolute end", got)
+        self.assertTrue(got["unanswered"], f"a probe cut by the absolute end is a stall (ProbeUnanswered), as a stopwatch cut is: {got}")
+
 
 # the runner cases are inherited only for their fixtures: they run once, in their own class (unittest collects callable test_* attributes only)
 for _name in [n for n in vars(VenueLeaseBatchRunnerTests) if n.startswith("test_")]:

@@ -436,8 +436,14 @@ function Invoke-ProbeWithin($Probe, $Argument) {
     }
     if ($bound -le 0) { $script:ProbeUnanswered = $true; return [pscustomobject]@{ answered = $false; value = @(); error = 'no time is left before -DeadlineUtc for it' } }
     $text = $(if ($Probe -is [scriptblock]) { $Probe.ToString() } else { [string]$Probe })
-    $r = & (Get-Module VenueChain) { param($t, $a, $s, $c) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $s -EndIsBoundEnd } $text $Argument $bound $clock
-    if (-not $r.answered -and [string]$r.error -match '^(no answer in|an answer seen)') { $script:ProbeUnanswered = $true }   # a stall, or an answer that came too late (the worker is abandoned or its answer dropped); a worker that threw is not one
+    # R4-DEADLINE-RESIDUE-1 r10 (sol r9 blocker on 6043f3e4): the stopwatch alone did not hold the probe to -DeadlineUtc. A wall clock stepped past it after dispatch left the stopwatch bound
+    # running, and an answer observed after -DeadlineUtc was acted on. The bounded read is now ALSO handed the absolute end (-EndUtc: -DeadlineUtc less the same reserve the stopwatch bound
+    # leaves), so the wait ends, and a late answer is dropped, at whichever end comes first.
+    $endUtc = $script:deadline.AddSeconds(-$script:ProbeReserveSec)
+    $r = & (Get-Module VenueChain) { param($t, $a, $s, $c, $u) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $s -EndIsBoundEnd -EndUtc $u } $text $Argument $bound $clock $endUtc
+    # a stall, an answer that came too late, or a read the end left no room to start (the worker is abandoned, its answer dropped, or nothing was started), on the stopwatch or the absolute end;
+    # a worker that threw is not one
+    if (-not $r.answered -and [string]$r.error -match '^(no answer (in|before)|an answer seen|no time is left|the caller''s absolute end)') { $script:ProbeUnanswered = $true }
     $r
 }
 # the batch.log probe, one { } literal for the worker (its text) and the inline call: 'plain' when batch.log is absent or a one-name file that is no link, else 'other'. The file identity is read through
