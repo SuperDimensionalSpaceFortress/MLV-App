@@ -187,6 +187,24 @@ TEST(DualIsoAppliedOutcome, ModeThatNamesNoReconstructionReportsNotAttempted)
     }
 }
 
+// r11 (key3 opus r10 hardening): the playback runtime setter clamps the mode as llrpSetDualIsoMode does
+// (llrawproc.c llrpSetDualIsoPlaybackRuntimeState): 1 and 2 are kept, any other value is stored as 0.
+TEST(DualIsoAppliedOutcome, PlaybackRuntimeSetterStoresAModeThatNamesNoReconstructionAsOff)
+{
+    MlvPipelineFixture fixture;
+    open_dual_iso_outcome_fixture(fixture);
+    for (const int mode : { 1, 2, 3, 4, -1, 0 })
+    {
+        llrpSetDualIsoPlaybackRuntimeState(fixture.video(), mode, 0, 0, 0, 0, 0);
+        const int expected = (mode == 1 || mode == 2) ? mode : 0;
+        if (llrpGetDualIsoMode(fixture.video()) != expected)
+        {
+            std::fprintf(stderr, "mode=%d stored=%d\n", mode, llrpGetDualIsoMode(fixture.video()));
+        }
+        ASSERT_EQ(expected, llrpGetDualIsoMode(fixture.video()));
+    }
+}
+
 TEST(DualIsoAppliedOutcome, PreviewModeReportsWhetherTheRowscaleApplied)
 {
     MlvPipelineFixture fixture;
