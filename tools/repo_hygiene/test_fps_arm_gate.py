@@ -625,6 +625,20 @@ class GuiSmokeInheritedEnvironmentRecordTests(_Probe):
         lines = dict(line.split("=", 1) for line in out.strip().splitlines())
         self.assertEqual((lines["BEFORE"], lines["AFTER"], lines["RECORDED"]), ("LIGHT", "UNKNOWN", "True"))
 
+    def test_r10_a1_an_inherited_lowercase_dualiso_control_is_recorded_under_a_turkish_culture(self) -> None:
+        # R4-DEADLINE-RESIDUE-1 r10 (adversary 2ec4db13 A1, introduced): the prefix test was `-notmatch '^(MLVAPP_|DUALISO_)'`, a case-insensitive regex that folds case by the CURRENT culture.
+        # Under tr-TR 'i' does not fold to 'I', so an inherited dualiso_DEBUG_SOURCE_SMOOTH_DIR (Windows reads environment names case-insensitively, so the app's getenv finds it) was neither
+        # recorded nor judged, and the launch read LIGHT. The prefix is now compared ordinally, ignoring case (as FpsArmGate's classifier compares it).
+        out = self.ok(
+            "[System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::new('tr-TR')\n"
+            "[Environment]::SetEnvironmentVariable('dualiso_DEBUG_SOURCE_SMOOTH_DIR', 'C:\\trace')\n"
+            f"$launchEnv = [ordered]@{{ MLVAPP_PLAYBACK_SMOKE_TELEMETRY = '1'; MLVAPP_PLAYBACK_SMOKE_TELEMETRY_DISABLE_FRAME_LOG = '1'; {PRODUCER_LOGDIR_PS} }}\n"
+            "Add-InheritedMlvAppEnvironmentRecord -Target $launchEnv -Cleared @()\n"
+            f"Write-Host ('AFTER=' + (Get-FpsArmFromLaunch ([pscustomobject]@{{ environment = $launchEnv; arguments = @({PRODUCER_ARGS_PS}) }})).arm)\n"
+            "Write-Host ('RECORDED=' + [bool](@($launchEnv.Keys) -ccontains 'dualiso_DEBUG_SOURCE_SMOOTH_DIR'))\n")
+        lines = dict(line.split("=", 1) for line in out.strip().splitlines() if "=" in line)
+        self.assertEqual((lines.get("RECORDED"), lines.get("AFTER")), ("True", "UNKNOWN"), out)
+
     def test_the_runner_records_the_inherited_variables_before_it_reports_or_dry_runs_its_launch(self) -> None:
         source = (PROFILING / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
         call = source.index("Add-InheritedMlvAppEnvironmentRecord -Target $launchEnv -Cleared (@($clearedEnvironment) + $childReplacedEnvironment)")
@@ -2057,6 +2071,13 @@ class ObserverControlTests(_Probe):
                         "Write-Host ('R=' + [bool]$env:MLVAPP_STAGE_TIMING + '|' + [bool]$env:DUALISO_DEBUG_SOURCE_SMOOTH_DIR + '|' + [bool]$env:NOT_THE_APP)\n")
                 rows = [line for line in self.ok(body).splitlines() if line.startswith("R=")]
                 self.assertEqual(rows, ["R=False|False|True"])
+        # r10 (adversary 2ec4db13 A1 sibling): `-inotmatch` folds case by the current culture; under tr-TR an inherited dualiso_* name was kept. The prefix is compared ordinally, ignoring case.
+        body = ("[System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::new('tr-TR')\n"
+                "$envs = @('MLVAPP_PLAYBACK_QUALITY_MODE=phase3_hq'); [Environment]::SetEnvironmentVariable('dualiso_DEBUG_SOURCE_SMOOTH_DIR', 'C:\\trace'); $env:NOT_THE_APP = 'x'\n"
+                f"{region}\n"
+                "Write-Host ('R=' + [bool]$env:DUALISO_DEBUG_SOURCE_SMOOTH_DIR + '|' + [bool]$env:NOT_THE_APP)\n")
+        rows = [line for line in self.ok(body).splitlines() if line.startswith("R=")]
+        self.assertEqual(rows, ["R=False|True"], "under tr-TR an inherited lowercase dualiso_ control must be cleared")
 
     def test_a_flag_or_arm_word_carrying_a_zero_width_character_is_not_the_plain_one(self) -> None:
         # r5 (adversary A1): PowerShell's -ceq / -cne / -cin ignore U+00AD and the zero-width characters, so 'LIGHT'+U+00AD read as LIGHT and ('0'+U+00AD) as the zero the native reader

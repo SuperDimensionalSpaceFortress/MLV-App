@@ -1257,7 +1257,9 @@ function Add-InheritedMlvAppEnvironmentRecord {
 
     foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator()) {
         $name = [string]$entry.Key
-        if ($name -notmatch '^(MLVAPP_|DUALISO_)') { continue }   # r14 (sol r13 B6): DUALISO_DEBUG_SOURCE_SMOOTH_DIR is an app control too (dualiso.c)
+        # r14 (sol r13 B6): DUALISO_DEBUG_SOURCE_SMOOTH_DIR is an app control too (dualiso.c). R4-DEADLINE-RESIDUE-1 r10 (adversary 2ec4db13 A1): the prefix is compared ORDINALLY, ignoring case
+        # (as FpsArmGate's classifier compares it). The -notmatch regex folded case by the current culture, so under tr-TR an inherited dualiso_* name was neither recorded nor judged.
+        if (-not ($name.StartsWith('MLVAPP_', [System.StringComparison]::OrdinalIgnoreCase) -or $name.StartsWith('DUALISO_', [System.StringComparison]::OrdinalIgnoreCase))) { continue }
         if ($Target.Contains($name)) { continue }
         if (@($Cleared | Where-Object { [string]::Equals([string]$_, $name, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
         $Target[$name] = [string]$entry.Value

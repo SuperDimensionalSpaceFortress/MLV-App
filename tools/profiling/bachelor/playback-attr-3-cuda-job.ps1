@@ -6057,14 +6057,15 @@ if ($TelemetryArm -eq 'LIGHT') {
     # row of the LIGHT environment table names that flag, a fixture launch reads UNKNOWN for the arm: fixture legs are refused for fps on purpose. The text goes inside the existing
     # LIGHT-ARM-PRESENT-DIAG-1 region (so the region count and the byte identity of every other job stay as pinned), and only into a LIGHT job (the publish-write scan reads the default text).
     # r14: DUALISO_* names are app controls too (sol r13 B6, dualiso.c reads DUALISO_DEBUG_SOURCE_SMOOTH_DIR), and the names are enumerated, never read through `.Keys`, which a variable named
-    # Keys shadows (key3 r13 B1, dictionary-member-shadow).
+    # Keys shadows (key3 r13 B1, dictionary-member-shadow). R4-DEADLINE-RESIDUE-1 r10 (adversary 2ec4db13 A1 sibling): the prefix is compared ordinally, ignoring case; `-inotmatch` folded
+    # case by the current culture, so under tr-TR an inherited dualiso_* name was kept.
     $template = Edit-DualVenueTemplate $template @'
 # LIGHT-ARM-PRESENT-DIAG-1 <<<
 '@ @'
 # LIGHT-LEG-INHERITED-MLVAPP-CLEAR-1 >>>
 $lightLegJobSets = @($envs | ForEach-Object { ([string]$_).Split('=')[0] })
 foreach ($inheritedVariable in @([Environment]::GetEnvironmentVariables().GetEnumerator() | ForEach-Object { [string]$_.Key })) {
-    if ($inheritedVariable -inotmatch '^(MLVAPP_|DUALISO_)') { continue }
+    if (-not ($inheritedVariable.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -or $inheritedVariable.StartsWith('DUALISO_', [StringComparison]::OrdinalIgnoreCase))) { continue }
     if ($inheritedVariable -ieq 'MLVAPP_HUB_PLAYBACK_CI_FIXTURE') { continue }
     if ($lightLegJobSets -contains $inheritedVariable) { continue }
     [Environment]::SetEnvironmentVariable($inheritedVariable, [NullString]::Value)
