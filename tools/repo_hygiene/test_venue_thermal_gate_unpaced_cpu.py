@@ -430,6 +430,19 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         busy = src[src.index("$busySleep = [int][Math]::Max(1,"):src.index("Start-Sleep -Seconds $busySleep")]
         self.assertIn("$deadline - [DateTime]::UtcNow", busy, "so is the busy-retry sleep of a thermal wait")
 
+    def test_adversary_b6806aae_a1_a_busy_retry_with_under_a_second_to_the_deadline_ends_the_batch_deadline_not_batch_error(self) -> None:
+        # adversary-b6806aae.json A1: the busy-retry sleep was cut to the whole seconds left before -DeadlineUtc BEFORE it went to Get-VenueThermalProbeBudget, whose -WantSleepSec has a
+        # minimum of 1: with under a second left the cut made 0, the helper threw, and the batch ended BATCH_ERROR (exit 12) instead of DEADLINE (exit 3). First probe QUIET and 75.4 C
+        # (an unpaced CPU leg: WAIT), every later probe GATE_BUSY with no heat; the deadline is moved, once, to 0.7 s ahead at the first RETRY_IN_LEASE append (a stall past it is a 0 too).
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner(tvtg.ThermalDeadlineAdmissionTests.LOG_RETRY, "if (-not $dlOnce) { $dlOnce = $true; $deadline = [DateTime]::UtcNow.AddMilliseconds(700) }; " + tvtg.ThermalDeadlineAdmissionTests.LOG_RETRY)
+        r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "120", "-ThermalPollSec", "1", "-ClaimPollSec", "30", "-ThermalRequeueMax", "0", FAKE_HEAT="0,NA", FAKE_MEAN="75.4", FAKE_QUIET_MODES="QUIET,BUSY")
+        self.assertIn("RETRY_IN_LEASE", self.log(), "the busy-retry branch was entered (else this test proves nothing)")
+        self.assertNotIn("BATCH_ERROR", self.log(), "the deadline cut is not an argument error of the budget function: " + self.log()[-600:])
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual(b["endReason"], "DEADLINE", b.get("endDetail"))
+
     def test_adversary_pass4_a1_the_skip_after_a_stalled_cap_wait_log_also_carries_the_elapsed_wait(self) -> None:
         # adversary-9bed3018.json A1: when the room or the idle allowance no longer covered the rest of the cap after the stalled append, only the decision was cleared and the skip row / log
         # kept the wait read BEFORE the stall. The elapsed wait is stored before any of those checks, so every branch below it carries it.
