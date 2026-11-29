@@ -139,14 +139,28 @@ function Get-GitStatusLines {
 function ConvertTo-PlainFilePath {
     # R2-RESIDUE-1 r3 (sol 5add23cf A5): on Windows \\?\C:\x and \\.\C:\x name the same file as C:\x, and \\?\UNC\srv\share\x the same as \\srv\share\x, so a report path spelled with the device
     # prefix could not be seen to be the input summary. The prefix is dropped for the two forms that have a plain spelling; anything else (\\?\Volume{guid}\..) is left as it is.
+    # PKG-NAME-FOLD-1 r2 (adversary 525508f4 A2, introduced): the device spelling skips the Win32 normalisation, so \\?\C:\x\a. (a trailing period or space), a '.' or '..' component, an empty component and a '/' name
+    # DIFFERENT files from what the plain spelling normalises to; the prefix is dropped only when the rest is a name Windows keeps as it is. Any other spelling is left as it is (never equal to a plain one).
     param([Parameter(Mandatory = $true)][string]$Path)
     if ([IO.Path]::DirectorySeparatorChar -ne [char]92) { return $Path }
+    $kept = {
+        param([string]$Rest)
+        if ($Rest.Contains('/')) { return $false }
+        foreach ($component in $Rest.Split([char]92)) {
+            if ($component.Length -eq 0 -or $component.EndsWith('.') -or $component.EndsWith(' ')) { return $false }
+        }
+        $true
+    }
     foreach ($prefix in @('\\?\UNC\', '\\.\UNC\')) {
-        if ($Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $Path.Substring($prefix.Length) }
+        if ($Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            if (& $kept $Path.Substring($prefix.Length)) { return '\\' + $Path.Substring($prefix.Length) }
+            return $Path
+        }
     }
     foreach ($prefix in @('\\?\', '\\.\')) {
         if ($Path.StartsWith($prefix, [StringComparison]::Ordinal) -and $Path.Length -ge ($prefix.Length + 3) -and [char]::IsAsciiLetter($Path[$prefix.Length]) -and $Path[$prefix.Length + 1] -eq ':' -and $Path[$prefix.Length + 2] -eq [char]92) {
-            return $Path.Substring($prefix.Length)
+            if (& $kept $Path.Substring($prefix.Length)) { return $Path.Substring($prefix.Length) }
+            return $Path
         }
     }
     $Path

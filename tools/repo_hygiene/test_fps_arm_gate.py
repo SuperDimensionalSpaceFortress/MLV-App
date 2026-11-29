@@ -3113,6 +3113,35 @@ class EnvelopePreemptR1ResidueTests(_Probe):
         self.assertEqual((out["UNC"], out["DOTUNC"], out["PLAINUNC"]), ("\\\\srv\\share\\a\\b.md",) * 3)
         self.assertEqual(out["VOLUME"], "\\\\?\\Volume{0123}\\a.md")
 
+    @requires_windows_pwsh
+    def test_pkgnamefold1_a2_a_device_spelling_is_reduced_only_where_windows_would_not_normalise_the_name(self) -> None:
+        # PKG-NAME-FOLD-1 r2 (adversary 525508f4 A2, introduced). On Windows the \\?\ spelling skips the Win32 normalisation, so \\?\C:\fixture\input.json. (trailing period) is a file DISTINCT from
+        # C:\fixture\input.json; dropping the prefix let GetFullPath strip the period and the report destination C:\fixture\input.json was refused as the input summary. The prefix is dropped only when no
+        # component would be normalised (empty, '.', '..', a trailing period or space) and no '/' is in the name; every other spelling is left as it is. Oracle: the plain spelling of a name that
+        # Windows keeps as it is, and the spelling itself for the rest.
+        run = self.tmp / "a2run"
+        run.mkdir()
+        funcs = _extract_functions(self.PACKAGER, ["ConvertTo-PlainFilePath", "Get-RealFilePath"])
+        keep = [
+            "\\\\?\\C:\\fixture\\input.json.", "\\\\?\\C:\\fixture\\input.json ", "\\\\?\\C:\\fixture\\..\\input.json", "\\\\?\\C:\\fixture\\.\\input.json",
+            "\\\\?\\C:\\fixture.\\input.json", "\\\\?\\C:\\fixture\\\\input.json", "\\\\?\\C:/fixture/input.json", "\\\\.\\C:\\fixture\\input.json.",
+            "\\\\?\\UNC\\srv\\share\\a.", "\\\\.\\UNC\\srv\\share\\a ", "\\\\?\\UNC\\srv\\share\\..\\a",
+        ]
+        reduce = {
+            "\\\\?\\C:\\fixture\\input.json": "C:\\fixture\\input.json", "\\\\.\\C:\\fixture\\input.json": "C:\\fixture\\input.json",
+            "\\\\?\\UNC\\srv\\share\\a\\b.md": "\\\\srv\\share\\a\\b.md", "\\\\.\\UNC\\srv\\share\\a\\b.md": "\\\\srv\\share\\a\\b.md",
+        }
+        lines = [f"Write-Host ('KEEP{i}=' + (ConvertTo-PlainFilePath '{p}'))" for i, p in enumerate(keep)]
+        lines += [f"Write-Host ('REDUCE{i}=' + (ConvertTo-PlainFilePath '{p}'))" for i, p in enumerate(reduce)]
+        distinct = "\\\\?\\" + str(run / "input.json") + "."
+        lines.append(f"Write-Host ('SAME=' + ((Get-RealFilePath '{distinct}') -ieq (Get-RealFilePath '{run / 'input.json'}')))")
+        out = dict(line.split("=", 1) for line in self.ok(funcs + "\n" + "\n".join(lines) + "\n").splitlines())
+        for i, p in enumerate(keep):
+            self.assertEqual(out[f"KEEP{i}"], p, p)
+        for i, (p, want) in enumerate(reduce.items()):
+            self.assertEqual(out[f"REDUCE{i}"], want, p)
+        self.assertEqual(out["SAME"], "False", "the extended spelling of a trailing-period name was taken for the plain name without it")
+
     def test_r3_sol_5add23cf_pkg_report_paths_that_are_the_input_a_directory_or_at_the_filesystem_limit(self) -> None:
         # the report-path refusals the packager always had (adversary 1ce472bc A1, 698fffb1 A1, A8; 0e9672e5 A2), run through the real script: the json twin is the input, a junction in front of the report,
         # a directory given as the report; and a report name at the filesystem's limit still publishes.
