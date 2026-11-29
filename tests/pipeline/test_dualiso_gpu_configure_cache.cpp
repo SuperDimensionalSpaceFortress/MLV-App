@@ -929,15 +929,33 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                     && isDirectiveNameAt(out, out.size() - ident.size())))
             {
                 size_t k = i;
+                // r6 iteration 1 (pass 11 A2 on 647f60db): a block comment between the name, the `(` and the
+                // header-name is a space, as the compiler reads it; `__has_include /**/ (<x/*y>)` is still one token
+                std::string between;
                 const auto skipBlanks = [&]() {
-                    while (k < n && (spliced[k] == ' ' || spliced[k] == '\t' || spliced[k] == '\f' || spliced[k] == '\v'))
-                        ++k;
+                    for (;;)
+                    {
+                        if (k < n && (spliced[k] == ' ' || spliced[k] == '\t' || spliced[k] == '\f' || spliced[k] == '\v'))
+                        {
+                            between.push_back(spliced[k++]);
+                            continue;
+                        }
+                        if (k + 1 < n && spliced[k] == '/' && spliced[k + 1] == '*')
+                        {
+                            const size_t end = spliced.find("*/", k + 2);
+                            if (end == std::string::npos) return;   // unterminated: the comment branch takes it
+                            between.push_back(' ');
+                            k = end + 2;
+                            continue;
+                        }
+                        return;
+                    }
                 };
                 skipBlanks();
                 bool headerNameNext = true;
                 if (ident[0] == '_')
                 {
-                    if (k < n && spliced[k] == '(') { ++k; skipBlanks(); }
+                    if (k < n && spliced[k] == '(') { between.push_back('('); ++k; skipBlanks(); }
                     else headerNameNext = false;
                 }
                 if (headerNameNext && k < n && (spliced[k] == '<' || spliced[k] == '"'))
@@ -946,7 +964,7 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                     size_t e = k + 1;
                     while (e < n && spliced[e] != close && spliced[e] != '\n' && spliced[e] != '\r') ++e;
                     const bool closed = e < n && spliced[e] == close;
-                    out += spliced.substr(i, k - i);
+                    out += between;
                     if (close == '"' && literalsAsEmpty) out += "\"\"";
                     else out += spliced.substr(k, (closed ? e + 1 : e) - k);
                     i = closed ? e + 1 : e;
@@ -1199,7 +1217,9 @@ bool lineIsDirective(const std::string & text, size_t lineStart)
 bool isScopeBlockOpener(const std::string & text, size_t open)
 {
     size_t b = open;
-    while (b > 0 && text[b - 1] != ';' && text[b - 1] != '{' && text[b - 1] != '}') --b;
+    while (b > 0 && text[b - 1] != ';' && text[b - 1] != '{' && text[b - 1] != '}'
+           && !(b >= 2 && ((text[b - 2] == '<' && text[b - 1] == '%') || (text[b - 2] == '%' && text[b - 1] == '>'))))
+        --b;
     std::string head = text.substr(b, open - b);
     for (;;)
     {
@@ -1214,7 +1234,10 @@ bool isScopeBlockOpener(const std::string & text, size_t open)
         const size_t len = std::strlen(w);
         return head.compare(0, len, w) == 0 && (head.size() == len || !isIdentChar(head[len]));
     };
-    return startsWord("namespace") || startsWord("inline namespace") || head.compare(0, 7, "extern\"") == 0;
+    // r6 iteration 1 (pass 11 A4 on 647f60db): only a bare linkage block `extern "C" {` is a scope; `extern "C" void
+    // f() {` is a function body
+    const bool linkageBlock = head.compare(0, 7, "extern\"") == 0 && head.find('"', 7) == head.size() - 1;
+    return startsWord("namespace") || startsWord("inline namespace") || linkageBlock;
 }
 
 // The guarded block of `at`, as [open, close]; false when `at` is in no such block (file or namespace scope).
@@ -1239,6 +1262,8 @@ bool guardedBlockOf(const std::string & text, size_t at, size_t & open, size_t &
                     break;
                 }
             }
+            // r6 iteration 1: inside scope blocks only, the innermost one is the guarded block (fail closed)
+            if (open == std::string::npos && !stack.empty()) open = stack.back();
             if (open == std::string::npos) return false;
         }
         const char c = text[k];
@@ -1250,9 +1275,17 @@ bool guardedBlockOf(const std::string & text, size_t at, size_t & open, size_t &
             continue;   // lineStart stays true after the newline
         }
         lineStart = c == '\n';
-        if (c == '{') stack.push_back(k);
-        else if (c == '}' && !stack.empty())
+        // r6 iteration 1 (pass 11 A1 on 647f60db): the `<%` and `%>` digraphs are braces
+        const bool opens = c == '{' || (c == '<' && k + 1 < text.size() && text[k + 1] == '%');
+        const bool closes = c == '}' || (c == '%' && k + 1 < text.size() && text[k + 1] == '>');
+        if (opens)
         {
+            stack.push_back(k);
+            if (c == '<') ++k;
+        }
+        else if (closes && !stack.empty())
+        {
+            if (c == '%') ++k;
             const size_t o = stack.back();
             stack.pop_back();
             if (decided && o == open)
@@ -2327,6 +2360,23 @@ bool dllHarnessPinsHold(const std::string & text)
             ok = false;
         }
     }
+    // r6 iteration 1 (pass 11 A3, A5 on 647f60db): a name scan cannot see a use a macro builds (`JOIN(al,t)[0]`) or
+    // tell a shadowing second allocation from the first. So, fail closed: each buffer is allocated by exactly one
+    // statement, and the three allocations and the check are ONE contiguous run of code (nothing between them).
+    for (size_t a = 0; a < 3; ++a)
+    {
+        if (countCode(code, pins[a].codeNeedle) == 1) continue;
+        std::printf("[dualiso-configure-cache] dll harness pin refused: %s is not allocated by exactly one statement\n",
+                    names[a]);
+        ok = false;
+    }
+    const std::string run = std::string(pins[0].codeNeedle) + pins[1].codeNeedle + pins[2].codeNeedle + checkNeedle;
+    if (!hasCode(code, run.c_str()))
+    {
+        std::printf("[dualiso-configure-cache] dll harness pin refused: the allocations and the check are not one "
+                    "contiguous run\n");
+        ok = false;
+    }
     return ok;
 }
 
@@ -2451,6 +2501,39 @@ TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
     rows.push_back({ "N11 A3 sibling #define alt in the harness", false,
                      dllHarnessPinsHold(head + "#define alt alt_ref\n" + allocs + check + tail) });
 
+    // r6 iteration 1 rows: r6 adversary pass 11 A1-A5 on 647f60db, verbatim inputs
+    rows.push_back({ "N12 pass11 A1 <% %> digraph braces around #if 0", false,
+                     tokenPinHoldsOnRaw("void guard_probe() <%\n#if 0\nkey.lutGeneration = source.lut_generation;\n"
+                                        "#endif\n%>\n",
+                                        pin818) });
+    rows.push_back({ "N13 pass11 A2 comment before __has_include's (", false,
+                     tokenPinHoldsOnRaw("#if __has_include /**/ (<x/*y>)\n#endif\nvoid guard_probe() {\n"
+                                        "const char *s = \"*/\"; /*\nkey.lutGeneration = source.lut_generation;\n*/\n}\n",
+                                        pin818) });
+    rows.push_back({ "N14 pass11 A3 token-pasted use before the check", false,
+                     dllHarnessPinsHold("#include \"dll_test_alloc.h\"\n#define JOIN(a,b) a##b\nint f(size_t n) {\n"
+                                        "uint16_t *alt = dll_test_alloc_u16_zeroed(n, \"alt\", malloc);\n"
+                                        "uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
+                                        "uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n"
+                                        "JOIN(al,t)[0] = 0;\n"
+                                        "if (!alt || !alt_ref || !back) { free(alt); free(alt_ref); free(back); return 4; }\n"
+                                        "return 0;\n}\n") });
+    rows.push_back({ "N15 pass11 A4 extern \"C\" function body", false,
+                     tokenPinHoldsOnRaw("extern \"C\" void guard_probe() {\n#if 0\nkey.lutGeneration = source.lut_generation;\n"
+                                        "#endif\n}\n",
+                                        pin818) });
+    const std::string shadowAllocs = "uint16_t *alt = dll_test_alloc_u16_zeroed(n, \"alt\", malloc);\n"
+                                     "uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
+                                     "uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n";
+    const std::string shadowCheck = "if (!alt || !alt_ref || !back) { free(alt); free(alt_ref); free(back); return 4; }\n";
+    rows.push_back({ "N16 pass11 A5 shadowing inner block uses alt before its check", false,
+                     dllHarnessPinsHold("#include \"dll_test_alloc.h\"\nint f(size_t n) {\n" + shadowAllocs + shadowCheck
+                                        + "{\n" + shadowAllocs + "alt[0] = 0;\n" + shadowCheck + "}\nreturn 0;\n}\n") });
+    rows.push_back({ "G5 extern \"C\" { function } with the pin and no directive", true,
+                     tokenPinHoldsOnRaw("extern \"C\" {\nvoid guard_probe() <%\nkey.lutGeneration = source.lut_generation;\n"
+                                        "%>\n}\n",
+                                        pin818) });
+
     // GREEN controls: the real product files, the in-order harness, and a header-name holding /* at file scope
     rows.push_back({ "G1 RenderFrameThread.cpp guard path", true, tokenPinHoldsOnRaw(cpp, pin818) });
     rows.push_back({ "G2 RenderFrameThread.h guard path", true,
@@ -2479,7 +2562,10 @@ TEST(DualIsoGpuConfigureCache, R6RedFailClosedRows)
 TEST(DualIsoGpuConfigureCache, AHeaderNameIsOneOpaqueTokenInGeneratedInputs)
 {
     const char * const leads[] = { "#include ", "# include ", "%:include ", "#  include_next ", "#if __has_include(",
-                                   "#if __has_include (", "#if __has_include( ", "%:if __has_include_next(" };
+                                   "#if __has_include (", "#if __has_include( ", "%:if __has_include_next(",
+                                   // r6 iteration 1 (pass 11 A2): a block comment where a space may stand
+                                   "#if __has_include /**/ (", "#if __has_include(/* c */", "#include/**/",
+                                   "# /**/ include " };
     const char * const payloads[] = { "x/*y", "a//b", "a'b", "x*/y", "p/*q*/r", "a/b", "c", "/*" };
     size_t cases = 0;
     size_t mismatches = 0;
@@ -2514,7 +2600,7 @@ TEST(DualIsoGpuConfigureCache, AHeaderNameIsOneOpaqueTokenInGeneratedInputs)
     std::printf("[dualiso-configure-cache] header-name property: cases=%llu mismatches=%llu\n",
                 static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
     ASSERT_EQ(size_t(0), mismatches);
-    ASSERT_EQ(size_t(8 * 8 * 2 * 2), cases);
+    ASSERT_EQ(size_t(12 * 8 * 2 * 2), cases);
 }
 
 // ---- r22 (sol r21 #1): the warm-output reuse gate after a native configure whose count is not yet published -------
