@@ -887,6 +887,14 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
     out.reserve(spliced.size());
     size_t i = 0;
     const size_t n = spliced.size();
+    // r3 F1 (r2 adversary pass 6 A1 on 8f651de3): an identifier right after a literal's closing quote is that literal's
+    // ud-suffix ("x"R, 'x'R, R"(x)"_s), one pp-token with it, so it is emitted verbatim and can never start a raw-string
+    // (R, LR, uR, UR, u8R) or any other literal prefix: `"x"R"tag(x"; // )tag" key...` is "x"R, then the ordinary string
+    // "tag(x", then a line comment.
+    const auto emitUdSuffix = [&]() {
+        if (i < n && isIdentStart(spliced[i]))
+            while (i < n && isIdentChar(spliced[i])) out.push_back(spliced[i++]);
+    };
     while (i < n)
     {
         const char c = spliced[i];
@@ -918,6 +926,7 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                     else out += in.substr(quote, stopOrig - quote);
                     i = size_t(std::lower_bound(origOf.begin() + std::ptrdiff_t(i), origOf.end(), stopOrig)
                                - origOf.begin());
+                    if (end != std::string::npos) emitUdSuffix();   // after )delim"
                 }
             }
             continue;
@@ -960,6 +969,7 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                 if (d == c || d == '\n' || d == '\r')   // closed, or an unterminated literal ends at its line
                 {
                     out.push_back(d);
+                    if (d == c) emitUdSuffix();   // after the closing quote
                     break;
                 }
                 if (!literalsAsEmpty) out.push_back(d);
@@ -1252,6 +1262,83 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     // r2 adversary pass 4 A3 on f302acdb: an assignment returned from a lambda still assigns the key
     ASSERT_TRUE(hasToken(squeezeText("[&]() -> uint64_t { return key.lutGeneration = source.lut_generation; }();\n", true),
                          pin));
+    // r3 F2 (r2 adversary pass 6 A1 on 8f651de3): an identifier right after a closing quote is the literal's ud-suffix,
+    // never a raw-string prefix, so "tag(x" is an ordinary string and the `//` after it opens a comment
+    ASSERT_TRUE(!hasToken(squeezeText("#define GUARD_LITERAL_SUFFIX_DECOY \"x\"R\"tag(x\"; // )tag\" "
+                                      "key.lutGeneration = source.lut_generation;\n",
+                                      true),
+                          pin));
+    for (const char * rawPrefix : { "R", "LR", "uR", "UR", "u8R" })
+    {
+        const std::string tail = std::string(rawPrefix) + "\"tag(x\"; // )tag\" key.lutGeneration = source.lut_generation;\n";
+        std::printf("[dualiso-configure-cache] ud-suffix row: prefix=%s\n", rawPrefix);
+        ASSERT_TRUE(!hasToken(squeezeText("(void)\"x\"" + tail, true), pin));
+        ASSERT_TRUE(!hasToken(squeezeText("(void)\"x\"" + tail, false), pin));
+        // a char literal's ud-suffix is the same
+        ASSERT_TRUE(!hasToken(squeezeText("(void)'x'" + tail, true), pin));
+        // and a raw string's, after its )delim"
+        ASSERT_TRUE(!hasToken(squeezeText("(void)R\"d(x)d\"" + tail, true), pin));
+    }
+    // the suffix is emitted verbatim, and the live code after the literal is kept
+    ASSERT_TRUE(has(squeezeText("s = \"x\"_sv; k=1;\n"), "\"x\"_sv;k=1;"));
+    ASSERT_TRUE(has(squeezeText("s = R\"d(x)d\"_s; k=1;\n"), "R\"d(x)d\"_s;k=1;"));
+    ASSERT_TRUE(hasToken(squeezeText("(void)\"x\"R\"tag(x\"; // )tag\"\nkey.lutGeneration = source.lut_generation;\n", true),
+                         pin));
+    // whitespace ends the literal's token, so a SPACED R" is a real raw string and holds the pin (not code)
+    ASSERT_TRUE(!hasToken(squeezeText("(void)\"x\" R\"tag(x\"; key.lutGeneration = source.lut_generation; )tag\";\n", true),
+                          pin));
+}
+
+// r3 F1 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every literal kind x every ud-suffix (none, each raw-string
+// prefix, ordinary suffixes) x a follower that is a raw-string decoy x a tail. The oracle is the tail's STRUCTURE: the
+// pin is live code exactly when no comment and no literal holds it, whatever the literal and suffix before it.
+TEST(DualIsoGpuConfigureCache, ALiteralUdSuffixNeverStartsARawStringInGeneratedInputs)
+{
+    const char * literals[] = {
+        "\"x\"", "L\"x\"", "u\"x\"", "U\"x\"", "u8\"x\"", "'x'", "L'x'", "u8'x'", "R\"(x)\"", "u8R\"d(x)d\"", "LR\"(x)\"",
+        "\"a\\\"b\"",
+    };
+    const char * suffixes[] = { "", "R", "LR", "uR", "UR", "u8R", "_R", "_sv", "s" };
+    struct Tail
+    {
+        const char * text;
+        bool pinLive;
+    };
+    const Tail tails[] = {
+        { "; // )tag\" ", false },          // the line comment holds the pin
+        { "; /* )tag\" ", false },          // an unclosed block comment holds it (closed after the pin below)
+        { "; // )tag\"\n", true },          // the comment ends before the pin
+        { "; ", true },                     // no comment at all
+        { "; /* )tag\" */ ", true },        // a closed block comment before the pin
+    };
+    const char * pinText = "key.lutGeneration = source.lut_generation;";
+    const char * needle = "key.lutGeneration=source.lut_generation;";
+    size_t cases = 0;
+    size_t mismatches = 0;
+    for (const char * literal : literals)
+    {
+        for (const char * suffix : suffixes)
+        {
+            for (const Tail & tail : tails)
+            {
+                std::string input = std::string("(void)") + literal + suffix + "\"tag(x\"" + tail.text + pinText;
+                if (std::strstr(tail.text, "/*") != nullptr && std::strstr(tail.text, "*/") == nullptr) input += " */";
+                input += "\n";
+                const bool actual = hasToken(squeezeText(input, true), needle);
+                ++cases;
+                if (actual != tail.pinLive)
+                {
+                    ++mismatches;
+                    std::printf("[dualiso-configure-cache] ud-suffix mismatch: literal=%s suffix=%s tail=%u expected=%d actual=%d\n",
+                                literal, suffix, unsigned(&tail - tails), int(tail.pinLive), int(actual));
+                }
+            }
+        }
+    }
+    std::printf("[dualiso-configure-cache] ud-suffix property: cases=%llu mismatches=%llu\n",
+                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
+    ASSERT_EQ(size_t(0), mismatches);
+    ASSERT_EQ(size_t(12 * 9 * 5), cases);
 }
 
 // r2 F1 property test: generated inputs against an oracle computed from the GENERATOR's structure (what precedes the
