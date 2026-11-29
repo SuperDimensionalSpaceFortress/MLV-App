@@ -1147,6 +1147,9 @@ function Get-GuiSmokeLoopVerdict {
             $requiredFramesExact = & $exactWhole $requiredExactSource
             $frameWhole = { param($v) $(if ($v -is [decimal]) { $v } else { [double]$v }).ToString('0', [Globalization.CultureInfo]::InvariantCulture) }
             if ($windowFinite -and $requiredFramesExact -gt $windowFramesExact + 1) {
+                # r13 (sol r12 B1): every branch that adds PLAY_OVERRAN_WINDOW also sets the flag the loop diagnosis below reads, so a receipt
+                # with an enlarged requirement and zero wrap evidence is an overrun, never INVALID_LOOPED.
+                $overranWindow = $true
                 $failures += "PLAY_OVERRAN_WINDOW: required_source_frames=$(& $frameWhole $requiredExactSource) is past ceil(window=$WindowSeconds s x native_fps=$overrunFps)=$windowFramesExact; the receipt's requirement is not the window requested, so the Play ran past it."
             }
             # r11 (A3 sibling): the overrun is the exact difference of the exact reads (decimal when both are), and overrun > tolerance is

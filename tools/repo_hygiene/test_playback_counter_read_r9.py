@@ -83,13 +83,13 @@ class DecisionIsOnTheExactValuesTests(unittest.TestCase):
         self.assertTrue(verdict["invalid"], verdict)
         self.assertFalse(_source_frames(source_advanced=480, required_source_frames=480)["invalid"])
 
-    def _overrun_verdict(self, window: int, **fields: object) -> dict:
+    def _overrun_verdict(self, window: int, clip_frames: int = 1200, **fields: object) -> dict:
         base = dict(run_nonce=RUN_NONCE, source_advanced=1200, required_source_frames=1200, native_fps=24, pace_fps=24, fps_override=0,
                     wrapped=0, wrap_count=0, clip_seconds=50, total_frames=1200, presented_frames=1000, first_presented_frame=0,
                     last_presented_frame=1199)
         base.update(fields)
         proc = _pwsh(f". {_q(GATE)}; $s = {_q(json.dumps(base))} | ConvertFrom-Json; "
-                     f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ClipFrames 1200 -ExpectedRunNonce {_q(RUN_NONCE)} "
+                     f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ClipFrames {clip_frames} -ExpectedRunNonce {_q(RUN_NONCE)} "
                      "-RequireWindowStop $true | ConvertTo-Json -Compress -Depth 4")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
@@ -99,6 +99,37 @@ class DecisionIsOnTheExactValuesTests(unittest.TestCase):
         verdict = self._overrun_verdict(25)
         self.assertTrue(verdict["invalid"], verdict)
         self.assertIn("PLAY_OVERRAN_WINDOW", json.dumps(verdict["failures"]))
+
+    def test_r13_b1_an_enlarged_requirement_with_zero_wrap_is_an_overrun_and_never_a_loop(self) -> None:
+        # sol r12 B1: 1000 frames presented from an 800-frame clip, with the app's own wrap signals present and zero. The enlarged
+        # requirement (1200 for a 25 s window at 24 fps) is the PLAY_OVERRAN_WINDOW; it must also mark the overrun, so the clip-count
+        # disagreement is not read as the timeline going round again.
+        verdict = self._overrun_verdict(25, clip_frames=800)
+        failures = json.dumps(verdict["failures"])
+        self.assertTrue(verdict["invalid"], verdict)
+        self.assertIn("PLAY_OVERRAN_WINDOW", failures)
+        self.assertNotIn("INVALID_LOOPED", failures)
+
+    def test_r13_b1_control_the_same_receipt_with_a_1200_frame_clip_keeps_its_overrun_only_verdict(self) -> None:
+        verdict = self._overrun_verdict(25, clip_frames=1200)
+        failures = json.dumps(verdict["failures"])
+        self.assertIn("PLAY_OVERRAN_WINDOW", failures)
+        self.assertNotIn("INVALID_LOOPED", failures)
+
+    def test_r13_b1_real_wrap_evidence_still_reads_as_a_loop_beside_the_overrun(self) -> None:
+        # the same enlarged requirement, but the app itself says it wrapped: both labels, each from its own evidence
+        for field in ({"wrapped": 1}, {"wrap_count": 2}):
+            with self.subTest(field):
+                failures = json.dumps(self._overrun_verdict(25, clip_frames=800, **field)["failures"])
+                self.assertIn("PLAY_OVERRAN_WINDOW", failures)
+                self.assertIn("INVALID_LOOPED: the playback timeline wrapped", failures)
+                self.assertIn("INVALID_LOOPED: 1000 frames were presented from a clip of 800", failures)
+
+    def test_r13_b1_without_an_overrun_more_presented_frames_than_the_clip_is_still_a_loop(self) -> None:
+        # not an overrun (600 required for 25 s), zero wrap signals, 1000 presented from an 800-frame clip: the loop label stands
+        failures = json.dumps(self._overrun_verdict(25, clip_frames=800, source_advanced=600, required_source_frames=600)["failures"])
+        self.assertNotIn("PLAY_OVERRAN_WINDOW", failures)
+        self.assertIn("INVALID_LOOPED: 1000 frames were presented from a clip of 800", failures)
 
     def test_r10_a1_the_requirement_of_the_window_asked_for_is_clean(self) -> None:
         self.assertFalse(self._overrun_verdict(25, source_advanced=600, required_source_frames=600, presented_frames=600,
