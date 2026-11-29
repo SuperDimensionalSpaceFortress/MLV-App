@@ -1959,7 +1959,7 @@ function Get-DvWorkerThreadsEvidence {
         $mayOmit = ($resultToken -is [string]) -and ($resultToken -cin $script:FailureTerminals)
         $omitted = [System.Collections.Generic.List[string]]::new()
         $problems = [System.Collections.Generic.List[string]]::new()
-        if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 16) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 16") }
+        if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
         elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
@@ -2635,7 +2635,7 @@ function Get-DvTeamPartitionEvidence {
     <#
     .SYNOPSIS
     CPU-S1-FS-SPIKE-TEAM-PARTITION-1: did a leg that asks for the asymmetric playback OpenMP team partition (generatorArgs.reconOmpThreads = r and
-    generatorArgs.prepOmpThreads = p, both or neither, integers 1..16; the job sets MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p)
+    generatorArgs.prepOmpThreads = p, both or neither, integers 1..20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the venue's logical CPU count; above the product's default playback cap of 16 the leg also names playbackMaxThreads); the job sets MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p)
     run partitioned at exactly r+p? Read ONLY from the app's own `playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n>
     prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>` record for the MEASURED session (integers the app derived, no env
     text), matched as a whole line, never from the start line, the spec or the launcher's env block. FAIL CLOSED: `blocks` is true when the leg asked and there
@@ -2648,7 +2648,7 @@ function Get-DvTeamPartitionEvidence {
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $ga = Get-DvProp $Spec 'generatorArgs'
     # adversary A3 on 84d66a4b: a PRESENT key, null included, names the partition (absent is the only "not asked for"), so a malformed spec is refused,
-    # never read as a control leg. adversary A4: the leg's shape check (Get-DvLegSpecShapeRefusal) refuses anything but a JSON int 1..16 before a lease
+    # never read as a control leg. adversary A4: the leg's shape check (Get-DvLegSpecShapeRefusal) refuses anything but a JSON int 1..20 before a lease
     # opens; this reader applies the same rule, so the two never disagree.
     $hasKey = {
         param($o, [string]$k)
@@ -2658,7 +2658,7 @@ function Get-DvTeamPartitionEvidence {
     }
     $rawRecon = Get-DvProp $ga 'reconOmpThreads'
     $rawPrep = Get-DvProp $ga 'prepOmpThreads'
-    $isTeam = { param($v) ($v -is [int] -or $v -is [long]) -and $v -ge 1 -and $v -le 16 }
+    $isTeam = { param($v) ($v -is [int] -or $v -is [long]) -and $v -ge 1 -and $v -le 20 }
     $named = (& $hasKey $ga 'reconOmpThreads') -or (& $hasKey $ga 'prepOmpThreads')
     $requested = $named
     $requestedText = $(if ((& $isTeam $rawRecon) -and (& $isTeam $rawPrep)) { "$rawRecon+$rawPrep" } else { $null })
@@ -2707,7 +2707,7 @@ function Get-DvTeamPartitionEvidence {
     $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one'
     if ($requested) {
         $verdict = 'NOT_HONOURED'
-        if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 16 (both or neither)" }
+        if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
         elseif ($mentions -eq 0) { $reason = 'ROUTE_NOT_ENGAGED: the run log has no playback_smoke.omp_teams record for the measured session, so the binary does not report its OpenMP teams' }
         elseif ($null -eq $rec) { $reason = $unreadable }
         elseif ($rec.override -ne 0) { $reason = 'ROUTE_NOT_ENGAGED: the measured session''s playback_smoke.omp_teams says override=1 (MLVAPP_FORCE_THREADS / MLVAPP_FORCE_SINGLETHREAD make the partition inert)' }
@@ -3890,13 +3890,13 @@ function Get-DvLegSpecShapeRefusal {
             $toggleCriteriaGap = Get-DvWindowToggleCriteriaGap -Spec $Spec
             if ($null -ne $toggleCriteriaGap) { return "WINDOW_TOGGLES_CRITERIA_UNBOUND: the leg names midPlayWindowToggles but $toggleCriteriaGap" }
         }
-        # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 16 -- a JSON int, the
+        # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1; was 16) -- a JSON int, the
         # convention look.contactSheetFrames uses (a JSON number with a fraction, 12.0 included, parses to a double and is no whole number here), never null --
         # and the two keys come together. Refused here, before a lease opens, for the leg and every batch preflight alike; absent stays "not asked for".
         $teamProps = @($genArgsProp.Value.PSObject.Properties['reconOmpThreads'], $genArgsProp.Value.PSObject.Properties['prepOmpThreads'])
         foreach ($teamProp in $teamProps) {
-            if ($null -ne $teamProp -and -not (($teamProp.Value -is [int] -or $teamProp.Value -is [long]) -and $teamProp.Value -ge 1 -and $teamProp.Value -le 16)) {
-                return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 16 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
+            if ($null -ne $teamProp -and -not (($teamProp.Value -is [int] -or $teamProp.Value -is [long]) -and $teamProp.Value -ge 1 -and $teamProp.Value -le 20)) {
+                return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 20 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
             }
         }
         if (($null -eq $teamProps[0]) -ne ($null -eq $teamProps[1])) {

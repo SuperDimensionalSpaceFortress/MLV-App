@@ -272,6 +272,15 @@ OMP_SWEEP_ARMS = {"t16": (16, 16, False), "t8": (8, 4, False), "t4": (4, 2, Fals
 OMP_SWEEP_LEGS = {f"legs/m16-1243-display-{mode}-s1-teampart-{arm}.json": f"legs/m16-1243-display-{mode}-s1-teampart.json"
                   for mode in ("fullscreen", "windowed") for arm in OMP_SWEEP_ARMS}
 SHIPPED_LEGS = (*SHIPPED_LEGS, *OMP_SWEEP_LEGS)
+# PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms ABOVE the old cap of 16, up to the venue's 20 logical CPUs (t16p20 = 16 recon + 20 prep, t20 = 20+20), of the two
+# s1 -teampart sources (windowed and fullscreen), keyed to the T16 twin each one copies. Each is its T16 twin except legId, card, the two OMP counts and
+# generatorArgs.playbackMaxThreads 20 (the knob that lifts the product's default playback cap of 16 for the run; the product then allows up to
+# QThread::idealThreadCount()). TeamPartitionLegSpecTests pins their shape. (suffix -> (reconOmpThreads, prepOmpThreads))
+OMP_CAP_ARMS = {"t16p20": (16, 20), "t20": (20, 20)}
+OMP_CAP_CARD = "PLAYBACK-CPU-OMP-CAP-ABOVE-16-1"
+OMP_CAP_LEGS = {f"legs/m16-1243-display-{mode}-s1-teampart-{arm}.json": f"legs/m16-1243-display-{mode}-s1-teampart-t16.json"
+                for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *OMP_CAP_LEGS)
 # BACHELOR-1457-CPU-HEADROOM-UTIL-SPECS-1: the utilisation-sampler (generatorArgs.utilSample true) twins of the two M16-1457 unpaced s1 headroom legs (windowed and
 # fullscreen), keyed to the source each one twins. Each is its source except legId, card and utilSample (backends stay cuda + cpu, Look Assist stays forced on both);
 # both stay unpaced swap-interval-0 presentTrace LIGHT legs and carry presentTearingExpectedReason like their sources.
@@ -1362,10 +1371,18 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertEqual(text.count("MLVAPP_PLAYBACK_PREP_OMP_THREADS"), 1)
         self.assertIn("'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',\n" + lines, text)
         self.assertEqual(text.replace(lines, ""), plain, "the partition is the only difference from the plain job")
-        for name, extra in (("recon only", ["-ReconOmpThreads", "12"]), ("prep only", ["-PrepOmpThreads", "6"]), ("17", ["-ReconOmpThreads", "17", "-PrepOmpThreads", "6"])):
+        for name, extra in (("recon only", ["-ReconOmpThreads", "12"]), ("prep only", ["-PrepOmpThreads", "6"]), ("21", ["-ReconOmpThreads", "21", "-PrepOmpThreads", "6"]),
+                            ("prep 21", ["-ReconOmpThreads", "6", "-PrepOmpThreads", "21"]), ("playback cap 21", ["-PlaybackMaxThreads", "21"])):
             with self.subTest(refused=name):
                 proc = run_pwsh(self.generator_command(GENERATOR, self.tmp / f"tp-bad-{name.replace(' ', '-')}.job.ps1", extra))
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: 20 (the venue's logical CPU count) is the new bound on all three, and 16 stays accepted
+        for name, extra in (("20+20", ["-ReconOmpThreads", "20", "-PrepOmpThreads", "20", "-PlaybackMaxThreads", "20"]),
+                            ("16+20", ["-ReconOmpThreads", "16", "-PrepOmpThreads", "20", "-PlaybackMaxThreads", "20"]),
+                            ("16+16", ["-ReconOmpThreads", "16", "-PrepOmpThreads", "16"])):
+            with self.subTest(accepted=name):
+                proc = run_pwsh(self.generator_command(GENERATOR, self.tmp / f"tp-ok-{name}.job.ps1", extra))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         for mapping in ("if ($spec.generatorArgs.PSObject.Properties['reconOmpThreads']) { $gen['ReconOmpThreads'] = [int]$spec.generatorArgs.reconOmpThreads }",
                         "if ($spec.generatorArgs.PSObject.Properties['prepOmpThreads']) { $gen['PrepOmpThreads'] = [int]$spec.generatorArgs.prepOmpThreads }"):
@@ -1375,7 +1392,9 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
         ga = schema["properties"]["generatorArgs"]
         for key in ("reconOmpThreads", "prepOmpThreads"):
-            self.assertEqual((ga["properties"][key]["type"], ga["properties"][key]["minimum"], ga["properties"][key]["maximum"]), ("integer", 1, 16))
+            self.assertEqual((ga["properties"][key]["type"], ga["properties"][key]["minimum"], ga["properties"][key]["maximum"]), ("integer", 1, 20))
+        self.assertEqual((ga["properties"]["playbackMaxThreads"]["type"], ga["properties"]["playbackMaxThreads"]["minimum"], ga["properties"]["playbackMaxThreads"]["maximum"]),
+                         ("integer", 1, 20))
         self.assertEqual(ga["dependentRequired"]["reconOmpThreads"], ["prepOmpThreads"])
         self.assertEqual(ga["dependentRequired"]["prepOmpThreads"], ["reconOmpThreads"])
 
@@ -9306,6 +9325,14 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["generatorArgs"]["telemetryArm"], "LIGHT", path.name)
                 self.assertNotIn("unpaced", spec["generatorArgs"], path.name)   # paced: no unpaced or presentTrace switch
                 self.assertNotIn("presentTrace", spec["generatorArgs"], path.name)
+            elif spec["card"] == OMP_CAP_CARD:   # the team-size arms above 16 (t16p20, t20) of the s1 -teampart legs, named by arm
+                self.assertIn("legs/" + path.name, OMP_CAP_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s1-teampart-(t16p20|t20)$", path.name)
+                self.assertEqual(spec["generatorArgs"]["telemetryArm"], "LIGHT", path.name)
+                self.assertEqual(spec["generatorArgs"]["playbackMaxThreads"], 20, path.name)
+                self.assertNotIn("unpaced", spec["generatorArgs"], path.name)   # paced: no unpaced or presentTrace switch
+                self.assertNotIn("presentTrace", spec["generatorArgs"], path.name)
             elif spec["card"] == "PLAYBACK-VSYNC-DEFAULT-1":   # the swap-interval-1 twins of the display-matrix legs, named by their cell
                 self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124]-vsync1$", path.name)
@@ -9718,6 +9745,9 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1: the OpenMP team-size sweep arms (t16 / t8 / t4) and the LIGHT utilisation-sampler twin (util-light) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size / utilisation-sampler A/B arm of the s1 team-partition source: its figures compare it with that source on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")},
+    # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
+    **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
+       for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
 }
 
 
@@ -24979,6 +25009,52 @@ class TeamPartitionLegSpecTests(unittest.TestCase):
                 self.assertIs(twin["criteria"]["acceptance"]["cuda"][0]["value"], True)   # lookAssistForced eq true: Look Assist ON (D4b)
                 self.assertEqual(twin["look"]["lookFlavor"], "cinematic")
 
+    def test_each_omp_cap_twin_differs_from_its_t16_twin_only_in_the_allowed_fields(self) -> None:
+        """PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: each of the four specs (t16p20 / t20 of the windowed and fullscreen s1 -teampart sources) is its T16 twin (from
+        45ef2f11d) except legId (the s1 -teampart id + -<arm>), card, generatorArgs.reconOmpThreads / prepOmpThreads and generatorArgs.playbackMaxThreads 20, which
+        lifts the product's default playback cap of 16 for the run. Clip, backends, scale, display mode, the Look Assist ON cinematic look block (D4b: Look Assist
+        is never flipped), criteria and timeouts stay equal in value and key order; every spec stays LIGHT and paced, and parses against the schema."""
+        self.assertEqual(len(OMP_CAP_LEGS), 4)
+        self.assertEqual(OMP_CAP_ARMS, {"t16p20": (16, 20), "t20": (20, 20)})
+        for rel, t16_rel in OMP_CAP_LEGS.items():
+            with self.subTest(leg=rel):
+                twin = json.loads((DV / rel).read_text(encoding="utf-8"))
+                t16 = json.loads((DV / t16_rel).read_text(encoding="utf-8"))
+                self.jsonschema.validate(twin, self.schema)
+                self.assertIn(t16_rel, OMP_SWEEP_LEGS)
+                arm = rel[len(t16_rel) - len("t16.json"):-len(".json")]
+                self.assertIn(arm, OMP_CAP_ARMS)
+                recon, prep = OMP_CAP_ARMS[arm]
+                self.assertEqual(twin["legId"], Path(rel).stem, "a leg's id is its file name")
+                self.assertEqual(twin["legId"], t16["legId"][:-len("t16")] + arm)
+                self.assertEqual(twin["card"], OMP_CAP_CARD)
+                ga = dict(twin["generatorArgs"])
+                self.assertEqual(ga.pop("reconOmpThreads"), recon)
+                self.assertEqual(ga.pop("prepOmpThreads"), prep)
+                self.assertEqual(ga.pop("playbackMaxThreads"), 20)
+                t16_ga = dict(t16["generatorArgs"])
+                self.assertEqual((t16_ga.pop("reconOmpThreads"), t16_ga.pop("prepOmpThreads")), (16, 16))
+                self.assertNotIn("playbackMaxThreads", t16_ga)
+                self.assertEqual(ga, t16_ga, "every other generatorArgs key is the T16 twin's (LIGHT arm, quiescence threshold; no unpaced, presentTrace or utilSample)")
+                self.assertEqual(ga["telemetryArm"], "LIGHT")
+                self.assertNotIn("disableLookAssist", twin["generatorArgs"])
+                rest = dict(twin, legId=t16["legId"], card=t16["card"], generatorArgs=t16["generatorArgs"])
+                self.assertEqual(rest, t16)
+                self.assertEqual(list(twin), list(t16), "the T16 twin's keys in the T16 twin's order")
+                self.assertIs(twin["criteria"]["acceptance"]["cuda"][0]["value"], True)   # lookAssistForced eq true: Look Assist ON (D4b)
+                self.assertEqual(twin["look"]["lookFlavor"], "cinematic")
+
+    def test_the_cap_card_declares_its_venue_roles_like_its_t16_twin(self) -> None:
+        """Adversary A1 on 17a37331 (the sweep card) applies here: a card venues.json does not name gives every leg defaultRole supplementary on BOTH venues, so none
+        could supply acceptance evidence. The cap card declares the roles of the twin it copies."""
+        venues = json.loads((DV / "venues.json").read_text(encoding="utf-8"))
+        self.assertEqual(venues["roles"][OMP_CAP_CARD], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
+        for rel, t16_rel in OMP_CAP_LEGS.items():
+            with self.subTest(leg=rel):
+                twin = json.loads((DV / rel).read_text(encoding="utf-8"))
+                t16 = json.loads((DV / t16_rel).read_text(encoding="utf-8"))
+                self.assertEqual(venues["roles"][twin["card"]], venues["roles"][t16["card"]], "a spec plays the role of the T16 twin it copies")
+
     def test_the_sweep_card_declares_its_venue_roles_like_its_teampart_source(self) -> None:
         """Adversary A1 on 17a37331: the sweep legs carry card PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1, which venues.json did not name, so Get-DvVenueRole gave every
         sweep leg defaultRole supplementary on BOTH venues and none could supply acceptance evidence. Their sources (card DUAL-VENUE-DISPLAY-MATRIX-1) are
@@ -24993,17 +25069,20 @@ class TeamPartitionLegSpecTests(unittest.TestCase):
 
     def test_no_other_leg_sets_the_keys(self) -> None:
         for path in sorted((DV / "legs").glob("*.json")):
-            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS:   # (the sweep twins set them on purpose: test_each_omp_sweep_twin...)
+            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS:   # (the sweep and cap twins set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin...)
                 continue
             with self.subTest(leg=path.name):
                 ga = json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}
                 self.assertNotIn("reconOmpThreads", ga)
                 self.assertNotIn("prepOmpThreads", ga)
 
-    def test_the_keys_are_integers_1_to_16_both_or_neither(self) -> None:
+    def test_the_keys_are_integers_1_to_20_both_or_neither(self) -> None:
         twin = json.loads((DV / next(iter(TEAMPART_LEGS))).read_text(encoding="utf-8"))
         for key in ("reconOmpThreads", "prepOmpThreads"):
-            for bad in (0, 17, "12", 12.5, True, None):
+            for good in (1, 16, 20):   # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: 20 is accepted
+                with self.subTest(key=key, accepted=good):
+                    self.jsonschema.validate(dict(twin, generatorArgs=dict(twin["generatorArgs"], **{key: good})), self.schema)
+            for bad in (0, 21, "12", 12.5, True, None):   # 21 is refused
                 with self.subTest(key=key, value=repr(bad)):
                     with self.assertRaises(self.jsonschema.ValidationError):
                         self.jsonschema.validate(dict(twin, generatorArgs=dict(twin["generatorArgs"], **{key: bad})), self.schema)
@@ -25146,17 +25225,55 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
         # A4 on 84d66a4b: 12.0 / 6.0 passed the shape check and became INVALID after the run. The repo's convention (look.contactSheetFrames) refuses a
         # JSON number with a fraction as no whole number BEFORE a lease opens, so it is refused there, with the same rule the evidence applies.
         for ga in ({"reconOmpThreads": 12.0, "prepOmpThreads": 6.0}, {"reconOmpThreads": 1.0, "prepOmpThreads": 16.0}, {"reconOmpThreads": 12, "prepOmpThreads": "6"},
-                   {"reconOmpThreads": 0, "prepOmpThreads": 6}, {"reconOmpThreads": 17, "prepOmpThreads": 6}, {"reconOmpThreads": True, "prepOmpThreads": 6},
-                   {"reconOmpThreads": 12}, {"prepOmpThreads": 6}):
+                   {"reconOmpThreads": 0, "prepOmpThreads": 6}, {"reconOmpThreads": 21, "prepOmpThreads": 6}, {"reconOmpThreads": 6, "prepOmpThreads": 21},
+                   {"reconOmpThreads": True, "prepOmpThreads": 6}, {"reconOmpThreads": 12}, {"prepOmpThreads": 6}):
             with self.subTest(generatorArgs=ga):
                 refusal = self.shape_refusal({"schema": "mlv-app/dual-venue-leg/v1", "legId": "x", "generatorArgs": ga})
                 self.assertIsNotNone(refusal, ga)
                 self.assertIn("generatorArgs.", refusal)
-        for ga in ({"reconOmpThreads": 12, "prepOmpThreads": 6}, {"reconOmpThreads": 1, "prepOmpThreads": 16}, {"telemetryArm": "LIGHT"}):
+                if 21 in ga.values():
+                    self.assertIn("from 1 to 20", refusal)   # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the message names the new bound
+        for ga in ({"reconOmpThreads": 12, "prepOmpThreads": 6}, {"reconOmpThreads": 1, "prepOmpThreads": 16}, {"reconOmpThreads": 20, "prepOmpThreads": 20},
+                   {"reconOmpThreads": 16, "prepOmpThreads": 20}, {"telemetryArm": "LIGHT"}):
             with self.subTest(accepted=ga):
                 self.assertIsNone(self.shape_refusal({"schema": "mlv-app/dual-venue-leg/v1", "legId": "x", "generatorArgs": ga}))
 
     OFF_RECORD = staticmethod(lambda session=3: TeamPartitionEvidenceTests.record("off", "0", "0", session=session, cores="16", pointwise="16"))
+
+    def test_the_honoured_check_expects_the_requested_counts_at_20_not_the_clamped_16(self) -> None:
+        """PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the check builds its expected text from the REQUESTED counts, so a 20+20 request is HONOURED only when the app's omp_teams
+        record reports partition=20+20 recon_omp=20 recon_cpu_cores=20 prep_omp=20 prep_pointwise=20 override=0 (and thread_limit >= 20, dynamic=0, max_active_levels > 0).
+        The default playback cap of 16 (a leg without playbackMaxThreads 20) reports the clamped 16+16: that is NOT_HONOURED, never passed by weakening the check."""
+        t20 = {"generatorArgs": {"reconOmpThreads": 20, "prepOmpThreads": 20, "playbackMaxThreads": 20}}
+        t16p20 = {"generatorArgs": {"reconOmpThreads": 16, "prepOmpThreads": 20, "playbackMaxThreads": 20}}
+        v = self.verdict(t20, self.log(self.record("20+20", recon="20", prep="20", cores="20", pointwise="20")))
+        self.assertEqual((v["requested"], v["observed"], v["verdict"], v["blocks"]), ("20+20", "20+20", "HONOURED", False), v)
+        v = self.verdict(t16p20, self.log(self.record("16+20", recon="16", prep="20", cores="16", pointwise="20", limit="20")))
+        self.assertEqual((v["requested"], v["observed"], v["verdict"], v["blocks"]), ("16+20", "16+20", "HONOURED", False), v)
+        for name, spec, rec in (("t20 clamped to 16+16 by the default cap", t20, self.record("16+16", recon="16", prep="16", cores="16", pointwise="16")),
+                                ("t20 recon clamped", t20, self.record("16+20", recon="16", prep="20", cores="16", pointwise="20")),
+                                ("t20 reported as 20+16", t20, self.record("20+16", recon="20", prep="16", cores="20", pointwise="16")),
+                                ("t20 under a thread limit of 16", t20, self.record("20+20", recon="16", prep="16", cores="20", pointwise="20", limit="16")),
+                                ("t20 whose record claims 20+20 above its own limit of 16", t20, self.record("20+20", recon="20", prep="20", cores="20", pointwise="20", limit="16")),
+                                ("t16p20 clamped to 16+16", t16p20, self.record("16+16", recon="16", prep="16", cores="16", pointwise="16"))):
+            with self.subTest(case=name):
+                v = self.verdict(spec, self.log(rec))
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    def test_the_worker_thread_evidence_accepts_a_cap_of_20_and_refuses_21(self) -> None:
+        """PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: Get-DvWorkerThreadsEvidence reads generatorArgs.playbackMaxThreads with the same bound as the schema, 1..20."""
+        def start(n: int) -> str:
+            return f"playback_smoke.measured_session id=3\nplayback_smoke.start session=3 position=0 scale_request=1 quality_mode=0 worker_threads={n} start_serial=2 env_force_threads=0\n"
+        for cap, want in ((20, "HONOURED"), (16, "HONOURED"), (21, "NOT_HONOURED")):
+            with self.subTest(cap=cap):
+                expr = ("$log = $env:DVE_LOG\n$w = Get-DvWorkerThreadsEvidence -Spec (@{ generatorArgs = @{ playbackMaxThreads = " + str(cap) + " } }) -LogText $log"
+                        f" -Summary ([pscustomobject]@{{ result = 'MEASUREMENT_CAPTURED'; playbackMaxThreadsRequested = {cap}; playbackMaxThreadsSmoke = '{cap}'; playbackWorkerThreadsRead = {cap} }})\n"
+                        "[ordered]@{ verdict = $w.verdict; blocks = $w.blocks; reason = $w.reason } | ConvertTo-Json -Compress")
+                proc, out = run_pwsh_json(expr, DVE_LOG=start(cap))
+                self.assertIsNotNone(out, proc.stdout + proc.stderr)
+                self.assertEqual(out["verdict"], want, out)
+                if want != "HONOURED":
+                    self.assertIn("from 1 to 20", out["reason"] or "")
 
     def test_honoured_only_when_the_measured_session_reports_the_partition(self) -> None:
         for name, rec in (("bare", self.record()), ("crash-forensics prefix", self.PREFIX + self.record()),
