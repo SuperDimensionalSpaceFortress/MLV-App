@@ -383,15 +383,27 @@ function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
     $w
 }
 # r9 pass 2 (adversary-84291577.json A1): the one report spelling of both um-run refusals (too little left for its waits; still running at the cutoff)
-function Write-UmRunWaitsCutoff([string]$Detail) {
-    Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail"
+# r9 pass 3 (adversary-bab29ded.json A1): -PastCutoff (um-run still running AT the hard cutoff) writes the line to stdout only and exits 3 itself: the -GateLog append can stall on a
+# share or throw (a sharing violation), and either held the caller past the cutoff or lost the exit 3. The gate log does not get that one line; the caller's captured stdout does.
+function Write-UmRunWaitsCutoff([string]$Detail, [switch]$PastCutoff) {
+    if (-not $PastCutoff) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail"; return }
+    $now = Get-WaitNowUtc
+    try { Write-Output "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]($now - $t0).TotalSeconds) phase=um-run-waits job=$jobId $Detail" } catch { }
+    exit 3
+}
+# r9 pass 3 (adversary-bab29ded.json A2): the um-run call, a { } literal of this file (its only writer), run in-process without a hard cutoff and on Invoke-UmRunByHardCutoff's runspace
+# with one. It calls um-run.ps1 beside this folder (the one launch, the same call as before) and nothing else.
+$script:UmRunWorker = {
+    param($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter)
+    $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec $umWaits.TimeoutSec -MaxQueueWaitSec $umWaits.MaxQueueWaitSec -MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)
+    $out
 }
 # r9 pass 2 (adversary-84291577.json A1): the um-run call on its own runspace, waited for until the hard cutoff on the monotonic clock (WaitOne; Get-WaitNowUtc is $t0 plus the Stopwatch
 # time since $t0Ts). Past it: .timedOut, the runspace is asked to stop and is not waited for (a thread blocked in share I/O ends with this process). Else .out is the call's output, and a
 # terminating error inside um-run is rethrown with its own message, as the in-process call threw it.
-function Invoke-UmRunByHardCutoff([scriptblock]$Call, [object[]]$CallArgs) {
+function Invoke-UmRunByHardCutoff([object[]]$CallArgs) {
     $ps = [PowerShell]::Create()
-    [void]$ps.AddScript($Call.ToString())
+    [void]$ps.AddScript($script:UmRunWorker.ToString())
     foreach ($a in $CallArgs) { [void]$ps.AddArgument($a) }
     $h = $ps.BeginInvoke()
     $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
@@ -1729,16 +1741,12 @@ while ($true) {
     # r9 pass 2 (adversary-84291577.json A1): the cut waits bound um-run's own polling, not a stall inside it (a share-root GetAttributes, a job copy) or its wall-clock deadlines
     # (a clock stepped back stretches them). With a hard cutoff the call runs on its own runspace and is waited for on the MONOTONIC clock only until the cutoff (Invoke-UmRunByHardCutoff);
     # past it nothing is read or published (GATE_CUTOFF phase=um-run-waits, exit 3, or a measured earlier reading's verdict, which Stop-AtHardCutoffBeforeVerdict then refuses too).
-    # Without one the call runs in-process exactly as before.
-    $umCall = {
-        param($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter)
-        $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec $umWaits.TimeoutSec -MaxQueueWaitSec $umWaits.MaxQueueWaitSec -MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)
-        $out
-    }
+    # Without one the call runs in-process exactly as before. The call is $script:UmRunWorker (r9 pass 3, adversary-bab29ded.json A2).
     $umArgs = @($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter)
     try {
-        $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $umCall @umArgs) } } else { Invoke-UmRunByHardCutoff $umCall $umArgs })
-        if ($umRes.timedOut) { Write-UmRunWaitsCutoff "(submitted, not answered by the cutoff): um-run was still running at the caller's -HardCutoffUtc/-HardCutoffTs (a stall inside it, or its wall clock stepped), no reading published"; if ($null -ne $last) { break }; exit 3 }
+        $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })
+        # r9 pass 3 (adversary-bab29ded.json A1): past the cutoff the report is stdout only and the exit 3 is Write-UmRunWaitsCutoff's own (no log append, nothing after it)
+        if ($umRes.timedOut) { Write-UmRunWaitsCutoff "(submitted, not answered by the cutoff): um-run was still running at the caller's -HardCutoffUtc/-HardCutoffTs (a stall inside it, or its wall clock stepped), no reading published" -PastCutoff }
         $out = @($umRes.out)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
         $line = @(([string]$r.stdout) -split "`r?`n" | Where-Object { $_ -like 'VENUE_QUIET=*' }) | Select-Object -Last 1

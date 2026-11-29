@@ -891,11 +891,13 @@ exit $LASTEXITCODE
         call = call[:call.index("\n")]
         for p in ("TimeoutSec", "MaxQueueWaitSec", "MaxClaimedWaitSec", "MaxAdmissionWaitSec"):
             self.assertIn(f"-{p} $umWaits.{p} ", call, "each of um-run's waits is the cut one")
-        loop = quiet[quiet.rindex("if (Test-WaitCutoffRefusesProbe) {", 0, quiet.index("$out = @(& $umRun ")):quiet.index("$out = @(& $umRun ")]
+        # r9 pass 3 (adversary-bab29ded.json A2): the call is the top-level $script:UmRunWorker literal, so the loop is read up to where it hands over the call's arguments
+        loop = quiet[quiet.rindex("if (Test-WaitCutoffRefusesProbe) {", 0, quiet.index("$umArgs = @(")):quiet.index("$umArgs = @(")]
         self.assertIn("$umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds }", loop, "the time left is read after the last ask, right before um-run")
         self.assertIn("if ($null -eq $umWaits) { Write-UmRunWaitsCutoff \"(written, not submitted)", loop, "too little left submits nothing")
         # r9 pass 2 (adversary-84291577.json A1): with a hard cutoff the call itself is waited for only until the cutoff
-        self.assertIn("$umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $umCall @umArgs) } } else { Invoke-UmRunByHardCutoff $umCall $umArgs })", quiet)
+        self.assertIn("$umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })", quiet)
+        self.assertEqual(quiet.count("$script:UmRunWorker = {"), 1, "the worker literal has one writer")
         rng = random.Random(20261129)
         lefts = [Fraction(-5), Fraction(0), Fraction(999, 1000), Fraction(5), Fraction(9), Fraction(99, 10), Fraction(10), Fraction(21, 2), Fraction(11), Fraction(14),
                  Fraction(25), Fraction(259, 10), Fraction(26), Fraction(53, 2), Fraction(27), Fraction(40),
@@ -964,6 +966,33 @@ exit $LASTEXITCODE
                 self.assertLess(ended, cutoff + timedelta(seconds=8), f"the caller was held past the hard cutoff by a stalled um-run: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
                 self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(submitted, not answered by the cutoff\)", text)
                 self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_adversary_bab29ded_a1_the_um_run_cutoff_report_is_not_held_by_a_stalled_gate_log_append(self) -> None:
+        # adversary-bab29ded.json A1: at the cutoff Invoke-UmRunByHardCutoff returned, but its GATE_CUTOFF report went through Write-Gate, whose -GateLog append can stall (a UNC log) or
+        # throw, holding the caller past the cutoff or losing exit 3. The seam stalls Write-Gate's append for any GATE_CUTOFF line until 30 s past the cutoff, and um-run stalls past
+        # it too: the caller still returns within 8 s of the cutoff, exit 3, the report on stdout.
+        share = self.case / "empty-share-bab29ded-a1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=14)).replace(microsecond=0)
+        quiet, root = self.stalled_log_tree("bab29ded-a1", [{"samples": [1, 1, 1], "stallUntilUtc": (cutoff + timedelta(seconds=30)).isoformat()}])
+        work = self.case / "quiet-work-bab29ded-a1"
+        work.mkdir()
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env={**os.environ, "WVQ_STALL_PATTERN": r"^GATE_CUTOFF ", "WVQ_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()})
+        text, hung = self.run_reaped(p, 120)
+        ended = datetime.now(timezone.utc)
+        self.assertFalse(hung, text)
+        starts = self.umrun_call_starts(root)
+        self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted: {text}")
+        self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"um-run was called too close to the cutoff (host too slow for this case): {starts} {text}")
+        self.assertLess(ended, cutoff + timedelta(seconds=8), f"the cutoff report's log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+        self.assertEqual(p.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(submitted, not answered by the cutoff\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
 
     def test_adversary_30a7d87c_a1_the_jobs_not_after_is_a_real_wall_instant_checked_against_an_exact_oracle(self) -> None:
         # adversary-30a7d87c.json A1: the job's notAfterUtc was $hardCutoff, an instant in the child's synthetic frame ($t0 plus the time since $t0Ts). A pause between the $t0Ts and $t0 reads
