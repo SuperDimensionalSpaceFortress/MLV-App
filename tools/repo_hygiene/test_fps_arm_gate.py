@@ -1624,7 +1624,8 @@ ENVIRONMENT_READER_ALLOWED_PATHS = frozenset({"tools/profiling/FpsArmGate.psm1",
 def _callers_of_the_environment_reader(files: list[tuple[str, str]]) -> list[str]:
     """The repo-relative paths, among the (path, text) pairs given, that name the raw environment reader and are not the module or this test."""
     # case-insensitive: PowerShell resolves a command name without regard to case (adversary r10 pass A6)
-    return sorted(path for path, text in files if ENVIRONMENT_READER.lower() in text.lower() and path.replace("\\", "/") not in ENVIRONMENT_READER_ALLOWED_PATHS)
+    # PKG-NAME-FOLD-1 r2: no backslash fold. The paths are git's ('/'-separated); a backslash in one is part of a legal name, never a separator.
+    return sorted(path for path, text in files if ENVIRONMENT_READER.lower() in text.lower() and path not in ENVIRONMENT_READER_ALLOWED_PATHS)
 
 
 def _spec(**generator_args: str) -> str:
@@ -1823,6 +1824,15 @@ class ObserverControlTests(_Probe):
         ])
         self.assertEqual(reported, ["tools/profiling/lower-case-reader.ps1", "tools/profiling/some-reader.ps1"])
 
+    def test_pkgnamefold1_g11_a_tracked_name_holding_a_backslash_is_not_the_allowed_module(self) -> None:
+        # PKG-NAME-FOLD-1 r2 (SIBLING_SWEEP of the packager fold): git grep lists tracked paths with '/', so the old path.replace("\\", "/") only ever changed a name whose backslash is a legal
+        # character (Linux, macOS), turning the single-component name 'tools\profiling\FpsArmGate.psm1' into the allowlisted module path and hiding a caller of the raw reader from the guard.
+        reported = _callers_of_the_environment_reader([
+            ("tools\\profiling\\FpsArmGate.psm1", "$arm = Get-FpsArmFromEnvironment $env @()"),
+            ("tools/profiling/FpsArmGate.psm1", "function Get-FpsArmFromEnvironment { }"),
+        ])
+        self.assertEqual(reported, ["tools\\profiling\\FpsArmGate.psm1"])
+
     @unittest.skipIf(shutil.which("git") is None, "git is not on PATH")
     def test_g11_no_tracked_file_outside_the_module_calls_the_raw_environment_reader(self) -> None:
         # The raw environment reader judges an environment list WITHOUT the launch members every producer records, so a caller that holds a recorded launch must go through
@@ -1909,7 +1919,7 @@ class ObserverControlTests(_Probe):
             doc = json.loads(spec.read_text(encoding="utf-8"))
             self.assertIs(doc["generatorArgs"].get("midPlayWindowToggles"), True, spec.name)
             self.assertEqual(doc["generatorArgs"].get("telemetryArm"), "LIGHT", spec.name)
-        path = str(specs[0]).replace("\\", "/")
+        path = specs[0].as_posix()   # PKG-NAME-FOLD-1 r2: Windows separators become '/', a Linux backslash stays part of the name
         spec_expr = f"(Get-Content -Raw -LiteralPath '{path}' | ConvertFrom-Json)"
         out = self.ok(
             f"$s = {spec_expr}\n"
@@ -3580,6 +3590,54 @@ class EnvelopePreemptR1ResidueTests(_Probe):
                 "Write-Host ('EXACT=' + ($n -cmatch $pat)); Write-Host ('LF=' + (($n + \"`n\") -cmatch $pat))\n")
         got = dict(line.split("=", 1) for line in self.ok(body).split() if "=" in line)
         self.assertEqual((got.get("EXACT"), got.get("LF")), ("True", "False"), got)
+
+    # ---- PKG-NAME-FOLD-1 r1 (adversary d778dd72 A1, introduced at r10): a legal filename backslash must never be folded into a path separator ----
+
+    @staticmethod
+    def _name_fold_source(path: Path) -> str:
+        src = path.read_text(encoding="utf-8")
+        start = src.index("function ConvertTo-ArtifactName")
+        return src[start:src.index("function Get-GitScalar", start)] + "\n"
+
+    @requires_pwsh
+    def test_pkgnamefold1_a1_a_legal_backslash_in_a_name_is_not_a_separator_so_a_regular_file_is_not_the_private_directory(self) -> None:
+        # PKG-NAME-FOLD-1 r1 (adversary d778dd72 A1, introduced at r10). The input that reaches the code path is the string System.IO.Path.GetRelativePath returns for a run-root file. On Linux a regular
+        # file named '.pkg-<32 hex>\evidence.txt' (a legal name; a backslash is not a separator there) comes back from it as exactly that string. The packager folded the backslash to '/', read the first segment as
+        # its private directory and left the file out of the packet and the manifest. A literal backslash cannot be in a Windows name, so the case is run on the string, with the separator the platform would
+        # report: '/' (Linux, macOS) keeps the name whole and is not private; '\' (Windows) still folds it to a separator and IS the private directory.
+        src = self._name_fold_source(self.PACKAGER)
+        hexs = "0123456789abcdef" * 2
+        body = src + (
+            f"$n = '.pkg-{hexs}' + [char]92 + 'evidence.txt'\n"
+            "$linux = ConvertTo-ArtifactName -Relative $n -Separator ([char]47)\n"
+            "$win = ConvertTo-ArtifactName -Relative $n -Separator ([char]92)\n"
+            "Write-Host ('LINUX_NAME_KEPT=' + ($linux -ceq $n)); Write-Host ('LINUX_PRIVATE=' + (Test-PrivatePacketName -Name $linux))\n"
+            f"Write-Host ('WIN_NAME=' + $win); Write-Host ('WIN_PRIVATE=' + (Test-PrivatePacketName -Name $win))\n"
+            "$a = ConvertTo-ArtifactName -Relative ('a' + [char]92 + 'b.txt') -Separator ([char]47); $b = ConvertTo-ArtifactName -Relative 'a/b.txt' -Separator ([char]47)\n"
+            "Write-Host ('DISTINCT=' + ($a -cne $b))\n")
+        got = dict(line.split("=", 1) for line in self.ok(body).split() if "=" in line)
+        self.assertEqual(got.get("LINUX_NAME_KEPT"), "True", got)
+        self.assertEqual(got.get("LINUX_PRIVATE"), "False", f"a regular file whose name holds a backslash was read as the private directory: {got}")
+        self.assertEqual(got.get("WIN_NAME"), f".pkg-{hexs}/evidence.txt", got)
+        self.assertEqual(got.get("WIN_PRIVATE"), "True", got)
+        self.assertEqual(got.get("DISTINCT"), "True", f"a\\b.txt and a/b.txt folded to one packet name: {got}")
+
+    @requires_pwsh
+    def test_pkgnamefold1_a1_end_to_end_a_regular_file_named_like_the_private_directory_with_a_backslash_is_packaged_and_listed(self) -> None:
+        # the same input on a volume where it exists (Linux, macOS); on Windows a backslash cannot be in a name, so the string case above is the proof there
+        if os.sep != "/":
+            self.skipTest("a backslash cannot be part of a file name on this platform")
+        import zipfile
+        repo, run, _ = self._pkg_fixture()
+        odd = ".pkg-" + "b" * 32 + "\\evidence.txt"
+        (run / odd).write_text("kept", encoding="utf-8")
+        packet = self.tmp / "out" / "packet.zip"
+        proc = self._package(repo, "-RunRoot", str(run), "-PacketPath", str(packet))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        manifest = json.loads(proc.stdout)
+        self.assertIn(odd, [entry["relativePath"] for entry in manifest["files"]])
+        with zipfile.ZipFile(packet) as archive:
+            self.assertIn(odd, archive.namelist())
 
 
 if __name__ == "__main__":

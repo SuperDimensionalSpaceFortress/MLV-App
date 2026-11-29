@@ -91,12 +91,32 @@ function New-BytesArtifact {
     }
 }
 
+function ConvertTo-ArtifactName {
+    # PKG-NAME-FOLD-1 r1 (adversary d778dd72 A1, introduced at r10): the packet name of a path GetRelativePath returned. A backslash is a path separator ONLY where the platform says so (Windows); on Linux and
+    # macOS it is a legal character in a file name, and folding it to '/' made a regular file '.pkg-<32 hex>\evidence.txt' read as the packager's private directory (silently left out of the packet and the manifest)
+    # and made 'a\b.txt' and 'a/b.txt' one name. The separator is a parameter so the rule can be exercised for both platforms from one.
+    param(
+        [Parameter(Mandatory = $true)][string]$Relative,
+        [char]$Separator = [System.IO.Path]::DirectorySeparatorChar
+    )
+    if ($Separator -eq [char]92) { return $Relative.Replace([string][char]92, '/') }
+    return $Relative
+}
+
+function Test-PrivatePacketName {
+    # Is the packet name below a packager's private DIRECTORY (".pkg-" + 32 hex, an ancestor segment, never the leaf)? The name is split only at '/', which ConvertTo-ArtifactName leaves as the
+    # separator, so a backslash that is part of a Linux name never makes a segment.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $segments = @($Name.Split('/'))
+    @($segments | Select-Object -SkipLast 1 | Where-Object { $_ -cmatch '^\.pkg-[0-9a-f]{32}\z' }).Count -gt 0   # r10 (adversary aea99770 A2): \z, never $, which also matches before a final LF (a legal Linux name)
+}
+
 function Get-RelativeArtifactPath {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
         [Parameter(Mandatory = $true)][string]$Path
     )
-    return ([System.IO.Path]::GetRelativePath($Root, $Path) -replace '\\', '/')
+    return (ConvertTo-ArtifactName -Relative ([System.IO.Path]::GetRelativePath($Root, $Path)))
 }
 
 function Get-GitScalar {
@@ -424,9 +444,7 @@ try {
     foreach ($diskFile in @(Get-ChildItem -LiteralPath $runRootResolved -Recurse -File -Force | Sort-Object FullName)) {
         $diskPath = $diskFile.FullName
         $relative = Get-RelativeArtifactPath -Root $runRootResolved -Path $diskPath
-        $segments = @($relative.Split('/'))
-        $isPrivate = @($segments | Select-Object -SkipLast 1 | Where-Object { $_ -cmatch '^\.pkg-[0-9a-f]{32}\z' }).Count -gt 0   # r10 (adversary aea99770 A2): \z, never $, which also matches before a final LF (a legal Linux name)
-        if ($isPrivate) { continue }
+        if (Test-PrivatePacketName -Name $relative) { continue }   # PKG-NAME-FOLD-1 r1: the private directory is the exact path component, never a name made by folding a Linux backslash
         if ($heldBytes.Contains($relative)) { continue }
         $aliasOf = @($heldPairs | Where-Object { Test-FpsPathAlias $_.Path $diskPath })
         if ($aliasOf.Count -gt 0) {
