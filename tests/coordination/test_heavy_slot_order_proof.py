@@ -54,7 +54,9 @@ def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: 
                     t = json.loads(line)["ticket"]
                 except (ValueError, KeyError, TypeError):
                     continue
-                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
+                if not isinstance(t, str):  # r13: a line whose ticket is a JSON array has no receipt file of its own
+                    continue
+                body ={"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
                 text = (receipt_text or {}).get(t)  # r12: a test may replace a receipt's text (wrong ticket, no ticket, array root)
                 (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body) if text is None else text, encoding="utf-8")
     done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
@@ -534,6 +536,88 @@ def test_r13_b1_property_no_control_character_in_any_result_field_can_frame_a_se
     done = _proof_stdout(tmp_path, [_class_line("exclusive-short", "20261128T120000000Z-999-ffeedd")], ticket)
     _assert_one_unknown_record(done)
     assert not CONTROL_RE.search(done.stdout.rstrip("\r\n")), repr(done.stdout)
+
+
+# ---- r13 pass 15 A1-A3 (adversary ba1c14bc; all three introduced=true) ----
+# DEFECT_CLASS (A1): a string identity compared by the culture (PowerShell -ceq ignores U+00AD and DEL; EndsWith is linguistic), so two different
+# strings are one. (A2): a structured JSON value (an array) cast to the scalar it contains. (A3): a stamp with no zone given a host-local meaning.
+
+SOFT_HYPHEN = "­"
+
+
+def _tamper_raw(base: str, **fields) -> str:
+    obj = json.loads(base)
+    obj.update(fields)
+    return json.dumps(obj, separators=(",", ":"))  # ensure_ascii: the soft hyphen travels as the JSON escape ­
+
+
+@needs_pwsh
+def test_r13_pass15_a1_receipt_domains_that_differ_by_an_ignorable_character_are_not_one_domain(tmp_path) -> None:
+    # Sol-style input from the adversary: the rival receipt's slotName is "Global\Heavy<U+00AD>Slot".
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID, receipt_text={
+        R12_S_ID: '{"ticket":"%s",%s}' % (R12_S_ID, R12_BODY),
+        R12_R_ID: '{"ticket":"%s","slotName":"Global\\\\Heavy\\u00adSlot","slotCount":1}' % R12_R_ID})
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "slot-domain-mixed")
+
+
+@needs_pwsh
+@pytest.mark.parametrize("which", ["stage", "rival"])
+def test_r13_pass15_a1_a_receipt_ticket_that_differs_only_by_an_ignorable_character_is_not_the_ticket(tmp_path, which) -> None:
+    text = {R12_S_ID: '{"ticket":"%s",%s}' % (R12_S_ID, R12_BODY), R12_R_ID: '{"ticket":"%s",%s}' % (R12_R_ID, R12_BODY)}
+    key = R12_S_ID if which == "stage" else R12_R_ID
+    text[key] = '{"ticket":"%s\\u00ad",%s}' % (key, R12_BODY)
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID, receipt_text=text)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "receipt-ticket-mismatch")
+
+
+@needs_pwsh
+def test_r13_pass15_a1_sibling_a_ticket_argument_that_differs_only_by_an_ignorable_character_has_no_admit_line(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [R12_S, R12_R], R12_S_ID + SOFT_HYPHEN, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "no-admit-line-for-ticket")
+
+
+@needs_pwsh
+def test_r13_pass15_a1_sibling_a_stage_class_that_differs_only_by_an_ignorable_character_is_not_exclusive_short(tmp_path) -> None:
+    verdict, code, fields = _run(tmp_path, [_tamper_raw(R12_S, **{"class": "exclusive-short" + SOFT_HYPHEN}), R12_R], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4) and fields["reason"].startswith("admit-class-is-"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("field,value", [("event", "admit" + SOFT_HYPHEN), ("class", "shared" + SOFT_HYPHEN)], ids=["event", "rival-class"])
+def test_r13_pass15_a1_sibling_a_rival_whose_event_or_class_differs_only_by_an_ignorable_character_is_not_a_rival(tmp_path, field, value) -> None:
+    # Not an admission / not a shared ticket, so there is no witness: ORDER_UNOBSERVED, never ahead.
+    verdict, code, _ = _run(tmp_path, [R12_S, _tamper_raw(R12_R, **{field: value})], R12_S_ID)
+    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("stage_line,rival_line", [
+    (R12_S.replace('"ticket":"%s"' % R12_S_ID, '"ticket":["%s"]' % R12_S_ID).replace('"class":"exclusive-short"', '"class":["exclusive-short"]'), R12_R),
+    (R12_S, _tamper_raw(R12_R, ticket=[R12_R_ID])),
+    (R12_S, _tamper_raw(R12_R, **{"class": ["shared"]})),
+    (R12_S, _tamper_raw(R12_R, at=["2026-11-28T12:05:00.0000000Z"])),
+    (_tamper_raw(R12_S, at=["2026-11-28T12:01:00.0000000Z"]), R12_R),
+], ids=["adversary-A2-stage-ticket-and-class-arrays", "rival-ticket-array", "rival-class-array", "rival-at-array", "stage-at-array"])
+def test_r13_pass15_a2_a_structured_value_is_never_read_as_the_scalar_it_contains(tmp_path, stage_line, rival_line) -> None:
+    # Normal receipts for BOTH real tickets (the adversary's "exact normal ledger, call and receipts"): without them an unrelated
+    # slot-domain-unverified would make the row pass for the wrong reason.
+    (tmp_path / "receipts").mkdir(exist_ok=True)
+    for t in (R12_S_ID, R12_R_ID):
+        (tmp_path / "receipts" / f"{t}.json").write_text('{"ticket":"%s",%s}' % (t, R12_BODY), encoding="utf-8")
+    verdict, code, fields = _run(tmp_path, [stage_line, rival_line], R12_S_ID, receipts=False)
+    assert (verdict, code) == ("unknown", 4) and "slot-domain" not in fields["reason"], fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("which", ["rival", "stage"])
+def test_r13_pass15_a3_a_stamp_with_no_zone_has_no_meaning_so_it_cannot_prove_ahead(tmp_path, which) -> None:
+    # The adversary's input: rival at "2026-11-28T06:05:00" (no Z). On a UTC-6 host the old code read it as 12:05Z and printed ahead/0.
+    if which == "rival":
+        lines = [R12_S, _tamper_raw(R12_R, at="2026-11-28T06:05:00")]
+    else:
+        lines = [_tamper_raw(R12_S, at="2026-11-28T06:01:00"), R12_R]
+    verdict, code, _ = _run(tmp_path, lines, R12_S_ID)
+    assert (verdict, code) == ("unknown", 4)
 
 
 def _write_empty(tmp_path: Path) -> Path:

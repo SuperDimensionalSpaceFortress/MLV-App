@@ -58,6 +58,11 @@ function ConvertTo-OneLine([string]$Value) {
     # exception message can end the record or start a second one for a reader that splits on any of them (Python splitlines, a terminal, a log shipper).
     return [regex]::Replace($Value, '[\x00-\x1F\x7F-\x9F  ]', '_')
 }
+function Test-Same($A, $B) {
+    # r13 pass 15 A1: identity is ORDINAL. PowerShell's -ceq/-cne compare by culture, so U+00AD or DEL made two different strings equal
+    # (a different slot domain, ticket, class or event read as the same one); String.EndsWith(string) is culture-sensitive too. Both must be real strings.
+    return ($A -is [string] -and $B -is [string] -and [string]::Equals($A, $B, [StringComparison]::Ordinal))
+}
 function Out-Proof([string]$Verdict, [int]$Code, [string]$Why, [int]$Older = 0) {
     # Every interpolated field goes through ConvertTo-OneLine here and nowhere else, so a future reason source cannot reopen the class (pass 14 A2, r13 B1).
     # The ticket also loses its whitespace, as in r12 (pass 14 A2).
@@ -82,7 +87,7 @@ function Get-Num($Rec, [string]$Name) {
 }
 function Test-JsonObject($Value) {
     # ConvertFrom-Json wraps every value in a PSObject, so `-is [pscustomobject]` is true for arrays, numbers and strings too (r12): test the runtime type.
-    return ($null -ne $Value -and $Value.GetType().FullName -ceq 'System.Management.Automation.PSCustomObject')
+    return ($null -ne $Value -and (Test-Same $Value.GetType().FullName 'System.Management.Automation.PSCustomObject'))
 }
 $clockTolerance = [TimeSpan]::FromSeconds(1)
 function Get-Domain([string]$Ticket) {
@@ -101,7 +106,7 @@ function Get-Domain([string]$Ticket) {
         if (-not (Test-JsonObject $j)) { Out-Proof 'unknown' 4 'receipt-not-one-object' }
         $own = $j.PSObject.Properties['ticket']
         if (-not $own -or $own.Value -isnot [string] -or -not $own.Value) { Out-Proof 'unknown' 4 'receipt-ticket-missing' }
-        if ($own.Value -cne $Ticket) { Out-Proof 'unknown' 4 'receipt-ticket-mismatch' }
+        if (-not (Test-Same $own.Value $Ticket)) { Out-Proof 'unknown' 4 'receipt-ticket-mismatch' }
         $n = $j.PSObject.Properties['slotCount']; $name = $j.PSObject.Properties['slotName']
         if ($n -and $name -and ($n.Value -is [int] -or $n.Value -is [long]) -and $name.Value -is [string] -and $name.Value) { return ('{0}|{1}' -f $name.Value, $n.Value) }
     }
@@ -119,12 +124,21 @@ $admits = foreach ($line in ($text -split "`n")) {
     try { $r = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $r = $null }
     if (-not (Test-JsonObject $r)) { Out-Proof 'unknown' 4 ('ledger-line-{0}-not-a-json-object' -f $idx) }
     $ev = $r.PSObject.Properties['event']
-    if (-not ($ev -and $ev.Value -is [string] -and $ev.Value -ceq 'admit')) { continue }
+    if (-not ($ev -and (Test-Same $ev.Value 'admit'))) { continue }
+    # r13 pass 15 A2: a root admit whose ticket or class is a structured value (an array, an object, a number) is an admission nobody can attribute.
+    # `[string]@('x')` is 'x', so casting it would let `["<ticket>"]` pass as the ticket; the verdict is unknown instead.
+    foreach ($fn in 'ticket', 'class') {
+        $pp = $r.PSObject.Properties[$fn]
+        if ($pp -and $null -ne $pp.Value -and $pp.Value -isnot [string]) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-not-a-string' -f $idx, $fn) }
+    }
     $key = [string]$r.ticket
     $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
     $enq = Get-Enq ([string]$r.ticket)
     $at = $r.at
-    if ($at -is [DateTime]) { $at = $at.ToUniversalTime() } else { $p = [DateTime]::MinValue; if ([DateTime]::TryParse([string]$at, $inv, 'AssumeUniversal,AdjustToUniversal', [ref]$p)) { $at = $p } else { $at = $null } }
+    # r13 pass 15 A3: ConvertFrom-Json gives Kind Utc for `...Z` and Local for `+hh:mm` (both name an instant) but Unspecified for a stamp with no zone, which
+    # ToUniversalTime() would read in the HOST's zone. heavy-slot always writes `Z`, so any other shape (no zone, an array, a string the converter left alone)
+    # is an unusable stamp: the host's zone must never decide an order.
+    if ($at -is [DateTime] -and $at.Kind -ne [DateTimeKind]::Unspecified) { $at = $at.ToUniversalTime() } else { $at = $null }
     # An id that is no heavy-slot id has no age to judge (skipped, as before). A usable id with an unusable `at` is a ticket that may have competed:
     # remember it, and a young one makes the verdict unknown below instead of vanishing from the competitor set (r12, pass 14 A1).
     if (-not $enq) { continue }
@@ -143,19 +157,19 @@ $admits = foreach ($line in ($text -split "`n")) {
     $acqHi = $acqHi + $clockTolerance; $enqHi = $enqHi + $clockTolerance
     [pscustomobject]@{ Ticket = [string]$r.ticket; Class = [string]$r.class; Enq = $enq; At = $at; Idx = $idx; AcqHi = $acqHi; AcqLo = $acqLo; EnqHi = $enqHi; EnqLo = $enqLo; Bad = $bad }
 }
-$stageLines = @($admits | Where-Object { $_.Ticket -ceq $TicketId })
+$stageLines = @($admits | Where-Object { Test-Same $_.Ticket $TicketId })
 $stage = $stageLines | Select-Object -First 1
 if (-not $stage) { Out-Proof 'unknown' 4 'no-admit-line-for-ticket' }
 # r13 (sol r12 B1): the class is a ledger value, so only a bounded token of it is echoed: no `=`, space or line boundary survives, and no result-shaped text
 # from the ledger can appear in the record (the sanitizer in Out-Proof is the second layer).
-if ($stage.Class -cne 'exclusive-short') { Out-Proof 'unknown' 4 ('admit-class-is-' + ([regex]::Replace($stage.Class, '[^0-9A-Za-z._-]', '_') -replace '^(.{0,64}).*$', '$1')) }
+if (-not (Test-Same $stage.Class 'exclusive-short')) { Out-Proof 'unknown' 4 ('admit-class-is-' + ([regex]::Replace($stage.Class, '[^0-9A-Za-z._-]', '_') -replace '^(.{0,64}).*$', '$1')) }
 # Sibling of A3: a ticket is admitted once, and never before its own id was minted; either one means the ledger or a clock cannot be trusted.
 if (($stageLines.Count -gt 1) -or ($admitCount[$TicketId] -gt 1)) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-ticket' }   # r12 B2: counted from every root admit, valid fields or not
 if (($stage.Enq - $stage.At) -gt $clockTolerance) { Out-Proof 'unknown' 4 'stage-admitted-before-its-own-id' }
 $young = [TimeSpan]::FromMinutes(60)
 foreach ($u in $unstamped) { if (($stage.At - $u.Enq) -lt $young) { Out-Proof 'unknown' 4 ('admit-line-{0}-unusable-stamp' -f $u.Idx) } }
 if ($stage.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' }
-$rivals = @($admits | Where-Object { $_.Class -ceq 'shared' -and $_.Ticket -cne $stage.Ticket -and ($stage.At - $_.Enq) -lt $young })
+$rivals = @($admits | Where-Object { (Test-Same $_.Class 'shared') -and -not (Test-Same $_.Ticket $stage.Ticket) -and ($stage.At - $_.Enq) -lt $young })
 # r12 B2: a competitor admitted twice (at any spacing, with any fields) cannot be a witness; an earlier occurrence that is ignored must not leave a second to supply it.
 foreach ($c in $rivals) { if ($admitCount[$c.Ticket] -gt 1) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-competitor' } }
 foreach ($c in $rivals) { if ($c.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' } }
@@ -189,11 +203,11 @@ if ($aheadBy.Count -gt 0) {
     # Pass 11 A3: the admit line has no slot count, so the witnesses and the stage must show one shared one-slot domain in their own records.
     $dom = Get-Domain $TicketId
     if (-not $dom) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
-    if (-not $dom.EndsWith('|1')) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
+    if (-not $dom.EndsWith('|1', [StringComparison]::Ordinal)) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
     foreach ($t in $aheadBy) {
         $d = Get-Domain $t
         if (-not $d) { Out-Proof 'unknown' 4 'slot-domain-unverified' $aheadBy.Count }
-        if ($d -cne $dom) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
+        if (-not (Test-Same $d $dom)) { Out-Proof 'unknown' 4 'slot-domain-mixed' $aheadBy.Count }
     }
     Out-Proof 'ahead' 0 'admitted-before-an-older-young-shared-ticket-that-was-queued' $aheadBy.Count
 }
