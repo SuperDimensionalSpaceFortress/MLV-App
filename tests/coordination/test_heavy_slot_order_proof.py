@@ -56,7 +56,7 @@ def _run(tmp_path: Path, lines: list, ticket: str, ledger: Path = None, counts: 
                     continue
                 if not isinstance(t, str):  # r13: a line whose ticket is a JSON array has no receipt file of its own
                     continue
-                body ={"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
+                body = {"ticket": t, "slotName": "Global\\MLV-HeavySlot", "slotCount": (counts or {}).get(t, 1)}
                 text = (receipt_text or {}).get(t)  # r12: a test may replace a receipt's text (wrong ticket, no ticket, array root)
                 (tmp_path / "receipts" / f"{t}.json").write_text(json.dumps(body) if text is None else text, encoding="utf-8")
     done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(SCRIPT),
