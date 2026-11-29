@@ -6410,14 +6410,20 @@ function Test-DvExportStageLogRecords {
     # lies before it -- a marked run moved inside the previous frame's block, which no raw_uint16 window caught when the frame carries no raw stage -- is no producer's.)
     $beforeWindow = [System.Collections.Generic.List[string]]::new()
     $decodeAny = [hashtable]::new([StringComparer]::Ordinal)   # (r8 fix 1, adversary f9033c1b A1: frame -> 'raw' / 'llrawproc' -> $true, over EVERY decode of the frame, set aside or not)
+    $leafBeforeWindow = [System.Collections.Generic.List[object]]::new()   # (r8 fix 3: raw leaves before the window, judged once the frame's raw_uint16 is known)
     foreach ($t in $tabled) {
         $kind = $(if ($t.stage -ceq 'raw_uint16' -or $t.stage -ceq 'raw_uint16_disk_read' -or $t.stage -ceq 'raw_uint16_decompress') { 'raw' } elseif ($t.stage -ceq 'llrawproc') { 'llrawproc' } else { $null })
         if ($null -ne $kind) { if (-not $decodeAny.ContainsKey($t.frame)) { $decodeAny[$t.frame] = @{} }; $decodeAny[$t.frame][$kind] = $true }
         if (& $isEarlierDecode $t.frame $t.line) { $earlierDecodeRecords++; continue }
         $s = $t.stage; $f = $t.frame
-        # (r8 fix 1, adversary f9033c1b A2: every stage the decode sum below reads, the raw leaves included, is held to the window; the raw_uint16 total alone left a
-        # frame's disk_read + decompress inside the previous frame's block summed and unchecked)
-        if ($script:ExportRenderDecodeStages -ccontains $s -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
+        # (r8 fix 1, adversary f9033c1b A2: the raw leaves are held to the window too when they stand in for an absent raw_uint16 total -- with both totals removed,
+        # frame 1's disk_read + decompress inside frame 0's block were summed and unchecked. r8 fix 3: ONLY then, decided after the pass: beside the frame's own
+        # raw_uint16 a leaf is no stand-in, and a cache thread's leaf may land in the previous frame's block, as the r3 venue row's interleaved log shows.)
+        $isLeaf = $s -ceq 'raw_uint16_disk_read' -or $s -ceq 'raw_uint16_decompress'
+        if ($isLeaf -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
+            $leafBeforeWindow.Add([pscustomobject]@{ frame = $f; text = "line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total" })
+        }
+        elseif (($s -ceq 'raw_uint16' -or $s -ceq 'llrawproc' -or $s -ceq 'llrawproc_dual_iso') -and $renderWindowFrom.ContainsKey($f) -and $t.line -lt $renderWindowFrom[$f]) {
             $beforeWindow.Add("line $($t.line) records $s for frame $f before the pipe write (line $($renderWindowFrom[$f])) that precedes the frame's processed16_total")
         }
         # (r8, sol r7 B2 = fable r7 B1: gathered for EVERY frame the render closes, never only for one that carries a raw_uint16 record -- with every raw_uint16* record
@@ -6433,6 +6439,7 @@ function Test-DvExportStageLogRecords {
         $perStageD[$s][$f] = $(if ($perStageD[$s].ContainsKey($f)) { $perStageD[$s][$f] + $t.msD } else { $t.msD })
         $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
     }
+    foreach ($lb in $leafBeforeWindow) { if (-not ($renderDecodeSum.ContainsKey($lb.frame) -and $renderDecodeSum[$lb.frame].ContainsKey('raw_uint16'))) { $beforeWindow.Add($lb.text) } }
     if ($beforeWindow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($beforeWindow.Count) record(s) summed into a frame's render decode lie inside the block of the frame before it, and the one frame loop decodes a frame only after it wrote the one before (first: $($beforeWindow[0]))") }
     $uncontained = [System.Collections.Generic.List[string]]::new()
     # (r8, sol r7 B2 = fable r7 B1: over every frame the render closes ($p16Line), never keyed on one optional stage: the raw read is raw_uint16, or its disk_read +
