@@ -1828,9 +1828,10 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
      * outlier filter above, data_num and weight are 0, the means are 0/0 (NaN), and so are a and b. Rowscaling
      * with them writes undefined pixels and returned 1, which llrawproc.c reports as APPLIED. No fit is no
      * preview: return 0 before the rowscale, and the run is NOT_APPLIED. This function leaves the frame as it
-     * received it. r11 (sol r10 A2): that is the decode EXCEPT on a restricted-range (LJ92) frame, which the
-     * caller has already range-scaled (llrawproc.c scale_restricted_range, before this call) with the reset
-     * levels: there the refused frame stays range-scaled, not as decoded. No restore is made on refusal. */
+     * received it: after the caller's earlier raw corrections (dark frame, stripes, pixel fixes; adversary
+     * 47510cb1 A2), and on a restricted-range (LJ92) frame also after the caller's range pre-scale
+     * (llrawproc.c scale_restricted_range) with the reset levels (sol r10 A2). It is the decode only when none
+     * of those changed it. No restore is made on refusal. */
     if( !(weight > 0) || !isfinite(a) || !isfinite(b) )
     {
         return 0;

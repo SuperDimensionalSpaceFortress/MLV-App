@@ -229,8 +229,9 @@ TEST(DualIsoAppliedOutcome, PreviewModeReportsWhetherTheRowscaleApplied)
 
 // r4 (adversary 25ae968d A6): constant rows repeating lo, lo, hi, hi pass the interlace detection, but every
 // histogram is one bin, so no point passes diso_get_preview's outlier filter: weight 0, a and b NaN. That run
-// rowscaled with NaN and returned 1 (APPLIED). No fit is no preview: NOT_APPLIED, and no rowscale is written, so a
-// frame that is not restricted-range stays as decoded (the LJ92 row below pins the restricted-range case).
+// rowscaled with NaN and returned 1 (APPLIED). No fit is no preview: NOT_APPLIED, and no rowscale is written, so the
+// frame stays as it reached the preview. Here no earlier correction changes it (individual corrections off, no dark
+// frame), so that is the decode (the LJ92 row below pins the restricted-range case, adversary 47510cb1 A2 the rest).
 TEST(DualIsoAppliedOutcome, PreviewWithNoRegressionSampleIsNotApplied)
 {
     MlvPipelineFixture fixture;

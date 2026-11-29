@@ -525,9 +525,11 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     `StageTiming.h` macros `MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED` / `_NOT_APPLIED` / `_NOT_ATTEMPTED` and `MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER`.
     On the producer side, `llrpSetDualIsoMode`, the playback runtime setter and `ReceiptApplier.cpp` treat any `dual_iso` value other than 1 or 2 as 0. In
     `dualiso.c`, a preview with no regression sample (weight 0, so `a` and `b` are NaN) returns 0 before the rowscale: the run is `not_applied` and no rowscale
-    is written. The frame then stays as decoded EXCEPT on a restricted-range lossless (LJ92, white below 15000) frame: there `llrawproc.c` has already run the
-    mode-2 range pre-scale (`scale_restricted_range`) and reset the output levels to it before the preview, so the refused frame stays range-scaled with those
-    levels (for example 2457/2867 over black 2048, white 4095 become 4911/7781, white 16376), still `not_applied`. No restore is made on that refusal. The evidence reader does not consume these records yet: it reads the untabled stage names as other stages' records (held to the record shape and the frame order, never summed), so the reading above is unchanged.
+    is written. The refusal writes nothing, so the frame stays as it reached the preview, after the run's earlier raw corrections (dark frame, stripes,
+    pixel fixes; adversary 47510cb1 A2): that is the decode only when none of them changed it. On a restricted-range lossless (LJ92, white below 15000) frame
+    `llrawproc.c` has also run the mode-2 range pre-scale (`scale_restricted_range`) and reset the output levels to it before the preview, so the refused frame
+    stays range-scaled with those levels (for example 2457/2867 over black 2048, white 4095 become 4911/7781, white 16376), still `not_applied`. No restore is
+    made on that refusal. The evidence reader does not consume these records yet: it reads the untabled stage names as other stages' records (held to the record shape and the frame order, never summed), so the reading above is unchanged.
     Reading them is successor `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2`.
     From r5 a run timed `0.000` on every frame is not read as agreement on a **no**-dual-ISO leg either: the figure is rounded to the microsecond (`StageTiming.h` `%.3f`),
     so an attempt under half a microsecond prints it too. That leg's `dualIsoClassAgrees` is null with `DUALISO_APPLIED_UNKNOWN`, while a dual-ISO leg's all-zero run is still
