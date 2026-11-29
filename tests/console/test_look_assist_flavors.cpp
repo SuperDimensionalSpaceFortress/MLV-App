@@ -1459,6 +1459,21 @@ TEST(LookAssistFlavors, TheGuiSelectorOffersKodakVision3_50DAndArriAlexa)
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 3, tr( \"Kodak Vision3 50D-style look:") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 4, tr( \"ARRI Alexa-style look") ) );
+    // LOOK-ASSIST-FLAVOR-TOOLTIPS-1: every item has its own Qt::ToolTipRole blurb, and help.htm carries the same text.
+    const QString help = readSource( QStringLiteral("platform/qt/help/help.htm") );
+    const QRegularExpression itemTip( QStringLiteral("setItemData\\( (\\d), tr\\( \"([^\"]+)\" \\), Qt::ToolTipRole \\);") );
+    QRegularExpressionMatchIterator tips = itemTip.globalMatch( window );
+    int tipped = 0;
+    while( tips.hasNext() )
+    {
+        const QRegularExpressionMatch m = tips.next();
+        ASSERT_EQ( tipped, m.captured( 1 ).toInt() );
+        const QString blurb = m.captured( 2 );
+        ASSERT_TRUE( blurb.count( QStringLiteral(". ") ) >= 1 && blurb.contains( QStringLiteral("Classic") ) );
+        ASSERT_TRUE( help.contains( blurb ) );
+        ++tipped;
+    }
+    ASSERT_EQ( static_cast<int>( lookAssistFlavors().size() ), tipped );
     // Every flavor the module knows is offered: one item per flavor in lookAssistFlavors().
     ASSERT_EQ( static_cast<int>( lookAssistFlavors().size() ), static_cast<int>( combo.count( QStringLiteral("<item>") ) ) );
 }

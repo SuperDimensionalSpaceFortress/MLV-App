@@ -2384,16 +2384,19 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->setupUi(this);
     // HFR-NATIVE-60FPS-FULLRES-1 r29: the display surfaces report each painted serial here (the conform tracker's credit)
     playback_paint_credit::setSink( &MainWindow::playbackPaintCreditSink, this );
+    // LOOK-ASSIST-FLAVOR-TOOLTIPS-1: every item carries its own blurb (what the look does, what it suits, how it differs
+    // from Classic); the combo's own tooltip is the short shared one in MainWindow.ui. help.htm uses the same text.
     ui->comboBoxLookAssistFlavor->setItemData( 0, lookAssistFlavorName( LookAssistFlavor::Classic ) );
+    ui->comboBoxLookAssistFlavor->setItemData( 0, tr( "The standard Look Assist look: balanced contrast, natural colour and gently lifted shadows. It suits any footage and is the safest starting point for your own grade. Classic is the reference every other flavor is built on." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 1, lookAssistFlavorName( LookAssistFlavor::Cinematic ) );
     // "Film grade", not "Film": the Profile preset "Film" is a different thing.
     ui->comboBoxLookAssistFlavor->setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "Punchy S-curve: the most contrast, deep shadows, modest colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
-    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "Matte colour grade: lifted blacks, muted colour, cool shadows and warm highlights. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "A punchy S-curve: deeper shadows, denser mid-tones and controlled highlights, with slightly richer colour. It suits narrative and dramatic footage. Compared with Classic it has clearly more contrast and darker blacks." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "A matte colour grade: lifted, milky blacks, muted colour, cool teal shadows and warm highlights. It suits moody, nostalgic and music-video footage. Compared with Classic it is softer in contrast, less saturated and visibly split-toned." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 3, lookAssistFlavorName( LookAssistFlavor::Vision50d ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast, open shadows, clean bright highlights, the richest colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast with open shadows, clean bright highlights and the richest colour of all the flavors. It suits sunny daylight exteriors, landscapes and travel footage. Compared with Classic it is punchier and noticeably more saturated." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 4, tr( "ARRI Alexa-style look (LogC to Rec.709): gentle contrast, a long soft highlight roll-off, lower saturation, slightly warm skin. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, tr( "ARRI Alexa-style look (LogC to Rec.709): gentle contrast, a long soft highlight roll-off and lower saturation, with slightly warm skin and greens leaning toward yellow. It suits interviews, people and scenes with bright skies or windows. Compared with Classic it is softer and more natural, with smoother highlights." ), Qt::ToolTipRole );
 
     /* Wire the "Abort batch export" button in BatchPrompts QMessageBox */
     BatchPrompts::setAbortBatchCallback([this]{ exportAbort(); });
