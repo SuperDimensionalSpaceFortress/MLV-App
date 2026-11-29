@@ -21,6 +21,7 @@
 #include "../../src/batch/ReceiptGradeApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/CdngSequenceExport.h"
 
 #include <QColor>
 #include <QDir>

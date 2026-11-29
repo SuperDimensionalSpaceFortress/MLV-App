@@ -163,7 +163,8 @@ TEST(HubHostPlaybackGuard, TheOrdinaryHubLaunchIsRefused)
 TEST(HubHostPlaybackGuard, TheGuardHasExactlyThreeCallSites)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
-    // Only the three call sites exist: main() (covers the normal GUI too), runPlaybackProfile(), runGuiPlaybackSmoke().
+    // Only these call sites exist: main() (covers the normal GUI too), runPlaybackProfile(), runGuiPlaybackSmoke(),
+    // and runReceiptParity() (IN-APP-BATCH-PROCESSING-1: it builds a MainWindow, so the hub VM refuses it too).
     int calls = 0;
     int from = 0;
     const QString needle = QStringLiteral("hubHostPlaybackRefused()");
@@ -174,5 +175,11 @@ TEST(HubHostPlaybackGuard, TheGuardHasExactlyThreeCallSites)
         ++calls;
         from = at + needle.length();
     }
-    ASSERT_EQ(4, calls);   // the definition + the three call sites
+    ASSERT_EQ(5, calls);   // the definition + the four call sites
+    const int parityAt = source.indexOf(QStringLiteral("static int runReceiptParity(QApplication &app)"));
+    ASSERT_TRUE(parityAt >= 0);
+    const int parityGuardAt = source.indexOf(needle, parityAt);
+    const int parityWindowAt = source.indexOf(QStringLiteral("MainWindow window("), parityAt);
+    ASSERT_TRUE(parityGuardAt > parityAt);
+    ASSERT_TRUE(parityWindowAt > parityGuardAt); /* refused before any window exists */
 }
