@@ -276,25 +276,27 @@ TEST(DualIsoAppliedOutcome, RestrictedRangePreviewWithNoRegressionSampleIsNotApp
     open_dual_iso_outcome_fixture(fixture);
     llrpSetDualIsoMode(fixture.video(), 2);
     mlvObject_t * video = fixture.video();
-    const int width = fixture.width();
-    const int height = fixture.height();
-    const int low_iso = (std::min)(video->llrawproc->diso1, video->llrawproc->diso2);
-    const int high_iso = (std::max)(video->llrawproc->diso1, video->llrawproc->diso2);
-    if (width != 64 || height != 64 || video->RAWI.raw_info.bits_per_pixel != 14
-        || video->RAWI.raw_info.black_level != 2048 || video->RAWI.raw_info.white_level != 4095
-        || low_iso != 100 || high_iso != 800)
+    // The tiny fixture (native run r11: 1808x2268, black 2047, white 6000, ISO 100/1600) supplies a valid dual-ISO LJ92
+    // object; the repro's geometry, levels and ISOs are set on it, as sol's repro states them (applyLLRawProcObject reads
+    // RAWI.xRes/yRes and RAWI.raw_info, and the ISOs from the llrawproc object).
+    const int width = 64;
+    const int height = 64;
+    video->RAWI.xRes = width;
+    video->RAWI.yRes = height;
+    video->RAWI.raw_info.width = width;
+    video->RAWI.raw_info.height = height;
+    video->RAWI.raw_info.pitch = width;
+    video->RAWI.raw_info.black_level = 2048;
+    video->RAWI.raw_info.white_level = 4095;
+    video->llrawproc->diso1 = 100;
+    video->llrawproc->diso2 = 800;
+    if (video->RAWI.raw_info.bits_per_pixel != 14 || llrpGetDualIsoValidity(video) == 0)
     {
-        std::fprintf(stderr, "fixture %dx%d pitch=%d bits=%d black=%d white=%d iso=%d/%d\n", width, height,
-                     video->RAWI.raw_info.pitch, video->RAWI.raw_info.bits_per_pixel, video->RAWI.raw_info.black_level,
-                     video->RAWI.raw_info.white_level, video->llrawproc->diso1, video->llrawproc->diso2);
+        std::fprintf(stderr, "bits=%d validity=%d\n", video->RAWI.raw_info.bits_per_pixel, llrpGetDualIsoValidity(video));
     }
-    ASSERT_EQ(64, width);
-    ASSERT_EQ(64, height);
     ASSERT_EQ(14, video->RAWI.raw_info.bits_per_pixel);
-    ASSERT_EQ(2048, video->RAWI.raw_info.black_level);
-    ASSERT_EQ(4095, video->RAWI.raw_info.white_level);
-    ASSERT_EQ(100, low_iso);
-    ASSERT_EQ(800, high_iso);
+    ASSERT_TRUE(llrpGetDualIsoValidity(video) != 0);   // valid mode 2
+    ASSERT_EQ(2, llrpGetDualIsoMode(video));
     ASSERT_TRUE((video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) != 0);   // kept SET: the restricted-range path
 
     std::vector<uint16_t> rows(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
