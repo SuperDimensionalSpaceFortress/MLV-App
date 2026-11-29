@@ -1040,7 +1040,13 @@ std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
             pendingSpace = true;
             continue;
         }
-        if (atLineStart && (c == '#' || (c == '%' && k + 1 < code.size() && code[k + 1] == ':'))) inDirective = true;
+        // r5 F1: a directive also STARTS its own squeezed line, so each squeezed line is either one whole directive or
+        // a run of code, and hasToken can tell which by the line's first character (`#` or `%:`).
+        if (atLineStart && (c == '#' || (c == '%' && k + 1 < code.size() && code[k + 1] == ':')))
+        {
+            inDirective = true;
+            if (!out.empty() && out.back() != '\n') out.push_back('\n');
+        }
         atLineStart = false;
         if (pendingSpace && !out.empty() && isIdentChar(out.back()) && isIdentChar(c)) out.push_back(' ');
         pendingSpace = false;
@@ -1109,11 +1115,56 @@ bool definesAPinIdentifier(const std::string & text, const char * needle)
     return false;
 }
 
+// r5 F1 (adversary pass 8 A1 on 6de132a7): a match on a preprocessor directive line is directive text, never the pin's
+// code. The squeeze puts every directive on a squeezed line of its own (a newline before it and after it), so the line
+// holding `at` is a directive exactly when its first character is `#` or the `%:` digraph. That one rule covers a
+// header-name (`#include <..>`, `__has_include(<..>)`), an unknown `#pragma`, `#error`, `#warning` and `#line`. A pin
+// inside a `#define` body is refused too: that fails closed (the guarded files assign the pins in plain code).
+bool onDirectiveLine(const std::string & text, size_t at)
+{
+    const size_t newline = at == 0 ? std::string::npos : text.rfind('\n', at - 1);
+    const size_t lineStart = newline == std::string::npos ? 0 : newline + 1;
+    return text.compare(lineStart, 1, "#") == 0 || text.compare(lineStart, 2, "%:") == 0;
+}
+
+// A positive pin read without the token rule (an operator-led fragment like `&&lutGeneration==...`) still never
+// matches directive text (r5 sibling sweep of pass 8 A1).
+bool hasCode(const std::string & text, const char * needle)
+{
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+    {
+        if (!onDirectiveLine(text, at)) return true;
+    }
+    return false;
+}
+
+// A member count reads code matches only, so a directive copy cannot stand in for a removed member.
+size_t countCode(const std::string & text, const char * needle)
+{
+    size_t n = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+    {
+        if (!onDirectiveLine(text, at)) ++n;
+    }
+    return n;
+}
+
+// A DIRECTIVE pin (`#include"x.h"`) must start its own squeezed line: `#error #include"x.h"` is not the include.
+bool hasDirective(const std::string & text, const char * needle)
+{
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+    {
+        if (at == 0 || text[at - 1] == '\n') return true;
+    }
+    return false;
+}
+
 bool hasToken(const std::string & text, const char * needle)
 {
     if (definesAPinIdentifier(text, needle)) return false;
     for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
     {
+        if (onDirectiveLine(text, at)) continue;
         if (at == 0) return true;
         const char prev = text[at - 1];
         if (isIdentChar(prev)) continue;
@@ -1310,6 +1361,104 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     ASSERT_TRUE(hasToken(squeezeText(udDecoy + "(void)\"\"key; key.lutGeneration = source.lut_generation;\n", true), pin));
     ASSERT_TRUE(hasToken(squeezeText("#include \"a.h\"\nkey.lutGeneration = source.lut_generation;\n", true), pin));
     ASSERT_TRUE(hasToken(squeezeText("(void)\"x\";key.lutGeneration = source.lut_generation;\n", false), pin));
+    // r5 F2 (adversary pass 8 A1 on 6de132a7), the input verbatim: a header-name is directive text, not code
+    ASSERT_TRUE(!hasToken(squeezeText("#if __has_include(<key.lutGeneration=source.lut_generation;>)\n#endif\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("#if __has_include(<key.lutGeneration=source.lut_generation;>)\n#endif\n", false), pin));
+    // ...after code too (the squeeze starts a directive on its own line), and in the other directive kinds
+    ASSERT_TRUE(!hasToken(squeezeText("(void)0;\n#include <key.lutGeneration = source.lut_generation;>\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("#error do key.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText("#pragma (destination.lutGeneration = source.lut_generation;)\n", true), destinationPin));
+    ASSERT_TRUE(!hasToken(squeezeText("%:pragma (destination->lut_generation = source.lutGeneration;)\n", true),
+                          "destination->lut_generation=source.lutGeneration;"));
+    // the pass 8 siblings: an operator-led pin, a member count and a directive pin
+    ASSERT_TRUE(!hasCode(squeezeText("#if __has_include(<&&lutGeneration==other.lutGeneration>)\n#endif\n", true),
+                         "&&lutGeneration==other.lutGeneration"));
+    ASSERT_EQ(size_t(1), countCode(squeezeText("#error uint64_t lutGeneration = 0;\nuint64_t lutGeneration = 0;\n", true),
+                                   "uint64_t lutGeneration=0;"));
+    ASSERT_TRUE(!hasDirective(squeezeText("#error #include \"dll_test_alloc.h\"\n"), "#include\"dll_test_alloc.h\""));
+    // GREEN controls: the pin on the line after a directive, after code then a directive; a real include after code
+    ASSERT_TRUE(hasToken(squeezeText("#include <a.h>\nkey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasToken(squeezeText("x = 1;\n#include <a.h>\nkey.lutGeneration = source.lut_generation;\n", true), pin));
+    ASSERT_TRUE(hasCode(squeezeText("x = a && lutGeneration == other.lutGeneration;\n", true),
+                        "&&lutGeneration==other.lutGeneration"));
+    ASSERT_TRUE(hasDirective(squeezeText("x = 1;\n#include \"dll_test_alloc.h\"\n"), "#include\"dll_test_alloc.h\""));
+}
+
+// r5 F2 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every directive kind x every spelling of `#` x every positive
+// pin x every placement x both views. The oracle is the generator's structure: the pin is live exactly when it is
+// written on a line of its own after the directive, never when the directive's text (including a spliced
+// continuation) holds it.
+TEST(DualIsoGpuConfigureCache, APinInsideAnyDirectiveIsNeverCodeInGeneratedInputs)
+{
+    // `$` is the hash spelling, `@` the pin
+    const char * kinds[] = {
+        "$if __has_include(<@>)\n$endif", "$include <@>",      "$include \"@\"", "$pragma @",
+        "$pragma message(\"@\")",          "$error @",          "$warning @",     "$line 1 @",
+        "$define GUARD_PIN_MACRO @",       "$if 1\n$elif __has_include(<@>)\n$endif",
+        "$ident \"@\"",                    "$error do @",
+    };
+    const char * hashes[] = { "#", "%:", "  #  ", "\t%: " };
+    struct Pin
+    {
+        const char * text;
+        const char * needle;
+        bool token;   // hasToken (an identifier-led pin) or hasCode (an operator- or keyword-led one)
+    };
+    const Pin pins[] = {
+        { "key.lutGeneration = source.lut_generation;", "key.lutGeneration=source.lut_generation;", true },
+        { "destination.lutGeneration = source.lut_generation;", "destination.lutGeneration=source.lut_generation;", true },
+        { "destination->lut_generation = source.lutGeneration;", "destination->lut_generation=source.lutGeneration;",
+          true },
+        { "struct LutSnapshotKey {", "struct LutSnapshotKey{", false },
+        { "&& lutGeneration == other.lutGeneration", "&&lutGeneration==other.lutGeneration", false },
+    };
+    enum Placement { Alone, AfterCode, Spliced, NextLine, AfterCodeNextLine };
+    const Placement placements[] = { Alone, AfterCode, Spliced, NextLine, AfterCodeNextLine };
+    size_t cases = 0;
+    size_t mismatches = 0;
+    for (const char * const & kind : kinds)
+    {
+        for (const char * const & hash : hashes)
+        {
+            for (const Pin & p : pins)
+            {
+                for (const Placement placement : placements)
+                {
+                    const bool inside = placement == Alone || placement == AfterCode || placement == Spliced;
+                    std::string directive;
+                    for (const char * c = kind; *c != '\0'; ++c)
+                    {
+                        if (*c == '$') directive += hash;
+                        else if (*c == '@') directive += inside ? (placement == Spliced ? std::string("x \\\n") + p.text
+                                                                                        : std::string(p.text))
+                                                                : std::string("x");
+                        else directive += *c;
+                    }
+                    std::string input = (placement == AfterCode || placement == AfterCodeNextLine) ? "(void)0;\n" : "";
+                    input += directive + "\n";
+                    if (!inside) input += std::string(p.text) + "\n";
+                    for (const bool literalsAsEmpty : { true, false })
+                    {
+                        const std::string squeezed = squeezeText(input, literalsAsEmpty);
+                        const bool actual = p.token ? hasToken(squeezed, p.needle) : hasCode(squeezed, p.needle);
+                        ++cases;
+                        if (actual != !inside)
+                        {
+                            ++mismatches;
+                            std::printf("[dualiso-configure-cache] directive pin mismatch: kind=%u hash=%u pin=%s "
+                                        "placement=%d view=%d expected=%d actual=%d\n",
+                                        unsigned(&kind - kinds), unsigned(&hash - hashes), p.needle, int(placement),
+                                        int(literalsAsEmpty), int(!inside), int(actual));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[dualiso-configure-cache] directive pin property: cases=%llu mismatches=%llu\n",
+                static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
+    ASSERT_EQ(size_t(0), mismatches);
+    ASSERT_EQ(size_t(12 * 4 * 5 * 5 * 2), cases);
 }
 
 // r4 F2 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every literal kind x every separator between the literal and the
@@ -1518,13 +1667,9 @@ TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneratio
     ASSERT_TRUE(!header.empty());
     // the snapshot cache key holds it and compares it (a stale snapshot is never served for rewritten tables)
     ASSERT_TRUE(hasToken(header, "struct LutSnapshotKey{"));
-    ASSERT_TRUE(has(header, "&&lutGeneration==other.lutGeneration"));
-    // one member in the snapshot cache key, one in the texture state the presenter reads
-    size_t members = 0;
-    for (size_t at = header.find("uint64_t lutGeneration=0;"); at != std::string::npos;
-         at = header.find("uint64_t lutGeneration=0;", at + 1))
-        ++members;
-    ASSERT_EQ(size_t(2), members);
+    ASSERT_TRUE(hasCode(header, "&&lutGeneration==other.lutGeneration"));
+    // one member in the snapshot cache key, one in the texture state the presenter reads (code matches only, r5)
+    ASSERT_EQ(size_t(2), countCode(header, "uint64_t lutGeneration=0;"));
 }
 
 TEST(DualIsoGpuConfigureCache, TheSnapshotBuilderAndThePresenterCopyTheLutGenerationFromTheSourceState)
@@ -1557,11 +1702,7 @@ TEST(DualIsoGpuConfigureCache, ThePatternIsNotPartOfTheSnapshotCacheKeyButStaysO
     ASSERT_TRUE(!header.empty());
     ASSERT_TRUE(!has(header, "&&isBright==other.isBright"));
     // exactly one isBright member is left: the texture state's, which the presenter reads
-    size_t members = 0;
-    for (size_t at = header.find("std::array<int,4>isBright{{0,0,0,0}};"); at != std::string::npos;
-         at = header.find("std::array<int,4>isBright{{0,0,0,0}};", at + 1))
-        ++members;
-    ASSERT_EQ(size_t(1), members);
+    ASSERT_EQ(size_t(1), countCode(header, "std::array<int,4>isBright{{0,0,0,0}};"));
     const std::string source = squeezedCode("platform/qt/RenderFrameThread.cpp");
     ASSERT_TRUE(!source.empty());
     ASSERT_TRUE(!has(source, "key.isBright[i]=source.is_bright[i];"));
@@ -1797,14 +1938,16 @@ TEST(DualIsoGpuConfigureCache, TheDllHarnessChecksEveryBufferAllocationBeforeUsi
 {
     const std::string src = squeezedSource("tools/gpu/backend/dll_test.cpp");
     ASSERT_TRUE(!src.empty());
-    ASSERT_TRUE(has(src, "#include\"dll_test_alloc.h\""));
+    // r5 sibling sweep (pass 8 A1): the include must be a directive of its own, and the positive pins code, not text
+    // inside some directive
+    ASSERT_TRUE(hasDirective(src, "#include\"dll_test_alloc.h\""));
     // no raw uint16 plane allocation is left: each goes through the helper and is tested before use
     ASSERT_TRUE(!has(src, "(uint16_t*)malloc("));
     // the three pattern-step buffers, tested together before the first memcmp, run or use
-    ASSERT_TRUE(has(src, "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);"));
-    ASSERT_TRUE(has(src, "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);"));
-    ASSERT_TRUE(has(src, "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);"));
-    ASSERT_TRUE(has(src, "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}"));
+    ASSERT_TRUE(hasCode(src, "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);"));
+    ASSERT_TRUE(hasCode(src, "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);"));
+    ASSERT_TRUE(hasCode(src, "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);"));
+    ASSERT_TRUE(hasCode(src, "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}"));
 }
 
 // ---- r22 (sol r21 #1): the warm-output reuse gate after a native configure whose count is not yet published -------
