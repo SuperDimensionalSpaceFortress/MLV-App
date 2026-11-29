@@ -65,6 +65,87 @@ ABSENT = object()   # a staged build manifest field left out (stage(): dllPairMa
 # 10.0.19045 returns non-zero), so the native classifier is only a corroborating check, in its own test method.
 DOCUMENTED_DOS_DEVICE_STEMS = frozenset(["CON", "PRN", "AUX", "NUL"] + [f"{p}{d}" for p in ("COM", "LPT") for d in "123456789\u00b9\u00b2\u00b3"])
 
+# r19 (hosted run 46251780162 heavy 10/14: the g10 export-budget late-start kill read UNCONFIRMED under the injected listing). The preflights' ONE 1500 ms cleanup budget
+# (ExportBudgetPreflightCleanupMs) holds the tree record, the kill and the gone-wait, and the gone-wait starts a scan only with 1100 ms left, so a CONFIRMED late-start kill needs the
+# record + kill done inside 400 ms. The shared fixture (test_dual_venue_export_leg.PROCESS_LISTING_FIXTURE) still runs the real host-wide census and returns every baseline row, so the
+# module decodes ~375 rows and the outcome is decided by host load (145-275 ms of the 400 here, idle). This listing answers Win32_Process from ONE Toolhelp32 snapshot and returns only
+# the harness (the batch's own process), its live descendants (a child adopted only when its creation stamp is not older than its parent's) and any descendant already seen with the
+# same pid AND stamp (an orphan stays in the fixture's world, as in the shared fixture): a handful of rows in milliseconds, so the confirmation is decided by what the listing shows.
+# A row is shown only while its process is still active (GetExitCodeProcess = STILL_ACTIVE). $global:fixtureGhost = $true keeps showing every process the listing has seen, gone or not:
+# the same kill then reads UNCONFIRMED, which is how a row proves the listing (not the host) decides. Other CIM classes go to the real cmdlet. The module and the runner are unchanged.
+BATCH_PROCESS_LISTING_FIXTURE = r"""$global:fixtureHarnessPid = $PID; $global:fixtureKept = @{}; if ($null -eq $global:fixtureGhost) { $global:fixtureGhost = $false }
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class MlvBatchListingFixture {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint cntThreads; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile; }
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+    // the creation stamp (FILETIME, UTC) of a process that is still active; 0 when it cannot be opened or has exited
+    private static long Stamp(long pid) {
+        IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+        if (h == IntPtr.Zero) { return 0; }
+        try { uint code; if (!GetExitCodeProcess(h, out code) || code != 259) { return 0; } long c, x, k, u; return GetProcessTimes(h, out c, out x, out k, out u) ? c : 0; } finally { CloseHandle(h); }
+    }
+    // flattened (pid, parent pid, creation stamp) rows: the harness, every kept pid whose stamp still matches, and every live descendant of either
+    public static long[] Rows(long harness, long[] keptPids, long[] keptStamps) {
+        var kids = new Dictionary<long, List<long>>(); var parentOf = new Dictionary<long, long>();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) { throw new InvalidOperationException("CreateToolhelp32Snapshot failed: " + Marshal.GetLastWin32Error()); }
+        try {
+            var e = new PROCESSENTRY32W(); e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (Process32FirstW(snap, ref e)) { do { long id = e.th32ProcessID, pp = e.th32ParentProcessID; parentOf[id] = pp; List<long> l; if (!kids.TryGetValue(pp, out l)) { l = new List<long>(); kids[pp] = l; } l.Add(id); } while (Process32NextW(snap, ref e)); }
+        } finally { CloseHandle(snap); }
+        var rows = new List<long>(); var stampOf = new Dictionary<long, long>(); var queue = new Queue<long>();
+        long hs = parentOf.ContainsKey(harness) ? Stamp(harness) : 0;
+        if (hs != 0) { stampOf[harness] = hs; rows.Add(harness); rows.Add(parentOf[harness]); rows.Add(hs); queue.Enqueue(harness); }
+        for (int i = 0; i < keptPids.Length; i++) {
+            long k = keptPids[i];
+            if (stampOf.ContainsKey(k) || !parentOf.ContainsKey(k)) { continue; }
+            long s = Stamp(k);
+            if (s == 0 || s != keptStamps[i]) { continue; }
+            stampOf[k] = s; rows.Add(k); rows.Add(parentOf[k]); rows.Add(s); queue.Enqueue(k);
+        }
+        while (queue.Count > 0) {
+            long p = queue.Dequeue(); List<long> l;
+            if (!kids.TryGetValue(p, out l)) { continue; }
+            foreach (long c in l) {
+                if (c == p || stampOf.ContainsKey(c)) { continue; }
+                long s = Stamp(c);
+                if (s == 0 || s < stampOf[p]) { continue; }
+                stampOf[c] = s; rows.Add(c); rows.Add(p); rows.Add(s); queue.Enqueue(c);
+            }
+        }
+        return rows.ToArray();
+    }
+}
+'@
+function global:Get-CimInstance {
+    [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)
+    if ($ClassName -ne 'Win32_Process') { return @(CimCmdlets\Get-CimInstance @PSBoundParameters) }
+    $keptPids = [int64[]]@($global:fixtureKept.Keys)
+    $keptStamps = [int64[]]@(foreach ($k in $keptPids) { $global:fixtureKept[$k][0] })
+    $flat = [MlvBatchListingFixture]::Rows([int64]$global:fixtureHarnessPid, $keptPids, $keptStamps)
+    $shown = @{}
+    for ($i = 0; $i -lt $flat.Length; $i += 3) {
+        $id = [int64]$flat[$i]; $parent = [int64]$flat[$i + 1]; $stamp = [int64]$flat[$i + 2]
+        if ($id -ne [int64]$global:fixtureHarnessPid) { $global:fixtureKept[$id] = [int64[]]@($stamp, $parent) }
+        $shown[$id] = $true
+        [pscustomobject]@{ ProcessId = [uint32]$id; ParentProcessId = [uint32]$parent; CreationDate = [DateTime]::FromFileTimeUtc($stamp) }
+    }
+    if ($global:fixtureGhost) {
+        foreach ($k in @($global:fixtureKept.Keys)) { if (-not $shown.ContainsKey([int64]$k)) { [pscustomobject]@{ ProcessId = [uint32]$k; ParentProcessId = [uint32]$global:fixtureKept[$k][1]; CreationDate = [DateTime]::FromFileTimeUtc($global:fixtureKept[$k][0]) } } }
+    }
+}
+"""
+
 
 # r9 (Grok G14 prevention on #817): the mixed wall/monotonic clock lint. Three findings on this card (cc90eef2-A1, 5fc3bf72-A2, G14) were one class: a [DateTime]::UtcNow
 # read that a deadline (or a -WaitUntilUtc end) was later counted from, so a step of this host's clock, or blocking work after the read, moved the end. Rules, per code line:
@@ -946,7 +1027,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         e.update({"FAKE_EVENTS": str(self.events), "FAKE_SHARE": str(self.share), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "FAKE_CAPS_EVENTS": str(self.caps_events)})
         omit = [x for x in env.pop("OMIT_DEFAULTS", "").split(",") if x]
-        inject_listing = bool(env.pop("INJECT_PROCESS_LISTING", ""))   # r18 (sol/fable r17 B1): a case that asserts a CONFIRMED kill injects the process listing (below)
+        inject_listing = env.pop("INJECT_PROCESS_LISTING", "")   # r18 (sol/fable r17 B1): a case that asserts a CONFIRMED kill injects the process listing (below); r19: "ghost" = the same listing, shown every process it has seen
+        if inject_listing not in ("", "1", "ghost"):
+            raise ValueError(f"INJECT_PROCESS_LISTING is '', '1' or 'ghost', not {inject_listing!r}")
         e.update(env)
         # Bachelor's 30 min cooldown is waited out between batches; the offline cases (a stub um-run) relax it unless they test it. A case may override any default
         # (in extra) or drop one (OMIT_DEFAULTS=-LeaseCooldownSec), which is how a case reads the caps the runner takes from the live probe.
@@ -962,9 +1045,10 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             # r18 (sol/fable r17 B1): a kill is confirmed only when the process tree was recorded and seen gone, and the real host census cannot promise that on a loaded host (the chain-runner row read
             # killConfirmed=False there). The wrapper defines the same injected Get-CimInstance listing the chain-runner and export-leg rows use (test_dual_venue_export_leg.PROCESS_LISTING_FIXTURE) in the SAME
             # session, then runs the unchanged runner with the same arguments: the module's proof is not widened and the production script is not touched.
-            from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
-            wrapper = self.tmp / "listing-wrapper.ps1"
-            wrapper.write_text(PROCESS_LISTING_FIXTURE + f"& '{self.runner}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+            # r19 (hosted run 46251780162 heavy 10/14): the listing is BATCH_PROCESS_LISTING_FIXTURE (a few rows from one Toolhelp32 snapshot), not the shared host-wide census, so a preflight's
+            # 1500 ms cleanup budget is not spent decoding the host: the outcome is the listing's. "ghost" keeps showing every process the listing has seen (the kill then reads UNCONFIRMED).
+            wrapper = self.tmp / f"listing-wrapper-{inject_listing}.ps1"
+            wrapper.write_text(("$global:fixtureGhost = $true\n" if inject_listing == "ghost" else "") + BATCH_PROCESS_LISTING_FIXTURE + f"& '{self.runner}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
             at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
             args = [*args[:at], str(wrapper), *args[at + 1:]]
         return args, e
@@ -7062,17 +7146,21 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         spec.write_text((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"), encoding="utf-8")
         fake = self.case / "g10-budget.ps1"
         fake.write_text("param([switch]$PreflightBudgetOnly, [string]$ClipId, [string]$Format, [int]$MaxFrames)\n[pscustomobject]@{ jobTimeoutSec = 1 }\n", encoding="utf-8")
-        for fails in (False, True):
-            tail = "kill UNCONFIRMED" if fails else "kill confirmed"
+        # r19 (hosted run 46251780162 heavy 10/14): three cases. "1": the listing shows the child gone, so the kill is confirmed (the batch's own listing, so the 1500 ms preflight cleanup is not
+        # spent on a host-wide census). "ghost": the SAME run on the same hold and room, but the listing keeps showing the child it saw: the kill reads UNCONFIRMED, so the listing, not host speed,
+        # decides the outcome. "" with -BoundedChildKillFails: the kill is not made, unconfirmed whatever the census (kept from r6).
+        for fails, listing in ((False, "1"), (False, "ghost"), (True, "")):
+            tail = "kill confirmed" if listing == "1" else "kill UNCONFIRMED"
             for label, args, code in (("committed-spec", ([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), *self._hermetic_receipt_root()), "COMMITTED_SPEC_PREFLIGHT_TIMEOUT"),
                                       ("export budget", ([spec], "-ExportBudgetScript", str(fake)), "EXPORT_BUDGET_PREFLIGHT_TIMEOUT")):
-                with self.subTest(preflight=label, killFails=fails):
+                with self.subTest(preflight=label, killFails=fails, listing=listing):
                     self._reset_committed_case()
                     # r18 (sol/fable r17 B1, found by the loaded-host rerun): a confirmed kill needs 5 s or more GRANTED (a grant under 5 s records no tree, so its kill is never confirmed), and the grant is what the 16 s room
                     # leaves after the batch's own start-up, which a loaded host eats. The confirmed-kill case takes the same 50 s hold / 45 s room as _g10_leg_run; a kill that fails is unconfirmed whatever the grant.
+                    # (r19: the ghost case takes the confirmed case's hold and room too, so the two differ only in the listing)
                     hold, room = ("20", 16) if fails else ("50", 45)
                     extra = ("-BoundedChildStartDelaySec", hold, "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=room)), *(["-BoundedChildKillFails"] if fails else []))
-                    r = self.run_batch(*args[:1], *args[1:], *extra, OMIT_DEFAULTS=self._SKIP if label == "committed-spec" else "", INJECT_PROCESS_LISTING="" if fails else "1")   # r18 (sol/fable r17 B1): the confirmed-kill case injects the process listing; a kill that fails is unconfirmed whatever the census
+                    r = self.run_batch(*args[:1], *args[1:], *extra, OMIT_DEFAULTS=self._SKIP if label == "committed-spec" else "", INJECT_PROCESS_LISTING=listing)   # r18 (sol/fable r17 B1): the confirmed-kill case injects the process listing; a kill that fails is unconfirmed whatever the census
                     self._assert_g5_refused(label, r, code)
                     self.assertIn("was started", r.stderr)
                     self.assertIn("killed", r.stderr)
