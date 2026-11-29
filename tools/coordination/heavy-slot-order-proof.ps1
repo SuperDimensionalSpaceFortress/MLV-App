@@ -19,8 +19,9 @@
                acquire <= at - settleMs              (sampling and the ledger write come after the acquire)
                enqueue <= at - settleMs - waitedMs   (the wait clock starts after the enqueue and is read before the settle)
              Every bound taken from an `at` stamp is widened by 1 s, the tolerance for a wall clock stepped between two readings, so a
-             crossing of up to that size cannot decide a verdict (pass 11 A2). A line without both waitedMs and settleMs (or with one that
-             is not a number of 0 .. 31 days) has only enqueue <= at and acquire <= at, so whatever depends on it is unknown.
+             crossing of up to that size cannot decide a verdict (pass 11 A2). A line with waitedMs or settleMs ABSENT has only enqueue <= at and
+             acquire <= at, so whatever depends on it is unknown; a line whose waitedMs or settleMs is PRESENT but not a number of 0 .. 31 days
+             is contradictory-timing (r15, pass 16 A3), as is a root admit whose ticket or class is absent, null or not a string (A1).
   A shared ticket under 60 min old (by id stamp, which can only overstate its age) at the stage's admit is a COMPETITOR. It is OLDER when its
   enqueue upper bound is before the stage's id stamp, and YOUNGER when its id stamp is after the stage's enqueue upper bound; any other pair
   is UNORDERED. Bounds that contradict each other (an `at` before the ticket's own id, a lower bound above an upper bound) are unknown.
@@ -80,7 +81,7 @@ try {
 } catch { Out-Proof 'unknown' 4 ('ledger-unreadable: ' + ($_.Exception.Message -replace '\s+', ' ')) }
 function Get-Num($Rec, [string]$Name) {
     # A millisecond count heavy-slot could have written: finite, not negative, at most 31 days (its longest wait is a week). Anything else
-    # (1e100, NaN, a string) reads as ABSENT, so the line has loose bounds and can only make a verdict unknown (pass 10 A3).
+    # (1e100, NaN, a string) returns $null. An ABSENT field has loose bounds (pass 10 A3); a PRESENT one that returns $null makes the line Bad (r15 A3).
     $p = $Rec.PSObject.Properties[$Name]
     if ($p -and ($p.Value -is [int] -or $p.Value -is [long] -or $p.Value -is [double]) -and -not [double]::IsNaN([double]$p.Value) -and $p.Value -ge 0 -and $p.Value -le 2678400000) { return [double]$p.Value }
     return $null
@@ -127,9 +128,12 @@ $admits = foreach ($line in ($text -split "`n")) {
     if (-not ($ev -and (Test-Same $ev.Value 'admit'))) { continue }
     # r13 pass 15 A2: a root admit whose ticket or class is a structured value (an array, an object, a number) is an admission nobody can attribute.
     # `[string]@('x')` is 'x', so casting it would let `["<ticket>"]` pass as the ticket; the verdict is unknown instead.
+    # r15 pass 16 A1: a root admit whose ticket or class is ABSENT or JSON null is the same: an admission nobody can attribute (it used to cast to an
+    # empty string, leave the competitor set, and let a verdict of ahead stand). Both ticket and class must be present and a string.
     foreach ($fn in 'ticket', 'class') {
         $pp = $r.PSObject.Properties[$fn]
-        if ($pp -and $null -ne $pp.Value -and $pp.Value -isnot [string]) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-not-a-string' -f $idx, $fn) }
+        if (-not $pp -or $null -eq $pp.Value) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-missing' -f $idx, $fn) }
+        if ($pp.Value -isnot [string]) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-not-a-string' -f $idx, $fn) }
     }
     $key = [string]$r.ticket
     $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
@@ -145,13 +149,16 @@ $admits = foreach ($line in ($text -split "`n")) {
     if (-not $at) { $unstamped.Add([pscustomobject]@{ Ticket = [string]$r.ticket; Enq = $enq; Idx = $idx }); continue }
     # Bounds from the line's own fields (see .DESCRIPTION). Without both waitedMs and settleMs the upper bounds are the admit stamp itself.
     $w = Get-Num $r 'waitedMs'; $s = Get-Num $r 'settleMs'
+    # r15 pass 16 A3: only an ABSENT field gets the loose bounds. A field that is PRESENT but that Get-Num rejects (1e100, over 31 days, NaN, a string, null)
+    # is a line heavy-slot could not have written, so the line is Bad (contradictory-timing, unknown) whether it is the stage's or a rival's.
+    $numBad = (($null -eq $w) -and [bool]$r.PSObject.Properties['waitedMs']) -or (($null -eq $s) -and [bool]$r.PSObject.Properties['settleMs'])
     $acqHi = $at; $acqLo = $enq; $enqHi = $at; $enqLo = $enq
     if ($null -ne $w -and $null -ne $s) {
         $acqHi = $at - [TimeSpan]::FromMilliseconds($s)
         $enqHi = $acqHi - [TimeSpan]::FromMilliseconds($w)
     }
     # Pass 10 A2: bounds that cross, or an `at` before the ticket's own id, cannot all be true.
-    $bad = (($enq - $at) -gt $clockTolerance) -or (($enqLo - $enqHi) -gt $clockTolerance) -or (($acqLo - $acqHi) -gt $clockTolerance)
+    $bad = $numBad -or (($enq - $at) -gt $clockTolerance) -or (($enqLo - $enqHi) -gt $clockTolerance) -or (($acqLo - $acqHi) -gt $clockTolerance)
     # Pass 11 A2: a crossing inside the tolerance is not "contradictory", but it must not decide a verdict either, so every bound taken
     # from an `at` stamp is widened by the tolerance before any comparison.
     $acqHi = $acqHi + $clockTolerance; $enqHi = $enqHi + $clockTolerance

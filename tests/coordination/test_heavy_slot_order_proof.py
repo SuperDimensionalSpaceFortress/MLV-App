@@ -12,10 +12,12 @@ that none of them calls the admit line the proof of order.
 
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -138,8 +140,10 @@ def test_unknown_when_the_ledger_contradicts_itself(tmp_path) -> None:
 def test_the_proof_tolerates_garbage_lines_and_a_blank_tail(tmp_path) -> None:
     stage, stage_line = _stage(0, 1)
     _, older_line = _admit(T0 - timedelta(minutes=10), T0 + timedelta(minutes=5), "200", "shared")
-    # r12: a non-empty line that is not JSON is no longer skipped (see the r12 rows below); blank lines and a root admit with an unusable id still are.
-    assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x"}', older_line, ""], stage)[:2] == ("ahead", 0)
+    # r12: a non-empty line that is not JSON is no longer skipped (see the r12 rows below); blank lines and a root admit with an unusable id (a string
+    # ticket and class, no heavy-slot id stamp) still are. r15 pass 16 A1: the same line WITHOUT a class is an unattributable admission: unknown.
+    assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x","class":"shared"}', older_line, ""], stage)[:2] == ("ahead", 0)
+    assert _run(tmp_path, ["", stage_line, '{"event":"admit","ticket":"x"}', older_line, ""], stage)[:2] == ("unknown", 4)
 
 
 # ---- r9: pass 9 A1-A3 (DEFECT_CLASS: precedence judged from the wrong clock) ----
@@ -618,6 +622,98 @@ def test_r13_pass15_a3_a_stamp_with_no_zone_has_no_meaning_so_it_cannot_prove_ah
         lines = [_tamper_raw(R12_S, at="2026-11-28T06:01:00"), R12_R]
     verdict, code, _ = _run(tmp_path, lines, R12_S_ID)
     assert (verdict, code) == ("unknown", 4)
+
+
+# ---- r15 pass 16 A1 and A3 (adversary a83b407f; both introduced=true) ----
+# DEFECT_CLASS (A1): a present-but-invalid value (null, absent, not a string) read as ABSENT, so the admission silently left the competitor set.
+# DEFECT_CLASS (A3): a present-but-invalid number read as ABSENT, which gave the line loose bounds instead of making it unusable.
+
+A1_STAGE = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"20261128T120000000Z-100-aabbcc","class":"exclusive-short","waitedMs":60000,"settleMs":0}'
+A1_NULL_CLASS = '{"at":"2026-11-28T12:00:30.0000000Z","event":"admit","ticket":"20261128T115500000Z-300-aabbcc","class":null,"waitedMs":330000,"settleMs":0}'
+A1_VALID_RIVAL = R12_R
+
+
+@needs_pwsh
+def test_r15_pass16_a1_the_adversary_ledger_with_a_null_class_admit_is_unknown_never_ahead(tmp_path) -> None:
+    # The adversary's literal input: the stage, a root admit whose class is JSON null, then the valid shared rival.
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, A1_NULL_CLASS, A1_VALID_RIVAL], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert fields["reason"] == "admit-line-2-class-missing", fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("field,value,reason", [
+    ("class", None, "class-missing"), ("class", 5, "class-not-a-string"), ("class", {"a": 1}, "class-not-a-string"), ("class", True, "class-not-a-string"),
+    ("ticket", None, "ticket-missing"), ("ticket", 7, "ticket-not-a-string"), ("ticket", False, "ticket-not-a-string"),
+], ids=lambda v: str(v))
+def test_r15_pass16_a1_a_root_admit_with_a_null_or_non_string_ticket_or_class_is_unknown(tmp_path, field, value, reason) -> None:
+    bad = json.loads(A1_NULL_CLASS)
+    bad[field] = value
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert fields["reason"] == "admit-line-2-" + reason, fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("field", ["class", "ticket"])
+def test_r15_pass16_a1_sibling_an_admit_with_the_field_absent_is_unknown(tmp_path, field) -> None:
+    bad = json.loads(A1_NULL_CLASS)
+    del bad[field]
+    verdict, code, fields = _run(tmp_path, [A1_STAGE, json.dumps(bad, separators=(",", ":")), A1_VALID_RIVAL], R12_S_ID)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert fields["reason"] == "admit-line-2-%s-missing" % field, fields
+
+
+@needs_pwsh
+def test_r15_pass16_a1_control_a_non_admit_line_with_a_null_class_is_still_ignored(tmp_path) -> None:
+    exit_line = A1_NULL_CLASS.replace('"event":"admit"', '"event":"exit"')
+    assert _run(tmp_path, [A1_STAGE, exit_line, A1_VALID_RIVAL], R12_S_ID)[:2] == ("ahead", 0)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("which", ["stage", "rival"])
+def test_r15_pass16_a3_the_adversary_unusable_number_is_unknown_never_ahead(tmp_path, which) -> None:
+    # The adversary's literal input: waitedMs is 1e100 on the stage's line (or, symmetrically, on the rival's), the other line is valid.
+    if which == "stage":
+        lines = [A1_STAGE.replace('"waitedMs":60000', '"waitedMs":1e100'), R12_R]
+    else:
+        lines = [A1_STAGE, R12_R.replace('"waitedMs":900000', '"waitedMs":1e100')]
+    verdict, code, fields = _run(tmp_path, lines, R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing")
+
+
+# Differential: a present waitedMs/settleMs is usable iff it is a JSON number with 0 <= value <= 31 days; the stage's own bounds then need
+# waitedMs + settleMs <= (at - enq) + 1 s tolerance and settleMs <= the same. EXACT oracle: fractions.Fraction over the literal's decimal text.
+_FIXED_LITERALS = ["0", "1", "60000", "61000", "61001", "60999.5", "2678400000", "2678400001", "-1", "-0.5", "1e100", "1E5", "6.1e4", "6.1001e4",
+                   '"5"', '"abc"', '"1e100"', "null", "true", "false", "[5]", "{}", '""']
+_RANDOM_LITERALS = [str(n) for n in random.Random(15).sample(range(0, 130000), 14)]
+
+
+def _oracle_unknown(w_lit: str, s_lit: str) -> bool:
+    nums = []
+    for lit in (w_lit, s_lit):
+        try:
+            v = Fraction(lit) if re.fullmatch(r"-?\d+(\.\d+)?([eE][+-]?\d+)?", lit) else None
+        except (ValueError, ZeroDivisionError):
+            v = None
+        if v is None or v < 0 or v > 2678400000:
+            return True  # present but unusable: the line is unusable
+        nums.append(v)
+    w, s = nums
+    return (w + s > 61000) or (s > 61000)  # stage: enq 12:00:00, at 12:01:00; crossing beyond the 1 s tolerance is contradictory
+
+
+@needs_pwsh
+@pytest.mark.parametrize("field", ["waitedMs", "settleMs"])
+@pytest.mark.parametrize("lit", _FIXED_LITERALS + _RANDOM_LITERALS)
+def test_r15_pass16_a3_differential_a_present_timing_field_is_usable_exactly_when_the_oracle_says_so(tmp_path, field, lit) -> None:
+    w, s = ("60000", lit) if field == "settleMs" else (lit, "0")
+    stage = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"%s","class":"exclusive-short","waitedMs":%s,"settleMs":%s}' % (R12_S_ID, w, s)
+    verdict, code, fields = _run(tmp_path, [stage, R12_R], R12_S_ID)
+    if _oracle_unknown(w, s):
+        assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing"), (lit, field, fields)
+    else:
+        assert (verdict, code) == ("ahead", 0), (lit, field, fields)
 
 
 def _write_empty(tmp_path: Path) -> Path:
