@@ -279,6 +279,9 @@ param(
     # r4 fix (adversary r4 pass 10 A2): stalls the worker that decides whether the stand-ins are outside every git work tree (Get-OfflineSeamLocationRefusal) for this many seconds, so a test can show the probe is
     # bounded by the room before -DeadlineUtc and fails CLOSED. It can only make the probe slower, which refuses more: no real-um-run refusal is needed.
     [ValidateRange(0, 600)][int]$LocationProbeDelaySec = 0,
+    # r20 (adversary r19 pass 31 A1): the same stall for the bounded worker that reads -UmRunScript (and the real um-run.ps1) to tell the real one from a stand-in, so a test can stand in for a share that answered
+    # Test-Path and then held the read. It can only make the read slower, which refuses more (the typed BATCH_USAGE): no real-um-run refusal is needed.
+    [ValidateRange(0, 600)][int]$UmRunHashReadDelaySec = 0,
     # r5 (adversary r4 pass 12 A1): the two seams that stand in for a parent that is descheduled (a suspended VM, a paused debugger) around a bounded child. -BoundedChildLaunchDelaySec holds the parent for that many seconds AFTER
     # the room was sampled and BEFORE the child is started; -BoundedChildReturnDelaySec holds it AFTER the child returned and BEFORE its answer is judged. Offline only: refused with the real um-run.ps1.
     [ValidateRange(0, 600)][int]$BoundedChildLaunchDelaySec = 0,
@@ -317,20 +320,55 @@ foreach ($s in $QuietScript, $LegScript, $UmRunScript) { if (-not (Test-Path -Li
 $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
 # r2 (adversary pass 4 A1): the content test is on the LINE-ENDING-NORMALISED hash (Get-DvLegSpecSha256, CRLF -> LF), not the raw bytes: a second checkout's production um-run.ps1 that differs from this one only
 # by line endings (an autocrlf checkout) is still the real one, so it is refused every offline seam, -SkipCommittedSpecPreflight among them.
-function Get-NormalisedFileSha256([string]$Path) { Get-DvLegSpecSha256 ([IO.File]::ReadAllBytes($Path)) }
+# (r20, adversary r19 pass 31 A1: that hash is read on the bounded worker below, $hashText, never on this thread: the unbounded helper that stood here was the defect)
 # (pass 5 A1: the path is the one PowerShell resolved, the one Test-Path above accepted: a RELATIVE -UmRunScript is relative to PowerShell's location, which Set-Location moves and .NET's current directory does not)
 # r19 (adversary r19 pass 29 A1, A2): the three script paths were made full with Resolve-Path, which asks the file system before any bound or -DeadlineUtc governs the run (a share that held the request held the
 # batch past the deadline), and which threw outside any catch (a script gone between the Test-Path above and the resolve was exit 1 with a raw error, not the typed BATCH_USAGE exit 2). They are made full
-# LEXICALLY now: PowerShell's own path resolution (its location, a PSDrive, a provider-qualified spelling: the same reading Resolve-Path gives) with no file-system call.
-# A spelling that names no file-system path (Env:\x, a registry value: Test-Path calls such an item a leaf) or that cannot be resolved is the typed BATCH_USAGE. Existence is still the Test-Path above.
+# LEXICALLY now, with no file-system call.
+# r20 (hosted CI 46263710900 heavy 4/14, test_venue_lease_batch.py:11909): r19 made them full through PowerShell's provider-path resolver, which this file must not name at all (r3 fix 3 had removed it once:
+# the receipt-root guard judges the RAW spelling). The resolution is a raw-spelling check and then string work only. Accepted: a full path PowerShell and a child process read alike (X:\... on a drive of
+# this host, \\server\share\...) and a plain relative path, made full against PowerShell's FileSystem location (CurrentLocation.ProviderPath: a location on a PSDrive is already its real root, in memory).
+# Every other spelling is the typed BATCH_USAGE, before anything is read: a PSDrive or provider spelling (Env:\x, Temp:\x, FileSystem::C:\x, a one-letter PSDrive rooted anywhere but its own drive, a place
+# only this session resolves), a drive-relative C:x, a drive-less \x, a ~ path, a device path (\\?\, \\.\, \??\). Existence is still the Test-Path above.
+# The . and .. segments are folded by string (Join-ScriptPathSegments), not by [IO.Path]::GetFullPath, which expands a short name with a tilde through GetLongPathNameW (r19 fix 2, pass 30 A1).
+function Join-ScriptPathSegments([string]$Full) {
+    $s = $Full.Replace('/', '\')
+    $root = $(if ($s -match '^\\\\[^\\]+\\[^\\]+') { $Matches[0] } elseif ($s -match '^[A-Za-z]:\\') { $s.Substring(0, 2) } else { throw "'$Full' is not a full path" })
+    $segs = [Collections.Generic.List[string]]::new()
+    foreach ($seg in $s.Substring($root.Length).Split('\')) {
+        if ($seg -ceq '' -or $seg -ceq '.') { continue }
+        if ($seg -ceq '..') { if ($segs.Count -gt 0) { $segs.RemoveAt($segs.Count - 1) }; continue }
+        $segs.Add($seg)
+    }
+    $root + '\' + ($segs -join '\')
+}
 function Resolve-ScriptPathLexically([string]$Path) {
-    $provider = $null; $drive = $null; $full = $null; $why = ''
+    $full = $null; $why = ''
     try {
-        $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
-        # (r19 fix 2, adversary r19 pass 30 A1: NOT [IO.Path]::GetFullPath, which expands a short name with a tilde through GetLongPathNameW, a file-system call; PowerShell's own resolution
-        # already gives the full path with every . and .. folded, and leaves a short name as spelled)
-        if ($null -eq $provider -or $provider.Name -cne 'FileSystem') { $why = "it names no file-system path (provider $(if ($provider) { $provider.Name } else { 'unknown' }))" } else { $full = $p }
-    } catch { $why = "it could not be resolved ($($_.Exception.Message -replace '\s+', ' '))" }
+        if (-not $Path) { $why = 'it is empty' }
+        elseif ($Path -match '^[\\/]{2}[?.](?:[\\/]|$)' -or $Path -match '^[\\/]\?\?[\\/]') { $why = 'it names no file-system path a child process reads alike (a device spelling)' }
+        elseif ($Path -match '^~(?:$|[\\/])') { $why = 'it names no file-system path a child process reads alike (~ is PowerShell''s home)' }
+        elseif ($Path -match '^[A-Za-z]:(?![\\/])') { $why = 'it is drive-relative (that drive''s own current directory, which a child process does not share)' }
+        else {
+            $letter = ''; $rest = $Path
+            if ($Path -match '^([A-Za-z]):[\\/]') { $letter = $Matches[1]; $rest = $Path.Substring(2) }
+            if ($rest.Contains(':')) { $why = 'it names no file-system path (a PSDrive or provider spelling, which only this PowerShell session resolves)' }
+            elseif ($letter) {
+                # (as Get-SeamPathSpellingRefusal below: a PSDrive of that letter is accepted only when it IS the host's drive, rooted at "X:\", not a session drive that shadows or mimics it)
+                $psDrive = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+                if ($psDrive -and ($psDrive.Provider.Name -cne 'FileSystem' -or $psDrive.Root -ine "${letter}:\")) { $why = "it names no file-system path of this host (the PSDrive ${letter}: is rooted at '$($psDrive.Root)')" }
+                else { $full = $Path }
+            }
+            elseif ($Path -match '^[\\/]{2}[^\\/]') { $full = $Path }   # a UNC path
+            elseif ($Path -match '^[\\/]') { $why = 'it is rooted with no drive (a child process reads it on its own drive)' }
+            else {
+                $loc = $ExecutionContext.SessionState.Path.CurrentLocation
+                if ($loc.Provider.Name -cne 'FileSystem') { $why = "it names no file-system path (it is relative to a location on the $($loc.Provider.Name) provider)" }
+                else { $full = $loc.ProviderPath.TrimEnd('\', '/') + '\' + $Path }
+            }
+        }
+        if ($full) { $full = Join-ScriptPathSegments $full }
+    } catch { $why = "it could not be resolved ($($_.Exception.Message -replace '\s+', ' '))"; $full = $null }
     if ($why -or -not $full) { Stop-Usage "no script at '$Path': $(if ($why) { $why } else { 'it resolved to no path' })" }
     $full
 }
@@ -402,10 +440,34 @@ function Get-OfflineSeamLocationRefusal {
     ''
 }
 # (r19 fix 2, adversary r19 pass 30 A2: a script gone or locked after the Test-Path above made the hash read throw outside any catch, exit 1; it is the typed BATCH_USAGE)
-$umRunIsReal = $false
-try { $umRunIsReal = ($umRunFull -ieq $realUmRun) -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-NormalisedFileSha256 $umRunFull) -ceq (Get-NormalisedFileSha256 $realUmRun)) }
-catch { Stop-Usage "no script at '$UmRunScript': it could not be read to tell the real um-run.ps1 from a stand-in ($($_.Exception.Message -replace '\s+', ' '))" }
+# r20 (adversary r19 pass 31 A1, introduced): that read (ReadAllBytes of -UmRunScript and of the real um-run.ps1) ran on THIS thread before -DeadlineUtc governed anything, so a -UmRunScript on a share that
+# answered Test-Path and then held the read held the batch past the deadline. It runs on a bounded worker now (the module's Invoke-VenueBoundedRead, as the location probe below): at most 30 s and at most the
+# room left before -DeadlineUtc less 2 s, on a stopwatch started just before the room is sampled. A read that fails (locked, gone) or does not answer in that bound is the typed BATCH_USAGE. With less than 1 s of
+# room the read is not started: the run is "not shown to be a stand-in" (production-shaped, every seam below refused with the reason), exactly as the location probe that is not started.
 $locationRefusal = ''
+$umRunIsReal = ($umRunFull -ieq $realUmRun)   # (the same full path: the real one, nothing to read)
+if (-not $umRunIsReal) {
+    $hashClock = [Diagnostics.Stopwatch]::StartNew()
+    $hashCapSec = 30.0
+    $hashDeadline = [DateTimeOffset]::MinValue
+    if ($DeadlineUtc -and [DateTimeOffset]::TryParse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$hashDeadline)) {
+        $hashCapSec = [Math]::Min([double]$hashCapSec, ($hashDeadline.UtcDateTime - [DateTime]::UtcNow).TotalSeconds - 2.0)
+    }
+    if ($hashCapSec -ge 1.0) {
+        $hashText = 'param($a) $ErrorActionPreference = ''Stop''; Import-Module $a.module -Force -DisableNameChecking; if ($a.delaySec -gt 0) { [Threading.Thread]::Sleep([int]($a.delaySec * 1000)) }' + "`n" +
+            'if (-not (Test-Path -LiteralPath $a.real -PathType Leaf)) { return ''NO_REAL'' }' + "`n" +
+            'if ((Get-DvLegSpecSha256 ([IO.File]::ReadAllBytes($a.um))) -ceq (Get-DvLegSpecSha256 ([IO.File]::ReadAllBytes($a.real)))) { ''SAME'' } else { ''DIFFERENT'' }'
+        $hash = & (Get-Module VenueChain) { param($t, $a, $s, $c) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $s -EndIsBoundEnd } $hashText @{ module = (Join-Path $here 'DualVenueRunner.psm1'); um = $umRunFull; real = $realUmRun; delaySec = $UmRunHashReadDelaySec } $hashCapSec $hashClock
+        $said = $(if ($hash.answered -and @($hash.value).Count -eq 1) { [string]@($hash.value)[0] } else { '' })
+        if ($said -cnotin 'SAME', 'DIFFERENT', 'NO_REAL') {
+            Stop-Usage "no script at '$UmRunScript': it could not be read to tell the real um-run.ps1 from a stand-in within $([Math]::Round($hashCapSec, 1)) s ($(if ($hash.answered) { 'the read gave no single answer' } else { [string]$hash.error -replace '\s+', ' ' }))"
+        }
+        $umRunIsReal = ($said -ceq 'SAME')   # (NO_REAL: this checkout has no um-run.ps1 to match, so the content says stand-in and the location decides)
+    } else {
+        $locationRefusal = "its content was not examined: $([Math]::Round([Math]::Max(0.0, $hashCapSec + 2.0), 1)) s were left before -DeadlineUtc, less than the 3 s the um-run read needs"
+        $umRunIsReal = $true   # fail closed, as for a location probe that is not started
+    }
+}
 if (-not $umRunIsReal) {
     # r4 fix (adversary r4 pass 10 A2): the location walk is file-system work and runs BEFORE -DeadlineUtc is read below, where nothing else holds it, so it runs on a bounded worker (the module's
     # Invoke-VenueBoundedRead, as every claim-folder read does): at most 30 s and at most the room left before -DeadlineUtc less 2 s (at least 1 s). A probe that does not answer, or does not answer once, is

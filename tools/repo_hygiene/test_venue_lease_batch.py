@@ -7231,6 +7231,94 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
         self.assertEqual(r.stdout.strip().splitlines()[-1:], ["True||0"], r.stdout[-1500:] + r.stderr[-1500:])
 
+    # ---- r20 (hosted CI 46263710900 heavy 4/14; adversary r19 pass 31 A1) ----
+    def test_legspec_committed_r20_a1_a_um_run_read_that_stalls_never_holds_the_batch_past_its_deadline(self) -> None:
+        """r20 (adversary r19 pass 31 A1, introduced): the content test read -UmRunScript (and the real um-run.ps1) with ReadAllBytes on the main thread before -DeadlineUtc governed anything, so a stand-in on a
+        share that answered Test-Path and then held the read 75 s held the batch past a 30 s deadline. The read runs on a bounded worker: it is cut at the room before the deadline, the typed BATCH_USAGE exit 2."""
+        self._reset_committed_case()
+        r, sec = self._run_with_resolve_path_stub("", "-UmRunHashReadDelaySec", "75", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=30)))
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertLess(sec, 60.0, "the run was held past its 30 s -DeadlineUtc by the um-run content read\n" + out)
+        self.assertEqual(r.returncode, 2, out)
+        self.assertIn("it could not be read to tell the real um-run.ps1 from a stand-in within", r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing claimed, leased, opened or run")
+        # the source: no hash of either script is read on the main thread (the helper that did is gone; the one read is the bounded worker's text)
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("Get-NormalisedFileSha256 $", text)
+        start = text.index("$umRunFull = Resolve-ScriptPathLexically")
+        section = text[start:text.index("if ($umRunIsReal -and $LeaseBudgetWindowSec", start)]
+        for line in section.splitlines():
+            if "ReadAllBytes" in line and not line.strip().startswith("#"):   # (a comment that names the read is not a read)
+                self.assertRegex(line.strip(), r"^'", f"a ReadAllBytes outside the bounded worker's script text: {line.strip()}")
+        self.assertRegex(section, r"Invoke-VenueBoundedRead -ScriptText \$t -Argument \$a -TimeoutSec \$s -Clock \$c -EndSec \$s -EndIsBoundEnd \} \$hashText")
+
+    def test_legspec_committed_r20_a1_a_um_run_read_with_no_room_left_is_not_started_and_fails_closed(self) -> None:
+        """r20: with under 3 s before -DeadlineUtc the um-run read is not started (no I/O after the room is gone); the run is "not shown to be a stand-in", so the offline switch is refused with that reason."""
+        self._reset_committed_case()
+        r, sec = self._run_with_resolve_path_stub("", "-UmRunHashReadDelaySec", "600", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) - timedelta(seconds=1)))
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertLess(sec, 60.0, out)
+        self.assertEqual(r.returncode, 2, out)
+        self.assertIn(self._SEAM_NEEDLE, r.stderr)
+        self.assertIn("its content was not examined", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    _R20_RESOLVE_PS = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('{runner}', [ref]$null, [ref]$null)\n"
+                       "foreach ($n in 'Join-ScriptPathSegments', 'Resolve-ScriptPathLexically') {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}\n"
+                       "function Stop-Usage([string]$Message) {{ throw ('USAGE ' + $Message) }}\n")
+
+    def test_legspec_committed_r20_the_start_up_script_paths_are_resolved_by_string_alone(self) -> None:
+        """r20 (hosted CI 46263710900, test_venue_lease_batch.py:11909): r19 resolved the three script paths through PowerShell's provider-path resolver, a call this file must not name. The resolution is a raw-spelling
+        check and string work: a full path or a plain relative path (against PowerShell's FileSystem location, a PSDrive location read as its real root) is folded by string, a short name keeps its tilde (no
+        GetLongPathNameW), and every spelling a child process would read another way is the typed BATCH_USAGE."""
+        base = Path(tempfile.mkdtemp(prefix="r20-resolve-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        letter = next((c for c in "QPXYWVU" if not Path(f"{c}:\\").exists()), "Q")
+        cases = {
+            "short-name": "C:\\PROGRA~1\\nope\\..\\x.ps1", "unc": "\\\\server\\share\\a\\.\\b\\..\\x.ps1", "forward": "C:/a/./b/../x.ps1",
+            "env": "Env:\\x", "provider": "Microsoft.PowerShell.Core\\FileSystem::C:\\x.ps1", "drive-relative": "C:x.ps1", "rooted-no-drive": "\\x.ps1",
+            "tilde": "~\\x.ps1", "device-q": "\\\\?\\C:\\x.ps1", "device-dot": "\\\\.\\C:\\x.ps1", "nt": "\\??\\C:\\x.ps1", "shadow": f"{letter}:\\x.ps1",
+            "relative": "a\\..\\b.ps1", "on-psdrive": "PSD:REL",
+        }
+        body = (self._R20_RESOLVE_PS.format(runner=psq(RUNNER))
+                + f"New-PSDrive -Name {letter} -PSProvider FileSystem -Root '{psq(base)}' -Scope Global | Out-Null\n"
+                + f"New-PSDrive -Name R20D -PSProvider FileSystem -Root '{psq(base)}' -Scope Global | Out-Null\n"
+                + "$cases = [ordered]@{" + "; ".join(f"'{k}' = '{psq(v)}'" for k, v in cases.items()) + "}\n"
+                + "foreach ($k in $cases.Keys) {\n"
+                + f"    if ($k -eq 'relative') {{ Set-Location -LiteralPath '{psq(base)}' }} elseif ($k -eq 'on-psdrive') {{ Set-Location -LiteralPath 'R20D:\\' }}\n"
+                + "    $p = $(if ($k -eq 'on-psdrive') { 'sub\\.\\y.ps1' } else { $cases[$k] })\n"
+                + "    try { $v = Resolve-ScriptPathLexically $p; \"$k|OK|$v\" } catch { \"$k|$($_.Exception.Message)\" }\n"
+                + "}\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = dict(line.split("|", 1) for line in r.stdout.splitlines() if "|" in line)
+        self.assertEqual(set(got), set(cases), r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertEqual(got["short-name"], "OK|C:\\PROGRA~1\\x.ps1", "a short name is kept as spelled: nothing asked the file system to expand it")
+        self.assertEqual(got["unc"], "OK|\\\\server\\share\\a\\x.ps1")
+        self.assertEqual(got["forward"], "OK|C:\\a\\x.ps1")
+        self.assertEqual(got["relative"].lower(), ("OK|" + str(base / "b.ps1")).lower(), "a relative path is PowerShell's location's, not the process directory's")
+        self.assertEqual(got["on-psdrive"].lower(), ("OK|" + str(base / "sub" / "y.ps1")).lower(), "a location on a PSDrive is read as its real root")
+        for k in ("env", "provider", "drive-relative", "rooted-no-drive", "tilde", "device-q", "device-dot", "nt", "shadow"):
+            self.assertTrue(got[k].startswith(f"USAGE no script at '{cases[k]}': "), f"{k}: {got[k]}")
+        for k in ("env", "provider", "shadow"):
+            self.assertIn("it names no file-system path", got[k], k)
+
+    def test_legspec_committed_r20_the_string_fold_agrees_with_an_exact_oracle(self) -> None:
+        """r20 (FIX-ROUND-CLASS-SWEEP-1 item 4): Join-ScriptPathSegments, the string fold of . and .. that replaced the provider resolver, checked against ntpath.normpath on generated full paths."""
+        import ntpath
+        import random
+        rng = random.Random(20261129)
+        roots = ["C:\\", "d:/", "\\\\srv\\share\\", "//srv/share/"]
+        segs = ["a", "b", "..", ".", "", "long name", "x.ps1", "PROGRA~1"]
+        inputs = [rng.choice(roots) + rng.choice(["\\", "/"]).join(rng.choice(segs) for _ in range(rng.randint(0, 7))) for _ in range(300)]
+        body = (self._R20_RESOLVE_PS.format(runner=psq(RUNNER))
+                + "$in = @(" + ", ".join(f"'{psq(p)}'" for p in inputs) + ")\n"
+                + "foreach ($p in $in) { Join-ScriptPathSegments $p }\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = r.stdout.splitlines()
+        self.assertEqual(len(got), len(inputs), r.stderr[-2000:])
+        for p, g in zip(inputs, got):
+            self.assertEqual(g, ntpath.normpath(p), f"input {p!r}")
+
     def test_legspec_committed_r6_g10_sweep_a_leg_killed_at_the_lease_end_with_an_unconfirmed_kill_stops_the_run(self) -> None:
         # FIELD_SWEEP: the leg's killConfirmed was never read, so a tree kill that could not be confirmed ended the batch LEASE_EXPIRED and the next batch opened a lease with the child possibly still running
         self.addCleanup(self._kill_fake_leg_pids)
