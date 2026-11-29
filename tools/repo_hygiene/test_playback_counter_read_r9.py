@@ -136,6 +136,39 @@ class DecisionIsOnTheExactValuesTests(unittest.TestCase):
                 self.assertTrue(verdict["invalid"], verdict)
                 self.assertIn("is not an exact integer", json.dumps(verdict["failures"]))
 
+    def _profile_verdict_from_text(self, raw: str) -> dict:
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="profile-receipt-") as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            receipt.write_text(raw, encoding="utf-8")
+            proc = _pwsh(f". {_q(GATE)}; $s = Get-GuiSmokeProfileReceiptSummary -Path {_q(receipt)}; "
+                         f"Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(RUN_NONCE)} | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    _RECEIPT_TAIL = (f'"run_nonce":"{RUN_NONCE}","native_fps":24,"pace_fps":24,"fps_override_active":false,"play_wrap_count":0,'
+                     '"programmatic_play_admitted":1')
+
+    def test_r10b_a1_an_escaped_key_still_reads_its_own_text(self) -> None:
+        # "sourceadvanced" is the key source_advanced once decoded; a text scan for the plain name never sees it.
+        raw = ('{"metadata":{"source\\u0061dvanced":479.99999999999999999999999999999,"required_source_frames":480,' + self._RECEIPT_TAIL + '}}')
+        # Whether this PowerShell's ConvertFrom-Json decodes the escaped key (then the count is the rounded double and the JSON-text read
+        # refuses it) or keeps it undecoded (then the field is absent), the receipt is refused: it is never a clean 480.
+        verdict = self._profile_verdict_from_text(raw)
+        self.assertTrue(verdict["invalid"], verdict)
+
+    def test_r10b_a2_a_same_named_key_outside_metadata_is_not_the_receipt_count(self) -> None:
+        raw = ('{"metadata":{"source_advanced":480.0,"required_source_frames":480,' + self._RECEIPT_TAIL + '},"extra":{"source_advanced":0.5}}')
+        self.assertFalse(self._profile_verdict_from_text(raw)["invalid"])
+        raw = ('{"extra":{"source_advanced":0.5},"metadata":{"source_advanced":479.99999999999999999999999999999,"required_source_frames":480,'
+               + self._RECEIPT_TAIL + '}}')
+        self.assertTrue(self._profile_verdict_from_text(raw)["invalid"])
+
+    def test_r10b_a2_the_admission_flag_is_read_from_its_own_metadata_text(self) -> None:
+        raw = ('{"metadata":{"source_advanced":480,"required_source_frames":480,"run_nonce":"' + RUN_NONCE + '","native_fps":24,"pace_fps":24,'
+               '"fps_override_active":false,"play_wrap_count":0,"programmatic_play_admitted":1.0},"extra":{"programmatic_play_admitted":0.5}}')
+        self.assertFalse(self._profile_verdict_from_text(raw)["invalid"])
+
     def test_r10_a2_an_ordinary_profile_receipt_is_still_clean(self) -> None:
         verdict = self._profile_summary(dict(run_nonce=RUN_NONCE, source_advanced=480, required_source_frames=480, native_fps=23.976,
                                              pace_fps=23.976, fps_override_active=False, play_wrap_count=0, programmatic_play_admitted=1))

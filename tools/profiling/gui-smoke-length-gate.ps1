@@ -1240,6 +1240,25 @@ function Get-GuiSmokeProfileReceiptSummary {
     if ($null -eq $document -or $null -eq $document.PSObject.Properties['metadata'] -or $null -eq $document.metadata) { return $null }
     $m = $document.metadata
     $get = { param($name) if ($m.PSObject.Properties[$name]) { $m.$name } else { $null } }
+    # r10b (adversary 2ff25b99 A1, A2): the JSON TEXT of each count in the receipt's own `metadata` object, read with a real JSON reader
+    # (System.Text.Json, PowerShell 7+) -- not a text scan, so an escaped key ("sourceadvanced") decodes to its name and a same-named
+    # key in another object ("extra") is never mistaken for the metadata one. Where the reader is unavailable the table stays empty and
+    # the parser's value is used as before.
+    $metadataNumberText = @{}
+    try {
+        $jsonDocument = [System.Text.Json.JsonDocument]::Parse($rawJson)
+        try {
+            $metadataElement = [System.Text.Json.JsonElement]::new()
+            if ($jsonDocument.RootElement.TryGetProperty('metadata', [ref]$metadataElement) -and $metadataElement.ValueKind -eq 'Object') {
+                foreach ($countName in @('source_advanced', 'required_source_frames', 'play_wrap_count', 'programmatic_play_admitted')) {
+                    $countElement = [System.Text.Json.JsonElement]::new()
+                    if ($metadataElement.TryGetProperty($countName, [ref]$countElement) -and $countElement.ValueKind -eq 'Number') {
+                        $metadataNumberText[$countName] = $countElement.GetRawText()
+                    }
+                }
+            }
+        } finally { $jsonDocument.Dispose() }
+    } catch { $metadataNumberText = @{} }
     $summary = [ordered]@{}
     # ENFORCE-4 r2: the per-run nonce the app echoed; absent stays absent (RECEIPT_NOT_THIS_RUN downstream).
     $receiptNonce = & $get 'run_nonce'
@@ -1250,11 +1269,9 @@ function Get-GuiSmokeProfileReceiptSummary {
         # r10 (adversary cfd11300 A2): ConvertFrom-Json hands a long fraction ("479.99999999999999999999999999999") back as the double 480,
         # which the exact reader then accepts as an integer the receipt never held. A COUNT whose own JSON text is not an integer literal
         # stays that text, so the exact reader refuses it (native_fps / pace_fps are legitimately fractional and are left alone).
-        if ($value -is [double] -and @('source_advanced', 'required_source_frames', 'wrap_count') -contains $pair[0]) {
-            foreach ($literal in [regex]::Matches($rawJson, '"' + [regex]::Escape($pair[1]) + '"\s*:\s*(-?[0-9][0-9.eE+-]*)')) {
-                if (-not (Test-GuiSmokeIntegerLiteral -Text $literal.Groups[1].Value)) { $value = $literal.Groups[1].Value; break }
-            }
-        }
+        if ($value -is [double] -and $metadataNumberText.ContainsKey($pair[1]) -and
+            @('source_advanced', 'required_source_frames', 'wrap_count') -contains $pair[0] -and
+            -not (Test-GuiSmokeIntegerLiteral -Text $metadataNumberText[$pair[1]])) { $value = $metadataNumberText[$pair[1]] }
         if ($null -ne $value) { $summary[$pair[0]] = $value }
     }
     $override = & $get 'fps_override_active'
@@ -1268,11 +1285,8 @@ function Get-GuiSmokeProfileReceiptSummary {
         $summary['wrapped'] = if ($wrapRead.ok) { [int]($wrapRead.value -gt 0) } else { 1 }
     }
     $admitted = & $get 'programmatic_play_admitted'
-    if ($admitted -is [double]) {
-        foreach ($literal in [regex]::Matches($rawJson, '"programmatic_play_admitted"\s*:\s*(-?[0-9][0-9.eE+-]*)')) {
-            if (-not (Test-GuiSmokeIntegerLiteral -Text $literal.Groups[1].Value)) { $admitted = $literal.Groups[1].Value; break }
-        }
-    }
+    if ($admitted -is [double] -and $metadataNumberText.ContainsKey('programmatic_play_admitted') -and
+        -not (Test-GuiSmokeIntegerLiteral -Text $metadataNumberText['programmatic_play_admitted'])) { $admitted = $metadataNumberText['programmatic_play_admitted'] }
     if ($null -ne $admitted) {
         $admittedRead = Get-GuiSmokeExactCounter -Value $admitted
         $summary['play_admitted'] = if ($admittedRead.ok) { $admittedRead.value } else { $admitted }
