@@ -22,6 +22,9 @@
              crossing of up to that size cannot decide a verdict (pass 11 A2). A line with waitedMs or settleMs ABSENT has only enqueue <= at and
              acquire <= at, so whatever depends on it is unknown; a line whose waitedMs or settleMs is PRESENT but not a number of 0 .. 31 days
              is contradictory-timing (r15, pass 16 A3), as is a root admit whose ticket or class is absent, null or not a string (A1).
+             r16: that holds on ANY admit line (an unusable line that is not the stage's or a rival's makes the verdict unknown too), the
+             range is judged on the literal's effective magnitude, and a class is read in any letter case, as heavy-slot reads it; a line
+             that is not the stage's and names none of heavy-slot's three classes is unknown.
   A shared ticket under 60 min old (by id stamp, which can only overstate its age) at the stage's admit is a COMPETITOR. It is OLDER when its
   enqueue upper bound is before the stage's id stamp, and YOUNGER when its id stamp is after the stage's enqueue upper bound; any other pair
   is UNORDERED. Bounds that contradict each other (an `at` before the ticket's own id, a lower bound above an upper bound) are unknown.
@@ -63,6 +66,12 @@ function Test-Same($A, $B) {
     # r13 pass 15 A1: identity is ORDINAL. PowerShell's -ceq/-cne compare by culture, so U+00AD or DEL made two different strings equal
     # (a different slot domain, ticket, class or event read as the same one); String.EndsWith(string) is culture-sensitive too. Both must be real strings.
     return ($A -is [string] -and $B -is [string] -and [string]::Equals($A, $B, [StringComparison]::Ordinal))
+}
+function Test-ClassIs($Class, [string]$Name) {
+    # r16 (B2): heavy-slot takes --class in any letter case (heavy-slot.ps1:541 `-notin`) and logs it as given (:723), so a logged class names
+    # one of its classes when it matches CASE-INSENSITIVELY. Only ASCII letters and '-' qualify: on those, OrdinalIgnoreCase and PowerShell's
+    # own case-insensitive compare agree, and any other character (U+00AD, a long s) is a class this reader will not guess at.
+    return ($Class -is [string] -and $Class -cmatch '\A[A-Za-z-]+\z' -and [string]::Equals($Class, $Name, [StringComparison]::OrdinalIgnoreCase))
 }
 function Out-Proof([string]$Verdict, [int]$Code, [string]$Why, [int]$Older = 0) {
     # Every interpolated field goes through ConvertTo-OneLine here and nowhere else, so a future reason source cannot reopen the class (pass 14 A2, r13 B1).
@@ -106,19 +115,18 @@ function Get-NumExact([string]$Line, [string]$Name) {
     if ($neg) { return $bad }
     $e = [System.Numerics.BigInteger]::Zero
     if ($Matches[4]) { $e = [System.Numerics.BigInteger]::Parse($Matches[4], [Globalization.CultureInfo]::InvariantCulture) }
-    if ($e -gt 100000) { return $bad }
-    if ($e -lt -100000) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }   # positive and below 1e-99000: inside 0 .. cap
-    $e10 = [int]$e - $fracLen
-    $d = [System.Numerics.BigInteger]::Parse($digits, [Globalization.CultureInfo]::InvariantCulture)
-    $cap = [System.Numerics.BigInteger]2678400000
-    if ($e10 -ge 0) {
-        if ($e10 -gt 400) { return $bad }   # at least 1e400
-        if ($d * [System.Numerics.BigInteger]::Pow(10, $e10) -gt $cap) { return $bad }
-    } else {
-        if (-$e10 -gt 5000 -and $digits.Length -lt 4000) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }   # below 1e-1000: inside the range, and 0.0 as a double
-        if ($d -gt $cap * [System.Numerics.BigInteger]::Pow(10, -$e10)) { return $bad }
-    }
-    return [pscustomobject]@{ State = 'ok'; Value = [double]::Parse($raw, [Globalization.NumberStyles]::Float, $inv) }
+    # r16 (B1, pass 18 A1): the range is judged on the literal's EFFECTIVE magnitude, never on its exponent alone. With <digits> the significant
+    # digits (leading zeros stripped), the value is exactly 0.<digits> x 10^m with m = exponent + digit count - fraction length, so
+    # 10^(m-1) <= value < 10^m. The cap 2678400000 is 0.26784 x 10^10: m above 10 is over it, m below 10 is under it, and m = 10 is decided
+    # EXACTLY by comparing the digit strings (no BigInteger power, so no digit bound is needed). '1' + 100011 zeros + 'e-100001' has m = 11 (1e10,
+    # over the cap: bad); '0.' + 100001 zeros + '1e100001' has m = 0 (0.1: ok). Nothing here returns a value the digits did not give.
+    $m = [System.Numerics.BigInteger]::Add($e, [System.Numerics.BigInteger]($digits.Length - $fracLen))
+    if ($m -gt [System.Numerics.BigInteger]10) { return $bad }
+    if ($m -eq [System.Numerics.BigInteger]10 -and [string]::CompareOrdinal($digits.TrimEnd('0'), '26784') -gt 0) { return $bad }
+    # In range. Below 1e-341 the nearest double is 0.0 (the least subnormal is about 4.9e-324); otherwise the double is read from the normalised
+    # text, whose exponent is small whatever the literal's own exponent was.
+    if ($m -lt [System.Numerics.BigInteger](-340)) { return [pscustomobject]@{ State = 'ok'; Value = 0.0 } }
+    return [pscustomobject]@{ State = 'ok'; Value = [double]::Parse(('0.' + $digits + 'e' + $m.ToString([Globalization.CultureInfo]::InvariantCulture)), [Globalization.NumberStyles]::Float, $inv) }
 }
 function Test-JsonObject($Value) {
     # ConvertFrom-Json wraps every value in a PSObject, so `-is [pscustomobject]` is true for arrays, numbers and strings too (r12): test the runtime type.
@@ -150,6 +158,7 @@ function Get-Domain([string]$Ticket) {
 try {
 $idx = 0
 $unstamped = New-Object System.Collections.Generic.List[object]
+$badLines = New-Object System.Collections.Generic.List[int]   # r16 (INV-10): every root admit line whose timing heavy-slot could not have written
 $admitCount = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)   # ticket -> root admit events naming it, counted BEFORE any field validity filter (r12 B2)
 $admits = foreach ($line in ($text -split "`n")) {
     $idx++
@@ -159,6 +168,9 @@ $admits = foreach ($line in ($text -split "`n")) {
     try { $r = $line | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $r = $null }
     if (-not (Test-JsonObject $r)) { Out-Proof 'unknown' 4 ('ledger-line-{0}-not-a-json-object' -f $idx) }
     $ev = $r.PSObject.Properties['event']
+    # r16 class sweep (B2): heavy-slot writes the event as the literal 'admit' (heavy-slot.ps1:723); an event that is 'admit' in another letter case
+    # is no line it wrote, and it must not drop out of the admissions unseen.
+    if ($ev -and (Test-ClassIs $ev.Value 'admit') -and -not (Test-Same $ev.Value 'admit')) { Out-Proof 'unknown' 4 ('ledger-line-{0}-event-not-exact' -f $idx) }
     if (-not ($ev -and (Test-Same $ev.Value 'admit'))) { continue }
     # r13 pass 15 A2: a root admit whose ticket or class is a structured value (an array, an object, a number) is an admission nobody can attribute.
     # `[string]@('x')` is 'x', so casting it would let `["<ticket>"]` pass as the ticket; the verdict is unknown instead.
@@ -171,6 +183,17 @@ $admits = foreach ($line in ($text -split "`n")) {
         # r15 pass 17 A1: an empty or all-whitespace string names nothing either (it was skipped as an unusable id, or excluded as no class).
         if ([string]::IsNullOrWhiteSpace($pp.Value)) { Out-Proof 'unknown' 4 ('admit-line-{0}-{1}-blank' -f $idx, $fn) }
     }
+    # r16 (B2): a line that is not the stage's must carry one of heavy-slot's three classes (shared, exclusive-short, or exclusive when none was
+    # given, heavy-slot.ps1:569), in any letter case. Anything else is an admission nobody can classify, so it is unknown, never dropped. The
+    # stage's own class is judged below, exactly.
+    if (-not (Test-Same $r.ticket $TicketId) -and -not ((Test-ClassIs $r.class 'shared') -or (Test-ClassIs $r.class 'exclusive-short') -or (Test-ClassIs $r.class 'exclusive'))) {
+        Out-Proof 'unknown' 4 ('admit-line-{0}-class-unrecognised' -f $idx)
+    }
+    # r16 (sol INV-10, pass 18 A2): a PRESENT timing field heavy-slot could not have written makes ANY admit line unusable, whatever its class,
+    # age or id, so it is judged here, before any filter can skip the line, and the verdict is unknown below (never ahead).
+    $wn = Get-NumExact $line 'waitedMs'; $sn = Get-NumExact $line 'settleMs'
+    $numBad = ($wn.State -ceq 'bad') -or ($sn.State -ceq 'bad')
+    if ($numBad) { $badLines.Add($idx) }
     $key = [string]$r.ticket
     $prior = 0; [void]$admitCount.TryGetValue($key, [ref]$prior); $admitCount[$key] = $prior + 1
     $enq = Get-Enq ([string]$r.ticket)
@@ -184,12 +207,10 @@ $admits = foreach ($line in ($text -split "`n")) {
     if (-not $enq) { continue }
     if (-not $at) { $unstamped.Add([pscustomobject]@{ Ticket = [string]$r.ticket; Enq = $enq; Idx = $idx }); continue }
     # Bounds from the line's own fields (see .DESCRIPTION). Without both waitedMs and settleMs the upper bounds are the admit stamp itself.
-    $wn = Get-NumExact $line 'waitedMs'; $sn = Get-NumExact $line 'settleMs'
     $w = $null; if ($wn.State -ceq 'ok') { $w = $wn.Value }
     $s = $null; if ($sn.State -ceq 'ok') { $s = $sn.Value }
     # r15 pass 16 A3: only an ABSENT field gets the loose bounds. A field that is PRESENT but that Get-NumExact rejects (1e100, over 31 days, below zero, NaN,
     # a string, null) is a line heavy-slot could not have written, so the line is Bad (contradictory-timing, unknown) whether it is the stage's or a rival's.
-    $numBad = ($wn.State -ceq 'bad') -or ($sn.State -ceq 'bad')
     $acqHi = $at; $acqLo = $enq; $enqHi = $at; $enqLo = $enq
     if ($null -ne $w -and $null -ne $s) {
         $acqHi = $at - [TimeSpan]::FromMilliseconds($s)
@@ -197,6 +218,7 @@ $admits = foreach ($line in ($text -split "`n")) {
     }
     # Pass 10 A2: bounds that cross, or an `at` before the ticket's own id, cannot all be true.
     $bad = $numBad -or (($enq - $at) -gt $clockTolerance) -or (($enqLo - $enqHi) -gt $clockTolerance) -or (($acqLo - $acqHi) -gt $clockTolerance)
+    if ($bad -and -not $numBad) { $badLines.Add($idx) }   # r16 (INV-10): crossed bounds make any line unusable too, not only the stage's or a rival's
     # Pass 11 A2: a crossing inside the tolerance is not "contradictory", but it must not decide a verdict either, so every bound taken
     # from an `at` stamp is widened by the tolerance before any comparison.
     $acqHi = $acqHi + $clockTolerance; $enqHi = $enqHi + $clockTolerance
@@ -214,7 +236,11 @@ if (($stage.Enq - $stage.At) -gt $clockTolerance) { Out-Proof 'unknown' 4 'stage
 $young = [TimeSpan]::FromMinutes(60)
 foreach ($u in $unstamped) { if (($stage.At - $u.Enq) -lt $young) { Out-Proof 'unknown' 4 ('admit-line-{0}-unusable-stamp' -f $u.Idx) } }
 if ($stage.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' }
-$rivals = @($admits | Where-Object { (Test-Same $_.Class 'shared') -and -not (Test-Same $_.Ticket $stage.Ticket) -and ($stage.At - $_.Enq) -lt $young })
+# r16 (sol INV-10, pass 18 A2): a Bad line that is not the stage's (an exclusive-short or exclusive line, an old one, one with no usable id or stamp)
+# used to leave by the rival filter below with its Bad unread. A ledger holding a line heavy-slot could not have written proves no order.
+if ($badLines.Count -gt 0) { Out-Proof 'unknown' 4 'contradictory-timing' }
+# r16 (B2): the rival class is compared as heavy-slot compares it (any letter case), so a shared ticket logged as `Shared` stays a competitor.
+$rivals = @($admits | Where-Object { (Test-ClassIs $_.Class 'shared') -and -not (Test-Same $_.Ticket $stage.Ticket) -and ($stage.At - $_.Enq) -lt $young })
 # r12 B2: a competitor admitted twice (at any spacing, with any fields) cannot be a witness; an earlier occurrence that is ignored must not leave a second to supply it.
 foreach ($c in $rivals) { if ($admitCount[$c.Ticket] -gt 1) { Out-Proof 'unknown' 4 'duplicate-admit-line-for-competitor' } }
 foreach ($c in $rivals) { if ($c.Bad) { Out-Proof 'unknown' 4 'contradictory-timing' } }

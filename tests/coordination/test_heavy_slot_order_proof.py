@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
@@ -587,11 +588,13 @@ def test_r13_pass15_a1_sibling_a_stage_class_that_differs_only_by_an_ignorable_c
 
 
 @needs_pwsh
-@pytest.mark.parametrize("field,value", [("event", "admit" + SOFT_HYPHEN), ("class", "shared" + SOFT_HYPHEN)], ids=["event", "rival-class"])
-def test_r13_pass15_a1_sibling_a_rival_whose_event_or_class_differs_only_by_an_ignorable_character_is_not_a_rival(tmp_path, field, value) -> None:
-    # Not an admission / not a shared ticket, so there is no witness: ORDER_UNOBSERVED, never ahead.
+@pytest.mark.parametrize("field,value,expected", [("event", "admit" + SOFT_HYPHEN, ("ORDER_UNOBSERVED", 3)),
+                                                  ("class", "shared" + SOFT_HYPHEN, ("unknown", 4))], ids=["event", "rival-class"])
+def test_r13_pass15_a1_sibling_a_rival_whose_event_or_class_differs_only_by_an_ignorable_character_is_not_a_rival(tmp_path, field, value, expected) -> None:
+    # Not an admission / not a shared ticket, so there is no witness: never ahead. r16 (B2): a class that is none of heavy-slot's three is no
+    # longer dropped as "not shared"; the line is unclassifiable, so the verdict is unknown (admit-line-2-class-unrecognised).
     verdict, code, _ = _run(tmp_path, [R12_S, _tamper_raw(R12_R, **{field: value})], R12_S_ID)
-    assert (verdict, code) == ("ORDER_UNOBSERVED", 3)
+    assert (verdict, code) == expected
 
 
 @needs_pwsh
@@ -720,16 +723,31 @@ def test_r15_pass16_a3_the_adversary_unusable_number_is_unknown_never_ahead(tmp_
 # waitedMs + settleMs <= (at - enq) + 1 s tolerance and settleMs <= the same. EXACT oracle: fractions.Fraction over the literal's decimal text.
 _FIXED_LITERALS = ["0", "1", "60000", "61000", "61001", "60999.5", "2678400000", "2678400001", "-1", "-0.5", "1e100", "1E5", "6.1e4", "6.1001e4",
                    "-1e-400", "-0.0", "-0", "0.0e5", "2678400000.000000001", "2678399999.99999999999", "5e-1000", "-5e-1000", "1e5000", '"5"', '"abc"', '"1e100"', "null", "true", "false", "[5]", "{}", '""']
+# r16 (B1): exponents beyond +/-100000, where the r15 shortcut decided before it looked at the digits. Each is compensated or not by its digit count.
+R16_BIG_OVER = "1" + "0" * 100011 + "e-100001"          # exactly 1e10: over the cap (r15 read it as 0)
+R16_BIG_IN = "0." + "0" * 100001 + "1e100001"           # exactly 0.1: in range (r15 read it as bad)
+R16_OPUS_MIRROR = "0." + "0" * 200000 + "1e100001"      # exactly 1e-100000: in range
+_FIXED_LITERALS += [R16_BIG_OVER, R16_BIG_IN, R16_OPUS_MIRROR, "1e100001", "1e-100001", "-1e-100001", "0e100001", "0e-100001",
+                    "9" * 100000 + "e-99991", "9" * 100000 + "e-99990", "6" + "0" * 100004 + "e-100000", "6" + "0" * 100004 + "e-100001"]
 _RANDOM_LITERALS = [str(n) for n in random.Random(15).sample(range(0, 130000), 14)]
+
+
+def _lit_id(lit: str) -> str:
+    return lit if len(lit) <= 40 else "%s..len%d..%s" % (lit[:8], len(lit), lit[-10:])
+
+
+def _exact(lit: str):
+    # The literal's exact value, or None when it is no JSON number. Decimal -> Fraction is exact and never converts a long digit string to an
+    # int through str (Python's int_max_str_digits limit would refuse a 100012-digit numerator and make the oracle lie).
+    if not re.fullmatch(r"-?\d+(\.\d+)?([eE][+-]?\d+)?", lit):
+        return None
+    return Fraction(Decimal(lit))
 
 
 def _oracle_unknown(w_lit: str, s_lit: str) -> bool:
     nums = []
     for lit in (w_lit, s_lit):
-        try:
-            v = Fraction(lit) if re.fullmatch(r"-?\d+(\.\d+)?([eE][+-]?\d+)?", lit) else None
-        except (ValueError, ZeroDivisionError):
-            v = None
+        v = _exact(lit)
         if v is None or v < 0 or v > 2678400000:
             return True  # present but unusable: the line is unusable
         nums.append(v)
@@ -739,7 +757,7 @@ def _oracle_unknown(w_lit: str, s_lit: str) -> bool:
 
 @needs_pwsh
 @pytest.mark.parametrize("field", ["waitedMs", "settleMs"])
-@pytest.mark.parametrize("lit", _FIXED_LITERALS + _RANDOM_LITERALS)
+@pytest.mark.parametrize("lit", _FIXED_LITERALS + _RANDOM_LITERALS, ids=_lit_id)
 def test_r15_pass16_a3_differential_a_present_timing_field_is_usable_exactly_when_the_oracle_says_so(tmp_path, field, lit) -> None:
     w, s = ("60000", lit) if field == "settleMs" else (lit, "0")
     stage = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"%s","class":"exclusive-short","waitedMs":%s,"settleMs":%s}' % (R12_S_ID, w, s)
@@ -748,6 +766,154 @@ def test_r15_pass16_a3_differential_a_present_timing_field_is_usable_exactly_whe
         assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing"), (lit, field, fields)
     else:
         assert (verdict, code) == ("ahead", 0), (lit, field, fields)
+
+
+# ---- r16 F1 (opus/sol B1, INV-9; pass 18 A1): the range is judged on the literal's effective magnitude ----
+# DEFECT_CLASS: an exactness shortcut that concludes from the exponent alone, before the digits it scales are counted.
+
+R16_STAGE_OVER_SETTLE = R12_S.replace('"settleMs":0', '"settleMs":' + R16_BIG_OVER)
+R16_STAGE_OVER_WAITED = R12_S.replace('"waitedMs":60000', '"waitedMs":' + R16_BIG_OVER)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("stage_line", [R16_STAGE_OVER_SETTLE, R16_STAGE_OVER_WAITED], ids=["settleMs", "waitedMs"])
+def test_r16_f1_a_huge_mantissa_with_an_exponent_below_minus_100000_is_over_the_cap_never_zero(tmp_path, stage_line) -> None:
+    # The opus/sol literal input: '1' + 100011 zeros + 'e-100001' is exactly 1e10 ms; r15 read it as 0 and printed ahead.
+    verdict, code, fields = _run(tmp_path, [stage_line, R12_R], R12_S_ID)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("stage_line", [R12_S.replace('"settleMs":0', '"settleMs":' + R16_BIG_IN),
+                                        R12_S.replace('"waitedMs":60000', '"waitedMs":' + R16_BIG_IN)], ids=["settleMs", "waitedMs"])
+def test_r16_f1_mirror_a_compensated_huge_positive_exponent_in_range_is_usable(tmp_path, stage_line) -> None:
+    # '0.' + 100001 zeros + '1e100001' is exactly 0.1 ms; r15 read it as bad (contradictory-timing, a wrong record).
+    assert _run(tmp_path, [stage_line, R12_R], R12_S_ID)[:2] == ("ahead", 0)
+
+
+# Range differential: a stage alone whose id is 32 days before its admit, so ANY in-range wait is consistent with its bounds. The verdict is
+# ORDER_UNOBSERVED exactly when the Fraction oracle puts the literal in 0 .. 2678400000, and contradictory-timing otherwise. This reaches the
+# m = 10 boundary (values near the cap), which the ahead differential above cannot see (any value over 61000 crosses its bounds there).
+_R16_RANGE_LITERALS = _FIXED_LITERALS + [
+    "2678400000" + "0" * 100001 + "e-100001", "2678400000" + "0" * 100000 + "1e-100001",       # the cap exactly / the cap plus 1e-100001
+    "0." + "0" * 100005 + "26784e100015", "0." + "0" * 100005 + "26785e100015",               # the cap exactly / over it
+    "0." + "0" * 100005 + "267839999999e100015", "0." + "0" * 100005 + "2678400000000001e100015",  # under it / just over it
+    "26783999999e-1", "2678399999.9", "1" + "0" * 9, "99999" + "e5", "1" + "0" * 10, "3e9", "2.6784e9", "2.67840000001e9",
+]
+R16_OLD_STAGE_ID = "20261027T120000000Z-100-aabbcc"   # 32 days and 1 minute before the admit at 2026-11-28T12:01Z
+
+
+@needs_pwsh
+@pytest.mark.parametrize("field", ["waitedMs", "settleMs"])
+@pytest.mark.parametrize("lit", _R16_RANGE_LITERALS, ids=_lit_id)
+def test_r16_f1_range_differential_a_timing_literal_is_in_range_exactly_when_the_oracle_says_so(tmp_path, field, lit) -> None:
+    w, s = (lit, "0") if field == "waitedMs" else ("0", lit)
+    stage = '{"at":"2026-11-28T12:01:00.0000000Z","event":"admit","ticket":"%s","class":"exclusive-short","waitedMs":%s,"settleMs":%s}' % (R16_OLD_STAGE_ID, w, s)
+    verdict, code, fields = _run(tmp_path, [stage], R16_OLD_STAGE_ID)
+    v = _exact(lit)
+    if v is None or v < 0 or v > 2678400000:
+        assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing"), (_lit_id(lit), field, fields)
+    else:
+        assert (verdict, code) == ("ORDER_UNOBSERVED", 3), (_lit_id(lit), field, fields)
+
+
+# ---- r16 F2 (opus B2; sol INV-10; pass 18 A2): a class read as heavy-slot reads it, and no admit line dropped unread ----
+# DEFECT_CLASS: a filter that drops a line it does not recognise (ordinal class, Bad not enforced) instead of failing closed.
+
+R16_SHARED_FIRST = '{"at":"2026-11-28T12:00:30.0000000Z","event":"admit","ticket":"20261128T115000000Z-300-aabbcc","class":"Shared","waitedMs":600000,"settleMs":0}'
+R16_SHARED_ID = "20261128T115000000Z-300-aabbcc"
+
+
+def _three_receipts(tmp_path: Path) -> None:
+    (tmp_path / "receipts").mkdir(exist_ok=True)
+    for t in (R12_S_ID, R12_R_ID, R16_SHARED_ID, "20261128T115500000Z-300-aabbcc", "20261128T121000000Z-300-aabbcc"):
+        (tmp_path / "receipts" / f"{t}.json").write_text('{"ticket":"%s",%s}' % (t, R12_BODY), encoding="utf-8")
+
+
+@needs_pwsh
+@pytest.mark.parametrize("klass", ["Shared", "SHARED", "sHaReD"])
+def test_r16_f2_the_opus_repro_a_shared_ticket_logged_in_another_case_is_a_competitor(tmp_path, klass) -> None:
+    # Opus's three lines: an older young `Shared` ticket admitted before the stage, the stage, then the ordinary shared rival. As `shared` it is
+    # unordered (unknown/4); r15 dropped `Shared` from the competitor set and printed ahead/0.
+    _three_receipts(tmp_path)
+    first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"%s"' % klass)
+    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code) == ("unknown", 4), fields
+    assert "unprovable" in fields["reason"], fields
+
+
+@needs_pwsh
+def test_r16_f2_control_the_same_ticket_logged_as_shared_reads_the_same(tmp_path) -> None:
+    _three_receipts(tmp_path)
+    first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"')
+    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code) == ("unknown", 4) and "unprovable" in fields["reason"], fields
+
+
+@needs_pwsh
+def test_r16_f2_a_shared_witness_logged_as_shared_in_capitals_still_proves_ahead(tmp_path) -> None:
+    # The witness side: the only older rival is logged `SHARED`. r15 dropped it, so the stage read ORDER_UNOBSERVED with a real witness present.
+    assert _run(tmp_path, [R12_S, R12_R.replace('"class":"shared"', '"class":"SHARED"')], R12_S_ID)[:2] == ("ahead", 0)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("klass", ["banana", "sha­red", "ſhared", "shared​", "exclusive_short", "shared-", "share d"],
+                         ids=["banana", "soft-hyphen", "long-s", "zero-width-space", "underscore", "trailing-hyphen", "inner-space"])
+def test_r16_f2_a_line_that_is_not_the_stage_with_no_heavy_slot_class_is_unknown_never_dropped(tmp_path, klass) -> None:
+    # heavy-slot logs only shared, exclusive-short or exclusive (in the case it was given); any other class on a line that is not the stage's
+    # is an admission nobody can classify. r15 dropped it (not 'shared' ordinally) and the ordinary rival after it printed ahead/0.
+    _three_receipts(tmp_path)
+    first = _tamper_raw(R16_SHARED_FIRST, **{"class": klass})
+    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "admit-line-1-class-unrecognised"), fields
+
+
+@needs_pwsh
+@pytest.mark.parametrize("klass", ["exclusive", "Exclusive", "exclusive-short", "EXCLUSIVE-SHORT"])
+def test_r16_f2_control_a_valid_exclusive_line_is_recognised_and_is_no_competitor(tmp_path, klass) -> None:
+    _three_receipts(tmp_path)
+    first = _tamper_raw(R16_SHARED_FIRST, **{"class": klass})
+    assert _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)[:2] == ("ahead", 0)
+
+
+@needs_pwsh
+@pytest.mark.parametrize("event", ["Admit", "ADMIT"])
+def test_r16_f2_sweep_an_admit_event_in_another_case_is_unknown_never_skipped(tmp_path, event) -> None:
+    # Sibling of the class compare: heavy-slot writes the event as the literal 'admit'. r15 skipped an `Admit` line, so the older shared ticket
+    # admitted first (which makes the verdict unknown when read) vanished and the rival printed ahead/0.
+    _three_receipts(tmp_path)
+    first = R16_SHARED_FIRST.replace('"class":"Shared"', '"class":"shared"').replace('"event":"admit"', '"event":"%s"' % event)
+    verdict, code, fields = _run(tmp_path, [first, R12_S, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "ledger-line-1-event-not-exact"), fields
+
+
+R16_SOL_INV10 = '{"at":"2026-11-28T12:00:30.0000000Z","event":"admit","ticket":"20261128T115500000Z-300-aabbcc","class":"exclusive-short","waitedMs":-1,"settleMs":0}'
+
+
+@needs_pwsh
+@pytest.mark.parametrize("line", [
+    R16_SOL_INV10,
+    R16_SOL_INV10.replace('"class":"exclusive-short"', '"class":"exclusive"'),
+    R16_SOL_INV10.replace('"waitedMs":-1', '"waitedMs":0').replace('"settleMs":0', '"settleMs":1e100'),
+    R16_SOL_INV10.replace("20261128T115500000Z", "20261128T100000000Z"),                     # an old line (2 h before the stage's admit)
+    R16_SOL_INV10.replace("20261128T115500000Z-300-aabbcc", "not-a-heavy-slot-id"),          # no usable id
+    R16_SOL_INV10.replace('"at":"2026-11-28T12:00:30.0000000Z"', '"at":"2026-11-28T10:00:30"').replace("20261128T115500000Z", "20261128T100000000Z"),  # an old line with no usable stamp (a young one is unusable-stamp already)
+    R16_SOL_INV10.replace("20261128T115500000Z", "20261128T121000000Z").replace('"waitedMs":-1', '"waitedMs":0'),  # at before its own id
+    R16_SOL_INV10.replace('"class":"exclusive-short"', '"class":"shared"').replace("20261128T115500000Z", "20261128T100000000Z"),  # old shared
+], ids=["sol-inv10-exclusive-short", "exclusive", "settle-1e100", "old-line", "no-heavy-slot-id", "no-zone-stamp", "at-before-id", "old-shared"])
+def test_r16_f2_sol_inv10_a_bad_line_that_is_not_the_stage_makes_the_proof_unknown_never_ahead(tmp_path, line) -> None:
+    # Sol's literal input (prepended to the ordinary stage and rival): a non-target exclusive-short admission with waitedMs -1 was marked Bad
+    # and then dropped by the shared-only rival filter, so ahead/0 stood. Every sibling filter (class, age, id, stamp) is a row.
+    _three_receipts(tmp_path)
+    verdict, code, fields = _run(tmp_path, [line, R12_S, R12_R], R12_S_ID, receipts=False)
+    assert (verdict, code, fields["reason"]) == ("unknown", 4, "contradictory-timing"), fields
+
+
+@needs_pwsh
+def test_r16_f2_control_a_valid_exclusive_short_line_that_is_not_the_stage_still_reads_ahead(tmp_path) -> None:
+    _three_receipts(tmp_path)
+    good = R16_SOL_INV10.replace('"waitedMs":-1', '"waitedMs":330000')
+    assert _run(tmp_path, [good, R12_S, R12_R], R12_S_ID, receipts=False)[:2] == ("ahead", 0)
 
 
 def _write_empty(tmp_path: Path) -> Path:
