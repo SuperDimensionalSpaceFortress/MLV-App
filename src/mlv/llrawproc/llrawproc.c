@@ -2149,7 +2149,7 @@ int llrpFakeGpuBackendLastRunStateForTesting(int * width, int * height, int * bl
     if(mix) *mix = g_llrawproc_fake_gpu_backend_last_run_luts.mix_curve;
     if(fullres) *fullres = g_llrawproc_fake_gpu_backend_last_run_luts.fullres_curve;
     if(randn) *randn = g_llrawproc_fake_gpu_backend_last_run_luts.randn05;
-    if(notch) *notch = g_llrawproc_fake_gpu_backend_reduced_iso_notch;
+    if(notch) *notch = g_llrawproc_fake_gpu_backend_last_run_reduced_iso_notch;
     return 1;
 }
 

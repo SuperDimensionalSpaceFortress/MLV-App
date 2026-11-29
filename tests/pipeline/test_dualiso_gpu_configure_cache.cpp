@@ -824,21 +824,93 @@ TEST(DualIsoGpuConfigureCache, AnInPlaceRewriteWithoutAPatternChangeAlsoUploadsT
 // would serve a stale snapshot for tables rewritten in place, and a fresh snapshot allocated at a freed one's address
 // would look unchanged to the backend. Those two files are not linked into the test binaries, so the wiring is pinned
 // on their text (whitespace-insensitive), the way the console wiring tests pin theirs.
+//
+// DUALISO-CACHE-FAILURE-FIXTURES-1 (#934 r2 A1): the pins are COMMENT-AWARE. A whitespace-only squeeze kept comments, so
+// a commented-out wiring line ("// key.lutGeneration = source.lut_generation;") still satisfied a positive pin, and a
+// commented mention failed a negative one. Precedent: stripComments in tests/console/test_export_receipt_debayer_wiring.cpp
+// (:95-103), which this extends with a lexer that skips string and char literals, so "//" or "/*" inside a literal is
+// never taken for a comment. Order: splice backslash-newlines (as translation phase 2 does), strip comments, then drop
+// whitespace.
 namespace
 {
+
+std::string spliceAndStripComments(const std::string & in)
+{
+    std::string spliced;
+    spliced.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        if (in[i] == '\\')
+        {
+            size_t j = i + 1;
+            if (j < in.size() && in[j] == '\r') ++j;
+            if (j < in.size() && in[j] == '\n')
+            {
+                i = j;
+                continue;
+            }
+        }
+        spliced.push_back(in[i]);
+    }
+    std::string out;
+    out.reserve(spliced.size());
+    size_t i = 0;
+    while (i < spliced.size())
+    {
+        const char c = spliced[i];
+        if (c == '"' || c == '\'')
+        {
+            out.push_back(c);
+            ++i;
+            while (i < spliced.size())
+            {
+                const char d = spliced[i++];
+                out.push_back(d);
+                if (d == '\\' && i < spliced.size())
+                {
+                    out.push_back(spliced[i++]);
+                    continue;
+                }
+                if (d == c || d == '\n') break;   // closed, or an unterminated literal ends at its line
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < spliced.size() && spliced[i + 1] == '/')
+        {
+            while (i < spliced.size() && spliced[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < spliced.size() && spliced[i + 1] == '*')
+        {
+            const size_t end = spliced.find("*/", i + 2);
+            i = (end == std::string::npos) ? spliced.size() : end + 2;
+            out.push_back(' ');   // a block comment separates tokens
+            continue;
+        }
+        out.push_back(c);
+        ++i;
+    }
+    return out;
+}
+
+std::string squeezeText(const std::string & text)
+{
+    const std::string code = spliceAndStripComments(text);
+    std::string out;
+    out.reserve(code.size());
+    for (const char c : code)
+    {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out.push_back(c);
+    }
+    return out;
+}
 
 std::string squeezedSource(const char * relativePath)
 {
     QFile file(repo_file_path(QString::fromLatin1(relativePath)));
     if (!file.open(QIODevice::ReadOnly)) return std::string();
     const QByteArray bytes = file.readAll();
-    std::string out;
-    for (int i = 0; i < bytes.size(); ++i)
-    {
-        const char c = bytes.at(i);
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') out.push_back(c);
-    }
-    return out;
+    return squeezeText(std::string(bytes.constData(), size_t(bytes.size())));
 }
 
 bool has(const std::string & text, const char * needle)
@@ -847,6 +919,30 @@ bool has(const std::string & text, const char * needle)
 }
 
 } // namespace
+
+// The comment-aware squeeze on literal inputs: literals survive whole, comments go, live code stays.
+TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiteralsOrLiveCode)
+{
+    // "//" inside a string is not a comment
+    ASSERT_TRUE(has(squeezeText("const char * s = \"a//b\"; k=1;\n"), "\"a//b\";k=1;"));
+    // "/*" inside a string does not open a block comment, so the live k=1; after it stays
+    ASSERT_TRUE(has(squeezeText("x = \"/*\"; k=1; y = \"*/\";\n"), "\"/*\";k=1;y=\"*/\";"));
+    // a '"' char literal does not open a string
+    ASSERT_TRUE(has(squeezeText("c = '\"'; k=1; d = '\"';\n"), "'\"';k=1;d='\"';"));
+    // an escaped quote does not close the string early
+    ASSERT_TRUE(has(squeezeText("s = \"q\\\"//\"; k=1;\n"), "\"q\\\"//\";k=1;"));
+    // a backslash-continued line comment swallows the next physical line (LF and CRLF)
+    ASSERT_TRUE(!has(squeezeText("// x \\\ny;\nz;\n"), "y;"));
+    ASSERT_TRUE(has(squeezeText("// x \\\ny;\nz;\n"), "z;"));
+    ASSERT_TRUE(!has(squeezeText("// x \\\r\ny;\r\nz;\r\n"), "y;"));
+    // block and line comments are removed
+    ASSERT_TRUE(!has(squeezeText("/* k=1; */\n"), "k=1;"));
+    ASSERT_TRUE(!has(squeezeText("// k=1;\n"), "k=1;"));
+    ASSERT_TRUE(!has(squeezeText("/*\n k=1;\n*/\n"), "k=1;"));
+    // live code is kept, and whitespace is still squeezed out of it
+    ASSERT_TRUE(has(squeezeText("k = 1;\n"), "k=1;"));
+    ASSERT_TRUE(has(squeezeText("/* c */ k = 1; // tail\n"), "k=1;"));
+}
 
 TEST(DualIsoGpuConfigureCache, TheTextureSnapshotKeyAndStateCarryTheLutGeneration)
 {
@@ -1431,4 +1527,459 @@ TEST(DualIsoGpuConfigureCache, AWarmWithNoRecordedCountsIsNeverReused)
     k.configureGenerationAfterWarm = playback_recon_warm_run::kNoKeyCount;
     ASSERT_EQ(std::string("recon_configured_since_warm"),
               std::string(playback_warm_output_reuse::reasonName(decideWithAnEqualCompare(k))));
+}
+
+// ---- DUALISO-CACHE-FAILURE-FIXTURES-1 ----------------------------------------------------------------------------
+extern "C" int llrpFakeGpuBackendFreedInUseRetainedForTesting(void);
+extern "C" int llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting(int present);
+
+// A2 (sol: "the current recovery fixture reinstalls the fake backend"): a set_iso_pattern the backend REFUSES falls back
+// to a full set_clip at the same dims, on ONE installed fake with no reinstall and no symbol toggle. The playback path
+// does not validate is_bright (llrawproc.c:695, :706-737) and the fake setter refuses a non-binary value (:1440), as the
+// CUDA setter does (igpu_recon_cuda.cu:2517), so the pattern {1,2,0,0} reaches the refusal with no new seam.
+TEST(DualIsoGpuConfigureCache, AFailingSetIsoPatternFallsBackToASameSizeSetClipAndKeepsTheLuts)
+{
+    FakeBackendScope scope;
+    int ok = 0;
+    llrpGpuPlaybackReconState_t s1 = configureState(1);
+    setPattern(s1, 1, 1, 0, 0);
+    const Counts first = configureWorkOf(s1, &ok);
+    ASSERT_EQ(1, ok);
+    ASSERT_EQ(1u, first.setClip);
+    ASSERT_EQ(1u, first.setLuts);
+    const void * lutsBefore[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+    ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(nullptr, nullptr, nullptr, nullptr, nullptr, &lutsBefore[0],
+                                                           &lutsBefore[1], &lutsBefore[2], &lutsBefore[3],
+                                                           &lutsBefore[4], nullptr));
+    double deviceBefore[5] = { -1.0, -1.0, -1.0, -1.0, -1.0 };
+    for (int k = 0; k < 5; ++k) ASSERT_EQ(1, llrpFakeGpuBackendDeviceLutEntryForTesting(k, &deviceBefore[k]));
+
+    // a retained output held across the failing frame: the same-size fallback must not free it or be refused
+    std::vector<uint16_t> input(16, 100);
+    llrpGpuPlaybackRetainedDeviceBayer16_t held = {};
+    int heldRc = -99;
+    llrpGpuPlaybackReconTiming_t heldTiming = {};
+    llrpGpuPlaybackReconState_t heldState = configureState(1);
+    setPattern(heldState, 1, 1, 0, 0);
+    ASSERT_EQ(1, llrpGpuPlaybackReconRunRetainedDeviceBayer16(&heldState, input.data(), input.size() * sizeof(uint16_t),
+                                                              &held, &heldRc, &heldTiming));
+    ASSERT_EQ(0, heldRc);
+    ASSERT_EQ(1, held.valid);
+    const uint64_t refusalsBefore = llrpGpuPlaybackReconClipDimsChangeRefusals();
+
+    // frame 2 {1,2,0,0}: the pattern call is made (and counted) and refused; the fallback is one same-size set_clip
+    llrpGpuPlaybackReconState_t s2 = configureState(2);
+    setPattern(s2, 1, 2, 0, 0);
+    const uint64_t patternCountBefore = llrpGpuPlaybackReconSetIsoPatternCount();
+    const uint64_t fakeSetsBefore = patternState().setCalls;
+    const Counts d2 = configureWorkOf(s2, &ok);
+    ASSERT_EQ(1, ok);
+    ASSERT_EQ(patternCountBefore + 1, llrpGpuPlaybackReconSetIsoPatternCount());   // a refused call stays counted
+    ASSERT_EQ(fakeSetsBefore, patternState().setCalls);                            // the fake stored nothing
+    ASSERT_EQ(1u, d2.setClip);
+    ASSERT_EQ(0u, d2.setLuts);
+    int seen[4] = { -1, -1, -1, -1 };
+    const void * lutsAfter[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+    ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(nullptr, nullptr, nullptr, nullptr, seen, &lutsAfter[0],
+                                                           &lutsAfter[1], &lutsAfter[2], &lutsAfter[3], &lutsAfter[4],
+                                                           nullptr));
+    ASSERT_EQ(1, seen[0]);
+    ASSERT_EQ(2, seen[1]);
+    ASSERT_EQ(0, seen[2]);
+    ASSERT_EQ(0, seen[3]);
+    for (int k = 0; k < 5; ++k) ASSERT_TRUE(lutsAfter[k] == lutsBefore[k]);
+    for (int k = 0; k < 5; ++k)
+    {
+        double now = -1.0;
+        ASSERT_EQ(1, llrpFakeGpuBackendDeviceLutEntryForTesting(k, &now));
+        ASSERT_EQ(deviceBefore[k], now);
+    }
+    ASSERT_EQ(0, llrpFakeGpuBackendFreedInUseRetainedForTesting());
+    ASSERT_EQ(refusalsBefore, llrpGpuPlaybackReconClipDimsChangeRefusals());
+
+    // the same frame again is quiet: the fallback's set_clip left the backend holding {1,2,0,0}
+    const uint64_t patternCountRepeat = llrpGpuPlaybackReconSetIsoPatternCount();
+    const Counts repeat = configureWorkOf(s2, &ok);
+    ASSERT_EQ(1, ok);
+    ASSERT_EQ(0u, repeat.setClip);
+    ASSERT_EQ(0u, repeat.setLuts);
+    ASSERT_EQ(patternCountRepeat, llrpGpuPlaybackReconSetIsoPatternCount());
+
+    // frame 4 {1,0,0,1}: the pattern-only path is back
+    llrpGpuPlaybackReconState_t s4 = configureState(4);
+    setPattern(s4, 1, 0, 0, 1);
+    const uint64_t patternCount4 = llrpGpuPlaybackReconSetIsoPatternCount();
+    const Counts d4 = configureWorkOf(s4, &ok);
+    ASSERT_EQ(1, ok);
+    ASSERT_EQ(patternCount4 + 1, llrpGpuPlaybackReconSetIsoPatternCount());
+    ASSERT_EQ(0u, d4.setClip);
+    ASSERT_EQ(0u, d4.setLuts);
+    const PatternState p4 = patternState();
+    ASSERT_EQ(1, p4.lastRun[0]);
+    ASSERT_EQ(0, p4.lastRun[1]);
+    ASSERT_EQ(0, p4.lastRun[2]);
+    ASSERT_EQ(1, p4.lastRun[3]);
+
+    ASSERT_EQ(0, llrpFakeGpuBackendFreedInUseRetainedForTesting());
+    ASSERT_NE(0, llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(held.token));
+}
+
+// A3: llrpFakeGpuBackendLastRunStateForTesting's notch is the one the last SUCCESSFUL run captured (llrawproc.c:1619),
+// not the live flag: a later notch set, a failed run and a symbol removal all move the live flag without a run.
+TEST(DualIsoGpuConfigureCache, TheLastRunAccessorReportsTheNotchTheRunSawNotTheLiveFlag)
+{
+    FakeBackendScope scope;
+    std::vector<uint16_t> input(16, 100);
+    int rc = -99;
+    llrpGpuPlaybackReconState_t reduced = configureState(1);
+    setPattern(reduced, 1, 1, 0, 0);
+    ASSERT_EQ(1, llrpGpuPlaybackReconRunReducedNotchProbeForTesting(&reduced, input.data(),
+                                                                     input.size() * sizeof(uint16_t), &rc));
+    ASSERT_EQ(0, rc);
+    int notch = -1;
+    int lastRunFlag = -2;
+    int seen[4] = { -1, -1, -1, -1 };
+    int w = 0, h = 0, bl = 0, wh = 0;
+    ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(&w, &h, &bl, &wh, seen, nullptr, nullptr, nullptr, nullptr,
+                                                           nullptr, &notch));
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(&lastRunFlag, nullptr, nullptr, nullptr);
+    ASSERT_EQ(1, notch);
+    ASSERT_EQ(lastRunFlag, notch);
+    const int okW = w, okH = h, okBlack = bl, okWhite = wh;
+    const int okSeen[4] = { seen[0], seen[1], seen[2], seen[3] };
+
+    // a full-dims run on new levels and a new pattern tells the notch 0, then fails before the fake captures anything
+    llrpFakeGpuBackendInjectRunFailureForTesting(-1, 0, "x");
+    llrpGpuPlaybackReconState_t failing = configureState(2);
+    setPattern(failing, 1, 0, 0, 1);
+    failing.black_level = 64;
+    ASSERT_EQ(0, runState(failing));
+    int liveFlagProbe = -2;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(&liveFlagProbe, nullptr, nullptr, nullptr);
+    ASSERT_EQ(1, liveFlagProbe);   // the fake's own last-run record did not move either
+    notch = -1;
+    int seenAfter[4] = { -1, -1, -1, -1 };
+    ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(&w, &h, &bl, &wh, seenAfter, nullptr, nullptr, nullptr,
+                                                           nullptr, nullptr, &notch));
+    ASSERT_EQ(1, notch);
+    ASSERT_EQ(okW, w);
+    ASSERT_EQ(okH, h);
+    ASSERT_EQ(okBlack, bl);
+    ASSERT_EQ(okWhite, wh);
+    for (int k = 0; k < 4; ++k) ASSERT_EQ(okSeen[k], seenAfter[k]);
+
+    // the symbol goes away: the live flag is forced to 0 (llrawproc.c:2098), the last run's stays 1
+    ASSERT_EQ(1, llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting(0));
+    notch = -1;
+    ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                           nullptr, nullptr, nullptr, &notch));
+    ASSERT_EQ(1, notch);
+
+    // the symbol is back: a successful full-dims run reports 0
+    ASSERT_EQ(1, llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting(1));
+    ASSERT_EQ(1, runState(configureState(3)));
+    notch = -1;
+    ASSERT_EQ(1, llrpFakeGpuBackendLastRunStateForTesting(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                           nullptr, nullptr, nullptr, &notch));
+    ASSERT_EQ(0, notch);
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(&lastRunFlag, nullptr, nullptr, nullptr);
+    ASSERT_EQ(lastRunFlag, notch);
+}
+
+// ---- DUALISO-LUT-STAMP-END-TO-END-TEST-1: the REAL LUT writers stamp the state ----------------------------------
+// The in-place-rewrite rows above hand-stamp a fake table. This drives the real diso_prepare_gpu_recon_state on ONE
+// scratch, so ensure_scratch_ev_lut, the mix-curve slot claim, build_fullres_curve_float_as_double and fast_randn_init
+// rewrite their tables in place, and checks end to end that a table served under an unchanged (pointer, generation) never
+// changed its contents, and that an unchanged frame state costs the backend nothing.
+#include "../../src/mlv/llrawproc/dualiso.h"
+#include <QtGlobal>
+
+namespace
+{
+
+// Copied from tests/pipeline/test_dual_iso_pipeline.cpp (ScopedDualIsoPhaseEnv, synthetic_dual_iso_phase_raw_info,
+// synthetic_dual_iso_phase_frame, synthetic_dual_iso_prepare_state; :6772-6874 at 5762aa07), with the iso_pattern and
+// black level made parameters.
+class StampScopedDualIsoPhaseEnv
+{
+public:
+    StampScopedDualIsoPhaseEnv()
+        : hadValue_(qEnvironmentVariableIsSet("MLVAPP_DISO_PER_FRAME_PHASE")),
+          oldValue_(qgetenv("MLVAPP_DISO_PER_FRAME_PHASE"))
+    {
+    }
+    ~StampScopedDualIsoPhaseEnv()
+    {
+        if (hadValue_) qputenv("MLVAPP_DISO_PER_FRAME_PHASE", oldValue_);
+        else qunsetenv("MLVAPP_DISO_PER_FRAME_PHASE");
+        dualiso_debug_reset_phase_verify_env_cache();
+    }
+    void set(const QByteArray & value)
+    {
+        qputenv("MLVAPP_DISO_PER_FRAME_PHASE", value);
+        dualiso_debug_reset_phase_verify_env_cache();
+    }
+
+private:
+    bool hadValue_;
+    QByteArray oldValue_;
+};
+
+struct raw_info stampRawInfo(int black)
+{
+    struct raw_info raw = {};
+    raw.width = 128;
+    raw.height = 128;
+    raw.pitch = raw.width * static_cast<int>(sizeof(uint16_t));
+    raw.frame_size = raw.pitch * raw.height;
+    raw.bits_per_pixel = 14;
+    raw.black_level = black;
+    raw.white_level = 15000;
+    raw.active_area.x1 = 0;
+    raw.active_area.y1 = 0;
+    raw.active_area.x2 = raw.width;
+    raw.active_area.y2 = raw.height;
+    raw.cfa_pattern = 0x02010100;
+    return raw;
+}
+
+const int kStampPatterns[4][4] = { { 1, 1, 0, 0 }, { 1, 0, 0, 1 }, { 0, 0, 1, 1 }, { 0, 1, 1, 0 } };
+
+std::vector<uint16_t> stampFrame(const struct raw_info & raw, int patternIndex)
+{
+    std::vector<uint16_t> frame(size_t(raw.width) * size_t(raw.height));
+    for (int y = 0; y < raw.height; y++)
+    {
+        const int brightRow = kStampPatterns[patternIndex][y & 3];
+        for (int x = 0; x < raw.width; x++)
+        {
+            const int texture = ((x * 3 + y * 5) & 31);
+            frame[size_t(y) * size_t(raw.width) + size_t(x)] = uint16_t((brightRow ? 8192 : 2048) + texture);
+        }
+    }
+    return frame;
+}
+
+int stampPrepare(struct raw_info raw, std::vector<uint16_t> & frame, int * isoPattern,
+                 dualiso_full20bit_scratch_t * scratch, dualiso_gpu_recon_state_t * state)
+{
+    int autoCorrection = -1;
+    double evCorrection = 1.0;
+    int blackDelta = -1;
+    return diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 200, isoPattern, &autoCorrection, &evCorrection,
+                                        &blackDelta, 1, 0, 1, 0, 1, 1, scratch, state);
+}
+
+uint64_t contentHash(const void * data, size_t bytes)
+{
+    uint64_t h = 1469598103934665603ull;
+    if (!data) return 0;
+    const unsigned char * p = static_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+// What one prepare produced, recorded at once (the writers rewrite these tables in place on a later prepare).
+struct StampSnap
+{
+    const void * ptr[5];
+    uint64_t hash[5];
+    uint64_t generation;
+    int isBright[4];
+    int black;
+    int white;
+    int whiteDarkened;
+    int blackDelta;
+    double evCorrection;
+    double darkNoise;
+};
+
+// The counts RenderFrameThread.cpp:905-921 copies (randn05 only when apply_dither).
+StampSnap snapOf(const dualiso_gpu_recon_state_t & s)
+{
+    StampSnap n = {};
+    n.ptr[0] = s.raw2ev;
+    n.ptr[1] = s.ev2raw;
+    n.ptr[2] = s.mix_curve;
+    n.ptr[3] = s.fullres_curve;
+    n.ptr[4] = s.apply_dither ? s.randn05 : nullptr;
+    n.hash[0] = contentHash(s.raw2ev, LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT * sizeof(int));
+    n.hash[1] = contentHash(s.ev2raw, LLRP_GPU_PLAYBACK_RECON_EV2RAW_COUNT * sizeof(int));
+    n.hash[2] = contentHash(s.mix_curve, LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT * sizeof(double));
+    n.hash[3] = contentHash(s.fullres_curve, LLRP_GPU_PLAYBACK_RECON_RAW2EV_COUNT * sizeof(double));
+    n.hash[4] = s.apply_dither ? contentHash(s.randn05, LLRP_GPU_PLAYBACK_RECON_RANDN05_COUNT * sizeof(float)) : 0;
+    n.generation = s.lut_generation;
+    for (int k = 0; k < 4; ++k) n.isBright[k] = s.is_bright[k];
+    n.black = s.black_level;
+    n.white = s.white_level;
+    n.whiteDarkened = s.white_darkened;
+    n.blackDelta = s.black_delta;
+    n.evCorrection = s.ev_correction;
+    n.darkNoise = s.dark_noise;
+    return n;
+}
+
+// Field by field, as llrawproc_gpu_playback_public_state_from_dualiso (llrawproc.c:638-668) converts it.
+llrpGpuPlaybackReconState_t publicStateOf(const dualiso_gpu_recon_state_t & state, uint64_t frameId)
+{
+    llrpGpuPlaybackReconState_t out = {};
+    out.valid = state.valid;
+    out.width = state.width;
+    out.height = state.height;
+    out.black_level = state.black_level;
+    out.white_level = state.white_level;
+    out.white_darkened = state.white_darkened;
+    out.black_delta = state.black_delta;
+    out.ev_correction = state.ev_correction;
+    out.dark_noise = state.dark_noise;
+    out.interp_method = state.interp_method;
+    out.use_alias_map = state.use_alias_map;
+    out.use_fullres = state.use_fullres;
+    out.chroma_smooth_method = state.chroma_smooth_method;
+    out.playback_preview_scale_factor = state.playback_preview_scale_factor;
+    std::memcpy(out.is_bright, state.is_bright, sizeof(out.is_bright));
+    out.raw2ev = state.raw2ev;
+    out.ev2raw = state.ev2raw;
+    out.mix_curve = state.mix_curve;
+    out.fullres_curve = state.fullres_curve;
+    out.randn05 = state.randn05;
+    out.apply_dither = state.apply_dither;
+    out.lut_generation = state.lut_generation;
+    out.frame_id = frameId;
+    return out;
+}
+
+bool sameTables(const StampSnap & a, const StampSnap & b)
+{
+    for (int t = 0; t < 5; ++t)
+    {
+        if (a.ptr[t] != b.ptr[t] || a.hash[t] != b.hash[t]) return false;
+    }
+    return a.generation == b.generation;
+}
+
+bool sameLevels(const StampSnap & a, const StampSnap & b)
+{
+    return a.black == b.black && a.white == b.white && a.whiteDarkened == b.whiteDarkened
+        && a.blackDelta == b.blackDelta && a.evCorrection == b.evCorrection && a.darkNoise == b.darkNoise;
+}
+
+} // namespace
+
+TEST(DualIsoGpuConfigureCache, TheRealLutWritersStampTheStateSoNoTableIsServedStale)
+{
+    StampScopedDualIsoPhaseEnv phaseEnv;
+    phaseEnv.set(QByteArrayLiteral("0"));   // the explicit iso_pattern is used as given (no per-frame re-detection)
+    FakeBackendScope scope;
+    dualiso_full20bit_scratch_t scratch = {};
+    struct Step
+    {
+        const char * name;
+        int black;
+        int patternIndex;   // into kStampPatterns; the explicit iso_pattern is patternIndex + 1
+    };
+    const Step steps[] = {
+        { "S1 1100 black 1024", 1024, 0 },
+        { "S2 1001 black 1024", 1024, 1 },
+        { "S3 1100 black 1024", 1024, 0 },
+        { "S4 1100 black 1100", 1100, 0 },
+        { "S5 1001 black 1100", 1100, 1 },
+        { "S6 1100 black 1024", 1024, 0 },
+    };
+    const size_t n = sizeof(steps) / sizeof(steps[0]);
+    std::vector<StampSnap> snaps;
+    std::vector<Counts> work;
+    std::vector<uint64_t> patternSends;
+    int badPrepares = 0;
+    int badRuns = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const struct raw_info raw = stampRawInfo(steps[i].black);
+        std::vector<uint16_t> frame = stampFrame(raw, steps[i].patternIndex);
+        int isoPattern = steps[i].patternIndex + 1;
+        dualiso_gpu_recon_state_t state = {};
+        if (stampPrepare(raw, frame, &isoPattern, &scratch, &state) == 0 || state.valid != 1) ++badPrepares;
+        const StampSnap snap = snapOf(state);   // at once: a later prepare rewrites these tables in place
+        snaps.push_back(snap);
+        const llrpGpuPlaybackReconState_t pub = publicStateOf(state, uint64_t(i + 1));
+        const uint64_t patternBefore = llrpGpuPlaybackReconSetIsoPatternCount();
+        int ok = 0;
+        work.push_back(configureWorkOf(pub, &ok));
+        if (ok != 1) ++badRuns;
+        patternSends.push_back(llrpGpuPlaybackReconSetIsoPatternCount() - patternBefore);
+        std::printf("[dualiso-lut-stamp] %s: is_bright=%d%d%d%d black=%d gen=%llu raw2ev=%p hash=%016llx "
+                    "set_clip=%llu set_luts=%llu pattern_sends=%llu dither=%d\n",
+                    steps[i].name, snap.isBright[0], snap.isBright[1], snap.isBright[2], snap.isBright[3], snap.black,
+                    (unsigned long long)snap.generation, snap.ptr[0], (unsigned long long)snap.hash[0],
+                    (unsigned long long)work.back().setClip, (unsigned long long)work.back().setLuts,
+                    (unsigned long long)patternSends.back(), state.apply_dither);
+    }
+    free_dualiso_full20bit_scratch(&scratch);
+    ASSERT_EQ(0, badPrepares);
+    ASSERT_EQ(0, badRuns);
+    for (size_t i = 0; i < n; ++i)
+    {
+        for (int k = 0; k < 4; ++k) ASSERT_EQ(kStampPatterns[steps[i].patternIndex][k], snaps[i].isBright[k]);
+        ASSERT_TRUE(snaps[i].generation != 0u);
+    }
+
+    // S1: the first run configures in full
+    ASSERT_EQ(1u, work[0].setClip);
+    ASSERT_EQ(1u, work[0].setLuts);
+
+    // S2: fixture precondition: the pattern differs and every level the LUT key reads is equal, else the step proves nothing
+    ASSERT_TRUE(std::memcmp(snaps[0].isBright, snaps[1].isBright, sizeof(snaps[0].isBright)) != 0);
+    ASSERT_TRUE(sameLevels(snaps[0], snaps[1]));
+    // a pattern-only change rewrites no table and takes no stamp: one pattern send, no set_clip, no set_luts
+    ASSERT_TRUE(sameTables(snaps[0], snaps[1]));
+    ASSERT_EQ(1u, patternSends[1]);
+    ASSERT_EQ(0u, work[1].setClip);
+    ASSERT_EQ(0u, work[1].setLuts);
+
+    // S3: back to 1100, the same
+    ASSERT_TRUE(sameLevels(snaps[0], snaps[2]));
+    ASSERT_TRUE(sameTables(snaps[0], snaps[2]));
+    ASSERT_EQ(1u, patternSends[2]);
+    ASSERT_EQ(0u, work[2].setClip);
+    ASSERT_EQ(0u, work[2].setLuts);
+
+    // S4: a black-level change. Precondition: raw2ev is rewritten IN PLACE (same address, new contents), the case a
+    // pointer-keyed cache cannot see; the stamp must move and the backend must upload.
+    ASSERT_TRUE(snaps[3].ptr[0] == snaps[0].ptr[0]);
+    ASSERT_TRUE(snaps[3].hash[0] != snaps[0].hash[0]);
+    ASSERT_TRUE(snaps[3].generation != snaps[0].generation);
+    ASSERT_EQ(1u, work[3].setLuts);
+
+    // S5: a pattern-only change at black 1100: identical tables, an unchanged generation, no upload
+    ASSERT_TRUE(sameLevels(snaps[3], snaps[4]));
+    ASSERT_TRUE(sameTables(snaps[3], snaps[4]));
+    ASSERT_EQ(1u, patternSends[4]);
+    ASSERT_EQ(0u, work[4].setClip);
+    ASSERT_EQ(0u, work[4].setLuts);
+
+    // S6: back to black 1024: raw2ev is rewritten in place again, so it uploads again
+    ASSERT_TRUE(snaps[5].ptr[0] == snaps[0].ptr[0]);
+    ASSERT_TRUE(snaps[5].hash[0] == snaps[0].hash[0]);
+    ASSERT_TRUE(snaps[5].generation != snaps[4].generation);
+    ASSERT_EQ(1u, work[5].setLuts);
+
+    // the pairwise invariant over every pair and table: the same (pointer, generation) is the same contents
+    int staleServes = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        for (size_t j = i + 1; j < n; ++j)
+        {
+            for (int t = 0; t < 5; ++t)
+            {
+                if (snaps[i].ptr[t] == snaps[j].ptr[t] && snaps[i].generation == snaps[j].generation
+                    && snaps[i].hash[t] != snaps[j].hash[t])
+                {
+                    std::printf("[dualiso-lut-stamp] STALE %s vs %s table %s\n", steps[i].name, steps[j].name,
+                                kLutNames[t]);
+                    ++staleServes;
+                }
+            }
+        }
+    }
+    ASSERT_EQ(0, staleServes);
 }
