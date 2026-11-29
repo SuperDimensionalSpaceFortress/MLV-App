@@ -923,7 +923,16 @@ std::string spliceAndStripComments(const std::string & in, bool literalsAsEmpty 
                     const size_t end = in.find(closing, k + 1);
                     const size_t stopOrig = (end == std::string::npos) ? in.size() : end + closing.size();
                     if (literalsAsEmpty) out += "\"\"";
-                    else out += in.substr(quote, stopOrig - quote);
+                    else
+                    {
+                        // r5 (adversary pass 9 A2 sibling): a raw string's line ends are literal text, not line ends,
+                        // so a `#include` line INSIDE the raw body never reads as a directive in the source view. The
+                        // squeeze treats a space and a newline alike everywhere else.
+                        std::string body = in.substr(quote, stopOrig - quote);
+                        for (char & b : body)
+                            if (b == '\n' || b == '\r') b = ' ';
+                        out += body;
+                    }
                     i = size_t(std::lower_bound(origOf.begin() + std::ptrdiff_t(i), origOf.end(), stopOrig)
                                - origOf.begin());
                     if (end != std::string::npos) emitUdSuffix();   // after )delim"
@@ -1013,8 +1022,11 @@ bool containsTrigraph(const std::string & text)
     return false;
 }
 
-std::string squeezeText(const std::string & text, bool literalsAsEmpty = false)
+std::string squeezeText(const std::string & rawText, bool literalsAsEmpty = false)
 {
+    // r5 (adversary pass 9 A1 on 18b99f93): GCC skips a UTF-8 byte order mark at the start of a file, so a directive
+    // right after it is still at its line start. Drop it first, or `\xEF\xBB\xBF#pragma (pin)` reads as code.
+    const std::string text = rawText.compare(0, 3, "\xEF\xBB\xBF") == 0 ? rawText.substr(3) : rawText;
     if (containsTrigraph(text)) return std::string();
     const std::string code = spliceAndStripComments(text, literalsAsEmpty);
     std::string out;
@@ -1382,6 +1394,13 @@ TEST(DualIsoGpuConfigureCache, TheWiringGuardSqueezeStripsCommentsButNotLiterals
     ASSERT_TRUE(hasCode(squeezeText("x = a && lutGeneration == other.lutGeneration;\n", true),
                         "&&lutGeneration==other.lutGeneration"));
     ASSERT_TRUE(hasDirective(squeezeText("x = 1;\n#include \"dll_test_alloc.h\"\n"), "#include\"dll_test_alloc.h\""));
+    // r5 (adversary pass 9 A1 on 18b99f93), the input verbatim: a UTF-8 BOM at byte zero does not hide the directive
+    const std::string bom = "\xEF\xBB\xBF";
+    ASSERT_TRUE(!hasToken(squeezeText(bom + "#pragma guard (key.lutGeneration = source.lut_generation;)\n", true), pin));
+    ASSERT_TRUE(!hasToken(squeezeText(bom + "#pragma guard (key.lutGeneration = source.lut_generation;)\n", false), pin));
+    ASSERT_TRUE(hasToken(squeezeText(bom + "key.lutGeneration = source.lut_generation;\n", true), pin));
+    // r5 (pass 9 A2 sibling): a raw string's own lines never start a directive in the source view
+    ASSERT_TRUE(!hasDirective(squeezeText("(void)R\"(\n#include \"dll_test_alloc.h\"\n)\";\n"), "#include\"dll_test_alloc.h\""));
 }
 
 // r5 F2 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every directive kind x every spelling of `#` x every positive
@@ -1434,11 +1453,14 @@ TEST(DualIsoGpuConfigureCache, APinInsideAnyDirectiveIsNeverCodeInGeneratedInput
                                                                 : std::string("x");
                         else directive += *c;
                     }
-                    std::string input = (placement == AfterCode || placement == AfterCodeNextLine) ? "(void)0;\n" : "";
-                    input += directive + "\n";
-                    if (!inside) input += std::string(p.text) + "\n";
-                    for (const bool literalsAsEmpty : { true, false })
+                    std::string body = (placement == AfterCode || placement == AfterCodeNextLine) ? "(void)0;\n" : "";
+                    body += directive + "\n";
+                    if (!inside) body += std::string(p.text) + "\n";
+                    // r5 (adversary pass 9 A1): with and without a UTF-8 BOM at byte zero
+                    for (int view = 0; view < 4; ++view)
                     {
+                        const bool literalsAsEmpty = (view & 1) == 0;
+                        const std::string input = ((view & 2) != 0 ? std::string("\xEF\xBB\xBF") : std::string()) + body;
                         const std::string squeezed = squeezeText(input, literalsAsEmpty);
                         const bool actual = p.token ? hasToken(squeezed, p.needle) : hasCode(squeezed, p.needle);
                         ++cases;
@@ -1448,7 +1470,7 @@ TEST(DualIsoGpuConfigureCache, APinInsideAnyDirectiveIsNeverCodeInGeneratedInput
                             std::printf("[dualiso-configure-cache] directive pin mismatch: kind=%u hash=%u pin=%s "
                                         "placement=%d view=%d expected=%d actual=%d\n",
                                         unsigned(&kind - kinds), unsigned(&hash - hashes), p.needle, int(placement),
-                                        int(literalsAsEmpty), int(!inside), int(actual));
+                                        view, int(!inside), int(actual));
                         }
                     }
                 }
@@ -1458,7 +1480,7 @@ TEST(DualIsoGpuConfigureCache, APinInsideAnyDirectiveIsNeverCodeInGeneratedInput
     std::printf("[dualiso-configure-cache] directive pin property: cases=%llu mismatches=%llu\n",
                 static_cast<unsigned long long>(cases), static_cast<unsigned long long>(mismatches));
     ASSERT_EQ(size_t(0), mismatches);
-    ASSERT_EQ(size_t(12 * 4 * 5 * 5 * 2), cases);
+    ASSERT_EQ(size_t(12 * 4 * 5 * 5 * 4), cases);
 }
 
 // r4 F2 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): every literal kind x every separator between the literal and the
@@ -1934,20 +1956,86 @@ TEST(DualIsoGpuConfigureCache, TheHarnessAllocationHelperRefusesASizeThatOverflo
     ASSERT_EQ(size_t(0), g_allocCalls);
 }
 
+namespace
+{
+
+// r5 (adversary pass 9 A2 on 18b99f93): the harness pins read BOTH views. The code view (every literal emptied) proves
+// each statement is live code, so a raw string holding it never counts; the source view pins the labels the literals
+// carry. The include must be a directive of its own in both (pass 8 A1 sibling sweep).
+bool dllHarnessPinsHold(const std::string & text)
+{
+    const std::string src = squeezeText(text, false);
+    const std::string code = squeezeText(text, true);
+    if (src.empty() || code.empty()) return false;
+    struct Pin
+    {
+        const char * codeNeedle;
+        const char * srcNeedle;
+    };
+    const Pin pins[] = {
+        { "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"\",malloc);",
+          "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);" },
+        { "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"\",malloc);",
+          "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);" },
+        { "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"\",malloc);",
+          "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);" },
+        { "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}",
+          "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}" },
+    };
+    bool ok = hasDirective(src, "#include\"dll_test_alloc.h\"") && hasDirective(code, "#include\"\"");
+    if (!ok) std::printf("[dualiso-configure-cache] dll harness pin missing: #include\"dll_test_alloc.h\"\n");
+    for (const Pin & p : pins)
+    {
+        if (hasCode(code, p.codeNeedle) && hasCode(src, p.srcNeedle)) continue;
+        std::printf("[dualiso-configure-cache] dll harness pin missing: %s\n", p.srcNeedle);
+        ok = false;
+    }
+    return ok;
+}
+
+std::string repoText(const char * relativePath)
+{
+    QFile file(repo_file_path(QString::fromLatin1(relativePath)));
+    if (!file.open(QIODevice::ReadOnly)) return std::string();
+    const QByteArray bytes = file.readAll();
+    return std::string(bytes.constData(), size_t(bytes.size()));
+}
+
+} // namespace
+
 TEST(DualIsoGpuConfigureCache, TheDllHarnessChecksEveryBufferAllocationBeforeUsingIt)
 {
+    const std::string text = repoText("tools/gpu/backend/dll_test.cpp");
+    ASSERT_TRUE(!text.empty());
     const std::string src = squeezedSource("tools/gpu/backend/dll_test.cpp");
     ASSERT_TRUE(!src.empty());
-    // r5 sibling sweep (pass 8 A1): the include must be a directive of its own, and the positive pins code, not text
-    // inside some directive
-    ASSERT_TRUE(hasDirective(src, "#include\"dll_test_alloc.h\""));
     // no raw uint16 plane allocation is left: each goes through the helper and is tested before use
     ASSERT_TRUE(!has(src, "(uint16_t*)malloc("));
-    // the three pattern-step buffers, tested together before the first memcmp, run or use
-    ASSERT_TRUE(hasCode(src, "uint16_t*alt=dll_test_alloc_u16_zeroed(n,\"alt\",malloc);"));
-    ASSERT_TRUE(hasCode(src, "uint16_t*alt_ref=dll_test_alloc_u16_zeroed(n,\"alt_ref\",malloc);"));
-    ASSERT_TRUE(hasCode(src, "uint16_t*back=dll_test_alloc_u16_zeroed(n,\"back\",malloc);"));
-    ASSERT_TRUE(hasCode(src, "if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);return 4;}"));
+    // the include, and the three pattern-step buffers tested together before the first memcmp, run or use
+    ASSERT_TRUE(dllHarnessPinsHold(text));
+    // r5 RED rows (adversary pass 9 A2 on 18b99f93): the same pins on a synthetic harness, live, then held by a raw
+    // string (the pass 9 input), then with the include only inside a raw string's lines
+    const std::string head = "#include \"dll_test_alloc.h\"\n";
+    const std::string allocs = "int f(size_t n) {\n"
+                               "    uint16_t *alt = dll_test_alloc_u16_zeroed(n, \"alt\", malloc);\n"
+                               "    uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
+                               "    uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n";
+    const std::string check = "    if (!alt || !alt_ref || !back) { free(alt); free(alt_ref); free(back); return 4; }\n";
+    const std::string tail = "    return 0;\n}\n";
+    ASSERT_TRUE(dllHarnessPinsHold(head + allocs + check + tail));
+    ASSERT_TRUE(!dllHarnessPinsHold(head + allocs
+                                    + "    (void)R\"guard(if(!alt||!alt_ref||!back){free(alt);free(alt_ref);free(back);"
+                                      "return 4;})guard\";\n"
+                                    + tail));
+    ASSERT_TRUE(!dllHarnessPinsHold("static const char * k = R\"(\n#include \"dll_test_alloc.h\"\n)\";\n" + allocs + check
+                                    + tail));
+    // ...and a live call that carries another label fails the source-view pin
+    ASSERT_TRUE(!dllHarnessPinsHold(head
+                                    + "int f(size_t n) {\n"
+                                      "    uint16_t *alt = dll_test_alloc_u16_zeroed(n, \"zzz\", malloc);\n"
+                                      "    uint16_t *alt_ref = dll_test_alloc_u16_zeroed(n, \"alt_ref\", malloc);\n"
+                                      "    uint16_t *back = dll_test_alloc_u16_zeroed(n, \"back\", malloc);\n"
+                                    + check + tail));
 }
 
 // ---- r22 (sol r21 #1): the warm-output reuse gate after a native configure whose count is not yet published -------
