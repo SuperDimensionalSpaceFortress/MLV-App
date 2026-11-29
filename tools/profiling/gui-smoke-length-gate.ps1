@@ -1114,6 +1114,13 @@ function Get-GuiSmokeLoopVerdict {
         $overrunAdvanced = & $frameNumber (& $prop 'source_advanced')
         $overrunRequired = & $frameNumber (& $prop 'required_source_frames')
         $overrunFps = & $frameNumber (& $prop 'native_fps')
+        # r11 (adversary c99c0084 A3 sibling): the decisions below use these exact reads; a fractional native_fps (59.94, a double) must
+        # not turn a 2^54 count into a double before it is compared.
+        $advancedExactSource = $overrunAdvanced
+        $requiredExactSource = $overrunRequired
+        $exactWhole = { param($v)    # the least whole number >= v, as a BigInteger; a double is held to +-2^63 so it never converts an infinity
+            if ($v -is [decimal]) { [Numerics.BigInteger][Math]::Ceiling($v) }
+            else { [Numerics.BigInteger][Math]::Ceiling([Math]::Max([Math]::Min([double]$v, 9223372036854775808.0), -9223372036854775808.0)) } }
         # One numeric type for all three: PowerShell turns a decimal-and-double operation into decimal, which overflows.
         if (@($overrunAdvanced, $overrunRequired, $overrunFps | Where-Object { $_ -is [double] }).Count -gt 0) {
             if ($null -ne $overrunAdvanced) { $overrunAdvanced = [double]$overrunAdvanced }
@@ -1126,12 +1133,22 @@ function Get-GuiSmokeLoopVerdict {
             # r10 (adversary cfd11300 A1): the receipt's own requirement is ceil(window x NATIVE fps) (one frame of slack for the fps the app
             # prints to 3 decimals). A requirement past that is not the window asked for, and an overrun measured against it would let a
             # Play of 2x the window read as clean (advanced = required = 1200 for a 25 s window at 24 fps).
-            $windowFrames = [Math]::Ceiling($WindowSeconds * [double]$overrunFps)
+            # r11 (adversary c99c0084 A3): compared as BigInteger, like the footage floor (a double compare reads a 2-frame excess at
+            # 18014398509482002 as equal). The window is capped at 2^63 so the conversion never sees an infinity; a decimal or a double
+            # converts exactly, and ceil(required) > window + 1 is the same test as required > window + 1 for a whole window.
+            $windowFrames = [Math]::Min([Math]::Ceiling($WindowSeconds * [double]$overrunFps), 9223372036854775808.0)
+            $windowFramesExact = [Numerics.BigInteger]$windowFrames
+            $requiredFramesExact = & $exactWhole $requiredExactSource
             $frameWhole = { param($v) $(if ($v -is [decimal]) { $v } else { [double]$v }).ToString('0', [Globalization.CultureInfo]::InvariantCulture) }
-            if ([double]$overrunRequired -gt ($windowFrames + 1)) {
-                $failures += "PLAY_OVERRAN_WINDOW: required_source_frames=$(& $frameWhole $overrunRequired) is past ceil(window=$WindowSeconds s x native_fps=$overrunFps)=$(& $frameWhole $windowFrames); the receipt's requirement is not the window requested, so the Play ran past it."
+            if ($requiredFramesExact -gt $windowFramesExact + 1) {
+                $failures += "PLAY_OVERRAN_WINDOW: required_source_frames=$(& $frameWhole $requiredExactSource) is past ceil(window=$WindowSeconds s x native_fps=$overrunFps)=$windowFramesExact; the receipt's requirement is not the window requested, so the Play ran past it."
             }
-            $overrun = $overrunAdvanced - $overrunRequired
+            # r11 (A3 sibling): the overrun is the exact difference of the exact reads (decimal when both are), and overrun > tolerance is
+            # decided on whole BigIntegers (ceil(x) > k is x > k for a whole k), so no double rounds a 2-frame excess away.
+            $overrunDifference = if ($advancedExactSource -is [decimal] -and $requiredExactSource -is [decimal]) { $advancedExactSource - $requiredExactSource }
+                                 else { [double]$advancedExactSource - [double]$requiredExactSource }
+            $overrun = & $exactWhole $overrunDifference
+            $tolerance = & $exactWhole $tolerance
             if ($overrun -gt $tolerance) {
                 $overranWindow = $true
                 $overrunReason = & $prop 'reason'
@@ -1140,8 +1157,9 @@ function Get-GuiSmokeLoopVerdict {
                 if ($null -ne $overrunReason) { $overrunContext += "reason=$overrunReason" }
                 if ($null -ne $overrunElapsed) { $overrunContext += "elapsed_ms=$overrunElapsed" }
                 $overrunTail = if ($overrunContext.Count -gt 0) { " ($($overrunContext -join ' '))" } else { '' }
-                $whole = { param($v) $(if ($v -is [decimal]) { $v } else { [double]$v }).ToString('0', [Globalization.CultureInfo]::InvariantCulture) }
-                $failures += "PLAY_OVERRAN_WINDOW: the measured Play ran past its window: source_advanced=$(& $whole $overrunAdvanced) required_source_frames=$(& $whole $overrunRequired) overrun=$(& $whole $overrun) source frames, over tolerance=$(& $whole $tolerance) frames ($($script:GuiSmokePlayOverrunToleranceSeconds) s at native_fps=$overrunFps)$overrunTail; the receipt does not measure the requested window."
+                $whole = { param($v) if ($v -is [Numerics.BigInteger]) { $v.ToString([Globalization.CultureInfo]::InvariantCulture) }
+                    else { $(if ($v -is [decimal]) { $v } else { [double]$v }).ToString('0', [Globalization.CultureInfo]::InvariantCulture) } }
+                $failures += "PLAY_OVERRAN_WINDOW: the measured Play ran past its window: source_advanced=$(& $whole $advancedExactSource) required_source_frames=$(& $whole $requiredExactSource) overrun=$(& $whole $overrunDifference) source frames, over tolerance=$(& $whole $tolerance) frames ($($script:GuiSmokePlayOverrunToleranceSeconds) s at native_fps=$overrunFps)$overrunTail; the receipt does not measure the requested window."
             }
         }
         # An overrun with the app's own wrap signals present and zero: more presented frames than -ClipFrames is a clip-count
@@ -1244,21 +1262,38 @@ function Get-GuiSmokeProfileReceiptSummary {
     # (System.Text.Json, PowerShell 7+) -- not a text scan, so an escaped key ("sourceadvanced") decodes to its name and a same-named
     # key in another object ("extra") is never mistaken for the metadata one. Where the reader is unavailable the table stays empty and
     # the parser's value is used as before.
+    # r11 (adversary c99c0084 A1, A2): the reader finds each member the way PowerShell's property lookup does (case-insensitive, by
+    # walking the members; a one-element root array is its element, as ConvertFrom-Json enumerates it), and accepts what
+    # ConvertFrom-Json accepts (depth 1024, comments, trailing commas). A name matched by more than one member has no text. A COUNT the
+    # parser handed back as a [double] whose own text was not found, for ANY reason, is never trusted: see $countValue below.
     $metadataNumberText = @{}
+    $memberOf = { param($element, $name)
+        $found = @(foreach ($member in $element.EnumerateObject()) { if ($member.Name -ieq $name) { $member.Value } })
+        if ($found.Count -eq 1) { $found[0] } else { $null } }
     try {
-        $jsonDocument = [System.Text.Json.JsonDocument]::Parse($rawJson)
+        $jsonOptions = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024; CommentHandling = 'Skip'; AllowTrailingCommas = $true }
+        $jsonDocument = [System.Text.Json.JsonDocument]::Parse($rawJson, $jsonOptions)
         try {
-            $metadataElement = [System.Text.Json.JsonElement]::new()
-            if ($jsonDocument.RootElement.TryGetProperty('metadata', [ref]$metadataElement) -and $metadataElement.ValueKind -eq 'Object') {
+            $rootElement = $jsonDocument.RootElement
+            if ($rootElement.ValueKind -eq 'Array' -and $rootElement.GetArrayLength() -eq 1) { $rootElement = $rootElement[0] }
+            $metadataElement = if ($rootElement.ValueKind -eq 'Object') { & $memberOf $rootElement 'metadata' } else { $null }
+            if ($null -ne $metadataElement -and $metadataElement.ValueKind -eq 'Object') {
                 foreach ($countName in @('source_advanced', 'required_source_frames', 'play_wrap_count', 'programmatic_play_admitted')) {
-                    $countElement = [System.Text.Json.JsonElement]::new()
-                    if ($metadataElement.TryGetProperty($countName, [ref]$countElement) -and $countElement.ValueKind -eq 'Number') {
+                    $countElement = & $memberOf $metadataElement $countName
+                    if ($null -ne $countElement -and $countElement.ValueKind -eq 'Number') {
                         $metadataNumberText[$countName] = $countElement.GetRawText()
                     }
                 }
             }
         } finally { $jsonDocument.Dispose() }
     } catch { $metadataNumberText = @{} }
+    # A count read as a [double] is kept only when its own JSON text spells an integer; a fractional text stays that text, and a double
+    # with no text at all becomes a marker the exact reader refuses (never the rounded number).
+    $countValue = { param($value, $jsonName)
+        if ($value -isnot [double]) { $value }
+        elseif (-not $metadataNumberText.ContainsKey($jsonName)) { "unverified-json-number($jsonName)" }
+        elseif (Test-GuiSmokeIntegerLiteral -Text $metadataNumberText[$jsonName]) { $value }
+        else { $metadataNumberText[$jsonName] } }
     $summary = [ordered]@{}
     # ENFORCE-4 r2: the per-run nonce the app echoed; absent stays absent (RECEIPT_NOT_THIS_RUN downstream).
     $receiptNonce = & $get 'run_nonce'
@@ -1269,9 +1304,7 @@ function Get-GuiSmokeProfileReceiptSummary {
         # r10 (adversary cfd11300 A2): ConvertFrom-Json hands a long fraction ("479.99999999999999999999999999999") back as the double 480,
         # which the exact reader then accepts as an integer the receipt never held. A COUNT whose own JSON text is not an integer literal
         # stays that text, so the exact reader refuses it (native_fps / pace_fps are legitimately fractional and are left alone).
-        if ($value -is [double] -and $metadataNumberText.ContainsKey($pair[1]) -and
-            @('source_advanced', 'required_source_frames', 'wrap_count') -contains $pair[0] -and
-            -not (Test-GuiSmokeIntegerLiteral -Text $metadataNumberText[$pair[1]])) { $value = $metadataNumberText[$pair[1]] }
+        if (@('source_advanced', 'required_source_frames', 'wrap_count') -contains $pair[0]) { $value = & $countValue $value $pair[1] }
         if ($null -ne $value) { $summary[$pair[0]] = $value }
     }
     $override = & $get 'fps_override_active'
@@ -1284,9 +1317,7 @@ function Get-GuiSmokeProfileReceiptSummary {
         $wrapRead = Get-GuiSmokeExactCounter -Value $summary['wrap_count']
         $summary['wrapped'] = if ($wrapRead.ok) { [int]($wrapRead.value -gt 0) } else { 1 }
     }
-    $admitted = & $get 'programmatic_play_admitted'
-    if ($admitted -is [double] -and $metadataNumberText.ContainsKey('programmatic_play_admitted') -and
-        -not (Test-GuiSmokeIntegerLiteral -Text $metadataNumberText['programmatic_play_admitted'])) { $admitted = $metadataNumberText['programmatic_play_admitted'] }
+    $admitted = & $countValue (& $get 'programmatic_play_admitted') 'programmatic_play_admitted'
     if ($null -ne $admitted) {
         $admittedRead = Get-GuiSmokeExactCounter -Value $admitted
         $summary['play_admitted'] = if ($admittedRead.ok) { $admittedRead.value } else { $admitted }

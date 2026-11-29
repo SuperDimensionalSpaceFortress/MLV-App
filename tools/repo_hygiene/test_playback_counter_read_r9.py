@@ -7,6 +7,9 @@ EXACTLY and decided on the value that read produced (adversary pass 10 A1-A4; Gr
   A4  the independently derived footage floor is compared exactly, so a requirement one frame below it is refused;
   G2  one differential test: generated counter literals checked against ``fractions.Fraction`` as the exact oracle;
   G5  the synopsis of ``Test-GuiSmokeIntegerLiteral`` says exactly what its pattern accepts.
+
+r11 (adversary c99c0084 A1-A3): the profile receipt's count text is found the way PowerShell finds the member (case, depth, comments, a
+one-element root array) and a [double] count with no text is refused; the window bound and the overrun are compared exactly.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -150,12 +154,16 @@ class DecisionIsOnTheExactValuesTests(unittest.TestCase):
                      '"programmatic_play_admitted":1')
 
     def test_r10b_a1_an_escaped_key_still_reads_its_own_text(self) -> None:
-        # "sourceadvanced" is the key source_advanced once decoded; a text scan for the plain name never sees it.
-        raw = ('{"metadata":{"source\\u0061dvanced":479.99999999999999999999999999999,"required_source_frames":480,' + self._RECEIPT_TAIL + '}}')
-        # Whether this PowerShell's ConvertFrom-Json decodes the escaped key (then the count is the rounded double and the JSON-text read
-        # refuses it) or keeps it undecoded (then the field is absent), the receipt is refused: it is never a clean 480.
+        # "source_advanced" is the key source_advanced once decoded; a text scan for the plain name never sees it.
+        # r11 (adversary c99c0084): the key must carry its underscore, or it decodes to "sourceadvanced" and the row only proves the
+        # missing-field refusal. ConvertFrom-Json decodes the escape, so the count is the rounded double 480 and the JSON-text read must
+        # name it as not an exact integer.
+        raw = ('{"metadata":{"source_\\u0061dvanced":479.99999999999999999999999999999,"required_source_frames":480,' + self._RECEIPT_TAIL + '}}')
+        self.assertIn('"source_\\u0061dvanced"', raw)
+        self.assertEqual(set(json.loads(raw)["metadata"]) & {"source_advanced"}, {"source_advanced"})
         verdict = self._profile_verdict_from_text(raw)
         self.assertTrue(verdict["invalid"], verdict)
+        self.assertIn("is not an exact integer", json.dumps(verdict["failures"]))
 
     def test_r10b_a2_a_same_named_key_outside_metadata_is_not_the_receipt_count(self) -> None:
         raw = ('{"metadata":{"source_advanced":480.0,"required_source_frames":480,' + self._RECEIPT_TAIL + '},"extra":{"source_advanced":0.5}}')
@@ -285,6 +293,177 @@ class RunnerPresentedCounterTests(unittest.TestCase):
         verdict = json.loads(proc.stdout)
         self.assertTrue(verdict["invalid"], verdict)
         self.assertIn("INVALID_LOOPED", json.dumps(verdict["failures"]))
+
+
+_COUNT_FIELDS = (("source_advanced", "source_advanced"), ("required_source_frames", "required_source_frames"),
+                 ("play_wrap_count", "wrap_count"), ("programmatic_play_admitted", "play_admitted"))
+_ORDINARY_METADATA = (f'"run_nonce":"{RUN_NONCE}","native_fps":24,"pace_fps":24,"fps_override_active":false,')
+
+
+def _metadata_body(counts: dict) -> str:
+    """The metadata members, each count written as the given JSON text under the given key spelling."""
+    return _ORDINARY_METADATA + ",".join(f'"{key}":{text}' for key, text in counts.items())
+
+
+def _profile_reads(test: unittest.TestCase, raws: list) -> list:
+    """For each raw receipt text: whether it parsed, and how the exact reader reads each count of its summary."""
+    with tempfile.TemporaryDirectory(prefix="profile-reads-") as tmp:
+        listing = Path(tmp) / "raws.json"
+        listing.write_text(json.dumps(raws), encoding="utf-8")
+        receipt = Path(tmp) / "receipt.json"
+        fields = ",".join(f"'{summary_name}'" for _json_name, summary_name in _COUNT_FIELDS)
+        proc = _pwsh(f". {_q(GATE)}; $in = Get-Content -Raw -LiteralPath {_q(listing)} | ConvertFrom-Json; "
+                     "$rows = @(foreach ($raw in $in) { "
+                     f"[IO.File]::WriteAllText({_q(receipt)}, [string]$raw); $s = Get-GuiSmokeProfileReceiptSummary -Path {_q(receipt)}; "
+                     "$reads = [ordered]@{}; "
+                     f"if ($null -ne $s) {{ foreach ($f in @({fields})) {{ $r = Get-GuiSmokeExactCounter -Value $s.$f; "
+                     "$reads[$f] = [pscustomobject]@{ ok = [bool]$r.ok; value = $(if ($r.ok -and $r.present) { [string]$r.value } else { $null }); "
+                     "present = [bool]$r.present } } }; "
+                     "[pscustomobject]@{ parsed = ($null -ne $s); reads = [pscustomobject]$reads } }); "
+                     ",$rows | ConvertTo-Json -Compress -Depth 5", timeout=600)
+    test.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+    rows = json.loads(proc.stdout)
+    test.assertEqual(len(rows), len(raws))
+    return rows
+
+
+@requires_pwsh
+class ProfileReceiptCountTextR11Tests(unittest.TestCase):
+    """r11 (adversary c99c0084 A1, A2): a count the JSON parser rounded is never read as the receipt's own number, however the
+    receipt spells its keys or wraps its metadata; a [double] count whose own text cannot be found is refused, not trusted."""
+
+    _FRACTIONS = {"source_advanced": "479.99999999999999999999999999999", "required_source_frames": "480.00000000000000000000000000001",
+                  "play_wrap_count": "0.00000000000000000000000000001", "programmatic_play_admitted": "0.99999999999999999999999999999"}
+    _GENUINE = {"source_advanced": "480.0", "required_source_frames": "480", "play_wrap_count": "0", "programmatic_play_admitted": "1"}
+
+    def _refused_everywhere(self, wrap) -> None:
+        raws = []
+        for json_name, _summary_name in _COUNT_FIELDS:
+            counts = dict(self._GENUINE)
+            counts[json_name] = self._FRACTIONS[json_name]
+            raws.append((json_name, wrap(_metadata_body(counts))))
+        rows = _profile_reads(self, [raw for _name, raw in raws])
+        for (json_name, raw), row in zip(raws, rows):
+            summary_name = dict(_COUNT_FIELDS)[json_name]
+            with self.subTest(json_name):
+                self.assertTrue(row["parsed"], raw)
+                self.assertFalse(row["reads"][summary_name]["ok"], (raw, row))
+
+    def test_r11_a1_a_count_under_a_differently_cased_key_reads_its_own_text(self) -> None:
+        # PowerShell finds SOURCE_ADVANCED for source_advanced; a case-sensitive JSON lookup did not, so the rounded double stood.
+        def upper(body: str) -> str:
+            for json_name, _summary_name in _COUNT_FIELDS:
+                body = body.replace(f'"{json_name}":', f'"{json_name.upper()}":')
+            return '{"metadata":{' + body + '}}'
+        self._refused_everywhere(upper)
+
+    def test_r11_a2_a_receipt_nested_past_depth_64_still_reads_its_own_text(self) -> None:
+        self._refused_everywhere(lambda body: '{"extra":' + "[" * 70 + "]" * 70 + ',"metadata":{' + body + '}}')
+
+    def test_r11_a2_a_receipt_with_comments_still_reads_its_own_text(self) -> None:
+        self._refused_everywhere(lambda body: '{/* c */"metadata":{/* c */' + body + '}}')
+
+    def test_r11_a2_a_one_element_root_array_still_reads_its_own_text(self) -> None:
+        self._refused_everywhere(lambda body: '[{"metadata":{' + body + '}}]')
+
+    def test_r11_a2_a_double_whose_text_the_reader_cannot_find_is_refused(self) -> None:
+        # Unquoted names: ConvertFrom-Json reads them, System.Text.Json does not. 480.0 is then a double with no text, so it is unverified.
+        raws = ['{metadata:{' + _metadata_body({"source_advanced": "480.0", "required_source_frames": "480", "play_wrap_count": "0",
+                                                "programmatic_play_admitted": "1"}).replace('"', '').replace(f':{RUN_NONCE},', f':"{RUN_NONCE}",') + '}}',
+                '{metadata:{' + _metadata_body(dict(self._GENUINE, source_advanced="480")).replace('"', '').replace(
+                    f':{RUN_NONCE},', f':"{RUN_NONCE}",') + '}}']
+        first, second = _profile_reads(self, raws)
+        self.assertTrue(first["parsed"], raws[0])
+        self.assertFalse(first["reads"]["source_advanced"]["ok"], first)
+        # an integer count is not a double: the parser kept it exactly, and it still reads
+        self.assertTrue(second["reads"]["source_advanced"]["ok"], second)
+        self.assertEqual(second["reads"]["source_advanced"]["value"], "480")
+
+    def test_r11_genuine_counts_in_the_same_shapes_still_read(self) -> None:
+        body = _metadata_body(self._GENUINE)
+        shapes = ['{"metadata":{' + body + '}}', '{"extra":' + "[" * 70 + "]" * 70 + ',"metadata":{' + body + '}}',
+                  '{/* c */"metadata":{/* c */' + body + '}}', '[{"metadata":{' + body + '}}]',
+                  '{"metadata":{' + body.replace('"source_advanced":', '"SOURCE_ADVANCED":') + '}}']
+        for raw, row in zip(shapes, _profile_reads(self, shapes)):
+            with self.subTest(raw[:40]):
+                self.assertTrue(row["parsed"], raw)
+                self.assertEqual({name: read["value"] for name, read in row["reads"].items()},
+                                 {"source_advanced": "480", "required_source_frames": "480", "wrap_count": "0", "play_admitted": "1"}, row)
+
+    def test_r11_two_members_that_differ_only_by_case_are_never_a_clean_count(self) -> None:
+        raw = '{"metadata":{' + _metadata_body(dict(self._GENUINE, source_advanced="480.0")) + ',"SOURCE_ADVANCED":480.0}}'
+        (row,) = _profile_reads(self, [raw])
+        self.assertFalse(row["parsed"] and row["reads"]["source_advanced"]["ok"], row)
+
+    def test_r11_g2_the_receipt_path_agrees_with_fraction_for_every_spelling_and_shape(self) -> None:
+        """The differential test for this round's class: generated count literals, written under generated key spellings inside
+        generated receipt shapes, read through Get-GuiSmokeProfileReceiptSummary and the exact reader, against fractions.Fraction."""
+        rng = random.Random(1129)
+        literals = {"480", "480.0", "4.8e2", "48000e-2", "480.000", "479.99999999999999999999999999999", "480.00000000000000000000000000001",
+                    "47999999999999999999999999999999e-29", "481", "479.5", "4800e-1", "4.80E+2"}
+        for _ in range(60):
+            literals.add(rng.choice(["479", "480", "481", "4", "48", "4800"]) +
+                         rng.choice(["", ".0", ".00000000000000000000000000001", ".99999999999999999999999999999", ".5"]) +
+                         rng.choice(["", "e0", "e2", "e1", "e-1", "e-2", "E+0"]))
+        keys = ["source_advanced", "SOURCE_ADVANCED", "Source_Advanced", "source_\\u0061dvanced"]
+        shapes = [lambda b: '{"metadata":{' + b + '}}', lambda b: '{"extra":' + "[" * 70 + "]" * 70 + ',"metadata":{' + b + '}}',
+                  lambda b: '{/* c */"metadata":{/* c */' + b + '}}', lambda b: '[{"metadata":{' + b + '}}]']
+        cases = []
+        for literal in sorted(literals):
+            for key in keys:
+                for shape in shapes:
+                    body = _metadata_body({key: literal, "required_source_frames": "480", "play_wrap_count": "0", "programmatic_play_admitted": "1"})
+                    cases.append((literal, shape(body)))
+        rows = _profile_reads(self, [raw for _literal, raw in cases])
+        disagreements = []
+        for (literal, raw), row in zip(cases, rows):
+            is_integer, value = oracle(literal)
+            read = row["reads"].get("source_advanced") if row["parsed"] else None
+            if read is None or read["ok"] != is_integer or (is_integer and int(read["value"]) != value):
+                disagreements.append((literal, raw[:60], row))
+        self.assertEqual(disagreements, [], f"{len(disagreements)} of {len(cases)} receipts disagree with the exact oracle")
+        self.assertGreater(sum(1 for literal in literals if oracle(literal)[0]), 10)
+        self.assertGreater(sum(1 for literal in literals if not oracle(literal)[0]), 10)
+
+
+@requires_pwsh
+class OverrunBoundIsExactR11Tests(unittest.TestCase):
+    """r11 (adversary c99c0084 A3): the window bound and the overrun are decided on exact whole numbers, never through a double."""
+
+    def _loop_failures(self, window: str, **fields: object) -> str:
+        base = dict(run_nonce=RUN_NONCE, source_advanced=600, required_source_frames=600, native_fps=24, pace_fps=24, fps_override=0,
+                    wrapped=0, wrap_count=0, clip_seconds=50, total_frames=1200, presented_frames=600, first_presented_frame=0,
+                    last_presented_frame=599)
+        base.update(fields)
+        proc = _pwsh(f". {_q(GATE)}; $s = {_q(json.dumps(base))} | ConvertFrom-Json; "
+                     f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ClipFrames 1200 -ExpectedRunNonce {_q(RUN_NONCE)} "
+                     "-RequireWindowStop $true | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.dumps(json.loads(proc.stdout)["failures"])
+
+    def test_r11_a3_a_requirement_two_frames_past_the_window_at_2_54_is_an_overrun(self) -> None:
+        # 25 s x 720575940379280 fps = 18014398509482000 frames; 18014398509482002 is two past it, which a double reads as equal.
+        failures = self._loop_failures("25", native_fps=720575940379280, pace_fps=720575940379280,
+                                       source_advanced=18014398509482002, required_source_frames=18014398509482002)
+        self.assertIn("is past ceil(window=25 s", failures)
+        self.assertIn("=18014398509482000;", failures)
+
+    def test_r11_a3_the_one_frame_of_slack_still_holds_at_2_54(self) -> None:
+        failures = self._loop_failures("25", native_fps=720575940379280, pace_fps=720575940379280,
+                                       source_advanced=18014398509482001, required_source_frames=18014398509482001)
+        self.assertNotIn("PLAY_OVERRAN_WINDOW", failures)
+
+    def test_r11_a3_sibling_the_overrun_past_2_54_is_exact_with_a_fractional_fps(self) -> None:
+        # 59.94 fps is a double; it must not turn the 2^54 counts into doubles before their difference is taken (121 > 120 tolerance,
+        # which a double difference rounds to 120). The window is wide, so only the overrun itself decides.
+        over = self._loop_failures("1000000000000000", native_fps=59.94, pace_fps=59.94,
+                                   source_advanced=18014398509482121, required_source_frames=18014398509482000)
+        self.assertIn("the measured Play ran past its window", over)
+        self.assertIn("overrun=121 source frames", over)
+        self.assertIn("source_advanced=18014398509482121", over)
+        at = self._loop_failures("1000000000000000", native_fps=59.94, pace_fps=59.94,
+                                 source_advanced=18014398509482120, required_source_frames=18014398509482000)
+        self.assertNotIn("the measured Play ran past its window", at)
 
 
 # ---------------------------------------------------------------------------------------------------
