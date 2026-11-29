@@ -862,13 +862,56 @@ exit $LASTEXITCODE
         call = quiet[quiet.index("$out = @(& $umRun "):]
         call = call[:call.index("\n")]
         self.assertIn("@umNotAfter", call, "the um-run call carries the hard cutoff as the job's -NotAfterUtc")
-        self.assertRegex(quiet, r"\$umNotAfter\['NotAfterUtc'\]\s*=\s*\$hardCutoff\.ToString\('o'\)")
+        # adversary-30a7d87c.json A1: the value is a REAL wall instant from Get-HardCutoffNotAfterUtc (the caller's wall instant and the counter cutoff converted on the wall clock and counter
+        # read now), never $hardCutoff, which is in the child's synthetic frame ($t0 plus the time since $t0Ts)
+        self.assertRegex(quiet, r"\$umNotAfter\['NotAfterUtc'\]\s*=\s*\(Get-HardCutoffNotAfterUtc \$hardWallUtc \$HardCutoffTs \$naUtc \$naTs ")
+        self.assertNotRegex(quiet, r"\$umNotAfter\['NotAfterUtc'\]\s*=\s*\$hardCutoff")
         self.assertIn("[string]$NotAfterUtc", (QUIET.parent.parent / "um-run.ps1").read_text(encoding="utf-8"), "um-run still takes -NotAfterUtc")
         runner = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         fn = runner[runner.index("function Invoke-QuietProbe"):runner.index("function Get-OpenDispatchRefusal")]
         self.assertIn("'-HardCutoffTs'", fn)
         self.assertLess(fn.index("'-HardCutoffUtc'"), fn.index("'-HardCutoffTs'"))
         self.assertLess(fn.index("'-HardCutoffTs'"), fn.index("$captured = @(& $pwshExe @qArgs"))
+
+    def test_adversary_30a7d87c_a1_the_jobs_not_after_is_a_real_wall_instant_checked_against_an_exact_oracle(self) -> None:
+        # adversary-30a7d87c.json A1: the job's notAfterUtc was $hardCutoff, an instant in the child's synthetic frame ($t0 plus the time since $t0Ts). A pause between the $t0Ts and $t0 reads
+        # (10 s there) put the counter cutoff 10 s after its real wall instant, so the agent ran a job 5 s past the cutoff. Get-HardCutoffNotAfterUtc converts the counter cutoff on the wall clock
+        # and counter read together, and returns the earlier of that and the caller's wall instant. Generated cases against an exact oracle (the earlier of the two candidates, clamped).
+        import random
+        from fractions import Fraction
+        quiet = QUIET.read_text(encoding="utf-8")
+        fn = quiet[quiet.index("function Get-HardCutoffNotAfterUtc"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        freq = 10_000_000
+        base = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+        rng = random.Random(30)
+        cases = [(None, 1_300_000_000, 0, 1_250_000_000)]   # the finding: counter cutoff 5 s ahead of the read, no wall instant -> 12:00:05Z, never the synthetic 12:00:15Z
+        for _ in range(24):
+            wall = rng.choice([None, rng.randint(-5, 400)])
+            counter = rng.choice([0, rng.randint(1_000_000_000 - 50 * freq, 1_000_000_000 + 600 * freq)])
+            if wall is None and counter == 0:
+                counter = 1_000_000_000 + rng.randint(-3, 300) * freq
+            cases.append((wall, counter, rng.randint(-30, 30), 1_000_000_000 + rng.randint(-20, 200) * freq))
+        lines = []
+        want = []
+        for wall, counter, now_off, now_ts in cases:
+            now = base + timedelta(seconds=now_off)
+            wall_ps = "$null" if wall is None else f"([DateTime]::Parse('{utc_iso(base + timedelta(seconds=wall))}').ToUniversalTime())"
+            lines.append(f"(Get-HardCutoffNotAfterUtc {wall_ps} {counter} ([DateTime]::Parse('{utc_iso(now)}').ToUniversalTime()) {now_ts} {freq}.0).ToString('o')")
+            cands = []
+            if wall is not None:
+                cands.append(Fraction(wall))
+            if counter > 0:
+                cands.append(Fraction(now_off) + max(Fraction(-1), min(Fraction(31536000), Fraction(counter - now_ts, freq))))
+            want.append(min(cands))
+        script = fn + "\n" + "\n".join(lines)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = [l for l in r.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(got), len(cases), r.stdout + r.stderr)
+        for (wall, counter, now_off, now_ts), g, w in zip(cases, got, want):
+            g_off = Fraction((datetime.fromisoformat(g.replace("Z", "+00:00").split(".")[0] + "+00:00") - base).total_seconds()) + Fraction(int((g.split(".")[1].rstrip("Z") + "0000000")[:7]), 10_000_000)
+            self.assertLess(abs(g_off - w), Fraction(1, 1000), f"wall={wall} counter={counter} nowOff={now_off} nowTs={now_ts}: got {g}, oracle offset {float(w)} s")
 
     def test_r11_adv_d38e2ab8_a1_every_probe_submission_is_behind_the_cutoff_check(self) -> None:
         # the class (A1's siblings :1602, :1605, :1608): the cutoff is asked right after the gate's CLEAR (before the job file is written) and again as the last statement before

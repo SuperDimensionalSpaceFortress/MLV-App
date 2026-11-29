@@ -325,12 +325,25 @@ if ($WaitUntilTs -gt 0 -and ($null -eq $waitCutoff -or $wts -lt $waitCutoff)) { 
 $script:GateWaited = $false   # set by Wait-QueueGate / Read-GateCounts before any sleep
 # r6 (adversary-bc0614c0.json A1): -HardCutoffUtc, read in the same frame as -WaitUntilUtc ($t0 plus the monotonic time since $t0Ts) and also an end of every wait below.
 $hardCutoff = $null
+$hardWallUtc = $null   # the caller's own wall instant as given (a REAL UTC instant; $hardCutoff below is in Get-WaitNowUtc's frame)
 if ($HardCutoffUtc) {
     $hco = [DateTimeOffset]::MinValue
     if (-not [DateTimeOffset]::TryParseExact($HardCutoffUtc, $wuFormats, [Globalization.CultureInfo]::InvariantCulture, ([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$hco)) {
         Write-Output "USAGE -HardCutoffUtc '$HardCutoffUtc' is not an ISO 8601 instant"; exit 2
     }
     $hardCutoff = $hco.UtcDateTime
+    $hardWallUtc = $hardCutoff
+}
+# r7 (adversary-8e715b8d.json A1, then adversary-30a7d87c.json A1): the probe job's notAfterUtc is a REAL wall instant, which the agent compares with its own clock. $hardCutoff is in this script's
+# synthetic frame ($t0 plus the time since $t0Ts) and a pause between the two $t0 reads, or a startup clock step, makes that frame differ from the wall, so the counter cutoff is converted
+# from the wall clock and counter read NOW (the wall first, the counter after it: a pause between them only makes the instant earlier). The earlier of the caller's wall instant and that is returned.
+function Get-HardCutoffNotAfterUtc([Nullable[DateTime]]$WallUtc, [long]$CounterTs, [DateTime]$NowUtc, [long]$NowTs, [double]$Frequency) {
+    $na = $WallUtc
+    if ($CounterTs -gt 0) {
+        $c = $NowUtc.AddSeconds([Math]::Max(-1.0, [Math]::Min(31536000.0, ($CounterTs - $NowTs) / $Frequency)))
+        if ($null -eq $na -or $c -lt $na) { $na = $c }
+    }
+    $na
 }
 # r7 (adversary-8e715b8d.json A2): the counter form, in Get-WaitNowUtc's frame ($t0 plus the time since $t0Ts), clamped to [-1 s, 1 year] (an instant already passed ends the wait at once;
 # DateTime.AddSeconds cannot overflow). The earlier of the wall and counter instants is the cutoff: the wall instant alone is un-expired by a clock stepped back during the startup.
@@ -1657,7 +1670,10 @@ while ($true) {
     # r7 (adversary-8e715b8d.json A1): the asks above and below cannot bound a stall INSIDE um-run (its share-root read) after the last ask: the job is then dropped past the cutoff, and the
     # after-probe ask cannot unpublish it. A hard cutoff is therefore also the job's own notAfterUtc (um-run -NotAfterUtc, the claim's meta.json): an agent that sees the job late refuses it.
     $umNotAfter = @{}
-    if ($null -ne $hardCutoff) { $umNotAfter['NotAfterUtc'] = $hardCutoff.ToString('o') }
+    if ($null -ne $hardCutoff) {
+        $naUtc = [DateTime]::UtcNow; $naTs = [Diagnostics.Stopwatch]::GetTimestamp()
+        $umNotAfter['NotAfterUtc'] = (Get-HardCutoffNotAfterUtc $hardWallUtc $HardCutoffTs $naUtc $naTs ([double][Diagnostics.Stopwatch]::Frequency)).ToString('o')
+    }
     try {
         $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec 120 -MaxQueueWaitSec 300 -MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec @umNotAfter 6>$null)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
