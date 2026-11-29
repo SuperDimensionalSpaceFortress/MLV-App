@@ -584,8 +584,9 @@ $declared = @(Get-ParamNames (Get-Ast $UmRun) '*')
         self.assertEqual(r["missing"], [], "the um-run call passes a parameter um-run.ps1 does not declare")
 
     def test_r3_mutation_a_probe_that_does_not_forward_the_bound_is_caught(self) -> None:
-        call = "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec 6>$null)"
-        for new in ("-MaxClaimedWaitSec 120 6>$null)", "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec 7200 6>$null)"):
+        # r7: the call also carries @umNotAfter (the hard cutoff as the job's -NotAfterUtc; adversary-8e715b8d.json A1), after the forwarded bound
+        call = "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec @umNotAfter 6>$null)"
+        for new in ("-MaxClaimedWaitSec 120 @umNotAfter 6>$null)", "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec 7200 @umNotAfter 6>$null)"):
             mut = self.mutant_copy(QUIET, call, new)
             r = self.ast_json(self.UMRUN_CALL_PS, str(mut), str(UM_RUN))
             self.assertNotIn("MaxAdmissionWaitSec=$MaxAdmissionWaitSec", r["pairs"], f"mutant {new!r} must not look like a forward")
