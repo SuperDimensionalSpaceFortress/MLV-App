@@ -1217,7 +1217,19 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
     def test_adversary_r4p2_a1_the_sleep_is_planned_on_the_floored_elapsed_time_and_only_the_admission_reads_the_ceiling(self) -> None:
         # a cap of 1 s: a first hot reading 0.1 s old is 1 s by the ceiling, which left no sleep at all (an immediate re-probe with no cooling); the sleep sites plan on the floor
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        self.assertNotIn("(Get-ThermalElapsedSec $th -Ceiling)", runner)
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r3: the rule is "no SLEEP is planned on the ceiling", not "the leg's $th clock is never read as a ceiling". The card's receipt field
+        # ("waited N s", adversary-9bed3018 A1 / adversary-b51c2634 A3) records the elapsed wait of the start-heat cap rest, rounded UP so a stall past the cap is never under-recorded;
+        # those two reads (and only those) are recorded-wait reads. Every Get-VenueThermalProbeBudget call but the loop-top admission ($thw) plans on the floor.
+        rl = runner.replace("\r\n", "\n").split("\n")
+        for line in rl:
+            if "Get-VenueThermalProbeBudget" in line and "$thw" not in line and "function " not in line:
+                self.assertNotIn("-Ceiling", line, "a sleep is planned on the floored elapsed time: " + line.strip())
+        ceil_th = [l.strip() for l in rl if "Get-ThermalElapsedSec $th -Ceiling" in l]
+        self.assertEqual(len(ceil_th), 2, ceil_th)
+        self.assertTrue(ceil_th[0].startswith("$elapsedAfterLog = ") and ceil_th[1].startswith("$waitedSec = "), "a ceiling read of the leg clock is a recorded wait, never a sleep plan: " + str(ceil_th))
+        for l in ceil_th:
+            self.assertNotIn("Start-Sleep", l)
+            self.assertNotIn("SleepSec", l)
         # the busy-retry sleep is re-planned after its log write, and slept only if something is left (its late wakeup is then caught by the admission, as the poll sleep's is)
         self.assertIn("(Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }\n                        if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }", runner.replace("\r\n", "\n"))
         self.assertEqual(runner.count("Get-ThermalElapsedSec $thw -Ceiling"), 1, "the loop-top admission reads the ceiling")
