@@ -771,14 +771,40 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
         self.assertRegex(stdout, r"output so far: .*SUITE-PROGRESS quiet-lease case=[a-z0-9-]+ elapsedMs=\d+")
         self.assertNotIn("stage-exempt cases (", stdout, "the run stops at the first suite that overran")
 
+    def test_the_progress_tail_names_each_case_once_when_it_is_reached(self) -> None:
+        # adversary-f3464a28 A2: a group gate (`$qjCases | Where-Object { Test-Case $_ }`) announced every selected member of the group before
+        # the group's setup ran, so a timeout during that setup named a FUTURE case. Two members of that group, run alone: the progress lines
+        # must be exactly the setup steps, the group setup, then each case once, in the order its body runs. RED on f3464a28: each case twice.
+        quiet = FIFO_TEST.parent / "test-ultra-magnus-agent-quiet-lease.ps1"
+        script = ("try { & '" + str(quiet).replace("'", "''") + "' -Only 'notafter-queuedjob-pregate','lease-start-post-start-cleanup-throws' | Out-Null }\n"
+                  "catch { [Console]::Error.WriteLine('THREW: ' + $_.Exception.Message); exit 1 }\n"
+                  "exit 0\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        steps = re.findall(r"(?m)^SUITE-PROGRESS quiet-lease case=(\S+) elapsedMs=\d+\s*$", proc.stderr)
+        self.assertEqual(steps, ["suite-start", "suite-setup-done", "group-queuedjob-setup", "notafter-queuedjob-pregate",
+                                 "lease-start-post-start-cleanup-throws"], proc.stderr[-3000:])
+
     def test_each_sub_suite_announces_its_cases_on_stderr_only(self) -> None:
-        # r3: the progress line is on stderr (the fifo parses each suite's stdout as its JSON result) and is written by the one selector.
+        # r3: the progress line is on stderr (the fifo parses each suite's stdout as its JSON result), written by one helper that Test-Case
+        # calls; a selection check that only gates a group or counts uses the silent Test-CaseSelected (adversary-f3464a28 A2).
         for leaf, suite in (("test-ultra-magnus-agent-quiet-lease.ps1", "quiet-lease"), ("test-ultra-magnus-agent-stage-exempt.ps1", "stage-exempt")):
             text = (FIFO_TEST.parent / leaf).read_text(encoding="utf-8")
+            self.assertIn('function Write-SuiteProgress([string]$Step) { [Console]::Error.WriteLine("SUITE-PROGRESS ' + suite
+                          + ' case=$Step elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }', text, leaf)
+            self.assertEqual(text.count('WriteLine("SUITE-PROGRESS '), 1, f"{leaf}: one writer, on stderr")
             selector = text[text.index("function Test-Case([string]$Name) {"):]
             selector = selector[:selector.index("return $selected")]
-            self.assertIn('[Console]::Error.WriteLine("SUITE-PROGRESS ' + suite + ' case=$Name elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)")', selector, leaf)
-            self.assertEqual(text.count('WriteLine("SUITE-PROGRESS '), 1, f"{leaf}: one writer, on stderr")
+            self.assertIn("$selected = Test-CaseSelected $Name", selector, leaf)
+            self.assertIn("if ($selected) { Write-SuiteProgress $Name }", selector, leaf)
+            self.assertNotRegex(text, r"Where-Object \{ Test-Case ", f"{leaf}: a group gate announces cases it has not reached")
+        # adversary-f3464a28 A1: the original cases (the full-run-only region before the not-after cases) announce every section they run.
+        quiet = (FIFO_TEST.parent / "test-ultra-magnus-agent-quiet-lease.ps1").read_text(encoding="utf-8")
+        region = quiet[quiet.index("  if ($Only.Count -eq 0) {   # the original cases run only in a full run"):quiet.index("# ================================================================ not-after r1")]
+        headers = re.findall(r"(?m)^    # -{40,} .*\n(.*)$", region)
+        self.assertGreaterEqual(len(headers), 19)
+        for following in headers:
+            self.assertRegex(following, r"^    Write-SuiteProgress 'original-[a-z0-9-]+'$", "every original section announces itself on its first line")
         fifo = FIFO_TEST.read_text(encoding="ascii")
         body = fifo[fifo.index("function Invoke-BoundedSuite"):]
         body = body[:body.index("\n}\n")]

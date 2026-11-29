@@ -41,15 +41,19 @@ function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) 
 $caseNames = @('classify', 'stage-ungated', 'stage-gated', 'light-ungated', 'stage-cancel', 'stage-notafter', 'stage-not-during-wait', 'override-bounds', 'stage-ceiling', 'classify-and-override', 'stage-ceiling-kill', 'stage-ceiling-adopt')
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($n in $Only) { if ($caseNames -notcontains $n) { throw "unknown case '$n' (known: $($caseNames -join ', '))" } }
-# CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: every selected case announces itself on stderr with the suite's monotonic elapsed time.
+# CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: the suite announces each step it reaches on stderr with its monotonic elapsed time.
 # The fifo's Invoke-BoundedSuite puts the stderr tail into its "exceeded its N s bound ... output so far:" failure, so a suite killed at its
-# bound names the last case it reached (hosted #936 run 46206763609 said only "output so far:" with nothing after it). stdout stays JSON-only.
+# bound names the last step it reached (hosted #936 run 46206763609 said only "output so far:" with nothing after it). stdout stays JSON-only.
+# Test-Case starts a case (a selected one announces itself); Test-CaseSelected only asks, with no output (adversary-f3464a28 A2).
 $script:SuiteClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-SuiteProgress([string]$Step) { [Console]::Error.WriteLine("SUITE-PROGRESS stage-exempt case=$Step elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
 function Test-Case([string]$Name) {
-    $selected = ($Only.Count -eq 0 -or $Only -contains $Name)
-    if ($selected) { [Console]::Error.WriteLine("SUITE-PROGRESS stage-exempt case=$Name elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+    $selected = Test-CaseSelected $Name
+    if ($selected) { Write-SuiteProgress $Name }
     return $selected
 }
+Write-SuiteProgress 'suite-start'
 
 if (-not $Python) {
     try { $Python = (& py -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim() } catch { $Python = '' }

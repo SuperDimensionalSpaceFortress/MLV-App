@@ -84,6 +84,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $agentScript = if ($AgentScript) { $AgentScript } else { Join-Path $RepoRoot 'tools\profiling\bachelor\ultra-magnus-agent.ps1' }
 function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) { throw "FAIL: $Message" } }
+# CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: the suite announces each step it reaches on stderr with its monotonic elapsed time, so a
+# suite the fifo's Invoke-BoundedSuite kills at its bound names the last step in the "output so far:" tail (that tail used to be empty).
+# stdout stays JSON-only. The original cases announce each section (adversary-f3464a28 A1), a selected case announces itself in Test-Case,
+# and a shared group setup announces the group; selection checks that only count or gate a group use the silent Test-CaseSelected (A2).
+$script:SuiteClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-SuiteProgress([string]$Step) { [Console]::Error.WriteLine("SUITE-PROGRESS quiet-lease case=$Step elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+Write-SuiteProgress 'suite-start'
 
 if (-not $Python) {
     try { $Python = (& py -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim() } catch { $Python = '' }
@@ -774,8 +781,10 @@ function Wait-Until([scriptblock]$Cond, [double]$TimeoutSec) { $dl = (Get-Date).
 $meta = [pscustomobject]@{ timeoutSec = 1800; maxQueueAgeSec = 600 }
 
 try {
+  Write-SuiteProgress 'suite-setup-done'
   if ($Only.Count -eq 0) {   # the original cases run only in a full run
     # ------------------------------------------------------------ label + parse + minutes (pure)
+    Write-SuiteProgress 'original-label-parse-minutes'
     Assert-True ($script:QuietLeaseLabel -ceq 'quiet-lease mlv') "the lease label is exactly 'quiet-lease mlv': '$($script:QuietLeaseLabel)'"
     Assert-True (-not $script:QuietLeaseLabel.StartsWith('mlv ') -and -not $script:QuietLeaseLabel.StartsWith('mlv-agent ')) "the label never starts 'mlv ' or 'mlv-agent ' (heavy-slot.py LEASE_FORBIDDEN_PREFIXES)"
     Assert-True ($code -notmatch '"--label",\s*\$Label,\s*"--minutes"' -and $code -match '"lease", "request", "--label", \$script:QuietLeaseLabel') "the request passes the constant label, never a per-job one"
@@ -789,6 +798,7 @@ try {
     $results.pure = [ordered]@{ label = $script:QuietLeaseLabel; held = $ok.held; minutes = $mins }
 
     # ------------------------------------------------------------ active -> admission, renew cadence, pre-launch, release on normal end
+    Write-SuiteProgress 'original-active-admission'
     Reset-Case @{ request = 'active'; active_after = 1.5 }     # pending long enough for the wait to heartbeat
     $adm = Wait-QuietLeaseAdmission -JobId 'jA' -Job ([pscustomobject]@{}) -Metadata $meta
     $l = $script:QuietLease
@@ -826,6 +836,7 @@ try {
     $results.active = [ordered]@{ admission = $adm.label; held = $adm.heavySlotHeld; renews = $renews.Count; gaps = $gaps; prelaunch = $pre.ok; releasedBy = 'lease release' }
 
     # ------------------------------------------------------------ release on a THROWN leg (the inbox loop's try/finally)
+    Write-SuiteProgress 'original-release-on-thrown-leg'
     Reset-Case @{ request = 'active' }
     $script:Admission = Wait-QuietLeaseAdmission -JobId 'jT' -Job ([pscustomobject]@{}) -Metadata $meta
     $tp = $script:QuietLease.pid
@@ -838,6 +849,7 @@ try {
     $results.thrown = [ordered]@{ released = $true }
 
     # ------------------------------------------------------------ slow renew is killed, not fatal
+    Write-SuiteProgress 'original-slow-renew-killed'
     Reset-Case @{ request = 'active' }
     $script:Admission = Wait-QuietLeaseAdmission -JobId 'jS' -Job ([pscustomobject]@{}) -Metadata $meta
     $sl = $script:QuietLease
@@ -851,6 +863,7 @@ try {
     $results.slowRenew = [ordered]@{ renewSlow = $sl.renewSlow; leaseKept = $true }
 
     # ------------------------------------------------------------ refused (exit 75) -> typed, never admitted, asked again
+    Write-SuiteProgress 'original-refused-exit75'
     Reset-Case @{ request = 'refuse' }
     # The queue ceiling is reached once the case has seen what it needs ($script:ExpireWhen), or after 60 s (a hang guard).
     $script:ExpireWhen = { @($script:Log | Where-Object { $_ -like 'quiet-lease: refused job=jR*' }).Count -ge 2 }
@@ -868,6 +881,7 @@ try {
     $results.refused = [ordered]@{ label = $adm.label; requests = $reqs.Count; requeues = $adm.requeues; refusal = $refs[0].why }
 
     # ------------------------------------------------------------ request failed (exit 2, e.g. label not in config) -> same, typed
+    Write-SuiteProgress 'original-request-failed-exit2'
     Reset-Case @{ request = 'fail' }
     $script:ExpireWhen = { @($script:Log | Where-Object { $_ -like 'quiet-lease: request-failed job=jF*' }).Count -ge 1 }
     $script:AgeAfter = (Get-Date).AddSeconds(60)
@@ -876,6 +890,7 @@ try {
     $results.failed = [ordered]@{ reason = @($adm.leaseRefusals)[0].reason }
 
     # ------------------------------------------------------------ pending past the agent's bound -> abandoned
+    Write-SuiteProgress 'original-pending-abandoned'
     Reset-Case @{ request = 'hang' } -GraceSec 1
     $script:ExpireWhen = { @($script:Log | Where-Object { $_ -like 'quiet-lease: ended job=jP*why=`[lease abandoned`]*' }).Count -ge 1 }
     $script:AgeAfter = (Get-Date).AddSeconds(60)
@@ -888,6 +903,7 @@ try {
     $results.abandoned = [ordered]@{ label = $adm.label; abandons = @($adm.leaseRefusals | Where-Object { $_.reason -eq 'abandoned' }).Count }
 
     # ------------------------------------------------------------ cancel ends the wait, no lease left
+    Write-SuiteProgress 'original-cancel-ends-wait'
     Reset-Case @{ request = 'hang' }
     function Get-QueueAgeSeconds { param($Job, $Metadata) return 0 }
     [IO.File]::WriteAllText((Join-Path $cancel 'jC.cancel'), 'x')
@@ -896,6 +912,7 @@ try {
     Assert-True ($adm.label -eq 'cancelled-in-gate' -and $null -eq $script:QuietLease -and $null -eq $script:QuietLeaseWaiting) "cancel: cancelled-in-gate, no lease"
 
     # ------------------------------------------------------------ stale wrapper from a dead agent is ended by the successor
+    Write-SuiteProgress 'original-stale-wrapper'
     Reset-Case @{ request = 'active' }
     $script:Admission = Wait-QuietLeaseAdmission -JobId 'jD' -Job ([pscustomobject]@{}) -Metadata $meta
     $dead = $script:QuietLease
@@ -910,6 +927,7 @@ try {
     Assert-True (([regex]::Matches($code, '"lease", "renew"')).Count -eq 2) "kill-safe: renew is started from the tick and the pre-launch proof only"
 
     # ------------------------------------------------------------ batch (BACHELOR-LEASE-BATCH-LEGS-1): several legs inside ONE lease
+    Write-SuiteProgress 'original-batch-legs'
     # RED on an agent without the batch: each leg takes its own lease, so every leg after the first is refused by heavy-slot.py's
     # post-lease cooldown and waits it out (Bachelor 2026-10-23: about 34 min per leg that played about 1 min; 4 s here).
     Reset-Case @{ request = 'active'; cooldown_s = 4 }
@@ -959,10 +977,12 @@ try {
     $results.batch = [ordered]@{ requests = $bReq; cooldownRefusals = $bCool; seconds = $batchSec; reused = @($legAdm | ForEach-Object { $_.leaseBatch.reused }); endReason = $rcpt[0].endReason; renewsOk = $rcpt[0].renews.ok }
 
     # ------------------------------------------------------------ batch: pure token rules
+    Write-SuiteProgress 'original-batch-token-rules'
     Assert-True ((Get-LeaseBatchToken 'dve-x-bachelor-cpu-1-lb0123456789ab') -ceq '0123456789ab' -and $null -eq (Get-LeaseBatchToken 'dve-x-lb0123456789ab-health') -and $null -eq (Get-LeaseBatchToken 'dve-x-lb0123456789AB') -and $null -eq (Get-LeaseBatchToken 'dve-x-lb0123456789a') -and $null -eq (Get-LeaseBatchToken 'jA') -and $null -eq (Get-LeaseBatchToken '')) "batch: the token is exactly 12 lower-case hex at the END of the id (a health probe of a batch leg is not a batch job)"
     Assert-True ((Test-LeaseBatchCloseJobId 'lease-batch-close-20261023T1900Z-lb0123456789ab') -and -not (Test-LeaseBatchCloseJobId 'lease-batch-open-1-lb0123456789ab') -and -not (Test-LeaseBatchCloseJobId 'lease-batch-close-1') -and -not (Test-LeaseBatchCloseJobId 'x-lease-batch-close-1-lb0123456789ab')) "batch: only 'lease-batch-close-<x>-lb<token>' is a close job"
 
     # ------------------------------------------------------------ batch: every other way a parked lease ends is a release with a typed receipt
+    Write-SuiteProgress 'original-batch-parked-lease-ends'
     function Start-ParkedBatch([string]$Token) {
         $jid = "dve-p-bachelor-cpu-1-lb$Token"
         $script:Admission = Wait-QuietLeaseAdmission -JobId $jid -Job ([pscustomobject]@{}) -Metadata $meta
@@ -1033,6 +1053,7 @@ try {
     try { $pb.lease.proc.Dispose() } catch { }
 
     # ------------------------------------------------------------ batch r2: a renew gap over 120 s (heavy-slot.py's demotion) ends the lease for the batch
+    Write-SuiteProgress 'original-batch-renew-gap'
     # The caps: renew about every 60 s; after 120 s with no renew the lease is demoted and other heavy runs may join. A parked
     # lease that had such a gap is released (demoted), and the next leg of its batch is never admitted on it.
     Reset-Case @{ request = 'active' }
@@ -1068,6 +1089,7 @@ try {
     $results.batchEnds = $ends
 
     # ------------------------------------------------------------ batch r3 (sol r2 B1): a batch's job never takes a lease once its batch has ended
+    Write-SuiteProgress 'original-batch-ended-no-lease'
     # The VM ends a batch by queueing its close job (and cancelling an open it has no result for). A job of that batch still in the gate, with its lease
     # request PENDING behind a foreign holder, leaves the gate with no lease as soon as the close job is queued: the pending request is stopped, and no
     # request is made after it. RED: the close job is ignored, the request stays pending, and the wait runs on to the queue ceiling.
@@ -1097,6 +1119,7 @@ try {
     $results.batchClosed = [ordered]@{ label = $admC.label; requests = $reqC.Count; afterClose = $lateC.Count }
 
     # ------------------------------------------------------------ batch r3 (sol r2 B2): a batch job never runs past its lease's end, nor on a demoted or lost lease
+    Write-SuiteProgress 'original-batch-job-lease-end'
     # Bachelor's case: a leg admitted on the parked lease with 480 s left (the VM's 360 s budget + 120 s margin) whose job timeout is 900 s. The lease's end
     # bounds it: the monitor loop's check says stop once less than LeaseBatchJobGuardSec is left, and on a demoted or a lost lease. An unbatched job keeps r1.
     Reset-Case @{ request = 'active' }
@@ -1135,6 +1158,7 @@ try {
     $results.batchJobStop = [ordered]@{ at480 = $stops.at480; atEnd = $stops.atEnd.reason; demoted = $stops.demoted.reason; lost = $stops.lost.reason }
 
     # ------------------------------------------------------------ batch: the wiring in Invoke-QueuedJob and the inbox loop
+    Write-SuiteProgress 'original-batch-wiring'
     $qjb = Get-FunctionBody 'Invoke-QueuedJob'
     $iSync = $qjb.IndexOf('Sync-LeaseBatchForJob -JobId $jobId -Light $isLight'); $iLight = $qjb.IndexOf('if ($isLight) {'); $iGate = $qjb.IndexOf('Wait-QuietLeaseAdmission -JobId $jobId')
     Assert-True ($iSync -ge 0 -and $iSync -lt $iLight -and $iLight -lt $iGate) "batch: a parked lease is synced before the light branch and the gate ($iSync < $iLight < $iGate)"
@@ -1146,6 +1170,7 @@ try {
     Assert-True (([regex]::Matches($code, 'lease", "release"')).Count -eq 2) "batch: no new release call site (Stop-QuietLease and the stale sweep only)"
 
     # ------------------------------------------------------------ cpu: the legs keep the <= 20 % check, after the lease
+    Write-SuiteProgress 'original-cpu-check'
     $jobScript = [IO.File]::ReadAllText((Join-Path $RepoRoot 'tools\profiling\bachelor\playback-attr-3-cuda-job.ps1'))
     Assert-True ($jobScript -match '\[double\]\$CpuQuiescenceThresholdPercent = 20\.0\b') "cpu: the leg script's quiescence threshold stays 20 %"
     Assert-True ($jobScript.Contains('if ($cpuTimeUnknown -or -not ($avgTime -le $cpuThresholdPercent)) {') -and $jobScript.Contains("result='VENUE_NOT_QUIESCENT'")) "cpu: the leg refuses (VENUE_NOT_QUIESCENT) above the threshold"
@@ -1156,6 +1181,7 @@ try {
     $results.cpu = [ordered]@{ thresholdPercent = 20; order = 'lease-active < pre-launch-renew < launch' }
 
     # ------------------------------------------------------------ status mode is the rollback and keeps the r1c path
+    Write-SuiteProgress 'original-status-mode'
     Assert-True ($HeavySlotMode -ceq 'lease') "the default mode is lease"
     Remove-Item -LiteralPath $heavySlotModeFile -Force -ErrorAction SilentlyContinue
     $m0 = Resolve-HeavySlotMode
@@ -1176,6 +1202,7 @@ try {
     $results.status = [ordered]@{ modes = @($m0, $m1, $m2, $m3, $m4) }
 
     # ------------------------------------------------------------ item 1: the agent runs at Normal priority
+    Write-SuiteProgress 'original-priority'
     $prio = Get-FunctionBody 'Set-AgentPriority'
     Assert-True ($prio.Contains('[System.Diagnostics.ProcessPriorityClass]::Normal') -and [string]$paramDefaults['AgentPriority'] -ceq 'Normal') "priority: a BelowNormal agent raises itself to Normal by default"
     Assert-True ($code -match 'priority=\$priority') "priority: the agent start line names it (Deploy-AgentSwap's proof reads that line)"
@@ -1205,13 +1232,11 @@ try {
         'renew-call-start-before-process-start', 'renew-gap-prestart-stall-no-false-stop', 'renew-gap-reverted-step-record-wall-demotes',
         'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
-    # CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: every selected case (and every later selection check) announces itself on stderr with
-    # the suite's monotonic elapsed time, so a suite the fifo's Invoke-BoundedSuite kills at its bound names the last case it reached in the
-    # "output so far:" tail (that tail used to be empty). stdout stays JSON-only.
-    if ($null -eq $script:SuiteClock) { $script:SuiteClock = [Diagnostics.Stopwatch]::StartNew() }
+    # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
+    function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
     function Test-Case([string]$Name) {
-        $selected = ($Only.Count -eq 0 -or $Only -contains $Name)
-        if ($selected) { [Console]::Error.WriteLine("SUITE-PROGRESS quiet-lease case=$Name elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+        $selected = Test-CaseSelected $Name
+        if ($selected) { Write-SuiteProgress $Name }
         return $selected
     }
     # Hang guard: an agent that ignores notAfterUtc would wait these cases out; the queue ceiling then ends them queue-expired
@@ -1941,7 +1966,8 @@ function Exit-HeavySlot {
         'queuedjob-cancel-post-admission', 'notafter-meta-sticky', 'liveness-queuedjob', 'liveness-root-shape',
         'queuedjob-queue-expired-post-admission', 'queuedjob-holder-lost-prelaunch', 'batch-close-before-reuse', 'queuedjob-lease-coverage-at-launch',
         'lease-start-post-start-cleanup-throws')
-    if (@($qjCases | Where-Object { Test-Case $_ }).Count -gt 0) {
+    if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
+        Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
         foreach ($name in @('Invoke-QueuedJob', 'Complete-AdmissionWaitMarker', 'Publish-GateUnlaunchedResult', 'Get-GateExemptClass', 'Get-AgentHeatRule')) { . ([scriptblock]::Create((Get-FunctionBody $name))) }
         # BACHELOR-THERMAL-GATE-AGENT-THRESHOLD-PARITY-1 r2: Invoke-QueuedJob publishes Get-AgentHeatRule, which reads the agent's own heat params.
@@ -5376,10 +5402,10 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         $spsOwnWant = "survivors=[$(@($spsWitness.Values) -join ',')] unknown=[]"
         $spsOwnGot = "survivors=[$(@($spsOwn.survivors) -join ',')] unknown=[$(@($spsOwn.unknown) -join ',')]"
         $spsWantCalls = 1
-        if (Test-Case 'lease-seam-pid-cleanup') { $spsWantCalls += 5 }   # c5A9, c5 census, pass-10, pass-12 A1, pass-12 A2
-        if (Test-Case 'lease-seam-command-mode') { $spsWantCalls += 1 }
-        if (Test-Case 'lease-seam-wrapper-host') { $spsWantCalls += 1 }
-        if (Test-Case 'lease-seam-unowned-never-killed') { $spsWantCalls += 1 }
+        if (Test-CaseSelected 'lease-seam-pid-cleanup') { $spsWantCalls += 5 }   # c5A9, c5 census, pass-10, pass-12 A1, pass-12 A2
+        if (Test-CaseSelected 'lease-seam-command-mode') { $spsWantCalls += 1 }
+        if (Test-CaseSelected 'lease-seam-wrapper-host') { $spsWantCalls += 1 }
+        if (Test-CaseSelected 'lease-seam-unowned-never-killed') { $spsWantCalls += 1 }
         $spsLog = @($script:SyntheticCensusLog.ToArray())
         # static guard over this file: Get-FixtureCensus ... -Rows only inside Get-SyntheticCensus or Invoke-DefaultSelfCensus
         $spsTok = $null; $spsErr = $null
@@ -5485,7 +5511,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     # timeout (exit 5, a release-absence-late log line), never state=none/exit 0 (326ef18c: none/0). fake-release-absent-before-deadline is
     # the control: the flag deleted ~0.5 s after the marker, before the deadline, is state=none, exit 0.
     $frCases = @('fake-release-readable-deadline', 'fake-release-unreadable-then-readable-deadline', 'fake-release-unreadable-deadline', 'fake-release-absent-after-deadline', 'fake-release-absent-before-deadline')
-    if (@($frCases | Where-Object { Test-Case $_ }).Count -gt 0) {
+    if (@($frCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
+        Write-SuiteProgress 'group-fake-release-setup'
         $frObjs = [System.Collections.Generic.List[object]]::new()
         $frFlag = Join-Path $fx 'quiet-lease.json'
         $frRows = [ordered]@{}
@@ -6460,8 +6487,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         }
         $exResults[$exV.name] = $exOut
     }
-    if ((Test-Case 'renew-gap-exhausted-start-pair-no-false-stop') -or (Test-Case 'renew-gap-exhausted-start-pair-stale-demotes')) {
-        $exWant = @($exVariants | Where-Object { Test-Case $_.case }).Count
+    if ((Test-CaseSelected 'renew-gap-exhausted-start-pair-no-false-stop') -or (Test-CaseSelected 'renew-gap-exhausted-start-pair-stale-demotes')) {
+        $exWant = @($exVariants | Where-Object { Test-CaseSelected $_.case }).Count
         Assert-True ($exResults.Count -eq $exWant) "renew-gap-exhausted-start-pair: every selected variant ran ($(@($exResults.Keys) -join ','))"
         $results.renewGapExhaustedStartPair = $exResults
     }
