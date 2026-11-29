@@ -283,6 +283,101 @@ class HostLoadSnapshotTests(_ProbeCase):
         self.assertRegex(proc.stdout, r"CAPTURED=\d{4}-\d{2}-\d{2}T")
 
 
+# BACHELOR-CPU-LEG-HOSTLOAD-UNKNOWN-1 r1: a Bachelor WMI that answers Win32_Processor in ~1.1 s and Win32_OperatingSystem in ~4.2 s (probe 2026-11-29) timed out at the old 2 s
+# -OperationTimeoutSec, so every before/after bracket read collected=false ("collection failed: CimException") although GetSystemTimes was read, and every Bachelor leg was
+# HOSTLOAD_PROVISIONAL / uncounted. The mock below is that WMI: it throws a CimException ("Timed out") for any -OperationTimeoutSec under 5 s and answers above it.
+_SLOW_WMI_MOCK = (
+    "function New-TimeoutException { try { [Microsoft.Management.Infrastructure.CimException]::new('Timed out') } "
+    "catch { [System.TimeoutException]::new('Timed out') } }\n"
+    "function Get-CimInstance { param($ClassName, $Filter, $ErrorAction, $OperationTimeoutSec) "
+    "if ($OperationTimeoutSec -lt 5) { throw (New-TimeoutException) }; "
+    "[pscustomobject]@{ LoadPercentage = 7; FreePhysicalMemory = 1024; TotalVisibleMemorySize = 2048 } }\n"
+    "function Get-Process { param($ErrorAction, $Id) @() }\n"
+)
+# a WMI that never answers within any bound a bracket gives it
+_DEAD_WMI_MOCK = (
+    "function Get-CimInstance { param($ClassName, $Filter, $ErrorAction, $OperationTimeoutSec) "
+    "throw [System.TimeoutException]::new('Timed out') }\n"
+    "function Get-Process { param($ErrorAction, $Id) @() }\n"
+)
+# one whole leg's snapshots the way the smoke takes them: BEFORE (not yet started), an interior sample (no evidence), AFTER (after the subject exited)
+_LEG_SNAPSHOTS = (
+    "$before = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectNotYetStarted\n"
+    "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Milliseconds 1500' -WindowStyle Hidden -PassThru\n"
+    "Start-Sleep -Milliseconds 500\n"
+    "$during = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectProcess $p -SkipEvidenceCollection\n"
+    "[void]$p.WaitForExit(15000)\n"
+    "$after = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectProcess $p\n"
+    "$v = Get-HostLoadVerdict -Before $before -After $after -During @($during) -Bar 100\n"
+    "$block = [pscustomobject]@{ before = $before; during = @($during); after = $after; state = $v.state; provisional = [bool]$v.provisional; reason = $v.reason }\n"
+    "$standing = ConvertFrom-VenueSmokeHostLoad -HostLoad $block\n"
+    "$refusal = Get-VenueReferenceHostLoadRefusal -LegId 'leg-1' -Standing $standing\n"
+    "Write-Host \"BEFORE_COLLECTED=$($before.collected) AFTER_COLLECTED=$($after.collected) DURING_COLLECTED=$($during.collected)\"\n"
+    "Write-Host \"BEFORE_ERROR=$($before.error) AFTER_ERROR=$($after.error)\"\n"
+    "Write-Host \"STANDING=$($standing.state) PROVISIONAL=$($standing.provisional) COLLECTED=$($standing.collected)\"\n"
+    "Write-Host \"COUNTED=$($null -eq $refusal)\"\n"
+    "Write-Host \"REFUSAL=$refusal\"\n"
+)
+
+
+@requires_pwsh
+class SlowWmiBracketCollectionTests(_ProbeCase):
+    """BACHELOR-CPU-LEG-HOSTLOAD-UNKNOWN-1 r1: the before/after brackets' CIM evidence must be given long enough for a slow WMI, and a bracket that still cannot be
+    collected must stay unknown and uncounted (the #906 rule is not relaxed)."""
+
+    script = SMOKE_SCRIPT
+    functions = ["Get-HostLoadSystemTimes", "Get-HostLoadSnapshot", "Get-HostLoadNonSubjectCpuLoadPercent", "Get-HostLoadVerdict"]
+    preamble = COMPARE_PREAMBLE
+
+    @unittest.skipUnless(os.name == "nt", "needs the Windows-only GetSystemTimes syscall (systemTimesCollected)")
+    def test_red_a_bracket_on_a_wmi_slower_than_two_seconds_is_collected(self) -> None:
+        # RED at the old default (-OperationTimeoutSec 2: COLLECTED=False, ERROR=collection failed: CimException), GREEN at the new one.
+        proc = self.run_snippet(
+            _SLOW_WMI_MOCK
+            + "$s = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectNotYetStarted\n"
+            "Write-Host \"COLLECTED=$($s.collected) SYSTEM_TIMES=$($s.systemTimesCollected) ERROR=$($s.error) CPU=$($s.cpuLoadPercent)\"\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("SYSTEM_TIMES=True", proc.stdout)
+        self.assertIn("COLLECTED=True", proc.stdout)
+        self.assertIn("CPU=7", proc.stdout, "the receipt-only CIM evidence is still recorded")
+
+    @unittest.skipUnless(os.name == "nt", "needs the Windows-only GetSystemTimes syscall and a real child process")
+    def test_a_collected_quiet_leg_through_a_slow_wmi_is_counted(self) -> None:
+        # the whole path: real brackets and interior sample -> the smoke's own verdict -> the block the smoke writes -> VenueChain's strict reader. Bar 100 so only
+        # coverage (never this host's own load) can make it unknown.
+        proc = self.run_snippet(_SLOW_WMI_MOCK + _LEG_SNAPSHOTS)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("BEFORE_COLLECTED=True AFTER_COLLECTED=True DURING_COLLECTED=True", proc.stdout)
+        self.assertIn("STANDING=quiet PROVISIONAL=False COLLECTED=True", proc.stdout)
+        self.assertIn("COUNTED=True", proc.stdout)
+
+    def test_an_uncollected_bracket_is_still_unknown_and_not_counted(self) -> None:
+        # a WMI that never answers: the brackets read collected=false, the standing is unknown and the leg is refused as REFERENCE_PROVISIONAL. Holds on every OS.
+        proc = self.run_snippet(_DEAD_WMI_MOCK + _LEG_SNAPSHOTS) if os.name == "nt" else self.run_snippet(
+            _DEAD_WMI_MOCK
+            + "$before = Get-HostLoadSnapshot -TopProcessCount 3 -SubjectNotYetStarted\n"
+            "$after = Get-HostLoadSnapshot -TopProcessCount 3\n"
+            "$block = [pscustomobject]@{ before = $before; during = @(); after = $after; state = 'unknown'; provisional = $true; reason = 'x' }\n"
+            "$standing = ConvertFrom-VenueSmokeHostLoad -HostLoad $block\n"
+            "$refusal = Get-VenueReferenceHostLoadRefusal -LegId 'leg-1' -Standing $standing\n"
+            "Write-Host \"STANDING=$($standing.state) PROVISIONAL=$($standing.provisional) COLLECTED=$($standing.collected)\"\n"
+            "Write-Host \"COUNTED=$($null -eq $refusal)\"\n"
+            "Write-Host \"REFUSAL=$refusal\"\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("STANDING=unknown PROVISIONAL=True COLLECTED=False", proc.stdout)
+        self.assertIn("COUNTED=False", proc.stdout)
+        self.assertIn("REFUSAL=REFERENCE_PROVISIONAL leg=leg-1 reason=hostload-unknown", proc.stdout)
+
+    def test_the_bracket_bound_is_not_the_old_two_seconds(self) -> None:
+        # a source pin on the default itself, so a revert to 2 s (which Bachelor's WMI cannot meet) fails here even on a host with no pwsh-visible WMI
+        source = SMOKE_SCRIPT.read_text(encoding="utf-8")
+        match = re.search(r"\[int\]\$OperationTimeoutSec = (\d+),", source)
+        self.assertIsNotNone(match, "Get-HostLoadSnapshot must declare its CIM bound")
+        self.assertGreaterEqual(int(match.group(1)), 10)
+
+
 @requires_pwsh
 @unittest.skipUnless(
     os.name != "nt",
