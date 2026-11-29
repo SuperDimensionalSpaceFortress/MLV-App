@@ -7387,6 +7387,30 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             self.assertLess(int(got[k][1]), 1000, f"{k}: the 1.5 s read was started: {got[k]}")
         self.assertEqual(got["max"][0], "OK", got["max"])
 
+    def test_preflight2_r1_the_deadline_end_agrees_with_an_integer_oracle_across_the_datetime_range(self) -> None:
+        """PREFLIGHT-2 r1 (FIX-ROUND-CLASS-SWEEP-1 item 4): generated -DeadlineUtc ticks across the WHOLE DateTime range (both edges, the 2 s band above MinValue, random points; never within
+        60 s of now, where the answer is a race) against an exact integer oracle: the end is max(1, ticks - 2 s), so the read is TIMEOUT when that end is already past and OK otherwise. No row throws."""
+        import random
+        spec = Path(tempfile.mkdtemp(prefix="pf2-oracle-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        tps, max_ticks = 10_000_000, 3_155_378_975_999_999_999
+        now = int((datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).total_seconds()) * tps
+        rng = random.Random(20261129)
+        ticks = {0, 1, tps, 2 * tps - 1, 2 * tps, 2 * tps + 1, 3 * tps, max_ticks, max_ticks - 1, max_ticks - 2 * tps, now - 600 * tps, now + 600 * tps}
+        ticks |= {rng.randrange(0, now - 60 * tps) for _ in range(40)} | {rng.randrange(now + 60 * tps, max_ticks) for _ in range(40)}
+        rows = sorted(ticks)
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                "foreach ($t in @(" + ",".join(str(t) for t in rows) + ")) { $deadline = [DateTime]::new([long]$t, [DateTimeKind]::Utc); "
+                "try { $r = Read-SpecBytesWithin '" + psq(spec) + "' 30; \"$t|$($r.state)\" } catch { \"$t|THREW\" } }\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = dict(line.split("|", 1) for line in r.stdout.splitlines() if "|" in line)
+        self.assertEqual(len(got), len(rows), r.stdout[-1500:] + r.stderr[-1500:])
+        for t in rows:
+            want = "TIMEOUT" if max(1, t - 2 * tps) <= now else "OK"
+            self.assertEqual(got[str(t)], want, f"deadline ticks {t}: the oracle end is {max(1, t - 2 * tps)} (now ~{now})")
+
     def test_preflight2_r1_an_agent_lease_minutes_past_the_datetime_range_saturates_the_ledger_start(self) -> None:
         """PREFLIGHT-2 r1 (sibling sweep of the deadline edge, :3201): the lease's ledger start was $leaseEnd.AddMinutes(-leaseMinutes) on the AGENT's number, which throws past the DateTime range;
         the start is clamped to [the open's submit, the open's read] anyway, so it saturates to that edge. 1e300 minutes is a start before MinValue (-> the open's submit), -1e300 one past MaxValue
