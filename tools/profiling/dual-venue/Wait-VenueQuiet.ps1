@@ -161,6 +161,9 @@ param(
     # own first dispatch alone (a gate clear at its first read submits it); a caller whose run deadline can pass between its admission and this script's start (a thermal re-probe:
     # -DeadlineUtc) gives it here too, and no probe is written, submitted or published past it, the first probe included (GATE_CUTOFF, exit 3). Unset: nothing changes. Unreadable: refused (exit 2).
     [Parameter(ParameterSetName = 'Live')][string]$HardCutoffUtc = '',
+    # r7 (adversary-8e715b8d.json A2): the same cutoff as a Stopwatch timestamp (QueryPerformanceCounter, the counter the caller on this host shares), read against $t0Ts like -WaitUntilTs, so a step of the
+    # wall clock during this script's startup cannot move it. The earlier of the two is the hard cutoff. 0 (the default): not given.
+    [Parameter(ParameterSetName = 'Live')][ValidateRange(0, [long]::MaxValue)][long]$HardCutoffTs = 0,
     [Parameter(ParameterSetName = 'Live')][int]$MaxGateSec = 2400,
     [Parameter(ParameterSetName = 'Live')][int]$GatePollSec = 30,
     [Parameter(ParameterSetName = 'Live')][int]$ReadAttempts = 3,
@@ -328,6 +331,14 @@ if ($HardCutoffUtc) {
         Write-Output "USAGE -HardCutoffUtc '$HardCutoffUtc' is not an ISO 8601 instant"; exit 2
     }
     $hardCutoff = $hco.UtcDateTime
+}
+# r7 (adversary-8e715b8d.json A2): the counter form, in Get-WaitNowUtc's frame ($t0 plus the time since $t0Ts), clamped to [-1 s, 1 year] (an instant already passed ends the wait at once;
+# DateTime.AddSeconds cannot overflow). The earlier of the wall and counter instants is the cutoff: the wall instant alone is un-expired by a clock stepped back during the startup.
+if ($HardCutoffTs -gt 0) {
+    $hts = $t0.AddSeconds([Math]::Max(-1.0, [Math]::Min(31536000.0, ($HardCutoffTs - $t0Ts) / [double][Diagnostics.Stopwatch]::Frequency)))
+    if ($null -eq $hardCutoff -or $hts -lt $hardCutoff) { $hardCutoff = $hts }
+}
+if ($null -ne $hardCutoff) {
     if ($hardCutoff -lt $deadline) { $deadline = $hardCutoff }
     if ($hardCutoff -lt $gateEnd) { $gateEnd = $hardCutoff }
 }
@@ -1643,8 +1654,12 @@ while ($true) {
     [IO.File]::WriteAllText($jobFile, $probeText, [Text.UTF8Encoding]::new($false))
     $probe = $null; $why = $null; $whyKind = $null; $rawPath = $null; $rawErr = $null
     if (Test-WaitCutoffRefusesProbe) { Write-Gate "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=before-submit job=$jobId (written, not submitted): the caller's -WaitUntilUtc/-WaitUntilTs passed, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    # r7 (adversary-8e715b8d.json A1): the asks above and below cannot bound a stall INSIDE um-run (its share-root read) after the last ask: the job is then dropped past the cutoff, and the
+    # after-probe ask cannot unpublish it. A hard cutoff is therefore also the job's own notAfterUtc (um-run -NotAfterUtc, the claim's meta.json): an agent that sees the job late refuses it.
+    $umNotAfter = @{}
+    if ($null -ne $hardCutoff) { $umNotAfter['NotAfterUtc'] = $hardCutoff.ToString('o') }
     try {
-        $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec 120 -MaxQueueWaitSec 300 -MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec 6>$null)
+        $out = @(& $umRun -ScriptPath $jobFile -JobId $jobId -AgentShare $agentShare -TimeoutSec 120 -MaxQueueWaitSec 300 -MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec @umNotAfter 6>$null)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
         $line = @(([string]$r.stdout) -split "`r?`n" | Where-Object { $_ -like 'VENUE_QUIET=*' }) | Select-Object -Last 1
         if ($line) {

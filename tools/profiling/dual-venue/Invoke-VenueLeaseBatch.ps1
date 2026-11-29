@@ -1972,7 +1972,13 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # descheduling between it and the process start are not bounded by it (a 2 s stall let a re-probe start after the deadline, and Wait-VenueQuiet's first-probe exemption then submitted
     # a remote job). So the deadline is read AGAIN here, on its own clock reading, the last statement before the process start (as the cap's check reads its own clock), and the same
     # instant goes to the child as -HardCutoffUtc, which has no first-probe exemption. Under a whole second left nothing starts: the typed skip, on the reading already taken.
-    if ($null -ne $ThermalState) { $qArgs += @('-HardCutoffUtc', $deadline.ToString('o')) }
+    # r7 (adversary-8e715b8d.json A2): and the same instant on the MONOTONIC counter the child shares (-HardCutoffTs), so a wall clock stepped back during the child's startup cannot un-expire
+    # it. The counter is read BEFORE the wall clock, so a pause between the two only makes the instant earlier.
+    if ($null -ne $ThermalState) {
+        $qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))
+        $hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec = ($deadline - [DateTime]::UtcNow).TotalSeconds
+        $qArgs += @('-HardCutoffTs', [string][Math]::Max(1L, $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency)))
+    }
     $startTs = [Diagnostics.Stopwatch]::GetTimestamp()   # r4 pass 2 (adversary A1): the probe's dispatch, the latest instant provably before its agent jobs (the idle anchor)
     if ($null -ne $ThermalState -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })

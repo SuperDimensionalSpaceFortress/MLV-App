@@ -356,7 +356,12 @@ class ThermalGateModuleTests(unittest.TestCase):
         in_memory = ("$qArgs += @('-WaitUntilUtc', [DateTime]::UtcNow.AddSeconds([Math]::Max(0.0, $wait - ([Diagnostics.Stopwatch]::GetTimestamp() - $dispatchTs) / [double][Diagnostics.Stopwatch]::Frequency)).ToString('o'))",
                      # r9b (adversary-74e14dda.json A1): and the same end on the monotonic counter (in memory)
                      "$qArgs += @('-WaitUntilTs', [string]($dispatchTs + [long]($wait * [double][Diagnostics.Stopwatch]::Frequency)))",
-                     "$startTs = [Diagnostics.Stopwatch]::GetTimestamp()")
+                     "$startTs = [Diagnostics.Stopwatch]::GetTimestamp()",
+                     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6/r7 (adversary-bc0614c0.json A1, adversary-8e715b8d.json A2): the run deadline as the child's hard cutoff, on the wall clock and on the
+                     # counter (in memory), and the deadline's own re-read as the last statement before the start (a clock read, no file or share)
+                     "if ($null -ne $ThermalState) {", "$qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
+                     "$qArgs += @('-HardCutoffTs', ", "}",
+                     "if ($null -ne $ThermalState -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
         while after and after[0].lstrip().startswith(in_memory):
             after.pop(0)
         self.assertTrue(after and after[0].lstrip().startswith("$captured = @(& $pwshExe @qArgs *>&1"), after[:1])

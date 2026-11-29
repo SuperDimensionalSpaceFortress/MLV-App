@@ -825,6 +825,51 @@ exit $LASTEXITCODE
         self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
         self.assertIn("USAGE -HardCutoffUtc", bad.stdout)
 
+    def test_adversary_8e715b8d_a2_a_hard_cutoff_on_the_monotonic_counter_ends_the_first_probe_whatever_the_wall_clock_says(self) -> None:
+        # adversary-8e715b8d.json A2: -HardCutoffUtc is a WALL instant while -WaitUntilTs is read in the child's monotonic frame, so a wall clock stepped back during the child's startup left the
+        # hard cutoff in the future and the expired -WaitUntilTs was first-probe-exempted: a probe was written and submitted past the caller's cutoff. -HardCutoffTs is the same instant on the
+        # counter the caller and the child share; the earlier of the two ends the wait with no first-probe exemption. A counter value still ahead changes nothing.
+        ahead = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=300))
+        hz = self.qpc_hz()
+        for name, extra, refused in (("ts-expired-wall-ahead", ["-HardCutoffUtc", ahead, "-HardCutoffTs", "1"], True),
+                                     ("ts-expired-alone", ["-HardCutoffTs", "1"], True),
+                                     ("ts-ahead-wall-ahead", ["-HardCutoffUtc", ahead, "-HardCutoffTs", str(self.qpc_now() + 300 * hz)], False)):
+            with self.subTest(cutoff=name):
+                share = self.case / f"empty-share-a2-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-a2-{name}"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share),
+                        "-AllowShareOverride", "-MaxWaitSec", "60", "-MaxGateSec", "240", "-GatePollSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                text, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+                self.assertFalse(hung, text)
+                written = sorted(q.name for q in work.glob("venue-quiet-probe-*.job.ps1")) if work.exists() else []
+                if refused:
+                    self.assertEqual(written, [], f"a probe job was written past the monotonic hard cutoff: {text}")
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write", text)
+                else:
+                    self.assertEqual(len(written), 1, f"the first measurement was refused with the monotonic hard cutoff still ahead: {text}")
+                    self.assertNotIn("GATE_CUTOFF", text)
+        bad = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-a2-bad"),
+                              "-AgentShare", str(self.case / "empty-share-a2-ts-ahead-wall-ahead"), "-AllowShareOverride", "-HardCutoffTs", "-5"], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(bad.returncode, 0, "a negative -HardCutoffTs must be refused")
+
+    def test_adversary_8e715b8d_a1_a_hard_cutoff_goes_to_um_run_as_the_jobs_not_after_and_the_runner_hands_over_the_counter_instant(self) -> None:
+        # adversary-8e715b8d.json A1: the three asks refuse a probe BEFORE um-run, but a stall inside um-run (the share-root read) after the last ask still dropped the job past the cutoff, and
+        # the after-probe ask cannot undo a job already published. So the hard cutoff is also the job's own notAfterUtc (um-run -NotAfterUtc -> the claim's meta.json): an agent that sees the
+        # job late refuses it. A2: the runner gives the same instant on the shared counter (-HardCutoffTs), placed in the same stretch as -HardCutoffUtc, before the last deadline re-read.
+        quiet = QUIET.read_text(encoding="utf-8")
+        call = quiet[quiet.index("$out = @(& $umRun "):]
+        call = call[:call.index("\n")]
+        self.assertIn("@umNotAfter", call, "the um-run call carries the hard cutoff as the job's -NotAfterUtc")
+        self.assertRegex(quiet, r"\$umNotAfter\['NotAfterUtc'\]\s*=\s*\$hardCutoff\.ToString\('o'\)")
+        self.assertIn("[string]$NotAfterUtc", (QUIET.parent.parent / "um-run.ps1").read_text(encoding="utf-8"), "um-run still takes -NotAfterUtc")
+        runner = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = runner[runner.index("function Invoke-QuietProbe"):runner.index("function Get-OpenDispatchRefusal")]
+        self.assertIn("'-HardCutoffTs'", fn)
+        self.assertLess(fn.index("'-HardCutoffUtc'"), fn.index("'-HardCutoffTs'"))
+        self.assertLess(fn.index("'-HardCutoffTs'"), fn.index("$captured = @(& $pwshExe @qArgs"))
+
     def test_r11_adv_d38e2ab8_a1_every_probe_submission_is_behind_the_cutoff_check(self) -> None:
         # the class (A1's siblings :1602, :1605, :1608): the cutoff is asked right after the gate's CLEAR (before the job file is written) and again as the last statement before
         # um-run is called, so a stalled job-file write (a UNC -WorkDir) cannot carry a submission past it; a busy probe already measured ends on its own reading (break), none
