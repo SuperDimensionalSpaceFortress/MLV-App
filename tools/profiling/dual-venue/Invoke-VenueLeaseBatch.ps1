@@ -439,7 +439,7 @@ function Invoke-ProbeWithin($Probe, $Argument) {
     # R4-DEADLINE-RESIDUE-1 r10 (sol r9 blocker on 6043f3e4): the stopwatch alone did not hold the probe to -DeadlineUtc. A wall clock stepped past it after dispatch left the stopwatch bound
     # running, and an answer observed after -DeadlineUtc was acted on. The bounded read is now ALSO handed the absolute end (-EndUtc: -DeadlineUtc less the same reserve the stopwatch bound
     # leaves), so the wait ends, and a late answer is dropped, at whichever end comes first.
-    $endUtc = $script:deadline.AddSeconds(-$script:ProbeReserveSec)
+    $endUtc = [DateTime]::new([Math]::Max([long]1, [long]$script:deadline.ToUniversalTime().Ticks - [long]($script:ProbeReserveSec * [TimeSpan]::TicksPerSecond)), [DateTimeKind]::Utc)   # tick arithmetic: AddSeconds throws at the DateTime edge
     $r = & (Get-Module VenueChain) { param($t, $a, $s, $c, $u) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $s -EndIsBoundEnd -EndUtc $u } $text $Argument $bound $clock $endUtc
     # a stall, an answer that came too late, or a read the end left no room to start (the worker is abandoned, its answer dropped, or nothing was started), on the stopwatch or the absolute end;
     # a worker that threw is not one
@@ -1685,7 +1685,10 @@ public static class VenueLeaseBatchBoundedRead {
     # stepped past -DeadlineUtc after the sample still waited the bound out and an answer observed after the deadline came back OK. The read now also ends at -DeadlineUtc less the refusal's 2 s
     # reserve (the end Get-SpecReadBoundSec leaves). A guard worker has no $script:deadline in its scope: it keeps its own guard budget, unchanged.
     $endUtcTicks = [long]0
-    if ($script:deadline -is [datetime]) { $endUtcTicks = $script:deadline.ToUniversalTime().AddSeconds(-2.0).Ticks }
+    # R4-DEADLINE-RESIDUE-2 r1 (hosted CI 46271907046): the end is tick arithmetic that saturates. AddSeconds(-2.0) THROWS for a deadline within 2 s of DateTime.MinValue (a raw exit 1, not the typed
+    # no-room refusal), and 0 means "no end" to the reader above, so the floor is 1 tick (a deadline exactly 2 s after MinValue must still read as past). Inline, not a helper: this function is copied
+    # BY NAME into guard workers and extracted alone by tests.
+    if ($script:deadline -is [datetime]) { $endUtcTicks = [Math]::Max([long]1, [long]$script:deadline.ToUniversalTime().Ticks - 2L * [TimeSpan]::TicksPerSecond) }
     $rc = [VenueLeaseBatchBoundedRead]::ReadWithinUntil($full, $DelayMs, $ms, $endUtcTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
@@ -1932,7 +1935,7 @@ if ($legPlanMode) {
             # R3-MERGE-RESIDUE-1 (sol 07d50621 A9): this read is bounded by -DeadlineUtc too (less the 2 s the typed refusal needs, as Get-SpecReadBoundSec leaves). A purpose-free plan whose optional arm
             # read timed out goes on to the staging refusal below, and the manifest's 30 s probe and 300 s artifact hash would otherwise outlive the batch deadline before it. No room left is the
             # read's own UNREACHABLE answer, so the typed SHARE_UNREACHABLE refusal lands before the deadline.
-            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -CallDeadlineUtc $deadline.AddSeconds(-2.0) -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
+            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -CallDeadlineUtc ([DateTime]::new([Math]::Max([long]1, [long]$deadline.ToUniversalTime().Ticks - 2L * [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc)) -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
             $st = $builds[$it.sourceCommit]
             $short = $it.sourceCommit.Substring(0, 12)
             # #705 r14 (adversary r14 pass 2 A1): a manifest that WAS read, whose cached artifacts could not be hashed (artifactsUnhashed: a locked or stalled artifact), is refused only

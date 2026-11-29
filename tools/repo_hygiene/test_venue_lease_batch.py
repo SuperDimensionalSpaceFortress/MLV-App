@@ -9889,7 +9889,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertLess(ended, deadline, f"the typed refusal came {(ended - deadline).total_seconds():.1f} s after -DeadlineUtc")
         self.assertFalse(any(self.claims.iterdir()) if self.claims.exists() else False, "no claim was taken")
         source = RUNNER.read_text(encoding="utf-8")
-        self.assertIn("-ArtifactProbeScript $artifactProbe -CallDeadlineUtc $deadline.AddSeconds(-2.0) -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }", source)
+        # (R4-DEADLINE-RESIDUE-2 r1: the deadline less 2 s is tick arithmetic that saturates at the DateTime edge; the row below the r10 probe cases runs the expression)
+        self.assertIn("-ArtifactProbeScript $artifactProbe -CallDeadlineUtc ([DateTime]::new([Math]::Max([long]1, [long]$deadline.ToUniversalTime().Ticks - 2L * [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc)) -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }", source)
 
     def test_artifact_preflight_r4_deadline_a9_the_refusal_logger_probe_never_holds_a_stalled_read_refusal_past_the_deadline(self) -> None:
         # BENCH-LIGHT-ARM-GAIN-GATES-1-R4-DEADLINE-RESIDUE-1 (sol r2 on 4b328ae0, B1 row 1): the stalled manifest read ends at -DeadlineUtc less 2 s, and Stop-PlanRefused then probed batch.log
@@ -10051,6 +10052,42 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertFalse(got["answered"], f"an answer observed after -DeadlineUtc (the wall clock stepped past it after dispatch) was acted on: {got}")
         self.assertRegex(got["error"], r"caller's absolute end", got)
         self.assertTrue(got["unanswered"], f"a probe cut by the absolute end is a stall (ProbeUnanswered), as a stopwatch cut is: {got}")
+
+    def test_artifact_preflight_r4_deadline_residue_2_r1_a_deadline_at_the_datetime_edge_saturates_and_never_throws(self) -> None:
+        """R4-DEADLINE-RESIDUE-2 r1 (hosted CI 46271907046, heavy 3/14, on ab5c217e): r10's absolute end was $script:deadline.ToUniversalTime().AddSeconds(-2.0).Ticks, which THROWS when the result is before
+        DateTime.MinValue, so -DeadlineUtc 0001-01-01 was a raw exit 1 instead of the typed no-room refusal (exit 2). The end is tick arithmetic that saturates, floored at 1 tick (0 = "no end" to the C#
+        reader: a deadline exactly 2 s after MinValue would otherwise read as unbounded). Edge rows: MinValue, MinValue + 1 s, MinValue + 2 s (the tick-0 trap), MinValue + 3 s, MaxValue (a far end: the read runs).
+        The deadline is Kind Utc, as the runner's own ([DateTimeOffset]...UtcDateTime). Same idiom as VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-2 r1 (619bc6d4), applied before Ticks is read."""
+        spec = Path(tempfile.mkdtemp(prefix="dr2-edge-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        utc = "[DateTime]::SpecifyKind([DateTime]::{0}, [DateTimeKind]::Utc)"
+        rows = {"min": utc.format("MinValue"), "min1": utc.format("MinValue") + ".AddSeconds(1)", "min2": utc.format("MinValue") + ".AddSeconds(2)",
+                "min3": utc.format("MinValue") + ".AddSeconds(3)", "max": utc.format("MaxValue")}
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                + "".join(f"$script:deadline = {v}; try {{ $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '{psq(spec)}' 30 1500; \"{k}|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\" }} "
+                          f"catch {{ \"{k}|THREW|$($_.Exception.Message -replace '\\|', '/')\" }}\n" for k, v in rows.items()))
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = {line.split("|")[0]: line.split("|")[1:] for line in r.stdout.splitlines() if "|" in line}
+        self.assertEqual(set(got), set(rows), r.stdout[-1500:] + r.stderr[-1500:])
+        for k in ("min", "min1", "min2", "min3"):
+            self.assertEqual(got[k][0], "TIMEOUT", f"{k}: a deadline long gone is the typed TIMEOUT (no read started), never a throw or an unbounded read: {got[k]}")
+            self.assertLess(int(got[k][1]), 1000, f"{k}: the 1.5 s read was started: {got[k]}")
+        self.assertEqual(got["max"][0], "OK", got["max"])
+        # the same shape at the staged-manifest site: -CallDeadlineUtc is the deadline less 2 s, saturating at MinValue (the expression is the one the runner carries, run at the edge)
+        source = RUNNER.read_text(encoding="utf-8")
+        clamp = "[DateTime]::new([Math]::Max([long]1, [long]$deadline.ToUniversalTime().Ticks - 2L * [TimeSpan]::TicksPerSecond), [DateTimeKind]::Utc)"
+        self.assertIn("-CallDeadlineUtc (" + clamp + ") -TimeoutSec 30", source)
+        self.assertIsNone(re.search(r"\$(script:)?deadline(\.ToUniversalTime\(\))?\.AddSeconds\(", source), "no absolute deadline is moved with AddSeconds (it throws at the DateTime edge): use the tick clamp")
+        probe = "".join(f"$deadline = {v}; try {{ $x = {clamp}; \"{k}|OK|$($x.Ticks)|$($x.Kind)\" }} catch {{ \"{k}|THREW|$($_.Exception.Message)\" }}\n" for k, v in rows.items())
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", probe], capture_output=True, text=True, timeout=120)
+        got = {line.split("|")[0]: line.split("|")[1:] for line in r.stdout.splitlines() if "|" in line}
+        self.assertEqual(set(got), set(rows), r.stdout[-1500:] + r.stderr[-1500:])
+        for k in ("min", "min1", "min2"):
+            self.assertEqual(got[k], ["OK", "1", "Utc"], f"{k}: the end saturates at 1 tick, never throws and never reads as 0: {got[k]}")
+        self.assertEqual(got["min3"], ["OK", str(10_000_000), "Utc"], got["min3"])
+        self.assertEqual(got["max"][:1] + got["max"][2:], ["OK", "Utc"], got["max"])
 
 
 # the runner cases are inherited only for their fixtures: they run once, in their own class (unittest collects callable test_* attributes only)
