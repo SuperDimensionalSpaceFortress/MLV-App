@@ -300,7 +300,6 @@ TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
         { "filter",     [](ReceiptSettings &r) { r.setFilterEnabled(true); r.setFilterIndex(1); r.setFilterStrength(100); } },
         { "sharpening", [](ReceiptSettings &r) { r.setSharpen(100); } },
         { "vignette",   [](ReceiptSettings &r) { r.setVignetteStrength(-100); r.setVignetteRadius(30); } },
-        { "ca",         [](ReceiptSettings &r) { r.setCaRed(30); r.setCaBlue(-30); } },
         { "toning",     [](ReceiptSettings &r) { r.setTone(40); r.setToningStrength(80); } },
         { "gradient",   [](ReceiptSettings &r) { r.setGradientEnabled(true); r.setGradientExposure(-200);
                                                  r.setGradientStartX(0); r.setGradientStartY(0);
@@ -324,6 +323,25 @@ TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
         if( changed <= 0 ) dead += std::string(dead.empty() ? "" : ",") + stage.name;
     }
     ASSERT_EQ(std::string(), dead);
+}
+
+TEST(ReceiptGradeEngine, CaCorrectionChangesPixelsUnderAnIdealDebayer)
+{
+    /* The engine runs CA correction only before an ideal debayer (never bilinear, simple or none:
+     * frame_caching.c), so the stage is measured under AMaZE, with the reference under AMaZE too. */
+    MlvPipelineFixture plain;
+    MlvPipelineFixture corrected;
+    ASSERT_TRUE(openGraded(&plain));
+    ASSERT_TRUE(openGraded(&corrected));
+    corrected.receipt().setCaRed(30);
+    corrected.receipt().setCaBlue(-30);
+    ReceiptGradeApplier::applyGrade(&plain.receipt(), plain.video(), plain.processing());
+    ReceiptGradeApplier::applyGrade(&corrected.receipt(), corrected.video(), corrected.processing());
+    setMlvAlwaysUseAmaze( plain.video() );
+    setMlvAlwaysUseAmaze( corrected.video() );
+    resetMlvCachedFrame( plain.video() );
+    resetMlvCachedFrame( corrected.video() );
+    ASSERT_TRUE(countDifferentSamples(plain.renderFrame16(0), corrected.renderFrame16(0)) > 0);
 }
 
 TEST(ReceiptGradeEngine, CreativeAdjustmentsOffIgnoresSaturationLikeTheGui)
