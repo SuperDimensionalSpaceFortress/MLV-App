@@ -313,19 +313,62 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         b, row = self.one_row(r)
         self.assertEqual((row["status"], row["counted"], row["startHeatGate"], row["startHeatWaitSec"], b["thermalWaits"]), ("RAN", True, "ADMITTED", 0, 0), row)
 
-    def test_every_leg_r1_an_unreadable_temperature_stays_ungated_for_a_paced_or_cuda_leg_and_never_cool_for_an_unpaced_cpu_leg(self) -> None:
-        # item 10: "unknown heat runs". Only #936's class (unpaced CPU) treats unknown as never-cool; every other leg keeps running on an unreadable reading, so a venue whose heat feed is down
-        # does not wait out a cap and tag each paced or CUDA leg
-        for spec, backend, want in ((self.paced, "cpu", ("QUIET_PRELOAD_OK", True, 0)), (self.unpaced, "cuda", ("QUIET_PRELOAD_OK", True, 0)), (self.unpaced, "cpu", ("THERMAL_WARM_UNMET", False, None))):
-            with self.subTest(spec=spec.name, backend=backend):
+    # ---- BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2 (sol r1 B1; hub ruling on the r1 judgment call: REVERSED): while the gate is on, a leg whose start heat is UNREADABLE has not
+    # established cooling and is NEVER counted, for every backend and pacing class, whether the unreadable reading is the first probe or follows a warm reading that caused a wait.
+    # It waits like a warm leg and, at the cap, runs tagged CAP_HIT_UNKNOWN (class THERMAL_WARM_UNMET, uncounted), exactly as an unpaced CPU leg already did.
+    EVERY_CLASS = (("paced", "cpu"), ("paced", "cuda"), ("unpaced", "cpu"), ("unpaced", "cuda"))
+
+    def _assert_unknown_tagged(self, r: subprocess.CompletedProcess) -> tuple[dict, dict]:
+        b, row = self.one_row(r)
+        self.assertEqual((row["status"], row["class"], row["counted"]), ("RAN", "THERMAL_WARM_UNMET", False), row)
+        self.assertEqual((row["startHeatGate"], row["startHeatVerdict"]), ("CAP_HIT_UNKNOWN", "unknown"), row)
+        self.assertGreaterEqual(b["thermalWaits"], 1, "an unreadable reading is waited on (a re-probe may read), never admitted at once")
+        self.assertEqual(b["legsCounted"], 0, b)
+        self.assertIn("decision=CAP_HIT_UNKNOWN verdict=unknown", self.log())
+        return b, row
+
+    def test_every_leg_r2_b1_an_unreadable_first_reading_is_never_counted_on_any_leg(self) -> None:
+        for pacing, backend in self.EVERY_CLASS:
+            with self.subTest(pacing=pacing, backend=backend):
                 tvlb.VenueLeaseBatchRunnerTests.setUp(self)
-                r = self.run_batch([spec], "-Backend", backend, "-ThermalWaitCapSec", "3", FAKE_HEAT="NA")
-                b, row = self.one_row(r)
-                if want[2] is None:
-                    self.assertEqual((row["class"], row["counted"], row["startHeatGate"]), (want[0], want[1], "CAP_HIT_UNKNOWN"), row)
-                else:
-                    self.assertEqual((row["class"], row["counted"], b["thermalWaits"]), (want[0], want[1], want[2]), row)
-                    self.assertFalse([k for k in row if k.startswith("startHeat")], row)
+                spec = self.paced if pacing == "paced" else self.unpaced
+                self._assert_unknown_tagged(self.run_batch([spec], "-Backend", backend, "-ThermalWaitCapSec", "3", FAKE_HEAT="NA"))
+
+    def test_every_leg_r2_b1_a_warm_reading_then_an_unreadable_one_is_never_counted_on_any_leg(self) -> None:
+        # sol r1 B1's literal shape: probe 1 heat=clear mean=70 throttled=0 -> WAIT; probe 2 (and every later one) unreadable -> the leg was RAN counted QUIET_PRELOAD_OK. Now tagged.
+        for pacing, backend in self.EVERY_CLASS:
+            with self.subTest(pacing=pacing, backend=backend):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                spec = self.paced if pacing == "paced" else self.unpaced
+                b, row = self._assert_unknown_tagged(self.run_batch([spec], "-Backend", backend, "-ThermalWaitCapSec", "3", FAKE_HEAT="0,NA", FAKE_MEAN="70.0,NA"))
+                self.assertEqual(row["heatAtProbe"], "clear", "the first reading was readable (clear by the agent's rule, warm by the ceiling)")
+
+    def test_every_leg_r2_b1_an_unreadable_mean_alone_is_never_counted_on_any_leg(self) -> None:
+        # opus r1 H2: a sensor-error mean (-1.0) or a missing mean beside a readable throttled count is unknown to the ceiling; the agent's rule may read it clear, the gate never does
+        for mean in ("-1.0", "NA"):
+            for pacing, backend in self.EVERY_CLASS:
+                with self.subTest(mean=mean, pacing=pacing, backend=backend):
+                    tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                    spec = self.paced if pacing == "paced" else self.unpaced
+                    self._assert_unknown_tagged(self.run_batch([spec], "-Backend", backend, "-ThermalWaitCapSec", "3", FAKE_HEAT="0", FAKE_MEAN=mean))
+
+    def test_every_leg_r2_an_unreadable_then_cool_reading_is_admitted_after_the_wait_on_any_leg(self) -> None:
+        # the other side of B1: unknown is waited on, not refused, so a feed that comes back clear inside the cap admits the leg counted
+        for pacing, backend in self.EVERY_CLASS:
+            with self.subTest(pacing=pacing, backend=backend):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                spec = self.paced if pacing == "paced" else self.unpaced
+                b, row = self.one_row(self.run_batch([spec], "-Backend", backend, "-ThermalWaitCapSec", "120", FAKE_HEAT="NA,0", FAKE_MEAN="60.0"))
+                self.assertEqual((row["status"], row["class"], row["counted"], row["startHeatGate"], b["thermalWaits"]), ("RAN", "QUIET_PRELOAD_OK", True, "ADMITTED_AFTER_WAIT", 1), row)
+
+    def test_every_leg_r2_one_throttled_row_alone_holds_a_paced_or_cuda_leg(self) -> None:
+        # fable r1 H4: no runner test held a leg outside the unpaced-CPU class on a throttled row alone (mean 50 C, under the ceiling)
+        for pacing, backend in self.EVERY_CLASS:
+            with self.subTest(pacing=pacing, backend=backend):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                spec = self.paced if pacing == "paced" else self.unpaced
+                b, row = self.one_row(self.run_batch([spec], "-Backend", backend, "-ThermalWaitCapSec", "120", FAKE_HEAT="1,0", FAKE_MEAN="50.0"))
+                self.assertEqual((row["startHeatGate"], row["counted"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", True, 1), row)
 
     def test_every_leg_r1_the_cap_off_switch_turns_it_off_for_a_paced_leg_too(self) -> None:
         r = self.run_batch([self.paced], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="77.0")
@@ -353,10 +396,12 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertEqual((row["status"], row["heatAtProbe"], row["heatAtLaunch"], b["thermalWaits"]), ("RAN", "hot", "clear", 1), row)
         self.assertEqual((row["startHeatGate"], row["startHeatVerdict"]), ("ADMITTED_AFTER_WAIT", "clear"), row)
 
-    def test_a_paced_leg_with_unknown_heat_still_runs_ungated(self) -> None:
-        r = self.run_batch([self.paced], FAKE_HEAT="NA")
+    def test_a_paced_leg_with_unknown_heat_is_never_counted(self) -> None:
+        # r2 (hub ruling on sol r1 B1): this test pinned "a paced leg with unknown heat still runs ungated"; an unreadable start is now waited on and tagged at the cap on every leg
+        r = self.run_batch([self.paced], "-ThermalWaitCapSec", "3", FAKE_HEAT="NA")
         b, row = self.one_row(r)
-        self.assertEqual((row["status"], row["heatAtProbe"], row["thermalWaitSec"], b["thermalWaits"], row["counted"]), ("RAN", "unknown", 0, 0, True), row)
+        self.assertEqual((row["status"], row["heatAtProbe"], row["counted"], row["startHeatGate"]), ("RAN", "unknown", False, "CAP_HIT_UNKNOWN"), row)
+        self.assertGreaterEqual(b["thermalWaits"], 1, row)
 
     def test_cap_zero_turns_the_unpaced_gate_off_too(self) -> None:
         r = self.run_batch([self.unpaced], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="77.0")
@@ -379,12 +424,15 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.omit_backend = True
         try:
             # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1: a warm start is gated whatever backend the leg runs (the cuda-first spec used to be the one NOT gated), so all three wait
-            for spec, gated in ((self.cpu_only, True), (self.unpaced, True), (self.cuda_first, True)):
-                with self.subTest(spec=spec.name, gated=gated):
+            # r2 (fable r1 H2): the class no longer changes the gate (r2: unknown is never counted on any leg either), so what this pins is the class the START_HEAT_GATE line names:
+            # the backend the leg RUNS decides it (a cpu-only or cpu-first unpaced spec is unpaced-cpu, a cuda-first one is not)
+            for spec, cls_name in ((self.cpu_only, "unpaced-cpu"), (self.unpaced, "unpaced-cpu"), (self.cuda_first, "other")):
+                with self.subTest(spec=spec.name, cls=cls_name):
                     tvlb.VenueLeaseBatchRunnerTests.setUp(self)
                     r = self.run_batch([spec], "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="75.4,60.0")
                     b, row = self.one_row(r)
                     self.assertEqual((row["startHeatGate"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", 1), row)
+                    self.assertRegex(self.log(), rf"START_HEAT_GATE leg=\S+ batch=1 decision=ADMITTED_AFTER_WAIT .* uncounted=False legClass={cls_name}\r?\n")
         finally:
             self.omit_backend = False
 
@@ -423,6 +471,7 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         r = self.run_batch([self.unpaced], "-Backend", soft, "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="75.4,60.0")
         b, row = self.one_row(r)
         self.assertEqual((row["startHeatGate"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", 1), row)
+        self.assertRegex(self.log(), r"decision=ADMITTED_AFTER_WAIT .* uncounted=False legClass=unpaced-cpu\r?\n", "r2 (fable r1 H2): the soft-hyphen spelling is classed as the cpu leg it runs as")
         runner = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertIn("@('cuda', 'cpu') | Where-Object { $_ -eq $be }", runner, "one canonical-name resolution in the class test, the single place every leg's backend is classified")
 
