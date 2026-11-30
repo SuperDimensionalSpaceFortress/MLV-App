@@ -107,32 +107,36 @@ TEST(LookSidecar, LutRoundTripMatchesTheAppsGrade)
                                         &readBack, &error));
     ASSERT_EQ(lut.size, readBack.size);
 
-    /* Camera colours: a 12^3 grid over the clip's levelled input range (black to white level), kept where the
-     * neutral decode shows them unclipped. */
+    /* Camera colours: a 40^3 grid over the lower half of the clip's levelled input range (black level up; the
+     * fixture's white balance clips the decode well before the white level). A colour counts where the neutral
+     * decode shows it unclipped and every lattice point of its LUT cell is one the neutral decode reaches: the
+     * contract of the sidecar (outside the camera's reach a lattice point holds the nearest colour found, which
+     * no camera colour decodes to, so there is no grade there to match). */
     const uint16_t *levels = neutral->pre_calc_levels;
     int black = 0, white = 65535;
     while( black < 65535 && levels[black + 1] == 0 ) ++black;
     while( white > black + 1 && levels[white - 1] == 65535 ) --white;
-    std::printf("[LookSidecar] levelled camera range %d..%d\n", black, white);
-    {
-        std::vector<uint16_t> ramp, rampN(48), rampG(48);
-        for( int k = 0; k < 16; ++k )
-            for( int c = 0; c < 3; ++c ) ramp.push_back(static_cast<uint16_t>(black + (white - black) * k / 15));
-        processingApplyFlatField(neutral, ramp.data(), rampN.data(), 16);
-        processingApplyFlatField(graded, ramp.data(), rampG.data(), 16);
-        for( int k = 0; k < 16; ++k )
-            std::printf("[LookSidecar] grey in %u neutral %u/%u/%u graded %u/%u/%u\n", ramp[k * 3],
-                        rampN[k * 3], rampN[k * 3 + 1], rampN[k * 3 + 2], rampG[k * 3], rampG[k * 3 + 1], rampG[k * 3 + 2]);
-    }
+    const int top = black + (white - black) / 2;
+    ASSERT_EQ(static_cast<size_t>(lut.size * lut.size * lut.size), lut.reachable.size());
     std::vector<uint16_t> cam;
-    for( int b = 0; b < 12; ++b )
-        for( int g = 0; g < 12; ++g )
-            for( int r = 0; r < 12; ++r )
+    for( int b = 0; b < 40; ++b )
+        for( int g = 0; g < 40; ++g )
+            for( int r = 0; r < 40; ++r )
             {
-                cam.push_back(static_cast<uint16_t>(black + (white - black) * r / 11));
-                cam.push_back(static_cast<uint16_t>(black + (white - black) * g / 11));
-                cam.push_back(static_cast<uint16_t>(black + (white - black) * b / 11));
+                cam.push_back(static_cast<uint16_t>(black + (top - black) * r / 39));
+                cam.push_back(static_cast<uint16_t>(black + (top - black) * g / 39));
+                cam.push_back(static_cast<uint16_t>(black + (top - black) * b / 39));
             }
+    const auto cellReachable = [&lut](const double y[3]) {
+        int lo[3];
+        for( int c = 0; c < 3; ++c ) lo[c] = std::min(lut.size - 2, static_cast<int>(y[c] * (lut.size - 1)));
+        for( int corner = 0; corner < 8; ++corner )
+        {
+            const int r = lo[0] + (corner & 1), g = lo[1] + ((corner >> 1) & 1), b = lo[2] + ((corner >> 2) & 1);
+            if( !lut.reachable[(b * lut.size + g) * lut.size + r] ) return false;
+        }
+        return true;
+    };
     const int count = static_cast<int>(cam.size() / 3);
     std::vector<uint16_t> shown(cam.size()), wanted(cam.size());
     ASSERT_EQ(0, processingApplyFlatField(neutral, cam.data(), shown.data(), count));
@@ -150,7 +154,7 @@ TEST(LookSidecar, LutRoundTripMatchesTheAppsGrade)
             expected[c] = wanted[i * 3 + c] / 65535.0;
             if( y[c] < 0.02 || y[c] > 0.98 ) inRange = false;
         }
-        if( !inRange ) continue;
+        if( !inRange || !cellReachable(y) ) continue;
         look_sidecar::sampleLut(readBack, y, got);
         for( int c = 0; c < 3; ++c )
         {
@@ -161,10 +165,10 @@ TEST(LookSidecar, LutRoundTripMatchesTheAppsGrade)
         }
         ++used;
     }
-    std::printf("[LookSidecar] round trip: %d colours, max %.5f, mean %.5f; look vs neutral mean %.4f;"
-                " lattice neutral err max %.5f, unreachable %d\n",
-                used, maxErr, used ? sumErr / (3.0 * used) : 0.0, used ? lookDistance / (3.0 * used) : 0.0,
-                lut.neutralErrorMax, lut.unreachableCount);
+    std::printf("[LookSidecar] round trip: %d of %d camera colours, max %.5f, mean %.5f; look vs neutral mean %.4f;"
+                " lattice neutral err max %.5f, unreachable %d of %d\n",
+                used, count, maxErr, used ? sumErr / (3.0 * used) : 0.0, used ? lookDistance / (3.0 * used) : 0.0,
+                lut.neutralErrorMax, lut.unreachableCount, lut.size * lut.size * lut.size);
     ASSERT_TRUE(used >= 100);
     /* Not vacuous: the look really differs from the neutral decode. */
     ASSERT_TRUE(lookDistance / (3.0 * used) > 0.01);

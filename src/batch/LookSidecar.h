@@ -33,6 +33,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <cstdint>
 #include <vector>
 
 class ReceiptSettings;
@@ -51,6 +52,9 @@ struct LookLut
     double neutralErrorMax = 0.0;
     double neutralErrorMean = 0.0;
     int unreachableCount = 0;
+    /* Per lattice point (same order as rgb / 3): the neutral decode shows that colour for some camera colour.
+     * An unreachable point holds the graded render of the closest camera colour the search found. */
+    std::vector<uint8_t> reachable;
 };
 
 /* The decode the LUT input assumes: default controls, the graded receipt's white balance and camera matrix,

@@ -325,6 +325,7 @@ bool buildLookLut( processingObject_t *graded, processingObject_t *neutral, int 
     double sum = 0.0, maxErr = 0.0;
     int count = 0;
     lut->unreachableCount = 0;
+    lut->reachable.assign( n, 0 );
     for( int i = 0; i < n; ++i )
     {
         if( bestErr[i] > reachable )
@@ -332,6 +333,7 @@ bool buildLookLut( processingObject_t *graded, processingObject_t *neutral, int 
             lut->unreachableCount++;
             continue;
         }
+        lut->reachable[i] = 1;
         sum += bestErr[i];
         maxErr = std::max( maxErr, bestErr[i] );
         count++;

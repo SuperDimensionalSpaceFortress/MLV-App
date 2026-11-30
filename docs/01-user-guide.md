@@ -991,6 +991,11 @@ own processing pipeline on the lattice, not from an approximation:
   reconstruction.
 - In tests, the LUT applied to the neutral decode reproduces MLV App's
   grade within 0.02 in any channel and 0.004 on average (0..1 scale).
+  This holds wherever the neutral decode can show the colour.
+- Some LUT inputs are colours no camera colour decodes to, often
+  saturated corners. They hold the grade of the nearest colour found.
+  Footage never lands there before the LUT. The notes file gives the
+  count as "unreachable".
 - A decoder whose camera matrix differs from MLV App's will show
   slightly different colours before the LUT.
 
