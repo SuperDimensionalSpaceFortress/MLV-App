@@ -294,5 +294,175 @@ class PinnedCaptureAdversaryR1Tests(_PinnedCaptureCase):
         })
 
 
+FINISH_TELEMETRY_OPEN = r"void\s+MainWindow::finishPlaybackSmokeTelemetry\(\s*const\s+char\s*\*reason\s*\)\s*\{"
+LAST_PRESENTED_TIME = r"m_playbackSmokeLastPresentedTime\s*=\s*now\s*;"
+PACED_SESSION_ARM = r"m_pacedMeasuredHoldSession\s*=\s*\(\s*options\.exerciseClipLifecycleStress[^;]*;"
+TARGET_READ_IN_MESSAGE = r"<<\s*m_playbackSmokeTargetPresentedFrames(\s*<<\s*\" observed=)"
+
+
+class _AdversaryR3Case(_PinnedCaptureCase):
+    """Fable r1 review of 3a72f987 (B1-B3): the literal inputs the reviewer traced to []. The class, not the instance: the control context
+    of a pinned statement or write is read by a parenthesis-aware walk (a head's own `;` is not a boundary), a reference to a pinned member
+    is any binding that is not a by-value read, and the operands of the present-path statements are ledgered too. Split by finding so the
+    CI shard weights balance."""
+
+    def _after(self, pattern: str, addition: str, path: str = MW) -> dict[str, str]:
+        return self._sub(pattern, lambda m: m.group(0) + "\n    " + addition, path)
+
+    def _swap_message_read(self, mutated: dict[str, str], name: str) -> dict[str, str]:
+        text, count = re.subn(TARGET_READ_IN_MESSAGE, lambda m: f"<< {name}" + m.group(1), mutated[MW], count=1)
+        self.assertEqual(count, 1, "the exit-11 message read anchor is missing")
+        mutated[MW] = text
+        return mutated
+
+
+class PinnedCaptureAdversaryR3B1Tests(_AdversaryR3Case):
+    # -- B1: a dead guard whose head holds a `;` (or no head at all) ----------------------------------------------
+
+    def test_b1_a_dead_guard_with_a_semicolon_in_its_head_is_caught(self) -> None:
+        self._assert_all_caught({
+            "for( ; false; ) over the target assignment": self._sub(TARGET_ASSIGN, lambda m: "for( ; false; ) " + m.group(0)),
+            "if( int dead = 0; false ) over the target assignment": self._sub(
+                TARGET_ASSIGN, lambda m: "if( int dead = 0; false ) " + m.group(0)),
+            "for( ; false; ) over the ledger reset": self._sub(RESET_WINDOW, lambda m: "for( ; false; ) " + m.group(0)),
+            "for( ; false; ) over the raw count reset": self._sub(
+                r"m_playbackSmokePresentedFrames\s*=\s*0\s*;", lambda m: "for( ; false; ) " + m.group(0)),
+            "for( ; false; ) over the arm": self._sub(
+                r"m_playbackSmokePinnedWindow\.arm\(", lambda m: "for( ; false; ) " + m.group(0)),
+            "while( false ) over the exit-11 comparison's block": self._sub(
+                r"const\s+int64_t\s+pinnedObservedFrames", lambda m: "while( false ) " + m.group(0)),
+        })
+
+    def test_b1_an_uncalled_lambda_a_preprocessor_branch_or_a_jump_over_a_pinned_statement_is_caught(self) -> None:
+        self._assert_all_caught({
+            "an uncalled lambda holds the target assignment": self._sub(
+                TARGET_ASSIGN, lambda m: "[&](){ " + m.group(0) + " };"),
+            "a lambda over the ledger reset": self._sub(RESET_WINDOW, lambda m: "auto never = [&](){ " + m.group(0) + " };"),
+            "#if 0 around the target assignment": self._sub(TARGET_ASSIGN, lambda m: "\n#if 0\n" + m.group(0) + "\n#endif\n"),
+            "#if 0 ... #else around the ledger reset": self._sub(
+                RESET_WINDOW, lambda m: "\n#if 0\n" + m.group(0) + "\n#else\n#endif\n"),
+            "goto over the target assignment": self._sub(TARGET_ASSIGN, lambda m: "goto skipTarget; " + m.group(0) + " skipTarget: ;"),
+            "an unconditional return before the target assignment": self._sub(TARGET_ASSIGN, lambda m: "return 0; " + m.group(0)),
+            "an unconditional bare block with a return before the ledger reset": self._sub(
+                RESET_WINDOW, lambda m: "{ return; } " + m.group(0)),
+            "switch(0) over the target assignment": self._sub(TARGET_ASSIGN, lambda m: "switch( 0 ) { case 1: " + m.group(0) + " }"),
+            "a short-circuit before the raw count reset": self._sub(
+                r"m_playbackSmokePresentedFrames\s*=\s*0\s*;", lambda m: "false && ( 0 ); true ? (void)0 : (void)0; if( false ) ; else " + m.group(0)),
+        })
+
+
+
+class PinnedCaptureAdversaryR3GeneratedTests(_AdversaryR3Case):
+    def test_b1_generated_dead_guards_over_every_pinned_write_are_caught(self) -> None:
+        """Property: every head x every pinned write that kills it. The oracle is the grammar: a head that is not in the reviewed depth
+        tables makes the write conditional, so the scan must go red, whatever the head's spelling."""
+        heads = ("if( false ) ", "if( 0 ) ", "if( int a = 0; a ) ", "for( ; 0; ) ", "for( int i = 0; i < 0; ++i ) ", "while( 0 ) ",
+                 "else ", "do ", "switch( 0 ) ")
+        targets = {
+            "the target assignment": TARGET_ASSIGN,
+            "the window reset": RESET_WINDOW,
+            "the last-presented reset": RESET_LAST,
+        }
+        mutations: dict[str, dict[str, str]] = {}
+        for head in heads:
+            for name, pattern in targets.items():
+                suffix = " while( false );" if head == "do " else ""
+                mutations[f"{head.strip()} over {name}"] = self._sub(pattern, lambda m, head=head, suffix=suffix: head + m.group(0) + suffix)
+        self._assert_all_caught(mutations)
+
+
+
+class PinnedCaptureAdversaryR3B2Tests(_AdversaryR3Case):
+    # -- B2: a write through a reference the ledger did not recognise -----------------------------------------------
+
+    def test_b2_a_write_through_a_reference_or_alias_of_the_target_is_caught(self) -> None:
+        alias_brace = self._after(TARGET_ASSIGN, "int &captureTargetAlias{ m_playbackSmokeTargetPresentedFrames }; captureTargetAlias = 0;")
+        alias_rvalue = self._after(TARGET_ASSIGN, "auto &&captureTargetAlias = m_playbackSmokeTargetPresentedFrames; captureTargetAlias = 0;")
+        alias_paren = self._after(TARGET_ASSIGN, "int &captureTargetAlias( m_playbackSmokeTargetPresentedFrames ); captureTargetAlias = 0;")
+        self._assert_all_caught({
+            "int &alias{ target }; alias = 0; with the read swapped": self._swap_message_read(alias_brace, "captureTargetAlias"),
+            "auto &&alias = target; alias = 0; with the read swapped": self._swap_message_read(alias_rvalue, "captureTargetAlias"),
+            "int &alias( target ); alias = 0; with the read swapped": self._swap_message_read(alias_paren, "captureTargetAlias"),
+            "a lambda taking the target by reference, at the top of the telemetry (reads are free there)": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    []( int &v ){ v = 0; }( m_playbackSmokeTargetPresentedFrames );"),
+            "std::addressof( target ) written through, in the telemetry": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    *std::addressof( m_playbackSmokeTargetPresentedFrames ) = 0;"),
+            "static_cast<int &>( target ) = 0, in the telemetry": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    static_cast<int &>( m_playbackSmokeTargetPresentedFrames ) = 0;"),
+            "const_cast<int &>( target ) = 0, in the telemetry": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    const_cast<int &>( m_playbackSmokeTargetPresentedFrames ) = 0;"),
+            "std::tie( target ) = ..., in the telemetry": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    std::tie( m_playbackSmokeTargetPresentedFrames ) = std::make_tuple( 0 );"),
+            "an unreviewed helper taking the target by reference, in the telemetry": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    resetCounter( m_playbackSmokeTargetPresentedFrames );"),
+        })
+
+    def test_b2_a_line_spliced_spelling_of_a_pinned_member_is_caught(self) -> None:
+        self._assert_all_caught({
+            "a backslash-newline splits the member name": self._after(
+                TARGET_ASSIGN, "m_playbackSmokeTargetPresent\\\nedFrames = 0;"),
+            "a backslash-newline with trailing blanks": self._after(
+                TARGET_ASSIGN, "m_playbackSmokeTargetPresent\\  \nedFrames = 0;"),
+            "a trigraph splice": self._after(TARGET_ASSIGN, "m_playbackSmokeTargetPresent??/\nedFrames = 0;"),
+            "a spliced comment swallows the next pinned line": self._sub(
+                RESET_LAST, lambda m: "// reset the last frame \\\n    " + m.group(0)),
+        })
+
+    def test_b2_the_older_ledgers_refuse_the_same_reference_spellings(self) -> None:
+        """Sibling sweep: _ESCAPE_BEFORE served the source-frame counter, the requirement, the budget and the verdict latch with a
+        12-24 character window and one `&name =` spelling."""
+        self._assert_all_caught({
+            "the counter bound by a brace-initialised reference": self._after(TARGET_ASSIGN, "auto &srcAlias{ m_sourceAdvance };"),
+            "the counter bound by an rvalue reference": self._after(TARGET_ASSIGN, "auto &&srcAlias = m_sourceAdvance;"),
+            "the requirement bound by a brace-initialised reference": self._after(
+                TARGET_ASSIGN, "int64_t &requiredAlias{ m_playRequiredSourceFrames }; requiredAlias = 0;"),
+            "the budget bound by a parenthesised reference": self._after(
+                TARGET_ASSIGN, "double &budgetAlias( m_playRequestedSeconds ); budgetAlias = 3600.0;"),
+            "the pace written through a reference cast": self._after(
+                TARGET_ASSIGN, "static_cast<double &>( m_playPaceFps ) = 1.0;"),
+        })
+
+
+
+class PinnedCaptureAdversaryR3B3Tests(_AdversaryR3Case):
+    # -- B3: the operands of the present-path statements ---------------------------------------------------------------
+
+    def test_b3_a_rewrite_of_the_presented_frame_operand_is_caught(self) -> None:
+        self._assert_all_caught({
+            "displayFrame is the next unseen window frame": self._sub(
+                LAST_PRESENTED_TIME, lambda m: "displayFrame = static_cast<uint64_t>( m_sourceAdvance.startFrame + 1 + "
+                                                "m_playbackSmokePresentedFrames );\n    " + m.group(0)),
+            "displayFrame is the counter's start frame": self._sub(
+                LAST_PRESENTED_TIME, lambda m: "displayFrame = m_sourceAdvance.startFrame;\n    " + m.group(0)),
+            "displayFrame is zero": self._sub(LAST_PRESENTED_TIME, lambda m: "displayFrame = 0;\n    " + m.group(0)),
+            "displayFrame is advanced": self._sub(LAST_PRESENTED_TIME, lambda m: "++displayFrame;\n    " + m.group(0)),
+            "displayFrame is shadowed by a local": self._sub(
+                LAST_PRESENTED_TIME, lambda m: "uint64_t displayFrame = m_sourceAdvance.startFrame + 1;\n    " + m.group(0)),
+            "displayFrame is truncated by its parameter type": self._sub(
+                r"uint64_t\s+displayFrame,\s*const\s+RenderFrameThread::ReadyFrame\s*&readyFrame,\s*const\s+PresentationRequestContext\s*&requestContext\s*\)\s*\{",
+                lambda m: m.group(0).replace("uint64_t displayFrame", "uint8_t displayFrame")),
+        })
+
+    def test_b3_a_rewrite_of_the_session_id_is_caught(self) -> None:
+        self._assert_all_caught({
+            "the session id zeroed after the paced hold is armed": self._after(PACED_SESSION_ARM, "m_playbackSmokeSessionId = 0;"),
+            "the session id advanced a third time": self._after(PACED_SESSION_ARM, "++m_playbackSmokeSessionId;"),
+            "the session id bound by reference": self._after(PACED_SESSION_ARM, "uint64_t &sessionAlias{ m_playbackSmokeSessionId };"),
+            "the session id declared narrower": self._sub(
+                r"uint64_t\s+m_playbackSmokeSessionId\s*=\s*0\s*;", "uint8_t m_playbackSmokeSessionId = 0;", MWH),
+        })
+
+
+class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
+    """Fable H4: a #define of an unrelated generic word that only the pinned-capture statements happen to contain fails with a message that
+    names the pinned capture, not the source-frame counter."""
+
+    def test_h4_the_define_message_names_the_pinned_capture_for_a_pinned_capture_token(self) -> None:
+        problems = scan_app_play_sources(self._prepend("#define frames 0"))
+        self.assertTrue(problems)
+        self.assertTrue(any("#define of frames" in problem and "pinned" in problem and "source-frame counter's pinned reads" not in problem
+                            for problem in problems), problems)
+
+
 if __name__ == "__main__":
     unittest.main()
