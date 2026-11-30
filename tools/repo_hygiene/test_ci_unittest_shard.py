@@ -769,7 +769,9 @@ class HeavySetTests(unittest.TestCase):
         # One step runs the tool, on the matrix's own part, unconditionally.
         self.assertEqual(plain.count("ci_unittest_shard"), 1)
         self.assertIn(f"        run: {HEAVY_RUN}\n", job)
-        self.assertNotRegex(plain, r"(?m)^\s+if:")
+        # Its only condition is the dispatch-order gate (CI-TESTS-WALL-TIME-1); no step is conditional.
+        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", plain),
+                         ["    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"])
         self.assertNotRegex(plain, r"--heavy-part\s+(?!\$\{\{ matrix\.part \}\})")
         self.assertIn("    runs-on: windows-latest\n", job)
 

@@ -79,8 +79,11 @@ jobs:
     # Batch Compile need this job instead, which starts when the route finishes (the moment the oracle
     # and GUI jobs are queued) and takes a few seconds, so those jobs are queued after them. It runs
     # whatever the route's result is (`if: always()`): the hygiene jobs never depended on the route.
-    # If this job does not succeed, they are skipped and their required aggregates fail, which is
-    # closed.
+    # A job's default success() condition looks at its whole upstream chain, so a failed or cancelled
+    # route would skip every job behind this one even when this one succeeds. Each of them therefore
+    # runs on `!cancelled() && needs.windows-dispatch-order.result == 'success'`, which depends on
+    # this job alone and still stops on a cancelled run (test_repo_hygiene pins it). If this job does
+    # not succeed, they are skipped and their required aggregates fail, which is closed.
     name: Windows Dispatch Order
     needs: protected-check-route
     if: ${{ always() }}
@@ -184,6 +187,7 @@ jobs:
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # One Windows runner took 39-61 min for the whole suite (73.5 min on PR #225, cap 75).
     # Shards 1-7 each run a seventh of the unittest classes, weighted by measured seconds
@@ -289,6 +293,7 @@ jobs:
     name: Repo Hygiene Python windows lane containment
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 15-20 min measured; 45 leaves more than 2x for runner variance.
     timeout-minutes: 45
@@ -325,6 +330,7 @@ jobs:
     name: Repo Hygiene Python windows coordination heavy
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 16-20 min expected (14.4 min of tests plus setup); 45 leaves more than 2x for runner
     # variance, the same margin as the lane containment job.
@@ -368,6 +374,7 @@ jobs:
     name: Repo Hygiene Python windows slot heavy
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 20 min expected (18 min of tests plus setup); 45 leaves more than 2x for runner variance, the
     # same cap as the other split-out coordination jobs.
@@ -411,6 +418,7 @@ jobs:
     name: Repo Hygiene Python windows guardrails heavy
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 24-27 min expected (21-23 min of tests plus setup); 45 leaves more than 1.6x for runner
     # variance, the same cap as the other two split-out coordination jobs.
@@ -465,6 +473,7 @@ jobs:
     name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/23
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # The shard job's cap and budget: each part is expected at about 16-18 min including setup.
     timeout-minutes: 50
@@ -1252,6 +1261,7 @@ jobs:
     name: Batch Compile
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 30
 

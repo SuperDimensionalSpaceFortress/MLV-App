@@ -196,6 +196,19 @@ def merge_group_trigger_problem(trigger_section: str) -> str | None:
 
 
 # CI-TESTS-WALL-TIME-1: shard 8's guardrails step gave these to repo-hygiene-python-windows-slot-heavy.
+# CI-TESTS-WALL-TIME-1 (adversary r3 A1): the jobs queued behind windows-dispatch-order. A default success()
+# condition would look at the whole upstream chain, so a failed route would skip them all; this one looks at
+# the dispatch job alone and still stops on a cancelled run.
+DISPATCH_ORDER_IF = "    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"
+DISPATCH_ORDER_JOBS = [
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+    "batch-compile",
+]
 SLOT_HEAVY_PATHS = [
     "tests\\coordination\\test_heavy_slot_ab.py",
     "tests\\coordination\\test_heavy_slot_order_proof.py",
@@ -1440,8 +1453,8 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(containment_job, "      - name: Run lane containment tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        # A condition would let the job skip, and the aggregate would then be the only guard.
-        self.assertNotRegex(strip_comments(containment_job), r"(?m)^    if:")
+        # Any other condition would let the job skip, and the aggregate would then be the only guard.
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(containment_job)), [DISPATCH_ORDER_IF])
 
     def test_heavy_coordination_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -1489,8 +1502,25 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(heavy_job, "      - name: Run heavy coordination tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        # A condition would let the job skip, and the aggregate would then be the only guard.
-        self.assertNotRegex(strip_comments(heavy_job), r"(?m)^    if:")
+        # Any other condition would let the job skip, and the aggregate would then be the only guard.
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(heavy_job)), [DISPATCH_ORDER_IF])
+
+    def test_jobs_behind_the_dispatch_gate_depend_on_it_alone(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        jobs_text = workflow[workflow.index("\njobs:") :]
+        gated = []
+        for job_id in re.findall(r"(?m)^  ([a-z0-9-]+):$", jobs_text):
+            header = self._workflow_job(workflow, job_id).split("\n    steps:", 1)[0]
+            header = re.sub(r"(?m)^\s*#.*$", "", header)
+            if re.search(r"(?m)^    needs:.*\bwindows-dispatch-order\b", header):
+                gated.append(job_id)
+                with self.subTest(job=job_id):
+                    self.assertRegex(header, r"(?m)^    needs: windows-dispatch-order$")
+                    self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_IF])
+        self.assertEqual(sorted(gated), sorted(DISPATCH_ORDER_JOBS))
+        gate = self._workflow_job(workflow, "windows-dispatch-order")
+        self.assertIn("    needs: protected-check-route\n    if: ${{ always() }}\n", gate)
+        self.assertNotIn("\n      - uses:", gate, "the gate checks out and installs nothing, so it cannot fail on its own")
 
     def test_heavy_slot_files_run_in_exactly_one_windows_job(self) -> None:
         # CI-TESTS-WALL-TIME-1: the three slowest files of shard 8's guardrails step.
@@ -1534,7 +1564,7 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(slot_job, "      - name: Run heavy slot and dirty-save tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        self.assertNotRegex(strip_comments(slot_job), r"(?m)^    if:")
+        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", strip_comments(slot_job)), [DISPATCH_ORDER_IF])
 
     def test_heavy_guardrail_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -1588,8 +1618,8 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(guardrails_job, "      - name: Run heavy guardrail tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        # A condition would let the job skip, and the aggregate would then be the only guard.
-        self.assertNotRegex(strip_comments(guardrails_job), r"(?m)^    if:")
+        # Any other condition would let the job skip, and the aggregate would then be the only guard.
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(guardrails_job)), [DISPATCH_ORDER_IF])
 
     def test_shard_8_guardrails_step_keeps_its_remaining_paths(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
