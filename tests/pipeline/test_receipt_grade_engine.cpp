@@ -1054,6 +1054,9 @@ TEST(ReceiptGradeEngine, ALutWithoutAUsableTableIsRefused)
         const std::string at = "body " + std::to_string(index - 1) + ": ";
         if( !hasToken(r, QStringLiteral("lut-unloadable:") + path) ) wrong += at + "not refused ";
         if( f.processing()->lut->dimension >= 2 ) wrong += at + "earlier table kept ";
+        /* r3 (sol H1, cube_lut.c:147-149, 215-223, 242-247): "LUT_3D_SIZE 0" allocates malloc(0); the refusal frees it
+         * too, so no table block outlives an unusable load (unload_lut used to return early at dimension 0) */
+        if( f.processing()->lut->cube ) wrong += at + "table block kept ";
     }
     ASSERT_EQ(std::string(), wrong);
 
@@ -1167,4 +1170,85 @@ TEST(ReceiptGradeEngine, AnEmptyCurveChannelResetsTheEarlierCurve)
     f.receipt().setGradationCurve(QStringLiteral("0.5;0.5;?0.5;0.5;?0.5;0.5;?0.5;0.5;?"));
     ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
     ASSERT_EQ(60000, (int)f.processing()->gcurve_y[60000]);
+}
+
+namespace {
+/* An independent statement of when raw_processing.c's compile_ternary returns its error sentinel (char*)1, which
+ * processingSetTransferFunction hands to te_compile as a string: the '?', ':' and comparison counts differ, or the
+ * one ternary has no digit between its LAST comparison operator and the next '?' (or the end). */
+bool nativeTernarySentinel(const std::string &e)
+{
+    size_t q = 0, c = 0, cmp = 0;
+    for( char ch : e ) { if( ch == '?' ) ++q; else if( ch == ':' ) ++c; else if( ch == '<' || ch == '>' ) ++cmp; }
+    if( q != c || cmp != c ) return true;
+    if( q != 1 ) return false;
+    const size_t last = e.find_last_of("<>");
+    size_t stop = e.find('?', last);
+    if( stop == std::string::npos ) stop = e.size();
+    for( size_t i = last; i < stop; ++i ) if( e[i] >= '0' && e[i] <= '9' ) return false;
+    return true;
+}
+} // namespace
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, sol r1 B2 (ReceiptGradeApplier.cpp:322-325, sibling :332; native raw_processing.c
+ * :6493 :6517 :6587-6590): a receipt transfer function the native ternary rewrite cannot take ("x > 0.5", "x ? 1 : 0")
+ * used to reach te_compile as the pointer (char*)1 and crash the grade. It is the typed refusal
+ * transfer-function-invalid:<text> before any native string parsing, and the engine never takes it. */
+TEST(ReceiptGradeEngine, AMalformedTransferFunctionIsRefusedBeforeTheNativeParser)
+{
+    for( const QString &expression : { QStringLiteral("x > 0.5"), QStringLiteral("x ? 1 : 0") } )
+    {
+        MlvPipelineFixture f;
+        ASSERT_TRUE(openGraded(&f));
+        f.receipt().setTransferFunction(expression);
+        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        ASSERT_TRUE(hasToken(r, QStringLiteral("transfer-function-invalid:") + expression));
+        ASSERT_TRUE(QString::fromLatin1(processingGetTransferFunction(f.processing())) != expression);
+    }
+}
+
+/* r3 sol B2, the class: a differential over every expression of 1..3 pieces built from the characters the native
+ * rewrite counts, plus literal ternaries. The oracle (nativeTernarySentinel, written independently of the product
+ * check) says which ones would reach te_compile as the sentinel: each of those is refused. Every expression that is
+ * not refused really goes through the native parser here (a sentinel that slipped through would crash this test),
+ * and an expression is applied exactly when it is not refused. */
+TEST(ReceiptGradeEngine, EveryTransferFunctionTheNativeParserCannotTakeIsRefused)
+{
+    const QStringList pieces = { QStringLiteral("x"), QStringLiteral("?"), QStringLiteral(":"), QStringLiteral("<"),
+                                 QStringLiteral(">"), QStringLiteral("1"), QStringLiteral(" "), QStringLiteral("0.5") };
+    QStringList expressions;
+    QStringList level = { QString() };
+    for( int n = 1; n <= 3; ++n )
+    {
+        QStringList next;
+        for( const QString &prefix : level ) for( const QString &p : pieces ) next << prefix + p;
+        expressions << next;
+        level = next;
+    }
+    expressions << QStringLiteral("x < 0.5 ? 1 : 0") << QStringLiteral("x > 0.5 ? x : 1") << QStringLiteral("x < y ? 1 : 0")
+                << QStringLiteral("x > 0.5 ? 1 : 0 : 1") << QStringLiteral("x<1?(x?1:0):0") << QStringLiteral("x<1?1:0 + x>2?1:0")
+                << QStringLiteral("pow(x, 1/2.2)")
+                /* sibling: a split value printed with %lf past compile_ternary's 100 + strlen buffer is refused too */
+                << QStringLiteral("x < 1e300 ? 1 : 0");
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    std::string wrong;
+    int sentinels = 0, applied = 0;
+    for( const QString &expression : expressions )
+    {
+        if( expression.trimmed().isEmpty() ) continue;
+        f.receipt().setTransferFunction(expression);
+        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        const bool refused = hasToken(r, QStringLiteral("transfer-function-invalid:") + expression);
+        const bool taken = QString::fromLatin1(processingGetTransferFunction(f.processing())) == expression;
+        const bool sentinel = nativeTernarySentinel(expression.toStdString());
+        if( sentinel ) ++sentinels;
+        if( taken ) ++applied;
+        if( ( sentinel && !refused ) || refused == taken )
+            if( wrong.size() < 400 ) wrong += "[" + expression.toStdString() + "] sentinel=" + std::to_string(sentinel)
+                                             + " refused=" + std::to_string(refused) + " taken=" + std::to_string(taken) + "; ";
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_TRUE(sentinels > 100);
+    ASSERT_TRUE(applied > 10);
 }

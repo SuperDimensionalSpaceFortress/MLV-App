@@ -766,6 +766,177 @@ TEST(BatchProgressJson, OverlappingKnownStringsNeverForgeAnEvent)
     BatchProgressJson::resetForTests();
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, sol r1 B1 (BatchProgressJson.cpp:450-472; siblings: every event translateText and
+ * emitText give): a known string can also match GENUINE runner text across the newline between two records. The json's
+ * input, with the clip and the START paths set: a WARNING record and a COMPLETE record, where the output path is
+ * exactly the WARNING's end, that newline and the COMPLETE record. The two readings are byte-identical (a warning that
+ * names that output path, or a warning and a completion), so the text is the typed refusal framing-ambiguous carrying
+ * both records whole, never one warning event that swallowed the completion. */
+TEST(BatchProgressJson, AKnownStringAcrossTwoGenuineRecordsIsRefusedNotSwallowed)
+{
+    const QString complete = QStringLiteral("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=1");
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    BatchProgressJson::setStartPaths(QStringLiteral("/c/A"), QStringLiteral("/tmp/x\n") + complete, QString());
+    const QString warning = QStringLiteral("[BATCH] WARNING cannot create /tmp/x");
+    const QList<QJsonObject> events = BatchProgressJson::translateText(warning + QStringLiteral("\n") + complete
+                                                                       + QStringLiteral("\n"));
+    ASSERT_EQ(1, (int)events.size());
+    ASSERT_EQ(std::string("framing-ambiguous"), s(events.at(0).value("event").toString()));
+    ASSERT_EQ(s(warning + QStringLiteral("\n") + complete), s(events.at(0).value("text").toString()));
+    BatchProgressJson::resetForTests();
+}
+
+/* r3 sol B1, the class, against an exact oracle: the runner's GENUINE records are generated first (START, WARNING, FILE,
+ * DONE, COMPLETE and FAIL records as BatchRunner prints them), each pair joined by the runner's newline, with every
+ * known string of 1..3 pieces (a path, a break, the line prefix, whole records, a plain word) set as the output path
+ * or as the clip. Walking the events against the records: each event is either translate() of exactly the next
+ * record, or framing-ambiguous whose text is exactly the next record(s) joined by their newlines. So no record is
+ * ever swallowed into another event and none is forged; a known string without a line break is never ambiguous. */
+TEST(BatchProgressJson, GenuineRecordsAreNeverSwallowedOrForgedByAKnownString)
+{
+    const QString complete = QStringLiteral("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=1");
+    const QStringList pieces = { QStringLiteral("/tmp/x"), QStringLiteral("\n"), QStringLiteral("[BATCH] "),
+                                 QStringLiteral("COMPLETE files=1 succeeded=1 failed=0 total_elapsed=1"),
+                                 QStringLiteral("DONE A exported=1 skipped=0 elapsed=1"), QStringLiteral("x") };
+    std::string wrong;
+    int checked = 0, ambiguous = 0;
+    for( const QString &known : piecesUpTo(pieces, 3) )
+        for( int slot = 0; slot < 2; ++slot )
+        {
+            const QString out = slot == 0 ? known : QStringLiteral("/o");
+            const QString clip = slot == 1 ? known : QStringLiteral("A");
+            const QStringList templates = {
+                QStringLiteral("[BATCH] START input=/c/A output=") + out + QStringLiteral(" export-format=cdng"),
+                QStringLiteral("[BATCH] WARNING cannot create ") + out,
+                QStringLiteral("[BATCH] FILE ") + clip + QStringLiteral(" frames=2"),
+                QStringLiteral("[BATCH] DONE ") + clip + QStringLiteral(" exported=2 skipped=0 elapsed=1"),
+                complete,
+                QStringLiteral("[BATCH] FAIL ") + clip + QStringLiteral(" error=cannot write ") + out
+                    + QStringLiteral(" exported=1 skipped=0 elapsed=1") };
+            for( int a = 0; a < templates.size(); ++a )
+                for( int b = 0; b < templates.size(); ++b )
+                {
+                    const QStringList records = { templates.at(a), templates.at(b) };
+                    BatchProgressJson::resetForTests();
+                    BatchProgressJson::setCurrentClip(clip);
+                    BatchProgressJson::setStartPaths(QStringLiteral("/c/A"), out, QString());
+                    const QList<QJsonObject> events = BatchProgressJson::translateText(
+                        records.at(0) + QStringLiteral("\n") + records.at(1) + QStringLiteral("\n"));
+                    int j = 0;
+                    bool ok = true;
+                    for( const QJsonObject &e : events )
+                    {
+                        if( j >= records.size() ) { ok = false; break; }
+                        if( e.value("event").toString() == QStringLiteral("framing-ambiguous") )
+                        {
+                            ++ambiguous;
+                            if( !known.contains(QLatin1Char('\n')) ) { ok = false; break; }
+                            const QString text = e.value("text").toString();
+                            QString joined = records.at(j);
+                            int k = j;
+                            while( joined != text && k + 1 < records.size() ) joined += QStringLiteral("\n") + records.at(++k);
+                            if( joined != text ) { ok = false; break; }
+                            j = k + 1;
+                        }
+                        else
+                        {
+                            if( e != BatchProgressJson::translate(records.at(j)) ) { ok = false; break; }
+                            ++j;
+                        }
+                    }
+                    if( j != records.size() ) ok = false;
+                    if( !ok && wrong.size() < 600 )
+                    {
+                        std::string k = s(known);
+                        for( char &c : k ) if( c == '\n' ) c = '|';
+                        wrong += "[" + k + "] slot=" + std::to_string(slot) + " pair=" + std::to_string(a) + ","
+                               + std::to_string(b) + " events=" + std::to_string(events.size()) + "; ";
+                    }
+                    ++checked;
+                }
+        }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ((6 + 36 + 216) * 2 * 36, checked);
+    ASSERT_TRUE(ambiguous > 0);
+    BatchProgressJson::resetForTests();
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, adversary pass r2b 2e5d9255 A1 (BatchProgressJson.cpp:357; siblings :289-293
+ * :321-325 :327-345 :365-369 :411-421, and FRAME): with no current clip set, the clip used to end at the first
+ * " key=", so "DONE A frames=0 exported=1 ..." named the clip "A" and read the clip's own " frames=0" as a field. The
+ * runner prints each of these records with a fixed tail (BatchRunner.cpp, CdngSequenceExport.cpp), so the clip is
+ * everything before that tail, whole. The json's input first, then a property over clip names of 1..3 pieces that look
+ * like keys, counts and states: the fixed-tail records (FILE, DONE, FRAME, RENDER_PROGRESS, RENDER_CANCELLED,
+ * RENDER_VERIFIED, RESUME) name the clip exactly; a record whose clip is followed by free text (FAIL error=,
+ * RENDER_START codec=...out=, RENDER_AUDIO_DROPPED reason=) names it exactly or, when its separator occurs more than
+ * once, carries the typed clipAmbiguous=true; never a wrong clip without that mark. */
+TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
+{
+    BatchProgressJson::resetForTests();
+    QJsonObject o = BatchProgressJson::translate(QStringLiteral("[BATCH] DONE A frames=0 exported=1 skipped=0 elapsed=1"));
+    ASSERT_EQ(std::string("done"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("A frames=0"), s(o.value("clip").toString()));
+    ASSERT_EQ(1, o.value("exported").toInt());
+    ASSERT_TRUE(!o.contains("frames"));
+
+    const QStringList pieces = { QStringLiteral("A"), QStringLiteral(" "), QStringLiteral(" frames=0"),
+                                 QStringLiteral(" exported=1"), QStringLiteral(" elapsed=1"), QStringLiteral(" advancing"),
+                                 QStringLiteral(" error=x"), QStringLiteral(" reason=y"), QStringLiteral(" codec=h"),
+                                 QStringLiteral(" 1/2") };
+    std::string wrong;
+    int checked = 0;
+    for( const QString &name : piecesUpTo(pieces, 3) )
+    {
+        BatchProgressJson::resetForTests();
+        const std::string at = "[" + s(name) + "] ";
+        auto exact = [&]( const char *what, const QJsonObject &e ) {
+            if( e.value("clip").toString() != name || e.contains("clipAmbiguous") )
+                wrong += at + what + "=" + s(e.value("clip").toString()) + " ";
+        };
+        auto exactOrMarked = [&]( const char *what, const QJsonObject &e, const QString &separator ) {
+            const bool marked = e.value("clipAmbiguous").toBool();
+            if( !marked && e.value("clip").toString() != name ) wrong += at + what + "=" + s(e.value("clip").toString()) + " ";
+            if( !name.contains(separator) && ( marked || e.value("clip").toString() != name ) ) wrong += at + what + "-mark ";
+        };
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] FILE ") + name + QStringLiteral(" frames=2"));
+        exact("FILE", o);
+        if( o.value("frames").toInt() != 2 ) wrong += at + "FILE-frames ";
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] DONE ") + name + QStringLiteral(" exported=2 skipped=0 elapsed=1"));
+        exact("DONE", o);
+        if( o.value("exported").toInt() != 2 ) wrong += at + "DONE-exported ";
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] FRAME ") + name + QStringLiteral(" 3/4"));
+        exact("FRAME", o);
+        if( o.value("frame").toInt() != 3 || o.value("total").toInt() != 4 ) wrong += at + "FRAME-count ";
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_PROGRESS ") + name + QStringLiteral(" frames=3/4 elapsed=0.1"));
+        exact("RENDER_PROGRESS", o);
+        if( o.value("frame").toInt() != 3 || o.value("total").toInt() != 4 ) wrong += at + "RENDER_PROGRESS-count ";
+        exact("RENDER_CANCELLED", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] RENDER_CANCELLED ") + name + QStringLiteral(" frames=3/4 partial_removed=1")));
+        exact("RENDER_VERIFIED", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] RENDER_VERIFIED ") + name + QStringLiteral(" decoded_frames=4 decoded_duration=0.2 "
+            "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=mov probe_source=ffprobe codec=h264 "
+            "container=mp4 sar=1:1 dar=1:1")));
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] RESUME ") + name + QStringLiteral(" already_complete existing=9 highestSuffix=8"));
+        exact("RESUME", o);
+        if( o.value("state").toString() != QStringLiteral("already_complete") || o.value("existing").toInt() != 9 )
+            wrong += at + "RESUME-state ";
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] FAIL ") + name + QStringLiteral(" error=disk full exported=1 skipped=0 elapsed=0.5"));
+        exactOrMarked("FAIL", o, QStringLiteral(" error="));
+        if( o.value("exported").toInt() != 1 ) wrong += at + "FAIL-exported ";
+        exactOrMarked("RENDER_START", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] RENDER_START ") + name + QStringLiteral(" codec=h264 container=mp4 source=2x2 output=2x2 "
+            "scaled=false fps=25 frames=4 cutIn=1 cutOut=4 out=D:/o/A")), QStringLiteral(" codec="));
+        exactOrMarked("RENDER_AUDIO_DROPPED", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] RENDER_AUDIO_DROPPED ") + name + QStringLiteral(" reason=no audio")), QStringLiteral(" reason="));
+        if( wrong.size() > 600 ) break;
+        ++checked;
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(10 + 100 + 1000, checked);
+    BatchProgressJson::resetForTests();
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A2 (BatchJob.cpp:171; siblings :277 :314): Windows drops the
  * trailing dots and spaces of a folder name and ignores case, so "A", "A." and "a . ." name one output folder. Two
  * clips whose output names differ only that way are refused before any export, naming both; a name made only of dots
