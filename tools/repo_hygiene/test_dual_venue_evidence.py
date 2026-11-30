@@ -11812,10 +11812,27 @@ class LookFlavorSpellingIsCanonicalTests(unittest.TestCase):
         # VISION50D still needs the trio, and the refusal names the canonical spelling
         proc = run_pwsh([*base, "-ThirdFlavor", "VISION50D"])
         self.assertIn("PAIR_THIRD_FLAVOR_NEEDS_TRIO -ThirdFlavor vision50d ", proc.stdout + proc.stderr)
-        text = script.read_text(encoding="utf-8")
-        self.assertIn("$ThirdFlavor = $ThirdFlavor.ToLowerInvariant()", text)
-        gen = GENERATOR.read_text(encoding="utf-8")
-        self.assertIn("$LookFlavor = $LookFlavor.ToLowerInvariant()", gen)
+
+    # r2 pass 2 (sol A1): ValidateSet compares linguistically, so a format character (zero-width space, soft hyphen, BOM) rides
+    # through binding and through ToLowerInvariant; the app's exact selector would read 'alexa​' as unknown and apply Classic.
+    FORMAT_CHARACTERS = ("​", "­", "﻿")
+
+    def test_a_look_flavor_carrying_a_format_character_is_refused_never_emitted(self) -> None:
+        for ch in self.FORMAT_CHARACTERS:
+            out = self.tmp / f"look-fmt-{ord(ch):04x}.job.ps1"
+            proc = run_pwsh(self.generator_command(GENERATOR, out, ["-ForceLookAssist", "-ContactSheet", "-LookFlavor", "ALEXA" + ch]))
+            self.assertNotEqual(proc.returncode, 0, f"U+{ord(ch):04X}: {proc.stdout}{proc.stderr}")
+            self.assertIn("LOOK_FLAVOR_NOT_CANONICAL", proc.stdout + proc.stderr, f"U+{ord(ch):04X}")
+            self.assertFalse(out.exists(), f"U+{ord(ch):04X}: no job is written for a refused flavor")
+
+    def test_a_third_flavor_carrying_a_format_character_is_refused(self) -> None:
+        missing = self.tmp / "no-such-receipt.json"
+        base = ["-File", str(DV / "New-VenueFlavorPair.ps1"), "-ClassicReceipt", str(missing), "-CinematicReceipt", str(missing),
+                "-OutDir", str(self.tmp / "pair-out-fmt")]
+        for ch in self.FORMAT_CHARACTERS:
+            proc = run_pwsh([*base, "-ThirdFlavor", "FILM" + ch])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("PAIR_THIRD_FLAVOR_NOT_CANONICAL", proc.stdout + proc.stderr, f"U+{ord(ch):04X}")
 
 
 @requires_windows_pwsh

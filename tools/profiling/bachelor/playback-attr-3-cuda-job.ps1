@@ -549,10 +549,15 @@ $agentRootWasBound = $PSBoundParameters.ContainsKey('AgentRoot')
 # default (shipping-defaults.json m_lookAssistFlavor) is unchanged. To switch back, set this to 'classic'.
 $auditionLookFlavor = 'alexa'
 if ($ForceLookAssist -and -not $PSBoundParameters.ContainsKey('LookFlavor')) { $LookFlavor = $auditionLookFlavor }
-# LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2): ValidateSet binds any letter case (-LookFlavor ALEXA), while the app reports
-# its one lowercase spelling and the job compares ordinally (-ceq). The bound flavor is the canonical spelling from here on,
-# so the env var, the summary's lookFlavor and lookFlavorHonored all carry the spelling the app reports.
-$LookFlavor = $LookFlavor.ToLowerInvariant()
+# LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2, r2 A1): ValidateSet binds any letter case (-LookFlavor ALEXA) and, comparing
+# linguistically, ignores format characters (ALEXA + U+200B / U+00AD / U+FEFF), while the app selects its one lowercase
+# spelling exactly and the job compares ordinally (-ceq). The bound flavor is replaced by the ValidateSet member it equals
+# ordinally, ignoring case only; anything else is refused. The env var, the summary's lookFlavor and lookFlavorHonored then
+# all carry the spelling the app reports.
+$lookFlavorNames = @($MyInvocation.MyCommand.Parameters['LookFlavor'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } | ForEach-Object { $_.ValidValues })
+$lookFlavorCanonical = @($lookFlavorNames | Where-Object { [string]::Equals([string]$_, $LookFlavor, [StringComparison]::OrdinalIgnoreCase) })
+if ($lookFlavorCanonical.Count -ne 1) { throw "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$LookFlavor' is not one of $($lookFlavorNames -join ', ') (ordinal, ignoring case only)" }
+$LookFlavor = [string]$lookFlavorCanonical[0]
 function Resolve-DualVenueRoots {
     if ($Venue -eq 'bachelor') { return }
     $entry = Get-DualVenueEntry -VenueName $Venue
