@@ -16,6 +16,7 @@ TOOLING_ONLY_PREFIXES in the same change.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import subprocess
 import unittest
@@ -35,6 +36,16 @@ PRODUCT_JOBS = ("windows-product-oracles-part", "windows-gui-pilot")
 C_LIKE = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".cu", ".cuh", ".glsl", ".frag", ".vert", ".qml"}
 QMAKE = {".pro", ".pri", ".prf"}
 SCRIPT_REF = re.compile(r"(?<![A-Za-z0-9_])(?:tools|tests)[\\/][A-Za-z0-9_.\\/-]+?\.(?:ps1|psm1|py)\b")
+SCRIPT_EXT = (".ps1", ".psm1", ".py")
+# A script also reaches files through paths relative to itself: `. (Join-Path $PSScriptRoot 'x.ps1')`,
+# `"$PSScriptRoot\..\x"`, `Path(__file__).parent / "x.py"`. Every quoted literal and every $PSScriptRoot
+# join is resolved against the script's own directory (adversary r1b A2).
+QUOTED = re.compile(r"""(['"])([^'"\r\n$`]+)\1""")
+JOIN_ROOT = re.compile(r"""Join-Path\s+(?:-Path\s+)?\$PSScriptRoot((?:\s+(?:-ChildPath\s+|-AdditionalChildPath\s+)?['"][^'"\r\n]+['"])+)""")
+ROOT_SUFFIX = re.compile(r"""\$(?:PSScriptRoot|\{PSScriptRoot\})((?:[\\/][^'"\s)`;,]+)+)""")
+# A bare directory name of a tooling-only tree as its own literal (`parents[2] / "tools" / "coordination"`,
+# `Join-Path $root 'repo_hygiene'`): too indirect to resolve, so it is reported rather than guessed at.
+TOOLING_LEAVES = {prefix.strip("/").split("/")[-1] for prefix in TOOLING_ONLY_PREFIXES}
 
 
 def _prefix_pattern(prefixes: tuple[str, ...]) -> re.Pattern[str]:
@@ -91,6 +102,30 @@ def strip_hash_comments(text: str) -> str:
     return "\n".join("" if line.lstrip().startswith("#") else line for line in text.splitlines())
 
 
+def relative_references(script: str, text: str) -> tuple[set[str], set[str]]:
+    """(repo paths `script` names relative to its own directory, bare tooling-tree names it quotes)."""
+    here = posixpath.dirname(script)
+    literals: list[str] = []
+    for match in JOIN_ROOT.finditer(text):
+        literals.append("/".join(part for _, part in QUOTED.findall(match.group(1))))
+    literals += [match.group(1).lstrip("/\\") for match in ROOT_SUFFIX.finditer(text)]
+    bare = set()
+    for _, literal in QUOTED.findall(text):
+        if literal.strip("/\\") in TOOLING_LEAVES:
+            bare.add(literal)
+        if "/" in literal or "\\" in literal or literal.lower().endswith(SCRIPT_EXT):
+            literals.append(literal)
+    paths = set()
+    for literal in literals:
+        rel = literal.replace("\\", "/").strip()
+        if not rel or rel.startswith("/") or re.match(r"[A-Za-z]:", rel):
+            continue
+        resolved = posixpath.normpath(posixpath.join(here, rel))
+        if resolved != "." and not resolved.startswith(".."):
+            paths.add(resolved)
+    return paths, bare
+
+
 def tooling_references(text: str) -> list[str]:
     return sorted({match.group(0) for match in TOOLING.finditer(text)})
 
@@ -136,6 +171,14 @@ def product_job_problems(workflow_text: str, read=lambda rel: (REPO_ROOT / rel).
         for ref in tooling_references(text):
             problems.append(f"{script} (run by {source}) names {ref}")
         pending += [(script, ref.replace("\\", "/")) for ref in SCRIPT_REF.findall(text)]
+        relative, bare = relative_references(script, text)
+        for name in sorted(bare):
+            problems.append(f"{script} (run by {source}) quotes the tooling-only tree name {name!r}")
+        for path in sorted(relative):
+            if TOOLING.match(path):
+                problems.append(f"{script} (run by {source}) reaches {path}, which is under a tooling-only prefix")
+            elif path.lower().endswith(SCRIPT_EXT) and (REPO_ROOT / path).is_file():
+                pending.append((script, path))
     return problems
 
 
@@ -208,6 +251,25 @@ class ScannerFalsifierTests(unittest.TestCase):
         real = lambda rel: (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace")
         poisoned = lambda rel: real(rel) + ("\n. tools\\hooks\\z.ps1\n" if rel.endswith("check-expected-failures.ps1") else "")
         self.assertTrue(any("check-expected-failures.ps1" in p for p in product_job_problems(text, poisoned)))
+
+    def test_a_script_reached_through_its_own_directory_is_followed(self) -> None:
+        # adversary r1b A2: the provenance test dot-sources this file as `. (Join-Path $PSScriptRoot '...')`,
+        # with no tools/ prefix in sight. A tooling read added there must still be reported.
+        text = WORKFLOW.read_text(encoding="utf-8")
+        real = lambda rel: (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        target = "tools/profiling/gui-smoke-screenshot-provenance.ps1"
+        for line in ("Get-Content -LiteralPath tools/coordination/codex-pin.json",
+                     "Get-Content (Join-Path $PSScriptRoot '..' 'coordination' 'codex-pin.json')",
+                     'Get-Content "$PSScriptRoot\\..\\hooks\\x.json"',
+                     "Get-Content (Join-Path $root 'repo_hygiene')"):
+            with self.subTest(line=line):
+                poisoned = lambda rel, line=line: real(rel) + ("\n" + line + "\n" if rel == target else "")
+                self.assertTrue(any(target in p for p in product_job_problems(text, poisoned)), line)
+
+    def test_relative_references_resolve_against_the_script_directory(self) -> None:
+        paths, bare = relative_references("tools/profiling/a.ps1", ". (Join-Path $PSScriptRoot 'b.ps1')\n$x = \"$PSScriptRoot\\..\\testing\\c.ps1\"\n")
+        self.assertEqual(paths, {"tools/profiling/b.ps1", "tools/testing/c.ps1"})
+        self.assertEqual(bare, set())
 
 
 class ToolingOnlyRouteTests(unittest.TestCase):

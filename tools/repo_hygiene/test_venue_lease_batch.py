@@ -2981,8 +2981,10 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # CI-FLAKE-LEASE-BATCH-CLAIM-READ-RACE-HARDEN-1 (b): read_claim_json is only a fix while the flaky test calls it. Reverting its c0/c1 reads to
         # json.loads(path.read_text()) stayed green, so pin the call site by source: c0 and c1 are assigned from read_claim_json and the method has no raw read_text.
         name = "test_a_long_foreign_refusal_wait_does_not_let_the_live_claim_expire"
+        # The class whose body holds the method in source: the crc32 split (_odd_name) moves cases onto an empty *OddTests subclass at import.
+        home = getattr(type(self), self._testMethodName).__qualname__.split(".")[0]
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == type(self).__name__ for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == home for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
         self.assertEqual(len(fns), 1, f"{name} was renamed or removed: re-point this pin at the test that reads the live claim")
         fn = fns[0]
         via_helper = {t.id for a in ast.walk(fn) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and isinstance(a.value.func, ast.Name) and a.value.func.id == "read_claim_json"
