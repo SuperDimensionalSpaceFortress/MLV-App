@@ -90,7 +90,8 @@ jobs:
       - name: Release the Windows hygiene jobs after the oracle parts are queued
         env:
           ROUTE_RESULT: ${{ needs.protected-check-route.result }}
-        run: echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
+        run: |
+          echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
 
   repo-hygiene-python-ubuntu-shard:
     name: Repo Hygiene Python ubuntu shard ${{ matrix.shard }}/7
