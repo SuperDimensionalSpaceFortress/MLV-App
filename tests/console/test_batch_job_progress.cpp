@@ -17,7 +17,21 @@
 #include <QString>
 #include <QStringList>
 
+#include <cstdio>
 #include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#define TEST_DUP _dup
+#define TEST_CLOSE _close
+#define TEST_FILENO _fileno
+#else
+#include <unistd.h>
+#define TEST_DUP dup
+#define TEST_CLOSE close
+#define TEST_FILENO fileno
+#endif
 
 namespace {
 
@@ -371,6 +385,107 @@ TEST(BatchProgressJson, ResumeCarriesItsCredit)
     ASSERT_EQ(std::string("advancing"), s(o.value("state").toString()));
     ASSERT_EQ(90, o.value("credit").toInt());
     BatchProgressJson::resetForTests();
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r1, adversary pass 8f704e5d A1 (BatchProgressJson.cpp:168): a number the runner
+ * follows with a parenthetical ("cutIn=5 (was 1)") stays a JSON number; the parenthetical goes beside it as
+ * <key>Note. The json's input first, then a property over generated numbers and parentheticals. */
+TEST(BatchProgressJson, ANumberWithAParentheticalStaysANumber)
+{
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    QJsonObject o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] RESUME A advancing cutIn=5 (was 1) existing=4 highestSuffix=3"));
+    ASSERT_TRUE(o.value("cutIn").isDouble());
+    ASSERT_EQ(5, o.value("cutIn").toInt());
+    ASSERT_EQ(std::string("was 1"), s(o.value("cutInNote").toString()));
+    ASSERT_EQ(4, o.value("existing").toInt());
+    ASSERT_EQ(3, o.value("highestSuffix").toInt());
+
+    const QStringList numbers = { QStringLiteral("0"), QStringLiteral("5"), QStringLiteral("-3"),
+                                  QStringLiteral("1.5"), QStringLiteral("2147483647") };
+    const QStringList notes = { QStringLiteral("was 1"), QString(), QStringLiteral("x"),
+                                QStringLiteral("was 1) (and 2"), QStringLiteral("a=b") };
+    std::string wrong;
+    for( const QString &n : numbers )
+        for( const QString &note : notes )
+        {
+            o = BatchProgressJson::translate(
+                QStringLiteral("[BATCH] RESUME A advancing cutIn=%1 (%2) credit=7").arg(n, note));
+            if( !o.value("cutIn").isDouble() || o.value("cutIn").toDouble() != n.toDouble() )
+                wrong += s(n) + "(" + s(note) + "):cutIn ";
+            if( s(o.value("cutInNote").toString()) != s(note) ) wrong += s(n) + "(" + s(note) + "):note ";
+            if( !o.value("credit").isDouble() || o.value("credit").toInt() != 7 ) wrong += s(n) + "(" + s(note) + "):credit ";
+        }
+    ASSERT_EQ(std::string(), wrong);
+    BatchProgressJson::resetForTests();
+}
+
+/* adversary pass 8f704e5d A2 (BatchProgressJson.cpp:243, :301): the runner's own clip name is the clip of every
+ * event, whole: FRAME and FAIL as well as FILE, RENDER_PROGRESS, DONE and RESUME, for names with leading, trailing
+ * or inner spaces and names that look like keys or counts. */
+TEST(BatchProgressJson, AKnownClipNameIsTheSameInEveryEvent)
+{
+    const QStringList names = { QStringLiteral(" A"), QStringLiteral("A "), QStringLiteral("  A  B "),
+                                QStringLiteral("A event=done"), QStringLiteral("A 1/2"), QStringLiteral("A error=x") };
+    std::string wrong;
+    for( const QString &name : names )
+    {
+        BatchProgressJson::resetForTests();
+        BatchProgressJson::setCurrentClip(name);
+        const QString tag = QStringLiteral("[") + name + QStringLiteral("] ");
+        auto check = [&]( const char *what, const QJsonObject &o ) {
+            if( o.value("clip").toString() != name ) wrong += s(tag) + what + "=" + s(o.value("clip").toString()) + " "; };
+        check("FILE", BatchProgressJson::translate(QStringLiteral("[BATCH] FILE ") + name + QStringLiteral(" frames=2")));
+        const QJsonObject frame = BatchProgressJson::translate(QStringLiteral("[BATCH] FRAME ") + name + QStringLiteral(" 1/2"));
+        check("FRAME", frame);
+        if( frame.value("frame").toInt() != 1 || frame.value("total").toInt() != 2 ) wrong += s(tag) + "FRAME-count ";
+        check("RENDER_PROGRESS", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] RENDER_PROGRESS ") + name + QStringLiteral(" frames=1/2 elapsed=0.1")));
+        check("DONE", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] DONE ") + name + QStringLiteral(" exported=2 skipped=0 elapsed=0.1")));
+        const QJsonObject fail = BatchProgressJson::translate(
+            QStringLiteral("[BATCH] FAIL ") + name + QStringLiteral(" error=disk full exported=1 skipped=0 elapsed=0.1"));
+        check("FAIL", fail);
+        if( fail.value("error").toString() != QStringLiteral("disk full") || fail.value("exported").toInt() != 1 )
+            wrong += s(tag) + "FAIL-fields ";
+        check("RESUME", BatchProgressJson::translate(
+            QStringLiteral("[BATCH] RESUME ") + name + QStringLiteral(" advancing cutIn=2 credit=1")));
+    }
+    ASSERT_EQ(std::string(), wrong);
+    BatchProgressJson::resetForTests();
+}
+
+/* adversary pass 8f704e5d A4 (BatchProgressJson.cpp:48): JSON mode is on only when stdout has been set aside for
+ * the event stream. The json's input: no descriptor left for the dup. JSON mode then stays off (setEnabled reports
+ * false), so no event ever shares stdout with human text. */
+TEST(BatchProgressJson, NoDescriptorForTheJsonStreamLeavesJsonModeOff)
+{
+    std::vector<int> held;
+    bool exhausted = false;
+    for( int i = 0; i < 100000; ++i )
+    {
+        const int fd = TEST_DUP( TEST_FILENO( stdout ) );
+        if( fd < 0 ) { exhausted = true; break; }
+        held.push_back( fd );
+    }
+    bool on = false;
+    if( exhausted )
+    {
+        BatchProgressJson::setEnabled( true );
+        on = BatchProgressJson::enabled();
+    }
+    for( int fd : held ) TEST_CLOSE( fd );
+    BatchProgressJson::setEnabled( false );
+    if( !exhausted ) SKIP_TEST("the descriptor table could not be exhausted");
+    ASSERT_FALSE( on );
+}
+
+/* adversary pass 8f704e5d A6 (BatchJob.cpp:289, minor): a job without clips has no runner arguments (fromJson
+ * refuses such a job; a caller that builds one by hand gets an empty list, never an access past the end). */
+TEST(BatchJob, AJobWithoutClipsHasNoArguments)
+{
+    ASSERT_TRUE(batch_job::toBatchArguments(BatchJob{}).isEmpty());
 }
 
 namespace {
