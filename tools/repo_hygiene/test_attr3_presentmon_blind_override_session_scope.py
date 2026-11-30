@@ -35,7 +35,7 @@ SWAP_READ = "$earlyAppSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -
 FOREGROUND_READ = "$displayAsleepForegroundVerification = Get-AttrCudaMeasuredSessionForegroundVerification -LogText $rawLog " + SCOPED_READ
 RECEIPT_SWAP_READ = "$appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
 RECEIPT_SWAP_GUARD = "if ($displayAsleepOverridden) { " + RECEIPT_SWAP_READ + " }"
-SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += [regex]::Replace($line, ' \\(.*$', ''); break }"
+SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {"
 
 PREFIX = "[2026-11-30T00:10:00.000Z] [INFO] [0x1b0c] "
 
@@ -651,7 +651,7 @@ class MutationTests(unittest.TestCase):
         text = lf(MODULE.read_text(encoding="utf-8"))
         self.assertEqual(text.count(SESSION_FILTER), 1)
         copy = Path(directory) / "AttrCudaArtifacts.psm1"
-        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) { $kept += [regex]::Replace($line, ' \\(.*$', ''); break }"), encoding="utf-8")
+        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) {"), encoding="utf-8")
         return copy
 
     def test_mutation_without_the_session_filter_a_later_session_overrules_the_measured_zero(self) -> None:

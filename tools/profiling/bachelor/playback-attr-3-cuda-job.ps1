@@ -4029,7 +4029,7 @@ $displayAsleepOverrideRefusal = $null
 $displayAsleepOverrideRefusalReason = $null
 if ($displayReport.status -eq 'DISPLAY_ASLEEP' -and -not $displayAsleepOverridden) {
     $displayAsleepOverrideMissing = @()
-    if ($measuredSmokeSessionId -cnotmatch '^[0-9]+$') { $displayAsleepOverrideMissing += 'the measured playback_smoke session id is unknown' }
+    if ($measuredSmokeSessionId -cnotmatch '^[0-9]+\z') { $displayAsleepOverrideMissing += 'the measured playback_smoke session id is unknown' }
     if (-not [bool]$earlyAppSwapTelemetry.sessionLinePresent) { $displayAsleepOverrideMissing += 'no playback_smoke.gpu_window_swaps record for the measured session' }
     if (-not [bool]$displayAsleepForegroundVerification.sessionLinePresent) { $displayAsleepOverrideMissing += 'no playback_smoke.foreground record for the measured session' }
     if ($displayAsleepOverrideMissing.Count -gt 0) {

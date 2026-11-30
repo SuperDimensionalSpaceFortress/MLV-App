@@ -7813,12 +7813,16 @@ function Get-AttrCudaMeasuredSessionRecordText {
         [string]$MeasuredSessionId
     )
 
-    if ($MeasuredSessionId -cnotmatch '^[0-9]+$') { return '' }
+    if ($MeasuredSessionId -cnotmatch '^[0-9]+\z') { return '' }
     $kept = @()
     foreach ($line in ($LogText -split "`r?`n")) {
         foreach ($name in $RecordName) {
-            $sessionMatch = @([regex]::Matches($line, ('^(?:\[[^\]\r\n]*\] ){0,3}' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$)')))
-            if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += [regex]::Replace($line, ' \(.*$', ''); break }
+            $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$).*)')))
+            if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {
+                $recordBody = [regex]::Replace($sessionMatch[0].Groups['body'].Value, '"(?:[^"\\]|\\.)*(?:"|\z)', '""')
+                $kept += [regex]::Replace($recordBody, ' \(.*$', '')
+                break
+            }
         }
     }
     return ($kept -join "`n")
@@ -7850,7 +7854,13 @@ function Get-AttrCudaMeasuredSessionSwapTelemetry {
 
     $swapRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.gpu_window_swaps') -MeasuredSessionId $MeasuredSessionId
     $gateRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.gate') -MeasuredSessionId $MeasuredSessionId
-    $base = Get-AttrCudaAppSwapTelemetry -LogText ($swapRecordText + "`n" + $gateRecordText)
+    # r2 (sol r1 B1): the swap record and the gate record are read SEPARATELY, never as one joined text into one reader -- a gate record that quotes a swap record in a field value
+    # (the record text above has already blanked every quoted value) can never supply swap fields, and a swap record never supplies the coarser gate fallback.
+    $base = Get-AttrCudaAppSwapTelemetry -LogText $swapRecordText
+    if ($base.source -ne 'gpu_window_swaps') {
+        $base = Get-AttrCudaAppSwapTelemetry -LogText $gateRecordText
+        if ($base.source -ne 'gate_frames_presented') { $base = [pscustomobject]@{ source = $null; swapCount = $null; newFrameSwapCount = $null } }
+    }
     $appCadence = $null
     if ($base.source -eq 'gpu_window_swaps') {
         $lastSwapLine = @($swapRecordText -split "`n")[-1]
@@ -7909,7 +7919,7 @@ function Get-AttrCudaMeasuredSessionForegroundVerification {
 
     $foregroundRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.foreground') -MeasuredSessionId $MeasuredSessionId
     if ([string]::IsNullOrEmpty($foregroundRecordText)) {
-        $noRecordReason = if ($MeasuredSessionId -cnotmatch '^[0-9]+$') { 'the measured playback_smoke session id is unknown, so no playback_smoke.foreground record can be tied to it' }
+        $noRecordReason = if ($MeasuredSessionId -cnotmatch '^[0-9]+\z') { 'the measured playback_smoke session id is unknown, so no playback_smoke.foreground record can be tied to it' }
             else { "no playback_smoke.foreground record for the measured session $MeasuredSessionId in the log" }
         return [pscustomobject]@{ verified = $false; reason = $noRecordReason; sessionLinePresent = $false }
     }
