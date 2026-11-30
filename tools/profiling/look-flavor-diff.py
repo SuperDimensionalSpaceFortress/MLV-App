@@ -768,14 +768,17 @@ def render_table(doc):
 REGRADE_USAGE = """look-flavor-diff.py regrade: re-grade ONE Cinematic capture through two engine-built Film tables (film-v1, film-v2).
 
 WHY
-    Film's tone is Cinematic's; its grade is the gradation stage, the last engine stage before AgX, LUT and filter
-    (src/processing/raw_processing.c, the gradation loop then the AgX inverse, apply_lut and applyFilterObject). Laying the Film tables
-    over the Cinematic capture therefore gives the Film picture of the SAME frames: a v1 / v2 comparison without the CPU venue's
-    frame-to-frame offsets. Valid only when the Cinematic receipt rendered with AgX, LUT and filter all off.
+    Film's grade is the gradation stage, the last engine stage before AgX, LUT and filter (src/processing/raw_processing.c, the
+    gradation loop then the AgX inverse, apply_lut and applyFilterObject). Laying the Film tables over a capture rendered at Film's
+    tone row therefore gives the Film picture of the SAME frames: a v1 / v2 comparison without the CPU venue's frame-to-frame offsets.
+    Valid only when that capture rendered with AgX, LUT and filter all off AND at Film's tone row (state tone == "film").
+    LOOK-ASSIST-FLAVOR-DISTINCT-1: Film lays its own tone row, no longer Cinematic's, so a capture at Cinematic's tone (every
+    Cinematic capture) is REGRADE_INVALID: its re-grade keeps Cinematic's tone. --illustrative still composes it, valid=false.
 
 INPUT
     --cinematic-frames / --cinematic-listed   the staged Cinematic capture (hash-verified, as above)
-    --cinematic-state     JSON object {"agx": bool, "lut": bool, "filter": bool, "source": "<where these were read>"}
+    --cinematic-state     JSON object {"agx": bool, "lut": bool, "filter": bool, "tone": "<the flavor whose tone row the capture
+                          was rendered at; valid only as \"film\">", "source": "<where these were read>"}
     --v1-table / --v2-table   4 x 65536 uint16 little-endian, Y R G B (pipeline test LookAssistFilmGrade.DumpTablesWhenAsked)
     --v3-table            optional (LOOK-ASSIST-FILM-FLAVOR-3): a third table, film-v3; adds a v3 column and the v3 metrics (below).
                           Without it every output is byte-identical to the two-table mode.
@@ -791,7 +794,8 @@ RE-GRADE (per 8-bit pixel value c, per channel)
     v = T_ch[ T_Y[ round(c * 257) ] ];  out = round(v / 257)   -- Y first, then the channel's own table, as every kernel applies them.
 
 REFUSALS: 12, 13, 14, 16 as above, and
-    18  REGRADE_INVALID         the state says AgX, LUT or filter was on, or does not say all three: the re-grade is not the engine's picture.
+    18  REGRADE_INVALID         the state says AgX, LUT or filter was on, or does not say all three, or its tone is not exactly "film":
+                                the re-grade is not the engine's picture.
     19  REGRADE_TABLE_INVALID   a table file is missing, unreadable or not 4 x 65536 uint16.
     21  TABLE_UNBOUND           with --expect-table-sha256: the newest table's sha256 is not the expected one (a stale candidate table
                                 must never be graded under the shipped grade's name). Nothing is written.
@@ -817,6 +821,7 @@ REGRADE_METRICS_NAME = "regrade-metrics.json"
 SCHEMA_METRICS_REGRADE = "mlv-app/look-flavor-regrade-metrics/v1"
 REGRADE_TABLE_BYTES = 4 * 65536 * 2
 REGRADE_SIDES = ("cinematic", "v1", "v2")
+REGRADE_TONE = "film"   # the tone row a valid re-grade's capture was rendered at (LOOK-ASSIST-FLAVOR-DISTINCT-1 r4, adversary A1)
 
 
 def read_regrade_table(path, name):
@@ -836,7 +841,10 @@ def regrade_tables(data):
 
 
 def regrade_state(path):
-    """(valid, state, reasons) from the Cinematic render state: valid only when AgX, LUT and filter are all stated false."""
+    """(valid, state, reasons) from the capture's render state: valid only when AgX, LUT and filter are all stated false AND the
+    capture was rendered at Film's tone row (tone == "film", exactly). LOOK-ASSIST-FLAVOR-DISTINCT-1 r4 (adversary A1): Film lays its
+    own tone row, no longer Cinematic's, and the re-grade applies only the gradation tables, so a capture at any other tone row keeps
+    that tone and its re-grade is not the engine's Film picture."""
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
@@ -847,6 +855,9 @@ def regrade_state(path):
     for stage in ("agx", "lut", "filter"):
         if state.get(stage) is not False:
             reasons.append(f"{stage}={state.get(stage)!r} (must be false: it runs after the gradation stage)")
+    if state.get("tone") != REGRADE_TONE:
+        reasons.append(f"tone={state.get('tone')!r} (must be {REGRADE_TONE!r}: Film lays its own tone row and the re-grade applies only the "
+                       "gradation tables, so a capture at another tone row, Cinematic's included, keeps that tone)")
     return (not reasons), state, reasons
 
 

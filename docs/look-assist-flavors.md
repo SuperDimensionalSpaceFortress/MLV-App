@@ -253,9 +253,11 @@ computes `T_ch[T_Y[c * 257]]` and divides by 257, rounding, and writes a Cinemat
 plus `regrade-metrics.json` with S, GA and MAD per tile. With `--v3-table` it adds a v3 column (four 960 px columns,
 `regrade-cinematic-v1-v2-v3.png`), the v3 metrics, `dSRatioV3OverV2` and the warm-cool lean change `dLean` of each
 re-grade; without it the outputs are byte-identical to before. Gradation is the last stage before AgX, LUT and filter, so the
-re-grade is the engine's picture only when the Cinematic render had all three **off**; otherwise the tool refuses
-(`REGRADE_INVALID`). The app's default receipt has AgX on (`ReceiptSettings`), so a venue capture without a receipt is
-invalid for this. `--illustrative` still composes an eyeball-only strip, marked `valid=false`.
+re-grade is the engine's picture only when the capture had all three **off** and was rendered at **Film's own tone row**
+(the state file says `"tone": "film"`); otherwise the tool refuses (`REGRADE_INVALID`). Film lays its own tone row, not
+Cinematic's, so a Cinematic capture is invalid for this: its re-grade keeps Cinematic's tone. The app's default receipt
+has AgX on (`ReceiptSettings`), so a venue capture without a receipt is invalid too. `--illustrative` still composes an
+eyeball-only strip, marked `valid=false`.
 
 Licence: the control points are original and are evaluated by the already-vendored `tk::spline`; no third-party
 LUT or colour-science maths is borrowed.

@@ -579,7 +579,8 @@ class FlavorTrioComposeTests(FlavorTrioHarness):
 
 # LOOK-ASSIST-FILM-FLAVOR-2: the regrade mode (Cinematic | v1 re-grade | v2 re-grade, frame-locked) --------------------------------------
 FILM_V1_MERGE = "758e978e8c1488c5f0e6dafc941b8de30c2ed839"
-STATE_OFF = {"agx": False, "lut": False, "filter": False, "source": "synthetic"}
+# tone="film": a valid re-grade's capture was rendered at Film's own tone row (LOOK-ASSIST-FLAVOR-DISTINCT-1 r4, adversary A1).
+STATE_OFF = {"agx": False, "lut": False, "filter": False, "tone": "film", "source": "synthetic"}
 
 
 def table_bytes(y, r, g, b):
