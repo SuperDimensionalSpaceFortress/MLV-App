@@ -33,10 +33,35 @@ def clean_git_environment(env: Mapping[str, str] | None = None) -> dict[str, str
     return {name: value for name, value in source.items() if not name.upper().startswith(GIT_ENV_PREFIX)}
 
 
+_MAX_CONFIG_ENTRIES = 256
+
+
+def safe_directory_config_args(env: Mapping[str, str] | None = None) -> list[str]:
+    """``-c safe.directory=<value>`` for each inherited ``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` / ``GIT_CONFIG_VALUE_n`` entry that sets
+    ``safe.directory`` (adversary 4703cce6-A1), and nothing else.
+
+    Why: a checkout owned by another account (a sandbox user) is "dubious ownership" to git (exit 128) unless ``safe.directory`` names it,
+    and an environment may carry that through these variables. Dropping them made an honest tracked archive read as untracked. Every other
+    inherited config key (``core.worktree``, ``include.path``, ``core.fsmonitor``, ...) could re-aim or run something, so it stays out;
+    ``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_SYSTEM`` / ``GIT_CONFIG_PARAMETERS`` are dropped with the rest of ``GIT_*``.
+    """
+    source = {name.upper(): value for name, value in (os.environ if env is None else env).items()}
+    count = source.get("GIT_CONFIG_COUNT", "")
+    if not count.isascii() or not count.isdigit():
+        return []
+    args: list[str] = []
+    for index in range(min(int(count), _MAX_CONFIG_ENTRIES)):
+        key = source.get(f"GIT_CONFIG_KEY_{index}")
+        value = source.get(f"GIT_CONFIG_VALUE_{index}")
+        if key is not None and value is not None and key.strip().lower() == "safe.directory":
+            args += ["-c", f"safe.directory={value}"]
+    return args
+
+
 def run_git(repo_root: Path, *args: str, check: bool = False, text: bool = False) -> subprocess.CompletedProcess:
-    """``git -C <repo_root> <args...>`` with stdout and stderr captured and no inherited ``GIT_*`` variable."""
+    """``git -C <repo_root> <args...>`` with stdout and stderr captured, no inherited ``GIT_*`` variable, and only ``safe.directory`` config."""
     return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
+        ["git", *safe_directory_config_args(), "-C", str(repo_root), *args],
         check=check,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

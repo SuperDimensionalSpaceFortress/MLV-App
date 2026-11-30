@@ -537,8 +537,11 @@ function Invoke-PinnedPayloadInstall {
     # No inherited GIT_* variable reaches the manifest validator's git children (adversary 32bf39a9-A1): GIT_TRACE2_EVENT
     # naming a tracked file appends to it, and GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE would aim git ls-files at another
     # repository. git then reads only RepoRoot, the working directory.
+    # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary 4703cce6-A1): GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n are the one
+    # exception, so a `safe.directory` entry (a checkout owned by another account) still reaches the extractor; its git helper
+    # (tools.repo_hygiene.git_env) keeps ONLY safe.directory from them and drops every other key. Same prefix, same rule, in both places.
     foreach ($name in @($psi.Environment.Keys)) {
-        if ([string]$name -like 'GIT_*') { [void]$psi.Environment.Remove([string]$name) }
+        if ([string]$name -like 'GIT_*' -and [string]$name -notmatch '^GIT_CONFIG_(COUNT|KEY_[0-9]+|VALUE_[0-9]+)$') { [void]$psi.Environment.Remove([string]$name) }
     }
 
     # Adversary 500e2892-A1: the listing taken before the child exists is what places a process outside its tree on a timeout.
@@ -595,11 +598,14 @@ function Invoke-PinnedPayloadInstall {
         # predates --transaction-id / --record-only / --verify-installed makes argparse print its usage and exit 2 before anything runs.
         # That is a refusal about the EXTRACTOR, so it carries one stable token, the extractor's path and the flags it was asked to honour,
         # instead of a bare exit code. Fail-closed as before: ok stays $false, nothing was installed, the exit code is still reported.
-        # A current extractor's own failures exit 1 (or run on), so they never take this branch.
+        # A current extractor's own failures exit 1 (or run on), so they never take this branch. Adversary 4703cce6-A2: argparse also exits 2
+        # on a CURRENT extractor for a bad VALUE (`--archive-reference -x`: "expected one argument"), so exit 2 plus a usage line is not
+        # enough; the token needs argparse's own `unrecognized arguments:` line NAMING one of the contract flags as a whole token.
         $stderrTrim = ([string]$result.stderr).Trim()
-        if ($result.exitCode -eq 2 -and $stderrTrim -match '(?m)^usage:') {
+        $unrecognized = @($stderrTrim -split "`r?`n" | Where-Object { $_ -match 'error: unrecognized arguments: (?:.*\s)?--(?:transaction-id|record-only|verify-installed)(?:\s|$)' } | Select-Object -First 1)
+        if ($result.exitCode -eq 2 -and $unrecognized.Count -gt 0) {
             $extractorPath = Join-Path $RepoRoot 'tools\repo_hygiene\extract_vendored_native_payload.py'
-            $errorLine = @($stderrTrim -split "`r?`n" | Where-Object { $_ -match 'error:' } | Select-Object -First 1)
+            $errorLine = $unrecognized
             $result.refusal = 'extractor-contract-unsupported'
             $result.reason = "extractor-contract-unsupported: the extractor $extractorPath rejected the arguments this wrapper must pass (--transaction-id, --record-only, --verify-installed): that RepoRoot checkout predates the extractor contract; nothing was installed; use a RepoRoot whose extractor accepts them$(if ($errorLine) { " [$([string]$errorLine[0])]" })"
             return [pscustomobject]$result
