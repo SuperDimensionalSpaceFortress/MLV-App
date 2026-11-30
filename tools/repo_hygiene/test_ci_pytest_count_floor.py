@@ -63,7 +63,11 @@ def record_from_junit(report: str) -> str | None:
         return None
     rows = []
     for case in cases:
-        module = case.get("classname") or case.get("name") or ""
+        if not case.get("classname"):
+            # A collection report (a module skipped or broken at import) is no test item, so the
+            # real plugin writes no row for it (adversary r2 pass 6 A2).
+            continue
+        module = case.get("classname") or ""
         rows.append({
             "module": module,
             "key": f"{module}|{case.get('name')}",
@@ -344,13 +348,16 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
             text = (temp / "pytest-floor-s.xml").read_text(encoding="utf-8")
             record = (temp / "pytest-floor-s.floor.json").read_text(encoding="utf-8")
         self.assertIn('classname=""', text)
-        # A module skipped at collection has no test item, so the record holds only collected tests
-        # and the junit's collection element no longer has to be bound to a module.
+        # A module skipped at collection has no test item, so the record holds only collected tests;
+        # the junit's collection element (classname "", the module in `name`) is still bound to the
+        # step's modules (adversary r1 pass 3 A1, kept; r2 pass 6 A2: 8c983803 dropped it).
         base = baseline(5, 4)
         base["steps"]["s"]["modules"] = ["test_suite", "test_skipped_module"]
         self.assertEqual(floor_module().floor_problems("s", text, base, record), [])
         base["steps"]["s"]["modules"] = ["test_suite"]
-        self.assertEqual(floor_module().floor_problems("s", text, base, record), [])
+        base["steps"]["t"] = dict(base["steps"]["s"], modules=["test_skipped_module"])
+        problems = floor_module().floor_problems("s", text, base, record)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
     def test_a_failing_test_with_its_exit_code_swallowed_fails_the_floor(self) -> None:
         conftest = textwrap.dedent(
@@ -492,6 +499,35 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         problems = self.run_pytest(conftest=conftest, others={"test_other_step.py": other})
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
+    def test_another_files_tests_given_this_steps_item_path_are_foreign(self) -> None:
+        # Adversary r2 pass 6 A1 (literal input): a conftest points config.args at another step's
+        # file, then sets every collected item's `path` to this step's file. With and without the
+        # junit classname relabelled too, so the record itself must refuse it, not only the junit.
+        other = "".join(f"def test_{i}(): pass\n" for i in range(6))
+        forge = textwrap.dedent(
+            """
+            import pytest
+
+            def pytest_configure(config):
+                config.args[:] = ["test_other_step.py"]
+
+            def pytest_collection_modifyitems(config, items):
+                for item in items:
+                    item.path = config.invocation_params.dir / "test_suite.py"
+            """
+        )
+        relabel = textwrap.dedent(
+            """
+            @pytest.fixture(autouse=True)
+            def _relabel(record_xml_attribute):
+                record_xml_attribute("classname", "test_suite")
+            """
+        )
+        for conftest in (forge, forge + relabel):
+            with self.subTest(relabel=conftest != forge):
+                problems = self.run_pytest(conftest=conftest, others={"test_other_step.py": other})
+                self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
     def test_a_nested_pytest_in_another_directory_still_loads_the_plugin(self) -> None:
         # tests/coordination/test_doctrine_outbox.py runs pytest from a temp cwd, inheriting the
         # step's PYTEST_ADDOPTS; the step's PYTHONPATH keeps the plugin importable there.
@@ -583,6 +619,26 @@ class CommittedBaselineTests(unittest.TestCase):
         foreign = report.replace('name="tests.coordination.test_heavy_slot_exclusive_short_order"',
                                  'name="tests.coordination.test_lane_containment"')
         problems = check("shard8-guardrails", foreign, data)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
+    def test_a_collection_skip_of_another_steps_module_fails_the_record_checked_report(self) -> None:
+        # Adversary r2 pass 6 A2 (literal input): a record of 43 called demote rows, and a junit of
+        # 43 passing demote testcases plus a collection skip of the lane-containment module.
+        data = self.load()
+        demote = "tools.coordination.test_demote_factory_bridge"
+        rows = [{"module": demote, "key": f"{demote}||fn{i}|", "called": True, "skipped": False, "failed": False}
+                for i in range(43)]
+        record = json.dumps({"schema": "ci-pytest-floor-record.v1", "tests": rows})
+        cases = "".join(f'<testcase classname="{demote}" name="test_{i}" time="0.01" />' for i in range(43))
+        skip = '<testcase classname="" name="tests.coordination.test_lane_containment"><skipped /></testcase>'
+        report = (
+            '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
+            f'errors="0" failures="0" skipped="1" tests="44" time="1">{cases}{skip}</testsuite></testsuites>'
+        )
+        step = "shard8-demote-factory-bridge"
+        self.assertEqual(floor_module().floor_problems(step, report.replace(skip, "").replace(
+            'skipped="1" tests="44"', 'skipped="0" tests="43"'), data, record), [])
+        problems = floor_module().floor_problems(step, report, data, record)
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
     def test_baseline_problems_refuses_a_floor_lowered_without_a_measurement(self) -> None:
