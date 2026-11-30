@@ -25,12 +25,14 @@
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/CdngSequenceExport.h"
+#include "../../src/batch/ReceiptLoader.h"
 
 #include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <string>
@@ -702,4 +704,173 @@ TEST(ReceiptGradeEngine, EmptyHueCurveIsUnsupported)
     const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
     ASSERT_TRUE(r.unsupported.contains(QStringLiteral("hue-curve-empty:0")));
     ASSERT_FALSE(r.unsupported.contains(QStringLiteral("hue-curve-empty:1")));
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r1, sol r8b adversary A4 (ReceiptGradeApplier.cpp:224): a receipt value that
+ * indexes a native table, or picks a native enum, is checked against that table's real size before the engine
+ * sees it. Out of range is a typed refusal in result.unsupported (the rendered export's exit 5
+ * RECEIPT_UNSUPPORTED), never a clamp and never an out-of-bounds read: the engine keeps the value it had.
+ *
+ * The sizes below are literals read off the native sources, independent of the applier on purpose:
+ * default_image_profiles (image_profiles.c) 13 rows, colour_gamuts (processing.c) 12 rows, TONEMAP_None..
+ * TONEMAP_PanasonicVLog 13 ids, FILTER_FILM_FJ..FILTER_CINE3 9 ids (filter.c leaves its network unset for any
+ * other id), comboBoxDenoiseWindow 7 entries for windows 2..8 (index + 2), DebayerAlgorithm None..DCB 9 ids,
+ * comboBoxUseCameraMatrix 3 entries. */
+namespace {
+
+bool loadLiteralReceipt(const QByteArray &xml, ReceiptSettings *receipt)
+{
+    QTemporaryDir dir;
+    if( !dir.isValid() ) return false;
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("literal.marxml"));
+    {
+        QFile f(path);
+        if( !f.open(QIODevice::WriteOnly) ) return false;
+        f.write(xml);
+    }
+    QString error;
+    return ReceiptLoader::loadFromFile(path, receipt, &error);
+}
+
+bool hasToken(const ReceiptGradeResult &r, const QString &token)
+{
+    return r.unsupported.contains(token);
+}
+
+bool hasTokenPrefix(const ReceiptGradeResult &r, const QString &prefix)
+{
+    for( const QString &u : r.unsupported ) if( u.startsWith(prefix) ) return true;
+    return false;
+}
+
+} // namespace
+
+/* The json's input, verbatim: a version-4 receipt with gamut 12 (valid 0..11). */
+TEST(ReceiptIndexRange, LiteralGamut12IsRefused)
+{
+    ReceiptSettings literal;
+    ASSERT_TRUE(loadLiteralReceipt(
+        "<receipt version=\"4\"><lookAssistEnabled>0</lookAssistEnabled><gamut>12</gamut></receipt>", &literal));
+    ASSERT_EQ(12, (int)literal.gamut());
+
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    const int gamutBefore = processingGetGamut(f.processing());
+    const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&literal, f.video(), f.processing());
+    ASSERT_TRUE(hasToken(r, QStringLiteral("gamut-out-of-range:12")));
+    ASSERT_EQ(gamutBefore, processingGetGamut(f.processing())); /* never stored, never clamped */
+}
+
+/* The json's sibling input, verbatim: a version-2 receipt with profile 13, which the loader turns into receipt
+ * profile 14, i.e. engine profile 13 (valid 0..12). */
+TEST(ReceiptIndexRange, LiteralLegacyProfile13IsRefused)
+{
+    ReceiptSettings literal;
+    ASSERT_TRUE(loadLiteralReceipt("<receipt version=\"2\"><profile>13</profile></receipt>", &literal));
+    ASSERT_EQ(14, (int)literal.profile());
+
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&literal, f.video(), f.processing());
+    ASSERT_TRUE(hasToken(r, QStringLiteral("profile-out-of-range:14")));
+    /* the gamut comes from the receipt (Rec709, set by the version-2 conversion), never from row 13 */
+    ASSERT_EQ(0, processingGetGamut(f.processing()));
+    /* the transfer function is the receipt's own round trip, never row 13's pointer */
+    ASSERT_TRUE(QByteArray(processingGetTransferFunction(f.processing())).size() > 0);
+}
+
+/* Property: over generated values (INT_MIN, -129, -128, -2, -1, 0, 1, size-1, size, size+1, 127, 128, 255, 256,
+ * INT_MAX and 64 pseudo-random ints) for every receipt index applyGrade hands to the engine, each value is
+ * narrowed by the receipt's own setter (as ReceiptLoader does), and then: a keep sentinel is no refusal; a value
+ * inside the table is no refusal and reaches the engine as is; any other value is the typed refusal
+ * "<field>-out-of-range:<value>" and the engine keeps what it had. */
+TEST(ReceiptIndexRange, EveryReceiptTableIndexIsCheckedOverGeneratedValues)
+{
+    struct Field
+    {
+        const char *token;
+        int firstValid;
+        int lastValid;
+        bool hasKeep;
+        int keep;
+        std::function<void(ReceiptSettings &, int)> set;
+        std::function<int(ReceiptSettings &)> get;
+        std::function<int(processingObject_t *, mlvObject_t *)> engine; /* nullptr: not observable as an int */
+    };
+    const std::vector<Field> fields = {
+        { "profile", 1, 13, true, 0,
+          [](ReceiptSettings &r, int v) { r.setProfile(static_cast<uint8_t>(v)); },
+          [](ReceiptSettings &r) { return (int)r.profile(); }, nullptr },
+        { "gamut", 0, 11, true, -1,
+          [](ReceiptSettings &r, int v) { r.setGamut(static_cast<int8_t>(v)); },
+          [](ReceiptSettings &r) { return (int)r.gamut(); },
+          [](processingObject_t *p, mlvObject_t *) { return processingGetGamut(p); } },
+        { "tonemap", 0, 12, true, -1,
+          [](ReceiptSettings &r, int v) { r.setTonemap(static_cast<int8_t>(v)); },
+          [](ReceiptSettings &r) { return (int)r.tonemap(); },
+          [](processingObject_t *p, mlvObject_t *) { return processingGetTonemappingFunction(p); } },
+        { "filter", 0, 8, false, 0,
+          [](ReceiptSettings &r, int v) { r.setFilterIndex(static_cast<uint8_t>(v)); },
+          [](ReceiptSettings &r) { return (int)r.filterIndex(); },
+          [](processingObject_t *p, mlvObject_t *) { return p->filter->filter_option; } },
+        { "denoiser-window", 2, 8, false, 0,
+          [](ReceiptSettings &r, int v) { r.setDenoiserWindow(v); },
+          [](ReceiptSettings &r) { return r.denoiserWindow(); },
+          [](processingObject_t *p, mlvObject_t *) { return (int)processingGetDenoiserWindow(p); } },
+        { "debayer", 0, 8, false, 0,
+          [](ReceiptSettings &r, int v) { r.setDebayer(static_cast<uint8_t>(v)); },
+          [](ReceiptSettings &r) { return (int)r.debayer(); }, nullptr },
+        { "cam-matrix", 0, 2, true, -1,
+          [](ReceiptSettings &r, int v) { r.setCamMatrixUsed(static_cast<int8_t>(v)); },
+          [](ReceiptSettings &r) { return (int)r.camMatrixUsed(); }, nullptr },
+    };
+
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    const ReceiptSettings base = f.receipt();
+
+    uint32_t lcg = 0x9e3779b9u;
+    std::string wrong;
+    int refusedCount = 0, acceptedCount = 0;
+    for( const Field &field : fields )
+    {
+        const int size = field.lastValid + 1;
+        std::vector<int> values = { INT_MIN, -129, -128, -2, -1, 0, 1, size - 1, size, size + 1,
+                                    127, 128, 255, 256, INT_MAX };
+        for( int k = 0; k < 64; ++k )
+        {
+            lcg = lcg * 1664525u + 1013904223u;
+            values.push_back(static_cast<int>(lcg));
+        }
+        for( int generated : values )
+        {
+            ReceiptSettings r = base;
+            field.set(r, generated);
+            const int stored = field.get(r);
+            const bool keep = field.hasKeep && stored == field.keep;
+            const bool valid = stored >= field.firstValid && stored <= field.lastValid;
+            const int engineBefore = field.engine ? field.engine(f.processing(), f.video()) : 0;
+            const ReceiptGradeResult result = ReceiptGradeApplier::applyGrade(&r, f.video(), f.processing());
+            const QString prefix = QStringLiteral("%1-out-of-range:").arg(QLatin1String(field.token));
+            const QString token = prefix + QString::number(stored);
+            const std::string at = std::string(field.token) + "=" + std::to_string(generated)
+                                 + "(stored " + std::to_string(stored) + ") ";
+            if( keep || valid )
+            {
+                ++acceptedCount;
+                if( hasTokenPrefix(result, prefix) ) wrong += at + "refused-in-range ";
+                if( valid && field.engine && field.engine(f.processing(), f.video()) != stored )
+                    wrong += at + "not-applied ";
+            }
+            else
+            {
+                ++refusedCount;
+                if( !hasToken(result, token) ) wrong += at + "not-refused ";
+                if( field.engine && field.engine(f.processing(), f.video()) != engineBefore )
+                    wrong += at + "engine-changed ";
+            }
+        }
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_TRUE(refusedCount > 0 && acceptedCount > 0);
 }
