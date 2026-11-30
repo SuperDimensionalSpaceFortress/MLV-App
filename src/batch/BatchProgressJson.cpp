@@ -211,6 +211,12 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             o.insert( QStringLiteral("error"), failRest.startsWith( QStringLiteral("error=") ) ? failRest.mid( 6 ) : failRest );
         }
     }
+    else if( tag == QStringLiteral("GPU_EXPORT") )
+    {
+        o.insert( QStringLiteral("event"), QStringLiteral("gpu") );
+        o.insert( QStringLiteral("clip"), clip );
+        addKeyValues( &o, afterClip );
+    }
     else if( tag == QStringLiteral("COMPLETE") )
     {
         o.insert( QStringLiteral("event"), QStringLiteral("complete") );

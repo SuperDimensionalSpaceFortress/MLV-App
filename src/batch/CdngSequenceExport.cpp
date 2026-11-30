@@ -336,6 +336,11 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         else
         {
             result.framesExported++;
+            /* IN-APP-BATCH-GPU-EXPORT-GATE-1: a frame counts as GPU output only when the trusted path wrote it. */
+            llrpGpuExportTelemetry_t frameGpu;
+            llrpGetLastGpuExportTelemetry( &frameGpu );
+            if( frameGpu.attempted && frameGpu.rc == 0 && frameGpu.replaced && frameGpu.trusted )
+                result.gpuFrames++;
         }
 
         if( BatchContext::isBatchMode() )

@@ -138,9 +138,12 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_policy.cpp \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp \
     $$REPO_ROOT/tests/console/test_batch_job_progress.cpp \
-    $$REPO_ROOT/tests/console/test_batch_job_store.cpp
+    $$REPO_ROOT/tests/console/test_batch_job_store.cpp \
+    $$REPO_ROOT/platform/qt/GpuExportProof.cpp \
+    $$REPO_ROOT/tests/console/test_gpu_export_proof.cpp
 
 HEADERS += \
+    $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/FpmNameValidator.h \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \

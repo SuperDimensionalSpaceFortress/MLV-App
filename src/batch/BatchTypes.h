@@ -72,6 +72,7 @@ struct ProcessResult
     QString errorMessage;
     int framesExported = 0;
     int framesSkipped = 0;
+    int gpuFrames = 0;   /* exported frames whose Dual ISO reconstruction came from the trusted GPU path */
     double elapsedSeconds = 0.0;
 };
 

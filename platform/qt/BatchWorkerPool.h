@@ -34,8 +34,12 @@ public:
 
     /* The child arguments for a job file (public for tests and for the log). */
     static QStringList childArguments( const QString &jobFile );
+    /* The child's environment. gpuExport sets MLVAPP_GPU_EXPORT=1 and MLVAPP_GPU_EXPORT_TRUSTED=1; without
+     * it both are removed, so a CPU job (and a GPU proof's CPU reference) never inherits them from the
+     * shell that started the app. */
+    static QProcessEnvironment childEnvironment( const QProcessEnvironment &base, bool gpuExport );
 
-    bool start( const QString &jobId, const QString &jobFile, QString *error );
+    bool start( const QString &jobId, const QString &jobFile, bool gpuExport, QString *error );
     /* Kill the job's child. jobFinished follows with stopped = true. */
     void stop( const QString &jobId );
     void stopAll();

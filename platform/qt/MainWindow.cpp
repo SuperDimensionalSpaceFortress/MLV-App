@@ -39144,7 +39144,7 @@ void MainWindow::batchQueueAddClips( const QStringList &paths )
                 frames = qint64( receipt->cutOut() ) - qint64( receipt->cutIn() ) + 1;
         }
         job.clips << clip;
-        if( !m_pBatchManager->addJob( job, frames, &error ) )
+        if( !m_pBatchManager->addJob( job, frames, &error, m_pBatchPanel->gpuExportChecked() ) )
         {
             problems << QStringLiteral( "%1: %2" ).arg( job.name, error );
             if( problems.size() == 1 && error.contains( QStringLiteral("parity") ) ) break; //same reason for every clip

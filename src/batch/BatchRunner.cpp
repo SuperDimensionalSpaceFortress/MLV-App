@@ -1256,6 +1256,12 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                        .arg( res.framesExported )
                        .arg( res.framesSkipped )
                        .arg( res.elapsedSeconds, 0, 'f', 1 ));
+            /* IN-APP-BATCH-GPU-EXPORT-GATE-1: with GPU export requested, say how many frames it produced. */
+            if( !qEnvironmentVariableIsEmpty( "MLVAPP_GPU_EXPORT" ) )
+                BatchLogger::out(QStringLiteral("[BATCH] GPU_EXPORT %1 gpuFrames=%2 frames=%3\n")
+                           .arg( baseName )
+                           .arg( res.gpuFrames )
+                           .arg( res.framesExported ));
             succeeded++;
         }
         else
