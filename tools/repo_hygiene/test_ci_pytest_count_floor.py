@@ -77,6 +77,7 @@ def baseline(min_reported: int, min_ran: int) -> dict:
         "steps": {
             "s": {
                 "job": "j",
+                "modules": ["tests.test_a", "test_suite"],
                 "min_reported": min_reported,
                 "min_ran": min_ran,
                 "measured": {"run": 1, "head": "0" * 40, "reported": min_reported + 2, "ran": min_ran + 2},
@@ -312,6 +313,35 @@ class CommittedBaselineTests(unittest.TestCase):
                 self.assertEqual(entry["min_ran"], measured["ran"] - margin(measured["ran"]))
                 self.assertEqual(entry["min_reported"], measured["reported"] - margin(measured["reported"]))
 
+    def test_another_steps_report_copied_over_a_step_fails(self) -> None:
+        # Adversary r1 pass 2 A1 (literal input): `function python { Copy-Item <shard8-guardrails
+        # report> <demote report> }` before the demote pytest command; the copy holds 1900 reported
+        # and 1898 ran tests, far above the demote floor of 43.
+        data = self.load()
+        guardrails = ["tests.coordination.test_defect_ledger", "tests.docs.test_rule_coverage_census",
+                      "tools.coordination.stuck_queue_checks.test_stuck_queue_checks.TestX"]
+        cases = "".join(
+            f'<testcase classname="{guardrails[i % 3]}" name="test_{i}" time="0.01" />' for i in range(1900)
+        )
+        copied = (
+            '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
+            f'errors="0" failures="0" skipped="0" tests="1900" time="1">{cases}</testsuite></testsuites>'
+        )
+        self.assertEqual(floor_module().floor_problems("shard8-guardrails", copied, data), [])
+        problems = floor_module().floor_problems("shard8-demote-factory-bridge", copied, data)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        # Every step refuses every other step's tests, including a package step (shard 8 names
+        # tests.coordination) against the modules the heavy jobs own.
+        steps = data["steps"]
+        for owner, entry in steps.items():
+            for module in entry["modules"]:
+                one = copied.replace(guardrails[0], module).replace(guardrails[1], module).replace(guardrails[2], module)
+                for step in steps:
+                    with self.subTest(owner=owner, module=module, step=step):
+                        foreign = any("outside this step's modules" in p for p in floor_module().floor_problems(step, one, data))
+                        self.assertEqual(foreign, step != owner)
+        self.assertEqual(floor_module().owning_step("tests.coordination.test_doctrine_outbox_routes", steps), "shard8-guardrails")
+
     def test_baseline_problems_refuses_a_floor_lowered_without_a_measurement(self) -> None:
         data = self.load()
         step = next(iter(data["steps"]))
@@ -342,6 +372,58 @@ def job_steps(job: str) -> list[str]:
 # copying the pytest step's condition let `&& github.event_name == 'workflow_dispatch'` skip both on
 # every required event). Shard 8 is the matrix leg that runs them; every other job runs them always.
 ALLOWED_STEP_IF = {"repo-hygiene-python-windows-shard": "matrix.shard == 8"}
+
+
+def _block(*lines: str) -> str:
+    return "|\n" + "".join("          " + line + "\n" for line in lines)
+
+
+# Each required pytest step, whole (adversary r1 pass 2 A1: a `function python { ... }` line put in
+# front of the unchanged command replaced pytest with a step that copied another step's report).
+# The floor binds the report to the step's modules at run time; this pins the step that writes it.
+PYTEST_STEPS = {
+    "shard8-guardrails": ("Run coordination and self-healing guardrails", _block(
+        "python -m pytest `",
+        "  tools\\coordination\\stuck_queue_checks\\test_stuck_queue_checks.py `",
+        "  tests\\coordination `",
+        "  tests\\docs `",
+        "  --ignore=tests\\coordination\\test_lane_containment.py `",
+        "  --ignore=tests\\coordination\\test_doctrine_outbox.py `",
+        "  --ignore=tests\\coordination\\test_doctrine_outbox_concerns.py `",
+        "  --ignore=tests\\coordination\\test_doctrine_outbox_hooks.py `",
+        "  --ignore=tests\\coordination\\test_retire_lane_worktree.py `",
+        "  --ignore=tests\\coordination\\test_build_guard.py `",
+        "  --ignore=tests\\coordination\\test_heavy_slot_ab.py `",
+        "  --ignore=tests\\coordination\\test_heavy_slot_order_proof.py `",
+        "  --ignore=tests\\coordination\\test_lane_dirty_save.py `",
+        "  -q",
+    )),
+    "shard8-demote-factory-bridge": ("Run demote-factory-bridge refusal-path tests", _block(
+        "python -m pytest `", "  tools\\coordination\\test_demote_factory_bridge.py `", "  -q",
+    )),
+    "lane-containment": ("Run lane containment tests", "python -m pytest tests\\coordination\\test_lane_containment.py -q\n"),
+    "coordination-heavy": ("Run heavy coordination tests", _block(
+        "python -m pytest `",
+        "  tests\\coordination\\test_doctrine_outbox.py `",
+        "  tests\\coordination\\test_doctrine_outbox_concerns.py `",
+        "  tests\\coordination\\test_doctrine_outbox_hooks.py `",
+        "  tests\\coordination\\test_retire_lane_worktree.py `",
+        "  -q",
+    )),
+    "slot-heavy": ("Run heavy slot and dirty-save tests", _block(
+        "python -m pytest `",
+        "  tests\\coordination\\test_heavy_slot_ab.py `",
+        "  tests\\coordination\\test_heavy_slot_order_proof.py `",
+        "  tests\\coordination\\test_lane_dirty_save.py `",
+        "  -q",
+    )),
+    "guardrails-heavy": ("Run heavy guardrail tests", _block(
+        "python -m pytest `",
+        "  tools\\coordination\\test_coordination_guardrails.py `",
+        "  tests\\coordination\\test_build_guard.py `",
+        "  -q",
+    )),
+}
 _ANY_IF_KEY = re.compile(r"(?m)^[ \t]+[\"']?if[\"']?[ \t]*:.*$")
 
 
@@ -379,6 +461,19 @@ def wiring_problems(workflow_text: str) -> list[str]:
             seen[name] = job_id
             if _ANY_IF_KEY.findall(code) != if_lines:
                 problems.append(f"{where}: step condition {_ANY_IF_KEY.findall(code)} is not {if_lines}")
+            if name in PYTEST_STEPS:
+                title, body = PYTEST_STEPS[name]
+                whole = (
+                    f"      - name: {title}\n"
+                    + "".join(line + "\n" for line in if_lines)
+                    + "        shell: pwsh\n        env:\n"
+                    + f"          PYTEST_ADDOPTS: --junitxml='${{{{ runner.temp }}}}/pytest-floor-{name}.xml'\n"
+                    + "        run: " + body
+                )
+                if code.rstrip("\n") + "\n" != whole:
+                    problems.append(f"{where}: the step is not exactly the committed pytest step:\n{code}")
+            else:
+                problems.append(f"{where}: {name} is not a required pytest step")
             if index + 1 >= len(steps):
                 problems.append(f"{where}: no floor check follows it")
                 continue
@@ -437,6 +532,23 @@ class WorkflowWiringTests(unittest.TestCase):
                     "      - name: Check the test-count floor of slot-heavy\n" + spelling,
                 )
                 self.assertTrue(wiring_problems(text))
+
+    def test_a_shadowing_line_before_the_pytest_command_is_refused(self) -> None:
+        # Adversary r1 pass 2 A1 (literal input) and pass 10 A1 of #948 (`function python { }`).
+        command = "          python -m pytest `\n            tools\\coordination\\test_demote_factory_bridge.py `\n"
+        copy = (
+            "          function python { Copy-Item \"$env:RUNNER_TEMP\\pytest-floor-shard8-guardrails.xml\" "
+            "\"$env:RUNNER_TEMP\\pytest-floor-shard8-demote-factory-bridge.xml\" }\n"
+        )
+        for line in (copy, "          function python { }\n", "          Set-Alias python echo\n"):
+            with self.subTest(line=line):
+                self.assertTrue(wiring_problems(self.mutate(command, line + command)))
+        # Anything appended to a one-line command, or a changed shell, is refused too.
+        self.assertTrue(wiring_problems(self.mutate("test_lane_containment.py -q\n", "test_lane_containment.py -q -x\n")))
+        self.assertTrue(wiring_problems(self.mutate(
+            "      - name: Run heavy guardrail tests\n        shell: pwsh\n",
+            "      - name: Run heavy guardrail tests\n        shell: bash\n",
+        )))
 
     def test_a_removed_or_loosened_floor_check_is_refused(self) -> None:
         check = (

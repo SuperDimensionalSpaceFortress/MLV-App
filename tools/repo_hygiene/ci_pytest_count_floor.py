@@ -12,8 +12,10 @@ pytest's shlex split) and the step after it runs
 
 which fails the job when the report is missing or unreadable, or when pytest REPORTED (collected and
 not deselected) or RAN (reported and not skipped or xfailed) fewer tests than the step's committed
-floor in ci_pytest_count_floor.json, or when the report records a failed or errored test (the
-pytest step's exit code was swallowed). A text pin on the workflow can be dodged by a spelling it does
+floor in ci_pytest_count_floor.json, when the report records a failed or errored test (the
+pytest step's exit code was swallowed), or when it holds a test outside the step's committed
+``modules`` (another step's report copied over this one). A step owns a junit classname when one of
+its modules or packages is the most specific match for it across all steps. A text pin on the workflow can be dodged by a spelling it does
 not read (``function python { }``, ``PYTEST_ADDOPTS: --collect-only``, an attached ``-ktest_x``, a
 conftest that deselects or skips); every one of those changes the counts pytest itself reports, so
 this check catches the whole class at run time, whatever the YAML says.
@@ -85,7 +87,29 @@ def baseline_problems(data: object) -> list[str]:
                 )
         if _count(measured.get("ran")) and _count(measured.get("reported")) and measured["ran"] > measured["reported"]:
             problems.append(f"baseline: step {step!r} measured more ran than reported tests")
+        modules = entry.get("modules")
+        if not (isinstance(modules, list) and modules and all(isinstance(m, str) and _MODULE.match(m) for m in modules)):
+            problems.append(f"baseline: step {step!r} names no dotted test modules or packages")
+    owners: dict[str, str] = {}
+    for step, entry in steps.items():
+        for module in entry.get("modules") or [] if isinstance(entry, dict) else []:
+            if isinstance(module, str) and owners.setdefault(module, step) != step:
+                problems.append(f"baseline: module {module!r} is named by steps {owners[module]!r} and {step!r}")
     return problems
+
+
+_MODULE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def owning_step(classname: str, steps: dict) -> str | None:
+    """The step whose committed module list holds ``classname`` most specifically (a module or
+    package matches itself and anything under it), or None when no step's does."""
+    best, best_len = None, -1
+    for step, entry in steps.items():
+        for module in entry["modules"]:
+            if (classname == module or classname.startswith(module + ".")) and len(module) > best_len:
+                best, best_len = step, len(module)
+    return best
 
 
 def report_counts(report_text: str) -> tuple[int, int]:
@@ -141,8 +165,17 @@ def floor_problems(step: str, report_text: str | None, baseline: object) -> list
         return [f"{step}: the junit report is missing: pytest never ran, or something other than pytest ran"]
     try:
         reported, ran = report_counts(report_text)
+        classnames = [case.get("classname") or "" for suite in _suites(report_text) for case in suite.iter("testcase")]
     except ValueError as exc:
         return [f"{step}: {exc}"]
+    # Bind the report to this step's own tests (adversary r1 pass 2 A1: a shadowed `python` copied
+    # shard 8's guardrails report over the demote step's, and its counts cleared the demote floor).
+    foreign = [c for c in classnames if owning_step(c, baseline["steps"]) != step]  # type: ignore[index]
+    if foreign:
+        problems.append(
+            f"{step}: the report holds {len(foreign)} tests outside this step's modules "
+            f"{entry['modules']}, e.g. {sorted(set(foreign))[:3]} (another step's report, or a forged one)"
+        )
     if reported < entry["min_reported"]:
         problems.append(
             f"{step}: pytest reported {reported} tests, under the committed floor of {entry['min_reported']} "

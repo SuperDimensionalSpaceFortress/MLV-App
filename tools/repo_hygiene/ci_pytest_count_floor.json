@@ -4,6 +4,7 @@
   "steps": {
     "shard8-guardrails": {
       "job": "repo-hygiene-python-windows-shard",
+      "modules": ["tools.coordination.stuck_queue_checks.test_stuck_queue_checks", "tests.coordination", "tests.docs"],
       "min_reported": 1862,
       "min_ran": 1860,
       "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 1900, "ran": 1898},
@@ -11,6 +12,7 @@
     },
     "shard8-demote-factory-bridge": {
       "job": "repo-hygiene-python-windows-shard",
+      "modules": ["tools.coordination.test_demote_factory_bridge"],
       "min_reported": 43,
       "min_ran": 43,
       "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 45, "ran": 45},
@@ -18,6 +20,7 @@
     },
     "lane-containment": {
       "job": "repo-hygiene-python-windows-containment",
+      "modules": ["tests.coordination.test_lane_containment"],
       "min_reported": 474,
       "min_ran": 474,
       "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 484, "ran": 484},
@@ -25,6 +28,7 @@
     },
     "coordination-heavy": {
       "job": "repo-hygiene-python-windows-coordination-heavy",
+      "modules": ["tests.coordination.test_doctrine_outbox", "tests.coordination.test_doctrine_outbox_concerns", "tests.coordination.test_doctrine_outbox_hooks", "tests.coordination.test_retire_lane_worktree"],
       "min_reported": 2143,
       "min_ran": 2138,
       "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 2187, "ran": 2182},
@@ -32,6 +36,7 @@
     },
     "slot-heavy": {
       "job": "repo-hygiene-python-windows-slot-heavy",
+      "modules": ["tests.coordination.test_heavy_slot_ab", "tests.coordination.test_heavy_slot_order_proof", "tests.coordination.test_lane_dirty_save"],
       "min_reported": 852,
       "min_ran": 833,
       "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 870, "ran": 851},
@@ -39,6 +44,7 @@
     },
     "guardrails-heavy": {
       "job": "repo-hygiene-python-windows-guardrails-heavy",
+      "modules": ["tools.coordination.test_coordination_guardrails", "tests.coordination.test_build_guard"],
       "min_reported": 1305,
       "min_ran": 1305,
       "measured": {"run": 46469639007, "head": "58a0353f7828c5174b544c71966d8db186bf00ab", "reported": 1332, "ran": 1332},
