@@ -7817,7 +7817,8 @@ function Get-AttrCudaMeasuredSessionRecordText {
     if ($MeasuredSessionId -cnotmatch '^[0-9]+\z') { return '' }
     $kept = @()
     # r2 (adversary A2): a line break of ANY kind (CRLF, CR, LF, VT, FF, NEL, U+2028, U+2029) ends a record, not only LF -- one record's text never runs on into the next.
-    foreach ($line in ([regex]::Split($LogText, '\r\n|[\r\n\v\f\x85\p{Zl}\p{Zp}]'))) {
+    # r3: written as Replace-to-LF then .Split() (both on the spliced-body scan's admitted list); [regex]::Split is not, and the break set and the result are the same.
+    foreach ($line in ([regex]::Replace($LogText, '\r\n|[\r\n\v\f\x85\p{Zl}\p{Zp}]', "`n").Split([char]10))) {
         foreach ($name in $RecordName) {
             $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$).*)')))
             if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {
