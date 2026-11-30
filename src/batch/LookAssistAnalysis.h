@@ -827,7 +827,8 @@ bool lookAssistAlexaOwnsGradationCurve( const QString &curve );
  * lookAssistVision50dOwnsGradationCurve or lookAssistAlexaOwnsGradationCurve. */
 bool lookAssistGradeOwnsGradationCurve( const QString &curve );
 
-/* The curve to keep when a Look Assist grade's (Film's or Kodak Vision3 50D's) recorded baseline is put back: the baseline
+/* The curve to keep when a Look Assist grade's (Film's, Kodak Vision3 50D's or ARRI Alexa's) recorded baseline is put back
+ * (ownership is by shape on purpose, across flavors; see lookAssistGradationCurveAfterFilmRestore): the baseline
  * while a grade still owns the current curve (lookAssistGradeOwnsGradationCurve), otherwise the current curve (the user
  * edited it after the grade was laid; the edit is kept, and the caller clears the baseline either way, so the grade's
  * ownership is retired). The name is Film's, kept for its call sites. */

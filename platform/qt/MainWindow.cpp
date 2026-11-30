@@ -18627,10 +18627,11 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     restoreLookAssistBaselineGradationCurve( receipt );
 }
 
-// The Film grade's curve baseline: non-empty only while the Film grade replaced the user's (default) curve. Putting it back
-// clears it, so every analysis measures at the user's own curve and a later Classic / Cinematic grade carries no trace.
-// The baseline goes back only while Film still owns the curve the widget shows; a user's edit of the laid curve is kept
-// (and Film's ownership retired with the cleared field), as the user-curve rule keeps any other user curve.
+// The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the user's
+// (default) curve. Putting it back clears it, so every analysis measures at the user's own curve and a later Classic /
+// Cinematic grade carries no trace. The baseline goes back only while a grade still owns the curve the widget shows (by
+// shape, across flavors: lookAssistGradeOwnsGradationCurve); a user's edit of the laid curve is kept (and the grade's
+// ownership retired with the cleared field), as the user-curve rule keeps any other user curve.
 void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
@@ -18641,7 +18642,7 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     ui->labelCurves->setConfiguration( curve );
 }
 
-// Lays the grade's curve (Film's or Kodak Vision3 50D's) over the finished balance, on the receipt and on the curve widget
+// Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over the finished balance, on the receipt and on the curve widget
 // (which pushes it to the live processing object), and only over a default curve: a user's curve is kept. Classic and
 // Cinematic return "none" untouched. The widget is what the user sees (the receipt's copy can lag an edit), so the
 // decision is made on it.
@@ -19336,7 +19337,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int raw_w_copy = raw_w;
         int raw_h_copy = raw_h;
 
-        // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film and Vision50d.
+        // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film, Vision50d and Alexa.
         const QString dispatchFilmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor )
             ? QStringLiteral(" grade=") + lookAssistGradeDecision( flavor, ui->labelCurves->configuration() )
             : QString();
@@ -21003,7 +21004,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied
-    // grade= is appended after flavor=, and only for Film and Vision50d, so a Classic or Cinematic line stays byte-identical.
+    // grade= is appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical.
     // No '%' in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
     logInteractionEvent(
