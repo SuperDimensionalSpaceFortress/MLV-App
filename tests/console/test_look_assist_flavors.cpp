@@ -1195,6 +1195,46 @@ TEST(LookAssistFlavors, TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheC
     ASSERT_TRUE( lookAssistAlexaGradeId() == QLatin1String( "alexa-v1" ) );
 }
 
+TEST(LookAssistFlavors, ANanPointIsNeverAGradesCurveSoTheOffRestoreKeepsTheUsersEdit)
+{
+    // LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A1): an off receipt whose curve is the Alexa Shade curve with one point
+    // edited to nan. A NaN difference is never within 1e-6, so no grade owns that curve, the off restore keeps it and the
+    // default-curve test refuses a default curve carrying a nan.
+    const QString edited = QStringLiteral("1e-5;nan;0.18;0.176;0.45;0.455;0.70;0.688;0.88;0.835;1;0.945;?1e-5;1e-5;0.35;0.354;0.65;0.657;1;1;?1e-5;1e-5;0.35;0.351;0.65;0.651;1;1;?1e-5;1e-5;0.35;0.347;0.65;0.646;1;1;");
+    const QString identity = QStringLiteral("1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;");
+    QTemporaryDir tempDir;
+    ASSERT_TRUE( tempDir.isValid() );
+    const QString path = tempDir.filePath( QStringLiteral("alexa-nan-off.marxml") );
+    QFile file( path );
+    ASSERT_TRUE( file.open( QIODevice::WriteOnly | QIODevice::Text ) );
+    QTextStream out( &file );
+    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<receipt version=\"4\" mlvapp=\"test\">\n"
+        << "  <lookAssistEnabled>0</lookAssistEnabled>\n  <lookAssistFlavor>alexa</lookAssistFlavor>\n"
+        << "  <gradationCurve>" << edited << "</gradationCurve>\n"
+        << "  <lookAssistBaselineGradationCurve>" << identity << "</lookAssistBaselineGradationCurve>\n"
+        << "</receipt>\n";
+    file.close();
+    ReceiptSettings receipt;
+    QString error;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &receipt, &error ) );
+    ASSERT_TRUE( receipt.gradationCurve() == edited );
+    ASSERT_FALSE( receipt.lookAssistBaselineGradationCurve().isEmpty() );
+    ASSERT_FALSE( lookAssistAlexaOwnsGradationCurve( receipt.gradationCurve() ) );
+    ASSERT_FALSE( lookAssistGradeOwnsGradationCurve( receipt.gradationCurve() ) );
+    ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( receipt.gradationCurve(), receipt.lookAssistBaselineGradationCurve() )
+                 == edited );
+    // The same nan in a Vision3 50D and a default curve.
+    QStringList v = lookAssistVision50dGradationCurve( LookAssistScene::Shade ).split( QLatin1Char('?') );
+    ASSERT_EQ( 4, static_cast<int>( v.size() ) );
+    v[1] = QStringLiteral("1e-05;nan;0.5;0.5035;1;1;");
+    ASSERT_FALSE( lookAssistVision50dOwnsGradationCurve( v.join( QLatin1Char('?') ) ) );
+    ASSERT_FALSE( lookAssistIsDefaultGradationCurve( QStringLiteral("1e-05;nan;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;") ) );
+    ASSERT_FALSE( lookAssistIsDefaultGradationCurve( QStringLiteral("1e-05;1e-05;nan;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;") ) );
+    ASSERT_TRUE( lookAssistGradeDecision( LookAssistFlavor::Alexa,
+                                          QStringLiteral("1e-05;nan;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;") )
+                 == QLatin1String( "skipped_user_curve" ) );
+}
+
 TEST(LookAssistFlavors, TheVision50dReceiptElementIsWrittenAndReadBack)
 {
     // Written: the GUI writer keeps the element for any non-Classic flavor (its two guards are pinned by

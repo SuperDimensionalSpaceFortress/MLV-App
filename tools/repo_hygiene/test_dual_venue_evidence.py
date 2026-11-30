@@ -11776,6 +11776,49 @@ class GeneratorWarmUpIsOptInPerClassTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class LookFlavorSpellingIsCanonicalTests(unittest.TestCase):
+    """LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2): ValidateSet binds a flavor case-insensitively (-LookFlavor ALEXA), while the app
+    reports its one lowercase spelling (look_assist_flavor=alexa) and the job compares the two ordinally (-ceq). The generator and the
+    flavor-pair composer therefore canonicalize the flavor they bound, so every accepted spelling is the one the app reports."""
+
+    setUpClass = classmethod(GeneratorByteIdentityAndVariantTests.setUpClass.__func__)
+    tearDownClass = classmethod(GeneratorByteIdentityAndVariantTests.tearDownClass.__func__)
+    warm_first = False   # a handful of requests: nothing to warm
+    generate = GeneratorByteIdentityAndVariantTests.generate
+    generator_command = classmethod(GeneratorByteIdentityAndVariantTests.generator_command.__func__)
+    parse_errors = GeneratorByteIdentityAndVariantTests.parse_errors
+
+    def test_an_uppercase_look_flavor_is_honoured_when_the_app_reports_its_canonical_spelling(self) -> None:
+        for spelling, canonical in (("ALEXA", "alexa"), ("Vision50D", "vision50d"), ("alexa", "alexa")):
+            job = self.generate(GENERATOR, f"look-{spelling}.job.ps1", ["-ForceLookAssist", "-ContactSheet", "-LookFlavor", spelling])
+            text = job.read_text(encoding="utf-8")
+            self.assertIn(f"$LookFlavor = '{canonical}'", text, spelling)
+            if spelling != canonical:
+                self.assertNotIn(f"$LookFlavor = '{spelling}'", text, spelling)
+            # the job's own honoured comparison, unchanged, on the flavor the job now carries and the app's report
+            self.assertIn("lookFlavorHonored = $(if ($LookLeg) { $lfReported -ceq $LookFlavor } else { $null })", text)
+            line = next(l.strip() for l in text.splitlines() if l.strip().startswith("$LookFlavor = '"))
+            proc = run_pwsh(["-Command", f"{line}; $lfReported = '{canonical}'; [string]($lfReported -ceq $LookFlavor)"])
+            self.assertEqual(proc.stdout.strip(), "True", f"{spelling}: {proc.stdout}{proc.stderr}")
+
+    def test_the_flavor_pair_composer_reads_an_uppercase_third_flavor_as_its_canonical_spelling(self) -> None:
+        missing = self.tmp / "no-such-receipt.json"
+        out = self.tmp / "pair-out"
+        script = DV / "New-VenueFlavorPair.ps1"
+        base = ["-File", str(script), "-ClassicReceipt", str(missing), "-CinematicReceipt", str(missing), "-OutDir", str(out)]
+        # FILM is film: a two-side pair, so no PAIR_THIRD_FLAVOR_NEEDS_TRIO (it fails later, on the missing receipt)
+        proc = run_pwsh([*base, "-ThirdFlavor", "FILM"])
+        self.assertNotIn("PAIR_THIRD_FLAVOR_NEEDS_TRIO", proc.stdout + proc.stderr)
+        # VISION50D still needs the trio, and the refusal names the canonical spelling
+        proc = run_pwsh([*base, "-ThirdFlavor", "VISION50D"])
+        self.assertIn("PAIR_THIRD_FLAVOR_NEEDS_TRIO -ThirdFlavor vision50d ", proc.stdout + proc.stderr)
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("$ThirdFlavor = $ThirdFlavor.ToLowerInvariant()", text)
+        gen = GENERATOR.read_text(encoding="utf-8")
+        self.assertIn("$LookFlavor = $LookFlavor.ToLowerInvariant()", gen)
+
+
+@requires_windows_pwsh
 class VisualCaptureGeneratorTests(unittest.TestCase):
     """-VisualCapture adds exactly three bracketed regions to the job (helpers + probe + argument; the PresentMon window cut; the publish) and nothing else."""
 
