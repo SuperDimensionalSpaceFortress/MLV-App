@@ -613,13 +613,15 @@ function Invoke-PinnedPayloadInstall {
             $result.reason = "extractor-contract-unsupported: the extractor $extractorPath rejected the arguments this wrapper must pass (--transaction-id, --record-only, --verify-installed): that RepoRoot checkout predates the extractor contract; nothing was installed; use a RepoRoot whose extractor accepts them$(if ($errorLine) { " [$([string]$errorLine[0])]" })"
             return [pscustomobject]$result
         }
-        # r2 STOP RULE: a -RepoRoot checkout owned by another account ("dubious ownership") is refused by the extractor's git helper with a
-        # message that starts `git-ownership-refused:` and names `git config --global safe.directory "<path>"`. Only the extractor's own
-        # `... extraction: FAIL: ...` line earns the token (a note that merely quotes it does not); `reason` keeps the whole line, remedy included.
-        $ownership = @($stderrTrim -split "`r?`n" | Where-Object { $_ -cmatch '^vendored native payload extraction: FAIL: .*\bgit-ownership-refused: ' } | Select-Object -First 1)
-        if ($result.exitCode -eq 1 -and $ownership.Count -gt 0) {
+        # r3 (adversary a9b9404e-A2, the class: a failure classified by TEXT an attacker-influenced string can reach): a -RepoRoot checkout
+        # owned by another account ("dubious ownership") makes the extractor exit with ITS DEDICATED CODE, git_env.OWNERSHIP_EXIT_CODE, which
+        # it returns only when a GitOwnershipRefusal ended the run (decided by exception TYPE). The token is keyed on that code and on nothing
+        # in stderr: a manifest path that quotes `git-ownership-refused:` is an ordinary exit 1. `reason` carries the extractor's message,
+        # which names `git config --global safe.directory "<path>"`. A test pins this number to the Python constant.
+        $ownershipExitCode = 75
+        if ($result.exitCode -eq $ownershipExitCode) {
             $result.refusal = 'git-ownership-refused'
-            $result.reason = "git-ownership-refused: the extractor exited 1 and nothing was installed: $([string]$ownership[0])"
+            $result.reason = "git-ownership-refused: the extractor exited $ownershipExitCode (its ownership exit code) and nothing was installed: $stderrTrim"
             return [pscustomobject]$result
         }
         $result.reason = "the extractor exited $($result.exitCode): $($result.stderr.Trim())"

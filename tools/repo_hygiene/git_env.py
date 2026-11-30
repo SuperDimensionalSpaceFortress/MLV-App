@@ -23,7 +23,6 @@ What it does NOT do: choose the repository (``-C`` still does), change stdout/st
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 from pathlib import Path
 from typing import Mapping
@@ -40,33 +39,71 @@ def clean_git_environment(env: Mapping[str, str] | None = None) -> dict[str, str
 
 
 OWNERSHIP_TOKEN = "git-ownership-refused"
-_OWNERSHIP_LINE = re.compile(r"^fatal: detected dubious ownership in repository at '.+'\r?$", re.MULTILINE)
+# The extractor CLI returns this exit code, and only this, when ``GitOwnershipRefusal`` ended its run (any exception chain that holds one);
+# the PowerShell wrapper (``$ownershipExitCode`` in tools/release-runtime-admission.psm1) keys its ``refusal`` token on it. A test pins the
+# two numbers together. It is a code, not text, because text in the extractor's stderr can carry a string an attacker influences (a manifest
+# path that quotes the token, adversary a9b9404e-A2).
+OWNERSHIP_EXIT_CODE = 75
 
 
 class GitOwnershipRefusal(OSError):
     """git refused ``repo_root`` as "dubious ownership": the checkout belongs to another account (a sandbox user, an administrator).
 
     An ``OSError`` so every caller that already turns a git that cannot run into its own refusal (and the CLI's ``except OSError``) reports
-    it with this text; the message starts with the stable token the PowerShell wrapper keys on and names the remedy.
+    it with this text; the message starts with the stable token and names the remedy. The CLI turns it into ``OWNERSHIP_EXIT_CODE``.
     """
 
 
-def _stderr_text(done: subprocess.CompletedProcess) -> str:
-    stderr = done.stderr
-    return stderr.decode("utf-8", "replace") if isinstance(stderr, (bytes, bytearray)) else (stderr or "")
+def ownership_refusal_in(exc: BaseException | None) -> bool:
+    """True when ``exc`` or anything on its ``__cause__`` / ``__context__`` chain is a ``GitOwnershipRefusal`` (the library wraps it in
+    ``PayloadIntegrityError(...) from exc``). The test is by TYPE; the message text is never read."""
+    seen: set[int] = set()
+    pending = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, GitOwnershipRefusal):
+            return True
+        pending.extend((current.__cause__, current.__context__))
+    return False
 
 
-def _ownership_refusal(repo_root: Path, done: subprocess.CompletedProcess) -> GitOwnershipRefusal | None:
-    """The typed refusal when ``done`` is git's ownership failure, else ``None``.
+def _start_git(argv_tail: list[str], *, text: bool) -> subprocess.CompletedProcess:
+    """The ONE place a git child is spawned: no inherited ``GIT_*`` variable, output captured, no console window."""
+    return subprocess.run(
+        ["git", *argv_tail],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        env=clean_git_environment(),
+        creationflags=no_window_flags(),
+    )
 
-    git's message is one whole line, ``fatal: detected dubious ownership in repository at '<path>'``. Only that line, with exit 128, is the
-    refusal (adversary 374c6f04-A1): the words alone are not, because a configuration error can quote them
-    (``fatal: bad boolean config value 'dubious ownership' for 'core.bare'``) and that failure keeps its own diagnostic and return code.
-    A localized git prints another sentence and so stays a plain failure, which is the safe direction (the caller still refuses).
+
+def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
+    """The typed refusal when git ITSELF says ownership is the only thing standing between it and ``repo_root``, else ``None``.
+
+    Behaviour, not words (adversary a9b9404e-A1: r2 matched git's message line and a config value holding a newline put that line into git's
+    own ``bad boolean config value`` message). Two fixed, inert probes, ``git -C <root> rev-parse --git-dir``, and no output is read:
+    1. WITHOUT any config: if git can read the checkout, ownership is not the problem, so the failure keeps its return code.
+    2. With ``-c safe.directory=<this exact checkout>`` (one command-line pair we write ourselves, never inherited config, never ``*``): if git
+       can read it now, the one thing that changed was git's ownership rule, so git itself says this is a foreign-owned checkout.
+    The result is only a classification and is never used to admit anything. The probe is the fixed ``rev-parse --git-dir`` and not the caller's
+    own command, because the checkout is another account's: re-running arbitrary arguments there (``hash-object`` runs clean filters, ``status``
+    runs ``core.fsmonitor``) would execute that account's repository configuration, which is exactly what git's refusal protects against;
+    ``core.fsmonitor=false`` is passed as well. A git that cannot make the second probe succeed (an old git, a path it spells differently)
+    leaves the failure plain, which is the safe direction: the caller still refuses.
     """
-    if done.returncode != 128 or _OWNERSHIP_LINE.search(_stderr_text(done)) is None:
+    plain = ["-C", str(repo_root), "rev-parse", "--git-dir"]
+    if _start_git(plain, text=False).returncode == 0:
         return None
-    path = repo_root.as_posix()
+    path = repo_root.resolve().as_posix()  # git compares the real path of the checkout
+    lifted =["-C", str(repo_root), "-c", f"safe.directory={path}", "-c", "core.fsmonitor=false", "rev-parse", "--git-dir"]
+    if _start_git(lifted, text=False).returncode != 0:
+        return None
     return GitOwnershipRefusal(
         f'{OWNERSHIP_TOKEN}: git will not read {path} because it is owned by another account ("dubious ownership"); nothing was admitted. '
         f'Remedy: run `git config --global safe.directory "{path}"` as the account that runs this tool, then retry.'
@@ -77,22 +114,15 @@ def run_git(repo_root: Path, *args: str, check: bool = False, text: bool = False
     """``git -C <repo_root> <args...>`` with stdout and stderr captured and no inherited ``GIT_*`` variable.
 
     r2 STOP RULE: NO git config reaches the child (r1 carried inherited ``safe.directory`` entries across the strip and four adversary passes
-    found four ways for that parsing to disagree with git). A checkout owned by another account makes git exit 128 with "dubious
-    ownership"; that raises ``GitOwnershipRefusal`` naming ``git config --global safe.directory <path>``. Every other failure keeps its
-    return code (or, with ``check=True``, raises ``CalledProcessError``).
+    found four ways for that parsing to disagree with git). A command that exits 128 is probed once (``_ownership_refusal``): when git itself
+    lifts the failure with ``safe.directory=<this checkout>`` it raises ``GitOwnershipRefusal`` naming ``git config --global safe.directory
+    <path>``. Every other failure keeps its return code (or, with ``check=True``, raises ``CalledProcessError``).
     """
-    done = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=text,
-        env=clean_git_environment(),
-        creationflags=no_window_flags(),
-    )
-    refusal = _ownership_refusal(repo_root, done)
-    if refusal is not None:
-        raise refusal
+    done = _start_git(["-C", str(repo_root), *args], text=text)
+    if done.returncode == 128:
+        refusal = _ownership_refusal(repo_root)
+        if refusal is not None:
+            raise refusal
     if check:
         done.check_returncode()
     return done

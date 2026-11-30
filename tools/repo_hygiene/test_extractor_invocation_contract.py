@@ -94,7 +94,11 @@ def _spawn_lines(source: str) -> list[int]:
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in functions:
                 lines.append(node.lineno)
-            elif node.func.id in {"getattr", "__import__", "eval", "exec"} and node.args:
+            elif node.func.id == "__import__":
+                # a9b9404e-A3: a dynamic importer hands out any module under a name the scan never saw, whatever its argument looks like
+                # (`'sub' + 'process'`, a variable); the call itself is the offender.
+                lines.append(node.lineno)
+            elif node.func.id in {"getattr", "eval", "exec"} and node.args:
                 first = node.args[0]
                 if (isinstance(first, ast.Name) and first.id in modules) or (isinstance(first, ast.Constant) and first.value == "subprocess"):
                     lines.append(node.lineno)

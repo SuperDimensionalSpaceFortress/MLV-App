@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .git_env import run_git
+from .git_env import OWNERSHIP_EXIT_CODE, ownership_refusal_in, run_git
 from .vendored_native_payloads import (
     DEFAULT_MANIFEST,
     ArchiveView,
@@ -422,7 +422,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     except (OSError, PayloadIntegrityError) as exc:
         print(f"vendored native payload extraction: FAIL: {exc}", file=sys.stderr)
-        return 1
+        # a9b9404e-A2: the wrapper keys its ownership refusal on this EXIT CODE, chosen by the exception's TYPE (anywhere on its chain), never
+        # on text, which can quote the token (a manifest path) without being an ownership failure.
+        return OWNERSHIP_EXIT_CODE if ownership_refusal_in(exc) else 1
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
