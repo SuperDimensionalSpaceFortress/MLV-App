@@ -11,6 +11,16 @@
 
 namespace batch_job {
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A2): the folder Windows makes of an output name. Win32 drops
+ * the trailing dots and spaces of a path's last part and compares names without case, so "A", "A." and "a . ."
+ * are one folder. Two names with the same key export into one folder; an empty key is the destination itself. */
+static QString windowsFolderKey( const QString &name )
+{
+    QString n = name;
+    while( !n.isEmpty() && ( n.endsWith( QLatin1Char('.') ) || n.endsWith( QLatin1Char(' ') ) ) ) n.chop( 1 );
+    return n.toCaseFolded();
+}
+
 /* fable key3 B2: a job field is validated like the typed flag it stands for. A field of the wrong JSON type
  * or out of range refuses the job (exit 2, naming the field) instead of falling back to a default. */
 static bool readString( const QJsonObject &o, const char *key, const QString &fallback, QString *out, QString *error,
@@ -157,7 +167,8 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
     }
     /* fable key3 B1: two clips whose names expand to the same output would write into one folder or file, the
      * second replacing the first (or, with resume, being reported already complete). Refuse the job before any
-     * export, naming both clips. Compared case-insensitively: on Windows A001 and a001 are the same folder. */
+     * export, naming both clips. Compared as Windows names its folders (r2, adversary a423ff7f A2): without case, and
+     * without trailing dots and spaces, so A001, a001 and "A001." are the same folder. */
     QHash<QString, int> seen;
     for( int i = 0; i < j.clips.size(); ++i )
     {
@@ -168,7 +179,7 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
             if( error ) *error = nameError;
             return false;
         }
-        const QString key = name.toCaseFolded();
+        const QString key = windowsFolderKey( name );
         const auto it = seen.constFind( key );
         if( it != seen.constEnd() )
         {
@@ -274,7 +285,9 @@ QString outputNameFor( const BatchJob &job, int index, QString *error )
     {
         name = expandNamingRule( job.namingRule, QFileInfo( clip.path ).completeBaseName(), index + 1, job.name ).trimmed();
     }
-    if( name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")
+    /* r2 (adversary a423ff7f A2): a name of only dots and spaces ("...", ". .") is the destination folder itself on
+     * Windows, like "." and "..", so it leaves no folder of its own: refused with them. */
+    if( name.isEmpty() || windowsFolderKey( name ).isEmpty()
      || name.contains( QLatin1Char('/') ) || name.contains( QLatin1Char('\\') ) || name.contains( QLatin1Char(':') ) )
     {
         if( error ) *error = QStringLiteral("output name '%1' for clip %2 is empty or leaves the destination folder").arg( name ).arg( index + 1 );
@@ -311,7 +324,8 @@ QString folderOutputClash(const QStringList &clipPaths)
     QHash<QString, QString> seen;
     for( const QString &path : clipPaths )
     {
-        const QString key = QFileInfo( path ).completeBaseName().toCaseFolded();
+        /* r2 (adversary a423ff7f A2): base names "A" and "A." (from "A..<ext>") are one output folder too */
+        const QString key = windowsFolderKey( QFileInfo( path ).completeBaseName() );
         const auto it = seen.constFind( key );
         if( it != seen.constEnd() ) return QStringLiteral("%1 and %2").arg( it.value(), path );
         seen.insert( key, path );

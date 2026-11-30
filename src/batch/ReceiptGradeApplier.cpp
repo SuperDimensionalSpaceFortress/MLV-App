@@ -85,6 +85,18 @@ static bool splineTakesLine( const std::vector<float> &xsIn, const std::vector<f
     return true;
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A4): a channel with fewer than two points goes to the native
+ * setter too, which resets it (identity gradation, unused hue curve), as Curves / HueVsDiagram do when they clear the
+ * line and paint it. Skipping it kept whatever curve a processing object graded before still had. The native setters
+ * read no point when num < 2; the pointers still name real storage. */
+static void setGradationChannel( processingObject_t *processing, std::vector<float> &xs, std::vector<float> &ys,
+                                 uint8_t channel )
+{
+    float none = 0.0f;
+    processingSetGCurve( processing, static_cast<int>( xs.size() ), xs.empty() ? &none : xs.data(),
+                         ys.empty() ? &none : ys.data(), channel );
+}
+
 static void applyGradationCurve( processingObject_t *processing, const QString &config )
 {
     /* Curves.cpp: white, red, green, blue -> LINENR_W 0, LINENR_R 1, LINENR_G 2, LINENR_B 3. */
@@ -93,21 +105,21 @@ static void applyGradationCurve( processingObject_t *processing, const QString &
     for( int channel = 0; channel < lines.size(); channel++ )
     {
         splitPoints( lines.at( channel ), &xs, &ys );
-        if( xs.empty() ) continue;
-        processingSetGCurve( processing, static_cast<int>( xs.size() ), xs.data(), ys.data(),
-                             static_cast<uint8_t>( channel ) );
+        setGradationChannel( processing, xs, ys, static_cast<uint8_t>( channel ) );
     }
 }
 
 static void applyHueVsCurve( processingObject_t *processing, const QString &config, uint8_t channel )
 {
-    /* HueVsDiagram.cpp: HueVsHue 0, HueVsSaturation 1, HueVsLuminance 2, LuminanceVsSaturation 3. */
+    /* HueVsDiagram.cpp: HueVsHue 0, HueVsSaturation 1, HueVsLuminance 2, LuminanceVsSaturation 3.
+     * An empty string never reaches here (applyGrade refuses it: the widget keeps its curve); any other string
+     * clears the widget's line first, so a line without points resets the channel (r2, adversary a423ff7f A4). */
     const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
-    if( lines.isEmpty() ) return;
     std::vector<float> xs, ys;
-    splitPoints( lines.first(), &xs, &ys );
-    if( xs.empty() ) return;
-    processingSetHueVsCurves( processing, static_cast<int>( xs.size() ), xs.data(), ys.data(), channel );
+    if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+    float none = 0.0f;
+    processingSetHueVsCurves( processing, static_cast<int>( xs.size() ), xs.empty() ? &none : xs.data(),
+                              ys.empty() ? &none : ys.data(), channel );
 }
 
 static QByteArray localPathBytes( const QString &path )
@@ -354,7 +366,15 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         {
             QByteArray lutBytes = localPathBytes( lutName );
             char errorMessage[256] = { 0 };
-            if( load_lut( processing->lut, lutBytes.data(), errorMessage ) < 0 )
+            /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A3): start from no table, so a file the reader
+             * comes back from without a size line can never leave an earlier LUT in place; and a load that ends
+             * without a table apply_lut can use (dimension below 2, no cube) is as unloadable as a load error,
+             * never an enabled stage that apply_lut silently skips. */
+            unload_lut( processing->lut );
+            const int loaded = load_lut( processing->lut, lutBytes.data(), errorMessage );
+            if( loaded >= 0 && ( processing->lut->dimension < 2 || !processing->lut->cube ) )
+                qstrncpy( errorMessage, "No LUT table.", sizeof( errorMessage ) );
+            if( loaded < 0 || processing->lut->dimension < 2 || !processing->lut->cube )
             {
                 unload_lut( processing->lut );
                 result.warnings << QStringLiteral("LUT failed to load: %1 (%2)").arg( lutName, QString( errorMessage ) );

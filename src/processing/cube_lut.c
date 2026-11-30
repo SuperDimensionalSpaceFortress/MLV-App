@@ -188,6 +188,20 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
         }
     }
 
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A3): a file without a size line (an empty file, only a
+     * title or comments) or with a table apply_lut skips (size 0 or 1) is no LUT. It used to return 0 with the
+     * dimension of whatever table was loaded before, so an empty file kept an earlier LUT or applied nothing. */
+    if( !lut_size || lut->dimension < 2 || !lut->cube )
+    {
+        sprintf(error_message, "No LUT table.");
+#ifndef STDOUT_SILENT
+        printf("%s\n", error_message);
+#endif
+        unload_lut( lut );
+        fclose( fp );
+        return -5;
+    }
+
     if(i < lut_size) //File is too short
     {
         sprintf(error_message, "File too short.");

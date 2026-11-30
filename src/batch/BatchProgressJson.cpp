@@ -2,10 +2,13 @@
 
 #include <QElapsedTimer>
 #include <QJsonDocument>
+#include <QPair>
 #include <QRegularExpression>
 #include <QStringList>
+#include <QStringView>
 #include <QTextStream>
 
+#include <algorithm>
 #include <cstdio>
 #ifdef _WIN32
 #include <io.h>
@@ -80,6 +83,24 @@ void BatchProgressJson::setStartPaths( const QString &input, const QString &outp
     s_startInput = input;
     s_startOutput = output;
     s_startFfmpeg = ffmpeg;
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A1): every runner string the translator is told about. */
+static QStringList knownRunnerStrings()
+{
+    QStringList known;
+    for( const QString *k : { &s_currentClip, &s_startInput, &s_startOutput, &s_startFfmpeg } )
+        if( !k->isEmpty() ) known << *k;
+    return known;
+}
+
+/* A line ends with a known runner string that itself ends in a line break character (a path "C:/f\r" last on its
+ * line): that character is the string's own, not the line's ending. */
+static bool endsWithKnownString( const QString &line )
+{
+    for( const QString &k : knownRunnerStrings() )
+        if( ( k.endsWith( QLatin1Char('\n') ) || k.endsWith( QLatin1Char('\r') ) ) && line.endsWith( k ) ) return true;
+    return false;
 }
 
 void BatchProgressJson::resetForTests()
@@ -224,7 +245,9 @@ static void addKeyValues( QJsonObject *o, const QString &rest, const QString &ta
 QJsonObject BatchProgressJson::translate( const QString &lineIn )
 {
     QString line = lineIn;
-    while( line.endsWith( QLatin1Char('\n') ) || line.endsWith( QLatin1Char('\r') ) ) line.chop( 1 );
+    /* r2 (adversary a423ff7f A1): the line's own CR/LF ending goes, never the last character of a known path */
+    while( ( line.endsWith( QLatin1Char('\n') ) || line.endsWith( QLatin1Char('\r') ) ) && !endsWithKnownString( line ) )
+        line.chop( 1 );
     QJsonObject o;
 
     static const QString prefix = QStringLiteral("[BATCH] ");
@@ -345,7 +368,9 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         const QString failRest = errorAt < 0 ? afterClip : rest.mid( errorAt + 1 );
         /* adversary 8f704e5d A2: a known clip is taken whole, never trimmed */
         o.insert( QStringLiteral("clip"), knownClip ? s_currentClip : ( errorAt < 0 ? clip : rest.left( errorAt ).trimmed() ) );
-        static const QRegularExpression re( QStringLiteral("^error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$") );
+        /* r2 (adversary a423ff7f A1, sibling :348): the error text may carry a known path with a line break in it */
+        static const QRegularExpression re( QStringLiteral("^error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"),
+                                            QRegularExpression::DotMatchesEverythingOption );
         const QRegularExpressionMatch m = re.match( failRest );
         if( m.hasMatch() )
         {
@@ -406,24 +431,66 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
 
 QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
 {
-    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3): the runner's clip name may hold a line break (a
-     * legal POSIX file name). It is replaced by a marker the text does not contain before the text is split into
-     * lines, and put back in each line, so the name stays whole and can never start an event of its own. */
-    QString work = text;
-    QString marker;
-    if( !s_currentClip.isEmpty()
-     && ( s_currentClip.contains( QLatin1Char('\n') ) || s_currentClip.contains( QLatin1Char('\r') ) )
-     && work.contains( s_currentClip ) )
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3), r2 (adversary a423ff7f A1): EVERY runner string the
+     * translator knows (the clip name and the three START paths) may hold a line break (a legal POSIX file name).
+     * Each one that does is replaced by a marker of its own, which neither the text nor any known string contains,
+     * before the text is split into lines, and put back in each line. So a known string stays whole wherever a line
+     * carries it (a START path, a FAIL error, a RENDER_START out, a WARNING, a RENDER_COMMAND) and never starts an
+     * event of its own. The longest string goes first, so one that holds another (an input path holding the clip
+     * name) is protected whole. */
+    const QStringList known = knownRunnerStrings();
+    QList<QPair<QString, QString>> protect; /* string, marker; longest string first */
+    for( const QString &k : known )
     {
-        marker = QString( QChar( 0xFDD0 ) );
-        while( work.contains( marker ) || s_currentClip.contains( marker ) ) marker += QChar( 0xFDD1 );
-        work.replace( s_currentClip, marker );
+        if( !( k.contains( QLatin1Char('\n') ) || k.contains( QLatin1Char('\r') ) ) || !text.contains( k ) ) continue;
+        bool dup = false;
+        for( const auto &p : protect ) if( p.first == k ) dup = true;
+        if( !dup ) protect.append( qMakePair( k, QString() ) );
     }
+    std::stable_sort( protect.begin(), protect.end(),
+                      []( const QPair<QString, QString> &a, const QPair<QString, QString> &b ) { return a.first.size() > b.first.size(); } );
+    /* Each marker starts with its own character from U+FDD0 (a noncharacter), so no marker is a prefix of another,
+     * and is padded with U+FDEF until neither the text nor any known string contains it. */
+    for( int i = 0; i < protect.size(); ++i )
+    {
+        QString marker( QChar( static_cast<ushort>( 0xFDD0 + i ) ) );
+        auto taken = [&]( const QString &m ) {
+            if( text.contains( m ) ) return true;
+            for( const QString &k : known ) if( k.contains( m ) ) return true;
+            return false; };
+        while( taken( marker ) ) marker += QChar( 0xFDEF );
+        protect[i].second = marker;
+    }
+    /* One pass each way, so a replacement is never scanned again: a string that matches across a marker, or a
+     * marker that a put-back string completes, cannot happen. */
+    auto swapPass = []( const QString &in, const QList<QPair<QString, QString>> &pairs, bool toMarker ) {
+        if( pairs.isEmpty() ) return in;
+        QString out;
+        out.reserve( in.size() );
+        int pos = 0;
+        while( pos < in.size() )
+        {
+            bool hit = false;
+            for( const auto &p : pairs )
+            {
+                const QString &from = toMarker ? p.first : p.second;
+                if( QStringView( in ).mid( pos ).startsWith( from ) )
+                {
+                    out += toMarker ? p.second : p.first;
+                    pos += from.size();
+                    hit = true;
+                    break;
+                }
+            }
+            if( !hit ) out += in.at( pos++ );
+        }
+        return out;
+    };
+    const QString work = swapPass( text, protect, true );
     QList<QJsonObject> events;
     for( const QString &piece : work.split( QLatin1Char('\n') ) )
     {
-        QString line = piece;
-        if( !marker.isEmpty() ) line.replace( marker, s_currentClip );
+        const QString line = swapPass( piece, protect, false );
         if( line.trimmed().isEmpty() ) continue;
         events.append( translate( line ) );
     }

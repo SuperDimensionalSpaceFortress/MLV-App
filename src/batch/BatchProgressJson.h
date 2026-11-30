@@ -44,9 +44,10 @@ public:
      * a "log" event. seq and ms are NOT set here (emitLine adds them). */
     static QJsonObject translate( const QString &line );
 
-    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3): the events for every non-blank line of `text`,
-     * without seq and ms. A line break inside the current clip name (setCurrentClip) does not split a line, so a
-     * clip name can never start an event of its own. */
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3), r2 (adversary a423ff7f A1): the events for every
+     * non-blank line of `text`, without seq and ms. A line break inside any known runner string (the current clip
+     * name, setCurrentClip, and the three START paths, setStartPaths) does not split a line, wherever the line
+     * carries the string, so none of them can ever start an event of its own. */
     static QList<QJsonObject> translateText( const QString &text );
 
     /* Translate every line of `text` (translateText) and write each event to the set-aside stdout as one
