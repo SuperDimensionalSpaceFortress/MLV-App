@@ -121,13 +121,23 @@ OWNERSHIP_STDERR = (
     "fatal: detected dubious ownership in repository at 'C:/some/checkout'\nTo add an exception for this directory, call:\n\n"
     "\tgit config --global --add safe.directory C:/some/checkout\n",
     "fatal: detected dubious ownership in repository at '/srv/checkout'\n",
-    "FATAL: Detected Dubious Ownership in repository at '/srv/checkout'\n",
+    "warning: LF will be replaced by CRLF\r\nfatal: detected dubious ownership in repository at 'C:/some/checkout'\r\nTo add an exception"
+    " for this directory, call:\r\n",
 )
+# 4636af7f-A1 / 374c6f04-A1: the classifier is git's own message shape, not a substring. A configuration error that merely QUOTES the words
+# (`bad boolean config value 'dubious ownership'`) is a different failure with its own diagnostic and must not be relabelled as foreign
+# ownership with a safe.directory remedy; neither is a line that only contains the words, nor a localized or re-cased spelling.
 NOT_OWNERSHIP_STDERR = (
     "fatal: not a git repository (or any of the parent directories): .git\n",
     "fatal: pathspec 'x' did not match any files\n",
     "error: pathspec ':(literal)platform/qt/FFmpeg/ffmpegWin64.zip' did not match any file(s) known to git\n",
     "",
+    "fatal: bad boolean config value 'dubious ownership' for 'core.bare'\n",
+    "fatal: bad boolean config value 'detected dubious ownership in repository at 'x'' for 'core.bare'\n",
+    "error: bad config line 1 in file .git/config (dubious ownership)\nfatal: unable to read config file '.git/config'\n",
+    "FATAL: Detected Dubious Ownership in repository at '/srv/checkout'\n",
+    "fatal: detected dubious ownership in repository\n",
+    "hint: fatal: detected dubious ownership in repository at '/srv/checkout'\n",
 )
 REMEDY = "git config --global safe.directory"
 TOKEN_OWNERSHIP = "git-ownership-refused"
@@ -144,6 +154,18 @@ def _fake_git(returncode: int, stderr: str, *, as_bytes: bool):
         return subprocess.CompletedProcess(argv, returncode, out, err)
 
     return fake_run, seen
+
+
+def _own_repo(test: unittest.TestCase) -> Path:
+    """A fresh git repository this account owns. The real-git tests use it instead of the lane checkout, which can belong to another
+    account (a sandbox user), and git then refuses it as "dubious ownership" (374c6f04-A4): that refusal is the feature, not the fixture."""
+    if shutil.which("git") is None:
+        test.skipTest("git is not on PATH")
+    tmp = tempfile.TemporaryDirectory(prefix="pec-own-repo-")
+    test.addCleanup(tmp.cleanup)
+    done = _git(Path(tmp.name), "init", "-q")
+    assert done.returncode == 0, done.stderr
+    return Path(tmp.name)
 
 
 class ForeignGitStateTests(unittest.TestCase):
@@ -256,6 +278,9 @@ class SharedGitHelperTests(unittest.TestCase):
             "namespace by from-import": "from subprocess import __dict__ as api\napi['run'](['git'])\n",
             "attribute lookup method": "import subprocess\nsubprocess.__getattribute__('run')(['git'])\n",
             "vars of the module": "import subprocess\nvars(subprocess)['Popen'](['git'])\n",
+            # 374c6f04-A2 (minor, same file): a module reached by a dynamic importer never enters `modules`; the importer is the offender
+            "importlib.import_module": "import importlib\nsp = importlib.import_module('subprocess')\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
+            "from importlib import": "from importlib import import_module as im\nim('subprocess').run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -321,6 +346,7 @@ class SharedGitHelperTests(unittest.TestCase):
         ]
         base = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         real_run = subprocess.run
+        repo = _own_repo(self)
         for label, inherited in [("1600 entries", big)] + [(f"odd {number}", env) for number, env in enumerate(odd)]:
             with self.subTest(label):
                 seen = {}
@@ -331,7 +357,7 @@ class SharedGitHelperTests(unittest.TestCase):
 
                 try:
                     with mock.patch.dict(os.environ, dict(base, **inherited), clear=True), mock.patch.object(git_env.subprocess, "run", spy):
-                        done = git_env.run_git(ROOT, "rev-parse", "--is-inside-work-tree", text=True)
+                        done = git_env.run_git(repo, "rev-parse", "--is-inside-work-tree", text=True)
                 except ValueError as exc:  # a name with a newline cannot be put in this process's environment on every platform
                     self.skipTest(f"cannot set that variable here: {exc}")
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, "true"), done.stderr)
@@ -409,8 +435,8 @@ class OwnershipRefusalTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn(TOKEN_OWNERSHIP, message)
         self.assertIn(f'{REMEDY} "{ROOT.as_posix()}"', message)
-        self.assertEqual(git_env.run_git(ROOT, "rev-parse", "--is-inside-work-tree", text=True).stdout.strip(), "true",
-                         "the same checkout is fine for its own owner")
+        self.assertEqual(git_env.run_git(_own_repo(self), "rev-parse", "--is-inside-work-tree", text=True).stdout.strip(), "true",
+                         "a checkout its own account owns is fine")
 
     def test_the_extractor_cli_refuses_with_the_typed_message_and_installs_nothing(self) -> None:
         import contextlib  # noqa: PLC0415
