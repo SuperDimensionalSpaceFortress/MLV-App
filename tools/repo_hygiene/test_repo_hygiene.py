@@ -270,20 +270,53 @@ def required_context_skip_problems(
         if conditions != ["${{ always() }}"]:
             problems.append(f"{required} ({job_id}): `if: {conditions}` can skip the required check")
             continue
-        first_step = re.split(r"\n      - ", "\n" + steps, maxsplit=2)[1] if steps.strip() else ""
-        if re.search(r"(?m)^\s+[\"']?(?:if|continue-on-error)[\"']?[ \t]*:", first_step):
-            problems.append(f"{required} ({job_id}): the first step carries its own `if:` or continue-on-error")
+        parts = [p for p in re.split(r"(?m)^      - ", re.sub(r"(?m)^\s*#.*$", "", steps)) if p.strip()]
+        guarded: set[str] = set()
+        for part in parts:
+            if "needs." in part and ".result" in part:
+                guarded_need, problem = required_guard_step_problem(part)
+                if problem:
+                    problems.append(f"{required} ({job_id}): guard step `{part.splitlines()[0].strip()}` {problem}")
+                elif guarded_need:
+                    guarded.add(guarded_need)
+        if needed and not (parts and "needs." in parts[0] and ".result" in parts[0]):
+            problems.append(f"{required} ({job_id}): the first step is not a guard on its needs")
         for need in needed:
-            if f"needs.{need}.result" not in steps:
-                problems.append(f"{required} ({job_id}): never reads needs.{need}.result")
-        if needed and not (
-            "needs." in first_step
-            and ".result" in first_step
-            and "success" in first_step
-            and re.search(r"\bthrow\b|\bexit 1\b|\btest \"", first_step)
-        ):
-            problems.append(f"{required} ({job_id}): first step does not fail unless its needs succeeded")
+            if need not in guarded:
+                problems.append(f"{required} ({job_id}): no valid guard step fails unless {need} succeeded")
     return problems
+
+
+def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
+    """Check one step that tests a needed job's result; return (the job id it guards, the problem or None).
+
+    The step may hold only `name`, `env` and `run` (a step-level `if`, `continue-on-error` or `shell` can
+    disable or redirect it), bind exactly one variable to `needs.<job>.result`, and run nothing but print
+    lines followed by one assertion on that variable. Any other line, such as `exit 0` or a reassignment of
+    the variable, is a way to make the guard pass while the job it guards failed.
+    """
+    body = "        " + step.rstrip("\n") + "\n"
+    keys = re.findall(r"(?m)^        [\"']?([A-Za-z-]+)[\"']?[ \t]*:", body)
+    if sorted(keys) != ["env", "name", "run"]:
+        return None, f"holds keys {sorted(keys)}, not exactly name, env and run"
+    shape = re.search(r"(?s)^        name:[^\n]*\n        env:\n((?:          [^\n]*\n)+)        run: \|\n((?:          [^\n]*\n?)+)$", body)
+    if not shape:
+        return None, "is not the name / env / run shape"
+    env_lines = [line.strip() for line in shape.group(1).split("\n") if line.strip()]
+    binding = re.fullmatch(r"([A-Z_]+): \$\{\{ needs\.([a-z0-9-]+)\.result \}\}", env_lines[0]) if len(env_lines) == 1 else None
+    if not binding:
+        return None, "does not bind exactly one variable to needs.<job>.result"
+    var, need = binding.groups()
+    run_lines = [line.strip() for line in shape.group(2).split("\n") if line.strip()]
+    assertion = re.fullmatch(rf'test "\${var}" = "success"|if \(\$env:{var} -ne \'success\'\) {{ throw "[^"`;|&<>()]*" }}', run_lines[-1])
+    if not assertion:
+        return None, f"does not end with an assertion that {var} is success"
+    for line in run_lines[:-1]:
+        if not re.fullmatch(r'(?:echo|Write-Output) "[^"`;|&<>()]*"', line):
+            return None, f"runs `{line}`, which is not a print line"
+    return need, None
+
+
 SLOT_HEAVY_PATHS = [
     "tests\\coordination\\test_heavy_slot_ab.py",
     "tests\\coordination\\test_heavy_slot_order_proof.py",
@@ -1638,8 +1671,7 @@ class RepoHygieneTests(unittest.TestCase):
         )
         self.assertNotEqual(no_first_step, workflow)
         problems = required_context_skip_problems(no_first_step)
-        self.assertEqual(len(problems), 1, problems)
-        self.assertIn("Batch Compile (batch-compile)", problems[0])
+        self.assertTrue(problems and all("Batch Compile (batch-compile)" in p for p in problems), problems)
 
         # adversary r4 A1: a missing `if:` (the implicit success() skips it behind a failed gate), a quoted
         # `"if":` key, and a constant-false condition are all skippable.
@@ -1653,8 +1685,7 @@ class RepoHygieneTests(unittest.TestCase):
                 mutated = workflow.replace(always_line, replacement)
                 self.assertNotEqual(mutated, workflow)
                 found = required_context_skip_problems(mutated)
-                self.assertEqual(len(found), 1, found)
-                self.assertIn("Batch Compile (batch-compile)", found[0])
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
         # adversary r4 A2: a guard step that can itself be skipped or ignored does not guard.
         guard = "      - name: Require the Windows dispatch gate to have succeeded\n"
         for label, extra in (
@@ -1666,8 +1697,58 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(guard, workflow)
                 mutated = workflow.replace(guard, guard + extra)
                 found = required_context_skip_problems(mutated)
-                self.assertEqual(len(found), 1, found)
-                self.assertIn("Batch Compile (batch-compile)", found[0])
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+
+        # adversary r4 (second pass) A1: the guard keeps its throw text but cannot fire.
+        write_line = '          Write-Output "windows dispatch gate result: $env:DISPATCH_RESULT"\n'
+        throw_line = "          if ($env:DISPATCH_RESULT -ne 'success') { throw"
+        for label, old, new in (
+            ("exit before the guard", write_line, "          exit 0\n" + write_line),
+            ("overwrite the result", throw_line, "          $env:DISPATCH_RESULT = 'success'\n" + throw_line),
+            ("a second command", throw_line, "          Start-Sleep -Seconds 1\n" + throw_line),
+            ("a chained command", write_line, write_line.replace('"\n', '" ; exit 0\n')),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(old, workflow)
+                found = required_context_skip_problems(workflow.replace(old, new, 1))
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+        # A print line ahead of the assertion is harmless and stays accepted.
+        harmless = workflow.replace(throw_line, '          Write-Output "extra"\n' + throw_line, 1)
+        self.assertNotEqual(harmless, workflow)
+        self.assertEqual(required_context_skip_problems(harmless), [])
+        # adversary r4 (second pass) A2: every guard step of an aggregate must be one that cannot be skipped.
+        for label, old, new in (
+            (
+                "later guard if false",
+                "      - name: Require the heavy slot job to have passed\n",
+                "      - name: Require the heavy slot job to have passed\n        if: ${{ false }}\n",
+            ),
+            (
+                "later guard exit 0",
+                '          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"\n',
+                '          exit 0\n          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"\n',
+            ),
+            (
+                "later guard shell override",
+                "      - name: Require the heavy unittest job to have passed\n",
+                "      - name: Require the heavy unittest job to have passed\n        shell: python {0}\n",
+            ),
+            (
+                "ubuntu guard continue-on-error",
+                "      - name: Require every ubuntu shard to have passed\n",
+                "      - name: Require every ubuntu shard to have passed\n        continue-on-error: true\n",
+            ),
+            (
+                "guard no longer reads the needs result",
+                "          SLOT_HEAVY_RESULT: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}\n",
+                "          SLOT_HEAVY_RESULT: success\n",
+            ),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(old, workflow)
+                found = required_context_skip_problems(workflow.replace(old, new, 1))
+                self.assertGreaterEqual(len(found), 1, label)
+                self.assertTrue(all("Repo Hygiene Python" in f for f in found), found)
 
         # The same hole on the other required contexts is found too, not only on Batch Compile.
         for job_id, name in (
