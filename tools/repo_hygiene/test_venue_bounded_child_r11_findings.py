@@ -116,7 +116,7 @@ class BoundedChildR11FindingTests(unittest.TestCase):
                   "  function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock, $Scan, $NowTicks) $global:waitSaw.Add('asked'); [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } }\n"
                   "}\n"
                   "$c = [Diagnostics.Stopwatch]::StartNew()\n"
-                  f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 8 -CleanupWaitMs 3000\n"
+                  f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 8 -CleanupWaitMs 8000\n"   # (PREFLIGHT-2 r2: the control asserts a confirmed kill; its cleanup budget is the floor plus a margin, not 3000 ms)
                   "[ordered]@{ asked = $global:waitSaw.Count; timedOut = $r.timedOut; killScope = $r.killScope; killConfirmed = $r.killConfirmed } | ConvertTo-Json -Compress")
         r = run_pwsh(script)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

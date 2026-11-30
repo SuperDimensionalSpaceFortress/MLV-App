@@ -1623,13 +1623,15 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         the same as a child that was never started, and its killConfirmed could be $false. It is reason KILLED_AT_START now, with childPid; a pre-start return carries no pid."""
         lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking; "   # r7 (adversary r7 A1): the offline seams are honoured only in a process that says it is a test
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r18 (sol/fable r17 B1): a confirmed kill needs the tree recorded and seen gone; the real host census cannot promise that under load, so the confirmed-kill rows inject the listing as :1639 does
-        body = (f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -StartBeforeUtc ([DateTime]::UtcNow.AddSeconds(1)) -TestStartDelayMs 2000 -CleanupWaitMs 3000 "
+        # (PREFLIGHT-2 r2, sibling of merge_group 46338292918: a late start records its tree AT the kill, under the ONE cleanup budget it shares with the kill wait and the tree-gone scan, so the row that
+        # asserts a CONFIRMED kill grants the 1 s floor plus a margin (8000 ms); the rows that assert False or either answer keep 3000 ms, which cannot flip them)
+        body = (f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -StartBeforeUtc ([DateTime]::UtcNow.AddSeconds(1)) -TestStartDelayMs 2000 -CleanupWaitMs CLEANUP "
                 "EXTRA; \"$($r.notStarted) $($r.reason) $($r.killConfirmed) $($r.timedOut) $($r.childPid -gt 0)\"; if ($r.childPid) { Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }; exit 0")
         run = lead + PROCESS_LISTING_FIXTURE + body
-        self.assertEqual(pwsh_text(run.replace("EXTRA", "")).split(), ["True", "KILLED_AT_START", "True", "True", "True"])
-        self.assertEqual(pwsh_text(run.replace("EXTRA", "-TestKillThrows")).split(), ["True", "KILLED_AT_START", "False", "True", "True"], "a kill that threw is never confirmed, and the caller is told the child was started")
+        self.assertEqual(pwsh_text(run.replace("CLEANUP", "8000").replace("EXTRA", "")).split(), ["True", "KILLED_AT_START", "True", "True", "True"])
+        self.assertEqual(pwsh_text(run.replace("CLEANUP", "3000").replace("EXTRA", "-TestKillThrows")).split(), ["True", "KILLED_AT_START", "False", "True", "True"], "a kill that threw is never confirmed, and the caller is told the child was started")
         # r18: unknown-census coverage. With NO injected listing the host census decides whether the kill is confirmed, so either answer is allowed; everything else about the late start is fixed.
-        bare = pwsh_text((lead + body).replace("EXTRA", "")).split()
+        bare = pwsh_text((lead + body).replace("CLEANUP", "3000").replace("EXTRA", "")).split()
         self.assertEqual([bare[0], bare[1], bare[3], bare[4]], ["True", "KILLED_AT_START", "True", "True"], bare)
         self.assertIn(bare[2], ("True", "False"), f"with no injected listing the kill may be unconfirmed (census unknown) but never something else: {bare}")
         never = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','exit 0') -TimeoutSec 60 -StartBeforeUtc ([DateTime]::UtcNow.AddSeconds(-1)); \"$($r.notStarted) $($r.reason) [$($r.childPid)]\"")
@@ -1642,9 +1644,9 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking; $c = [Diagnostics.Stopwatch]::StartNew(); "   # (r7: the seams are honoured only in a process that says it is a test)
         tail = "; \"$($r.notStarted) $($r.reason) [$($r.lateKind)] $($r.timedOut) $($r.exit) $($r.killConfirmed) $($r.childPid -gt 0)\"; if ($r.childPid) { Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }; exit 0"
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs the tree recorded and seen gone; the listing is injected as in master's clean-kill control
-        room = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -Clock $c -EndSec 6 -StartBeforeUtc ([DateTime]::UtcNow.AddHours(1)) -TestStartDelayMs 8000 -CleanupWaitMs 3000" + tail)   # r11 (merge): a grant under 5 s records no process tree, so its kill is never confirmed (fork/master's EXPORT-KILL-DESCENDANT-CONFIRM-1); 6 s does
+        room = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 8 -Clock $c -EndSec 8 -StartBeforeUtc ([DateTime]::UtcNow.AddHours(1)) -TestStartDelayMs 10000 -CleanupWaitMs 8000" + tail)   # r11 (merge): a grant under 5 s records no process tree, so its kill is never confirmed (fork/master's EXPORT-KILL-DESCENDANT-CONFIRM-1); PREFLIGHT-2 r2: the grant and the cleanup budget the late start's record at the kill is made under are the floor plus 3 s (8 s, 8000 ms), not 6 s and 3000 ms, so a loaded runner cannot read the confirmed kill as unconfirmed
         self.assertEqual(room, "True KILLED_AT_START [ROOM] True  True True", "a child started after the sampled end was used up is KILLED_AT_START with lateKind ROOM")
-        late = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -StartBeforeUtc ([DateTime]::UtcNow.AddSeconds(1)) -TestStartDelayMs 2000 -CleanupWaitMs 3000" + tail)   # r18 (sol/fable r17 B1): the listing is injected, as in the `room` row above
+        late = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -StartBeforeUtc ([DateTime]::UtcNow.AddSeconds(1)) -TestStartDelayMs 2000 -CleanupWaitMs 8000" + tail)   # r18 (sol/fable r17 B1): the listing is injected, as in the `room` row above (PREFLIGHT-2 r2: the cleanup budget its record at the kill shares is 8000 ms, as there)
         self.assertEqual(late, "True KILLED_AT_START [DEADLINE] True  True True")
         # A2: the child exits at once; the parent is held (after Process.Start) until the sampled end is past: a finished child's answer is still late
         answer = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Write-Output answer; exit 0') -TimeoutSec 60 -Clock $c -EndSec 3 -TestAfterStartDelayMs 6000 -CleanupWaitMs 3000" + tail)
@@ -1666,14 +1668,17 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         defaults = ("$PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestStartDelayMs'] = 4000; $PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestAfterStartDelayMs'] = 4000; "
                     "$PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestBeforeWaitDelayMs'] = 4000; $PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestBeforeDrainDelayMs'] = 4000; $PSDefaultParameterValues['Invoke-VenueBoundedProcess:TestKillThrows'] = $true; ")
         fast = f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Write-Output answer; exit 0') -TimeoutSec 60 -Clock $c -EndSec 8 -CleanupWaitMs 3000; \"$($r.notStarted) $($r.timedOut) [$($r.exit)] $($r.killConfirmed)\""
-        hang = f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 3000; \"$($r.timedOut) $($r.killConfirmed)\"; if ($r.childPid) {{ Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }}; exit 0"
+        # (PREFLIGHT-2 r2, sibling of merge_group 46338292918: the row that asserts a CONFIRMED kill grants the floor plus 3 s, -TimeoutSec 8 -CleanupWaitMs 8000; the seams-on row asserts an unconfirmed kill and keeps 6 s / 3000 ms)
+        hang = f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec GRANT -CleanupWaitMs CLEANUP; \"$($r.timedOut) $($r.killConfirmed)\"; if ($r.childPid) {{ Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }}; exit 0"
+        hang_confirmed = hang.replace("GRANT", "8").replace("CLEANUP", "8000")
+        hang_unconfirmed = hang.replace("GRANT", "6").replace("CLEANUP", "3000")
         clean =f"Remove-Item Env:MLV_VENUE_BOUNDED_TEST_SEAMS -ErrorAction SilentlyContinue; Import-Module '{MODULE}' -Force -DisableNameChecking; $c = [Diagnostics.Stopwatch]::StartNew(); " + defaults
         self.assertEqual(pwsh_text(clean + fast), "False False [0] True", "an injected delay held a production child past the sampled end")
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs the tree recorded and seen gone; the listing is injected as in master's clean-kill control
-        self.assertEqual(pwsh_text(clean + PROCESS_LISTING_FIXTURE + hang), "True True", "an injected failing kill read as an unconfirmed kill in a production child")
+        self.assertEqual(pwsh_text(clean + PROCESS_LISTING_FIXTURE + hang_confirmed), "True True", "an injected failing kill read as an unconfirmed kill in a production child")
         seams_on = "$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; " + clean[clean.index("Import-Module"):]
         self.assertEqual(pwsh_text(seams_on + fast), "False True [] False", "with the offline switch the very same entries do hold the child past its end (the seams still work)")
-        self.assertEqual(pwsh_text(seams_on + hang), "True False", "with the offline switch the failing kill is honoured")
+        self.assertEqual(pwsh_text(seams_on + hang_unconfirmed), "True False", "with the offline switch the failing kill is honoured")
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("if ($env:MLV_VENUE_BOUNDED_TEST_SEAMS -cne '1') { $TestStartDelayMs = 0; $TestKillThrows = [switch]::new($false); $TestAfterStartDelayMs = 0; $TestBeforeWaitDelayMs = 0; $TestBeforeDrainDelayMs = 0 }", body)
@@ -1694,16 +1699,24 @@ class VenueChainSupplementaryTests(unittest.TestCase):
 
     def test_r8_a1_a_wait_begun_after_a_pause_is_sized_from_what_is_left_of_the_end_at_that_moment(self) -> None:
         """r8 (adversary r8 pass 18 A1): the wait was sized ONCE, then the parent paused (the offline seam stands in for a descheduled parent) and WaitForExit began with that stale size, so a child still running at the
-        sampled end was not killed until the stale wait ran out (EndSec 4, a 6 s pause, a 3.75 s wait: killed at about 10 s). The wait with a clock is taken in short slices, each sized from the end AT THAT MOMENT."""
+        sampled end was not killed until the stale wait ran out (EndSec 4, a 6 s pause, a 3.75 s wait: killed at about 10 s). The wait with a clock is taken in short slices, each sized from the end AT THAT MOMENT.
+        VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-2 r2 (merge_group 46338292918, heavy 8/14: the plain arm read killConfirmed False on a loaded runner): both arms granted the kill confirmation only its floor.
+        A confirmed kill needs a recorded tree: the plain arm's early record (2 s before a 3 s end, after the baseline listing) came back after the end and was discarded, and the paused arm's record at the kill
+        shares the ONE -CleanupWaitMs with the kill wait and the tree-gone scan (1 s CIM floor each). Both arms now grant the floor plus 3 s (-EndSec 8, -CleanupWaitMs 8000). The bound the test proves is unchanged in
+        kind: it is read from the CHILD's ExitTime (the kill itself), not from the call's total, so the larger cleanup budget cannot hide a late kill (a wait sized before the 10 s pause: killed at about 17 s)."""
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs the tree recorded and seen gone; the listing is injected as in master's clean-kill control
-        lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + "$c = [Diagnostics.Stopwatch]::StartNew(); "
-        tail = "; \"$($r.timedOut) [$($r.exit)] $($r.killConfirmed) $([int][Math]::Floor($c.Elapsed.TotalSeconds))\"; exit 0"
-        paused =pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 4 -TestBeforeWaitDelayMs 6000 -CleanupWaitMs 3000" + tail).split()
+        lead = f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = '1'; Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + "$c = [Diagnostics.Stopwatch]::StartNew(); $t0 = [DateTime]::UtcNow; "
+        # fields: timedOut [exit] killConfirmed killAt total; killAt is when the child died (its ExitTime) on the caller's clock, 999 when it never died
+        tail = ("; $killAt = $(try { [int][Math]::Floor(($r.process.ExitTime.ToUniversalTime() - $t0).TotalSeconds) } catch { 999 }); "
+                "\"$($r.timedOut) [$($r.exit)] $($r.killConfirmed) $killAt $([int][Math]::Floor($c.Elapsed.TotalSeconds))\"; if ($r.childPid) { Stop-Process -Id $r.childPid -Force -ErrorAction SilentlyContinue }; exit 0")
+        paused =pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 8 -TestBeforeWaitDelayMs 10000 -CleanupWaitMs 8000" + tail).split()
         self.assertEqual(paused[:3], ["True", "[]", "True"], paused)
-        self.assertLess(int(paused[3]), 9, "a child still running at the sampled end was held on past it by a wait sized before the pause: " + " ".join(paused))
-        plain = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 3 -CleanupWaitMs 3000" + tail).split()
+        self.assertLess(int(paused[3]), 15, "a child still running at the sampled end was held on past it by a wait sized before the pause: " + " ".join(paused))
+        self.assertLess(int(paused[4]), 21, "the call outlived the pause plus its one cleanup budget: " + " ".join(paused))
+        plain = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 60 -Clock $c -EndSec 8 -CleanupWaitMs 8000" + tail).split()
         self.assertEqual(plain[:3], ["True", "[]", "True"], plain)
-        self.assertLess(int(plain[3]), 7, "a plain run is still killed at the sampled end: " + " ".join(plain))
+        self.assertLess(int(plain[3]), 10, "a plain run is still killed at the sampled end: " + " ".join(plain))
+        self.assertLess(int(plain[4]), 18, "the call outlived its end plus its one cleanup budget: " + " ".join(plain))
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("[Math]::Min(250.0, $leftMs)", body, "the wait with a clock is taken in slices sized from the clock")
@@ -1755,7 +1768,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 "\"$($r.timedOut) [$($r.exit)] $($r.killConfirmed) kids=$($kids.Count)\"; $kids | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; exit 0")
         spawn = "Start-Process -FilePath pwsh -ArgumentList ''-NoProfile'',''-Command'',''Start-Sleep 60'' -NoNewWindow; "
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE   # r11 (merge): a confirmed kill needs 5 s or more granted and a process listing (injected, as in master's clean-kill control)
-        expired = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','{spawn}Start-Sleep 60') -TimeoutSec 6 -Clock $c -EndSec 600 -CleanupWaitMs 3000; " + kids)
+        expired = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','{spawn}Start-Sleep 60') -TimeoutSec 8 -Clock $c -EndSec 600 -CleanupWaitMs 8000; " + kids)   # (PREFLIGHT-2 r2: the floor plus 3 s, not 6 s / 3000 ms, so a loaded runner cannot read this confirmed kill as unconfirmed)
         self.assertEqual(expired, "True [] True kids=0", "the wait that expired on a running root left a descendant")
         after_end = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','{spawn}exit 0') -TimeoutSec 60 -Clock $c -EndSec 4 -TestBeforeWaitDelayMs 6000 -CleanupWaitMs 3000; " + kids)
         self.assertEqual(after_end, "True [] False kids=0", "an answer observed after the sampled end left a descendant of the exited root, or its kill was reported confirmed (r10 G14: root-only)")
@@ -1786,7 +1799,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         # r11 (merge of EXPORT-KILL-DESCENDANT-CONFIRM-1): a kill is confirmed only when the tree was recorded and seen gone, which needs 5 s or more granted and a process listing; the listing is injected (the same route as
         # master's clean-kill control), so a busy host cannot read the control as unconfirmed. The module's proof is not widened.
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
-        running = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 3000" + tail)
+        running = pwsh_text(lead + PROCESS_LISTING_FIXTURE + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 8 -CleanupWaitMs 8000" + tail)   # (PREFLIGHT-2 r2: the floor plus 3 s, as the r8 A1 arms)
         self.assertEqual(running, "True [] True tree", "a kill of a root that was still running is a checked tree kill")
         plain = pwsh_text(lead + f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','exit 0') -TimeoutSec 60" + tail)
         self.assertEqual(plain, "False [0] True none", "no timeout is no kill")
