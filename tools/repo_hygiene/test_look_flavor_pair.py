@@ -681,6 +681,29 @@ class FlavorRegradeRefusalTests(FlavorRegradeHarness):
                 self.assertNotIn("LOOK_FLAVOR_REGRADE_OK", proc.stdout)
                 self.assertFalse(out.exists() and any(out.iterdir()))
 
+    def test_a_film_regrade_is_refused_film_tone_unbound_whatever_the_state_file_claims(self) -> None:
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling 2026-11-30 on adversary A1): Film lays its own tone row, and nothing the regrade
+        # mode receives binds a render setting to the capture, so a state file's own "tone": "film" proves nothing. Until a capture-bound
+        # input exists (LOOK-REGRADE-CAPTURE-BOUND-STATE-1) every Film re-grade fails closed: REGRADE_INVALID with the reason
+        # film-tone-unbound, refused before any table, imaging import or frame read. The tables here are MISSING, so a refusal that came
+        # after the table read would be 19, and a refusal after the imaging import could not run on a host without numpy.
+        off = {"agx": False, "lut": False, "filter": False, "source": "synthetic"}
+        for state in (dict(off, tone="film"), off, dict(off, tone="cinematic"), dict(off, tone="film", captureBound=True)):
+            with self.subTest(state=state):
+                proc, out = self.run_regrade({0: None}, None, None, state=state)
+                self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+                self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
+                self.assertIn("film-tone-unbound", proc.stderr)
+                self.assertIn("LOOK-REGRADE-CAPTURE-BOUND-STATE-1", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertNotIn("LOOK_FLAVOR_REGRADE_OK", proc.stdout)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+        # master's AgX / LUT / filter reasons are kept, exactly, beside the new one
+        proc, _ = self.run_regrade({0: None}, None, None, state=dict(off, agx=True, tone="film"))
+        self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+        self.assertIn("agx=True (must be false: it runs after the gradation stage)", proc.stderr)
+        self.assertIn("film-tone-unbound", proc.stderr)
+
     def test_an_out_dir_outside_claude_state_is_refused(self) -> None:
         proc, out = self.run_regrade({0: None}, None, None, out_dir=self.tmp / "public" / "regrade")
         self.assertEqual(proc.returncode, 13, proc.stdout + proc.stderr)
