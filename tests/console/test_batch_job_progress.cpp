@@ -387,3 +387,102 @@ TEST(BatchProgressJson, ResumeCarriesItsCredit)
     ASSERT_EQ(90, o.value("credit").toInt());
     BatchProgressJson::resetForTests();
 }
+
+namespace {
+/* Every string of 1..maxPieces pieces, in order. */
+QStringList piecesUpTo(const QStringList &pieces, int maxPieces)
+{
+    QStringList out;
+    QStringList level = { QString() };
+    for( int n = 1; n <= maxPieces; ++n )
+    {
+        QStringList next;
+        for( const QString &prefix : level )
+            for( const QString &p : pieces ) next << prefix + p;
+        out << next;
+        level = next;
+    }
+    return out;
+}
+} // namespace
+
+/* sol r7b A2, the json's input: a clip whose basename is "{index}" exports under "{index}", not under "1". A
+ * clip or job name is a value, never another naming rule: property over every 1-3 piece name built from rule
+ * tokens and their fragments, under the rules "{clip}", "{job}" and one that uses every token. */
+TEST(BatchJob, ClipAndJobNamesAreNeverReadAsNamingRules)
+{
+    BatchJob job;
+    job.id = QStringLiteral("j");
+    job.name = QStringLiteral("J");
+    BatchJobClip clip;
+    clip.path = QStringLiteral("C:/c/{index}");
+    job.clips << clip;
+    job.outputPath = QStringLiteral("D:/out");
+    job.namingRule = QStringLiteral("{clip}");
+    QString error;
+    ASSERT_EQ(std::string("{index}"), s(batch_job::outputNameFor(job, 0, &error)));
+
+    const QStringList pieces = { QStringLiteral("{clip}"), QStringLiteral("{job}"), QStringLiteral("{index}"),
+                                 QStringLiteral("{index:3}"), QStringLiteral("{index:"), QStringLiteral("}"),
+                                 QStringLiteral("{"), QStringLiteral("A"), QStringLiteral(" ") };
+    const QStringList names = piecesUpTo(pieces, 3);
+    ASSERT_EQ(9 + 81 + 729, names.size());
+    for( const QString &name : names )
+    {
+        ASSERT_EQ(s(name), s(batch_job::expandNamingRule(QStringLiteral("{clip}"), name, 7, QStringLiteral("J"))));
+        ASSERT_EQ(s(name), s(batch_job::expandNamingRule(QStringLiteral("{job}"), QStringLiteral("C"), 7, name)));
+        ASSERT_EQ(s(name + QStringLiteral("_007_") + name + QStringLiteral("-7")),
+                  s(batch_job::expandNamingRule(QStringLiteral("{job}_{index:3}_{clip}-{index}"), name, 7, name)));
+    }
+}
+
+/* sol r7b A3, the json's input: a rendered export to "C:/renders/cut cutIn=99" keeps its whole out path and its
+ * numeric cutIn; the GRADE line's transfer expression "1" stays a string. Property over every 3-piece tail of
+ * key-like and number-like fragments after a free-text field that ends its line (RENDER_START out, GRADE
+ * transfer, RENDER_AUDIO_DROPPED reason): the field is the whole tail, the fields before it keep their types. */
+TEST(BatchProgressJson, FreeTextThatEndsTheLineStaysWhole)
+{
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    const QString start = QStringLiteral(
+        "[BATCH] RENDER_START A codec=h264 container=mp4 source=10x10 output=10x10 scaled=false fps=25 frames=3 "
+        "cutIn=1 cutOut=3 out=");
+    QJsonObject o = BatchProgressJson::translate(start + QStringLiteral("C:/renders/cut cutIn=99/A.mp4"));
+    ASSERT_EQ(std::string("C:/renders/cut cutIn=99/A.mp4"), s(o.value("out").toString()));
+    ASSERT_TRUE(o.value("cutIn").isDouble());
+    ASSERT_EQ(1, o.value("cutIn").toInt());
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] GRADE exposure=1.0000 agx=0 transfer=1"));
+    ASSERT_TRUE(o.value("transfer").isString());
+    ASSERT_EQ(std::string("1"), s(o.value("transfer").toString()));
+
+    const QStringList pieces = { QStringLiteral(" cutIn=99"), QStringLiteral(" out=x"), QStringLiteral("="),
+                                 QStringLiteral("\"q\""), QStringLiteral(" "), QStringLiteral("/A.mp4"),
+                                 QStringLiteral(" frames=1/2"), QStringLiteral("'"), QStringLiteral("1") };
+    int checked = 0;
+    for( const QString &tail : piecesUpTo(pieces, 3) )
+    {
+        /* the tail follows the free-text field directly, as a path or an expression would continue */
+        o = BatchProgressJson::translate(start + QStringLiteral("C:/r/cut") + tail);
+        ASSERT_EQ(std::string("render"), s(o.value("event").toString()));
+        ASSERT_EQ(std::string("start"), s(o.value("stage").toString()));
+        ASSERT_EQ(std::string("A"), s(o.value("clip").toString()));
+        ASSERT_EQ(s(QStringLiteral("C:/r/cut") + tail), s(o.value("out").toString()));
+        ASSERT_TRUE(o.value("cutIn").isDouble());
+        ASSERT_EQ(1, o.value("cutIn").toInt());
+        ASSERT_EQ(3, o.value("cutOut").toInt());
+        ASSERT_EQ(3, o.value("frames").toInt());
+        ASSERT_TRUE(o.value("codec").isString());
+        ASSERT_EQ(std::string("h264"), s(o.value("codec").toString()));
+
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] GRADE exposure=1.0000 agx=0 transfer=1") + tail);
+        ASSERT_TRUE(o.value("transfer").isString());
+        ASSERT_EQ(s(QStringLiteral("1") + tail), s(o.value("transfer").toString()));
+        ASSERT_TRUE(o.value("exposure").isDouble());
+
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_AUDIO_DROPPED A reason=no audio") + tail);
+        ASSERT_EQ(s(QStringLiteral("no audio") + tail), s(o.value("reason").toString()));
+        ++checked;
+    }
+    ASSERT_EQ(9 + 81 + 729, checked);
+    BatchProgressJson::resetForTests();
+}

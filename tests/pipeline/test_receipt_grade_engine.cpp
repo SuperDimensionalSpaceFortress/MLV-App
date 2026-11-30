@@ -515,6 +515,33 @@ TEST(ReceiptGradeEngine, UnsupportedStagesAreReported)
     ASSERT_TRUE(lutReported);
 }
 
+/* sol r7b A1, the json's input: stretch X 1.3 is no entry of the GUI's stretch combo, so setSliders shows it as
+ * 2.0 and draws the vignette with 2.0. The headless grade would draw it with 1.3: a different picture. It is
+ * refused (exit 5), never approximated. */
+TEST(ReceiptGradeEngine, AStretchTheGuiCannotShowIsUnsupported)
+{
+    MlvPipelineFixture graded;
+    ASSERT_TRUE(openGraded(&graded));
+    graded.receipt().setStretchFactorX(1.3);
+    graded.receipt().setStretchFactorY(1.0);
+    graded.receipt().setVignetteStrength(-100);
+    graded.receipt().setVignetteRadius(50);
+    graded.receipt().setVignetteShape(0);
+    const ReceiptGradeResult result =
+        ReceiptGradeApplier::applyGrade(&graded.receipt(), graded.video(), graded.processing());
+    bool refused = false;
+    for( const QString &u : result.unsupported ) if( u.startsWith(QStringLiteral("stretch-unmappable:")) ) refused = true;
+    ASSERT_TRUE(refused);
+
+    MlvPipelineFixture exact;
+    ASSERT_TRUE(openGraded(&exact));
+    exact.receipt().setStretchFactorX(STRETCH_H_133);
+    exact.receipt().setStretchFactorY(STRETCH_V_167);
+    const ReceiptGradeResult ok =
+        ReceiptGradeApplier::applyGrade(&exact.receipt(), exact.video(), exact.processing());
+    for( const QString &u : ok.unsupported ) ASSERT_TRUE(!u.startsWith(QStringLiteral("stretch-")));
+}
+
 /* fable key3 B5: an external dark frame (mode 1) naming a missing file must refuse the rendered export
  * (exit 5), not be switched off silently. Mode 0 (off) is not refused. */
 TEST(ReceiptGradeEngine, MissingExternalDarkFrameIsUnsupported)

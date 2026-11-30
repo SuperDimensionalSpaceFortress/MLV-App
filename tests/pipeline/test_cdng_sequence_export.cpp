@@ -10,6 +10,8 @@
 #include <QAtomicInt>
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "mlv_pipeline_fixture.h"
+#include "../../platform/qt/ExportCodecIds.h"
 
 #include <QDir>
 #include <QFile>
@@ -309,4 +311,41 @@ TEST(CdngSequenceExport, ResumeFindsEveryPartialOfTheClipAndNoOther)
     ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("B_000003.dng.1-1.partial"), QStringLiteral("A")));
     ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("notes.partial"), QStringLiteral("A")));
     ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("A_1.dng.1-1.partial"), QString()));
+}
+
+/* sol r7b A4, the json's input: resume of clip A never takes the unrelated A/A.4242-1.partial for its own. A
+ * short frame name is never shortened, so a writer token after a strict prefix of "A_" is not this clip's. */
+TEST(CdngSequenceExport, ResumeNeverTakesAShortUnrelatedPartial)
+{
+    ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("A.4242-1.partial"), QStringLiteral("A")));
+    ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("Take.1-1.partial"), QStringLiteral("Take")));
+    ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("Ta.1-1.partial"), QStringLiteral("Take")));
+}
+
+/* sol r7b A5, the json's input: with the async writer, a frame is counted when it is QUEUED. Its commit then
+ * fails (the final name is an existing folder), so the export fails having written nothing, and it must say
+ * exported 0, not 1. */
+TEST(CdngSequenceExport, AnAsyncFrameThatNeverCommitsIsNotExported)
+{
+    RestoreBatchRunFlags restore;
+    BatchContext::setBatchMode(true);
+    BatchContext::setSkipErrors(false);
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error));
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString frameName = QStringLiteral("A_%1.dng").arg(getMlvFrameNumber(fixture.video(), 0), 6, 10, QChar('0'));
+    ASSERT_TRUE(QDir().mkpath(QDir(dir.path()).filePath(QStringLiteral("A/") + frameName)));
+    const QByteArray before = qgetenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER");
+    const bool hadBefore = qEnvironmentVariableIsSet("MLVAPP_CDNG_EXPORT_ASYNC_WRITER");
+    qputenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER", QByteArray("1"));
+    const ProcessResult result = CdngSequenceExport::exportCdngSequence(
+        fixture.video(), dir.path(), QStringLiteral("A"), CODEC_CDNG, CODEC_CNDG_DEFAULT, 1, 1,
+        STRETCH_H_100, STRETCH_V_100, false, false);
+    if( hadBefore ) qputenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER", before);
+    else qunsetenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER");
+    ASSERT_TRUE(!result.success);
+    ASSERT_EQ(0, result.framesExported);
+    ASSERT_TRUE(QFileInfo(QDir(dir.path()).filePath(QStringLiteral("A/") + frameName)).isDir());
 }

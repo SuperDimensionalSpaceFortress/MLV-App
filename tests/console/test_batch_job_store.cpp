@@ -357,6 +357,56 @@ TEST(BatchJobStore, AFailedJobCountsOnlyTheFramesItExported)
     ASSERT_EQ(80, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
 }
 
+/* sol r7b A5, the json's input: a CDNG job whose one frame was queued (FRAME 1/1) but never committed fails with
+ * exported=0; the queue shows 0 frames done, not 1. The FAIL line's count settles the clip: frame events are
+ * provisional. Part way (5/10 seen, 3 committed) settles at 3, and a resumed clip keeps its credit (4 + 1). */
+TEST(BatchJobStore, AFailEventSettlesTheClipAtItsExportedFrames)
+{
+    auto fail = [](double exported) {
+        QJsonObject o;
+        o.insert(QStringLiteral("event"), QStringLiteral("fail"));
+        o.insert(QStringLiteral("clip"), QStringLiteral("A"));
+        o.insert(QStringLiteral("error"), QStringLiteral("CDNG payload writer failed during async flush"));
+        o.insert(QStringLiteral("exported"), exported);
+        o.insert(QStringLiteral("skipped"), 0.0);
+        return o;
+    };
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    file.insert(QStringLiteral("clip"), QStringLiteral("A"));
+
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("q"), QStringLiteral("C:/c/A")), 1, &error));
+    QueuedJob *q = store.find(QStringLiteral("q"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 1, 100)));
+    ASSERT_EQ(1, (int)q->framesDone);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fail(0.0)));
+    ASSERT_EQ(0, (int)q->framesDone);
+    q->state = QueuedJobState::Failed;
+    ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("p"), QStringLiteral("C:/c/A")), 10, &error));
+    q = store.find(QStringLiteral("p"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(5, 10, 100)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fail(3.0)));
+    ASSERT_EQ(3, (int)q->framesDone);
+
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("r"), QStringLiteral("C:/c/A")), 10, &error));
+    q = store.find(QStringLiteral("r"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    QJsonObject resume;
+    resume.insert(QStringLiteral("event"), QStringLiteral("resume"));
+    resume.insert(QStringLiteral("credit"), 4.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, resume));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(2, 6, 100)));
+    ASSERT_EQ(6, (int)q->framesDone);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fail(1.0)));
+    ASSERT_EQ(5, (int)q->framesDone);
+}
+
 /* sol r6 A4 sibling: an entry that cannot be read is dropped from the list but written back verbatim, so a save
  * never erases it. */
 TEST(BatchJobStore, AnUnreadableEntrySurvivesASave)
