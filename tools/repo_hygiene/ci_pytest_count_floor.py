@@ -200,12 +200,24 @@ def floor_problems(step: str, report_text: str | None, baseline: object, record_
     try:
         reported, ran = report_counts(report_text, record_text)
         rows = record_rows(record_text)
+        # A collection report (a module skipped or broken at import) is no test item, so it has no
+        # record row; pytest writes it with an empty classname and the module's dotted path as its
+        # name (adversary r1 pass 3 A1; r2 pass 6 A2: 8c983803 had dropped this binding).
+        addresses = [
+            case.get("classname") or case.get("name") or ""
+            for suite in _suites(report_text)
+            for case in suite.iter("testcase")
+        ]
     except ValueError as exc:
         return [f"{step}: {exc}"]
-    # Bind the run to this step's own tests by each test's file (adversary r1 pass 2 A1: a shadowed
-    # `python` copied shard 8's guardrails report over the demote step's; pass 5 A3: a conftest
-    # relabelled another step's tests with this step's junit classname).
-    foreign = [row["module"] for row in rows if owning_step(row["module"], baseline["steps"]) != step]  # type: ignore[index]
+    # Bind the run to this step's own tests twice, and require both: every record row by its test's
+    # file as pytest collected and imported it (adversary r1 pass 2 A1: a shadowed `python` copied
+    # shard 8's guardrails report over the demote step's; r2 pass 5 A3: a conftest relabelled another
+    # step's tests with this step's junit classname; pass 6 A1: a conftest rewrote item.path), and
+    # every junit element by its classname, or its name for a collection report (pass 6 A2).
+    steps = baseline["steps"]  # type: ignore[index]
+    foreign = [row["module"] for row in rows if owning_step(row["module"], steps) != step]
+    foreign += [address for address in addresses if owning_step(address, steps) != step]
     if foreign:
         problems.append(
             f"{step}: the report holds {len(foreign)} tests outside this step's modules "
