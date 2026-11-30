@@ -3023,21 +3023,32 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 
 static volatile long dng_partial_counter = 0;
 
+size_t dngPartialFilenameBytes(const char * dng_filename)
+{
+    return strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX) + 48;
+}
+
+int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes)
+{
+    const int written = snprintf(out, out_bytes, "%s.%lu-%lu%s", dng_filename, pid, n, DNG_PARTIAL_SUFFIX);
+    return (written < 0 || (size_t)written >= out_bytes) ? 1 : 0;
+}
+
 FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 {
     *partial_filename = NULL;
-    const size_t bytes = strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX) + 48;
+    const size_t bytes = dngPartialFilenameBytes(dng_filename);
     char * partial = (char*)malloc(bytes);
     if(!partial) return NULL;
     for(int attempt = 0; attempt < 16; attempt++)
     {
 #if defined(_WIN32) || defined(__WIN32)
         const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
-        snprintf(partial, bytes, "%s.%lu-%lu%s", dng_filename, (unsigned long)_getpid(), n, DNG_PARTIAL_SUFFIX);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, partial, bytes)) break;
         const int fd = _open(partial, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
         const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
-        snprintf(partial, bytes, "%s.%lu-%lu%s", dng_filename, (unsigned long)getpid(), n, DNG_PARTIAL_SUFFIX);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, partial, bytes)) break;
         const int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0666);
 #endif
         if(fd < 0)

@@ -119,6 +119,10 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
  * when no partial file can be created; *partial_filename is malloc'd and freed by dngCommitPartial, which
  * returns 0 on success and deletes the partial file on failure (or when write_failed is not 0). */
 FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename);
+/* sol r6 A3: the partial file name for one (pid, n), written into out (dngPartialFilenameBytes(dng_filename)
+ * bytes is always enough). Returns 0 on success. */
+size_t dngPartialFilenameBytes(const char * dng_filename);
+int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);

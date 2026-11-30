@@ -5,7 +5,9 @@
 #include "../../src/dng/dng.h"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <QAtomicInt>
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
@@ -169,11 +171,115 @@ TEST(CdngSequenceExport, EveryWriterGetsItsOwnPartialFile)
  * "take.mlvapp-partial" would export to. */
 TEST(CdngSequenceExport, RenderedPartialNamesNeverMatchAnOutputName)
 {
-    const QString a = BatchRunner::renderedPartialPathFor(QStringLiteral("D:/out/take.mp4"));
-    const QString b = BatchRunner::renderedPartialPathFor(QStringLiteral("D:/out/take.mp4"));
+    QTemporaryDir dir; /* sol r6 A1: the partial is created, so it lives in a real folder */
+    ASSERT_TRUE(dir.isValid());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("take.mp4"));
+    const QString a = BatchRunner::renderedPartialPathFor(out);
+    const QString b = BatchRunner::renderedPartialPathFor(out);
     ASSERT_TRUE(a != b);
-    ASSERT_TRUE(a != QStringLiteral("D:/out/take.mlvapp-partial.mp4"));
-    ASSERT_TRUE(a.startsWith(QStringLiteral("D:/out/take.mlvapp-partial-")));
+    ASSERT_TRUE(a != QDir(dir.path()).filePath(QStringLiteral("take.mlvapp-partial.mp4")));
+    ASSERT_TRUE(a.startsWith(QDir(dir.path()).filePath(QStringLiteral("take.mlvapp-partial-"))));
     ASSERT_TRUE(a.endsWith(QStringLiteral(".mp4")));
     ASSERT_TRUE(BatchRunner::renderedPartialPathFor(QString()).isEmpty());
+}
+
+/* sol r6 A1, the json's input: PID 4242, counter 0, ordered outputs take.mlvapp-partial-4242-2 and take. Clip 1
+ * publishes take.mlvapp-partial-4242-2.mp4; clip 2's partial must not be that file (its stale-partial removal
+ * and its rename would delete clip 1's output), and the partial is created, so no other writer can take it. */
+TEST(CdngSequenceExport, RenderedPartialNeverNamesAnotherClipsPublishedOutput)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QAtomicInt counter(0);
+    const QString final1 = QDir(dir.path()).filePath(QStringLiteral("take.mlvapp-partial-4242-2.mp4"));
+    const QString partial1 = BatchRunner::renderedPartialPathFor(final1, 4242, counter);
+    ASSERT_TRUE(!partial1.isEmpty());
+    {
+        QFile f(partial1);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write("clip 1");
+    }
+    ASSERT_TRUE(QFile::rename(partial1, final1)); /* clip 1 published */
+
+    const QString partial2 = BatchRunner::renderedPartialPathFor(
+        QDir(dir.path()).filePath(QStringLiteral("take.mp4")), 4242, counter);
+    ASSERT_TRUE(!partial2.isEmpty());
+    ASSERT_TRUE(QFileInfo(partial2).fileName().compare(QFileInfo(final1).fileName(), Qt::CaseInsensitive) != 0);
+    ASSERT_TRUE(QFileInfo(partial2).isFile()); /* reserved: created by this writer */
+    ASSERT_EQ(0, (int)QFileInfo(partial2).size());
+    QFile f(final1);
+    ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+    ASSERT_EQ(std::string("clip 1"), f.readAll().toStdString());
+}
+
+namespace {
+int leafLength(const QString &path)
+{
+    const QString leaf = QFileInfo(path).fileName();
+#ifdef Q_OS_WIN
+    return leaf.length();        /* NTFS: 255 UTF-16 units */
+#else
+    return leaf.toUtf8().size(); /* NAME_MAX: 255 bytes */
+#endif
+}
+}
+
+/* sol r6 A3 sibling (rendered): the partial name of a final whose leaf the file system accepts (<= 255) fits
+ * too, keeps the extension ffmpeg reads, and is never the final name. Property over generated stems, pids and
+ * counters against the exact length arithmetic. */
+TEST(CdngSequenceExport, RenderedPartialNamesFitNameMax)
+{
+    const qint64 pids[] = { 1, 4242, 4294967295LL };
+    const int counters[] = { 1, 99999, 2147483647 };
+    for( int stem = 1; stem <= 251; stem += 5 )
+        for( qint64 pid : pids )
+            for( int n : counters )
+            {
+                const QString finalPath = QStringLiteral("D:/out/") + QString(stem, QLatin1Char('a')) + QStringLiteral(".mp4");
+                const QString partial = BatchRunner::renderedPartialCandidate(finalPath, pid, n);
+                const QString token = QStringLiteral(".mlvapp-partial-%1-%2.mp4").arg(pid).arg(n);
+                const int untruncated = stem + token.length();
+                ASSERT_TRUE(leafLength(partial) <= 255);
+                ASSERT_EQ(untruncated <= 255 ? untruncated : 255, leafLength(partial));
+                ASSERT_TRUE(partial.endsWith(token));
+                ASSERT_TRUE(partial.startsWith(QStringLiteral("D:/out/a")));
+                ASSERT_TRUE(partial != finalPath);
+            }
+}
+
+/* sol r6 A3, the json's input: NAME_MAX 255, a 230-character clip basename, frame 1, PID 4242. The final leaf
+ * is 241 bytes, which the file system accepts; its partial leaf must fit as well. Property over every leaf
+ * length up to 255 against the exact arithmetic: untruncated when it fits, otherwise exactly 255 bytes, always
+ * ending in the writer's .<pid>-<n>.partial and starting with the final leaf's leading bytes. */
+TEST(CdngSequenceExport, DngPartialNamesFitNameMax)
+{
+    const std::string json = std::string("/out/") + std::string(230, 'a') + "_000001.dng";
+    {
+        std::string partial(dngPartialFilenameBytes(json.c_str()), '\0');
+        ASSERT_EQ(0, dngPartialFilenameFor(json.c_str(), 4242, 1, &partial[0], partial.size()));
+        partial.resize(strlen(partial.c_str()));
+        const std::string leaf = partial.substr(partial.find_last_of('/') + 1);
+        ASSERT_TRUE(leaf.size() <= 255);
+        ASSERT_TRUE(leaf.size() >= std::string(".4242-1.partial").size());
+        ASSERT_EQ(std::string(".4242-1.partial"), leaf.substr(leaf.size() - 15));
+    }
+    const unsigned long pids[] = { 1ul, 4242ul, 4294967295ul };
+    const unsigned long counters[] = { 1ul, 99999ul, 4294967295ul };
+    for( size_t leafLen = 5; leafLen <= 255; leafLen += 3 )
+        for( unsigned long pid : pids )
+            for( unsigned long n : counters )
+            {
+                const std::string leafIn = std::string(leafLen - 4, 'b') + ".dng";
+                const std::string finalName = std::string("C:\\out\\") + leafIn;
+                std::string partial(dngPartialFilenameBytes(finalName.c_str()), '\0');
+                ASSERT_EQ(0, dngPartialFilenameFor(finalName.c_str(), pid, n, &partial[0], partial.size()));
+                partial.resize(strlen(partial.c_str()));
+                const std::string token = "." + std::to_string(pid) + "-" + std::to_string(n) + ".partial";
+                const size_t expected = leafIn.size() + token.size() <= 255 ? leafIn.size() + token.size() : 255;
+                const std::string leaf = partial.substr(partial.find_last_of("/\\") + 1);
+                ASSERT_EQ(expected, leaf.size());
+                ASSERT_EQ(token, leaf.substr(leaf.size() - token.size()));
+                ASSERT_EQ(leafIn.substr(0, expected - token.size()), leaf.substr(0, expected - token.size()));
+                ASSERT_EQ(std::string("C:\\out\\"), partial.substr(0, 7));
+            }
 }

@@ -1,6 +1,7 @@
 #ifndef BATCHRUNNER_H
 #define BATCHRUNNER_H
 
+#include <QAtomicInt>
 #include <QString>
 #include "BatchRenderedVideoPlan.h"
 #include "RawAspectStretchPolicy.h"
@@ -25,6 +26,10 @@ public:
     /* sol r5 A1: the rendered partial file for finalPath, <name>.mlvapp-partial-<pid>-<n>.<ext>, new on every
      * call, so no partial name is ever another clip's output. Empty when finalPath is. */
     static QString renderedPartialPathFor( const QString &finalPath );
+    /* sol r6 A1/A3: the same with the process id and counter given, so a test can replay a fixed pid and
+     * counter. renderedPartialCandidate is the name for one (pid, n), with no file-system access. */
+    static QString renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter );
+    static QString renderedPartialCandidate( const QString &finalPath, qint64 pid, int n );
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)

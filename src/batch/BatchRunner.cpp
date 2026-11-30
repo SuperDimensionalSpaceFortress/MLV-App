@@ -321,14 +321,23 @@ QString resolveOptionalMediaProbe(
 QString BatchRunner::renderedPartialPathFor( const QString &finalPath )
 {
     static QAtomicInt s_partialCounter;
+    return renderedPartialPathFor( finalPath, QCoreApplication::applicationPid(), s_partialCounter );
+}
+
+QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 pid, int n )
+{
     QString partialPath = batchRenderedVideoPartialOutputPath( finalPath );
     if( partialPath.isEmpty() ) return partialPath;
-    const QString token = QStringLiteral("-%1-%2").arg( QCoreApplication::applicationPid() )
-                                                  .arg( s_partialCounter.fetchAndAddRelaxed( 1 ) + 1 );
+    const QString token = QStringLiteral("-%1-%2").arg( pid ).arg( n );
     const QString suffix = QFileInfo( finalPath.trimmed() ).suffix();
     if( suffix.isEmpty() ) partialPath += token;
     else partialPath.insert( partialPath.length() - suffix.length() - 1, token );
     return partialPath;
+}
+
+QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter )
+{
+    return renderedPartialCandidate( finalPath, pid, counter.fetchAndAddRelaxed( 1 ) + 1 );
 }
 
 int BatchRunner::exportRenderedVideoFile(

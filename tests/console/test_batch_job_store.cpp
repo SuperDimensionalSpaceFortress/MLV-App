@@ -292,3 +292,99 @@ TEST(BatchJobStore, AResumedClipKeepsTheFramesAlreadyOnDisk)
     ASSERT_EQ(91, (int)q->framesDone);
     ASSERT_EQ(200, (int)q->framesTotal);
 }
+
+/* sol r6 A5, the json's input: two 100-frame clips; A runs frame 1 at 100 ms to frame 100 at 10000 ms, then B
+ * resumes with 90 frames credited and reaches its frame 1 at 10100 ms. 100 frames were processed in 10 s: 10 fps,
+ * and the 9 frames left take 900 ms. The credit is done work, not speed. */
+TEST(BatchJobStore, FpsAndEtaCountOnlyFramesProcessedInThisRun)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A"));
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/c/B");
+    job.clips << b;
+    ASSERT_TRUE(store.add(job, 200, &error));
+    QueuedJob *q = store.find(QStringLiteral("a"));
+    q->state = QueuedJobState::Running;
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 100)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(100, 100, 10000)));
+    ASSERT_NEAR(10.0, q->fps, 1e-9);
+    QJsonObject done;
+    done.insert(QStringLiteral("event"), QStringLiteral("done"));
+    done.insert(QStringLiteral("exported"), 100.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, done));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    QJsonObject resume;
+    resume.insert(QStringLiteral("event"), QStringLiteral("resume"));
+    resume.insert(QStringLiteral("credit"), 90.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, resume));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 10, 10100)));
+    ASSERT_EQ(191, (int)q->framesDone);
+    ASSERT_EQ(200, (int)q->framesTotal);
+    ASSERT_NEAR(10.0, q->fps, 1e-9);
+    ASSERT_EQ(900, (int)q->etaMs);
+    ASSERT_EQ(900, (int)BatchJobStore::cumulativeEtaMs(store.jobs()));
+}
+
+/* sol r6 A6, the json's input: one session clip with cut 1..100 whose source is gone before the start. The job
+ * fails having exported nothing; the queue must show 0 frames done and 0%, not 100/100. A Done job still counts
+ * complete. */
+TEST(BatchJobStore, AFailedJobCountsOnlyTheFramesItExported)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("gone"), QStringLiteral("C:/c/G")), 100, &error));
+    QueuedJob *q = store.find(QStringLiteral("gone"));
+    q->state = QueuedJobState::Failed;
+    q->exitCode = 3;
+    ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+    ASSERT_NEAR(0.0, BatchJobStore::cumulativeFraction(store.jobs()), 1e-12);
+
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("ok"), QStringLiteral("C:/c/O")), 50, &error));
+    store.find(QStringLiteral("ok"))->state = QueuedJobState::Done;
+    ASSERT_EQ(50, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+    ASSERT_EQ(50, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
+    ASSERT_NEAR(1.0, BatchJobStore::cumulativeFraction(store.jobs()), 1e-12);
+
+    /* failed part way: its 30 exported frames count, the 70 it never wrote do not */
+    q->framesDone = 30;
+    ASSERT_EQ(80, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+    ASSERT_EQ(80, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
+}
+
+/* sol r6 A4 sibling: an entry that cannot be read is dropped from the list but written back verbatim, so a save
+ * never erases it. */
+TEST(BatchJobStore, AnUnreadableEntrySurvivesASave)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchJobStore disk(dir.path());
+    {
+        QFile file(disk.queueFilePath());
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write("{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+                   "{\"job\":{\"id\":\"keepme\",\"clips\":\"not a list\"},\"state\":\"paused\"},"
+                   "7,"
+                   "{\"job\":{\"id\":\"ok\",\"clips\":[\"C:/c/B\"],\"output\":\"D:/out\"}}]}");
+    }
+    QString error;
+    ASSERT_TRUE(disk.load(&error));
+    ASSERT_EQ(1, disk.count());
+    ASSERT_TRUE(disk.save(&error));
+    QFile back(disk.queueFilePath());
+    ASSERT_TRUE(back.open(QIODevice::ReadOnly));
+    const QByteArray bytes = back.readAll();
+    ASSERT_TRUE(bytes.contains("keepme"));
+    ASSERT_TRUE(bytes.contains("not a list"));
+    BatchJobStore again(dir.path());
+    ASSERT_TRUE(again.load(&error));
+    ASSERT_EQ(1, again.count());
+    ASSERT_TRUE(again.save(&error));
+    QFile twice(again.queueFilePath());
+    ASSERT_TRUE(twice.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(twice.readAll().contains("keepme"));
+}

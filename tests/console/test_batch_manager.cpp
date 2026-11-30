@@ -321,3 +321,73 @@ TEST(BatchManager, ARefusedJobLeavesNoReceiptBehind)
     ASSERT_TRUE(!reader.addJob( fromReader, 0, &error ));
     ASSERT_TRUE(!QFileInfo::exists( fromReader.clips[0].receiptPath ));
 }
+
+/* sol r6 A2, the json's input: jobs a and b, different clips, one output name and destination. a ran (here:
+ * read back Done), then b was moved ahead of it. b now launches first in queue order and must still be refused,
+ * because a already wrote that output. A later job that never wrote anything (cancelled with no frames) does
+ * not block. */
+TEST(BatchManager, AJobMovedAheadOfOneThatAlreadyWroteItsOutputIsRefusedAtLaunch)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"done\",\"framesDone\":10,\"framesTotal\":10,\"job\":{\"id\":\"a\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"b\",\"clips\":[{\"path\":\"C:/c/B\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"cancelled\",\"framesDone\":0,\"job\":{\"id\":\"c\",\"clips\":[{\"path\":\"C:/c/C\",\"outputName\":\"other\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"d\",\"clips\":[{\"path\":\"C:/c/D\",\"outputName\":\"other\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+    BatchManager m( store.path() );
+    /* No child may start in a test: a program that does not exist. */
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(4, m.store().jobs().size());
+    m.moveJob( QStringLiteral("b"), -1 );
+    m.moveJob( QStringLiteral("d"), -1 );
+    ASSERT_TRUE(m.store().jobs().at( 0 ).job.id == QStringLiteral("b"));
+    ASSERT_TRUE(m.store().jobs().at( 2 ).job.id == QStringLiteral("d"));
+    m.startQueue();
+    const QueuedJob *a = findJob( m, QStringLiteral("a") );
+    const QueuedJob *b = findJob( m, QStringLiteral("b") );
+    const QueuedJob *d = findJob( m, QStringLiteral("d") );
+    ASSERT_TRUE(a != nullptr && b != nullptr && d != nullptr);
+    ASSERT_TRUE(a->state == QueuedJobState::Done);
+    ASSERT_TRUE(b->state == QueuedJobState::Failed);
+    ASSERT_TRUE(b->message.contains( QStringLiteral("also the output") ));
+    /* d failed only because its program does not exist, not on c's name: c wrote nothing */
+    ASSERT_TRUE(!d->message.contains( QStringLiteral("also the output") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+}
+
+/* sol r6 A4, the json's input (clip path replaced by this suite's placeholder): "jobs" is an object, not a list.
+ * The queue cannot be interpreted, so the window is read-only, adding a job is refused, and the file keeps its
+ * bytes. */
+TEST(BatchManager, AQueueWhoseJobsAreNotAListIsNeverOverwritten)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QByteArray notAList = "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":{\"job\":{\"id\":\"old\",\"clips\":[\"C:/c/A\"],"
+                                "\"output\":\"D:/out\"},\"state\":\"paused\"}}";
+    writeQueue( store.path(), notAList );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(!m.loadQueue( &error ));
+    ASSERT_TRUE(m.readOnly());
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("new"), QStringLiteral("C:/c/N"), QStringLiteral("N"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(!error.isEmpty());
+    QFile f( QDir( store.path() ).filePath( QStringLiteral("queue.json") ) );
+    ASSERT_TRUE(f.open( QIODevice::ReadOnly ));
+    ASSERT_EQ(std::string( notAList.constData() ), f.readAll().toStdString());
+
+    /* the same for a missing "jobs" and for jobs that is a string */
+    for( const QByteArray &bad : { QByteArray( "{\"schema\":\"mlvapp.batch-queue/1\"}" ),
+                                   QByteArray( "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":\"x\"}" ) } )
+    {
+        QTemporaryDir other;
+        writeQueue( other.path(), bad );
+        BatchManager n( other.path() );
+        ASSERT_TRUE(!n.loadQueue( &error ));
+        ASSERT_TRUE(n.readOnly());
+    }
+}
