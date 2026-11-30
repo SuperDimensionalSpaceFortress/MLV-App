@@ -195,6 +195,205 @@ def merge_group_trigger_problem(trigger_section: str) -> str | None:
     return None
 
 
+# CI-TESTS-WALL-TIME-1: shard 8's guardrails step gave these to repo-hygiene-python-windows-slot-heavy.
+# CI-TESTS-WALL-TIME-1 (adversary r3 A1): the jobs queued behind windows-dispatch-order. A default success()
+# condition would look at the whole upstream chain, so a failed route would skip them all; this one looks at
+# the dispatch job alone and still stops on a cancelled run.
+DISPATCH_ORDER_IF = "    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"
+# These six may be skipped when the gate fails: the Windows hygiene aggregate (a required context that
+# runs under `always()`) fails on any result but success.
+DISPATCH_ORDER_JOBS = [
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+]
+# CI-TESTS-WALL-TIME-1 r4 (B1): a required context with no aggregate must never be skipped, because GitHub
+# accepts a skipped required check. Batch Compile runs under `always()` and its first step fails unless
+# the gate succeeded, so a failed or cancelled gate leaves the context red, not skipped.
+DISPATCH_ORDER_ALWAYS_IF = "    if: ${{ always() }}"
+DISPATCH_ORDER_REQUIRED_JOBS = ["batch-compile"]
+REQUIRED_CONTEXT_NAMES = (
+    "Repo Hygiene Python (ubuntu-latest)",
+    "Repo Hygiene Python (windows-latest)",
+    "Batch Compile",
+    "Windows Product Oracles",
+    "Windows GUI Pilot",
+)
+# Windows GUI Pilot predates this card: `always() && !cancelled()` skips it only when the whole run is
+# cancelled, and the two aggregates (`always()`) still fail that run. Pinned at "gui_job" in
+# test_workflow_protected_check_routes_are_exact; moving it to `always()` is a separate change.
+CANCEL_ONLY_SKIP_REQUIRED_JOBS = {"windows-gui-pilot"}
+# The shell and job-level env a required job's guard steps may run under: Batch Compile's own defaults
+# and Qt variables. The aggregates set neither.
+ALLOWED_GUARD_JOB_SHELL = "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". '{0}'\""
+ALLOWED_GUARD_JOB_ENV = {"QT_VERSION", "QT_OUTPUT_DIR"}
+# A guard step's env and run bodies sit ten spaces in, under the step's own eight-space keys.
+GUARD_STEP_BODY_INDENT = " " * 10
+
+
+def required_context_skip_problems(
+    workflow_text: str, required_names: tuple[str, ...] = REQUIRED_CONTEXT_NAMES
+) -> list[str]:
+    """Why a required check context could read as passing without its work having passed.
+
+    GitHub counts a skipped required check as satisfied, so every required context must either carry no
+    job-level `if:`, or run under `always()` with a first step that fails unless every job it needs
+    succeeded. `always() && !cancelled()` is accepted only for the jobs named in
+    CANCEL_ONLY_SKIP_REQUIRED_JOBS; any other condition can be false with nothing to turn that into a failure.
+    """
+    workflow = workflow_text.replace("\r\n", "\n")
+    jobs_text = workflow[workflow.index("\njobs:") :]
+    matches = list(re.finditer(r"(?m)^  ([a-z0-9-]+):$", jobs_text))
+    found: dict[str, tuple[str, str, str]] = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(jobs_text)
+        header, _, steps = jobs_text[match.start() : end].partition("\n    steps:\n")
+        header = re.sub(r"(?m)^[ \t]*#.*$", "", header)
+        name = re.search(r"(?m)^    name: (.+)$", header)
+        if name and name.group(1).strip() in required_names:
+            found[name.group(1).strip()] = (match.group(1), header, steps)
+    problems: list[str] = []
+    for required in required_names:
+        if required not in found:
+            problems.append(f"{required}: no job carries this name")
+            continue
+        job_id, header, steps = found[required]
+        # YAML spells one key many ways (`"needs"`, `'if'`, `? if`, a merge key, an alias, a same-indent
+        # sequence), and none of them is read here, so a header that uses one is refused, not guessed at
+        # (adversary r5 A2). Every key this check looks for is then a plain one.
+        if re.search(r"(?m)^[ \t]*(?:[\"'?&*!]|<<)|^ {4}- ", header):
+            problems.append(f"{required} ({job_id}): a quoted or complex YAML key in the job header is not parsed by this check")
+            continue
+        conditions = [c.strip() for c in re.findall(r"(?m)^    [\"']?if[\"']?[ \t]*:[ \t]*(.*)$", header)]
+        needed: list[str] = []
+        for needs in re.findall(r"(?m)^    [\"']?needs[\"']?[ \t]*:[ \t]*(.*)$", header):
+            needed += [n.strip() for n in needs.strip("[]").split(",") if n.strip()]
+        if not conditions:
+            # No `if:` means the implicit success(): the job is skipped when any job it needs did not succeed.
+            if needed:
+                problems.append(f"{required} ({job_id}): no `if:` but needs {needed}, so it is skipped when one fails")
+            continue
+        if conditions == ["${{ always() && !cancelled() }}"] and job_id in CANCEL_ONLY_SKIP_REQUIRED_JOBS:
+            continue
+        if conditions != ["${{ always() }}"]:
+            problems.append(f"{required} ({job_id}): `if: {conditions}` can skip the required check")
+            continue
+        # What the guard steps run under must be the repo's own, not just the steps themselves (adversary
+        # r4 pass 7 A1): a job-level `defaults.run.shell` such as `pwsh -Command "exit 0; # {0}"` runs
+        # every step through a wrapper that exits before the guard's script, and a top-level `defaults:`
+        # or `env:` reaches every job. `needs` in block style is not parsed here, so it is refused.
+        top_level = workflow[: workflow.index("\njobs:")]
+        if re.search(r"(?m)^[\"']?(?:defaults|env)[\"']?[ \t]*:", top_level):
+            problems.append(f"{required} ({job_id}): the workflow sets top-level defaults or env")
+        if re.search(r"(?m)^(?:[\"'?&*!]|<<)", top_level):
+            problems.append(f"{required} ({job_id}): the top-level keys include a quoted or complex one, which is not parsed")
+        if re.search(r"(?m)^    [\"']?needs[\"']?[ \t]*:[ \t]*(?:#.*)?$", header):
+            problems.append(f"{required} ({job_id}): block-style `needs:` is not parsed by this check")
+        shells = [s.strip() for s in re.findall(r"(?m)^        [\"']?shell[\"']?[ \t]*:[ \t]*(.*)$", header)]
+        defaults_present = re.search(r"(?m)^    [\"']?defaults[\"']?[ \t]*:", header) is not None
+        if defaults_present and (
+            shells != [ALLOWED_GUARD_JOB_SHELL]
+            or re.search(r"(?m)^        [\"']?working-directory[\"']?[ \t]*:", header)
+        ):
+            problems.append(f"{required} ({job_id}): job defaults {shells} are not the repo's pinned shell")
+        if not defaults_present and shells:
+            problems.append(f"{required} ({job_id}): a shell is set outside a job `defaults:` block")
+        # The job's own `env:` block, read line by line (the indented lines under its key), not with a
+        # regex whose indent and `[^\n]*` both match spaces.
+        header_lines = header.split("\n")
+        job_env_lines: list[str] | None = None
+        for at, header_line in enumerate(header_lines):
+            if re.fullmatch(r"    [\"']?env[\"']?[ \t]*:[ \t]*", header_line):
+                job_env_lines = []
+                for following in header_lines[at + 1 :]:
+                    if not following.strip():
+                        continue  # a blank line (a stripped comment too) does not end the block (adversary r5 A3)
+                    if not following.startswith("      "):
+                        break
+                    job_env_lines.append(following)
+                break
+        if re.search(r"(?m)^    [\"']?env[\"']?[ \t]*:[ \t]*\S", header):
+            problems.append(f"{required} ({job_id}): job env is not a plain block")
+        if job_env_lines is not None:
+            env_keys = set(re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*)[ \t]*:", "\n".join(job_env_lines)))
+            if env_keys - ALLOWED_GUARD_JOB_ENV:
+                problems.append(f"{required} ({job_id}): job env sets {sorted(env_keys - ALLOWED_GUARD_JOB_ENV)}")
+        parts = [p for p in re.split(r"(?m)^      - ", re.sub(r"(?m)^[ \t]*#.*$", "", steps)) if p.strip()]
+        guarded: set[str] = set()
+        for part in parts:
+            if "needs." in part and ".result" in part:
+                guarded_need, problem = required_guard_step_problem(part)
+                if problem:
+                    problems.append(f"{required} ({job_id}): guard step `{part.splitlines()[0].strip()}` {problem}")
+                elif guarded_need:
+                    guarded.add(guarded_need)
+        if needed and not (parts and "needs." in parts[0] and ".result" in parts[0]):
+            problems.append(f"{required} ({job_id}): the first step is not a guard on its needs")
+        for need in needed:
+            if need not in guarded:
+                problems.append(f"{required} ({job_id}): no valid guard step fails unless {need} succeeded")
+    return problems
+
+
+def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
+    """Check one step that tests a needed job's result; return (the job id it guards, the problem or None).
+
+    The step may hold only `name`, `env` and `run` (a step-level `if`, `continue-on-error` or `shell` can
+    disable or redirect it), bind exactly one variable to `needs.<job>.result`, and run nothing but print
+    lines followed by one assertion on that variable. Any other line, such as `exit 0` or a reassignment of
+    the variable, is a way to make the guard pass while the job it guards failed.
+    """
+    body = "        " + step.rstrip("\n") + "\n"
+    keys = re.findall(r"(?m)^        [\"']?([A-Za-z-]+)[\"']?[ \t]*:", body)
+    if sorted(keys) != ["env", "name", "run"]:
+        return None, f"holds keys {sorted(keys)}, not exactly name, env and run"
+    # The name / env / run shape is read line by line, never with one regex over the indented bodies: an
+    # indent and a `[^\n]*` that both match spaces split a long whitespace line exponentially many ways
+    # when the match fails (CodeQL, CI-TESTS-WALL-TIME-1 r5).
+    lines = body.split("\n")[:-1]
+    env_end = 2
+    while env_end < len(lines) and lines[env_end].startswith(GUARD_STEP_BODY_INDENT):
+        env_end += 1
+    if not (
+        len(lines) > env_end + 1
+        and env_end > 2
+        and lines[0].startswith("        name:")
+        and lines[1] == "        env:"
+        and lines[env_end] == "        run: |"
+        and all(line.startswith(GUARD_STEP_BODY_INDENT) for line in lines[env_end + 1 :])
+    ):
+        return None, "is not the name / env / run shape"
+    env_lines = [line.strip() for line in lines[2:env_end] if line.strip()]
+    binding = re.fullmatch(r"([A-Z_]+): \$\{\{ needs\.([a-z0-9-]+)\.result \}\}", env_lines[0]) if len(env_lines) == 1 else None
+    if not binding:
+        return None, "does not bind exactly one variable to needs.<job>.result"
+    var, need = binding.groups()
+    run_lines = [line.strip() for line in lines[env_end + 1 :] if line.strip()]
+    if not run_lines:
+        return None, "has an empty run body"
+    assertion = re.fullmatch(rf'test "\${var}" = "success"|if \(\$env:{var} -ne \'success\'\) {{ throw "[^"`;|&<>()]*" }}', run_lines[-1])
+    if not assertion:
+        return None, f"does not end with an assertion that {var} is success"
+    for line in run_lines[:-1]:
+        # Literal text plus the bound variable only: a `${{ }}` expression or any other `$` could carry
+        # a quote and `; exit 0` into the rendered command (adversary r4 pass 7 A2).
+        # No backslash either: in bash `\"` ahead of the closing quote swallows the assertion line into the string.
+        text = re.fullmatch(r'(?:echo|Write-Output) "([^"`;|&<>(){}\\]*)"', line)
+        if not text or re.search(r"\$", re.sub(rf"\$(?:env:)?{var}\b", "", text.group(1))):
+            return None, f"runs `{line}`, which is not a print line of literal text"
+    return need, None
+
+
+SLOT_HEAVY_PATHS = [
+    "tests\\coordination\\test_heavy_slot_ab.py",
+    "tests\\coordination\\test_heavy_slot_order_proof.py",
+    "tests\\coordination\\test_lane_dirty_save.py",
+]
+
+
 class RepoHygieneTests(unittest.TestCase):
     def test_job_timeout_pin_rejects_an_absent_or_unbounded_deadline(self) -> None:
         def workflow(job_header: str) -> str:
@@ -932,7 +1131,7 @@ class RepoHygieneTests(unittest.TestCase):
         bridge_workflow = (ROOT / ".github" / "workflows" / "factory-bridge.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(workflow.count('python-version-file: ".python-version"'), 10)
+        self.assertEqual(workflow.count('python-version-file: ".python-version"'), 11)
         self.assertEqual(bridge_workflow.count('python-version-file: ".python-version"'), 1)
         # The moved job retains the same locked dependency policy; count both
         # reviewed workflow surfaces so relocation cannot weaken its checks.
@@ -951,7 +1150,7 @@ class RepoHygieneTests(unittest.TestCase):
             for line in workflow.splitlines()
             if "-m pip install " in line
         ]
-        self.assertEqual(len(install_lines), 21)
+        self.assertEqual(len(install_lines), 23)
         for line in install_lines:
             for required_flag in (
                 "--disable-pip-version-check",
@@ -963,7 +1162,7 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(required_flag, line, f"unsafe Python install command: {line}")
             lock_path = line.rsplit(" -r ", 1)[1].strip()
             self.assertIn(lock_path, allowed_locks, f"unapproved Python lock: {lock_path}")
-        self.assertEqual(workflow.count("python -m pip check"), 10)
+        self.assertEqual(workflow.count("python -m pip check"), 11)
 
         observed_locks: dict[str, dict[str, str]] = {}
         for relative_path, roots in PYTHON_LOCK_ROOTS.items():
@@ -1075,12 +1274,14 @@ class RepoHygieneTests(unittest.TestCase):
 
         expected_timeouts = {
             "protected-check-route": 10,
+            "windows-dispatch-order": 5,
             "repo-hygiene-python-ubuntu-shard": 30,
             "repo-hygiene-python": 5,
             "repo-hygiene-python-windows-shard": 50,
             "repo-hygiene-python-windows-containment": 45,
             "repo-hygiene-python-windows-coordination-heavy": 45,
             "repo-hygiene-python-windows-guardrails-heavy": 45,
+            "repo-hygiene-python-windows-slot-heavy": 45,
             "repo-hygiene-python-windows-unittest-heavy": 50,
             "repo-hygiene-python-windows": 5,
             "windows-product-oracles-part": 60,
@@ -1096,7 +1297,7 @@ class RepoHygieneTests(unittest.TestCase):
         expected_remote_uses = [
             ("actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09", "v5"),
             ("actions/setup-python", "ece7cb06caefa5fff74198d8649806c4678c61a1", "v6"),
-        ] * 10 + [
+        ] * 11 + [
             ("actions/upload-artifact", "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", "v7"),
         ] * 3
         uses_entries = []
@@ -1135,7 +1336,7 @@ class RepoHygieneTests(unittest.TestCase):
             r"\s+persist-credentials: false\s*$",
             workflow,
         )
-        self.assertEqual(len(checkout_blocks), 10)
+        self.assertEqual(len(checkout_blocks), 11)
 
         aqt_steps = re.findall(
             r"(?ms)^      - name: Install Qt 6\.10\.2 \+ MinGW 13\.1\r?\n"
@@ -1242,8 +1443,9 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("if ('${{ github.event_name }}' -eq 'workflow_dispatch')", route_job)
         self.assertIn("$forceReal = @('--force-real')", route_job)
 
-        gui_start = workflow.index("\n  windows-gui-pilot:")
-        gui_job = workflow[gui_start:]
+        # The GUI job alone: slicing to the end of the file would take in Batch Compile, the last job,
+        # whose own `always()` is pinned in test_jobs_behind_the_dispatch_gate_depend_on_it_alone.
+        gui_job = self._workflow_job(workflow, "windows-gui-pilot")
         self.assertIn("    needs: protected-check-route", gui_job)
         self.assertIn("    if: ${{ always() && !cancelled() }}", gui_job)
         self.assertNotRegex(gui_job, r"\n    if: \$\{\{ always\(\) \}\}")
@@ -1312,6 +1514,7 @@ class RepoHygieneTests(unittest.TestCase):
                         f"    needs: [{shard_id}, repo-hygiene-python-windows-containment, "
                         "repo-hygiene-python-windows-coordination-heavy, "
                         "repo-hygiene-python-windows-guardrails-heavy, "
+                        "repo-hygiene-python-windows-slot-heavy, "
                         "repo-hygiene-python-windows-unittest-heavy]",
                         aggregator,
                     )
@@ -1326,6 +1529,9 @@ class RepoHygieneTests(unittest.TestCase):
                     # And the unittest heavy job (CI-WINDOWS-UNITTEST-SHARD-8-1).
                     self.assertIn("needs.repo-hygiene-python-windows-unittest-heavy.result", aggregator)
                     self.assertIn('test "$UNITTEST_HEAVY_RESULT" = "success"', aggregator)
+                    # And the heavy slot job (CI-TESTS-WALL-TIME-1).
+                    self.assertIn("needs.repo-hygiene-python-windows-slot-heavy.result", aggregator)
+                    self.assertIn('test "$SLOT_HEAVY_RESULT" = "success"', aggregator)
                 else:
                     self.assertIn(f"    needs: {shard_id}", aggregator)
                 self.assertIn(f"needs.{shard_id}.result", aggregator)
@@ -1400,7 +1606,7 @@ class RepoHygieneTests(unittest.TestCase):
         # ...plus test_build_guard.py, which the heavy guardrails job runs (CI-SHARD8-GUARDRAILS-COST-2 r2).
         self.assertEqual(
             re.findall(r"--ignore=(\S+)", strip_comments(shard_job)),
-            [containment_path, *heavy_paths, "tests\\coordination\\test_build_guard.py"],
+            [containment_path, *heavy_paths, "tests\\coordination\\test_build_guard.py", *SLOT_HEAVY_PATHS],
         )
         self.assertEqual(re.findall(r"pytest (\S+)", strip_comments(containment_job)), [containment_path])
 
@@ -1426,8 +1632,8 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(containment_job, "      - name: Run lane containment tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        # A condition would let the job skip, and the aggregate would then be the only guard.
-        self.assertNotRegex(strip_comments(containment_job), r"(?m)^    if:")
+        # Any other condition would let the job skip, and the aggregate would then be the only guard.
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(containment_job)), [DISPATCH_ORDER_IF])
 
     def test_heavy_coordination_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -1475,8 +1681,383 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(heavy_job, "      - name: Run heavy coordination tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        # A condition would let the job skip, and the aggregate would then be the only guard.
-        self.assertNotRegex(strip_comments(heavy_job), r"(?m)^    if:")
+        # Any other condition would let the job skip, and the aggregate would then be the only guard.
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(heavy_job)), [DISPATCH_ORDER_IF])
+
+    def test_jobs_behind_the_dispatch_gate_depend_on_it_alone(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        jobs_text = workflow[workflow.index("\njobs:") :]
+        gated = []
+        for job_id in re.findall(r"(?m)^  ([a-z0-9-]+):$", jobs_text):
+            header = self._workflow_job(workflow, job_id).split("\n    steps:", 1)[0]
+            header = re.sub(r"(?m)^[ \t]*#.*$", "", header)
+            if re.search(r"(?m)^    needs:.*\bwindows-dispatch-order\b", header):
+                gated.append(job_id)
+                with self.subTest(job=job_id):
+                    self.assertRegex(header, r"(?m)^    needs: windows-dispatch-order$")
+                    if job_id in DISPATCH_ORDER_REQUIRED_JOBS:
+                        # A required context must never be skipped: it runs under `always()` and its
+                        # first step fails unless the gate succeeded (the cancelled-run and gate-failure
+                        # inputs both end red, never condition-skipped).
+                        self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_ALWAYS_IF])
+                        steps = self._workflow_job(workflow, job_id).split("\n    steps:\n", 1)[1]
+                        first_step = re.sub(r"(?m)^[ \t]*#.*$", "", ("\n" + steps).split("\n      - ")[1])
+                        self.assertIn("DISPATCH_RESULT: ${{ needs.windows-dispatch-order.result }}", first_step)
+                        self.assertIn("if ($env:DISPATCH_RESULT -ne 'success') { throw", first_step)
+                        # The guard must run unconditionally and its failure must stand (adversary r4 A2).
+                        self.assertNotRegex(first_step, r"(?m)^[ \t]+[\"']?(?:if|continue-on-error)[\"']?[ \t]*:")
+                    else:
+                        self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_IF])
+        self.assertEqual(sorted(gated), sorted(DISPATCH_ORDER_JOBS + DISPATCH_ORDER_REQUIRED_JOBS))
+        gate = self._workflow_job(workflow, "windows-dispatch-order")
+        self.assertIn("    needs: protected-check-route\n    if: ${{ always() }}\n", gate)
+        self.assertNotIn(
+            "\n      - uses:",
+            gate,
+            "the gate checks out and installs nothing, so only an infrastructure failure can fail it",
+        )
+
+    def test_no_required_context_can_be_condition_skipped(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r4 B1 and its sibling sweep: GitHub counts a skipped required check as
+        # passing, so each of the five required contexts needs no `if:`, or `always()` plus a first step
+        # that throws when its upstream did not succeed.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(required_context_skip_problems(workflow), [])
+
+        # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
+        skippable = workflow.replace(
+            "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30",
+            "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"
+            "    runs-on: windows-latest\n    timeout-minutes: 30",
+        )
+        self.assertNotEqual(skippable, workflow)
+        problems = required_context_skip_problems(skippable)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("Batch Compile (batch-compile)", problems[0])
+
+        # `always()` without the first-step throw is the same hole.
+        no_first_step = workflow.replace(
+            "if ($env:DISPATCH_RESULT -ne 'success') { throw", "if ($env:DISPATCH_RESULT -eq 'never') { Write-Output"
+        )
+        self.assertNotEqual(no_first_step, workflow)
+        problems = required_context_skip_problems(no_first_step)
+        self.assertTrue(problems and all("Batch Compile (batch-compile)" in p for p in problems), problems)
+
+        # adversary r4 A1: a missing `if:` (the implicit success() skips it behind a failed gate), a quoted
+        # `"if":` key, and a constant-false condition are all skippable.
+        always_line = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30"
+        for label, replacement in (
+            ("no if", "    needs: windows-dispatch-order\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+            ("quoted false", '    needs: windows-dispatch-order\n    "if": ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30'),
+            ("plain false", "    needs: windows-dispatch-order\n    if: ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+        ):
+            with self.subTest(mutant=label):
+                mutated = workflow.replace(always_line, replacement)
+                self.assertNotEqual(mutated, workflow)
+                found = required_context_skip_problems(mutated)
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+        # adversary r4 A2: a guard step that can itself be skipped or ignored does not guard.
+        guard = "      - name: Require the Windows dispatch gate to have succeeded\n"
+        for label, extra in (
+            ("step if false", "        if: ${{ false }}\n"),
+            ("quoted step if", '        "if": ${{ false }}\n'),
+            ("continue-on-error", "        continue-on-error: true\n"),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(guard, workflow)
+                mutated = workflow.replace(guard, guard + extra)
+                found = required_context_skip_problems(mutated)
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+
+        # adversary r4 (second pass) A1: the guard keeps its throw text but cannot fire.
+        write_line = '          Write-Output "windows dispatch gate result: $env:DISPATCH_RESULT"\n'
+        throw_line = "          if ($env:DISPATCH_RESULT -ne 'success') { throw"
+        for label, old, new in (
+            ("exit before the guard", write_line, "          exit 0\n" + write_line),
+            ("overwrite the result", throw_line, "          $env:DISPATCH_RESULT = 'success'\n" + throw_line),
+            ("a second command", throw_line, "          Start-Sleep -Seconds 1\n" + throw_line),
+            ("a chained command", write_line, write_line.replace('"\n', '" ; exit 0\n')),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(old, workflow)
+                found = required_context_skip_problems(workflow.replace(old, new, 1))
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+        # adversary r4 pass 7 A1 and A2: what the guard runs under, and expression text in a print line.
+        compile_job = self._workflow_job(workflow, "batch-compile")
+        shell_line = "        shell: " + ALLOWED_GUARD_JOB_SHELL + "\n"
+        self.assertIn(shell_line, compile_job)
+        for label, mutated_job in (
+            (
+                "defaults shell exits first",
+                compile_job.replace(shell_line, "        shell: pwsh -NoLogo -NoProfile -NonInteractive -Command \"exit 0; # {0}\"\n"),
+            ),
+            ("defaults working-directory", compile_job.replace(shell_line, shell_line + "        working-directory: x\n")),
+            ("job env BASH_ENV", compile_job.replace("      QT_VERSION: 6.10.2\n", "      QT_VERSION: 6.10.2\n      BASH_ENV: x\n", 1)),
+            (
+                "print line carries an expression",
+                compile_job.replace(write_line, '          Write-Output "${{ github.event_name }}"\n' + write_line),
+            ),
+            (
+                "print line carries another variable",
+                compile_job.replace(write_line, '          Write-Output "$env:OTHER"\n' + write_line),
+            ),
+            (
+                "block-style needs",
+                compile_job.replace("    needs: windows-dispatch-order\n", "    needs:\n      - windows-dispatch-order\n", 1),
+            ),
+        ):
+            with self.subTest(mutant=label):
+                self.assertNotEqual(mutated_job, compile_job)
+                found = required_context_skip_problems(workflow.replace(compile_job, mutated_job))
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+        with self.subTest(mutant="top-level env"):
+            self.assertIn("\njobs:\n", workflow)
+            found = required_context_skip_problems(workflow.replace("\njobs:\n", "\nenv:\n  BASH_ENV: x\n\njobs:\n", 1))
+            self.assertTrue(found and all("top-level" in f for f in found), found)
+        with self.subTest(mutant="top-level defaults"):
+            found = required_context_skip_problems(
+                workflow.replace("\njobs:\n", '\ndefaults:\n  run:\n    shell: bash -c "exit 0" {0}\n\njobs:\n', 1)
+            )
+            self.assertTrue(found and all("top-level" in f for f in found), found)
+        # A print line ahead of the assertion is harmless and stays accepted.
+        harmless = workflow.replace(throw_line, '          Write-Output "extra"\n' + throw_line, 1)
+        self.assertNotEqual(harmless, workflow)
+        self.assertEqual(required_context_skip_problems(harmless), [])
+        # adversary r4 (second pass) A2: every guard step of an aggregate must be one that cannot be skipped.
+        for label, old, new in (
+            (
+                "later guard if false",
+                "      - name: Require the heavy slot job to have passed\n",
+                "      - name: Require the heavy slot job to have passed\n        if: ${{ false }}\n",
+            ),
+            (
+                "later guard exit 0",
+                '          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"\n',
+                '          exit 0\n          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"\n',
+            ),
+            (
+                "later guard shell override",
+                "      - name: Require the heavy unittest job to have passed\n",
+                "      - name: Require the heavy unittest job to have passed\n        shell: python {0}\n",
+            ),
+            (
+                "ubuntu guard continue-on-error",
+                "      - name: Require every ubuntu shard to have passed\n",
+                "      - name: Require every ubuntu shard to have passed\n        continue-on-error: true\n",
+            ),
+            (
+                "guard no longer reads the needs result",
+                "          SLOT_HEAVY_RESULT: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}\n",
+                "          SLOT_HEAVY_RESULT: success\n",
+            ),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(old, workflow)
+                found = required_context_skip_problems(workflow.replace(old, new, 1))
+                self.assertGreaterEqual(len(found), 1, label)
+                self.assertTrue(all("Repo Hygiene Python" in f for f in found), found)
+
+        # The same hole on the other required contexts is found too, not only on Batch Compile.
+        for job_id, name in (
+            ("repo-hygiene-python", "Repo Hygiene Python (ubuntu-latest)"),
+            ("repo-hygiene-python-windows", "Repo Hygiene Python (windows-latest)"),
+            ("windows-product-oracles", "Windows Product Oracles"),
+        ):
+            with self.subTest(job=job_id):
+                job = self._workflow_job(workflow, job_id)
+                self.assertIn("\n    if: ${{ always() }}\n", job)
+                mutated = workflow.replace(job, job.replace("\n    if: ${{ always() }}\n", "\n    if: ${{ !cancelled() }}\n"))
+                self.assertNotEqual(mutated, workflow)
+                found = required_context_skip_problems(mutated)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(name, found[0])
+        gui = self._workflow_job(workflow, "windows-gui-pilot")
+        self.assertIn("\n    if: ${{ always() && !cancelled() }}\n", gui)
+        self.assertEqual(
+            len(required_context_skip_problems(workflow.replace(gui, gui.replace("always() && !cancelled()", "!cancelled()")))), 1
+        )
+        # A renamed or removed required job is a problem, not a silent pass.
+        self.assertEqual(
+            required_context_skip_problems(workflow.replace("    name: Batch Compile\n", "    name: Batch Build\n")),
+            ["Batch Compile: no job carries this name"],
+        )
+
+    def test_required_guard_step_check_has_no_catastrophic_backtracking(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r5 (CodeQL alert at test_repo_hygiene.py:331, "Inefficient regular expression"):
+        # the step-shape check once ran `(?:          [^\n]*\n?)+$` over the run body, where the indent and the
+        # `[^\n]*` that follows it both match spaces, so a long whitespace line that fails to match at the end
+        # has exponentially many ways to split. The witness is CodeQL's: the prefix `name / env / blank line /
+        # run: |` and then many repetitions of ten spaces. It runs in a child process so a regression times out
+        # instead of hanging the suite.
+        script = (
+            "import json, sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from tools.repo_hygiene.test_repo_hygiene import required_guard_step_problem\n"
+            "n = int(sys.argv[2])\n"
+            "witness = 'name: x\\n        env:\\n          \\n        run: |\\n' + ' ' * (10 * (n + 1)) + '\\n       stray'\n"
+            "valid = ('name: x\\n        env:\\n          GATE_RESULT: ${{ needs.some-job.result }}\\n'\n"
+            "         '        run: |\\n          echo \"gate: $GATE_RESULT\"\\n' + ' ' * (10 * n) + '\\n'\n"
+            "         '          test \"$GATE_RESULT\" = \"success\"')\n"
+            "out = {}\n"
+            "for label, step in (('witness', witness), ('valid', valid)):\n"
+            "    started = time.perf_counter()\n"
+            "    result = required_guard_step_problem(step)\n"
+            "    out[label] = [time.perf_counter() - started, list(result)]\n"
+            "print(json.dumps(out))\n"
+        )
+        for n in (20, 40, 80):
+            with self.subTest(repetitions=n):
+                try:
+                    done = subprocess.run(
+                        [sys.executable, "-c", script, str(ROOT), str(n)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        cwd=str(ROOT),
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"required_guard_step_problem did not return within 15 s for {n} repetitions of ten spaces")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                timings = json.loads(done.stdout.strip().splitlines()[-1])
+                for label, (elapsed, _) in timings.items():
+                    self.assertLess(elapsed, 0.5, f"{label} took {elapsed:.2f} s at {n} repetitions")
+                # The verdicts the YAML shape requires: a run body whose last line is not indented like the
+                # rest is not the name / env / run shape, and a plain whitespace line inside run is harmless.
+                self.assertEqual(timings["witness"][1], [None, "is not the name / env / run shape"])
+                self.assertEqual(timings["valid"][1], ["some-job", None])
+
+    def test_required_context_checker_refuses_what_it_cannot_read(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r5, adversary pass 8 (A2, A3, the A1 backslash sibling) and its sibling sweep.
+        # The checker reads the workflow as text, so a YAML spelling it does not read must be refused, not
+        # skipped over. r6 narrowed this card: the `*_RESULT` naming rule (pass 8 A1) and the pass 9
+        # env-depth, root-keys-after-jobs and whole-command pins moved to CI-HYGIENE-PYTEST-RUN-PIN-1.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(required_context_skip_problems(workflow), [])
+        compile_job = self._workflow_job(workflow, "batch-compile")
+        shell_line = "        shell: " + ALLOWED_GUARD_JOB_SHELL + "\n"
+        always_pair = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n"
+        self.assertIn(always_pair, compile_job)
+        self.assertIn(shell_line, compile_job)
+        slot_binding = "          SLOT_HEAVY_RESULT: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}\n"
+        slot_body = '          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"\n          test "$SLOT_HEAVY_RESULT" = "success"\n'
+        self.assertIn(slot_binding + "        run: |\n" + slot_body, workflow)
+        # (label, the text to replace, its replacement, a substring every reported problem must carry)
+        mutants = (
+            (
+                "A2 escaped needs and if keys",
+                compile_job,
+                compile_job.replace(always_pair, '    "ne\\u0065ds": windows-dispatch-order\n    "i\\u0066": ${{ false }}\n'),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 single-quoted if key",
+                compile_job,
+                compile_job.replace(always_pair, "    needs: windows-dispatch-order\n    'if': ${{ false }}\n"),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 complex key",
+                compile_job,
+                compile_job.replace(always_pair, "    needs: windows-dispatch-order\n    ? if\n    : ${{ false }}\n"),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 escaped shell key in job defaults",
+                compile_job,
+                compile_job.replace(shell_line, '        "sh\\u0065ll": pwsh -Command "exit 0; # {0}"\n'),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 escaped top-level defaults key",
+                workflow,
+                workflow.replace("\njobs:\n", '\n"def\\u0061ults":\n  run:\n    shell: bash -c "exit 0" {0}\n\njobs:\n', 1),
+                "top-level",
+            ),
+            (
+                "A3 quoted job env key",
+                compile_job,
+                compile_job.replace("      QT_VERSION: 6.10.2\n", '      QT_VERSION: 6.10.2\n      "BASH_ENV": x\n', 1),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A3 job env key after a blank line",
+                compile_job,
+                compile_job.replace("      QT_VERSION: 6.10.2\n", "      QT_VERSION: 6.10.2\n\n      BASH_ENV: x\n", 1),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A1 sibling: a backslash swallows the assertion into the print string",
+                workflow,
+                workflow.replace(
+                    slot_binding + "        run: |\n" + slot_body,
+                    slot_binding + "        run: |\n"
+                    '          echo "windows slot heavy result: \\"\n          test "$SLOT_HEAVY_RESULT" = "success"\n',
+                ),
+                "Repo Hygiene Python",
+            ),
+        )
+        for label, old, new, carries in mutants:
+            with self.subTest(mutant=label):
+                self.assertNotEqual(old, new)
+                found = required_context_skip_problems(workflow.replace(old, new, 1) if old is not workflow else new)
+                self.assertTrue(found and all(carries in f for f in found), found)
+
+    def test_route_validators_name_only_the_provider_only_reason(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r4 N1: the tooling-only N/A route is gone, so the validators' error text
+        # must describe the one reason they accept.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertNotIn("non-product reason", workflow)
+        for label in ("product", "GUI"):
+            with self.subTest(route=label):
+                self.assertIn(
+                    f"if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {{\n"
+                    f'            throw "{label} N/A lacks the exact provider-only reason"\n',
+                    workflow,
+                )
+
+    def test_heavy_slot_files_run_in_exactly_one_windows_job(self) -> None:
+        # CI-TESTS-WALL-TIME-1: the three slowest files of shard 8's guardrails step.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        slot_id = "repo-hygiene-python-windows-slot-heavy"
+        shard_job = self._workflow_job(workflow, "repo-hygiene-python-windows-shard")
+        slot_job = self._workflow_job(workflow, slot_id)
+
+        def strip_comments(text: str) -> str:
+            return re.sub(r"(?m)^\s*#.*$", "", text)
+
+        tokens = strip_comments(slot_job).replace("`", " ").split()
+        self.assertEqual([t for t in tokens if t.startswith(("tests\\", "tools\\"))], SLOT_HEAVY_PATHS)
+        self.assertEqual(sum(1 for t in tokens if t == "pytest"), 1)
+        command = tokens[tokens.index("pytest") + 1 :]
+        for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
+            self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
+        for narrowing in ("-k", "-m"):
+            self.assertNotIn(narrowing, command)
+        shard_tokens = strip_comments(shard_job).replace("`", " ").split()
+        for path in SLOT_HEAVY_PATHS:
+            self.assertIn(f"--ignore={path}", shard_tokens)
+
+        jobs_text = workflow[workflow.index("\njobs:") :]
+        job_ids = re.findall(r"(?m)^  ([a-z0-9-]+):\r?$", jobs_text)
+        for path in SLOT_HEAVY_PATHS:
+            with self.subTest(path=path):
+                collectors = []
+                for job_id in job_ids:
+                    job_tokens = strip_comments(self._workflow_job(workflow, job_id)).replace("`", " ").split()
+                    ignored = f"--ignore={path}" in job_tokens
+                    directory = path.rsplit("\\", 1)[0]
+                    if path in job_tokens or (directory in job_tokens and not ignored):
+                        collectors.append(job_id)
+                self.assertEqual(collectors, [slot_id])
+
+        def setup_steps(job: str, first_own_step: str) -> str:
+            return job[job.index("      - uses: actions/checkout@") : job.index(first_own_step)]
+
+        self.assertEqual(
+            setup_steps(slot_job, "      - name: Run heavy slot and dirty-save tests"),
+            setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
+        )
+        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", strip_comments(slot_job)), [DISPATCH_ORDER_IF])
 
     def test_heavy_guardrail_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -1530,8 +2111,8 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(guardrails_job, "      - name: Run heavy guardrail tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        # A condition would let the job skip, and the aggregate would then be the only guard.
-        self.assertNotRegex(strip_comments(guardrails_job), r"(?m)^    if:")
+        # Any other condition would let the job skip, and the aggregate would then be the only guard.
+        self.assertEqual(re.findall(r"(?m)^    if:.*$", strip_comments(guardrails_job)), [DISPATCH_ORDER_IF])
 
     def test_shard_8_guardrails_step_keeps_its_remaining_paths(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -2120,8 +2701,8 @@ class RepoHygieneTests(unittest.TestCase):
 
         expected_remote_inventory = Counter(
             {
-                ("actions/checkout", "v5"): 16,
-                ("actions/setup-python", "v6"): 15,
+                ("actions/checkout", "v5"): 17,
+                ("actions/setup-python", "v6"): 16,
                 ("actions/upload-artifact", "v7"): 13,
                 ("ConorMacBride/install-package", "v1"): 3,
             }
