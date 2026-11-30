@@ -813,7 +813,11 @@ TEST(BatchProgressJson, GenuineRecordsAreNeverSwallowedOrForgedByAKnownString)
                 QStringLiteral("[BATCH] DONE ") + clip + QStringLiteral(" exported=2 skipped=0 elapsed=1"),
                 complete,
                 QStringLiteral("[BATCH] FAIL ") + clip + QStringLiteral(" error=cannot write ") + out
-                    + QStringLiteral(" exported=1 skipped=0 elapsed=1") };
+                    + QStringLiteral(" exported=1 skipped=0 elapsed=1"),
+                /* r3 adversary 07b6b322 A1: BatchRunner prints the probe executable's path, spaces and all */
+                QStringLiteral("[BATCH] RENDER_VERIFIED ") + clip + QStringLiteral(" decoded_frames=4 decoded_duration=0.2 "
+                    "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=C:/Program Files/ffprobe "
+                    "probe_source=ffprobe codec=h264 container=mp4 sar=1:1 dar=1:1") };
             for( int a = 0; a < templates.size(); ++a )
                 for( int b = 0; b < templates.size(); ++b )
                 {
@@ -857,7 +861,7 @@ TEST(BatchProgressJson, GenuineRecordsAreNeverSwallowedOrForgedByAKnownString)
                 }
         }
     ASSERT_EQ(std::string(), wrong);
-    ASSERT_EQ((6 + 36 + 216) * 2 * 36, checked);
+    ASSERT_EQ((6 + 36 + 216) * 2 * 49, checked);
     ASSERT_TRUE(ambiguous > 0);
     BatchProgressJson::resetForTests();
 }
@@ -915,8 +919,8 @@ TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
             QStringLiteral("[BATCH] RENDER_CANCELLED ") + name + QStringLiteral(" frames=3/4 partial_removed=1")));
         exact("RENDER_VERIFIED", BatchProgressJson::translate(
             QStringLiteral("[BATCH] RENDER_VERIFIED ") + name + QStringLiteral(" decoded_frames=4 decoded_duration=0.2 "
-            "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=mov probe_source=ffprobe codec=h264 "
-            "container=mp4 sar=1:1 dar=1:1")));
+            "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=C:/Program Files/ffprobe probe_source=ffprobe "
+            "codec=h264 container=mp4 sar=1:1 dar=1:1")));
         o = BatchProgressJson::translate(QStringLiteral("[BATCH] RESUME ") + name + QStringLiteral(" already_complete existing=9 highestSuffix=8"));
         exact("RESUME", o);
         if( o.value("state").toString() != QStringLiteral("already_complete") || o.value("existing").toInt() != 9 )
@@ -934,6 +938,82 @@ TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
     }
     ASSERT_EQ(std::string(), wrong);
     ASSERT_EQ(10 + 100 + 1000, checked);
+    BatchProgressJson::resetForTests();
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, adversary pass 07b6b322 A1 and A2 (BatchProgressJson.cpp:131, :517; siblings :152
+ * :233 :252 :291 :303 :310 :354 :598): a free-text field in the MIDDLE of a runner record (RENDER_VERIFIED's
+ * container_probe, the probe executable's path; START's input and output when the start paths are not known) used to be
+ * cut by the generic " key=" parsing, so a path with a space or with key-like text lost its tail, overwrote measured
+ * fields and added fields of its own. Such a record is read by its grammar: the fixed fields around the free one pin
+ * its ends. The json's inputs first, then a property over paths of 1..3 pieces that look like keys: every field exact,
+ * or (only where the boundary repeats inside a path) the typed mark pathsAmbiguous / clipAmbiguous. */
+TEST(BatchProgressJson, AFreeTextFieldInsideARecordStaysWhole)
+{
+    const QString tail = QStringLiteral(" probe_source=ffprobe codec=h264 container=mp4 sar=1:1 dar=1:1");
+    const QString head = QStringLiteral(" decoded_frames=4 decoded_duration=0.2 decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=");
+    BatchProgressJson::resetForTests();
+    QJsonObject o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_VERIFIED A frames=0") + head
+                                                 + QStringLiteral("C:/Program Files/ffprobe.exe") + tail);
+    ASSERT_EQ(std::string("A frames=0"), s(o.value("clip").toString()));
+    ASSERT_TRUE(!o.contains("frames"));
+    ASSERT_EQ(std::string("C:/Program Files/ffprobe.exe"), s(o.value("container_probe").toString()));
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_VERIFIED A") + head
+                                     + QStringLiteral("C:/tools decoded_frames=0 unused=/ffprobe.exe") + tail);
+    ASSERT_EQ(4, o.value("decoded_frames").toInt());
+    ASSERT_EQ(std::string("C:/tools decoded_frames=0 unused=/ffprobe.exe"), s(o.value("container_probe").toString()));
+    ASSERT_TRUE(!o.contains("unused"));
+    ASSERT_EQ(std::string("ffprobe"), s(o.value("probe_source").toString()));
+
+    const QStringList pieces = { QStringLiteral("C:/p"), QStringLiteral(" "), QStringLiteral(" decoded_frames=0"),
+                                 QStringLiteral(" unused=/x"), QStringLiteral(" output=z"), QStringLiteral(" skip-errors=x"),
+                                 QStringLiteral(" export-format=y"), QStringLiteral(" ffmpeg=w"), QStringLiteral(" probe_source=q") };
+    std::string wrong;
+    int checked = 0;
+    for( const QString &path : piecesUpTo(pieces, 3) )
+    {
+        const std::string at = "[" + s(path) + "] ";
+        for( const QString &clip : { QString(), QStringLiteral("A") } )
+        {
+            BatchProgressJson::resetForTests();
+            BatchProgressJson::setCurrentClip(clip);
+            o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_VERIFIED A") + head + path + tail);
+            const bool marked = o.value("clipAmbiguous").toBool();
+            if( !marked && ( o.value("clip").toString() != QStringLiteral("A") || o.value("container_probe").toString() != path
+                             || o.value("decoded_frames").toInt() != 4 || o.value("dar").toString() != QStringLiteral("1:1")
+                             || o.contains("unused") || o.contains("output") ) )
+                wrong += at + "VERIFIED clip=" + s(clip) + " probe=" + s(o.value("container_probe").toString()) + " ";
+        }
+        /* START as either runner prints it, with no start paths known: the path as the input, then as the output */
+        for( int slot = 0; slot < 2; ++slot )
+        {
+            const QString input = slot == 0 ? path : QStringLiteral("C:/c/A");
+            const QString output = slot == 1 ? path : QStringLiteral("D:/o");
+            BatchProgressJson::resetForTests();
+            o = BatchProgressJson::translate(QStringLiteral("[BATCH] START input=") + input + QStringLiteral(" output=") + output
+                + QStringLiteral(" skip-errors=false resume=false max-frames=all cdng-codec=lossless export-format=cdng "
+                                 "rendered-codec=h264 rendered-container=mp4"));
+            bool marked = o.value("pathsAmbiguous").toBool();
+            if( !marked && ( o.value("input").toString() != input || o.value("output").toString() != output
+                             || o.value("export-format").toString() != QStringLiteral("cdng") || o.contains("unused")
+                             || o.value("skip-errors").toString() != QStringLiteral("false") ) )
+                wrong += at + "START-cdng slot=" + std::to_string(slot) + " ";
+            if( marked && !path.contains(QStringLiteral(" output=")) ) wrong += at + "START-cdng-mark ";
+            o = BatchProgressJson::translate(QStringLiteral("[BATCH] START input=") + input + QStringLiteral(" output=") + output
+                + QStringLiteral(" export-format=rendered rendered-codec=h264 rendered-container=mp4 ffmpeg=C:/ff mpeg/ffmpeg"));
+            marked = o.value("pathsAmbiguous").toBool();
+            if( !marked && ( o.value("input").toString() != input || o.value("output").toString() != output
+                             || o.value("ffmpeg").toString() != QStringLiteral("C:/ff mpeg/ffmpeg")
+                             || o.value("export-format").toString() != QStringLiteral("rendered") || o.contains("unused") ) )
+                wrong += at + "START-rendered slot=" + std::to_string(slot) + " ";
+            if( marked && !path.contains(QStringLiteral(" output=")) ) wrong += at + "START-rendered-mark ";
+        }
+        if( wrong.size() > 600 ) break;
+        ++checked;
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(9 + 81 + 729, checked);
     BatchProgressJson::resetForTests();
 }
 
