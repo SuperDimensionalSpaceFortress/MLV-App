@@ -7787,6 +7787,134 @@ function Get-AttrCudaForegroundVerification {
     [pscustomobject]@{ verified = $true; reason = $null }
 }
 
+function Get-AttrCudaMeasuredSessionRecordText {
+    <#
+    .SYNOPSIS
+    ATTR3-PRESENTMON-BLIND-OVERRIDE-2: only the log records of one named kind that belong to the MEASURED playback_smoke session.
+    .DESCRIPTION
+    Get-AttrCudaAppSwapTelemetry and Get-AttrCudaForegroundVerification take the LAST matching line of the whole log, so a warm-up or a later
+    contact-sheet capture session's record could stand in for the measured interval's. This keeps, of the log, exactly the lines that START
+    with one of the record names (after at most three [..] prefix fields, so a record name quoted inside another record is not a record) and whose
+    own FIRST field is session=<the whole id>. A record of another session, a record with no session= field and a longer record name (a name
+    followed by anything but a space) are never kept. An unknown id (empty, not one plain decimal) keeps nothing. Returns the kept lines joined
+    by LF ('' when none), for the unchanged readers to parse. Self-contained (embedded verbatim into the job).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$LogText,
+        [Parameter(Mandatory = $true)]
+        [string[]]$RecordName,
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$MeasuredSessionId
+    )
+
+    if ($MeasuredSessionId -cnotmatch '^[0-9]+$') { return '' }
+    $kept = @()
+    foreach ($line in ($LogText -split "`r?`n")) {
+        foreach ($name in $RecordName) {
+            $sessionMatch = @([regex]::Matches($line, ('^(?:\[[^\]\r\n]*\] ){0,3}' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$)')))
+            if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += $line; break }
+        }
+    }
+    return ($kept -join "`n")
+}
+
+function Get-AttrCudaMeasuredSessionSwapTelemetry {
+    <#
+    .SYNOPSIS
+    Get-AttrCudaAppSwapTelemetry over the MEASURED session's records only, plus the app's own displayed cadence from the same line.
+    .DESCRIPTION
+    ATTR3-PRESENTMON-BLIND-OVERRIDE-2: the same object shape as Get-AttrCudaAppSwapTelemetry (source, swapCount, newFrameSwapCount) read from
+    the measured session's playback_smoke.gpu_window_swaps / playback_smoke.gate records alone (Get-AttrCudaMeasuredSessionRecordText), with three
+    fields added: sessionScoped ($true), sessionLinePresent (the measured session has a gpu_window_swaps record at all -- absent is a typed
+    refusal for the caller, not a zero), and appCadence.
+    ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1: appCadence carries new_frame_swap_fps, new_frame_max_gap_ms and new_frame_p95_gap_ms of that record with
+    source='app-gpu_window_swaps' (the APP's own cadence, never PresentMon data). A field the record lacks or cannot be read as a finite
+    non-negative number is $null with a <field>Reason, never 0 and never omitted. appCadence is $null only when no usable swap record exists.
+    Calls the two embedded helpers beside it; no other AttrCuda function.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$LogText,
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$MeasuredSessionId
+    )
+
+    $swapRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.gpu_window_swaps') -MeasuredSessionId $MeasuredSessionId
+    $gateRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.gate') -MeasuredSessionId $MeasuredSessionId
+    $base = Get-AttrCudaAppSwapTelemetry -LogText ($swapRecordText + "`n" + $gateRecordText)
+    $appCadence = $null
+    if ($base.source -eq 'gpu_window_swaps') {
+        $lastSwapLine = @($swapRecordText -split "`n")[-1]
+        $values = @{}
+        foreach ($match in [regex]::Matches($lastSwapLine, '(?<key>[A-Za-z0-9_]+)=(?<value>[^\s]+)')) {
+            $values[$match.Groups['key'].Value] = $match.Groups['value'].Value
+        }
+        $appCadence = [ordered]@{ source = 'app-gpu_window_swaps'; sessionId = $MeasuredSessionId }
+        foreach ($cadenceField in @(@('newFrameSwapFps', 'new_frame_swap_fps'), @('newFrameMaxGapMs', 'new_frame_max_gap_ms'), @('newFrameP95GapMs', 'new_frame_p95_gap_ms'))) {
+            $cadenceName = $cadenceField[0]
+            $cadenceKey = $cadenceField[1]
+            [double]$cadenceParsed = 0
+            if (-not $values.ContainsKey($cadenceKey)) {
+                $appCadence[$cadenceName] = $null
+                $appCadence[$cadenceName + 'Reason'] = "$cadenceKey is absent from the playback_smoke.gpu_window_swaps line"
+            }
+            elseif (-not [double]::TryParse([string]$values[$cadenceKey], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$cadenceParsed) -or
+                [double]::IsNaN($cadenceParsed) -or [double]::IsInfinity($cadenceParsed) -or $cadenceParsed -lt 0) {
+                $appCadence[$cadenceName] = $null
+                $appCadence[$cadenceName + 'Reason'] = "$cadenceKey is not a finite non-negative number on the playback_smoke.gpu_window_swaps line: '$($values[$cadenceKey])'"
+            }
+            else {
+                $appCadence[$cadenceName] = $cadenceParsed
+                $appCadence[$cadenceName + 'Reason'] = $null
+            }
+        }
+    }
+    [pscustomobject]@{
+        source = $base.source
+        swapCount = $base.swapCount
+        newFrameSwapCount = $base.newFrameSwapCount
+        sessionScoped = $true
+        sessionLinePresent = (-not [string]::IsNullOrEmpty($swapRecordText))
+        appCadence = $appCadence
+    }
+}
+
+function Get-AttrCudaMeasuredSessionForegroundVerification {
+    <#
+    .SYNOPSIS
+    Get-AttrCudaForegroundVerification over the MEASURED session's playback_smoke.foreground record only.
+    .DESCRIPTION
+    ATTR3-PRESENTMON-BLIND-OVERRIDE-2: a foreground record of any other session never satisfies the check, and a measured session with no record
+    (or an unknown session id) is verified=$false with a reason naming that, never a fallback to another session's line. Same verdict fields as
+    Get-AttrCudaForegroundVerification (verified, reason) plus sessionLinePresent. Calls the two embedded helpers beside it; no other AttrCuda function.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$LogText,
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$MeasuredSessionId
+    )
+
+    $foregroundRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.foreground') -MeasuredSessionId $MeasuredSessionId
+    if ([string]::IsNullOrEmpty($foregroundRecordText)) {
+        $noRecordReason = if ($MeasuredSessionId -cnotmatch '^[0-9]+$') { 'the measured playback_smoke session id is unknown, so no playback_smoke.foreground record can be tied to it' }
+            else { "no playback_smoke.foreground record for the measured session $MeasuredSessionId in the log" }
+        return [pscustomobject]@{ verified = $false; reason = $noRecordReason; sessionLinePresent = $false }
+    }
+    $verdict = Get-AttrCudaForegroundVerification -LogText $foregroundRecordText
+    [pscustomobject]@{ verified = $verdict.verified; reason = $verdict.reason; sessionLinePresent = $true }
+}
+
 function Get-AttrCudaWindowToggleEvidence {
     <#
     .SYNOPSIS
@@ -9058,6 +9186,9 @@ Export-ModuleMember -Function `
     Get-AttrCudaPresentMonDisplayReport, `
     Get-AttrCudaAppSwapTelemetry, `
     Get-AttrCudaForegroundVerification, `
+    Get-AttrCudaMeasuredSessionRecordText, `
+    Get-AttrCudaMeasuredSessionSwapTelemetry, `
+    Get-AttrCudaMeasuredSessionForegroundVerification, `
     Get-AttrCudaWindowToggleEvidence, `
     Get-AttrCudaTemporalCoverage, `
     Get-AttrCudaPlaybackTemporalCoverage, `
