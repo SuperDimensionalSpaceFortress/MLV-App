@@ -107,8 +107,10 @@ class AbsentFieldIsInvalidOnTheRunnerLogSummaryTests(unittest.TestCase):
         source = GATE.read_text(encoding="utf-8")
         mutations = {
             # PLAYBACK-CLIP-LENGTH-HFR-10S-1: the floor is $floorSeconds (Get-GuiSmokeMinPlaySeconds of native_fps)
-            "the requirement check is inverted": ("[int64]$required -lt [int64][Math]::Ceiling($floorSeconds",
-                                                  "[int64]$required -gt [int64][Math]::Ceiling($floorSeconds"),
+            # r10 (adversary A4): the floor is compared EXACTLY (BigInteger on the value the exact read produced), so a requirement one
+            # frame under an HFR floor past 2^53 is refused; the anchor follows that rewrite and the -gt mutant must still be caught.
+            "the requirement check is inverted": ("[Numerics.BigInteger]$requiredRead.value -lt [Numerics.BigInteger][Math]::Min([Math]::Ceiling($floorSeconds",
+                                                  "[Numerics.BigInteger]$requiredRead.value -gt [Numerics.BigInteger][Math]::Min([Math]::Ceiling($floorSeconds"),
             # MERGE-MASTER r5 (CI-4): r4 (Grok G1) put the non-finite check in front of the same `-le 0` arm, so the anchor gained a ")";
             # the mutation is unchanged (a zero native fps no longer fails the floor).
             "an unknown native fps is forgiven": ("[double]$nativeFps -le 0)) {\n        $failures += \"INVALID_SOURCE_FRAMES: native_fps=",

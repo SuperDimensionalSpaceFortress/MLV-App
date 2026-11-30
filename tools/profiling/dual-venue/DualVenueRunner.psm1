@@ -1979,7 +1979,7 @@ function Get-DvWorkerThreadsEvidence {
         $mayOmit = ($resultToken -is [string]) -and ($resultToken -cin $script:FailureTerminals)
         $omitted = [System.Collections.Generic.List[string]]::new()
         $problems = [System.Collections.Generic.List[string]]::new()
-        if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 16) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 16") }
+        if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
         elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
@@ -2655,7 +2655,7 @@ function Get-DvTeamPartitionEvidence {
     <#
     .SYNOPSIS
     CPU-S1-FS-SPIKE-TEAM-PARTITION-1: did a leg that asks for the asymmetric playback OpenMP team partition (generatorArgs.reconOmpThreads = r and
-    generatorArgs.prepOmpThreads = p, both or neither, integers 1..16; the job sets MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p)
+    generatorArgs.prepOmpThreads = p, both or neither, integers 1..20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the venue's logical CPU count; above the product's default playback cap of 16 the leg also names playbackMaxThreads); the job sets MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p)
     run partitioned at exactly r+p? Read ONLY from the app's own `playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n>
     prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>` record for the MEASURED session (integers the app derived, no env
     text), matched as a whole line, never from the start line, the spec or the launcher's env block. FAIL CLOSED: `blocks` is true when the leg asked and there
@@ -2668,7 +2668,7 @@ function Get-DvTeamPartitionEvidence {
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $ga = Get-DvProp $Spec 'generatorArgs'
     # adversary A3 on 84d66a4b: a PRESENT key, null included, names the partition (absent is the only "not asked for"), so a malformed spec is refused,
-    # never read as a control leg. adversary A4: the leg's shape check (Get-DvLegSpecShapeRefusal) refuses anything but a JSON int 1..16 before a lease
+    # never read as a control leg. adversary A4: the leg's shape check (Get-DvLegSpecShapeRefusal) refuses anything but a JSON int 1..20 before a lease
     # opens; this reader applies the same rule, so the two never disagree.
     $hasKey = {
         param($o, [string]$k)
@@ -2678,7 +2678,7 @@ function Get-DvTeamPartitionEvidence {
     }
     $rawRecon = Get-DvProp $ga 'reconOmpThreads'
     $rawPrep = Get-DvProp $ga 'prepOmpThreads'
-    $isTeam = { param($v) ($v -is [int] -or $v -is [long]) -and $v -ge 1 -and $v -le 16 }
+    $isTeam = { param($v) ($v -is [int] -or $v -is [long]) -and $v -ge 1 -and $v -le 20 }
     $named = (& $hasKey $ga 'reconOmpThreads') -or (& $hasKey $ga 'prepOmpThreads')
     $requested = $named
     $requestedText = $(if ((& $isTeam $rawRecon) -and (& $isTeam $rawPrep)) { "$rawRecon+$rawPrep" } else { $null })
@@ -2727,7 +2727,7 @@ function Get-DvTeamPartitionEvidence {
     $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one'
     if ($requested) {
         $verdict = 'NOT_HONOURED'
-        if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 16 (both or neither)" }
+        if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
         elseif ($mentions -eq 0) { $reason = 'ROUTE_NOT_ENGAGED: the run log has no playback_smoke.omp_teams record for the measured session, so the binary does not report its OpenMP teams' }
         elseif ($null -eq $rec) { $reason = $unreadable }
         elseif ($rec.override -ne 0) { $reason = 'ROUTE_NOT_ENGAGED: the measured session''s playback_smoke.omp_teams says override=1 (MLVAPP_FORCE_THREADS / MLVAPP_FORCE_SINGLETHREAD make the partition inert)' }
@@ -3910,13 +3910,13 @@ function Get-DvLegSpecShapeRefusal {
             $toggleCriteriaGap = Get-DvWindowToggleCriteriaGap -Spec $Spec
             if ($null -ne $toggleCriteriaGap) { return "WINDOW_TOGGLES_CRITERIA_UNBOUND: the leg names midPlayWindowToggles but $toggleCriteriaGap" }
         }
-        # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 16 -- a JSON int, the
+        # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1; was 16) -- a JSON int, the
         # convention look.contactSheetFrames uses (a JSON number with a fraction, 12.0 included, parses to a double and is no whole number here), never null --
         # and the two keys come together. Refused here, before a lease opens, for the leg and every batch preflight alike; absent stays "not asked for".
         $teamProps = @($genArgsProp.Value.PSObject.Properties['reconOmpThreads'], $genArgsProp.Value.PSObject.Properties['prepOmpThreads'])
         foreach ($teamProp in $teamProps) {
-            if ($null -ne $teamProp -and -not (($teamProp.Value -is [int] -or $teamProp.Value -is [long]) -and $teamProp.Value -ge 1 -and $teamProp.Value -le 16)) {
-                return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 16 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
+            if ($null -ne $teamProp -and -not (($teamProp.Value -is [int] -or $teamProp.Value -is [long]) -and $teamProp.Value -ge 1 -and $teamProp.Value -le 20)) {
+                return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 20 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
             }
         }
         if (($null -eq $teamProps[0]) -ne ($null -eq $teamProps[1])) {
@@ -5380,27 +5380,29 @@ $script:ExportCdngStageWindowTable = @(
     [ordered]@{ name = 'dng_compress_encode'; parent = 'producer_frame'; windows = @('dng.c#dng_compress_encode') }   # dng.c:2426-2440 (dng_compress_image_profiled, called at :2567-2578 / :3138-3149)
     [ordered]@{ name = 'payload_clone'; parent = 'producer_frame'; windows = @('dng.c#payload_clone') }               # dng.c:3726-3728, :3781-3783
     # llrawproc's children (src/mlv/llrawproc/llrawproc.c). EXPORT-CDNG-STAGE-CONTAINMENT-1: ONLY the code path CDNG export runs. dng.c:103 calls applyLLRawProcObject, which is
-    # applyLLRawProcObjectWorker(..., NULL, 0) (:6411-6413; body :5008-6331, every timer reset at :5027-5039). The scaled path llrawproc_apply_with_dims_internal (:6598-7076) is
-    # playback-only, so none of its lines is a window here; and the literal 0 is stop_before_dual_iso, so the block at :5461-5472 never runs on export. The test Guard
+    # applyLLRawProcObjectWorker(..., NULL, 0) (:6664-6667; body :5261-6588, every timer reset at :5280-5292). The scaled path llrawproc_apply_with_dims_internal (:6851-7337) is
+    # playback-only, so none of its lines is a window here; and the literal 0 is stop_before_dual_iso, so the block at :5714-5725 never runs on export. The test Guard
     # (CdngStageContainmentGateTests) re-derives every window below from the C sources by call-site reachability from dng.c's call. The seven timed children (dng.c:571-577):
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5168-5188', 'llrawproc.c:5385-5392') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:5290-5300', 'llrawproc.c:5397-5404') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5321-5341', 'llrawproc.c:5409-5420', 'llrawproc.c:6140-6151') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :4688-4696, only from inside its windows, :5438 and :6174)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5346-5372', 'llrawproc.c:5425-5440', 'llrawproc.c:6161-6176', 'llrawproc.c:4688-4696') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:5445-5458') }
-    # (dual_iso: :5560-5586, :5591-6019, :6210-6219)
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:5560-5586', 'llrawproc.c:5591-6019', 'llrawproc.c:6210-6219') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:6258-6271') }
-    # The lock times. shared_lock: the first lock :5142-5288 (or :5142-5376 when the stripes block :5285-5317 does not run; both lie inside the two windows listed), the stripes publish lock
-    # :5302-5312 and the relock :5314-5376, the reset lock :4688-4696 (:4696), AND the refine and publish lock times added to it (:6131, :6293).
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 forced companion: every llrawproc.c window below moved with that card's outcome writes; r7 re-derived each one from the merge of fork/master
+    # with derive_export_timer_windows, the Guard's own derivation, never by hand-merging either side's numbers)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5518-5538', 'llrawproc.c:5735-5742') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:5640-5650', 'llrawproc.c:5747-5754') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5671-5691', 'llrawproc.c:5759-5770', 'llrawproc.c:6497-6508') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5037-5045, only from inside its windows, :5788 and :6531)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5696-5722', 'llrawproc.c:5775-5790', 'llrawproc.c:6518-6533', 'llrawproc.c:5037-5045') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:5795-5808') }
+    # (dual_iso: :5916-5942, :5947-6375, :6567-6580)
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:5916-5942', 'llrawproc.c:5947-6375', 'llrawproc.c:6567-6580') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:6619-6632') }
+    # The lock times. shared_lock: the first lock :5492-5638 (both of its accruals, :5498 and :5638, lie inside the first window listed), the stripes publish lock :5652-5663 and the
+    # relock :5664-5726 (the second window), the reset lock :5037-5045 (:5045), AND the refine and publish lock times added to it (:6488, :6654).
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5142-5288', 'llrawproc.c:5302-5376', 'llrawproc.c:4688-4696',
-        'llrawproc.c:6063-6130', 'llrawproc.c:6288-6292'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6063-6130') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6288-6292') }
-    # pre_dualiso_fix: the worker resets it (:5036) and writes it only inside `if (stop_before_dual_iso)` (:5461-5463), which export's literal 0 never enters, so on export it accrues
-    # NOWHERE and has no window (r17 key3 B1: the row carried the scaled call :6606-7076, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5492-5638', 'llrawproc.c:5652-5726', 'llrawproc.c:5037-5045',
+        'llrawproc.c:6420-6487', 'llrawproc.c:6649-6653'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6420-6487') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6649-6653') }
+    # pre_dualiso_fix: the worker resets it (:5385) and writes it only inside `if (stop_before_dual_iso)` (:5811-5813), which export's literal 0 never enters, so on export it accrues
+    # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.
     [ordered]@{ name = 'llrawproc_pre_dualiso_fix'; parent = 'llrawproc'; windows = @() }
     # llrawproc_other is the total less the seven timed children (dng.c:579-604), so it retains pre_dualiso_fix and the lock times
@@ -7728,7 +7730,8 @@ Remove-Item -LiteralPath `$scratch -Force
 `$probe.commitUsedGiB = [math]::Round((`$os.TotalVirtualMemorySize - `$os.FreeVirtualMemory) / 1MB, 1)
 `$probe.commitLimitGiB = [math]::Round(`$os.TotalVirtualMemorySize / 1MB, 1)
 `$probe.hostName = [string]`$env:COMPUTERNAME
-`$gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)
+`$gpuErr = `$null
+`$gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue -ErrorVariable gpuErr)
 `$probe.gpuNames = @(`$gpus | ForEach-Object { [string]`$_.Name })
 `$probe.driverVersion = `$(if (`$gpus.Count -gt 0) { [string](`$gpus | Select-Object -First 1).DriverVersion } else { `$null })
 `$probe.displayDevice = `$null
@@ -7737,8 +7740,126 @@ try { Add-Type -AssemblyName System.Windows.Forms; `$probe.displayDevice = [stri
 `$probe.presentmonSha256 = `$(if (Test-Path -LiteralPath `$pm -PathType Leaf) { (Get-FileHash -LiteralPath `$pm -Algorithm SHA256).Hash.ToLowerInvariant() } else { `$null })
 "@
     # The embedded function is concatenated, never interpolated: its own `$` must reach the venue as written.
-    $body + "`r`n" + $sessionLockedSource + "`r`n" + '$probe.sessionLocked = Get-AttrCudaSessionLocked' + "`r`n" +
-        'Write-Output (''DVE_PROBE='' + ($probe | ConvertTo-Json -Compress -Depth 4))' + "`r`n"
+    # VENUE-LEG-DISPLAY-STATE-FIELDS-1: the display-state readings are one more fragment of this same job (no new job, process or call); -Depth 6 holds the nested readings.
+    $body + "`r`n" + (New-DvDisplayStateProbeText) + "`r`n" + $sessionLockedSource + "`r`n" + '$probe.sessionLocked = Get-AttrCudaSessionLocked' + "`r`n" +
+        'Write-Output (''DVE_PROBE='' + ($probe | ConvertTo-Json -Compress -Depth 6))' + "`r`n"
+}
+
+function New-DvDisplayStateProbeText {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-DISPLAY-STATE-FIELDS-1: the fragment of the health probe job that records `$probe.displayState`: eight readings, each { value; unknown }. It reads
+    NOTHING new except one bounded CIM class and one registry value: the display adapter, the displays and the driver come from the Win32_VideoController read
+    the probe already made (`$gpus`, `$gpuErr`), the Windows build and the last boot time from the Win32_OperatingSystem read it already made (`$os`), the
+    hotfix count from ONE Win32_QuickFixEngineering read with its own -OperationTimeoutSec, and the UBR from HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion
+    (Win32_OperatingSystem carries no UBR). No process, no write, no network, no elevation. Every read is inside the job's own deadline (Submit-VenueJob
+    -TimeoutSec 120). The fragment's own 30 s budget gates the START of each of its two reads (a local registry read cannot be preempted, so it is skipped,
+    not interrupted, and the CIM read also carries its own -OperationTimeoutSec of at most 15 s): a read that has no budget left is `DEADLINE`, one that throws is `CIM_ERROR` (or
+    `CIM_TIMEOUT` for a timed-out operation), one that returns nothing is `CIM_EMPTY`, a registry read that fails is `REGISTRY_ERROR`, and a video controller
+    that reports no current mode is `NO_ACTIVE_OUTPUT`. The whole fragment is inside one try: a failure anywhere leaves `displayState` null (the writer types every
+    field NOT_REPORTED) and never fails the probe. A single-quoted here-string, so the fragment reaches the venue exactly as written. Expects `$probe`, `$os`,
+    `$gpus` and `$gpuErr` in scope.
+    #>
+    @'
+# VENUE-LEG-DISPLAY-STATE-FIELDS-1: display-state readings (read-only; see New-DvDisplayStateProbeText in DualVenueRunner.psm1)
+$probe.displayState = $null
+try {
+    $dsClock = [Diagnostics.Stopwatch]::StartNew()
+    # A test may pre-set a SMALLER budget; the job never does. The override is coerced to a number BEFORE the clamp (a text '100' compared with `-gt 30` as text is
+    # false and escaped it; opus key r1 hardening a): no number, or NaN, is the 30 s default, and a negative one is no budget at all.
+    $dsBudgetN = 0.0
+    if ($null -eq $dsBudgetSec -or -not [double]::TryParse(([string]$dsBudgetSec), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$dsBudgetN) -or [double]::IsNaN($dsBudgetN)) { $dsBudgetN = 30.0 }
+    $dsBudgetSec = [math]::Max(0.0, [math]::Min(30.0, $dsBudgetN))
+    # CIM hands over a date as a LOCAL-kind DateTime: the instant of its DMTF value shown in the host's zone, so a driver dated `20240514000000.000000-000` read on a
+    # UTC-6 host is the evening of 2024-05-13 (opus key r1 blocker, catalogue row DT-01). ConvertTo-DsUtc gives the instant back. $dsLocalZone is a TEST seam (the
+    # zone of the host a double pretends to run on); the job never sets it, so the host's own zone converts.
+    function ConvertTo-DsUtc($d) {
+        if ($dsLocalZone -is [TimeZoneInfo]) { return [TimeZoneInfo]::ConvertTimeToUtc([datetime]::SpecifyKind($d, [DateTimeKind]::Unspecified), $dsLocalZone) }
+        $d.ToUniversalTime()
+    }
+    function Get-DsFailReason($ex) {
+        # A CimException can carry a timeout in three places: a TimeoutException, NativeErrorCode TimedOut, or ErrorData.error_Code 0x80041069 (WBEM_E_TIMED_OUT) with
+        # NativeErrorCode reading Failed (adversary pass sol r2 A2). Any of them, anywhere in the exception chain, is a timeout.
+        for ($x = $ex; $null -ne $x; $x = $x.InnerException) {
+            if ($x -is [System.TimeoutException]) { return 'CIM_TIMEOUT' }
+            $code = $null
+            try { $code = [string]$x.NativeErrorCode } catch { $code = $null }
+            if ($code -eq 'TimedOut') { return 'CIM_TIMEOUT' }
+            $wbem = $null
+            try { $wbem = [uint32]$x.ErrorData.error_Code } catch { $wbem = $null }
+            if ($wbem -eq 2147749993) { return 'CIM_TIMEOUT' }
+        }
+        'CIM_ERROR'
+    }
+    # A controller's mode numbers are uint32 and may hold a sentinel (0xFFFFFFFF = "optimal refresh rate"): a number is usable only inside 1..Int32.MaxValue,
+    # compared as a long, so no signed conversion can throw (adversary pass sol r2 A1).
+    function Get-DsModeNumber($v) {
+        if ($null -eq $v) { return 0 }
+        $n = 0L
+        if (-not [long]::TryParse(([string]$v), [ref]$n)) { return 0 }
+        if ($n -lt 1 -or $n -gt [int]::MaxValue) { return 0 }
+        [int]$n
+    }
+    function New-DsReading($value, $why) { [ordered]@{ value = $value; unknown = $why } }
+    $dsInvariant = [Globalization.CultureInfo]::InvariantCulture
+    $dsGpus = @($gpus)
+    # Active = a usable current mode: width, height AND refresh rate all usable (the docs' rule; adversary pass sol r3 A1). The display-driving adapter is the FIRST
+    # active controller, and `displays` lists every active controller, so a controller with a resolution but no usable refresh (a sentinel, 0) is skipped, never
+    # chosen as the adapter and never an exception that drops the other readings.
+    $dsActive = @($dsGpus | Where-Object { (Get-DsModeNumber $_.CurrentHorizontalResolution) -gt 0 -and (Get-DsModeNumber $_.CurrentVerticalResolution) -gt 0 -and (Get-DsModeNumber $_.CurrentRefreshRate) -gt 0 })
+    $dsWithResolution = @($dsGpus | Where-Object { (Get-DsModeNumber $_.CurrentHorizontalResolution) -gt 0 -and (Get-DsModeNumber $_.CurrentVerticalResolution) -gt 0 })
+    $dsAdapterWhy = $null
+    $dsDisplaysWhy = $null
+    # An error recorded beside returned controllers (a timeout midway, say) makes the enumeration incomplete: it is typed, never published as a partial list.
+    if (@($gpuErr).Count -gt 0) { $dsAdapterWhy = Get-DsFailReason (@($gpuErr)[0].Exception); $dsDisplaysWhy = $dsAdapterWhy }
+    elseif ($dsGpus.Count -eq 0) { $dsAdapterWhy = 'CIM_EMPTY'; $dsDisplaysWhy = 'CIM_EMPTY' }
+    elseif ($dsActive.Count -eq 0) {
+        # No controller has a usable mode. The adapter readings are NO_ACTIVE_OUTPUT. `displays` is CIM_EMPTY when a controller did report a resolution but no usable
+        # refresh (a mode exists and cannot be listed, never a guessed list) and NO_ACTIVE_OUTPUT when no controller reports even a resolution.
+        $dsAdapterWhy = 'NO_ACTIVE_OUTPUT'
+        $dsDisplaysWhy = $(if ($dsWithResolution.Count -gt 0) { 'CIM_EMPTY' } else { 'NO_ACTIVE_OUTPUT' })
+    }
+    $ds = [ordered]@{}
+    if ($null -ne $dsAdapterWhy) {
+        foreach ($f in @('displayAdapterName', 'displayAdapterDriverVersion', 'displayAdapterDriverDate')) { $ds[$f] = New-DsReading $null $dsAdapterWhy }
+        $ds.displays = New-DsReading $null $dsDisplaysWhy
+    } else {
+      try {   # a failure here types the four adapter readings and never drops the OS readings below
+        $first = $dsActive[0]
+        $name = [string]$first.Name
+        $ds.displayAdapterName = $(if ($name.Length -gt 0) { New-DsReading $name $null } else { New-DsReading $null 'CIM_EMPTY' })
+        $ver = [string]$first.DriverVersion
+        $ds.displayAdapterDriverVersion = $(if ($ver.Length -gt 0) { New-DsReading $ver $null } else { New-DsReading $null 'CIM_EMPTY' })
+        # The calendar date as REPORTED: a Local-kind value is converted back to the UTC instant before it is cut to a date (UTC is the DMTF `-000` Windows reports a
+        # driver date in); a value of any other kind carries no host zone to undo and is cut as it stands.
+        $ds.displayAdapterDriverDate = $(if ($first.DriverDate -is [datetime]) { New-DsReading ($(if ($first.DriverDate.Kind -eq [DateTimeKind]::Local) { ConvertTo-DsUtc $first.DriverDate } else { $first.DriverDate }).ToString('yyyy-MM-dd', $dsInvariant)) $null } else { New-DsReading $null 'CIM_EMPTY' })
+        $ds.displays = New-DsReading ([object[]]@($dsActive | Select-Object -First 64 | ForEach-Object {
+            [ordered]@{ adapter = [string]$_.Name; width = (Get-DsModeNumber $_.CurrentHorizontalResolution); height = (Get-DsModeNumber $_.CurrentVerticalResolution); refreshHz = (Get-DsModeNumber $_.CurrentRefreshRate) } })) $null
+      } catch { foreach ($f in @('displayAdapterName', 'displayAdapterDriverVersion', 'displayAdapterDriverDate', 'displays')) { $ds[$f] = New-DsReading $null 'CIM_ERROR' } }
+    }
+    $build = $(if ($null -ne $os) { [string]$os.BuildNumber } else { '' })
+    $ds.windowsBuild = $(if ($build.Length -gt 0) { New-DsReading $build $null } else { New-DsReading $null 'CIM_EMPTY' })
+    # The budget gates the START of every read (adversary pass sol r1 A3). The registry read is a local in-process call that cannot be preempted, so a spent
+    # budget skips it (DEADLINE); the CIM read below additionally carries its own -OperationTimeoutSec.
+    if ($dsBudgetSec - $dsClock.Elapsed.TotalSeconds -lt 1) { $ds.windowsUbr = New-DsReading $null 'DEADLINE' }
+    else {
+        try {
+            $ubr = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name 'UBR' -ErrorAction Stop).UBR
+            $ds.windowsUbr = $(if ($ubr -is [int] -and $ubr -ge 0) { New-DsReading $ubr $null } else { New-DsReading $null 'REGISTRY_ERROR' })
+        } catch { $ds.windowsUbr = New-DsReading $null 'REGISTRY_ERROR' }
+    }
+    $ds.lastBootUtc = $(if ($null -ne $os -and $os.LastBootUpTime -is [datetime]) { New-DsReading ($(if ($os.LastBootUpTime.Kind -eq [DateTimeKind]::Local) { ConvertTo-DsUtc $os.LastBootUpTime } else { $os.LastBootUpTime.ToUniversalTime() }).ToString('yyyy-MM-dd\THH:mm:ss\Z', $dsInvariant)) $null } else { New-DsReading $null 'CIM_EMPTY' })
+    $dsLeft = $dsBudgetSec - $dsClock.Elapsed.TotalSeconds
+    if ($dsLeft -lt 1) { $ds.hotfixCount = New-DsReading $null 'DEADLINE' }
+    else {
+        try {
+            $fixes = @(Get-CimInstance -ClassName Win32_QuickFixEngineering -OperationTimeoutSec ([int][math]::Min(15, [math]::Floor($dsLeft))) -ErrorAction Stop)
+            $ds.hotfixCount = $(if ($fixes.Count -gt 0) { New-DsReading $fixes.Count $null } else { New-DsReading $null 'CIM_EMPTY' })
+        } catch { $ds.hotfixCount = New-DsReading $null (Get-DsFailReason $_.Exception) }
+    }
+    $probe.displayState = $ds
+} catch { $probe.displayState = $null }
+'@
 }
 
 function ConvertFrom-DvProbeStdout([string]$Stdout) {
@@ -8887,6 +9008,14 @@ $script:DisplayPathSchema = 'mlv-app/venue-display-path/v2'
 $script:DisplayPathSource = 'health-probe'
 $script:DisplayPathFields = @('schema', 'source', 'adapters', 'firstAdapterDriverVersion', 'primaryDisplayDevice')
 $script:DisplayPathMaxAdapters = 64
+# VENUE-LEG-DISPLAY-STATE-FIELDS-1: the v3 block is the v2 block plus ONE member, `displayState`: eight readings the health probe takes in the SAME job (see
+# New-DvDisplayStateProbeText). A v2 block still reads exactly as before (the schema picks the field set). Each reading is { value; unknown }: exactly one is
+# non-null, and `unknown` is one of the typed reasons below, never a guess and never a missing member.
+$script:DisplayPathSchemaV3 = 'mlv-app/venue-display-path/v3'
+$script:DisplayPathFieldsV3 = @('schema', 'source', 'adapters', 'firstAdapterDriverVersion', 'primaryDisplayDevice', 'displayState')
+$script:DisplayStateFields = @('displayAdapterName', 'displayAdapterDriverVersion', 'displayAdapterDriverDate', 'displays', 'windowsBuild', 'windowsUbr', 'lastBootUtc', 'hotfixCount')
+$script:DisplayStateUnknownReasons = @('CIM_ERROR', 'CIM_TIMEOUT', 'CIM_EMPTY', 'NO_ACTIVE_OUTPUT', 'REGISTRY_ERROR', 'DEADLINE', 'NOT_REPORTED', 'MALFORMED')
+$script:DisplayStateMaxDisplays = 64
 
 function Test-DvMemberNameIs {
     # r3 (sol r2 B1): THE case rule for finding a receipt member by name -- ordinal, ANY letter case (PowerShell reads member names case-insensitively, so a
@@ -9024,13 +9153,202 @@ function Test-DvReceiptCarriesDisplayPath {
     $false
 }
 
+function Test-DvTextHasRawControl {
+    # VENUE-LEG-DISPLAY-STATE-FIELDS-1: a C0 control, DEL, a C1 control (U+0085 NEL included), U+2028 or U+2029 in a name. Any of them splits a record line
+    # in a reader that breaks lines on it, so the v3 writer escapes them (ConvertTo-DvEscapedText) and the v3 reader refuses a text that still holds one.
+    param([AllowNull()][string]$Text)
+    if ($null -eq $Text) { return $false }
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if ($c -lt 0x20 -or ($c -ge 0x7F -and $c -le 0x9F) -or $c -eq 0x2028 -or $c -eq 0x2029) { return $true }
+    }
+    $false
+}
+
+function ConvertTo-DvEscapedText {
+    # VENUE-LEG-DISPLAY-STATE-FIELDS-1: every character Test-DvTextHasRawControl names becomes the six characters \uXXXX (lower-case hex); nothing else changes.
+    param($Text)   # untyped on purpose: a [string] parameter turns $null into '' and a null driver or device must stay null
+    if ($null -eq $Text) { return $null }
+    $Text = [string]$Text
+    $sb = [System.Text.StringBuilder]::new()
+    foreach ($ch in $Text.ToCharArray()) {
+        if (Test-DvTextHasRawControl ([string]$ch)) { [void]$sb.Append('\u' + ([int]$ch).ToString('x4', [System.Globalization.CultureInfo]::InvariantCulture)) } else { [void]$sb.Append($ch) }
+    }
+    $sb.ToString()
+}
+
+function Read-DvDisplayReading {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-DISPLAY-STATE-FIELDS-1: the ONE rule for one `displayState` reading, shared by the strict reader (Read-DvDisplayState) and the lenient writer
+    (ConvertTo-DvDisplayStateFromProbe). A reading is an object with exactly the members `value` and `unknown` (exact spelling: a case variant beside the real member is a doubled member, one alone is an unknown member): `unknown` is
+    $null with a typed `value`, or one of $script:DisplayStateUnknownReasons with a null `value`. Value types by field: displayAdapterName / DriverVersion
+    non-empty text; displayAdapterDriverDate yyyy-MM-dd; windowsBuild digits; lastBootUtc yyyy-MM-ddTHH:mm:ssZ; windowsUbr / hotfixCount a non-negative
+    int32; displays a list of 1 to 64 objects { adapter; width; height; refreshHz } (positive ints). A text carrying U+FFFD or `?` is refused (the marks of a
+    text not carried as reported). A raw control or line-separator character is refused, or with -Escape (the writer) replaced by its \uXXXX escape.
+    Returns [pscustomobject]@{ ok; why; reading } where reading is [ordered]@{ value; unknown }. Never throws.
+    #>
+    param([System.Text.Json.JsonElement]$Element, [string]$Field, [switch]$Escape)
+    $bad = { param($why) [pscustomobject]@{ ok = $false; why = "$Field $why"; reading = $null } }
+    try {
+        $object = [System.Text.Json.JsonValueKind]::Object
+        $string = [System.Text.Json.JsonValueKind]::String
+        $null_ = [System.Text.Json.JsonValueKind]::Null
+        $number = [System.Text.Json.JsonValueKind]::Number
+        $lossy = [char[]]@([char]0xFFFD, [char]0x3F)
+        if ($Element.ValueKind -ne $object) { return (& $bad 'is not a reading object') }
+        $m = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($p in $Element.EnumerateObject()) {
+            $n = $p.Name
+            if ($null -eq $n) { return (& $bad 'carries a member name that cannot be read back') }
+            if ($m.ContainsKey([string]$n)) { return (& $bad 'reading names a member more than once') }
+            if (-not ((Test-DvOrdinalEqual $n 'value') -or (Test-DvOrdinalEqual $n 'unknown'))) { return (& $bad 'reading carries an unknown member') }
+            $m[[string]$n] = $p.Value
+        }
+        if (-not ($m.ContainsKey('value') -and $m.ContainsKey('unknown'))) { return (& $bad 'reading needs both value and unknown') }
+        $u = $m['unknown']; $v = $m['value']
+        if ($u.ValueKind -eq $string) {
+            $why = [string]$u.GetString()
+            $typed = @($script:DisplayStateUnknownReasons | Where-Object { [string]::Equals($_, $why, [System.StringComparison]::Ordinal) })
+            if ($typed.Count -ne 1) { return (& $bad 'unknown is not a typed reason') }
+            if ($v.ValueKind -ne $null_) { return (& $bad 'carries a value beside an unknown reason') }
+            return [pscustomobject]@{ ok = $true; why = $null; reading = [ordered]@{ value = $null; unknown = $typed[0] } }
+        }
+        if ($u.ValueKind -ne $null_) { return (& $bad 'unknown is neither a reason nor null') }
+        if ($v.ValueKind -eq $null_) { return (& $bad 'has neither a value nor an unknown reason') }
+        $text = {
+            param($e)
+            if ($e.ValueKind -ne $string) { return $null }
+            $s = [string]$e.GetString()
+            if ($s.Length -eq 0 -or $s.IndexOfAny($lossy) -ge 0) { return $null }
+            if ($Escape) { return (ConvertTo-DvEscapedText $s) }
+            if (Test-DvTextHasRawControl $s) { return $null }
+            $s
+        }
+        $int = {
+            param($e, [bool]$positive)
+            $i = 0
+            if ($e.ValueKind -ne $number -or -not $e.TryGetInt32([ref]$i)) { return $null }
+            if ($i -lt 0 -or ($positive -and $i -eq 0)) { return $null }
+            [int]$i
+        }
+        $value = $null
+        switch ($Field) {
+            { $_ -in @('displayAdapterName', 'displayAdapterDriverVersion') } {
+                $value = & $text $v
+                if ($null -eq $value) { return (& $bad 'value is not a plain non-empty text') }
+            }
+            'displayAdapterDriverDate' {
+                $s = $(if ($v.ValueKind -eq $string) { [string]$v.GetString() } else { '' })
+                $d = [datetime]::MinValue
+                if ($s -notmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}\z' -or -not [datetime]::TryParseExact($s, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$d)) { return (& $bad 'value is not a yyyy-MM-dd date') }
+                $value = $s
+            }
+            'lastBootUtc' {
+                $s = $(if ($v.ValueKind -eq $string) { [string]$v.GetString() } else { '' })
+                $d = [datetime]::MinValue
+                if ($s -notmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z' -or -not [datetime]::TryParseExact($s, "yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$d)) { return (& $bad 'value is not a yyyy-MM-ddTHH:mm:ssZ time') }
+                $value = $s
+            }
+            'windowsBuild' {
+                $s = $(if ($v.ValueKind -eq $string) { [string]$v.GetString() } else { '' })
+                # \z, never $: a `$` anchor also accepts a trailing LF (adversary pass sol r1 A1)
+                if ($s -notmatch '^[0-9]{1,10}\z') { return (& $bad 'value is not a build number') }
+                $value = $s
+            }
+            { $_ -in @('windowsUbr', 'hotfixCount') } {
+                $value = & $int $v $false
+                if ($null -eq $value) { return (& $bad 'value is not a non-negative integer') }
+            }
+            'displays' {
+                if ($v.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { return (& $bad 'value is not a list') }
+                $n = $v.GetArrayLength()
+                if ($n -lt 1 -or $n -gt $script:DisplayStateMaxDisplays) { return (& $bad "value lists $n displays (1 to $($script:DisplayStateMaxDisplays) allowed)") }
+                $list = [System.Collections.Generic.List[object]]::new()
+                foreach ($e in $v.EnumerateArray()) {
+                    if ($e.ValueKind -ne $object) { return (& $bad 'lists a display that is not an object') }
+                    $dm = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                    foreach ($p in $e.EnumerateObject()) {
+                        $pn = $p.Name
+                        if ($null -eq $pn -or $dm.ContainsKey([string]$pn) -or -not (@('adapter', 'width', 'height', 'refreshHz') | Where-Object { Test-DvOrdinalEqual $_ $pn })) { return (& $bad 'lists a display with a doubled, unknown or unreadable member') }
+                        $dm[[string]$pn] = $p.Value
+                    }
+                    if ($dm.Count -ne 4) { return (& $bad 'lists a display that is not adapter, width, height and refreshHz') }
+                    $a = & $text $dm['adapter']; $w = & $int $dm['width'] $true; $h = & $int $dm['height'] $true; $r = & $int $dm['refreshHz'] $true
+                    if ($null -eq $a -or $null -eq $w -or $null -eq $h -or $null -eq $r) { return (& $bad 'lists a display with a bad adapter, width, height or refreshHz') }
+                    $list.Add([ordered]@{ adapter = $a; width = $w; height = $h; refreshHz = $r })
+                }
+                $value = [object[]]$list.ToArray()
+            }
+            default { return (& $bad 'is not a display-state field') }
+        }
+        [pscustomobject]@{ ok = $true; why = $null; reading = [ordered]@{ value = $value; unknown = $null } }
+    } catch { & $bad 'cannot be read back as written' }
+}
+
+function Read-DvDisplayState {
+    # VENUE-LEG-DISPLAY-STATE-FIELDS-1: the STRICT reading of a v3 block's `displayState`: an object holding each of $script:DisplayStateFields exactly once (exact
+    # spelling: a case variant beside the real field is a doubled field, one alone an unknown field), each a reading Read-DvDisplayReading accepts. Returns [pscustomobject]@{ ok; why; state } (state is [ordered]).
+    param([System.Text.Json.JsonElement]$Element)
+    $bad = { param($why) [pscustomobject]@{ ok = $false; why = $why; state = $null } }
+    try {
+        if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return (& $bad 'displayState is not an object') }
+        $m = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($p in $Element.EnumerateObject()) {
+            $n = $p.Name
+            if ($null -eq $n) { return (& $bad 'displayState carries a member name that cannot be read back') }
+            if ($m.ContainsKey([string]$n)) { return (& $bad 'displayState names a field more than once') }
+            if (@($script:DisplayStateFields | Where-Object { Test-DvOrdinalEqual $_ $n }).Count -ne 1) { return (& $bad 'displayState carries an unknown field') }
+            $m[[string]$n] = $p.Value
+        }
+        $state = [ordered]@{}
+        foreach ($f in $script:DisplayStateFields) {
+            if (-not $m.ContainsKey($f)) { return (& $bad "displayState has no $f") }
+            $r = Read-DvDisplayReading -Element $m[$f] -Field $f
+            if (-not $r.ok) { return (& $bad ([string]$r.why)) }
+            $state[$f] = $r.reading
+        }
+        [pscustomobject]@{ ok = $true; why = $null; state = $state }
+    } catch { & $bad 'displayState cannot be read back as written' }
+}
+
+function ConvertTo-DvDisplayStateFromProbe {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-DISPLAY-STATE-FIELDS-1: the LENIENT side of the v3 block's displayState, for the writer. Reads the probe's own `displayState` member (the root of the
+    DVE_PROBE JSON, a System.Text.Json element) and returns [ordered]@{ <each of $script:DisplayStateFields> = [ordered]@{ value; unknown } }. A probe with no
+    `displayState` (an older probe, or the probe's own catch-all wrote null) types every field NOT_REPORTED; a doubled, misspelled-case or non-object member, and
+    any one reading Read-DvDisplayReading refuses, types MALFORMED. Names and texts are escaped (-Escape), never written raw. Never throws.
+    #>
+    param([System.Text.Json.JsonElement]$Root)
+    $all = { param($why) $s = [ordered]@{}; foreach ($f in $script:DisplayStateFields) { $s[$f] = [ordered]@{ value = $null; unknown = $why } }; $s }
+    try {
+        $hits = @(Get-DvJsonMembersNamed -Element $Root -Name 'displayState')
+        if ($hits.Count -eq 0) { return (& $all 'NOT_REPORTED') }
+        if ($hits.Count -ne 1 -or -not (Test-DvOrdinalEqual $hits[0].Name 'displayState')) { return (& $all 'MALFORMED') }
+        $element = $hits[0].Value
+        if ($element.ValueKind -eq [System.Text.Json.JsonValueKind]::Null) { return (& $all 'NOT_REPORTED') }
+        if ($element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return (& $all 'MALFORMED') }
+        $state = [ordered]@{}
+        foreach ($f in $script:DisplayStateFields) {
+            $found = @(Get-DvJsonMembersNamed -Element $element -Name $f)
+            if ($found.Count -eq 0) { $state[$f] = [ordered]@{ value = $null; unknown = 'NOT_REPORTED' }; continue }
+            if ($found.Count -ne 1 -or -not (Test-DvOrdinalEqual $found[0].Name $f)) { $state[$f] = [ordered]@{ value = $null; unknown = 'MALFORMED' }; continue }
+            $r = Read-DvDisplayReading -Element $found[0].Value -Field $f -Escape
+            $state[$f] = $(if ($r.ok) { $r.reading } else { [ordered]@{ value = $null; unknown = 'MALFORMED' } })
+        }
+        $state
+    } catch { & $all 'MALFORMED' }
+}
+
 function Read-DvReceiptDisplayPath {
     <#
     .SYNOPSIS
     VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2: the ONE reader of a leg receipt's `venue.displayPath` block. It reads the receipt TEXT with System.Text.Json
     and its default, strict options (no comments, no trailing commas, double-quoted names and strings only, depth 64); every string is the text as
     written. There is no second reader, no fallback to the PowerShell JSON cmdlet and no recovery rewrite. Returns [pscustomobject]@{ state; block; reason }:
-      present   -- block is the typed block: [ordered]@{ schema; source; adapters ([string[]]); firstAdapterDriverVersion; primaryDisplayDevice }
+      present   -- block is the typed block: [ordered]@{ schema; source; adapters ([string[]]); firstAdapterDriverVersion; primaryDisplayDevice } for a v2
+                   block, and the same five plus `displayState` ([ordered] of eight { value; unknown } readings) for a v3 block (VENUE-LEG-DISPLAY-STATE-FIELDS-1)
       malformed -- block $null, reason names why: the text is empty or not strict JSON, the root is not an object, a `venue` or `displayPath` member
                    appears twice in any letter case, venue is not an object, the block member is not spelled `displayPath`, the block is not an
                    object, a field is missing, unknown, doubled (any letter case) or of the wrong type, schema/source is not the exact string, the
@@ -9065,16 +9383,25 @@ function Read-DvReceiptDisplayPath {
                 elseif (-not (Test-DvOrdinalEqual $members[0].Name 'displayPath')) { $why = 'the block member is not spelled displayPath' }
                 elseif ($members[0].Value.ValueKind -ne $object) { $why = 'the block is not an object' }
                 else {
+                    # VENUE-LEG-DISPLAY-STATE-FIELDS-1: the block's own `schema` text picks the field set. Exactly the v3 schema reads the six-field v3 block; every
+                    # other block (v2 and anything else) goes through the five-field v2 rules below, unchanged, so a v2 receipt reads as it always did.
+                    $isV3 = $false
+                    foreach ($p in $members[0].Value.EnumerateObject()) {
+                        $pn = $p.Name
+                        if ($null -ne $pn -and (Test-DvOrdinalEqual $pn 'schema') -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and (Test-DvOrdinalEqual $p.Value.GetString() $script:DisplayPathSchemaV3)) { $isV3 = $true }
+                    }
+                    $allowedFields = $(if ($isV3) { $script:DisplayPathFieldsV3 } else { $script:DisplayPathFields })
+                    $wantSchema = $(if ($isV3) { $script:DisplayPathSchemaV3 } else { $script:DisplayPathSchema })
                     $fields = [System.Collections.Generic.Dictionary[string, System.Text.Json.JsonElement]]::new([System.StringComparer]::OrdinalIgnoreCase)
                     foreach ($p in $members[0].Value.EnumerateObject()) {
                         $n = $p.Name
                         if ($null -eq $n) { throw 'a block member name cannot be read back' }
                         if ($fields.ContainsKey([string]$n)) { $why = 'the block names a field more than once'; break }
-                        if (@($script:DisplayPathFields | Where-Object { Test-DvOrdinalEqual $_ $n }).Count -ne 1) { $why = 'the block carries an unknown field'; break }
+                        if (@($allowedFields | Where-Object { Test-DvOrdinalEqual $_ $n }).Count -ne 1) { $why = 'the block carries an unknown field'; break }
                         $fields[[string]$n] = $p.Value
                     }
                     if ($null -eq $why) {
-                        foreach ($f in $script:DisplayPathFields) { if (-not $fields.ContainsKey($f)) { $why = "the block has no $f"; break } }
+                        foreach ($f in $allowedFields) { if (-not $fields.ContainsKey($f)) { $why = "the block has no $f"; break } }
                     }
                     if ($null -eq $why) {
                         $string = [System.Text.Json.JsonValueKind]::String
@@ -9091,12 +9418,13 @@ function Read-DvReceiptDisplayPath {
                             elseif ($v.ValueKind -eq $string) {
                                 $s = [string]$v.GetString()
                                 if ($s.IndexOfAny($lossy) -ge 0) { $why = "$f carries U+FFFD or '?'"; break }
+                                if ($isV3 -and (Test-DvTextHasRawControl $s)) { $why = "$f carries a control or line-separator character"; break }
                                 $nullable[$f] = $s
                             }
                             else { $why = "$f is neither a string nor null"; break }
                         }
                         if ($null -ne $why) { }
-                        elseif ($fields['schema'].ValueKind -ne $string -or -not (Test-DvOrdinalEqual $fields['schema'].GetString() $script:DisplayPathSchema)) { $why = "schema is not $($script:DisplayPathSchema)" }
+                        elseif ($fields['schema'].ValueKind -ne $string -or -not (Test-DvOrdinalEqual $fields['schema'].GetString() $wantSchema)) { $why = "schema is not $wantSchema" }
                         elseif ($fields['source'].ValueKind -ne $string -or -not (Test-DvOrdinalEqual $fields['source'].GetString() $script:DisplayPathSource)) { $why = "source is not $($script:DisplayPathSource)" }
                         elseif ($adapters.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { $why = 'adapters is not a list' }
                         elseif ($adapters.GetArrayLength() -gt $script:DisplayPathMaxAdapters) { $why = "adapters lists more than $($script:DisplayPathMaxAdapters)" }
@@ -9109,16 +9437,24 @@ function Read-DvReceiptDisplayPath {
                                 if ($e.ValueKind -ne $string) { $why = 'an adapter is not a string'; break }
                                 $s = [string]$e.GetString()
                                 if ($s.IndexOfAny($lossy) -ge 0) { $why = "an adapter carries U+FFFD or '?'"; break }
+                                if ($isV3 -and (Test-DvTextHasRawControl $s)) { $why = 'an adapter carries a control or line-separator character'; break }
                                 $names.Add($s)
                             }
+                            $displayState = $null
+                            if ($null -eq $why -and $isV3) {
+                                $ds = Read-DvDisplayState -Element $fields['displayState']
+                                if ($ds.ok) { $displayState = $ds.state } else { $why = [string]$ds.why }
+                            }
                             if ($null -eq $why) {
-                                return [pscustomobject]@{ state = 'present'; reason = $null; block = [ordered]@{
-                                    schema = $script:DisplayPathSchema
+                                $block = [ordered]@{
+                                    schema = $wantSchema
                                     source = $script:DisplayPathSource
                                     adapters = [string[]]$names.ToArray()
                                     firstAdapterDriverVersion = $nullable['firstAdapterDriverVersion']
                                     primaryDisplayDevice = $nullable['primaryDisplayDevice']
-                                } }
+                                }
+                                if ($isV3) { $block['displayState'] = $displayState }
+                                return [pscustomobject]@{ state = 'present'; reason = $null; block = $block }
                             }
                         }
                     }
@@ -9177,16 +9513,20 @@ function New-DvDisplayPathBlock {
             }
             $driver = $text['driverVersion']
             $device = $text['displayDevice']
+            # VENUE-LEG-DISPLAY-STATE-FIELDS-1: the probe's eight display-state readings, typed (never a guess) and escaped; built here, while the element is live.
+            $displayState = ConvertTo-DvDisplayStateFromProbe -Root $root
         } finally { $doc.Dispose() }
+        # The v3 block: names are escaped (a control or line-separator character in a name becomes its \uXXXX text), so no record line can be split by one.
         $block = [ordered]@{
-            schema = $script:DisplayPathSchema
+            schema = $script:DisplayPathSchemaV3
             source = $script:DisplayPathSource
-            adapters = [string[]]$names
-            firstAdapterDriverVersion = $driver
-            primaryDisplayDevice = $device
+            adapters = [string[]]@($names | ForEach-Object { ConvertTo-DvEscapedText $_ })
+            firstAdapterDriverVersion = (ConvertTo-DvEscapedText $driver)
+            primaryDisplayDevice = (ConvertTo-DvEscapedText $device)
+            displayState = $displayState
         }
         # The writer never writes a block its reader does not type `present`: it hands back the reader's own typed block.
-        $read = Read-DvReceiptDisplayPath -ReceiptText (ConvertTo-DvReceiptJson ([ordered]@{ venue = [ordered]@{ displayPath = $block } }) 6)
+        $read = Read-DvReceiptDisplayPath -ReceiptText (ConvertTo-DvReceiptJson ([ordered]@{ venue = [ordered]@{ displayPath = $block } }) 12)
         if (-not (Test-DvOrdinalEqual $read.state 'present')) { return $null }
         return $read.block
     } catch { return $null }
@@ -9234,4 +9574,4 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Resolve-DvLegRepoRoot, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
-    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock
+    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

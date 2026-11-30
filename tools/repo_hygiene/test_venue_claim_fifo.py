@@ -578,17 +578,22 @@ $declared = @(Get-ParamNames (Get-Ast $UmRun) '*')
         self.assertEqual(r["missing"], ["-NoSuchProbeParameter"])
 
     def test_r3_the_probe_forwards_its_admission_bound_to_um_run(self) -> None:
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): the bound reaches um-run through Get-UmRunProbeWaits, which passes it unchanged without a hard cutoff and
+        # cuts it (never raises it) with one; the forward is the call's $umWaits.MaxAdmissionWaitSec built from the probe's own $MaxAdmissionWaitSec
         r = self.ast_json(self.UMRUN_CALL_PS, str(QUIET), str(UM_RUN))
-        self.assertIn("MaxAdmissionWaitSec=$MaxAdmissionWaitSec", r["pairs"], "the um-run call must pass the probe's own -MaxAdmissionWaitSec through (um-run's default is 7200 s)")
+        self.assertIn("MaxAdmissionWaitSec=$umWaits.MaxAdmissionWaitSec", r["pairs"], "the um-run call must pass the probe's own -MaxAdmissionWaitSec through (um-run's default is 7200 s)")
+        self.assertRegex(QUIET.read_text(encoding="utf-8"), r"\$umWaits = Get-UmRunProbeWaits .*\) \$MaxAdmissionWaitSec\n", "the waits are built from the probe's own -MaxAdmissionWaitSec")
         self.assertIn("MaxAdmissionWaitSec", r["declared"])
         self.assertEqual(r["missing"], [], "the um-run call passes a parameter um-run.ps1 does not declare")
 
     def test_r3_mutation_a_probe_that_does_not_forward_the_bound_is_caught(self) -> None:
-        call = "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec $MaxAdmissionWaitSec 6>$null)"
-        for new in ("-MaxClaimedWaitSec 120 6>$null)", "-MaxClaimedWaitSec 120 -MaxAdmissionWaitSec 7200 6>$null)"):
+        # r7: the call also carries @umNotAfter (the hard cutoff as the job's -NotAfterUtc; adversary-8e715b8d.json A1), after the forwarded bound
+        # r9 (adversary-c270ccf0.json A1): the forwarded bound is the cut one, $umWaits.MaxAdmissionWaitSec
+        call = "-MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec $umWaits.MaxAdmissionWaitSec @umNotAfter 6>$null)"
+        for new in ("-MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec @umNotAfter 6>$null)", "-MaxClaimedWaitSec $umWaits.MaxClaimedWaitSec -MaxAdmissionWaitSec 7200 @umNotAfter 6>$null)"):
             mut = self.mutant_copy(QUIET, call, new)
             r = self.ast_json(self.UMRUN_CALL_PS, str(mut), str(UM_RUN))
-            self.assertNotIn("MaxAdmissionWaitSec=$MaxAdmissionWaitSec", r["pairs"], f"mutant {new!r} must not look like a forward")
+            self.assertNotIn("MaxAdmissionWaitSec=$umWaits.MaxAdmissionWaitSec", r["pairs"], f"mutant {new!r} must not look like a forward")
 
     def run_real_probe(self, *extra: str) -> subprocess.CompletedProcess:
         """The REAL Wait-VenueQuiet.ps1, Live set, against a share that does not exist: it stops at GATE_UNREADABLE (exit 4) before any probe job is written or
@@ -795,6 +800,866 @@ exit $LASTEXITCODE
                 self.assertNotIn("GATE_CUTOFF", text)
                 self.assertIn("No agent heartbeat", text, "um-run must have been called for the probe (the scratch share has no agent)")
 
+    def test_adversary_bc0614c0_a1_a_hard_cutoff_refuses_even_the_first_probe_of_a_clear_gate(self) -> None:
+        # adversary-bc0614c0.json A1: -WaitUntilUtc / -WaitUntilTs leave the caller's own first dispatch alone (a gate CLEAR at its first read submits it, however late), so a thermal re-probe
+        # whose run deadline passed between the runner's admission and this script's start was still submitted. -HardCutoffUtc has no such exemption: past it nothing is written or
+        # submitted, GATE_CUTOFF, exit 3. A hard cutoff still ahead changes nothing (the first measurement is taken); a value that is not an instant is refused (exit 2), never ignored.
+        past = utc_iso(datetime.now(timezone.utc) - timedelta(seconds=1))
+        ahead = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=300))
+        for name, extra, refused in (("hard-past", ["-HardCutoffUtc", past], True), ("hard-past-with-wait-past", ["-WaitUntilUtc", past, "-HardCutoffUtc", past], True),
+                                     ("hard-ahead", ["-HardCutoffUtc", ahead], False), ("wait-past-only", ["-WaitUntilUtc", past], False)):
+            with self.subTest(cutoff=name):
+                share = self.case / f"empty-share-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-hard-{name}"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share),
+                        "-AllowShareOverride", "-MaxWaitSec", "60", "-MaxGateSec", "240", "-GatePollSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                text, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+                self.assertFalse(hung, text)
+                written = sorted(q.name for q in work.glob("venue-quiet-probe-*.job.ps1")) if work.exists() else []
+                if refused:
+                    self.assertEqual(written, [], f"a probe job was written past the hard cutoff: {text}")
+                    self.assertEqual(sorted(q.name for q in (share / "inbox").iterdir()), [], text)
+                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff not even the queue gate's share read starts. LEGS-2 r1 (adversary-23f9e1d1.json A2): a cutoff already past at
+                    # entry is refused at the STARTUP ask, before the work dir is created (phase=startup), so the gate is never reached
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", text)
+                    self.assertFalse(work.exists(), f"the work dir was created past the hard cutoff: {text}")
+                else:
+                    self.assertEqual(len(written), 1, f"the first measurement was refused with no hard cutoff in the past: {text}")
+                    self.assertNotIn("GATE_CUTOFF", text)
+        bad = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-hard-bad"), "-AgentShare", str(self.case / "empty-share-hard-ahead"),
+                              "-AllowShareOverride", "-HardCutoffUtc", "11/14/2026"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertIn("USAGE -HardCutoffUtc", bad.stdout)
+
+    def test_adversary_8e715b8d_a2_a_hard_cutoff_on_the_monotonic_counter_ends_the_first_probe_whatever_the_wall_clock_says(self) -> None:
+        # adversary-8e715b8d.json A2: -HardCutoffUtc is a WALL instant while -WaitUntilTs is read in the child's monotonic frame, so a wall clock stepped back during the child's startup left the
+        # hard cutoff in the future and the expired -WaitUntilTs was first-probe-exempted: a probe was written and submitted past the caller's cutoff. -HardCutoffTs is the same instant on the
+        # counter the caller and the child share; the earlier of the two ends the wait with no first-probe exemption. A counter value still ahead changes nothing.
+        ahead = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=300))
+        hz = self.qpc_hz()
+        for name, extra, refused in (("ts-expired-wall-ahead", ["-HardCutoffUtc", ahead, "-HardCutoffTs", "1"], True),
+                                     ("ts-expired-alone", ["-HardCutoffTs", "1"], True),
+                                     ("ts-ahead-wall-ahead", ["-HardCutoffUtc", ahead, "-HardCutoffTs", str(self.qpc_now() + 300 * hz)], False)):
+            with self.subTest(cutoff=name):
+                share = self.case / f"empty-share-a2-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-a2-{name}"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share),
+                        "-AllowShareOverride", "-MaxWaitSec", "60", "-MaxGateSec", "240", "-GatePollSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                text, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+                self.assertFalse(hung, text)
+                written = sorted(q.name for q in work.glob("venue-quiet-probe-*.job.ps1")) if work.exists() else []
+                if refused:
+                    self.assertEqual(written, [], f"a probe job was written past the monotonic hard cutoff: {text}")
+                    # r11 pass 2 (adversary-6b6d0739.json A1): past the hard cutoff no share read starts either. LEGS-2 r1 (adversary-23f9e1d1.json A2): an expired counter cutoff is refused at the
+                    # STARTUP ask, before the work dir is created (phase=startup)
+                    self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", text)
+                    self.assertFalse(work.exists(), f"the work dir was created past the hard cutoff: {text}")
+                else:
+                    self.assertEqual(len(written), 1, f"the first measurement was refused with the monotonic hard cutoff still ahead: {text}")
+                    self.assertNotIn("GATE_CUTOFF", text)
+        bad = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-a2-bad"),
+                              "-AgentShare", str(self.case / "empty-share-a2-ts-ahead-wall-ahead"), "-AllowShareOverride", "-HardCutoffTs", "-5"], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(bad.returncode, 0, "a negative -HardCutoffTs must be refused")
+
+    def test_adversary_8e715b8d_a1_a_hard_cutoff_goes_to_um_run_as_the_jobs_not_after_and_the_runner_hands_over_the_counter_instant(self) -> None:
+        # adversary-8e715b8d.json A1: the three asks refuse a probe BEFORE um-run, but a stall inside um-run (the share-root read) after the last ask still dropped the job past the cutoff, and
+        # the after-probe ask cannot undo a job already published. So the hard cutoff is also the job's own notAfterUtc (um-run -NotAfterUtc -> the claim's meta.json): an agent that sees the
+        # job late refuses it. A2: the runner gives the same instant on the shared counter (-HardCutoffTs), placed in the same stretch as -HardCutoffUtc, before the last deadline re-read.
+        quiet = QUIET.read_text(encoding="utf-8")
+        call = quiet[quiet.index("$out = @(& $umRun "):]
+        call = call[:call.index("\n")]
+        self.assertIn("@umNotAfter", call, "the um-run call carries the hard cutoff as the job's -NotAfterUtc")
+        # adversary-30a7d87c.json A1: the value is a REAL wall instant from Get-HardCutoffNotAfterUtc (the caller's wall instant and the counter cutoff converted on the wall clock and counter
+        # read now), never $hardCutoff, which is in the child's synthetic frame ($t0 plus the time since $t0Ts)
+        self.assertRegex(quiet, r"\$umNotAfter\['NotAfterUtc'\]\s*=\s*\(Get-HardCutoffNotAfterUtc \$hardWallUtc \$HardCutoffTs \$naUtc \$naTs ")
+        self.assertNotRegex(quiet, r"\$umNotAfter\['NotAfterUtc'\]\s*=\s*\$hardCutoff")
+        self.assertIn("[string]$NotAfterUtc", (QUIET.parent.parent / "um-run.ps1").read_text(encoding="utf-8"), "um-run still takes -NotAfterUtc")
+        runner = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = runner[runner.index("function Invoke-QuietProbe"):runner.index("function Get-OpenDispatchRefusal")]
+        self.assertIn("'-HardCutoffTs'", fn)
+        self.assertLess(fn.index("'-HardCutoffUtc'"), fn.index("'-HardCutoffTs'"))
+        self.assertLess(fn.index("'-HardCutoffTs'"), fn.index("$captured = @(& $pwshExe @qArgs"))
+
+    def test_adversary_c270ccf0_a1_um_runs_own_waits_end_by_the_hard_cutoff_checked_against_an_exact_oracle(self) -> None:
+        # adversary-c270ccf0.json A1: the hard cutoff was asked only BEFORE um-run and after it returned; um-run's own synchronous waits (-TimeoutSec 120, -MaxQueueWaitSec 300,
+        # -MaxClaimedWaitSec 120, the admission wait) were fixed, so a probe submitted with 5 s left held the caller ~25 s past the cutoff (an unclaimed job ~300 s). The call now passes
+        # Get-UmRunProbeWaits' four waits, built from the time left read right before it. Property: for generated time-left values (an exact oracle, integer floor of a Fraction), either
+        # nothing is submitted (too little left for the probe's minimum run, one queue second and the slack) or the four waits plus the slack fit in the whole seconds left, none above its
+        # default; with no hard cutoff, or with room for every default, the defaults pass unchanged.
+        import random
+        from fractions import Fraction
+        quiet = QUIET.read_text(encoding="utf-8")
+        call = quiet[quiet.index("$out = @(& $umRun "):]
+        call = call[:call.index("\n")]
+        for p in ("TimeoutSec", "MaxQueueWaitSec", "MaxClaimedWaitSec", "MaxAdmissionWaitSec"):
+            self.assertIn(f"-{p} $umWaits.{p} ", call, "each of um-run's waits is the cut one")
+        # r9 pass 3 (adversary-bab29ded.json A2): the call is the top-level $script:UmRunWorker literal, so the loop is read up to where it hands over the call's arguments
+        loop = quiet[quiet.rindex("if (Test-WaitCutoffRefusesProbe) {", 0, quiet.index("$umArgs = @(")):quiet.index("$umArgs = @(")]
+        self.assertIn("$umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds }", loop, "the time left is read after the last ask, right before um-run")
+        self.assertIn("if ($null -eq $umWaits) { Write-UmRunWaitsCutoff \"(written, not submitted)", loop, "too little left submits nothing")
+        # r9 pass 2 (adversary-84291577.json A1): with a hard cutoff the call itself is waited for only until the cutoff
+        self.assertIn("$umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; notStarted = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })", quiet)   # LEGS-2 r1 (adversary-915c99c5.json A2): the result carries .notStarted
+        self.assertEqual(quiet.count("$script:UmRunWorker = {"), 1, "the worker literal has one writer")
+        rng = random.Random(20261129)
+        lefts = [Fraction(-5), Fraction(0), Fraction(999, 1000), Fraction(5), Fraction(9), Fraction(99, 10), Fraction(10), Fraction(21, 2), Fraction(11), Fraction(14),
+                 Fraction(25), Fraction(259, 10), Fraction(26), Fraction(53, 2), Fraction(27), Fraction(40),
+                 Fraction(245), Fraction(250), Fraction(545), Fraction(546), Fraction(7745), Fraction(10 ** 6)]
+        lefts += [Fraction(rng.randrange(-2000, 1_000_000), 1000) for _ in range(40)] + [Fraction(rng.randrange(0, 9000)) for _ in range(20)]
+        cases = [(left, adm) for adm in (7200, 60, 1) for left in lefts]
+        ps_cases = ", ".join(f"@({float(left)!r}, {adm})" for left, adm in cases)
+        script = (
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec', 'UmRunProbeGraceSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
+            "$rows = @(foreach ($c in @(" + ps_cases + ")) { $w = Get-UmRunProbeWaits ([double]$c[0]) ([int]$c[1]); if ($null -eq $w) { $null } else { [pscustomobject]$w } })\n"
+            "$none = Get-UmRunProbeWaits $null 7200\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slack = $UmRunSlackSec; min = $UmRunProbeMinSec; run = $UmRunProbeRunSec; grace = $UmRunProbeGraceSec; rows = $rows; none = [pscustomobject]$none })\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        defaults = lambda adm: {"TimeoutSec": 120, "MaxQueueWaitSec": 300, "MaxClaimedWaitSec": 120, "MaxAdmissionWaitSec": adm}  # noqa: E731
+        self.assertEqual(got["none"], defaults(7200), "no hard cutoff: the defaults, unchanged")
+        slack = got["slack"]
+        # r11 (key3 B1): the refusal floor is the MEASURED probe runtime (never a run budget cut below it), so "too little left" is under that plus a queue second and the slack
+        # LEGS-2 r2 (fable key3 r1 B1): and the claimed grace is never cut either, so the floor is the uncut run budget plus that grace
+        run_floor = max(got["min"], got["run"])
+        minimum = run_floor + got["grace"]
+        self.assertGreaterEqual(slack, 1)
+        self.assertEqual(len(got["rows"]), len(cases))
+        for (left, adm), w in zip(cases, got["rows"]):
+            whole = left.numerator // left.denominator   # the exact whole seconds left
+            with self.subTest(left=str(left), adm=adm):
+                if w is None:
+                    self.assertLess(whole - slack, minimum + 1, f"refused with room for the probe: {whole} s left")
+                    continue
+                self.assertGreaterEqual(whole - slack, minimum + 1, f"submitted with too little left for the measured probe run: {whole} s, {w}")
+                self.assertLessEqual(sum(w.values()) + slack, whole, f"um-run's waits outlive the hard cutoff: {whole} s left, {w}")
+                for k, d in defaults(adm).items():
+                    self.assertLessEqual(w[k], d, f"{k} raised above its default: {w}")
+                    self.assertGreaterEqual(w[k], 0, w)
+                self.assertGreaterEqual(w["TimeoutSec"], run_floor, w)
+                self.assertGreaterEqual(w["MaxClaimedWaitSec"], got["grace"], f"the claimed grace is cut: {w}")
+                self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
+                # adversary-9da9fdab.json A2, r11 key3 B1: every submitted probe's run budget covers the measured probe run (a probe cut below it ended exit 6, not DEADLINE)
+                self.assertGreaterEqual(w["TimeoutSec"], got["run"], f"the run budget is cut below the probe job's measured run: {whole} s left, {w}")
+                if whole >= slack + 120 + 300 + 120 + adm:
+                    self.assertEqual(w, defaults(adm), "room for every default: unchanged")
+
+    # submit (GATE line) to answer (PROBE line), in seconds, of the seven Bachelor quiet probes in
+    # .claude-state/fleet-runs/lane-BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1-r1-20261128T1245Z/batch/quiet-01..06-*.out.txt (key3 opus r10 B1 quoted the same receipts)
+    MEASURED_BACHELOR_PROBE_SEC = (63, 80, 128, 66, 81, 74, 84)
+
+    def test_r11_key3_b1_the_probe_run_budget_is_the_measured_runtime_or_nothing_is_submitted(self) -> None:
+        # key3 opus B1 on b73beafc: Get-UmRunProbeWaits sized the cut run budget from a 40 s estimate, but Bachelor probes take 63-128 s, so with 100 s left before -HardCutoffUtc the
+        # probe got TimeoutSec 48, um-run gave up UNRESOLVED, the gate exited 6 (VENUE_QUIET_UNKNOWN) and the batch stopped PROBE_VENUE_QUIET_UNKNOWN instead of DEADLINE. Catalogue row:
+        # -HardCutoffUtc now+100 s on Bachelor -> run budget >= the measured runtime, or nothing is submitted (GATE_CUTOFF phase=um-run-waits, exit 3); never exit 6.
+        import math
+        from fractions import Fraction
+        s = sorted(self.MEASURED_BACHELOR_PROBE_SEC)
+        pos = Fraction(9, 10) * (len(s) - 1)
+        lo = pos.numerator // pos.denominator
+        p90 = s[lo] + (pos - lo) * (s[lo + 1] - s[lo])   # exact linear-interpolation p90
+        lefts = (100, 105, 106, 107, 110, 150, 209, 210, 250, 700, 10 ** 6)
+        script = (
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec', 'UmRunProbeGraceSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
+            "$rows = @(foreach ($l in @(" + ", ".join(str(x) for x in lefts) + ")) { $w = Get-UmRunProbeWaits ([double]$l) 7200; if ($null -eq $w) { 'null' } else { [string]$w.TimeoutSec } })\n"
+            "ConvertTo-Json -Compress -InputObject ([ordered]@{ slack = $UmRunSlackSec; run = $UmRunProbeRunSec; grace = $UmRunProbeGraceSec; rows = $rows })\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        run, slack, grace = got["run"], got["slack"], got["grace"]
+        self.assertGreaterEqual(run, math.ceil(p90), f"the probe runtime constant is below the measured Bachelor p90 ({float(p90)} s): {run}")
+        self.assertLessEqual(run, 120, "the measured runtime fits um-run's 120 s run default")
+        # LEGS-2 r2 (fable key3 r1 B1): the uncut run budget plus the uncut grace cover the SLOWEST measured probe, not only its p90
+        self.assertGreaterEqual(run + grace, max(self.MEASURED_BACHELOR_PROBE_SEC), "the run budget and grace do not cover the slowest measured probe")
+        for left, row in zip(lefts, got["rows"]):
+            with self.subTest(left=left):
+                if left - slack < run + grace + 1:
+                    self.assertEqual(row, "null", f"{left} s left is under the measured run plus a queue second and the slack, yet a probe would be submitted: TimeoutSec {row}")
+                else:
+                    self.assertNotEqual(row, "null", f"{left} s left has room for the measured run, yet nothing is submitted")
+                    self.assertGreaterEqual(int(row), run, f"{left} s left: the run budget is cut below the measured probe run")
+        # the process row: the real script (its own measured constant), a fake um-run, -HardCutoffUtc now+100 s. Nothing is submitted, exit 3, never exit 6 / VENUE_QUIET_UNKNOWN
+        share = self.case / "empty-share-r11-b1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        quiet, root = self.fake_umrun_tree("r11-b1", [{"samples": [1, 1, 1]}], measured_runtime=True)
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=100)).replace(microsecond=0)
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r11-b1"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        text, hung = self.run_reaped(proc, 120)
+        self.assertFalse(hung, text)
+        self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted with too little room for its measured run: {text}")
+        self.assertEqual(proc.returncode, 3, f"too little room for the measured probe run must end exit 3 (DEADLINE at the batch), never 6: {text}")
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+        # and the batch reads that exit 3 as GATE_BUSY (a retry whose loop top ends DEADLINE), never as VENUE_QUIET_UNKNOWN (exit 6, PROBE_VENUE_QUIET_UNKNOWN)
+        batch = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("        3 { 'GATE_BUSY' }", batch)
+
+    # ---------------------------------------------------------------- BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r2 (sol r1 B1 = adversary-0ef116c9.json A1; fable key3 r1 B1)
+    # THE ONE RULE: with a hard cutoff a probe is submitted only when um-run's UNCUT run budget and claimed grace (together they cover the slowest measured Bachelor probe), one
+    # queue second and the slack fit the room left, computed FRESH from the clock immediately before the um-run launch (never from waits cached before the runspace was prepared);
+    # otherwise GATE_CUTOFF phase=um-run-waits, exit 3. And a give-up of um-run on a queue or admission wait this script cut is that same refusal, never VENUE_QUIET_UNKNOWN exit 6.
+    PROBE_CONSTANTS = ("UmRunSlackSec", "UmRunProbeMinSec", "UmRunProbeRunSec", "UmRunProbeGraceSec", "UmRunProbeSlowestSec")
+
+    def probe_constants_ps(self) -> str:
+        return ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+                "foreach ($n in '" + "', '".join(self.PROBE_CONSTANTS) + "') { Set-Variable -Name $n -Value $null; $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true); if ($a) { . ([scriptblock]::Create($a.Extent.Text)) } }\n")
+
+    def test_r13_fable_key3_b1_a_submitted_probe_keeps_the_uncut_run_budget_and_grace_that_cover_the_slowest_measured_probe(self) -> None:
+        # fable key3 r1 B1 on 0ef116c9: with 107-423 s left Get-UmRunProbeWaits cut the claimed grace to 0 (and the run budget to 102-120 s), below the 128 s probe of the measured set:
+        # um-run gave up UNRESOLVED at claim + 102 s, the gate exited 6 (VENUE_QUIET_UNKNOWN) and the batch stopped PROBE_VENUE_QUIET_UNKNOWN instead of DEADLINE. Every submitted
+        # probe now keeps um-run's uncut run budget (120 s) and claimed grace (120 s), whose sum covers the slowest measured probe; under that room nothing is submitted.
+        slowest = max(self.MEASURED_BACHELOR_PROBE_SEC)
+        lefts = (100, 107, 150, 200, 243, 244, 248, 249, 250, 300, 423, 424, 545, 546, 700, 10 ** 6)
+        script = (self.probe_constants_ps() + self.lift("Get-UmRunProbeWaits")
+                  + "$rows = @(foreach ($l in @(" + ", ".join(str(x) for x in lefts) + ")) { $w = Get-UmRunProbeWaits ([double]$l) 120; if ($null -eq $w) { $null } else { [pscustomobject]$w } })\n"
+                  "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slowest = $UmRunProbeSlowestSec; rows = $rows })\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["slowest"], slowest, "the script's slowest measured probe is the measured set's")
+        self.assertEqual(len(got["rows"]), len(lefts))
+        for left, w in zip(lefts, got["rows"]):
+            with self.subTest(left=left):
+                if w is None:
+                    continue
+                self.assertEqual((w["TimeoutSec"], w["MaxClaimedWaitSec"]), (120, 120), f"{left} s left: um-run's run budget or claimed grace was cut: {w}")
+                self.assertGreaterEqual(w["TimeoutSec"] + w["MaxClaimedWaitSec"], slowest, w)
+                self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
+                self.assertLessEqual(sum(w.values()) + 4, left, w)
+        self.assertIsNone(got["rows"][lefts.index(150)], "150 s left (fable's input) has no room for the uncut run budget and grace, yet a probe would be submitted")
+        self.assertIsNotNone(got["rows"][-1], "the control (room for every default) submits")
+        # the process row: the real script (its own measured constants), a fake um-run, -HardCutoffUtc now+150 s: nothing submitted, exit 3, never 6 / VENUE_QUIET_UNKNOWN
+        share = self.case / "empty-share-r13-fable-b1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        quiet, root = self.fake_umrun_tree("r13-fable-b1", [{"samples": [1, 1, 1]}], measured_runtime=True)
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=150)).replace(microsecond=0)
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r13-fable-b1"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-MaxAdmissionWaitSec", "120", "-HardCutoffUtc", utc_iso(cutoff)]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        text, hung = self.run_reaped(proc, 120)
+        self.assertFalse(hung, text)
+        self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted with too little room for the uncut run budget and grace: {text}")
+        self.assertEqual(proc.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r13_sol_b1_the_um_run_waits_are_computed_fresh_at_the_launch_not_cached_before_the_preparation(self) -> None:
+        # sol r1 B1 = adversary-0ef116c9.json A1: the waits were computed (150 s left) BEFORE the um-run runspace was prepared, and the launch only asked whether the cutoff had
+        # passed, so a caller held in the preparation until 30 s were left launched um-run with waits totalling ~150 s. (1) the subject's own Invoke-UmRunByHardCutoff handed waits
+        # cached at 300 s left, the cutoff now 30 s out: um-run is NOT launched (.notStarted); the control (400 s out) launches it with waits computed at the launch.
+        for name, offset, want_run in (("stale-cache-30s-left", 30, False), ("control-400s-left", 400, True)):
+            with self.subTest(case=name):
+                marker = self.case / f"umrun-r13-sol-b1-{name}.json"
+                script = (
+                    "Set-StrictMode -Version 2\n" + self.probe_constants_ps() + self.lift("Test-HardCutoffPassed", "Get-UmRunProbeWaits", "Invoke-UmRunByHardCutoff")
+                    + "$MaxAdmissionWaitSec = 120; function Get-WaitNowUtc { [DateTime]::UtcNow }\n"
+                    "$cached = Get-UmRunProbeWaits 300.0 120\n"
+                    f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset})\n"
+                    "$script:UmRunWorker = { param($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter) [IO.File]::WriteAllText($umRun, (ConvertTo-Json -Compress -InputObject ([pscustomobject]$umWaits))); 'ok' }\n"
+                    f"$r = Invoke-UmRunByHardCutoff @('{marker}', 'job', 'id', 'share', $cached, @{{}})\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ cachedNull = ($null -eq $cached); notStarted = [bool]$r.notStarted; timedOut = [bool]$r.timedOut })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertFalse(got["cachedNull"], got)
+                self.assertEqual(marker.exists(), want_run, f"um-run {'was not launched' if want_run else 'was launched with waits cached before the preparation'}: {got}")
+                self.assertEqual(got["notStarted"], not want_run, got)
+                self.assertFalse(got["timedOut"], got)
+                if want_run:
+                    w = json.loads(marker.read_text(encoding="utf-8"))
+                    self.assertEqual((w["TimeoutSec"], w["MaxClaimedWaitSec"]), (120, 120), w)
+                    self.assertLessEqual(sum(w.values()) + 4, offset, f"the launched waits outlive the hard cutoff: {w}")
+        # (2) the whole script: the caller is held inside the um-run preparation (after its AddScript) until 5 s before a cutoff 20 s out, so the room is under the floor at the
+        # launch: nothing is submitted, exit 3 (GATE_CUTOFF phase=um-run-waits), never a probe answer
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=20)).replace(microsecond=0)
+        anchor = "    [void]$ps.AddScript($script:UmRunWorker.ToString())\n"
+        quiet, root = self._seamed_quiet_tree("r13-sol-b1", anchor, anchor + "    " + self._hold_until(cutoff - timedelta(seconds=5)) + "\n")
+        share = self.case / "empty-share-r13-sol-b1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r13-sol-b1"), "-AgentShare", str(share),
+                "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0",
+                "-ForeignFloorProbes", "0", "-MaxAdmissionWaitSec", "120", "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        text, hung = self.run_reaped(p, 120)
+        self.assertFalse(hung, text)
+        self.assertEqual(self.umrun_call_starts(root), [], f"um-run was launched with waits cached before its preparation: {text}")
+        self.assertEqual(p.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r13_class_a_um_run_give_up_on_a_wait_this_script_cut_is_gate_cutoff_never_exit_6(self) -> None:
+        # the class sibling fable key3 r1 B1 named: the queue wait (cut to what is left, as low as 1 s) and the admission wait (as low as 0 s) are still cut to fit the cutoff, and
+        # um-run's give-up on either (RETRACTED at the queue ceiling; UNRESOLVED at the admission ceiling) ended exit 6. A fake um-run that gives up that way: with a hard cutoff (the
+        # waits cut) it is GATE_CUTOFF exit 3; without one (the defaults, nothing cut) it stays VENUE_QUIET_UNKNOWN exit 6.
+        give_ups = (
+            ("retracted", "RETRACTED: venue-quiet-probe-x reached its queue wait ceiling (-MaxQueueWaitSec 1s, 1s elapsed) with no marker ever appearing"),
+            ("admission", "UNRESOLVED: venue-quiet-probe-x was held unlaunched in the agent's heavy-slot admission gate (marker last read as admission-wait, never launched) for the full -MaxAdmissionWaitSec (0s)"),
+        )
+        for name, msg in give_ups:
+            for cut in (True, False):
+                with self.subTest(give_up=name, cut=cut):
+                    quiet, root = self.fake_umrun_tree(f"r13-class-{name}-{cut}", [{"samples": [1, 1, 1]}])
+                    (root / "um-run.ps1").write_text("param([string]$ScriptPath, [string]$JobId, [string]$AgentShare, [int]$TimeoutSec, [int]$MaxQueueWaitSec, [int]$MaxClaimedWaitSec, [int]$MaxAdmissionWaitSec, [string]$NotAfterUtc)\n"
+                                                      "[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'fake-umrun-calls.txt'), ('1 {0}' -f [DateTime]::UtcNow.ToString('o')) + \"`n\")\n"
+                                                      f"throw '{msg.replace(chr(39), chr(39) * 2)}'\n", encoding="utf-8")
+                    share = self.case / f"empty-share-r13-class-{name}-{cut}"
+                    (share / "inbox").mkdir(parents=True)
+                    (share / "running").mkdir()
+                    extra = ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=40))] if cut else []
+                    argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / f"quiet-work-r13-class-{name}-{cut}"),
+                            "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "3", "-MaxGateSec", "3", "-GatePollSec", "1", "-RecheckSec", "1",
+                            "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-MaxAdmissionWaitSec", "120", *extra]
+                    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    text, hung = self.run_reaped(p, 120)
+                    self.assertFalse(hung, text)
+                    self.assertGreaterEqual(len(self.umrun_call_starts(root)), 1, text)
+                    if cut:
+                        self.assertEqual(p.returncode, 3, f"a give-up on a wait cut to fit the hard cutoff ended {p.returncode}, not exit 3: {text}")
+                        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(submitted, given up by um-run on a wait cut to fit the cutoff\)", text)
+                        self.assertNotRegex(text, r"(?m)^VENUE_QUIET_UNKNOWN ", text)
+                    else:
+                        self.assertEqual(p.returncode, 6, f"control: an uncut give-up is VENUE_QUIET_UNKNOWN: {text}")
+                        self.assertRegex(text, r"(?m)^VENUE_QUIET_UNKNOWN mean=UNKNOWN .*reason=probe-failed", text)
+
+    def test_r11_sol_s1_a_read_retry_append_that_reaches_the_hard_cutoff_takes_no_sleep(self) -> None:
+        # sol S1 on b73beafc: Read-GateCounts admitted its retry delay BEFORE the GATE_READ_RETRY append, so an append that returned at the hard cutoff was still followed by the
+        # 30 s sleep and two more share reads (at cutoff + 30 s). Sol's fake-clock case, run on the subject's own Read-GateCounts and Wait-QueueGate (taken from the script's AST):
+        # start 00:00:03Z, cutoff 00:01:00Z, -ReadAttempts 2, -ReadBackoffSec 30, the first reads unreadable. A retry append that ends at (or 10 s before) the cutoff takes no sleep,
+        # reads nothing more and refuses GATE_CUTOFF phase=read-retry (state CUTOFF: the main loop's exit 3). The control (the append returns at once) still sleeps and reads CLEAR.
+        for name, stall_to, want in (("append-to-cutoff", "$hardCutoff", "CUTOFF"), ("append-to-cutoff-less-10s", "$hardCutoff.AddSeconds(-10)", "CUTOFF"), ("control-immediate", "$null", "CLEAR")):
+            with self.subTest(case=name):
+                script = (
+                    "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-GateCounts' }, $true).Extent.Text))\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Wait-QueueGate' }, $true).Extent.Text))\n"
+                    "$script:clock = [DateTime]::new(2026, 11, 29, 0, 0, 3, [DateTimeKind]::Utc); $t0 = $script:clock\n"
+                    "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $gateEnd = $hardCutoff\n"
+                    f"$stallTo = {stall_to}\n"
+                    "$Venue = 'bachelor'; $agentShare = '\\\\fake\\share'; $ReadAttempts = 2; $ReadBackoffSec = 30; $GatePollSec = 1; $setAsideRecordPattern = 'x'; $script:GateWaited = $false\n"
+                    "$script:ev = [System.Collections.Generic.List[string]]::new(); $script:reads = 0\n"
+                    "function Get-WaitNowUtc { $script:clock }\n"
+                    "function Get-GateCount { param($Dir, $Filter, $MustExist, $ExcludePattern) $script:reads++; $script:ev.Add('READ ' + $script:clock.ToString('HH:mm:ss')); if ($script:reads -le 2) { return $null }; 0 }\n"
+                    "function Write-Gate([string]$Line) { $script:ev.Add('LOG ' + $Line.Split(' ')[0]); if ($Line -like 'GATE_READ_RETRY*' -and $null -ne $stallTo) { $script:clock = $stallTo } }\n"
+                    "function Write-GateRefusal([string]$Line) { $script:ev.Add('REFUSE ' + $Line) }\n"
+                    "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:ev.Add('SLEEP ' + $Seconds + ' at ' + $script:clock.ToString('HH:mm:ss')); $script:clock = $script:clock.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }\n"
+                    "Wait-QueueGate 'quiet-probe'\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $script:GateState; ev = @($script:ev); end = $script:clock.ToString('HH:mm:ss') })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                ev = got["ev"]
+                self.assertEqual(got["state"], want, ev)
+                if want == "CLEAR":
+                    self.assertIn("SLEEP 30 at 00:00:03", ev, "the control's retry must still sleep its backoff")
+                    continue
+                self.assertFalse([e for e in ev if e.startswith("SLEEP")], f"a retry sleep was taken after an append that left no room before the hard cutoff: {ev}")
+                self.assertEqual(sum(1 for e in ev if e.startswith("READ")), 2, f"the share was read again after the cutoff: {ev}")
+                self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=gate-read" in e for e in ev), ev)
+                self.assertLessEqual(got["end"], "00:01:00", f"the gate returned past the hard cutoff: {got}")
+        # the main loop exits 3 on that state (any state but CLEAR / UNREADABLE), so the probe is never written
+        src = QUIET.read_text(encoding="utf-8")
+        self.assertIn("    if ($script:GateState -cne 'CLEAR') { exit 3 }", src)
+
+    def test_r11_adv_6b6d0739_a1_no_share_read_starts_after_the_hard_cutoff_and_an_unreadable_gate_past_it_is_exit_3(self) -> None:
+        # adversary-6b6d0739.json A1 (introduced by r11's narrowed contract): the inbox read began at 00:00:59Z and returned unreadable at 00:01:05Z, past a 00:01:00Z cutoff; the
+        # running read then STARTED after the cutoff, and the unreadable result routed to GATE_UNREADABLE (exit 4, the batch's PROBE_GATE_UNREADABLE) instead of the cutoff's exit 3.
+        # Run on the subject's own Read-GateCounts and Wait-QueueGate with a fake clock: no read starts at or after the cutoff, the state is CUTOFF (exit 3), never UNREADABLE.
+        # Cases: A1's input with -ReadAttempts 3 and 1; the running read ending past the cutoff unreadable; a cutoff already past at entry (no read at all); and a control.
+        cases = (
+            # name, ReadAttempts, inbox read end ($null = no stall), running read end, inbox value, running value, want state
+            ("a1-attempts-3", 3, "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)", "$null", "$null", "$null", "CUTOFF"),
+            ("a1-attempts-1", 1, "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)", "$null", "$null", "$null", "CUTOFF"),
+            ("running-read-ends-past-unreadable", 1, "$null", "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)", "0", "$null", "CUTOFF"),
+            ("control-unreadable-before-cutoff", 1, "$null", "$null", "$null", "$null", "UNREADABLE"),
+            ("control-clear-before-cutoff", 1, "$null", "$null", "0", "0", "CLEAR"),
+        )
+        for name, attempts, inbox_end, running_end, inbox_val, running_val, want in cases:
+            with self.subTest(case=name):
+                script = (
+                    "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-GateCounts' }, $true).Extent.Text))\n"
+                    ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Wait-QueueGate' }, $true).Extent.Text))\n"
+                    "$script:clock = [DateTime]::new(2026, 11, 29, 0, 0, 59, [DateTimeKind]::Utc); $t0 = $script:clock.AddSeconds(-56)\n"
+                    "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $gateEnd = $hardCutoff\n"
+                    f"$inboxEnd = {inbox_end}; $runningEnd = {running_end}; $inboxVal = {inbox_val}; $runningVal = {running_val}\n"
+                    f"$Venue = 'bachelor'; $agentShare = '\\\\fake\\share'; $ReadAttempts = {attempts}; $ReadBackoffSec = 2; $GatePollSec = 1; $setAsideRecordPattern = 'x'; $script:GateWaited = $false\n"
+                    "$script:ev = [System.Collections.Generic.List[string]]::new()\n"
+                    "function Get-WaitNowUtc { $script:clock }\n"
+                    "function Get-GateCount { param($Dir, $Filter, $MustExist, $ExcludePattern) $inbox = $Dir -like '*\\inbox'; $script:ev.Add('READ ' + $(if ($inbox) { 'inbox' } else { 'running' }) + ' ' + $script:clock.ToString('HH:mm:ss'))\n"
+                    "    $end = $(if ($inbox) { $inboxEnd } else { $runningEnd }); if ($null -ne $end) { $script:clock = $end }; if ($inbox) { $inboxVal } else { $runningVal } }\n"
+                    "function Write-Gate([string]$Line) { $script:ev.Add('LOG ' + $Line.Split(' ')[0]) }\n"
+                    "function Write-GateRefusal([string]$Line) { $script:ev.Add('REFUSE ' + $Line) }\n"
+                    "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:ev.Add('SLEEP ' + $Seconds + ' at ' + $script:clock.ToString('HH:mm:ss')); $script:clock = $script:clock.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }\n"
+                    "Wait-QueueGate 'quiet-probe'\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $script:GateState; ev = @($script:ev) })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                ev = got["ev"]
+                self.assertEqual(got["state"], want, ev)
+                late = [e for e in ev if e.startswith("READ ") and e.split(" ")[2] >= "00:01:00"]
+                self.assertEqual(late, [], f"a share read started at or after the hard cutoff: {ev}")
+                self.assertFalse([e for e in ev if e.startswith("SLEEP")], ev)
+                if want == "CUTOFF":
+                    self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=gate-read" in e for e in ev), ev)
+                    self.assertFalse([e for e in ev if e.startswith("REFUSE GATE_UNREADABLE")], ev)
+        # the cutoff already past at entry: no read at all
+        script = (
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+            ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-GateCounts' }, $true).Extent.Text))\n"
+            "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $script:reads = 0; $ReadAttempts = 3; $ReadBackoffSec = 2\n"
+            "function Get-WaitNowUtc { $hardCutoff.AddSeconds(1) }\n"
+            "function Get-GateCount { $script:reads++; 0 }\n"
+            "Read-GateCounts 'quiet-probe'\n"
+            "\"reads=$($script:reads) cutoff=$($script:GateReadCutoff)\"\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "reads=0 cutoff=True", out.stdout)
+
+    # ---------------------------------------------------------------- LEGS-2 r1 (adversary-23f9e1d1.json A1, A2)
+    # DEFECT_CLASS: a cutoff check placed before (not between) the steps that consume the room. ONE rule at every step boundary: parse the cutoff first, and ask it immediately
+    # before EACH new share read / write / runspace launch. A step already in flight finishes; the refusal after it is exit 3.
+    # LEGS-2 r2 (sol r1 B1): Invoke-UmRunByHardCutoff computes um-run's waits fresh at the launch (Get-UmRunProbeWaits); a unit row about the cutoff ask alone stubs that with room
+    UMRUN_WAITS_STUB = ("function Get-UmRunProbeWaits($l, $a) { [ordered]@{ TimeoutSec = 1; MaxQueueWaitSec = 1; MaxClaimedWaitSec = 0; MaxAdmissionWaitSec = 0 } }\n"
+                        "$MaxAdmissionWaitSec = 0\n")
+
+    @staticmethod
+    def lift(*names: str) -> str:
+        """PowerShell that dot-sources the named functions of the subject (taken from its AST). A name the subject does not define is skipped, so a RED run fails on behaviour."""
+        out = "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+        for n in names:
+            out += ("$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq '" + n + "' }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) }\n")
+        return out
+
+    def test_r12_adv_23f9e1d1_a1_no_share_read_starts_between_a_test_path_and_the_get_child_item_after_the_hard_cutoff(self) -> None:
+        # adversary-23f9e1d1.json A1: Read-GateCounts asked the cutoff before the inbox Get-GateCount, but inside it Test-Path (line 308) returned at 00:01:05Z, past a 00:01:00Z cutoff, and
+        # Get-ChildItem (313) then STARTED a share read after it (the same for running\'s second Test-Path, 309). The subject's own Get-GateCount, Read-GateCounts and Wait-QueueGate
+        # run with Test-Path / Get-ChildItem faked (a fake clock that Test-Path advances): no Test-Path or Get-ChildItem call starts at or after the cutoff, the state is CUTOFF (exit 3).
+        past = "[DateTime]::new(2026, 11, 29, 0, 1, 5, [DateTimeKind]::Utc)"
+        cases = (
+            # name, ReadAttempts, {Test-Path call number: clock after it}, {call number: value}, want
+            ("a1-inbox-test-path-ends-past-attempts-3", 3, {1: past}, {}, "CUTOFF"),
+            ("a1-inbox-test-path-ends-past-attempts-1", 1, {1: past}, {}, "CUTOFF"),
+            ("running-test-path-ends-past-true", 1, {2: past}, {}, "CUTOFF"),
+            ("running-test-path-ends-past-false-no-share-probe", 1, {2: past}, {2: "$false"}, "CUTOFF"),
+            ("control-both-before-cutoff", 1, {}, {}, "CLEAR"),
+        )
+        for name, attempts, advance, value, want in cases:
+            with self.subTest(case=name):
+                adv = "@{ " + "; ".join(f"{k} = {v}" for k, v in advance.items()) + " }" if advance else "@{}"
+                val = "@{ " + "; ".join(f"{k} = {v}" for k, v in value.items()) + " }" if value else "@{}"
+                script = (
+                    self.lift("Test-HardCutoffPassed", "Get-GateCount", "Read-GateCounts", "Wait-QueueGate")
+                    + "$script:clock = [DateTime]::new(2026, 11, 29, 0, 0, 59, [DateTimeKind]::Utc); $t0 = $script:clock.AddSeconds(-56)\n"
+                    "$hardCutoff = [DateTime]::new(2026, 11, 29, 0, 1, 0, [DateTimeKind]::Utc); $deadline = $hardCutoff; $gateEnd = $hardCutoff\n"
+                    f"$tpAdvance = {adv}; $tpValue = {val}; $script:tp = 0\n"
+                    f"$Venue = 'bachelor'; $agentShare = '\\\\fake\\share'; $ReadAttempts = {attempts}; $ReadBackoffSec = 2; $GatePollSec = 1; $setAsideRecordPattern = 'x'; $script:GateWaited = $false\n"
+                    "$script:ev = [System.Collections.Generic.List[string]]::new()\n"
+                    "function Get-WaitNowUtc { $script:clock }\n"
+                    "function Test-Path { param($LiteralPath, $PathType) $script:tp++; $n = $script:tp; $script:ev.Add('TESTPATH ' + $LiteralPath.Split('\\')[-1] + ' ' + $script:clock.ToString('HH:mm:ss'))\n"
+                    "    if ($tpAdvance.ContainsKey($n)) { $script:clock = $tpAdvance[$n] }; if ($tpValue.ContainsKey($n)) { $tpValue[$n] } else { $true } }\n"
+                    "function Get-ChildItem { param($LiteralPath, $Filter, $ErrorAction) $script:ev.Add('GCI ' + $LiteralPath.Split('\\')[-1] + ' ' + $script:clock.ToString('HH:mm:ss')) }\n"
+                    "function Write-Gate([string]$Line) { $script:ev.Add('LOG ' + $Line.Split(' ')[0]) }\n"
+                    "function Write-GateRefusal([string]$Line) { $script:ev.Add('REFUSE ' + $Line) }\n"
+                    "function Start-Sleep { param([int]$Seconds, [int]$Milliseconds) $script:ev.Add('SLEEP ' + $Seconds + ' at ' + $script:clock.ToString('HH:mm:ss')); $script:clock = $script:clock.AddSeconds($Seconds).AddMilliseconds($Milliseconds) }\n"
+                    "Wait-QueueGate 'quiet-probe'\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ state = $script:GateState; ev = @($script:ev) })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                ev = got["ev"]
+                late = [e for e in ev if e.split(" ")[0] in ("TESTPATH", "GCI") and e.split(" ")[2] >= "00:01:00"]
+                self.assertEqual(late, [], f"a share operation started at or after the hard cutoff: {ev}")
+                self.assertEqual(got["state"], want, ev)
+                self.assertFalse([e for e in ev if e.startswith("SLEEP")], ev)
+                if want == "CUTOFF":
+                    self.assertTrue(any(e.startswith("REFUSE GATE_CUTOFF quiet-probe bachelor waitedSec=") and "phase=gate-read" in e for e in ev), ev)
+                    self.assertFalse([e for e in ev if e.startswith("REFUSE GATE_UNREADABLE")], ev)
+                else:
+                    self.assertEqual(sum(1 for e in ev if e.startswith("GCI")), 2, f"the control must still read both directories: {ev}")
+
+    def test_r12_adv_23f9e1d1_a2_nothing_is_created_before_the_hard_cutoff_is_parsed_and_asked(self) -> None:
+        # adversary-23f9e1d1.json A2: `New-Item -ItemType Directory -Force -Path $WorkDir` ran at line 263, before the cutoff was parsed (359) or asked. The real script, -WorkDir absent:
+        # an expired -HardCutoffUtc / -HardCutoffTs is GATE_CUTOFF exit 3 and the directory is NOT created; an unparseable -HardCutoffUtc / -WaitUntilUtc is USAGE exit 2 and it is not
+        # created either (the cutoff is parsed first). The control (no cutoff, an unreadable share) still creates it and ends exit 4.
+        share = self.case / "empty-share-23f9e1d1-a2"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        cases = (
+            ("expired-utc", ["-HardCutoffUtc", "2000-01-01T00:00:00Z"], 3, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", False),
+            ("expired-counter", ["-HardCutoffTs", "1"], 3, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=startup", False),
+            ("unparseable-hard-cutoff", ["-HardCutoffUtc", "not-an-instant"], 2, r"(?m)^USAGE -HardCutoffUtc 'not-an-instant' is not an ISO 8601 instant", False),
+            ("unparseable-wait-until", ["-WaitUntilUtc", "not-an-instant"], 2, r"(?m)^USAGE -WaitUntilUtc 'not-an-instant' is not an ISO 8601 instant", False),
+            ("control-no-cutoff", [], 4, r"(?m)^GATE_UNREADABLE quiet-probe bachelor ", True),
+        )
+        for name, extra, want_rc, want_text, want_dir in cases:
+            with self.subTest(case=name):
+                work = self.case / f"absent-work-23f9e1d1-{name}"
+                self.assertFalse(work.exists())
+                use_share = share if not want_dir else self.case / "no-such-share-23f9e1d1"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(QUIET), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(use_share),
+                        "-AllowShareOverride", "-MaxWaitSec", "30", "-MaxGateSec", "30", "-GatePollSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                text, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, text)
+                self.assertEqual(p.returncode, want_rc, text)
+                self.assertRegex(text, want_text, text)
+                self.assertEqual(work.exists(), want_dir, f"the work dir {'was not' if want_dir else 'was'} created: {text}")
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r12_adv_23f9e1d1_a2_sibling_the_gate_log_runspace_and_the_um_run_runspace_are_not_launched_past_the_hard_cutoff(self) -> None:
+        # A2's siblings (:285, :447): a runspace launched when the cutoff has already passed (the clock read past it after a completed call, or while the runspace was prepared) started
+        # a gate-log append / the um-run call anyway. The subject's own Add-GateLogLineByHardCutoff and Invoke-UmRunByHardCutoff, with the clock past the cutoff at the ask: the append
+        # file is not created, the um-run worker does not run (result .notStarted), and the control (the clock well before the cutoff) still does both.
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        appender = [l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")]
+        self.assertEqual(len(appender), 1)
+        for name, offset, want in (("past-cutoff", "-5", False), ("control-before-cutoff", "60", True)):
+            with self.subTest(case=name):
+                log = self.case / f"gate-23f9e1d1-{name}.log"
+                marker = self.case / f"umrun-23f9e1d1-{name}.marker"
+                script = (
+                    self.lift("Test-HardCutoffPassed", "Add-GateLogLineByHardCutoff", "Invoke-UmRunByHardCutoff")
+                    + appender[0] + "\n"
+                    + self.UMRUN_WAITS_STUB +
+                    "$script:GateLogPs = $null; $script:GateLogGivenUp = $false\n"
+                    f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
+                    f"$GateLog = '{log}'; $markerPath = '{marker}'\n"
+                    "$script:UmRunWorker = { param($m) [IO.File]::WriteAllText($m, 'ran'); 'ok' }\n"
+                    "Add-GateLogLineByHardCutoff 'a gate line'\n"
+                    "$r = Invoke-UmRunByHardCutoff @($markerPath)\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ logExists = (Test-Path -LiteralPath $GateLog); markerExists = (Test-Path -LiteralPath $markerPath); timedOut = [bool]$r.timedOut; notStarted = [bool]$r.PSObject.Properties['notStarted'] -and [bool]$r.notStarted })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertEqual(got["logExists"], want, f"gate-log append {'did not run' if want else 'ran past the cutoff'}: {got}")
+                self.assertEqual(got["markerExists"], want, f"um-run worker {'did not run' if want else 'ran past the cutoff'}: {got}")
+                self.assertEqual(got["notStarted"], not want, got)
+                self.assertFalse(got["timedOut"], got)
+        # the main loop reads that result as a refusal that submitted nothing: exit 3 (or the earlier reading's verdict refusal), never a probe answer
+        self.assertIn("if ($umRes.notStarted) {", src)
+        self.assertRegex(src, r"if \(\$umRes\.notStarted\) \{ Write-UmRunWaitsCutoff \"\(written, not submitted\)[^\n]*if \(\$null -ne \$last\) \{ break \}; exit 3 \}")
+
+    def test_r12_adv_23f9e1d1_a2_sibling_a_probe_answer_read_after_the_cutoff_is_not_written_as_raw_evidence(self) -> None:
+        # A2's sibling (:1818): um-run answered before the cutoff, the parent resumed after it (a seam holds it there), and the raw-evidence write STARTED anyway. The real script beside a
+        # fake um-run, the seam holding the parent from the um-run return until 2 s past the cutoff: no raw file is written, the refusal is exit 3 and nothing is published.
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        marker = "            # RAW RETENTION:"
+        self.assertEqual(text.count(marker), 1, "the raw-evidence write has one marker comment")
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=14)).replace(microsecond=0)
+        until = cutoff + timedelta(seconds=2)
+        seam = ("            $wvqUntil = [DateTimeOffset]::Parse('" + until.isoformat() + "', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime\n"
+                "            $wvqMs = ($wvqUntil - [DateTime]::UtcNow).TotalMilliseconds; if ($wvqMs -gt 0) { Start-Sleep -Milliseconds ([int]$wvqMs) }\n")
+        root = self.case / "fake-tree-23f9e1d1-raw"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(marker, seam + marker)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": [{"samples": [1, 1, 1]}]}), encoding="utf-8")
+        share = self.case / "empty-share-23f9e1d1-raw"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        work = self.case / "quiet-work-23f9e1d1-raw"
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share), "-AllowShareOverride",
+                "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0",
+                "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, hung = self.run_reaped(p, 120)
+        self.assertFalse(hung, out)
+        starts = self.umrun_call_starts(root)
+        self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted (before the cutoff): {out}")
+        self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"um-run was called too close to the cutoff (host too slow for this case): {starts} {out}")
+        self.assertEqual(p.returncode, 3, out)
+        self.assertEqual(sorted(f.name for f in work.glob("*.json")), [], f"the probe's raw evidence was written after the hard cutoff: {out}")
+        self.assertRegex(out, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=after-probe", out)
+        self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
+
+    def _seamed_quiet_tree(self, name: str, old: str, new: str) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(old), 1, f"the seam anchor is one statement: {old!r}")
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(old, new)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": [{"samples": [1, 1, 1]}]}), encoding="utf-8")
+        return quiet, root
+
+    @staticmethod
+    def _hold_until(until: datetime) -> str:
+        return ("$wvqU = [DateTimeOffset]::Parse('" + until.isoformat() + "', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime; "
+                "$wvqMs = ($wvqU - [DateTime]::UtcNow).TotalMilliseconds; if ($wvqMs -gt 0) { Start-Sleep -Milliseconds ([int]$wvqMs) }")
+
+    def test_r12_adv_915c99c5_a1_a_caller_suspended_during_the_write_preparation_starts_no_write_past_the_hard_cutoff(self) -> None:
+        # adversary-915c99c5.json A1: the cutoff was asked BEFORE the statements that prepare each write (the job file's Join-Path, the raw file's Join-Path), so a caller suspended during
+        # that preparation until past the cutoff started WriteAllText after it. The seam holds the caller right after the preparation, until 2 s past a cutoff 14 s out: the job file
+        # (case job) / the raw evidence (case raw) is NOT written, the refusal is exit 3 and nothing is published (the job case submits nothing).
+        cases = (
+            ("job", '    $jobFile = Join-Path $WorkDir "$jobId.job.ps1"\n', r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-job-write", 0),
+            ("raw", '$rawPath = Join-Path $WorkDir "$jobId.json"; ', r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=after-probe", 1),
+        )
+        for name, anchor, want_line, want_calls in cases:
+            with self.subTest(case=name):
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=14)).replace(microsecond=0)
+                hold = self._hold_until(cutoff + timedelta(seconds=2))
+                quiet, root = self._seamed_quiet_tree(f"915c99c5-a1-{name}", anchor, anchor + ("    " if name == "job" else "") + hold + ("\n" if name == "job" else "; "))
+                share = self.case / f"empty-share-915c99c5-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-915c99c5-{name}"
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-AgentShare", str(share), "-AllowShareOverride",
+                        "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0",
+                        "-HardCutoffUtc", utc_iso(cutoff)]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                out, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, out)
+                self.assertEqual(p.returncode, 3, out)
+                self.assertEqual(len(self.umrun_call_starts(root)), want_calls, out)
+                self.assertEqual(sorted(f.name for f in work.glob("*.job.ps1" if name == "job" else "*.json")), [], f"a file was written after the hard cutoff: {out}")
+                self.assertRegex(out, want_line, out)
+                self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
+
+    def test_r12_adv_915c99c5_a2_a_successful_ordinary_probe_is_read_under_strict_mode_with_or_without_a_hard_cutoff(self) -> None:
+        # adversary-915c99c5.json A2: the ordinary (no hard cutoff) um-run result object had no .notStarted, and `$umRes.notStarted` throws under Set-StrictMode -Version 2 (which a caller's
+        # scope hands to this script): the valid response was lost (probe-failed: note=...'notStarted' cannot be found). Every result object of the call carries .notStarted. The
+        # script as a whole is not strict-mode clean (its v1 fake probe has no .cores), and that is not this finding: the rows assert that the um-run hand-off itself reads cleanly.
+        import re
+        # (1) the subject's own Invoke-UmRunByHardCutoff under strict mode: all three result shapes (completed, not started, timed out) carry every property the main loop reads
+        for name, offset, worker, want in (("completed", "60", "{ 'ok' }", (False, False)), ("not-started", "-5", "{ 'ok' }", (True, False)), ("timed-out", "1", "{ Start-Sleep -Seconds 6; 'late' }", (False, True))):
+            with self.subTest(case=f"unit-{name}"):
+                script = (
+                    "Set-StrictMode -Version 2\n" + self.lift("Test-HardCutoffPassed", "Invoke-UmRunByHardCutoff") + self.UMRUN_WAITS_STUB
+                    + f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
+                    f"$script:UmRunWorker = {worker}\n"
+                    "$r = Invoke-UmRunByHardCutoff @()\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ notStarted = $r.notStarted; timedOut = $r.timedOut; outCount = @($r.out).Count })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertEqual((got["notStarted"], got["timedOut"]), want, got)
+        # (2) the whole script under strict mode, a strict-safe fake um-run: the probe's PROBE line never carries a note about .notStarted, with or without a hard cutoff
+        for name, extra in (("no-cutoff", []), ("hard-cutoff-ahead", ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=300))])):
+            with self.subTest(case=name):
+                quiet, root = self.fake_umrun_tree(f"915c99c5-a2-{name}", [{"samples": [1, 1, 1]}])
+                (root / "um-run.ps1").write_text(self.FAKE_UMRUN.replace("if ($step.stallUntilUtc)", "if ($step.PSObject.Properties['stallUntilUtc'])"), encoding="utf-8")
+                share = self.case / f"empty-share-915c99c5-a2-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-915c99c5-a2-{name}"
+                args = ["-Venue", "bachelor", "-WorkDir", f"'{work}'", "-AgentShare", f"'{share}'", "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1",
+                        "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *[f"'{e}'" if e.startswith("20") else e for e in extra]]
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"Set-StrictMode -Version 2; & '{quiet}' " + " ".join(args)],
+                                   capture_output=True, text=True, timeout=120)
+                text = r.stdout + r.stderr
+                self.assertEqual(len(self.umrun_call_starts(root)), 1, text)
+                self.assertNotIn("notStarted", text, f"the um-run result was read with a property it does not carry: {text}")
+                self.assertNotRegex(text, r"probe-failed|no VENUE_QUIET line", text)
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = src[src.index("function Invoke-UmRunByHardCutoff"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        self.assertEqual(len(re.findall(r"\[pscustomobject\]@\{ timedOut = ", fn)), 3, fn)
+        self.assertEqual(len(re.findall(r"\[pscustomobject\]@\{ timedOut = \$(?:true|false); notStarted = ", fn)), 3, "a result object of Invoke-UmRunByHardCutoff has no .notStarted")
+        self.assertIn("[pscustomobject]@{ timedOut = $false; notStarted = $false; out = @(& $script:UmRunWorker @umArgs) }", src)
+
+    def test_r12_adv_23f9e1d1_class_every_new_step_asks_the_cutoff_first_in_source_order(self) -> None:
+        # the class pinned in source order (the behaviour rows above fail first; this keeps a later edit from moving a step back in front of its ask)
+        import re
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        def body(name: str) -> str:
+            i = src.index(f"function {name}")
+            return src[i:src.index("\n}\n", i) + 3]
+
+        self.assertRegex(src, r"(?m)^function Test-HardCutoffPassed \{ \$null -ne \$hardCutoff -and \(Get-WaitNowUtc\) -ge \$hardCutoff \}$")
+        # (a) the cutoff is parsed before the work dir exists, and asked immediately before it is created
+        mk = src.index("New-Item -ItemType Directory -Force -Path $WorkDir")
+        self.assertEqual(src.count("New-Item -ItemType Directory -Force -Path $WorkDir"), 1)
+        self.assertGreater(mk, src.index("$hardCutoff = $hco.UtcDateTime"), "the work dir is created before the hard cutoff is parsed")
+        self.assertGreater(mk, src.index("$hardCutoff = $hts"), "the work dir is created before the counter cutoff is read")
+        self.assertRegex(src[:mk].rstrip().splitlines()[-1], r"^if \(Test-HardCutoffPassed\) \{ Write-GateRefusal \".*phase=startup.*\"; exit 3 \}$", "the creation is not directly behind the cutoff ask")
+        # (b) Get-GateCount asks before each of its share operations
+        gc = body("Get-GateCount")
+        ops = [m.start() for m in re.finditer(r"(Test-Path|Get-ChildItem) -LiteralPath", gc)]
+        asks = [m.start() for m in re.finditer(r"Test-HardCutoffPassed", gc)]
+        self.assertEqual(len(ops), 4, gc)
+        for o in ops:
+            self.assertTrue(any(0 < o - a < 300 for a in asks), f"a share operation in Get-GateCount has no cutoff ask just before it: {gc[o - 80:o + 40]!r}")
+        # (c) each runspace is asked after its preparation and immediately before BeginInvoke
+        for fn in ("Add-GateLogLineByHardCutoff", "Invoke-UmRunByHardCutoff"):
+            b = body(fn)
+            self.assertEqual(b.count("BeginInvoke()"), 1, b)
+            at = b.index("BeginInvoke()")
+            # LEGS-2 r2 (sol r1 B1): the um-run launch asks the cutoff and computes its waits fresh in one statement, then hands them over (in memory) and launches
+            near = 160 if fn == "Add-GateLogLineByHardCutoff" else 480
+            self.assertTrue(0 < at - b.rindex("Test-HardCutoffPassed", 0, at) < near, f"{fn}: the cutoff is not asked immediately before the launch")
+            if fn == "Invoke-UmRunByHardCutoff":
+                self.assertLess(b.rindex("Test-HardCutoffPassed", 0, at), b.rindex("Get-UmRunProbeWaits", 0, at), "the waits are not computed after the cutoff ask")
+                self.assertGreater(b.rindex("Get-UmRunProbeWaits", 0, at), b.index("AddArgument"), "the launch waits are computed before the runspace preparation")
+            self.assertGreater(b.index("Test-HardCutoffPassed"), b.index("AddScript"), f"{fn}: the ask is before the runspace preparation")
+        # (d) the raw-evidence write and the job-file write are asked AFTER their path preparation (adversary-915c99c5.json A1), immediately before the write
+        raw = src.index('$rawPath = Join-Path $WorkDir')
+        raw_line = src[raw:src.index("\n", raw)]
+        self.assertRegex(raw_line, r'^\$rawPath = Join-Path \$WorkDir "\$jobId\.json"; if \(Test-HardCutoffPassed\) \{ throw [^}]*\}; \[IO\.File\]::WriteAllText\(\$rawPath,')
+        job = src.index('    $jobFile = Join-Path $WorkDir "$jobId.job.ps1"\n')
+        after = src[job:src.index("[IO.File]::WriteAllText($jobFile, $probeText", job)]
+        self.assertIn("if (Test-HardCutoffPassed) {", after)
+        self.assertIn("phase=before-job-write", after)
+
+    def test_r11_sol_s2_a_job_file_write_that_blocks_past_the_hard_cutoff_ends_exit_3_and_submits_nothing(self) -> None:
+        # sol S2 on b73beafc, NARROWED by the hub: the hard-cutoff contract is "no new step starts after the cutoff; a synchronous share I/O step already in flight finishes, and the
+        # refusal follows it with exit 3". The seam blocks the job-file write (a UNC -WorkDir) from before the cutoff until 5 s past it: the caller waits for the write (it is not
+        # claimed bounded), then refuses GATE_CUTOFF phase=before-submit, exit 3, with um-run never called and no reading published. A pin: b73beafc already held exit 3 here.
+        write = "    [IO.File]::WriteAllText($jobFile, $probeText, [Text.UTF8Encoding]::new($false))\n"
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(write), 1, "the job-file write is one statement")
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=12)).replace(microsecond=0)
+        until = cutoff + timedelta(seconds=5)
+        seam = ("    $wvqWriteUntil = [DateTimeOffset]::Parse('" + until.isoformat() + "', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime\n"
+                "    $wvqMs = ($wvqWriteUntil - [DateTime]::UtcNow).TotalMilliseconds; if ($wvqMs -gt 0) { Start-Sleep -Milliseconds ([int]$wvqMs) }\n")
+        root = self.case / "fake-tree-r11-s2"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(write, seam + write)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": [{"samples": [1, 1, 1]}]}), encoding="utf-8")
+        share = self.case / "empty-share-r11-s2"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r11-s2"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, hung = self.run_reaped(p, 120)
+        ended = datetime.now(timezone.utc)
+        self.assertFalse(hung, out)
+        self.assertEqual(p.returncode, 3, out)
+        self.assertRegex(out, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-submit job=venue-quiet-probe-\S+ \(written, not submitted\)", out)
+        self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted after a job-file write that ended past the hard cutoff: {out}")
+        self.assertEqual(sorted(q.name for q in (share / "inbox").iterdir()), [], out)
+        self.assertNotRegex(out, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", out)
+        self.assertGreaterEqual(ended, until, "the seam's write must have run to its end (past the cutoff) for this to be S2's case")
+        self.assertLess(ended, until + timedelta(seconds=8), f"the refusal did not follow the in-flight write promptly: ended {ended.isoformat()} write ended {until.isoformat()}")
+
+    def test_adversary_84291577_a1_an_um_run_that_stalls_past_the_hard_cutoff_does_not_hold_the_caller(self) -> None:
+        # adversary-84291577.json A1: the cut waits bound um-run's own polling, not a stall inside it (a 30 s share-root read) nor its wall-clock deadlines, so the synchronous call held
+        # the caller past the cutoff. The fake um-run here is called before the cutoff (its own call log says so) and then stalls until 30 s past it. The caller must return within a few
+        # seconds of the cutoff with GATE_CUTOFF phase=um-run-waits, exit 3, and no verdict; the control (cutoff well after the same stall) still publishes QUIET.
+        for name, cutoff_sec, stall_after_cutoff, want_exit in (("stall-past-cutoff", 14, 30, 3), ("control-cutoff-ahead", 60, -50, 0)):
+            with self.subTest(case=name):
+                share = self.case / f"empty-share-84291577-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                quiet, root = self.fake_umrun_tree(f"84291577-{name}", [{"samples": [1, 1, 1], "stallUntilUtc": (cutoff + timedelta(seconds=stall_after_cutoff)).isoformat()}])
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / f"quiet-work-84291577-{name}"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                        "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                text, hung = self.run_reaped(p, 120)
+                ended = datetime.now(timezone.utc)
+                self.assertFalse(hung, text)
+                starts = self.umrun_call_starts(root)
+                self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted: {text}")
+                self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"um-run was called too close to the cutoff (host too slow for this case): {starts} {text}")
+                self.assertEqual(p.returncode, want_exit, text)
+                if want_exit == 0:
+                    self.assertRegex(text, r"(?m)^QUIET mean=1\.0% ", text)
+                    self.assertNotIn("GATE_CUTOFF", text)
+                    continue
+                self.assertLess(ended, cutoff + timedelta(seconds=8), f"the caller was held past the hard cutoff by a stalled um-run: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+                self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(submitted, not answered by the cutoff\)", text)
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_adversary_bab29ded_a1_the_um_run_cutoff_report_is_not_held_by_a_stalled_gate_log_append(self) -> None:
+        # adversary-bab29ded.json A1: at the cutoff Invoke-UmRunByHardCutoff returned, but its GATE_CUTOFF report went through Write-Gate, whose -GateLog append can stall (a UNC log) or
+        # throw, holding the caller past the cutoff or losing exit 3. The seam stalls Write-Gate's append for any GATE_CUTOFF line until 30 s past the cutoff, and um-run stalls past
+        # it too: the caller still returns within 8 s of the cutoff, exit 3, the report on stdout.
+        share = self.case / "empty-share-bab29ded-a1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=14)).replace(microsecond=0)
+        quiet, root = self.stalled_log_tree("bab29ded-a1", [{"samples": [1, 1, 1], "stallUntilUtc": (cutoff + timedelta(seconds=30)).isoformat()}])
+        work = self.case / "quiet-work-bab29ded-a1"
+        work.mkdir()
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env={**os.environ, "WVQ_STALL_PATTERN": r"^GATE_CUTOFF ", "WVQ_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()})
+        text, hung = self.run_reaped(p, 120)
+        ended = datetime.now(timezone.utc)
+        self.assertFalse(hung, text)
+        starts = self.umrun_call_starts(root)
+        self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted: {text}")
+        self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"um-run was called too close to the cutoff (host too slow for this case): {starts} {text}")
+        self.assertLess(ended, cutoff + timedelta(seconds=8), f"the cutoff report's log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+        self.assertEqual(p.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(submitted, not answered by the cutoff\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_adversary_30a7d87c_a1_the_jobs_not_after_is_a_real_wall_instant_checked_against_an_exact_oracle(self) -> None:
+        # adversary-30a7d87c.json A1: the job's notAfterUtc was $hardCutoff, an instant in the child's synthetic frame ($t0 plus the time since $t0Ts). A pause between the $t0Ts and $t0 reads
+        # (10 s there) put the counter cutoff 10 s after its real wall instant, so the agent ran a job 5 s past the cutoff. Get-HardCutoffNotAfterUtc converts the counter cutoff on the wall clock
+        # and counter read together, and returns the earlier of that and the caller's wall instant. Generated cases against an exact oracle (the earlier of the two candidates, clamped).
+        import random
+        from fractions import Fraction
+        quiet = QUIET.read_text(encoding="utf-8")
+        fn = quiet[quiet.index("function Get-HardCutoffNotAfterUtc"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        freq = 10_000_000
+        base = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+        rng = random.Random(30)
+        cases = [(None, 1_300_000_000, 0, 1_250_000_000)]   # the finding: counter cutoff 5 s ahead of the read, no wall instant -> 12:00:05Z, never the synthetic 12:00:15Z
+        for _ in range(24):
+            wall = rng.choice([None, rng.randint(-5, 400)])
+            counter = rng.choice([0, rng.randint(1_000_000_000 - 50 * freq, 1_000_000_000 + 600 * freq)])
+            if wall is None and counter == 0:
+                counter = 1_000_000_000 + rng.randint(-3, 300) * freq
+            cases.append((wall, counter, rng.randint(-30, 30), 1_000_000_000 + rng.randint(-20, 200) * freq))
+        lines = []
+        want = []
+        for wall, counter, now_off, now_ts in cases:
+            now = base + timedelta(seconds=now_off)
+            wall_ps = "$null" if wall is None else f"([DateTime]::Parse('{utc_iso(base + timedelta(seconds=wall))}').ToUniversalTime())"
+            lines.append(f"(Get-HardCutoffNotAfterUtc {wall_ps} {counter} ([DateTime]::Parse('{utc_iso(now)}').ToUniversalTime()) {now_ts} {freq}.0).ToString('o')")
+            cands = []
+            if wall is not None:
+                cands.append(Fraction(wall))
+            if counter > 0:
+                cands.append(Fraction(now_off) + max(Fraction(-1), min(Fraction(31536000), Fraction(counter - now_ts, freq))))
+            want.append(min(cands))
+        script = fn + "\n" + "\n".join(lines)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = [l for l in r.stdout.splitlines() if l.strip()]
+        self.assertEqual(len(got), len(cases), r.stdout + r.stderr)
+        for (wall, counter, now_off, now_ts), g, w in zip(cases, got, want):
+            g_off = Fraction((datetime.fromisoformat(g.replace("Z", "+00:00").split(".")[0] + "+00:00") - base).total_seconds()) + Fraction(int((g.split(".")[1].rstrip("Z") + "0000000")[:7]), 10_000_000)
+            self.assertLess(abs(g_off - w), Fraction(1, 1000), f"wall={wall} counter={counter} nowOff={now_off} nowTs={now_ts}: got {g}, oracle offset {float(w)} s")
+
     def test_r11_adv_d38e2ab8_a1_every_probe_submission_is_behind_the_cutoff_check(self) -> None:
         # the class (A1's siblings :1602, :1605, :1608): the cutoff is asked right after the gate's CLEAR (before the job file is written) and again as the last statement before
         # um-run is called, so a stalled job-file write (a UNC -WorkDir) cannot carry a submission past it; a busy probe already measured ends on its own reading (break), none
@@ -807,11 +1672,29 @@ exit $LASTEXITCODE
             self.assertLess(gate.index("$script:GateWaited = $true"), gate.index(sleep))
         loop = src[src.index("    Wait-QueueGate 'quiet-probe'"):]
         write_at = loop.index("[IO.File]::WriteAllText($jobFile")
-        call_at = loop.index("& $umRun -ScriptPath $jobFile")
         checks = [m.start() for m in re.finditer(re.escape("if (Test-WaitCutoffRefusesProbe) {"), loop)]
         self.assertTrue(any(c < write_at for c in checks), "no cutoff check between the gate's CLEAR and the job-file write")
-        self.assertTrue(any(write_at < c < call_at for c in checks), "no cutoff check between the job-file write and the um-run submission")
-        self.assertEqual(loop.count("& $umRun "), 1, "a second submission site needs its own cutoff check")
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (hosted CI 46273499162; r9 pass 3, adversary-bab29ded.json A2, moved the call): um-run is called ONLY inside the top-level
+        # $script:UmRunWorker literal, and the loop submits a probe at exactly two sites, the in-process worker call (no hard cutoff) and Invoke-UmRunByHardCutoff (with one), which
+        # runs that literal's text on its own runspace. Each submission site sits after the job-file write AND after a cutoff check that follows it; a cutoff check moved after
+        # either site, or a third site, fails here.
+        self.assertEqual(src.count("& $umRun "), 1, "um-run has one call site: the worker literal")
+        worker = src[src.index("$script:UmRunWorker = {"):]
+        worker = worker[:worker.index("\n}\n") + 3]
+        self.assertIn("& $umRun -ScriptPath $jobFile ", worker, "the one um-run call is inside the worker literal")
+        self.assertEqual(src.count("& $script:UmRunWorker"), 1, "the worker runs in-process at one site")
+        self.assertEqual(src.count("$script:UmRunWorker.ToString()"), 1, "the worker's text goes to one runspace")
+        runner = src[src.index("function Invoke-UmRunByHardCutoff"):]
+        runner = runner[:runner.index("\n}\n") + 3]
+        self.assertIn("$script:UmRunWorker.ToString()", runner, "the runspace runs the worker literal")
+        self.assertEqual(len(re.findall(r"Invoke-UmRunByHardCutoff\s+\$", src)), 1, "the runspace call has one site")
+        sites = [loop.index("& $script:UmRunWorker @umArgs"), loop.index("Invoke-UmRunByHardCutoff $umArgs")]
+        for site in sites:
+            self.assertLess(write_at, site, "a probe is submitted before its job file is written")
+            self.assertTrue(any(write_at < c < site for c in checks), f"no cutoff check between the job-file write and the submission at loop offset {site}")
+        # and the hard cutoff's last ask (too little left for um-run's waits) sits between that check and both sites
+        waits_at = loop.index("if ($null -eq $umWaits) {")
+        self.assertTrue(any(write_at < c < waits_at for c in checks) and waits_at < min(sites), "the um-run waits refusal is not between the cutoff check and the submission")
 
     # ---------------------------------------------------------------- r12 (adversary-7fdbd64d.json A2): a um-run stall after the last cutoff check
     # The real Wait-VenueQuiet.ps1, copied with venues.json and its sibling modules, beside a FAKE um-run.ps1 (the script resolves '..\um-run.ps1' from its own folder). The
@@ -834,10 +1717,24 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
 [pscustomobject]@{ stdout = "VENUE_QUIET=$probe"; exitCode = 0 }
 """
 
-    def fake_umrun_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (key3 B1): Wait-VenueQuiet's $UmRunProbeRunSec is the MEASURED Bachelor probe runtime (102 s), and under it plus a queue second and
+    # the slack nothing is submitted. The fake um-run below answers at once, so a copy that runs it gets the fake's own runtime (5 s), or every short-cutoff case would refuse its probe.
+    FAKE_PROBE_RUN_SEC = 5
+
+    def fake_job_runtime(self, text: str) -> str:
+        import re
+        new, n = re.subn(r"(?m)^\$UmRunProbeRunSec = \d+$", f"$UmRunProbeRunSec = {self.FAKE_PROBE_RUN_SEC}", text.replace("\r\n", "\n"))
+        self.assertEqual(n, 1, "the probe runtime is one top-level assignment")
+        # LEGS-2 r2: and its claimed grace (kept uncut with a hard cutoff) is the fake's too: it answers at once, so it needs none
+        new, n = re.subn(r"(?m)^\$UmRunProbeGraceSec = \d+$", "$UmRunProbeGraceSec = 0", new)
+        self.assertLessEqual(n, 1, "the probe grace is at most one top-level assignment")
+        return new
+
+    def fake_umrun_tree(self, name: str, steps: list[dict], measured_runtime: bool = False) -> tuple[Path, Path]:
         root = self.case / f"fake-tree-{name}"
         dv = root / "dual-venue"
-        quiet = copy_with_siblings(QUIET, dv)
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        quiet = copy_with_siblings(QUIET, dv, text if measured_runtime else self.fake_job_runtime(text))
         (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
         (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
         (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
@@ -934,6 +1831,265 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertEqual(len(self.umrun_call_starts(root)), 1, text)
         self.assertNotIn("GATE_CUTOFF", text)
         self.assertRegex(text, r"(?m)^QUIET mean=1\.0% ", text)
+
+    # ---------------------------------------------------------------- r8 (adversary-0058c874.json A1): a log write that stalls AFTER the last cutoff ask
+    # The hard cutoff was asked before the job file, before um-run and when the probe's answer came back, but nothing asked it after the PROBE / raw / percore log writes, so a stalled
+    # -GateLog append (a UNC log) carried a verdict out past -HardCutoffUtc. The stall is injected into a COPY of the script (production never sets it): Write-Gate, after it has
+    # printed a line that matches $env:WVQ_STALL_PATTERN, sleeps until $env:WVQ_STALL_UNTIL, as a blocked Add-Content would.
+    STALL_ANCHOR = "function Write-Gate([string]$Line) {\n    Write-Output $Line\n"
+    STALL_TEXT = ("    if ($env:WVQ_STALL_PATTERN -and $Line -match $env:WVQ_STALL_PATTERN) {\n"
+                  "        $ms = ([DateTimeOffset]::Parse($env:WVQ_STALL_UNTIL, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime - [DateTime]::UtcNow).TotalMilliseconds\n"
+                  "        if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) }\n"
+                  "    }\n")
+
+    def stalled_log_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(self.STALL_ANCHOR), 1, "the stall seam anchors on Write-Gate's first statement")
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT)))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        return quiet, root
+
+    def test_r8_adv_0058c874_a1_no_verdict_is_published_after_a_log_write_that_stalled_past_the_hard_cutoff(self) -> None:
+        # A1's input: an empty queue, a valid probe answered BEFORE the cutoff (asserted from the fake's call log, else this is not A1's case), then the PROBE line's log write stalls past
+        # -HardCutoffUtc. Before the fix the next statements published QUIET (waitedSec past the cutoff) and exited 0. Now every verdict exit asks the hard cutoff last:
+        # GATE_CUTOFF phase=before-verdict, exit 3, and no QUIET / COOLDOWN_UNMET / VENUE_QUIET_UNKNOWN line. The sibling verdict exits (:1715 break, :1731 UNKNOWN, :1736 verdict)
+        # and the sibling writes (the raw line :1713) are each a case; the control keeps the cutoff ahead of the same stall and still publishes.
+        cases = (
+            ("quiet-probe-line", [1, 1, 1], r"^PROBE ", 14, r"(?m)^QUIET mean=", 3),
+            ("quiet-raw-line", [1, 1, 1], r"^  raw ", 14, r"(?m)^QUIET mean=", 3),
+            ("unknown-probe-line", [1, 1], r"^PROBE ", 14, r"(?m)^VENUE_QUIET_UNKNOWN ", 3),
+            ("busy-probe-line", [50, 50, 50], r"^PROBE ", 14, r"(?m)^COOLDOWN_UNMET mean=", 3),
+            ("control-cutoff-ahead", [1, 1, 1], r"^PROBE ", 90, None, 0),
+        )
+        for name, samples, pattern, cutoff_sec, banned, want_exit in cases:
+            with self.subTest(case=name):
+                share = self.case / f"empty-share-a1-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                stall_until = cutoff + timedelta(seconds=3) if banned else datetime.now(timezone.utc) + timedelta(seconds=6)
+                quiet, root = self.stalled_log_tree(f"a1-{name}", [{"samples": samples}])
+                work = self.case / f"quiet-work-a1-{name}"
+                work.mkdir()
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     env={**os.environ, "WVQ_STALL_PATTERN": pattern, "WVQ_STALL_UNTIL": stall_until.isoformat()})
+                text, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, text)
+                starts = self.umrun_call_starts(root)
+                self.assertEqual(len(starts), 1, f"exactly one probe must have been submitted: {text}")
+                self.assertLess(starts[0], cutoff - timedelta(seconds=2), f"the probe started too close to the cutoff (host too slow for this case): {starts} {text}")
+                self.assertRegex(text, r"(?m)^PROBE venue-quiet-probe-", "the probe's log line was never written")
+                if banned is None:
+                    self.assertEqual(p.returncode, 0, text)
+                    self.assertRegex(text, r"(?m)^QUIET mean=1\.0% ", text)
+                    self.assertNotIn("GATE_CUTOFF", text)
+                    continue
+                self.assertNotRegex(text, banned, f"a verdict was published after a log write that stalled past the hard cutoff: {text}")
+                self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-verdict", text)
+                self.assertEqual(p.returncode, want_exit, text)
+
+    def test_r8_adv_0058c874_a1_the_hard_cutoff_is_the_last_statement_before_each_verdict_is_printed(self) -> None:
+        # the class, pinned in order (the runtime cases above cannot reach the FOREIGN_FLOOR write): outside the probe loop, the hard cutoff is asked straight after the loop (before the
+        # UNKNOWN verdict) and again after the FOREIGN_FLOOR log write, as the statement directly before the QUIET / COOLDOWN_UNMET line.
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        tail = src[src.index("\n}\n# UNKNOWN is not a measured busy venue"):]
+        ask = "Stop-AtHardCutoffBeforeVerdict"
+        self.assertEqual(tail.count(ask), 2, tail)
+        self.assertLess(tail.index(ask), tail.index("VENUE_QUIET_UNKNOWN mean=UNKNOWN"))
+        self.assertLess(tail.index("FOREIGN_FLOOR owners="), tail.rindex(ask))
+        self.assertTrue(tail[tail.rindex(ask):].lstrip().startswith(ask + "\nWrite-Gate \"$verdict mean="), tail[tail.rindex(ask):][:200])
+        self.assertIn("function Stop-AtHardCutoffBeforeVerdict", src)
+
+    # ---------------------------------------------------------------- r10 (adversary-656e2caf.json A1): a refusal line's -GateLog append
+    # A hard-cutoff refusal with time still left (Wait-VenueQuiet.ps1 :1744, too little for um-run's waits) went through Write-Gate, whose synchronous Add-Content to -GateLog could
+    # throw (another process holding the log with FileShare.None: the uncaught error ended the script with exit 1, which the batch reads as VENUE_QUIET_UNKNOWN, code 6, instead of the
+    # typed exit 3) or stall (a network append: the caller held ~30 s past the cutoff). Siblings: the before-write / before-submit / after-probe / before-verdict GATE_CUTOFF lines and
+    # GATE_BUSY. Two seams on a COPY of the script (production never sets them), in Write-Gate: WVQ_LOCK_AFTER opens the log with FileShare.None right after a matching line has been
+    # appended (the finding's "after the initial GATE append, another process holds GateLog"), WVQ_LOCK_BEFORE right before a matching line's own append; the r8 stall seam
+    # (WVQ_STALL_PATTERN / WVQ_STALL_UNTIL) models the slow append.
+    LOCK_AFTER_ANCHOR = "    if ($GateLog) { $Line | Add-Content -LiteralPath $GateLog }\n"
+
+    @staticmethod
+    def lock_seam(env: str) -> str:
+        return (f"    if ($env:{env} -and $GateLog -and $Line -match $env:{env} -and -not (Test-Path variable:script:WvqLock)) {{ $script:WvqLock = [IO.File]::Open($GateLog, "
+                "[IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }\n")
+
+    def seamed_log_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(self.STALL_ANCHOR), 1, "the stall seam anchors on Write-Gate's first statement")
+        self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1, "the lock seam anchors on Write-Gate's append")
+        text = text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT + self.lock_seam("WVQ_LOCK_BEFORE"))
+        text = text.replace(self.LOCK_AFTER_ANCHOR, self.LOCK_AFTER_ANCHOR + self.lock_seam("WVQ_LOCK_AFTER"))
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        return quiet, root
+
+    def test_r10_adv_656e2caf_a1_a_refusal_keeps_exit_3_and_the_hard_cutoff_whatever_its_gate_log_does(self) -> None:
+        # One row per shape. um-run-waits: an empty queue and a hard cutoff 9 s out, so the gate clears at once and the last ask before um-run finds under 10 s left (nothing is
+        # submitted). gate-busy: a queue that stays busy, so the gate ends GATE_BUSY at its end (the hard cutoff, or -MaxGateSec with no cutoff at all). Each must exit 3 with its
+        # refusal line on stdout, submit nothing, and (with a hard cutoff) return within 6 s of it. Before r10 the held rows exited 1 and the stalled rows ended ~30 s past the cutoff.
+        um_line = r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)"
+        busy_line = r"(?m)^GATE_BUSY quiet-probe waitedSec=\d+"
+        # r11 pass 2 (adversary-6b6d0739.json A1): a busy gate polls up to the hard cutoff, and the share read after that poll no longer starts (no new step after the cutoff), so
+        # the busy row with a cutoff ends on the gate's own cutoff refusal; still exit 3, still on stdout whatever the log does. The stall seam matches that line now.
+        gate_read_line = r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read"
+        cases = (
+            # name, queue busy, hard cutoff seconds out (None: no cutoff, -MaxGateSec 3), seam env, the refusal line
+            ("um-run-waits-log-held", False, 9, {"WVQ_LOCK_AFTER": r"^GATE quiet-probe "}, um_line),
+            ("um-run-waits-append-stalls", False, 9, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, um_line),
+            ("gate-busy-append-stalls", True, 8, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, gate_read_line),
+            ("gate-busy-log-held-no-cutoff", True, None, {"WVQ_LOCK_BEFORE": r"^GATE_BUSY "}, busy_line),
+        )
+        for name, busy, cutoff_sec, env, want_line in cases:
+            with self.subTest(case=name):
+                share = self.case / f"share-656e2caf-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                if busy:
+                    (share / "inbox" / "someone-else.job.ps1").write_text("# queued by another lane\n", encoding="utf-8")
+                quiet, root = self.seamed_log_tree(f"656e2caf-{name}", [{"samples": [1, 1, 1]}])
+                work = self.case / f"quiet-work-656e2caf-{name}"
+                work.mkdir()
+                extra = ["-MaxGateSec", "240"]
+                cutoff = None
+                if cutoff_sec is not None:
+                    cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                    extra += ["-HardCutoffUtc", utc_iso(cutoff)]
+                else:
+                    extra = ["-MaxGateSec", "3"]
+                seam_env = dict(env)
+                if "WVQ_STALL_PATTERN" in seam_env:
+                    seam_env["WVQ_STALL_UNTIL"] = (cutoff + timedelta(seconds=30)).isoformat()
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *extra]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **seam_env})
+                text, hung = self.run_reaped(p, 120)
+                ended = datetime.now(timezone.utc)
+                self.assertFalse(hung, text)
+                self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted: {text}")
+                if not busy:
+                    self.assertRegex(text, r"(?m)^GATE quiet-probe bachelor queued=0 running=0 ", f"the gate never cleared (host too slow for this case): {text}")
+                    self.assertNotRegex(text, r"(?m)^GATE_CUTOFF .* phase=before-write", f"the cutoff passed before the gate cleared (host too slow for this case): {text}")
+                self.assertEqual(p.returncode, 3, f"the refusal's gate-log append changed the typed exit 3: {text}")
+                self.assertRegex(text, want_line, text)
+                if cutoff is not None:
+                    self.assertLess(ended, cutoff + timedelta(seconds=6), f"the refusal's gate-log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    # r10 pass 2 (adversary-fbf2a25e.json A1): not only the refusal lines: EVERY gate-log append (the gate's first GATE line, PROBE, raw, attr, ...) was synchronous, so one that
+    # blocked (a network log) held the caller past the hard cutoff before any refusal could run. The seam stalls THE APPEND ITSELF for a matching line: inside the appender when the
+    # script has one, else around Write-Gate's Add-Content (the 'before' shape).
+    APPEND_STALL = ("if ($env:WVQ_APPEND_STALL_PATTERN -and $text -match $env:WVQ_APPEND_STALL_PATTERN) { $ms = ([DateTimeOffset]::Parse($env:WVQ_STALL_UNTIL, "
+                    "[Globalization.CultureInfo]::InvariantCulture).UtcDateTime - [DateTime]::UtcNow).TotalMilliseconds; if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) } }; ")
+    APPENDER_ANCHOR = "$script:GateLogAppender = { param($path, $text) "
+
+    def append_stall_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
+        text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if self.APPENDER_ANCHOR in text:
+            self.assertEqual(text.count(self.APPENDER_ANCHOR), 1)
+            text = text.replace(self.APPENDER_ANCHOR, self.APPENDER_ANCHOR + self.APPEND_STALL)
+        else:
+            self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1)
+            text = text.replace(self.LOCK_AFTER_ANCHOR, "    if ($GateLog) { $text = $Line; " + self.APPEND_STALL + "$Line | Add-Content -LiteralPath $GateLog }\n")
+        root = self.case / f"fake-tree-{name}"
+        dv = root / "dual-venue"
+        quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text))
+        (dv / "venues.json").write_bytes((QUIET.parent / "venues.json").read_bytes())
+        (root / "um-run.ps1").write_text(self.FAKE_UMRUN, encoding="utf-8")
+        (root / "fake-umrun-control.json").write_text(json.dumps({"steps": steps}), encoding="utf-8")
+        return quiet, root
+
+    def test_r10_adv_fbf2a25e_a1_no_gate_log_append_holds_the_caller_past_the_hard_cutoff(self) -> None:
+        # first-gate-line: A1's own input (an empty queue, the gate's first GATE append blocks from the start until 30 s past a cutoff 3 s out). probe-line: a sibling (:1797), the
+        # probe answered at once well before a cutoff 20 s out, then its PROBE append blocks past it. Each must return within 6 s of the cutoff, exit 3, no verdict published.
+        cases = (("first-gate-line", 3, r"^GATE quiet-probe ", 0, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write"),
+                 ("probe-line", 20, r"^PROBE ", 1, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-verdict"))
+        for name, cutoff_sec, pattern, want_calls, want_line in cases:
+            with self.subTest(case=name):
+                share = self.case / f"share-fbf2a25e-{name}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                quiet, root = self.append_stall_tree(f"fbf2a25e-{name}", [{"samples": [1, 1, 1]}])
+                work = self.case / f"quiet-work-fbf2a25e-{name}"
+                work.mkdir()
+                cutoff = (datetime.now(timezone.utc) + timedelta(seconds=cutoff_sec)).replace(microsecond=0)
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+                env = {**os.environ, "WVQ_APPEND_STALL_PATTERN": pattern, "WVQ_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()}
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                text, hung = self.run_reaped(p, 120)
+                ended = datetime.now(timezone.utc)
+                self.assertFalse(hung, text)
+                self.assertEqual(len(self.umrun_call_starts(root)), want_calls, text)
+                self.assertLess(ended, cutoff + timedelta(seconds=6), f"a gate-log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+                self.assertEqual(p.returncode, 3, text)
+                self.assertRegex(text, want_line, text)
+                self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r10_adv_656e2caf_a1_sibling_an_unreadable_share_keeps_exit_4_whatever_its_gate_log_does(self) -> None:
+        # the typed exit-4 refusal (GATE_UNREADABLE then DECISION UNKNOWN): the log is taken with FileShare.None right before the GATE_UNREADABLE append, with no cutoff (the
+        # best-effort append: the line is printed, its append fails, and so does DECISION UNKNOWN's) and with a hard cutoff 30 s out (stdout only: no append is tried). At
+        # 656e2caf the held append (Write-Gate, :445) ended the script with exit 1. Both keep exit 4 and both lines on stdout.
+        for name, env, extra in (("held-at-unreadable-no-cutoff", {"WVQ_LOCK_BEFORE": r"^GATE_UNREADABLE "}, []),
+                                 ("held-at-unreadable-hard-cutoff", {"WVQ_LOCK_BEFORE": r"^GATE_UNREADABLE "},
+                                  ["-HardCutoffUtc", utc_iso((datetime.now(timezone.utc) + timedelta(seconds=30)).replace(microsecond=0))])):
+            with self.subTest(case=name):
+                quiet, root = self.seamed_log_tree(f"656e2caf-{name}", [{"samples": [1, 1, 1]}])
+                work = self.case / f"quiet-work-656e2caf-{name}"
+                work.mkdir()
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
+                        "-AgentShare", str(self.case / f"no-such-share-{name}"), "-AllowShareOverride", "-MaxWaitSec", "240", "-ReadAttempts", "1", "-ReadBackoffSec", "0", *extra]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **env})
+                text, hung = self.run_reaped(p, 120)
+                self.assertFalse(hung, text)
+                self.assertEqual(self.umrun_call_starts(root), [], text)
+                self.assertEqual(p.returncode, 4, f"the refusal's gate-log append changed the typed exit 4: {text}")
+                self.assertRegex(text, r"(?m)^GATE_UNREADABLE quiet-probe bachelor ", text)
+                self.assertRegex(text, r"(?m)^DECISION UNKNOWN mean=UNKNOWN", text)
+
+    def test_r10_adv_656e2caf_a1_every_refusal_line_has_one_writer_that_never_appends_under_a_hard_cutoff(self) -> None:
+        # the class (A1's siblings :420, :1729, :1734, :1773, and GATE_BUSY in Wait-QueueGate): every GATE_BUSY / GATE_CUTOFF line the script prints goes through Write-GateRefusal,
+        # whose hard-cutoff branch writes stdout only and returns before any append, and whose other branch cannot let an append error out of it
+        import re
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        start = src.index("$probeText = @'")
+        outside = src[:start] + src[src.index("\n'@", start):]
+        writers = re.findall(r"([\w-]+)\s+\"(?:GATE_BUSY|GATE_CUTOFF) ", outside)
+        self.assertGreaterEqual(len(writers), 6, writers)
+        self.assertEqual(set(writers), {"Write-GateRefusal"}, f"a refusal line is written by something other than Write-GateRefusal: {writers}")
+        # the other typed refusals (exit 4: GATE_UNREADABLE then DECISION UNKNOWN; exit 5: HOST_MISMATCH) have the same writer
+        typed = re.findall(r"([\w-]+)\s+[\"'](GATE_UNREADABLE|DECISION UNKNOWN|HOST_MISMATCH) ", outside)
+        self.assertEqual(sorted(k for _, k in typed), ["DECISION UNKNOWN", "GATE_UNREADABLE", "HOST_MISMATCH"], typed)
+        self.assertEqual({w for w, _ in typed}, {"Write-GateRefusal"}, f"a typed refusal is written by something other than Write-GateRefusal: {typed}")
+        for phase in ("phase=before-write", "phase=before-submit", "phase=after-probe", "phase=before-verdict", "phase=um-run-waits"):
+            self.assertIn(phase, outside)
+        fn = src[src.index("function Write-GateRefusal"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        body = fn.splitlines()[1:-1]
+        self.assertTrue(body[0].strip().startswith("if ($null -ne $hardCutoff -or -not $GateLog) {"), fn)
+        self.assertIn("Write-Output $Line", body[0])
+        self.assertTrue(body[0].rstrip().endswith("return }"), fn)
+        self.assertNotRegex(body[0], r"Add-Content|Write-Gate\b|AppendAll|Out-File|Set-Content", fn)
+        self.assertEqual(len(body), 2, fn)
+        self.assertRegex(body[1], r"^\s*try \{ Write-Gate \$Line \} catch \{", fn)
+        # the um-run cutoff report's -PastCutoff branch exits 3 itself, after the same writer
+        um = src[src.index("function Write-UmRunWaitsCutoff"):]
+        um = um[:um.index("\n}\n") + 3]
+        self.assertNotRegex(um, r"(?m)^\s*Write-Gate\b|\bWrite-Gate \"", um)
+        self.assertIn("exit 3", um)
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
