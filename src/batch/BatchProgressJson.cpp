@@ -437,12 +437,26 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
      * before the text is split into lines, and put back in each line. So a known string stays whole wherever a line
      * carries it (a START path, a FAIL error, a RENDER_START out, a WARNING, a RENDER_COMMAND) and never starts an
      * event of its own. The longest string goes first, so one that holds another (an input path holding the clip
-     * name) is protected whole. */
+     * name) is protected whole.
+     * A string that ENDS in a line break is ambiguous where the text right after it starts a runner line ("[BATCH] ")
+     * or the text ends: "…/A\n[BATCH] WARNING" is a line ending in "/A" as well as the clip "A\n". There its trailing
+     * break is the line's own; the string less that break is protected instead when it still holds one. (Where the
+     * runner prints such a string last on its line, its own newline follows the string, so the string stays whole.) */
+    auto hasBreak = []( const QString &s ) { return s.contains( QLatin1Char('\n') ) || s.contains( QLatin1Char('\r') ); };
+    auto endsWithBreak = []( const QString &s ) { return s.endsWith( QLatin1Char('\n') ) || s.endsWith( QLatin1Char('\r') ); };
     const QStringList known = knownRunnerStrings();
-    QList<QPair<QString, QString>> protect; /* string, marker; longest string first */
+    QStringList candidates;
     for( const QString &k : known )
     {
-        if( !( k.contains( QLatin1Char('\n') ) || k.contains( QLatin1Char('\r') ) ) || !text.contains( k ) ) continue;
+        candidates << k;
+        QString stripped = k;
+        while( endsWithBreak( stripped ) ) stripped.chop( 1 );
+        if( stripped != k ) candidates << stripped;
+    }
+    QList<QPair<QString, QString>> protect; /* string, marker; longest string first */
+    for( const QString &k : candidates )
+    {
+        if( k.isEmpty() || !hasBreak( k ) || !text.contains( k ) ) continue;
         bool dup = false;
         for( const auto &p : protect ) if( p.first == k ) dup = true;
         if( !dup ) protect.append( qMakePair( k, QString() ) );
@@ -463,8 +477,9 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
     }
     /* One pass each way, so a replacement is never scanned again: a string that matches across a marker, or a
      * marker that a put-back string completes, cannot happen. */
-    auto swapPass = []( const QString &in, const QList<QPair<QString, QString>> &pairs, bool toMarker ) {
+    auto swapPass = [&endsWithBreak]( const QString &in, const QList<QPair<QString, QString>> &pairs, bool toMarker ) {
         if( pairs.isEmpty() ) return in;
+        static const QString lineStart = QStringLiteral("[BATCH] ");
         QString out;
         out.reserve( in.size() );
         int pos = 0;
@@ -476,6 +491,11 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
                 const QString &from = toMarker ? p.first : p.second;
                 if( QStringView( in ).mid( pos ).startsWith( from ) )
                 {
+                    const int end = pos + from.size();
+                    /* the ambiguous ending above: try the shorter reading */
+                    if( toMarker && endsWithBreak( from )
+                     && ( end == in.size() || QStringView( in ).mid( end ).startsWith( lineStart ) ) )
+                        continue;
                     out += toMarker ? p.second : p.first;
                     pos += from.size();
                     hit = true;

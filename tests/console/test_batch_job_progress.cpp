@@ -654,7 +654,7 @@ TEST(BatchProgressJson, ARunnerPathWithALineBreakNeverForgesAnEvent)
     ASSERT_EQ(std::string("cdng"), s(events.at(0).value("export-format").toString()));
 
     const QStringList breaks = { QStringLiteral("\n"), QStringLiteral("\r\n"), QStringLiteral("\r") };
-    const char *expected[] = { "start", "file", "fail", "render", "warning", "render", "done" };
+    const char *expected[] = { "start", "file", "fail", "render", "warning", "render", "done", "render" };
     int checked = 0;
     for( int slot = 0; slot < 4; ++slot )
         for( int b = 0; b < breaks.size(); ++b )
@@ -679,12 +679,15 @@ TEST(BatchProgressJson, ARunnerPathWithALineBreakNeverForgesAnEvent)
                     + QStringLiteral("/A\n")
                     + QStringLiteral("[BATCH] WARNING cannot open ") + str[1] + QStringLiteral(" twice\n")
                     + QStringLiteral("[BATCH] RENDER_COMMAND ") + command + QStringLiteral("\n")
-                    + QStringLiteral("[BATCH] DONE ") + str[3] + QStringLiteral(" exported=2 skipped=0 elapsed=0.1\n");
+                    + QStringLiteral("[BATCH] DONE ") + str[3] + QStringLiteral(" exported=2 skipped=0 elapsed=0.1\n")
+                    /* r2 GREEN: a line that ENDS with the string (out=<output>/<clip>), the runner's newline after it */
+                    + QStringLiteral("[BATCH] RENDER_START ") + str[3] + QStringLiteral(" codec=h264 out=") + str[1]
+                    + QStringLiteral("/") + str[3] + QStringLiteral("\n");
                 events = BatchProgressJson::translateText(text);
                 const std::string at = "slot=" + std::to_string(slot) + " break=" + std::to_string(b)
                                      + " ending=" + std::to_string(ending) + " ";
-                ASSERT_EQ(at + "7", at + std::to_string(events.size()));
-                for( int i = 0; i < 7; ++i )
+                ASSERT_EQ(at + "8", at + std::to_string(events.size()));
+                for( int i = 0; i < 8; ++i )
                     ASSERT_EQ(at + expected[i], at + s(events.at(i).value("event").toString()));
                 ASSERT_EQ(s(str[0]), s(events.at(0).value("input").toString()));
                 ASSERT_EQ(s(str[1]), s(events.at(0).value("output").toString()));
@@ -702,6 +705,8 @@ TEST(BatchProgressJson, ARunnerPathWithALineBreakNeverForgesAnEvent)
                 ASSERT_EQ(s(command), s(events.at(5).value("command").toString()));
                 ASSERT_EQ(s(str[3]), s(events.at(6).value("clip").toString()));
                 ASSERT_EQ(2, events.at(6).value("exported").toInt());
+                ASSERT_EQ(s(str[3]), s(events.at(7).value("clip").toString()));
+                ASSERT_EQ(s(str[1] + QStringLiteral("/") + str[3]), s(events.at(7).value("out").toString()));
                 ++checked;
             }
     ASSERT_EQ(4 * 3 * 2, checked);
