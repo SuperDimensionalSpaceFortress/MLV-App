@@ -261,7 +261,12 @@ def required_context_skip_problems(
             problems.append(f"{required}: no job carries this name")
             continue
         job_id, header, steps = found[required]
-        # The key may be quoted (`"if":` is the same YAML key), so match it with its quotes.
+        # YAML spells one key many ways (`"needs"`, `'if'`, `? if`, a merge key, an alias, a same-indent
+        # sequence), and none of them is read here, so a header that uses one is refused, not guessed at
+        # (adversary r5 A2). Every key this check looks for is then a plain one.
+        if re.search(r"(?m)^[ \t]*(?:[\"'?&*!]|<<)|^ {4}- ", header):
+            problems.append(f"{required} ({job_id}): a quoted or complex YAML key in the job header is not parsed by this check")
+            continue
         conditions = [c.strip() for c in re.findall(r"(?m)^    [\"']?if[\"']?[ \t]*:[ \t]*(.*)$", header)]
         needed: list[str] = []
         for needs in re.findall(r"(?m)^    [\"']?needs[\"']?[ \t]*:[ \t]*(.*)$", header):
@@ -283,6 +288,8 @@ def required_context_skip_problems(
         top_level = workflow[: workflow.index("\njobs:")]
         if re.search(r"(?m)^[\"']?(?:defaults|env)[\"']?[ \t]*:", top_level):
             problems.append(f"{required} ({job_id}): the workflow sets top-level defaults or env")
+        if re.search(r"(?m)^(?:[\"'?&*!]|<<)", top_level):
+            problems.append(f"{required} ({job_id}): the top-level keys include a quoted or complex one, which is not parsed")
         if re.search(r"(?m)^    [\"']?needs[\"']?[ \t]*:[ \t]*(?:#.*)?$", header):
             problems.append(f"{required} ({job_id}): block-style `needs:` is not parsed by this check")
         shells = [s.strip() for s in re.findall(r"(?m)^        [\"']?shell[\"']?[ \t]*:[ \t]*(.*)$", header)]
@@ -302,6 +309,8 @@ def required_context_skip_problems(
             if re.fullmatch(r"    [\"']?env[\"']?[ \t]*:[ \t]*", header_line):
                 job_env_lines = []
                 for following in header_lines[at + 1 :]:
+                    if not following.strip():
+                        continue  # a blank line (a stripped comment too) does not end the block (adversary r5 A3)
                     if not following.startswith("      "):
                         break
                     job_env_lines.append(following)
@@ -358,7 +367,13 @@ def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
     ):
         return None, "is not the name / env / run shape"
     env_lines = [line.strip() for line in lines[2:env_end] if line.strip()]
-    binding = re.fullmatch(r"([A-Z_]+): \$\{\{ needs\.([a-z0-9-]+)\.result \}\}", env_lines[0]) if len(env_lines) == 1 else None
+    # The variable is a `*_RESULT` name that starts with a letter: `_` is the shell's own last-argument
+    # variable, which an `echo` ahead of the assertion overwrites (adversary r5 A1).
+    binding = (
+        re.fullmatch(r"([A-Z][A-Z0-9_]*_RESULT): \$\{\{ needs\.([a-z0-9-]+)\.result \}\}", env_lines[0])
+        if len(env_lines) == 1
+        else None
+    )
     if not binding:
         return None, "does not bind exactly one variable to needs.<job>.result"
     var, need = binding.groups()
@@ -371,7 +386,8 @@ def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
     for line in run_lines[:-1]:
         # Literal text plus the bound variable only: a `${{ }}` expression or any other `$` could carry
         # a quote and `; exit 0` into the rendered command (adversary r4 pass 7 A2).
-        text = re.fullmatch(r'(?:echo|Write-Output) "([^"`;|&<>(){}]*)"', line)
+        # No backslash either: in bash `\"` ahead of the closing quote swallows the assertion line into the string.
+        text = re.fullmatch(r'(?:echo|Write-Output) "([^"`;|&<>(){}\\]*)"', line)
         if not text or re.search(r"\$", re.sub(rf"\$(?:env:)?{var}\b", "", text.group(1))):
             return None, f"runs `{line}`, which is not a print line of literal text"
     return need, None
@@ -1885,9 +1901,9 @@ class RepoHygieneTests(unittest.TestCase):
             "from tools.repo_hygiene.test_repo_hygiene import required_guard_step_problem\n"
             "n = int(sys.argv[2])\n"
             "witness = 'name: x\\n        env:\\n          \\n        run: |\\n' + ' ' * (10 * (n + 1)) + '\\n       stray'\n"
-            "valid = ('name: x\\n        env:\\n          GATE: ${{ needs.some-job.result }}\\n'\n"
-            "         '        run: |\\n          echo \"gate: $GATE\"\\n' + ' ' * (10 * n) + '\\n'\n"
-            "         '          test \"$GATE\" = \"success\"')\n"
+            "valid = ('name: x\\n        env:\\n          GATE_RESULT: ${{ needs.some-job.result }}\\n'\n"
+            "         '        run: |\\n          echo \"gate: $GATE_RESULT\"\\n' + ' ' * (10 * n) + '\\n'\n"
+            "         '          test \"$GATE_RESULT\" = \"success\"')\n"
             "out = {}\n"
             "for label, step in (('witness', witness), ('valid', valid)):\n"
             "    started = time.perf_counter()\n"
@@ -1915,6 +1931,90 @@ class RepoHygieneTests(unittest.TestCase):
                 # rest is not the name / env / run shape, and a plain whitespace line inside run is harmless.
                 self.assertEqual(timings["witness"][1], [None, "is not the name / env / run shape"])
                 self.assertEqual(timings["valid"][1], ["some-job", None])
+
+    def test_required_context_checker_refuses_what_it_cannot_read(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r5, adversary pass 8 (A1-A3) and its sibling sweep. The checker reads the
+        # workflow as text, so a YAML spelling it does not read must be refused, not skipped over.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(required_context_skip_problems(workflow), [])
+        compile_job = self._workflow_job(workflow, "batch-compile")
+        shell_line = "        shell: " + ALLOWED_GUARD_JOB_SHELL + "\n"
+        always_pair = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n"
+        self.assertIn(always_pair, compile_job)
+        self.assertIn(shell_line, compile_job)
+        slot_binding = "          SLOT_HEAVY_RESULT: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}\n"
+        slot_body = '          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"\n          test "$SLOT_HEAVY_RESULT" = "success"\n'
+        self.assertIn(slot_binding + "        run: |\n" + slot_body, workflow)
+        # (label, the text to replace, its replacement, a substring every reported problem must carry)
+        mutants = (
+            (
+                "A2 escaped needs and if keys",
+                compile_job,
+                compile_job.replace(always_pair, '    "ne\\u0065ds": windows-dispatch-order\n    "i\\u0066": ${{ false }}\n'),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 single-quoted if key",
+                compile_job,
+                compile_job.replace(always_pair, "    needs: windows-dispatch-order\n    'if': ${{ false }}\n"),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 complex key",
+                compile_job,
+                compile_job.replace(always_pair, "    needs: windows-dispatch-order\n    ? if\n    : ${{ false }}\n"),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 escaped shell key in job defaults",
+                compile_job,
+                compile_job.replace(shell_line, '        "sh\\u0065ll": pwsh -Command "exit 0; # {0}"\n'),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A2 escaped top-level defaults key",
+                workflow,
+                workflow.replace("\njobs:\n", '\n"def\\u0061ults":\n  run:\n    shell: bash -c "exit 0" {0}\n\njobs:\n', 1),
+                "top-level",
+            ),
+            (
+                "A3 quoted job env key",
+                compile_job,
+                compile_job.replace("      QT_VERSION: 6.10.2\n", '      QT_VERSION: 6.10.2\n      "BASH_ENV": x\n', 1),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A3 job env key after a blank line",
+                compile_job,
+                compile_job.replace("      QT_VERSION: 6.10.2\n", "      QT_VERSION: 6.10.2\n\n      BASH_ENV: x\n", 1),
+                "Batch Compile (batch-compile)",
+            ),
+            (
+                "A1 guard variable is the shell's last argument",
+                workflow,
+                workflow.replace(
+                    slot_binding + "        run: |\n" + slot_body,
+                    "          _: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}\n        run: |\n"
+                    '          echo "success"\n          test "$_" = "success"\n',
+                ),
+                "Repo Hygiene Python",
+            ),
+            (
+                "A1 sibling: a backslash swallows the assertion into the print string",
+                workflow,
+                workflow.replace(
+                    slot_binding + "        run: |\n" + slot_body,
+                    slot_binding + "        run: |\n"
+                    '          echo "windows slot heavy result: \\"\n          test "$SLOT_HEAVY_RESULT" = "success"\n',
+                ),
+                "Repo Hygiene Python",
+            ),
+        )
+        for label, old, new, carries in mutants:
+            with self.subTest(mutant=label):
+                self.assertNotEqual(old, new)
+                found = required_context_skip_problems(workflow.replace(old, new, 1) if old is not workflow else new)
+                self.assertTrue(found and all(carries in f for f in found), found)
 
     def test_route_validators_name_only_the_provider_only_reason(self) -> None:
         # CI-TESTS-WALL-TIME-1 r4 N1: the tooling-only N/A route is gone, so the validators' error text
