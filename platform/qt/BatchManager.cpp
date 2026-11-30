@@ -232,6 +232,8 @@ bool BatchManager::launch( QueuedJob *job )
         emit jobChanged( job->job.id );
         return false;
     }
+    /* fable key3 B3: never record Running for a child the pool no longer holds (it already finished). */
+    if( !m_pool.isRunning( job->job.id ) ) return false;
     job->state = QueuedJobState::Running;
     persist();
     emit jobChanged( job->job.id );

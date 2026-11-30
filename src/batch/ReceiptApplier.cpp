@@ -453,6 +453,11 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         }
         else
         {
+            /* fable key3 B5: say so instead of turning the stage off silently. A rendered export refuses this
+             * receipt before it gets here (ReceiptGradeApplier, "dark-frame-missing"). */
+            if( receipt->darkFrameEnabled() == 1 )
+                BatchLogger::err( QStringLiteral("[BATCH] WARNING dark frame file not found, subtraction off: %1\n")
+                                      .arg( dfName ) );
             llrpFreeDarkFrameExtFileName( mlvObject );
         }
 

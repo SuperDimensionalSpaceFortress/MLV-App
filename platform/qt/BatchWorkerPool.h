@@ -66,6 +66,9 @@ private:
     QString m_program;
     int m_maxConcurrent = 1;
     QHash<QString, Child> m_children;
+    /* The job whose process->start() is on the stack, and whether it reported FailedToStart from inside it. */
+    QString m_startingJobId;
+    bool m_startFailed = false;
 };
 
 #endif // BATCHWORKERPOOL_H

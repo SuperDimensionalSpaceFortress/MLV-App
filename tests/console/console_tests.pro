@@ -26,6 +26,7 @@ SOURCES += \
     $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
     $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/platform/qt/BatchJobStore.cpp \
+    $$REPO_ROOT/platform/qt/BatchWorkerPool.cpp \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
@@ -139,16 +140,15 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_batch_job_progress.cpp \
     $$REPO_ROOT/tests/console/test_batch_job_store.cpp \
     $$REPO_ROOT/platform/qt/GpuExportProof.cpp \
-    $$REPO_ROOT/platform/qt/BatchWorkerPool.cpp \
     $$REPO_ROOT/tests/console/test_gpu_export_proof.cpp
 
 HEADERS += \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
-    $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/platform/qt/FpmNameValidator.h \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
+    $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/tests/common/minitest.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \

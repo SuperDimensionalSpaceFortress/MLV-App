@@ -8,6 +8,7 @@
  *    curves, LUT, filters, sharpening, vignette, CA, toning, gradient, ...) changes the rendered frame, so
  *    none of them is silently a no-op in a batch export.
  *  - UnsupportedStagesAreReported: vidstab and a missing LUT file come back as unsupported, never silent.
+ *  - MissingExternalDarkFrameIsUnsupported: dark-frame mode 1 with a missing file is refused, not switched off.
  *
  * The GUI-window parity (the real MainWindow::setSliders against the headless engine) is
  * `MLVApp --receipt-parity`, which needs a desktop session and is refused on the hub VM. */
@@ -225,6 +226,24 @@ TEST(ReceiptGradeEngine, ParsesCurveConfigurationLikeTheWidgets)
     ASSERT_EQ(0, ReceiptGradeApplier::parseCurveConfiguration(QString(), 4).size());
 }
 
+/* fable key3 B4: a curve string without a trailing ';' used to loop forever (indexOf -1, remove(0,0)). */
+TEST(ReceiptGradeEngine, CurveWithoutTrailingSeparatorParsesInsteadOfHanging)
+{
+    const QList<QVector<float>> lines =
+        ReceiptGradeApplier::parseCurveConfiguration(QStringLiteral("0;0;1;1"), 4);
+    ASSERT_EQ(1, lines.size());
+    ASSERT_EQ(4, lines.at(0).size());
+    ASSERT_NEAR(1.0f, lines.at(0).at(3), 1e-6f);
+
+    const QList<QVector<float>> twoLines =
+        ReceiptGradeApplier::parseCurveConfiguration(QStringLiteral("0;0;1;0.9?0;0;1;1"), 4);
+    ASSERT_EQ(2, twoLines.size());
+    ASSERT_NEAR(0.9f, twoLines.at(0).at(3), 1e-6f);
+    ASSERT_EQ(4, twoLines.at(1).size());
+
+    ASSERT_EQ(1, ReceiptGradeApplier::parseCurveConfiguration(QStringLiteral(" "), 4).size());
+}
+
 TEST(ReceiptGradeEngine, MappingMatchesTheHandlerFormulas)
 {
     ASSERT_NEAR(1.2, receipt_grade::exposureStops(0), 1e-12);
@@ -371,4 +390,27 @@ TEST(ReceiptGradeEngine, UnsupportedStagesAreReported)
     bool lutReported = false;
     for( const QString &u : result.unsupported ) if( u.startsWith(QStringLiteral("lut-missing:")) ) lutReported = true;
     ASSERT_TRUE(lutReported);
+}
+
+/* fable key3 B5: an external dark frame (mode 1) naming a missing file must refuse the rendered export
+ * (exit 5), not be switched off silently. Mode 0 (off) is not refused. */
+TEST(ReceiptGradeEngine, MissingExternalDarkFrameIsUnsupported)
+{
+    auto darkFrameReported = []( const ReceiptGradeResult &r ) {
+        for( const QString &u : r.unsupported ) if( u.startsWith(QStringLiteral("dark-frame-missing:")) ) return true;
+        return false; };
+
+    MlvPipelineFixture missing;
+    ASSERT_TRUE(openGraded(&missing));
+    missing.receipt().setDarkFrameEnabled(1);
+    missing.receipt().setDarkFrameFileName(QStringLiteral("does-not-exist-darkframe.raw"));
+    ASSERT_TRUE(darkFrameReported(
+        ReceiptGradeApplier::applyGrade(&missing.receipt(), missing.video(), missing.processing())));
+
+    MlvPipelineFixture off;
+    ASSERT_TRUE(openGraded(&off));
+    off.receipt().setDarkFrameEnabled(0);
+    off.receipt().setDarkFrameFileName(QStringLiteral("does-not-exist-darkframe.raw"));
+    ASSERT_FALSE(darkFrameReported(
+        ReceiptGradeApplier::applyGrade(&off.receipt(), off.video(), off.processing())));
 }
