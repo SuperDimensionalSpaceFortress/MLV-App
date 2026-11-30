@@ -4,6 +4,7 @@
 #include "BatchLogger.h"
 #include "BatchJob.h"
 #include "BatchProgressJson.h"
+#include "BatchResume.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
 #include "ReceiptGradeApplier.h"
@@ -352,6 +353,7 @@ int BatchRunner::exportRenderedVideoFile(
     setMlvCpuCores( mlvObject, mlvappEffectiveWorkerThreadCount() );
 
     const uint32_t totalFrames = getMlvFrames( mlvObject );
+    BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n")
         .arg( baseName ).arg( totalFrames ));
 
@@ -1154,6 +1156,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                     return 2;
                 }
 
+                BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
                 BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
                            .arg( clipCount == 1 ? inputPath : mlvPath )
                            .arg( basePlan.outputPlan.outputPath )
@@ -1247,6 +1250,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             if( prepExit == 0 ) baseName = outputName;
             else res.errorMessage = QStringLiteral("job clip setup failed (exit %1)").arg( prepExit );
         }
+        /* sol A8: the progress-json translator splits "<clip> k=v" lines on the known name, so a clip named
+         * "A event=done" is never read as keys. */
+        BatchProgressJson::setCurrentClip( baseName );
         if( prepExit == 0 )
             res = exportSingleFile( mlvPath, outputPath, &clipReceipt, baseName );
         if( res.success )
@@ -1326,6 +1332,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     setMlvCpuCores( mlvObject, mlvappEffectiveWorkerThreadCount() );
 
     uint32_t totalFrames = getMlvFrames( mlvObject );
+    BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName ).arg( totalFrames ));
 
     /* ---- Derive export parameters from receipt ----
@@ -1435,30 +1442,19 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
 
                     if( resumeFrameIndex >= 0 )
                     {
-                        /* Convert to 1-based cutIn: next frame after last completed */
-                        uint32_t newCutIn = (uint32_t)resumeFrameIndex + 2; /* +1 for 0→1-based, +1 for next */
-
-                        if( newCutIn > cutOut )
-                        {
-                            /* Already complete — do NOT delete files, just log and skip */
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
-                                       .arg( baseName ).arg( validCount ).arg( highestSuffix ));
-                            result.success = true;
-                            result.framesExported = 0;
-                            result.framesSkipped = cutOut - cutIn + 1;
-                            result.elapsedSeconds = 0.0;
-                            freeMlvObject( mlvObject );
-                            freeProcessingObject( processingObject );
-                            return result;
-                        }
+                        /* sol A1: never trust the highest frame on disk; a stopped run can leave the frames in
+                         * flight half-written. Re-export the last kResumeRedoFrames (BatchResume.h). */
+                        const uint32_t kResumeRedoFrames = batch_resume::kResumeRedoFrames;
+                        const uint32_t newCutIn =
+                            batch_resume::resumeCutIn( (uint32_t)resumeFrameIndex + 1, cutIn, cutOut );
 
                         /* Clamp: never go below the receipt's original cutIn */
                         if( newCutIn > cutIn )
                         {
                             effectiveCutIn = newCutIn;
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) existing=%4 highestSuffix=%5\n")
+                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) existing=%4 highestSuffix=%5 redo=%6\n")
                                        .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
-                                       .arg( validCount ).arg( highestSuffix ));
+                                       .arg( validCount ).arg( highestSuffix ).arg( kResumeRedoFrames ));
                         }
                         else
                         {

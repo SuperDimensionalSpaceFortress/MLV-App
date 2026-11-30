@@ -16,6 +16,7 @@
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptGradeApplier.h"
 #include "BatchManager.h"
+#include "../../src/batch/BatchJob.h"
 #include "BatchPanel.h"
 #include "DualIsoLevelSyncPolicy.h"
 #include "PlaybackFpsMeterPolicy.h"
@@ -77,6 +78,7 @@ extern "C" {
 #include <QVBoxLayout>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -8581,11 +8583,17 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("gradeFingerprintsMatch"), guiGrade == headlessGrade );
     report.insert( QStringLiteral("headlessUnsupported"), grade.unsupported.join( QLatin1Char(',') ) );
     report.insert( QStringLiteral("pass"), pass );
-    QFile out( reportPath );
-    if( out.open( QIODevice::WriteOnly | QIODevice::Truncate ) )
+    /* sol A7: the report is the evidence, so a run whose report cannot be written is not a pass. QSaveFile
+     * replaces the file only after the whole report is on disk, so no stale or partial report survives. */
     {
-        out.write( QJsonDocument( report ).toJson( QJsonDocument::Indented ) );
-        out.close();
+        QSaveFile out( reportPath );
+        const QByteArray json = QJsonDocument( report ).toJson( QJsonDocument::Indented );
+        if( !out.open( QIODevice::WriteOnly ) || out.write( json ) != json.size() || !out.commit() )
+        {
+            QTextStream( stdout ) << "[PARITY] ERROR cannot write report " << reportPath << ": " << out.errorString()
+                                  << " (result was " << ( pass ? "PASS" : "FAIL" ) << ")\n";
+            return 3;
+        }
     }
     QTextStream( stdout ) << "[PARITY] " << ( pass ? "PASS" : "FAIL" ) << " mismatched=" << mismatched
                           << " maxAbsDiff=" << maxAbsDiff << " report=" << reportPath << "\n";
@@ -39088,7 +39096,14 @@ void MainWindow::showBatchQueue( void )
         m_pBatchManager = new BatchManager( BatchManager::defaultStoreDirectory(), this );
         QString error;
         if( !m_pBatchManager->loadQueue( &error ) )
-            QMessageBox::warning( this, tr( "Batch Queue" ), tr( "The saved batch queue could not be read: %1" ).arg( error ) );
+            QMessageBox::warning( this, tr( "Batch Queue" ), m_pBatchManager->readOnly()
+                                  ? error : tr( "The saved batch queue could not be read: %1" ).arg( error ) );
+        //sol A4: a queue change that cannot be saved is said once per distinct reason, never silently dropped
+        connect( m_pBatchManager, &BatchManager::persistFailed, this, [this]( const QString &message ) {
+            if( message == m_batchPersistWarning ) return;
+            m_batchPersistWarning = message;
+            QMessageBox::warning( this, tr( "Batch Queue" ), message );
+        } );
         m_pBatchPanel = new BatchPanel( m_pBatchManager, this );
         addDockWidget( Qt::BottomDockWidgetArea, m_pBatchPanel );
         connect( m_pBatchPanel, &BatchPanel::addSelectedClipsRequested, this, [this]() {
@@ -39143,6 +39158,11 @@ void MainWindow::batchQueueAddClips( const QStringList &paths )
             if( receipt->cutOut() >= receipt->cutIn() && receipt->cutOut() > 0 )
                 frames = qint64( receipt->cutOut() ) - qint64( receipt->cutIn() ) + 1;
         }
+        /* sol A2: every panel job holds one clip, so the rule's {index} would be 1 for all of them and
+         * {index:3} would send every clip to 001. Expand the rule here with the clip's position in the queue;
+         * addJob still refuses a name another queued job in the same destination already uses. */
+        clip.outputName = batch_job::expandNamingRule( job.namingRule, QFileInfo( path ).completeBaseName(),
+                                                       m_pBatchManager->store().jobs().size() + 1, job.name ).trimmed();
         job.clips << clip;
         if( !m_pBatchManager->addJob( job, frames, &error ) )
         {

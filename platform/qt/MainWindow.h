@@ -2440,6 +2440,7 @@ private:
     bool writeReceiptFile( const QString &fileName, ReceiptSettings *receipt );
     BatchManager *m_pBatchManager = nullptr;
     BatchPanel *m_pBatchPanel = nullptr;
+    QString m_batchPersistWarning;
     void listViewSessionUpdate( void );
     void checkDiskFull( QString path );
 

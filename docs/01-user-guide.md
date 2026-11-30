@@ -1234,7 +1234,9 @@ never takes the window down.
   **Pause queue**, **Cancel all**, **Clear finished**.
 - The queue is saved in the app data folder (`batch-queue/`) and comes
   back when you reopen the panel. Jobs that were running come back
-  paused.
+  paused. Only one MLV App window can change the queue at a time; a second
+  window shows it read-only. If the queue cannot be saved, the panel
+  says so and a newly added job is not kept.
 - **Rendered video** presets (ProRes, H.264) stay greyed out until the
   receipt parity check (`MLVApp --receipt-parity`) has passed on a real
   machine. Until then, use **File → Export** for rendered video. The
@@ -1274,7 +1276,9 @@ file with `--job`.
   anything is exported; use `{index}` or a per-clip `outputName` to keep
   same-named clips apart.
 - **Other options**: `--skip-errors` (skip bad frames and keep going),
-  `--resume` (continue a partly exported CDNG clip), `--max-frames N`,
+  `--resume` (continue a partly exported CDNG clip; the last 16 frames
+  already on disk are written again, since a stopped export can leave
+  the frames it was writing incomplete), `--max-frames N`,
   `--log <file>`, `--verbose`.
 - **Progress**: human-readable `[BATCH] ...` lines on STDOUT, errors on
   STDERR. With `--progress-json`, STDOUT carries one JSON event per

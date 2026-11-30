@@ -23,6 +23,7 @@
 
 static bool s_enabled = false;
 static qint64 s_seq = 0;
+static QString s_currentClip;
 static FILE *s_jsonOut = nullptr;
 static QElapsedTimer &progressClock()
 {
@@ -52,9 +53,15 @@ bool BatchProgressJson::enabled()
     return s_enabled;
 }
 
+void BatchProgressJson::setCurrentClip( const QString &clipName )
+{
+    s_currentClip = clipName;
+}
+
 void BatchProgressJson::resetForTests()
 {
     s_seq = 0;
+    s_currentClip.clear();
     progressClock().restart();
 }
 
@@ -77,9 +84,29 @@ static const QRegularExpression &keyPattern()
     return re;
 }
 
+/* The text before the first key=value, trimmed, without the known-clip rule. */
+static QString beforeFirstKeyIgnoringClip( const QString &rest, QString *afterOut )
+{
+    const QRegularExpressionMatch m = keyPattern().match( rest );
+    if( !m.hasMatch() )
+    {
+        if( afterOut ) afterOut->clear();
+        return rest.trimmed();
+    }
+    if( afterOut ) *afterOut = rest.mid( m.capturedStart( 0 ) ).trimmed();
+    return rest.left( m.capturedStart( 0 ) ).trimmed();
+}
+
 /* The text before the first key=value ("<clip> k=v ..." -> "<clip>"), trimmed. */
 static QString beforeFirstKey( const QString &rest, QString *afterOut )
 {
+    /* sol A8: the runner's own clip name first, so "A event=done" stays one clip name. */
+    if( !s_currentClip.isEmpty()
+     && ( rest == s_currentClip || rest.startsWith( s_currentClip + QLatin1Char(' ') ) ) )
+    {
+        if( afterOut ) *afterOut = rest.mid( s_currentClip.size() ).trimmed();
+        return s_currentClip;
+    }
     const QRegularExpressionMatch m = keyPattern().match( rest );
     if( !m.hasMatch() )
     {
@@ -100,6 +127,11 @@ static void addKeyValues( QJsonObject *o, const QString &rest )
     {
         const QRegularExpressionMatch &m = matches.at( i );
         const QString key = m.captured( 1 );
+        /* sol A8: a parsed key never replaces the event's own identity fields. */
+        static const QStringList reserved = { QStringLiteral("event"), QStringLiteral("clip"), QStringLiteral("state"),
+                                              QStringLiteral("stage"), QStringLiteral("kind"), QStringLiteral("seq"),
+                                              QStringLiteral("ms") };
+        if( reserved.contains( key ) ) continue;
         const int valueStart = m.capturedEnd( 0 );
         const int valueEnd = i + 1 < matches.size() ? matches.at( i + 1 ).capturedStart( 0 ) : rest.size();
         const QString value = rest.mid( valueStart, valueEnd - valueStart ).trimmed();
@@ -172,10 +204,21 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     {
         /* "[BATCH] RESUME <clip> <state> k=v ...": the state is the last word before the first key. */
         o.insert( QStringLiteral("event"), QStringLiteral("resume") );
-        const int sp3 = clip.lastIndexOf( QLatin1Char(' ') );
-        o.insert( QStringLiteral("state"), sp3 < 0 ? clip : clip.mid( sp3 + 1 ) );
-        o.insert( QStringLiteral("clip"), sp3 < 0 ? QString() : clip.left( sp3 ) );
-        addKeyValues( &o, afterClip );
+        if( clip == s_currentClip && !s_currentClip.isEmpty() )
+        {
+            /* known clip: the state is the first word after it */
+            QString afterState;
+            o.insert( QStringLiteral("state"), beforeFirstKeyIgnoringClip( afterClip, &afterState ) );
+            o.insert( QStringLiteral("clip"), clip );
+            addKeyValues( &o, afterState );
+        }
+        else
+        {
+            const int sp3 = clip.lastIndexOf( QLatin1Char(' ') );
+            o.insert( QStringLiteral("state"), sp3 < 0 ? clip : clip.mid( sp3 + 1 ) );
+            o.insert( QStringLiteral("clip"), sp3 < 0 ? QString() : clip.left( sp3 ) );
+            addKeyValues( &o, afterClip );
+        }
     }
     else if( tag == QStringLiteral("FINGERPRINT") || tag == QStringLiteral("GRADE") )
     {
@@ -194,7 +237,8 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         /* "[BATCH] FAIL <clip> error=<free text> exported=N skipped=N elapsed=S": the error text is free, so
          * the clip ends at " error=" and the counters are matched from the end. */
         o.insert( QStringLiteral("event"), QStringLiteral("fail") );
-        const int errorAt = rest.indexOf( QStringLiteral(" error=") );
+        const bool knownClip = !s_currentClip.isEmpty() && rest.startsWith( s_currentClip + QStringLiteral(" error=") );
+        const int errorAt = knownClip ? s_currentClip.size() : rest.indexOf( QStringLiteral(" error=") );
         const QString failRest = errorAt < 0 ? afterClip : rest.mid( errorAt + 1 );
         o.insert( QStringLiteral("clip"), errorAt < 0 ? clip : rest.left( errorAt ).trimmed() );
         static const QRegularExpression re( QStringLiteral("^error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$") );

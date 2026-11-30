@@ -40,6 +40,12 @@ public:
     /* Translate every line of `text` and write each event to stdout as one compact JSON line. */
     static void emitText( const QString &text );
 
+    /* sol A8: the clip the runner is exporting now. A "<TAG> <clip> k=v" line whose text starts with this
+     * name takes it whole as the clip, so a name holding " event=done" or " frames=1/2" is never read as
+     * keys. Keys parsed from a line also never replace the event's own fields (event, clip, state, stage,
+     * kind). Empty (the default) falls back to "the text before the first key". */
+    static void setCurrentClip( const QString &clipName );
+
     /* Reset the sequence counter and clock (tests). */
     static void resetForTests();
 

@@ -19,8 +19,11 @@
 #include "BatchWorkerPool.h"
 
 #include <QJsonObject>
+#include <QLockFile>
 #include <QObject>
 #include <QString>
+
+#include <memory>
 
 class BatchManager : public QObject
 {
@@ -38,8 +41,12 @@ public:
     const BatchJobStore &store() const { return m_store; }
     BatchWorkerPool &pool() { return m_pool; }
 
-    /* Read the persisted queue (call once at start-up). Interrupted jobs come back Paused. */
+    /* Read the persisted queue (call once at start-up). Interrupted jobs come back Paused.
+     * sol A5: one window owns the queue at a time (a lock file in the store directory). A second window loads
+     * the queue read-only, returns false with *error saying so, and refuses every change, so two windows
+     * never overwrite each other's queue.json. */
     bool loadQueue( QString *error );
+    bool readOnly() const { return m_readOnly; }
 
     QString newJobId() { return m_store.newJobId(); }
     /* Validate, write the job file and queue the job. */
@@ -64,6 +71,9 @@ signals:
     void queueChanged();                 /* rows added, removed, moved, or queue state changed */
     void jobChanged( const QString &id ); /* one job's state or progress changed */
     void jobLog( const QString &id, const QString &line );
+    /* sol A4: queue.json could not be written; the change is live in this window but would not survive a
+     * restart. */
+    void persistFailed( const QString &error );
 
 private slots:
     void onJobEvent( const QString &id, const QJsonObject &event );
@@ -74,10 +84,16 @@ private:
 
     void schedule();
     bool launch( QueuedJob *job );
-    void persist();
+    bool persist( QString *error = nullptr );
+    bool refuseIfReadOnly( QString *error ) const;
+    /* sol A2: the output name of `job` that another queued job already writes into the same destination, or
+     * empty; *otherJobName names that job. */
+    QString outputCollision( const BatchJob &job, QString *otherJobName ) const;
 
     BatchJobStore m_store;
     BatchWorkerPool m_pool;
+    std::unique_ptr<QLockFile> m_lock;
+    bool m_readOnly = false;
     bool m_queueRunning = false;
     QHash<QString, StopIntent> m_stopIntent;
     QHash<QString, QString> m_lastLog;

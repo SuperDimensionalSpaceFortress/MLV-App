@@ -12,6 +12,7 @@
 
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchProgressJson.h"
+#include "../../src/batch/BatchResume.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -130,6 +131,7 @@ TEST(BatchJob, RefusesFieldsOfTheWrongTypeOrRange)
         { "\"maxFrames\":\"abc\"", "maxFrames" },
         { "\"maxFrames\":-5", "maxFrames" },
         { "\"maxFrames\":2.9", "maxFrames" },
+        { "\"maxFrames\":0.5", "maxFrames" }, /* sol A3: never truncated to 0 (no cap) */
         { "\"cutIn\":\"10\"", "cutIn" },
         { "\"cutOut\":1e20", "cutOut" },
         { "\"skipErrors\":\"true\"", "skipErrors" },
@@ -265,4 +267,53 @@ TEST(BatchProgressJson, TranslatesEveryRunnerLine)
     o = BatchProgressJson::translate(QStringLiteral("free text without a prefix"));
     ASSERT_EQ(std::string("log"), s(o.value("event").toString()));
     ASSERT_EQ(std::string("free text without a prefix"), s(o.value("text").toString()));
+}
+
+/* sol A8: a clip whose name contains " event=done" or " frames=1/2" keeps its name and its event: the runner
+ * names the clip it is exporting, and parsed keys never replace the event's own fields. */
+TEST(BatchProgressJson, AClipNameThatLooksLikeKeysStaysOneClip)
+{
+    BatchProgressJson::setCurrentClip(QStringLiteral("A event=done"));
+    QJsonObject o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] RENDER_PROGRESS A event=done frames=1/100 elapsed=0.1"));
+    ASSERT_EQ(std::string("frame"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("A event=done"), s(o.value("clip").toString()));
+    ASSERT_EQ(1, o.value("frame").toInt());
+    ASSERT_EQ(100, o.value("total").toInt());
+
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] DONE A event=done exported=3 skipped=0 elapsed=1.0"));
+    ASSERT_EQ(std::string("done"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("A event=done"), s(o.value("clip").toString()));
+    ASSERT_EQ(3, o.value("exported").toInt());
+
+    o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] RESUME A event=done advancing cutIn=5 (was 1) existing=20 highestSuffix=19 redo=16"));
+    ASSERT_EQ(std::string("resume"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("A event=done"), s(o.value("clip").toString()));
+    ASSERT_EQ(std::string("advancing"), s(o.value("state").toString()));
+
+    o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] FAIL A event=done error=disk gone exported=1 skipped=0 elapsed=0.5"));
+    ASSERT_EQ(std::string("fail"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("A event=done"), s(o.value("clip").toString()));
+    ASSERT_EQ(std::string("disk gone"), s(o.value("error").toString()));
+
+    /* Without a known clip, a key in the text still cannot replace the event. */
+    BatchProgressJson::setCurrentClip(QString());
+    o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_PROGRESS B event=done frames=2/9 elapsed=0.2"));
+    ASSERT_EQ(std::string("frame"), s(o.value("event").toString()));
+    ASSERT_EQ(2, o.value("frame").toInt());
+}
+
+/* sol A1: --resume never trusts the highest frame on disk; it re-exports the last 16 up to it (more than the
+ * 13 a stopped async writer can have in flight), stays inside the cut range, and never skips a clip whole. */
+TEST(BatchResume, ResumeReExportsTheFramesAStopCanLeaveHalfWritten)
+{
+    using batch_resume::resumeCutIn;
+    ASSERT_EQ(16u, batch_resume::kResumeRedoFrames);
+    ASSERT_EQ(85u, resumeCutIn(100, 1, 200));   /* frames 85..100 are exported again */
+    ASSERT_EQ(1u, resumeCutIn(2, 1, 3));        /* the three-frame clip paused after frame 1: all of it again */
+    ASSERT_EQ(10u, resumeCutIn(12, 10, 50));    /* never below the receipt's cut-in */
+    ASSERT_EQ(200u, resumeCutIn(400, 1, 200));  /* files past the range: the range's last frame is redone */
+    ASSERT_EQ(185u, resumeCutIn(200, 1, 200));  /* a complete-looking clip still redoes its tail */
 }
