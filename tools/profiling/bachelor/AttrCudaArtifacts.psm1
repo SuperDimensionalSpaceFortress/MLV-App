@@ -7800,7 +7800,7 @@ function Get-AttrCudaMeasuredSessionRecordText {
     by LF ('' when none), for the unchanged readers to parse. r2: each kept line is the record BODY only -- the log line's own [..] prefix is dropped, and the body is
     cut after its leading run of ' key=value' tokens of plain characters, so a quoted value (any quote), a bracket, the Qt " (<source path>:<line>)" location suffix or a
     key that is the tail of a longer token can never supply or overwrite a field of the record. r4: a record is one LF-separated line (one trailing CR dropped), as the app's writer separates
-    records; VT, FF, NEL, U+2028, U+2029 and a lone CR stay inside their line, where the allow-list ends the record at the first of them. A key the record names twice is left out entirely (unreadable, never last-wins).
+    records; VT, FF, NEL, U+2028, U+2029 and a lone CR stay inside their line, where the allow-list ends the record at the first of them. A key the record names twice is left out entirely (unreadable, never last-wins); a record that names session= twice is not kept at all.
     Self-contained (embedded verbatim into the job).
     #>
     [CmdletBinding()]
@@ -7842,6 +7842,8 @@ function Get-AttrCudaMeasuredSessionRecordText {
                         $keyCounts[$recordKey] = 1 + [int]$keyCounts[$recordKey]
                     }
                 }
+                # r4 adversary pass A1: session= is a key too. A record that names it twice has no readable session identity, so it is no record of the measured session at all.
+                if ($keyCounts['session'] -gt 1) { break }
                 $keptTokens = @()
                 foreach ($recordToken in $recordTokens) {
                     if (($recordToken -match '=') -and ($keyCounts[($recordToken -split '=', 2)[0]] -gt 1)) { continue }
