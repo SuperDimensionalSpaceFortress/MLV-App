@@ -363,11 +363,40 @@ class ThermalGateModuleTests(unittest.TestCase):
                      "if ($hasDeadline) {", "$qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
                      "$hcEndTs = $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency); if ($hcEndTs -lt 1L) { $hcEndTs = 1L }",
                      "$qArgs += @('-HardCutoffTs', ", "}",
+                     # LEGS-2 r2 (adversary-0ef116c9.json A3): the thermal admission's fresh re-ask (a clock read and the budget function, in memory)
+                     "if ($null -ne $ThermalState) { $el = Get-ThermalElapsedSec $ThermalState -Ceiling }",
+                     "if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el ",
                      "if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
         while after and after[0].lstrip().startswith(in_memory):
             after.pop(0)
         self.assertTrue(after and after[0].lstrip().startswith("$captured = @(& $pwshExe @qArgs *>&1"), after[:1])
         self.assertIn("Set-Content -LiteralPath $out -Value $captured", fn)
+
+    def test_r13_adv_0ef116c9_a3_the_thermal_reprobe_admission_is_asked_again_on_a_fresh_clock_right_before_the_launch(self) -> None:
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r2 (adversary-0ef116c9.json A3, the dispatch-time sibling of sol r1 B1): the cap admission read the thermal clock once (elapsed 9 on
+        # cap 10), the argument building after it was held (elapsed 12), and the last check before the launch asked only the run deadline: the re-probe launched 2 s past the cap.
+        # The runner's own Invoke-QuietProbe (from its AST) with the thermal clock stubbed: 9 at the first read, 12 at every later one. The re-probe is NOT launched (the typed
+        # expiredBeforeDispatch skip); the control (5 at every read) launches it.
+        import tempfile
+        runner = str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''")
+        for name, later, want_launch in (("held-past-the-cap", 12, False), ("control", 5, True)):
+            with self.subTest(case=name):
+                run_dir = Path(tempfile.mkdtemp(prefix="thermal-a3-"))
+                first = 9 if not want_launch else 5
+                got = ps_json(
+                    "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
+                    ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-QuietProbe' }, $true).Extent.Text)); "
+                    "foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$ThermalDispatchGraceSec' }, $true))) { . ([scriptblock]::Create($a.Extent.Text)) }; "
+                    f"$script:elReads = 0; function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {{ $script:elReads++; if ($script:elReads -eq 1) {{ {first} }} else {{ {later} }} }}; "
+                    "function Test-RunDirWrite { $true }; function L { }; function Get-ProbeLaunchVerdict($m) { [pscustomobject]@{ verdict = $null; maxWait = 60 } }; "
+                    f"$RunDir = '{run_dir}'; $QuietScript = '{runner}'; $Venue = 'bachelor'; $ThresholdPercent = 15; $RecheckSec = 1; "
+                    "$ThermalWaitCapSec = 10; $ThermalPollSec = 1; $deadline = [DateTime]::UtcNow.AddHours(1); "
+                    "$script:launched = 0; $pwshExe = { $script:launched++; 'COOLDOWN_UNMET mean=50.0% threshold=15% waitedSec=0' }; "
+                    "$st = [pscustomobject]@{ slowProbeSec = 0 }; "
+                    "$r = Invoke-QuietProbe 'leg' 'thermal' 60 $st; "
+                    "[pscustomobject]@{ launched = $script:launched; expired = [bool]($r.PSObject.Properties['expiredBeforeDispatch'] -and $r.expiredBeforeDispatch); reads = $script:elReads }")
+                self.assertEqual(got["launched"], 1 if want_launch else 0, f"the re-probe {'was not launched' if want_launch else 'was launched past the cap on a stale admission'}: {got}")
+                self.assertEqual(got["expired"], not want_launch, got)
 
     def test_r6p1_a2_only_a_launched_row_is_a_heavy_predecessor_and_an_unknown_status_is_a_barrier(self) -> None:
         # adversary r6 A2 on 4dbd043e: a history row with status null (read as '') or NOT_RUN was taken as the launched predecessor, so the hot leg after it made its key heavy
@@ -1242,7 +1271,8 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
         self.assertIn("(Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }\n", runner.replace("\r\n", "\n"))
         self.assertRegex(runner.replace("\r\n", "\n"), r"\.sleepSec \}\n(?: *#[^\n]*\n)+ *if \(\$thermalActive\) \{ \$busySleep = \[int\]\[Math\]::Min\(\[double\]\$busySleep, [^\n]*\$deadline - \[DateTime\]::UtcNow[^\n]*\}\n {24}if \(\$busySleep -gt 0\) \{ Start-Sleep -Seconds \$busySleep \}")
         self.assertEqual(runner.count("Get-ThermalElapsedSec $thw -Ceiling"), 1, "the loop-top admission reads the ceiling")
-        self.assertEqual(runner.count("Get-ThermalElapsedSec $ThermalState -Ceiling"), 1, "so does the check inside the probe function")
+        # LEGS-2 r2 (adversary-0ef116c9.json A3): the probe function reads it twice, for the wait cut and again, fresh, for the admission right before the launch
+        self.assertEqual(runner.count("Get-ThermalElapsedSec $ThermalState -Ceiling"), 2, "so does the check inside the probe function, and its re-ask at the launch")
 
     def test_adversary_r4_a1_a5_a_leg_retry_after_a_finished_wait_starts_from_no_wait_and_the_receipt_keeps_the_wait(self) -> None:
         # hot twice (a wait of 1-2 s), then clear: the leg launches, which ends the thermal wait, and returns VENUE_NOT_QUIESCENT; the retry log stalls past the old deadline.

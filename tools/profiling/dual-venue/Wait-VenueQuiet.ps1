@@ -423,22 +423,38 @@ $UmRunProbeMinSec = 5
 # (identity cost alone total=25700-69190 ms on top of 24 s of sampling). p90, linear interpolation over the seven: 84 + 0.4 * (128 - 84) = 101.6, rounded up to 102 s. It stays
 # under um-run's 120 s run default, so the default budget still covers it. The r9 value of 40 s cut a thermal re-probe below its own run: um-run gave up UNRESOLVED, the gate exited 6
 # (VENUE_QUIET_UNKNOWN) and the batch stopped PROBE_VENUE_QUIET_UNKNOWN instead of DEADLINE.
-$UmRunProbeRunSec = 102
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r2 (fable key3 r1 B1 on 0ef116c9): the p90 above was still a CUT. With 107-423 s left the run budget went to 102-120 s and the claimed grace
+# to 0, under the slowest measured probe ($UmRunProbeSlowestSec, 128 s, which finished only under the uncut 120 s run budget plus 120 s of grace): um-run gave up UNRESOLVED at
+# claim + 102 s, the gate exited 6 and the batch stopped PROBE_VENUE_QUIET_UNKNOWN. With a hard cutoff the run budget and the claimed grace are now NEVER cut: um-run gets its uncut
+# $UmRunProbeRunSec run budget and $UmRunProbeGraceSec grace (their sum covers the slowest measured probe), and a room under them plus one queue second and the slack submits nothing.
+# $UmRunProbeRunSec stays the um-run run budget (the c270ccf0 / r11 rows read it as the measured-runtime floor, 120 >= the 102 s p90).
+$UmRunProbeRunSec = 120
+$UmRunProbeGraceSec = 120
+$UmRunProbeSlowestSec = 128
 function Get-UmRunProbeWaits([object]$LeftSec, [int]$AdmissionSec) {
     $w = [ordered]@{ TimeoutSec = 120; MaxQueueWaitSec = 300; MaxClaimedWaitSec = 120; MaxAdmissionWaitSec = $AdmissionSec }
     if ($null -eq $LeftSec) { return $w }
     $b = [long][Math]::Floor([Math]::Max(-1.0, [Math]::Min(31536000.0, [double]$LeftSec))) - $UmRunSlackSec
-    # r11 (key3 B1): FAIL CLOSED on room. Under the measured probe runtime plus one queue second (plus the slack) nothing is submitted ($null: GATE_CUTOFF phase=um-run-waits,
-    # exit 3, which the batch reads as GATE_BUSY and then ends DEADLINE at its loop top), never a probe cut below its own run (that ended exit 6, VENUE_QUIET_UNKNOWN)
-    if ($b -lt [Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec) + 1) { return $null }
-    # the run budget first (half the room, at least the measured probe runtime, never past 120), then the queue, the claimed grace and the admission wait from what is left (each at least 0)
-    $half = [long][Math]::Floor($b / 2.0)
-    $w.TimeoutSec = [int][Math]::Min(120L, [Math]::Max([long][Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec), $half))
-    $rest = $b - $w.TimeoutSec
+    # r11 (key3 B1), LEGS-2 r2 (fable key3 r1 B1): FAIL CLOSED on room. Under the uncut run budget and grace plus one queue second (plus the slack) nothing is submitted ($null:
+    # GATE_CUTOFF phase=um-run-waits, exit 3, which the batch reads as GATE_BUSY and then ends DEADLINE at its loop top), never a probe cut below its own run (that ended exit 6)
+    $run = [long][Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec)
+    if ($b -lt $run + $UmRunProbeGraceSec + 1) { return $null }
+    # the run budget and the claimed grace UNCUT, then the queue and the admission wait from what is left (the queue at least 1, the admission at least 0). A give-up of um-run on
+    # either of those two cut waits is the cutoff's refusal (Test-UmRunGaveUpOnCutWait), never VENUE_QUIET_UNKNOWN.
+    $w.TimeoutSec = [int]$run
+    $w.MaxClaimedWaitSec = [int]$UmRunProbeGraceSec
+    $rest = $b - $run - $UmRunProbeGraceSec
     $w.MaxQueueWaitSec = [int][Math]::Min(300L, $rest); $rest -= $w.MaxQueueWaitSec
-    $w.MaxClaimedWaitSec = [int][Math]::Min(120L, $rest); $rest -= $w.MaxClaimedWaitSec
     $w.MaxAdmissionWaitSec = [int][Math]::Min([long]$AdmissionSec, $rest)
     $w
+}
+# LEGS-2 r2 (the class sibling fable key3 r1 B1 named): the queue wait (as low as 1 s) and the admission wait (as low as 0 s) are still cut to fit the hard cutoff, and um-run's give-up
+# on either (RETRACTED at the queue ceiling; UNRESOLVED at the heavy-slot admission ceiling) ended VENUE_QUIET_UNKNOWN exit 6. Given up on a wait THIS script cut ($Waits below the
+# uncut ones), it is the cutoff's refusal (GATE_CUTOFF phase=um-run-waits, exit 3). Any other give-up, or one on an uncut wait, stays what it was (probe-failed, exit 6).
+function Test-UmRunGaveUpOnCutWait([string]$Message, $Waits) {
+    if ($null -eq $Waits -or $null -eq $hardCutoff) { return $false }
+    $d = Get-UmRunProbeWaits $null $MaxAdmissionWaitSec
+    ($Message -match '^RETRACTED:' -and $Waits.MaxQueueWaitSec -lt $d.MaxQueueWaitSec) -or ($Message -match '^UNRESOLVED: .*heavy-slot admission gate' -and $Waits.MaxAdmissionWaitSec -lt $d.MaxAdmissionWaitSec)
 }
 # r9 pass 2 (adversary-84291577.json A1): the one report spelling of both um-run refusals (too little left for its waits; still running at the cutoff)
 # r9 pass 3 (adversary-bab29ded.json A1): -PastCutoff (um-run still running AT the hard cutoff) writes the line to stdout only and exits 3 itself: the -GateLog append can stall on a
@@ -459,12 +475,22 @@ $script:UmRunWorker = {
 # r9 pass 2 (adversary-84291577.json A1): the um-run call on its own runspace, waited for until the hard cutoff on the monotonic clock (WaitOne; Get-WaitNowUtc is $t0 plus the Stopwatch
 # time since $t0Ts). Past it: .timedOut, the runspace is asked to stop and is not waited for (a thread blocked in share I/O ends with this process). Else .out is the call's output, and a
 # terminating error inside um-run is rethrown with its own message, as the in-process call threw it.
+# LEGS-2 r2 (sol r1 B1 = adversary-0ef116c9.json A1): the waits um-run gets ($CallArgs[4], the worker's $umWaits) are NOT the ones the caller computed before this runspace was
+# prepared: a caller held in the preparation (150 s left at the caller's read, 30 s at the launch) launched um-run with waits totalling ~150 s. They are computed FRESH here, from the
+# clock read immediately before BeginInvoke (Get-UmRunProbeWaits), into the dictionary the worker was handed; too little room then (the cutoff passed, or under the uncut run budget,
+# grace, a queue second and the slack) launches nothing (.notStarted). $script:UmRunLaunchWaits keeps the waits um-run was launched with (Test-UmRunGaveUpOnCutWait reads them).
+$script:UmRunLaunchWaits = $null
 function Invoke-UmRunByHardCutoff([object[]]$CallArgs) {
+    $script:UmRunLaunchWaits = $null
     $ps = [PowerShell]::Create()
     [void]$ps.AddScript($script:UmRunWorker.ToString())
-    foreach ($a in $CallArgs) { [void]$ps.AddArgument($a) }
-    # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked after the runspace is prepared and immediately before the launch: past the cutoff um-run is NOT called (.notStarted, nothing submitted)
-    if (Test-HardCutoffPassed) { $ps.Dispose(); return [pscustomobject]@{ timedOut = $false; notStarted = $true; out = @() } }
+    $launchWaits = [ordered]@{}
+    for ($i = 0; $i -lt $CallArgs.Count; $i++) { if ($i -eq 4) { [void]$ps.AddArgument($launchWaits) } else { [void]$ps.AddArgument($CallArgs[$i]) } }
+    # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling), r2 (sol r1 B1): asked after the runspace is prepared and immediately before the launch, on a FRESH clock read: past the cutoff,
+    # or with too little room left for um-run's waits, um-run is NOT called (.notStarted, nothing submitted)
+    $fresh = $(if (Test-HardCutoffPassed) { $null } else { Get-UmRunProbeWaits ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds $MaxAdmissionWaitSec })
+    if ($null -eq $fresh) { $ps.Dispose(); return [pscustomobject]@{ timedOut = $false; notStarted = $true; out = @() } }
+    foreach ($k in @($fresh.Keys)) { $launchWaits[$k] = $fresh[$k] }; $script:UmRunLaunchWaits = $fresh
     $h = $ps.BeginInvoke()
     $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
     if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ timedOut = $true; notStarted = $false; out = @() } }
@@ -1823,9 +1849,11 @@ while ($true) {
         $naUtc = [DateTime]::UtcNow; $naTs = [Diagnostics.Stopwatch]::GetTimestamp()
         $umNotAfter['NotAfterUtc'] = (Get-HardCutoffNotAfterUtc $hardWallUtc $HardCutoffTs $naUtc $naTs ([double][Diagnostics.Stopwatch]::Frequency)).ToString('o')
     }
-    # r9 (adversary-c270ccf0.json A1): um-run's own waits are cut to the time left before the hard cutoff, read here, the last clock read before um-run (Get-UmRunProbeWaits)
+    # r9 (adversary-c270ccf0.json A1): um-run's own waits are cut to the time left before the hard cutoff (Get-UmRunProbeWaits). LEGS-2 r2 (sol r1 B1): this read is the EARLY
+    # refusal only (too little room already: nothing more is prepared); with a hard cutoff the waits um-run is launched with are computed again, fresh, in Invoke-UmRunByHardCutoff
+    # immediately before its launch, never these
     $umWaits = Get-UmRunProbeWaits $(if ($null -ne $hardCutoff) { ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds } else { $null }) $MaxAdmissionWaitSec
-    if ($null -eq $umWaits) { Write-UmRunWaitsCutoff "(written, not submitted): under $([Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec) + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+    if ($null -eq $umWaits) { Write-UmRunWaitsCutoff "(written, not submitted): under $([Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec) + $UmRunProbeGraceSec + 1 + $UmRunSlackSec) s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
     # r9 pass 2 (adversary-84291577.json A1): the cut waits bound um-run's own polling, not a stall inside it (a share-root GetAttributes, a job copy) or its wall-clock deadlines
     # (a clock stepped back stretches them). With a hard cutoff the call runs on its own runspace and is waited for on the MONOTONIC clock only until the cutoff (Invoke-UmRunByHardCutoff);
     # past it nothing is read or published (GATE_CUTOFF phase=um-run-waits, exit 3, or a measured earlier reading's verdict, which Stop-AtHardCutoffBeforeVerdict then refuses too).
@@ -1834,7 +1862,7 @@ while ($true) {
     try {
         $umRes = $(if ($null -eq $hardCutoff) { [pscustomobject]@{ timedOut = $false; notStarted = $false; out = @(& $script:UmRunWorker @umArgs) } } else { Invoke-UmRunByHardCutoff $umArgs })
         # r9 pass 3 (adversary-bab29ded.json A1): past the cutoff the report is stdout only and the exit 3 is Write-UmRunWaitsCutoff's own (no log append, nothing after it)
-        if ($umRes.notStarted) { Write-UmRunWaitsCutoff "(written, not submitted): the caller's -HardCutoffUtc/-HardCutoffTs passed while the um-run call was being prepared, no probe submitted"; if ($null -ne $last) { break }; exit 3 }
+        if ($umRes.notStarted) { Write-UmRunWaitsCutoff "(written, not submitted): at the um-run launch the caller's -HardCutoffUtc/-HardCutoffTs had passed or left under $([Math]::Max($UmRunProbeMinSec, $UmRunProbeRunSec) + $UmRunProbeGraceSec + 1 + $UmRunSlackSec) s (um-run's uncut run budget and grace, a queue second and the slack), no probe submitted"; if ($null -ne $last) { break }; exit 3 }
         if ($umRes.timedOut) { Write-UmRunWaitsCutoff "(submitted, not answered by the cutoff): um-run was still running at the caller's -HardCutoffUtc/-HardCutoffTs (a stall inside it, or its wall clock stepped), no reading published" -PastCutoff }
         $out = @($umRes.out)
         $r = if ($out.Count -gt 0) { $out[-1] } else { $null }
@@ -1847,6 +1875,9 @@ while ($true) {
             $probe = $line.Substring('VENUE_QUIET='.Length) | ConvertFrom-Json
         } else { $why = "no VENUE_QUIET line (exit $($r.exitCode))"; $whyKind = 'no-VENUE_QUIET-line' }
     } catch { $why = [string]$_.Exception.Message; $whyKind = 'probe-failed' }
+    # LEGS-2 r2 (fable key3 r1 B1, the class sibling): um-run gave up on a queue or admission wait this script CUT to fit the hard cutoff: that is the cutoff's refusal (exit 3, or
+    # the earlier reading's verdict), never VENUE_QUIET_UNKNOWN exit 6 caused by the cut
+    if ($whyKind -ceq 'probe-failed' -and (Test-UmRunGaveUpOnCutWait $why $script:UmRunLaunchWaits)) { Write-UmRunWaitsCutoff "(submitted, given up by um-run on a wait cut to fit the cutoff): $why"; if ($null -ne $last) { break }; exit 3 }
     # HOST ECHO: the probe reports the machine it ran on. An acknowledged alias of ANOTHER host's share (or any share that is not this venue's) would measure that
     # host, so the answer must come from this venue's expectedHost (case-insensitive) before any verdict is printed for it.
     if ($null -ne $probe -and [string]$probe.host -ne $expectedHost) {

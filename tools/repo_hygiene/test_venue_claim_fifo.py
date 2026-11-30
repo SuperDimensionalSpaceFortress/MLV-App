@@ -913,11 +913,11 @@ exit $LASTEXITCODE
         ps_cases = ", ".join(f"@({float(left)!r}, {adm})" for left, adm in cases)
         script = (
             "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
-            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec', 'UmRunProbeGraceSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
             ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
             "$rows = @(foreach ($c in @(" + ps_cases + ")) { $w = Get-UmRunProbeWaits ([double]$c[0]) ([int]$c[1]); if ($null -eq $w) { $null } else { [pscustomobject]$w } })\n"
             "$none = Get-UmRunProbeWaits $null 7200\n"
-            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slack = $UmRunSlackSec; min = $UmRunProbeMinSec; run = $UmRunProbeRunSec; rows = $rows; none = [pscustomobject]$none })\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slack = $UmRunSlackSec; min = $UmRunProbeMinSec; run = $UmRunProbeRunSec; grace = $UmRunProbeGraceSec; rows = $rows; none = [pscustomobject]$none })\n"
         )
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
@@ -926,7 +926,9 @@ exit $LASTEXITCODE
         self.assertEqual(got["none"], defaults(7200), "no hard cutoff: the defaults, unchanged")
         slack = got["slack"]
         # r11 (key3 B1): the refusal floor is the MEASURED probe runtime (never a run budget cut below it), so "too little left" is under that plus a queue second and the slack
-        minimum = max(got["min"], got["run"])
+        # LEGS-2 r2 (fable key3 r1 B1): and the claimed grace is never cut either, so the floor is the uncut run budget plus that grace
+        run_floor = max(got["min"], got["run"])
+        minimum = run_floor + got["grace"]
         self.assertGreaterEqual(slack, 1)
         self.assertEqual(len(got["rows"]), len(cases))
         for (left, adm), w in zip(cases, got["rows"]):
@@ -940,7 +942,8 @@ exit $LASTEXITCODE
                 for k, d in defaults(adm).items():
                     self.assertLessEqual(w[k], d, f"{k} raised above its default: {w}")
                     self.assertGreaterEqual(w[k], 0, w)
-                self.assertGreaterEqual(w["TimeoutSec"], minimum, w)
+                self.assertGreaterEqual(w["TimeoutSec"], run_floor, w)
+                self.assertGreaterEqual(w["MaxClaimedWaitSec"], got["grace"], f"the claimed grace is cut: {w}")
                 self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
                 # adversary-9da9fdab.json A2, r11 key3 B1: every submitted probe's run budget covers the measured probe run (a probe cut below it ended exit 6, not DEADLINE)
                 self.assertGreaterEqual(w["TimeoutSec"], got["run"], f"the run budget is cut below the probe job's measured run: {whole} s left, {w}")
@@ -964,20 +967,22 @@ exit $LASTEXITCODE
         lefts = (100, 105, 106, 107, 110, 150, 209, 210, 250, 700, 10 ** 6)
         script = (
             "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
-            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
+            "foreach ($n in 'UmRunSlackSec', 'UmRunProbeMinSec', 'UmRunProbeRunSec', 'UmRunProbeGraceSec') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true).Extent.Text)) }\n"
             ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-UmRunProbeWaits' }, $true).Extent.Text))\n"
             "$rows = @(foreach ($l in @(" + ", ".join(str(x) for x in lefts) + ")) { $w = Get-UmRunProbeWaits ([double]$l) 7200; if ($null -eq $w) { 'null' } else { [string]$w.TimeoutSec } })\n"
-            "ConvertTo-Json -Compress -InputObject ([ordered]@{ slack = $UmRunSlackSec; run = $UmRunProbeRunSec; rows = $rows })\n"
+            "ConvertTo-Json -Compress -InputObject ([ordered]@{ slack = $UmRunSlackSec; run = $UmRunProbeRunSec; grace = $UmRunProbeGraceSec; rows = $rows })\n"
         )
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         got = json.loads(out.stdout.strip().splitlines()[-1])
-        run, slack = got["run"], got["slack"]
+        run, slack, grace = got["run"], got["slack"], got["grace"]
         self.assertGreaterEqual(run, math.ceil(p90), f"the probe runtime constant is below the measured Bachelor p90 ({float(p90)} s): {run}")
         self.assertLessEqual(run, 120, "the measured runtime fits um-run's 120 s run default")
+        # LEGS-2 r2 (fable key3 r1 B1): the uncut run budget plus the uncut grace cover the SLOWEST measured probe, not only its p90
+        self.assertGreaterEqual(run + grace, max(self.MEASURED_BACHELOR_PROBE_SEC), "the run budget and grace do not cover the slowest measured probe")
         for left, row in zip(lefts, got["rows"]):
             with self.subTest(left=left):
-                if left - slack < run + 1:
+                if left - slack < run + grace + 1:
                     self.assertEqual(row, "null", f"{left} s left is under the measured run plus a queue second and the slack, yet a probe would be submitted: TimeoutSec {row}")
                 else:
                     self.assertNotEqual(row, "null", f"{left} s left has room for the measured run, yet nothing is submitted")
@@ -1001,6 +1006,137 @@ exit $LASTEXITCODE
         # and the batch reads that exit 3 as GATE_BUSY (a retry whose loop top ends DEADLINE), never as VENUE_QUIET_UNKNOWN (exit 6, PROBE_VENUE_QUIET_UNKNOWN)
         batch = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertIn("        3 { 'GATE_BUSY' }", batch)
+
+    # ---------------------------------------------------------------- BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r2 (sol r1 B1 = adversary-0ef116c9.json A1; fable key3 r1 B1)
+    # THE ONE RULE: with a hard cutoff a probe is submitted only when um-run's UNCUT run budget and claimed grace (together they cover the slowest measured Bachelor probe), one
+    # queue second and the slack fit the room left, computed FRESH from the clock immediately before the um-run launch (never from waits cached before the runspace was prepared);
+    # otherwise GATE_CUTOFF phase=um-run-waits, exit 3. And a give-up of um-run on a queue or admission wait this script cut is that same refusal, never VENUE_QUIET_UNKNOWN exit 6.
+    PROBE_CONSTANTS = ("UmRunSlackSec", "UmRunProbeMinSec", "UmRunProbeRunSec", "UmRunProbeGraceSec", "UmRunProbeSlowestSec")
+
+    def probe_constants_ps(self) -> str:
+        return ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + str(QUIET).replace("'", "''") + "', [ref]$null, [ref]$null)\n"
+                "foreach ($n in '" + "', '".join(self.PROBE_CONSTANTS) + "') { Set-Variable -Name $n -Value $null; $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq ('$' + $n) }, $true); if ($a) { . ([scriptblock]::Create($a.Extent.Text)) } }\n")
+
+    def test_r13_fable_key3_b1_a_submitted_probe_keeps_the_uncut_run_budget_and_grace_that_cover_the_slowest_measured_probe(self) -> None:
+        # fable key3 r1 B1 on 0ef116c9: with 107-423 s left Get-UmRunProbeWaits cut the claimed grace to 0 (and the run budget to 102-120 s), below the 128 s probe of the measured set:
+        # um-run gave up UNRESOLVED at claim + 102 s, the gate exited 6 (VENUE_QUIET_UNKNOWN) and the batch stopped PROBE_VENUE_QUIET_UNKNOWN instead of DEADLINE. Every submitted
+        # probe now keeps um-run's uncut run budget (120 s) and claimed grace (120 s), whose sum covers the slowest measured probe; under that room nothing is submitted.
+        slowest = max(self.MEASURED_BACHELOR_PROBE_SEC)
+        lefts = (100, 107, 150, 200, 243, 244, 248, 249, 250, 300, 423, 424, 545, 546, 700, 10 ** 6)
+        script = (self.probe_constants_ps() + self.lift("Get-UmRunProbeWaits")
+                  + "$rows = @(foreach ($l in @(" + ", ".join(str(x) for x in lefts) + ")) { $w = Get-UmRunProbeWaits ([double]$l) 120; if ($null -eq $w) { $null } else { [pscustomobject]$w } })\n"
+                  "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ slowest = $UmRunProbeSlowestSec; rows = $rows })\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["slowest"], slowest, "the script's slowest measured probe is the measured set's")
+        self.assertEqual(len(got["rows"]), len(lefts))
+        for left, w in zip(lefts, got["rows"]):
+            with self.subTest(left=left):
+                if w is None:
+                    continue
+                self.assertEqual((w["TimeoutSec"], w["MaxClaimedWaitSec"]), (120, 120), f"{left} s left: um-run's run budget or claimed grace was cut: {w}")
+                self.assertGreaterEqual(w["TimeoutSec"] + w["MaxClaimedWaitSec"], slowest, w)
+                self.assertGreaterEqual(w["MaxQueueWaitSec"], 1, w)
+                self.assertLessEqual(sum(w.values()) + 4, left, w)
+        self.assertIsNone(got["rows"][lefts.index(150)], "150 s left (fable's input) has no room for the uncut run budget and grace, yet a probe would be submitted")
+        self.assertIsNotNone(got["rows"][-1], "the control (room for every default) submits")
+        # the process row: the real script (its own measured constants), a fake um-run, -HardCutoffUtc now+150 s: nothing submitted, exit 3, never 6 / VENUE_QUIET_UNKNOWN
+        share = self.case / "empty-share-r13-fable-b1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        quiet, root = self.fake_umrun_tree("r13-fable-b1", [{"samples": [1, 1, 1]}], measured_runtime=True)
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=150)).replace(microsecond=0)
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r13-fable-b1"),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-MaxAdmissionWaitSec", "120", "-HardCutoffUtc", utc_iso(cutoff)]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        text, hung = self.run_reaped(proc, 120)
+        self.assertFalse(hung, text)
+        self.assertEqual(self.umrun_call_starts(root), [], f"a probe was submitted with too little room for the uncut run budget and grace: {text}")
+        self.assertEqual(proc.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r13_sol_b1_the_um_run_waits_are_computed_fresh_at_the_launch_not_cached_before_the_preparation(self) -> None:
+        # sol r1 B1 = adversary-0ef116c9.json A1: the waits were computed (150 s left) BEFORE the um-run runspace was prepared, and the launch only asked whether the cutoff had
+        # passed, so a caller held in the preparation until 30 s were left launched um-run with waits totalling ~150 s. (1) the subject's own Invoke-UmRunByHardCutoff handed waits
+        # cached at 300 s left, the cutoff now 30 s out: um-run is NOT launched (.notStarted); the control (400 s out) launches it with waits computed at the launch.
+        for name, offset, want_run in (("stale-cache-30s-left", 30, False), ("control-400s-left", 400, True)):
+            with self.subTest(case=name):
+                marker = self.case / f"umrun-r13-sol-b1-{name}.json"
+                script = (
+                    "Set-StrictMode -Version 2\n" + self.probe_constants_ps() + self.lift("Test-HardCutoffPassed", "Get-UmRunProbeWaits", "Invoke-UmRunByHardCutoff")
+                    + "$MaxAdmissionWaitSec = 120; function Get-WaitNowUtc { [DateTime]::UtcNow }\n"
+                    "$cached = Get-UmRunProbeWaits 300.0 120\n"
+                    f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset})\n"
+                    "$script:UmRunWorker = { param($umRun, $jobFile, $jobId, $agentShare, $umWaits, $umNotAfter) [IO.File]::WriteAllText($umRun, (ConvertTo-Json -Compress -InputObject ([pscustomobject]$umWaits))); 'ok' }\n"
+                    f"$r = Invoke-UmRunByHardCutoff @('{marker}', 'job', 'id', 'share', $cached, @{{}})\n"
+                    "ConvertTo-Json -Compress -InputObject ([ordered]@{ cachedNull = ($null -eq $cached); notStarted = [bool]$r.notStarted; timedOut = [bool]$r.timedOut })\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                got = json.loads(out.stdout.strip().splitlines()[-1])
+                self.assertFalse(got["cachedNull"], got)
+                self.assertEqual(marker.exists(), want_run, f"um-run {'was not launched' if want_run else 'was launched with waits cached before the preparation'}: {got}")
+                self.assertEqual(got["notStarted"], not want_run, got)
+                self.assertFalse(got["timedOut"], got)
+                if want_run:
+                    w = json.loads(marker.read_text(encoding="utf-8"))
+                    self.assertEqual((w["TimeoutSec"], w["MaxClaimedWaitSec"]), (120, 120), w)
+                    self.assertLessEqual(sum(w.values()) + 4, offset, f"the launched waits outlive the hard cutoff: {w}")
+        # (2) the whole script: the caller is held inside the um-run preparation (after its AddScript) until 5 s before a cutoff 20 s out, so the room is under the floor at the
+        # launch: nothing is submitted, exit 3 (GATE_CUTOFF phase=um-run-waits), never a probe answer
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=20)).replace(microsecond=0)
+        anchor = "    [void]$ps.AddScript($script:UmRunWorker.ToString())\n"
+        quiet, root = self._seamed_quiet_tree("r13-sol-b1", anchor, anchor + "    " + self._hold_until(cutoff - timedelta(seconds=5)) + "\n")
+        share = self.case / "empty-share-r13-sol-b1"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / "quiet-work-r13-sol-b1"), "-AgentShare", str(share),
+                "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0",
+                "-ForeignFloorProbes", "0", "-MaxAdmissionWaitSec", "120", "-HardCutoffUtc", utc_iso(cutoff)]
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        text, hung = self.run_reaped(p, 120)
+        self.assertFalse(hung, text)
+        self.assertEqual(self.umrun_call_starts(root), [], f"um-run was launched with waits cached before its preparation: {text}")
+        self.assertEqual(p.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(written, not submitted\)", text)
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+
+    def test_r13_class_a_um_run_give_up_on_a_wait_this_script_cut_is_gate_cutoff_never_exit_6(self) -> None:
+        # the class sibling fable key3 r1 B1 named: the queue wait (cut to what is left, as low as 1 s) and the admission wait (as low as 0 s) are still cut to fit the cutoff, and
+        # um-run's give-up on either (RETRACTED at the queue ceiling; UNRESOLVED at the admission ceiling) ended exit 6. A fake um-run that gives up that way: with a hard cutoff (the
+        # waits cut) it is GATE_CUTOFF exit 3; without one (the defaults, nothing cut) it stays VENUE_QUIET_UNKNOWN exit 6.
+        give_ups = (
+            ("retracted", "RETRACTED: venue-quiet-probe-x reached its queue wait ceiling (-MaxQueueWaitSec 1s, 1s elapsed) with no marker ever appearing"),
+            ("admission", "UNRESOLVED: venue-quiet-probe-x was held unlaunched in the agent's heavy-slot admission gate (marker last read as admission-wait, never launched) for the full -MaxAdmissionWaitSec (0s)"),
+        )
+        for name, msg in give_ups:
+            for cut in (True, False):
+                with self.subTest(give_up=name, cut=cut):
+                    quiet, root = self.fake_umrun_tree(f"r13-class-{name}-{cut}", [{"samples": [1, 1, 1]}])
+                    (root / "um-run.ps1").write_text("param([string]$ScriptPath, [string]$JobId, [string]$AgentShare, [int]$TimeoutSec, [int]$MaxQueueWaitSec, [int]$MaxClaimedWaitSec, [int]$MaxAdmissionWaitSec, [string]$NotAfterUtc)\n"
+                                                      "[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'fake-umrun-calls.txt'), ('1 {0}' -f [DateTime]::UtcNow.ToString('o')) + \"`n\")\n"
+                                                      f"throw '{msg.replace(chr(39), chr(39) * 2)}'\n", encoding="utf-8")
+                    share = self.case / f"empty-share-r13-class-{name}-{cut}"
+                    (share / "inbox").mkdir(parents=True)
+                    (share / "running").mkdir()
+                    extra = ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=40))] if cut else []
+                    argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(self.case / f"quiet-work-r13-class-{name}-{cut}"),
+                            "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "3", "-MaxGateSec", "3", "-GatePollSec", "1", "-RecheckSec", "1",
+                            "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-MaxAdmissionWaitSec", "120", *extra]
+                    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    text, hung = self.run_reaped(p, 120)
+                    self.assertFalse(hung, text)
+                    self.assertGreaterEqual(len(self.umrun_call_starts(root)), 1, text)
+                    if cut:
+                        self.assertEqual(p.returncode, 3, f"a give-up on a wait cut to fit the hard cutoff ended {p.returncode}, not exit 3: {text}")
+                        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=um-run-waits job=venue-quiet-probe-\S+ \(submitted, given up by um-run on a wait cut to fit the cutoff\)", text)
+                        self.assertNotRegex(text, r"(?m)^VENUE_QUIET_UNKNOWN ", text)
+                    else:
+                        self.assertEqual(p.returncode, 6, f"control: an uncut give-up is VENUE_QUIET_UNKNOWN: {text}")
+                        self.assertRegex(text, r"(?m)^VENUE_QUIET_UNKNOWN mean=UNKNOWN .*reason=probe-failed", text)
 
     def test_r11_sol_s1_a_read_retry_append_that_reaches_the_hard_cutoff_takes_no_sleep(self) -> None:
         # sol S1 on b73beafc: Read-GateCounts admitted its retry delay BEFORE the GATE_READ_RETRY append, so an append that returned at the hard cutoff was still followed by the
@@ -1103,6 +1239,10 @@ exit $LASTEXITCODE
     # ---------------------------------------------------------------- LEGS-2 r1 (adversary-23f9e1d1.json A1, A2)
     # DEFECT_CLASS: a cutoff check placed before (not between) the steps that consume the room. ONE rule at every step boundary: parse the cutoff first, and ask it immediately
     # before EACH new share read / write / runspace launch. A step already in flight finishes; the refusal after it is exit 3.
+    # LEGS-2 r2 (sol r1 B1): Invoke-UmRunByHardCutoff computes um-run's waits fresh at the launch (Get-UmRunProbeWaits); a unit row about the cutoff ask alone stubs that with room
+    UMRUN_WAITS_STUB = ("function Get-UmRunProbeWaits($l, $a) { [ordered]@{ TimeoutSec = 1; MaxQueueWaitSec = 1; MaxClaimedWaitSec = 0; MaxAdmissionWaitSec = 0 } }\n"
+                        "$MaxAdmissionWaitSec = 0\n")
+
     @staticmethod
     def lift(*names: str) -> str:
         """PowerShell that dot-sources the named functions of the subject (taken from its AST). A name the subject does not define is skipped, so a RED run fails on behaviour."""
@@ -1202,6 +1342,7 @@ exit $LASTEXITCODE
                 script = (
                     self.lift("Test-HardCutoffPassed", "Add-GateLogLineByHardCutoff", "Invoke-UmRunByHardCutoff")
                     + appender[0] + "\n"
+                    + self.UMRUN_WAITS_STUB +
                     "$script:GateLogPs = $null; $script:GateLogGivenUp = $false\n"
                     f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
                     f"$GateLog = '{log}'; $markerPath = '{marker}'\n"
@@ -1309,7 +1450,7 @@ exit $LASTEXITCODE
         for name, offset, worker, want in (("completed", "60", "{ 'ok' }", (False, False)), ("not-started", "-5", "{ 'ok' }", (True, False)), ("timed-out", "1", "{ Start-Sleep -Seconds 6; 'late' }", (False, True))):
             with self.subTest(case=f"unit-{name}"):
                 script = (
-                    "Set-StrictMode -Version 2\n" + self.lift("Test-HardCutoffPassed", "Invoke-UmRunByHardCutoff")
+                    "Set-StrictMode -Version 2\n" + self.lift("Test-HardCutoffPassed", "Invoke-UmRunByHardCutoff") + self.UMRUN_WAITS_STUB
                     + f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
                     f"$script:UmRunWorker = {worker}\n"
                     "$r = Invoke-UmRunByHardCutoff @()\n"
@@ -1371,7 +1512,12 @@ exit $LASTEXITCODE
             b = body(fn)
             self.assertEqual(b.count("BeginInvoke()"), 1, b)
             at = b.index("BeginInvoke()")
-            self.assertTrue(0 < at - b.rindex("Test-HardCutoffPassed", 0, at) < 160, f"{fn}: the cutoff is not asked immediately before the launch")
+            # LEGS-2 r2 (sol r1 B1): the um-run launch asks the cutoff and computes its waits fresh in one statement, then hands them over (in memory) and launches
+            near = 160 if fn == "Add-GateLogLineByHardCutoff" else 480
+            self.assertTrue(0 < at - b.rindex("Test-HardCutoffPassed", 0, at) < near, f"{fn}: the cutoff is not asked immediately before the launch")
+            if fn == "Invoke-UmRunByHardCutoff":
+                self.assertLess(b.rindex("Test-HardCutoffPassed", 0, at), b.rindex("Get-UmRunProbeWaits", 0, at), "the waits are not computed after the cutoff ask")
+                self.assertGreater(b.rindex("Get-UmRunProbeWaits", 0, at), b.index("AddArgument"), "the launch waits are computed before the runspace preparation")
             self.assertGreater(b.index("Test-HardCutoffPassed"), b.index("AddScript"), f"{fn}: the ask is before the runspace preparation")
         # (d) the raw-evidence write and the job-file write are asked AFTER their path preparation (adversary-915c99c5.json A1), immediately before the write
         raw = src.index('$rawPath = Join-Path $WorkDir')
@@ -1579,6 +1725,9 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         import re
         new, n = re.subn(r"(?m)^\$UmRunProbeRunSec = \d+$", f"$UmRunProbeRunSec = {self.FAKE_PROBE_RUN_SEC}", text.replace("\r\n", "\n"))
         self.assertEqual(n, 1, "the probe runtime is one top-level assignment")
+        # LEGS-2 r2: and its claimed grace (kept uncut with a hard cutoff) is the fake's too: it answers at once, so it needs none
+        new, n = re.subn(r"(?m)^\$UmRunProbeGraceSec = \d+$", "$UmRunProbeGraceSec = 0", new)
+        self.assertLessEqual(n, 1, "the probe grace is at most one top-level assignment")
         return new
 
     def fake_umrun_tree(self, name: str, steps: list[dict], measured_runtime: bool = False) -> tuple[Path, Path]:
