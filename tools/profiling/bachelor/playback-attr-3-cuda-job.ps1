@@ -481,8 +481,8 @@ param(
     # CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the asymmetric playback OpenMP team partition (MLVAPP_PLAYBACK_RECON_OMP_THREADS=<r> and
     # MLVAPP_PLAYBACK_PREP_OMP_THREADS=<p> in the app's env list). Both or neither; 0 (the default) passes nothing and the emitted job is the text it was
     # before these parameters.
-    [ValidateRange(0, 16)][int]$ReconOmpThreads = 0,
-    [ValidateRange(0, 16)][int]$PrepOmpThreads = 0,
+    [ValidateRange(0, 20)][int]$ReconOmpThreads = 0,
+    [ValidateRange(0, 20)][int]$PrepOmpThreads = 0,
 
     # PLAYBACK-SCOPES-OPTION-1: the live scope the smoke forces on (the smoke runner's -Scope -> the app's --scope, which also shows the
     # edit area). '' or 'none' (the default) keeps -Scope none: the emitted job is the text it was before this parameter.
@@ -518,7 +518,7 @@ param(
     # VENUE-LEG-PLAYBACK-MAX-THREADS-ARG-1: the app's playback worker-thread cap for the run, forwarded as the smoke runner's EXISTING -Threads <n> (the
     # runner sets MLVAPP_PLAYBACK_MAX_THREADS=<n> for the app and records playbackMaxThreads in its result.json). 0 (the default) passes nothing: the
     # emitted job is the text it was before this parameter.
-    [ValidateRange(0, 16)][int]$PlaybackMaxThreads = 0
+    [ValidateRange(0, 20)][int]$PlaybackMaxThreads = 0
 )
 
 $ErrorActionPreference = 'Stop'
