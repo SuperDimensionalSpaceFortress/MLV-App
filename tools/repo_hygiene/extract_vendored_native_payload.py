@@ -13,13 +13,12 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .hidden_spawn import no_window_flags
+from .git_env import run_git
 from .vendored_native_payloads import (
     DEFAULT_MANIFEST,
     ArchiveView,
@@ -48,13 +47,7 @@ def _require_literally_tracked(repo_root: Path, relative: str, label: str) -> No
     is ``:(literal)`` and the one returned row must name exactly ``relative``.
     """
     try:
-        tracked = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z", "--error-unmatch", "--stage", "--", f":(literal){relative}"],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=no_window_flags(),
-        )
+        tracked = run_git(repo_root, "ls-files", "-z", "--error-unmatch", "--stage", "--", f":(literal){relative}")
     except OSError as exc:
         raise PayloadIntegrityError(f"{label} cannot verify Git tracking: {exc}") from exc
     _require(tracked.returncode == 0, f"{label} must be Git-tracked at exactly this path: {relative}")

@@ -415,6 +415,9 @@ function Install-PinnedVendoredPayload {
         # (the path the extractor, the report check and any recovery used). An install whose folder was not pinned never starts a child.
         outputPinned  = $false
         outputDir     = ''
+        # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary e9d903be-A3): the stable typed token of a refusal that is about the extractor
+        # itself, not the payload. Empty unless one applies; today only 'extractor-contract-unsupported'.
+        refusal       = ''
     }
     # Every step fills $result; anything that throws (a locked installed file, an unreadable report) is a
     # typed ok=false here, never an exception past the caller's own failure branch.
@@ -588,6 +591,19 @@ function Invoke-PinnedPayloadInstall {
     # re-read in the very folder the child installed into (it cannot be renamed and replaced in between); released in the finally at
     # the end of this function.
     if ($result.exitCode -ne 0) {
+        # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary e9d903be-A3, PR 862 r11 Grok G12): a -RepoRoot checkout whose extractor
+        # predates --transaction-id / --record-only / --verify-installed makes argparse print its usage and exit 2 before anything runs.
+        # That is a refusal about the EXTRACTOR, so it carries one stable token, the extractor's path and the flags it was asked to honour,
+        # instead of a bare exit code. Fail-closed as before: ok stays $false, nothing was installed, the exit code is still reported.
+        # A current extractor's own failures exit 1 (or run on), so they never take this branch.
+        $stderrTrim = ([string]$result.stderr).Trim()
+        if ($result.exitCode -eq 2 -and $stderrTrim -match '(?m)^usage:') {
+            $extractorPath = Join-Path $RepoRoot 'tools\repo_hygiene\extract_vendored_native_payload.py'
+            $errorLine = @($stderrTrim -split "`r?`n" | Where-Object { $_ -match 'error:' } | Select-Object -First 1)
+            $result.refusal = 'extractor-contract-unsupported'
+            $result.reason = "extractor-contract-unsupported: the extractor $extractorPath rejected the arguments this wrapper must pass (--transaction-id, --record-only, --verify-installed): that RepoRoot checkout predates the extractor contract; nothing was installed; use a RepoRoot whose extractor accepts them$(if ($errorLine) { " [$([string]$errorLine[0])]" })"
+            return [pscustomobject]$result
+        }
         $result.reason = "the extractor exited $($result.exitCode): $($result.stderr.Trim())"
         return [pscustomobject]$result
     }
