@@ -60,7 +60,9 @@ $trio = -not [string]::IsNullOrWhiteSpace($FilmReceipt)
 # LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2, r2 A1 siblings): ValidateSet binds any letter case (-ThirdFlavor FILM) and
 # ignores format characters (FILM + U+200B); every check below compares ordinally and the composer and record carry the
 # value, so it is replaced by the ValidateSet member it equals ordinally ignoring case only, and anything else is refused.
-$thirdFlavorNames = @($MyInvocation.MyCommand.Parameters['ThirdFlavor'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } | ForEach-Object { $_.ValidValues })
+# r4: a literal copy of the ValidateSet above (LookFlavorSpellingIsCanonicalTests holds the two equal, in order), never read back
+# through $MyInvocation, the same as the job generator's (a session root to the spliced-body scan).
+$thirdFlavorNames = @('film', 'vision50d')
 $thirdFlavorCanonical = @($thirdFlavorNames | Where-Object { [string]::Equals([string]$_, $ThirdFlavor, [StringComparison]::OrdinalIgnoreCase) })
 if ($thirdFlavorCanonical.Count -ne 1) { throw "PAIR_THIRD_FLAVOR_NOT_CANONICAL -ThirdFlavor '$ThirdFlavor' is not one of $($thirdFlavorNames -join ', ') (ordinal, ignoring case only)" }
 $ThirdFlavor = [string]$thirdFlavorCanonical[0]

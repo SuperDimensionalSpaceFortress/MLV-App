@@ -554,7 +554,9 @@ if ($ForceLookAssist -and -not $PSBoundParameters.ContainsKey('LookFlavor')) { $
 # spelling exactly and the job compares ordinally (-ceq). The bound flavor is replaced by the ValidateSet member it equals
 # ordinally, ignoring case only; anything else is refused. The env var, the summary's lookFlavor and lookFlavorHonored then
 # all carry the spelling the app reports.
-$lookFlavorNames = @($MyInvocation.MyCommand.Parameters['LookFlavor'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } | ForEach-Object { $_.ValidValues })
+# r4: the names are a literal copy of the ValidateSet above (LookFlavorSpellingIsCanonicalTests holds the two equal, in order), not
+# read back through $MyInvocation: that is a session root to the spliced-body scan, which then cannot bind any splice in this file.
+$lookFlavorNames = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
 $lookFlavorCanonical = @($lookFlavorNames | Where-Object { [string]::Equals([string]$_, $LookFlavor, [StringComparison]::OrdinalIgnoreCase) })
 if ($lookFlavorCanonical.Count -ne 1) { throw "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$LookFlavor' is not one of $($lookFlavorNames -join ', ') (ordinal, ignoring case only)" }
 $LookFlavor = [string]$lookFlavorCanonical[0]
