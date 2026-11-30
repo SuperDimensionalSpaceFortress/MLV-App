@@ -255,18 +255,24 @@ def required_context_skip_problems(
             problems.append(f"{required}: no job carries this name")
             continue
         job_id, header, steps = found[required]
-        conditions = [c.strip() for c in re.findall(r"(?m)^    if:[ \t]*(.*)$", header)]
+        # The key may be quoted (`"if":` is the same YAML key), so match it with its quotes.
+        conditions = [c.strip() for c in re.findall(r"(?m)^    [\"']?if[\"']?[ \t]*:[ \t]*(.*)$", header)]
+        needed: list[str] = []
+        for needs in re.findall(r"(?m)^    [\"']?needs[\"']?[ \t]*:[ \t]*(.*)$", header):
+            needed += [n.strip() for n in needs.strip("[]").split(",") if n.strip()]
         if not conditions:
+            # No `if:` means the implicit success(): the job is skipped when any job it needs did not succeed.
+            if needed:
+                problems.append(f"{required} ({job_id}): no `if:` but needs {needed}, so it is skipped when one fails")
             continue
         if conditions == ["${{ always() && !cancelled() }}"] and job_id in CANCEL_ONLY_SKIP_REQUIRED_JOBS:
             continue
         if conditions != ["${{ always() }}"]:
             problems.append(f"{required} ({job_id}): `if: {conditions}` can skip the required check")
             continue
-        needed: list[str] = []
-        for needs in re.findall(r"(?m)^    needs:[ \t]*(.*)$", header):
-            needed += [n.strip() for n in needs.strip("[]").split(",") if n.strip()]
         first_step = re.split(r"\n      - ", "\n" + steps, maxsplit=2)[1] if steps.strip() else ""
+        if re.search(r"(?m)^\s+[\"']?(?:if|continue-on-error)[\"']?[ \t]*:", first_step):
+            problems.append(f"{required} ({job_id}): the first step carries its own `if:` or continue-on-error")
         for need in needed:
             if f"needs.{need}.result" not in steps:
                 problems.append(f"{required} ({job_id}): never reads needs.{need}.result")
@@ -1595,6 +1601,8 @@ class RepoHygieneTests(unittest.TestCase):
                         first_step = re.sub(r"(?m)^\s*#.*$", "", ("\n" + steps).split("\n      - ")[1])
                         self.assertIn("DISPATCH_RESULT: ${{ needs.windows-dispatch-order.result }}", first_step)
                         self.assertIn("if ($env:DISPATCH_RESULT -ne 'success') { throw", first_step)
+                        # The guard must run unconditionally and its failure must stand (adversary r4 A2).
+                        self.assertNotRegex(first_step, r"(?m)^\s+[\"']?(?:if|continue-on-error)[\"']?[ \t]*:")
                     else:
                         self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_IF])
         self.assertEqual(sorted(gated), sorted(DISPATCH_ORDER_JOBS + DISPATCH_ORDER_REQUIRED_JOBS))
@@ -1632,6 +1640,34 @@ class RepoHygieneTests(unittest.TestCase):
         problems = required_context_skip_problems(no_first_step)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("Batch Compile (batch-compile)", problems[0])
+
+        # adversary r4 A1: a missing `if:` (the implicit success() skips it behind a failed gate), a quoted
+        # `"if":` key, and a constant-false condition are all skippable.
+        always_line = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30"
+        for label, replacement in (
+            ("no if", "    needs: windows-dispatch-order\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+            ("quoted false", '    needs: windows-dispatch-order\n    "if": ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30'),
+            ("plain false", "    needs: windows-dispatch-order\n    if: ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+        ):
+            with self.subTest(mutant=label):
+                mutated = workflow.replace(always_line, replacement)
+                self.assertNotEqual(mutated, workflow)
+                found = required_context_skip_problems(mutated)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("Batch Compile (batch-compile)", found[0])
+        # adversary r4 A2: a guard step that can itself be skipped or ignored does not guard.
+        guard = "      - name: Require the Windows dispatch gate to have succeeded\n"
+        for label, extra in (
+            ("step if false", "        if: ${{ false }}\n"),
+            ("quoted step if", '        "if": ${{ false }}\n'),
+            ("continue-on-error", "        continue-on-error: true\n"),
+        ):
+            with self.subTest(mutant=label):
+                self.assertIn(guard, workflow)
+                mutated = workflow.replace(guard, guard + extra)
+                found = required_context_skip_problems(mutated)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("Batch Compile (batch-compile)", found[0])
 
         # The same hole on the other required contexts is found too, not only on Batch Compile.
         for job_id, name in (
