@@ -32,6 +32,7 @@ SCOPED_READ = "-MeasuredSessionId $measuredSmokeSessionId"
 SWAP_READ = "$earlyAppSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
 FOREGROUND_READ = "$displayAsleepForegroundVerification = Get-AttrCudaMeasuredSessionForegroundVerification -LogText $rawLog " + SCOPED_READ
 RECEIPT_SWAP_READ = "$appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
+RECEIPT_SWAP_GUARD = "if ($displayAsleepOverridden) { " + RECEIPT_SWAP_READ + " }"
 SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += [regex]::Replace($line, ' \\(.*$', ''); break }"
 
 PREFIX = "[2026-11-30T00:10:00.000Z] [INFO] [0x1b0c] "
@@ -210,6 +211,32 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         self.assertIs(got["overridden"], False)
         self.assertEqual(got["override"]["refusal"], REFUSAL)
 
+    def test_the_coverage_read_is_scoped_only_on_an_overridden_leg(self) -> None:
+        # adversary pass 2 A1: the sufficiency arms' window reader (Get-AttrCudaSwapWindowRecord) is unchanged and takes the LAST record of the log, so a scoped swap COUNT beside
+        # it on a leg PresentMon measured (not overridden) would compare session 2's count with session 3's window and publish a false 'degraded'. Only a leg whose override
+        # fired (PresentMon blind, its rows empty) reports the measured session's count; every other leg keeps the baseline read.
+        start = TEMPLATE.index("$appSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog\n")
+        snippet = TEMPLATE[start:TEMPLATE.index("$presentMonAppSwapCount = ", start)]
+        text = log(marker_line(2), swaps_line(2, 120), swaps_line(3, 777))
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-cov-") as d:
+            tmp = Path(d)
+            (tmp / "log.txt").write_text(text, encoding="utf-8")
+            (tmp / "run.ps1").write_text("$ErrorActionPreference = 'Stop'\n"
+                                         f"Import-Module '{ps(MODULE)}' -Force\n"
+                                         f"$rawLog = [IO.File]::ReadAllText('{ps(tmp / 'log.txt')}')\n"
+                                         "$measuredSmokeSessionId = '2'\n"
+                                         "$out = @(foreach ($overridden in @($false, $true)) {\n"
+                                         "    $displayAsleepOverridden = $overridden\n"
+                                         + snippet + "\n"
+                                         "    [ordered]@{ overridden = $overridden; swapCount = $appSwapTelemetry.swapCount; newFrameSwapCount = $appSwapTelemetry.newFrameSwapCount }\n"
+                                         "})\n"
+                                         f"[IO.File]::WriteAllText('{ps(tmp / 'r.json')}', (ConvertTo-Json -InputObject $out))\n", encoding="utf-8")
+            proc = run_pwsh(["-File", str(tmp / "run.ps1")])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            got = json.loads((tmp / "r.json").read_text(encoding="utf-8"))
+        self.assertEqual((got[0]["overridden"], got[0]["newFrameSwapCount"]), (False, 777), "not overridden: the baseline whole-log read (the last record), as before this card")
+        self.assertEqual((got[1]["overridden"], got[1]["newFrameSwapCount"]), (True, 120), "overridden: the measured session's own count")
+
     def test_the_gate_fallback_is_scoped_too(self) -> None:
         # the module's coarser fallback (playback_smoke.gate frames_presented) must not borrow another session's gate line either
         cases = [{"log": log(gate_line(1, 500)), "session": "2", "status": "DISPLAY_ASLEEP"},
@@ -367,7 +394,7 @@ class JobWiringTests(unittest.TestCase):
 
     def test_the_three_override_inputs_take_the_measured_session_id(self) -> None:
         region = _region(TEMPLATE)
-        for read in (SWAP_READ, FOREGROUND_READ, RECEIPT_SWAP_READ):
+        for read in (SWAP_READ, FOREGROUND_READ, RECEIPT_SWAP_GUARD):
             self.assertIn(read, region)
 
     def test_no_override_input_is_consumed_before_its_scoped_re_read(self) -> None:
@@ -375,18 +402,18 @@ class JobWiringTests(unittest.TestCase):
         consumer = text.index("$displayAsleepOverridden =\n")
         self.assertLess(text.index(SWAP_READ), consumer)
         self.assertLess(text.index(FOREGROUND_READ), consumer)
-        self.assertLess(text.index(RECEIPT_SWAP_READ), text.index("$presentMonAppSwapCount = $appSwapTelemetry.swapCount"))
+        self.assertLess(text.index(RECEIPT_SWAP_GUARD), text.index("$presentMonAppSwapCount = $appSwapTelemetry.swapCount"))
 
     def test_every_whole_log_call_of_the_two_readers_is_followed_by_its_scoped_re_read(self) -> None:
         # the baseline whole-log calls stay verbatim (the byte-identity pin); each is overwritten by a measured-session read before anything consumes it,
         # and no OTHER call of either whole-log reader exists in the job
         lines = [l.strip() for l in lf(TEMPLATE).split("\n")]
-        for reader, scoped_read in (("Get-AttrCudaAppSwapTelemetry", (SWAP_READ, RECEIPT_SWAP_READ)), ("Get-AttrCudaForegroundVerification", (FOREGROUND_READ,))):
+        for reader, scoped_read in (("Get-AttrCudaAppSwapTelemetry", (SWAP_READ, RECEIPT_SWAP_GUARD)), ("Get-AttrCudaForegroundVerification", (FOREGROUND_READ,))):
             calls = [l for l in lines if l.startswith("$") and f"= {reader} " in l]
             self.assertEqual(len(calls), len(scoped_read), f"{reader}: one whole-log call per measured-session re-read, no other call")
             for call, scoped in zip(calls, scoped_read):
                 variable = call.split(" = ")[0]
-                self.assertTrue(scoped.startswith(variable + " = "), f"{variable} is re-read from the measured session")
+                self.assertIn(variable + " = ", scoped, f"{variable} is re-read from the measured session")
                 self.assertGreater(lines.index(scoped), lines.index(call))
 
     def test_the_splice_embeds_exactly_the_three_new_functions_in_its_own_brackets(self) -> None:

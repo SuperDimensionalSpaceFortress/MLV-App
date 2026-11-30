@@ -4170,9 +4170,11 @@ $presentMonSufficiencyMaxGapMs = 5000.0
 $presentMonPresentedCount = [int]$displayReport.selectedChain.presentedCount
 $appSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog
 # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>
-# ATTR3-PRESENTMON-BLIND-OVERRIDE-2: this read is the receipt's newFrameSwapCount, the override note's count and the coverage arm's denominator; it takes the measured session's record only,
-# so a leg whose override fired reports the same number the override decided on, never a later or earlier session's.
-$appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog -MeasuredSessionId $measuredSmokeSessionId
+# ATTR3-PRESENTMON-BLIND-OVERRIDE-2: this read is the receipt's newFrameSwapCount, the override note's count and the coverage arm's denominator. On a leg whose override FIRED it takes the
+# measured session's record only, so the receipt reports the number the override decided on, never a later or earlier session's. On every other leg it stays the whole-log read above:
+# the window reader the sufficiency arms pair it with (Get-AttrCudaSwapWindowRecord) is unchanged and also takes the log's last record, and a count from one session beside a window from another
+# would publish a false 'degraded' (adversary pass 2 A1).
+if ($displayAsleepOverridden) { $appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog -MeasuredSessionId $measuredSmokeSessionId }
 # ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<
 $presentMonAppSwapCount = $appSwapTelemetry.swapCount
 $presentMonAppSwapSource = $appSwapTelemetry.source
