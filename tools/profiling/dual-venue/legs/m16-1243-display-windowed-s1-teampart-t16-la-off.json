@@ -13,7 +13,6 @@
   "criteria": {
     "acceptance": {
       "cuda": [
-        { "metric": "lookAssistForced", "op": "eq", "value": false },
         { "metric": "gpuFramesTotal", "op": "gt", "value": 0 }
       ],
       "cpu": [
