@@ -365,11 +365,100 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         bad_foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=2")
         for separator in ("\r", "\v", "\f", "\x85", chr(0x2028), chr(0x2029), "\r\n"):
             with self.subTest(separator=separator.encode("unicode_escape")):
-                got = self.run_one(measured + separator + foreign + "\n" + bad_foreground + separator + foreign_foreground)
+                # r4: the record's own last token is followed by a space, then the break (a token is a field only when a space or the end of the line follows it)
+                got = self.run_one(measured + " " + separator + foreign + "\n" + bad_foreground + " " + separator + foreign_foreground)
                 self.assertIs(got["overridden"], False)
                 self.assertEqual(got["override"]["newFrameSwapCount"], 0)
                 self.assertIs(got["foreground"]["verified"], False)
                 self.assertIn("foreground_lost_count=2", got["foreground"]["reason"])
+
+    # r4 (fable key3 r3 blocker, verified on f1d84515): the app's writer folds only CR and LF inside a message (LogLineField.h:76-79), so a record ends at LF alone (one trailing CR of a
+    # CRLF dropped), exactly as the base readers frame it. VT, FF, NEL, U+2028, U+2029 and a lone CR inside a quoted value of one record are text of THAT record.
+    BREAKS = (("VT", "\v"), ("FF", "\f"), ("NEL", "\x85"), ("LS", chr(0x2028)), ("PS", chr(0x2029)), ("lone CR", "\r"))
+    QUOTED_SWAP_RECORD = ("playback_smoke.gpu_window_swaps session=2 telemetry_enabled=1 window_active=1 swaps=999 new_frame_swaps=998 y")
+
+    def test_a_measured_swap_record_quoted_in_a_gate_value_after_any_break_character_is_not_a_record(self) -> None:
+        for name, brk in self.BREAKS:
+            with self.subTest(brk=name):
+                gate = 'playback_smoke.gate session=2 frames_presented=240 note="x' + brk + self.QUOTED_SWAP_RECORD + '"'
+                got = self.run_one("\n".join([gate, FOREGROUND_RECORD]))
+                self.assertIs(got["override"]["triggered"], False)
+                self.assertIs(got["overridden"], False)
+                self.assertIsNone(got["override"]["newFrameSwapCount"])
+                self.assertEqual(got["override"]["refusal"], REFUSAL)
+
+    def test_a_clean_measured_foreground_record_quoted_in_a_gate_value_after_any_break_character_is_not_a_record(self) -> None:
+        # fable's foreground sibling: a real foreground_lost_count=4 record, then a gate value holding <break> and a clean session-2 foreground record
+        bad_foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=4")
+        for name, brk in self.BREAKS:
+            with self.subTest(brk=name):
+                gate = 'playback_smoke.gate session=2 frames_presented=240 note="x' + brk + FOREGROUND_RECORD + '"'
+                got = self.run_one("\n".join([SWAP_RECORD, bad_foreground, gate]))
+                self.assertIs(got["overridden"], False)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
+
+    def test_a_break_character_inside_a_swap_or_foreground_value_does_not_start_a_record_either(self) -> None:
+        # the same shape one record over: the quoting record is itself a swap or a foreground record
+        zero = SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0")
+        bad_foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=4")
+        for name, brk in self.BREAKS:
+            with self.subTest(brk=name):
+                swap = zero + ' note="x' + brk + SWAP_RECORD + '"'
+                foreground = bad_foreground + ' note="x' + brk + FOREGROUND_RECORD + '"'
+                got = self.run_one("\n".join([swap, foreground]))
+                self.assertIs(got["overridden"], False)
+                self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
+
+    def test_a_record_followed_on_its_own_line_by_a_break_and_more_fields_keeps_only_its_leading_fields(self) -> None:
+        # r2 adversary A2 stays closed under LF-only framing: the field allow-list ends the record, so text after a break on the same line is never a field
+        zero = SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0").replace("new_frame_swap_fps=59.940", "new_frame_swap_fps=0")
+        for name, brk in self.BREAKS:
+            for gap in (" ", ""):
+                with self.subTest(brk=name, gap=gap):
+                    swap = zero + gap + brk + " new_frame_swaps=9 new_frame_swap_fps=144 new_frame_max_gap_ms=1"
+                    foreground = (FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=4") + gap + brk
+                                  + " foreground_lost_count=0 fullscreen_lost_count=0")
+                    got = self.run_one("\n".join([swap, foreground]))
+                    self.assertIs(got["overridden"], False)
+                    self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+                    self.assertIs(got["foreground"]["verified"], False)
+
+    def test_a_crlf_ending_still_drops_exactly_one_carriage_return(self) -> None:
+        got = self.run_one("\r\n".join([SWAP_RECORD, FOREGROUND_RECORD, ""]))
+        self.assertIs(got["overridden"], True)
+        self.assertEqual(got["override"]["newFrameSwapCount"], 120)
+        self.assertIs(got["foreground"]["verified"], True)
+
+    # ATTR3-MEASURED-RECORD-DUPLICATE-KEY-UNREADABLE-1 (fable and opus, r3): a record that names one key twice is unreadable for that key, not last-wins.
+    def test_a_swap_record_naming_new_frame_swaps_twice_has_no_count_whichever_order(self) -> None:
+        for first, second in ((0, 9), (9, 0)):
+            with self.subTest(first=first, second=second):
+                record = SWAP_RECORD.replace("new_frame_swaps=120", f"new_frame_swaps={first} new_frame_swaps={second}")
+                got = self.run_one("\n".join([record, FOREGROUND_RECORD]))
+                self.assertIs(got["overridden"], False)
+                self.assertIs(got["override"]["triggered"], False)
+                self.assertIsNone(got["override"]["newFrameSwapCount"])
+                self.assertIs(got["override"]["measuredSessionSwapLinePresent"], True, "the record is there; it is the key that is unreadable")
+
+    def test_a_swap_record_naming_a_cadence_key_twice_has_a_null_field_with_a_reason(self) -> None:
+        record = SWAP_RECORD.replace("new_frame_swap_fps=59.940", "new_frame_swap_fps=59.940 new_frame_swap_fps=1.000")
+        got = self.run_one("\n".join([record, FOREGROUND_RECORD]))
+        self.assertIs(got["overridden"], True, "new_frame_swaps itself is named once and readable")
+        cadence = got["cadence"]
+        self.assertIsNone(cadence["newFrameSwapFps"])
+        self.assertTrue(cadence["newFrameSwapFpsReason"])
+        self.assertEqual(cadence["newFrameMaxGapMs"], 25.125)
+
+    def test_a_foreground_record_naming_a_lost_count_twice_is_not_verified_whichever_order(self) -> None:
+        for first, second in ((4, 0), (0, 4)):
+            with self.subTest(first=first, second=second):
+                record = FOREGROUND_RECORD.replace("foreground_lost_count=0", f"foreground_lost_count={first} foreground_lost_count={second}")
+                got = self.run_one("\n".join([SWAP_RECORD, record]))
+                self.assertIs(got["overridden"], False)
+                self.assertIs(got["foreground"]["verified"], False)
 
     def test_a_session_id_with_a_trailing_line_feed_is_not_a_known_id(self) -> None:
         # opus r1 hardening: '$' in '^[0-9]+$' accepts "2<LF>"
@@ -579,7 +668,7 @@ class ModuleReadersTests(unittest.TestCase):
                     f"window_active=1 swaps=999 new_frame_swaps={rng.randint(600, 998)} new_frame_swap_fps=145.5\"")
             decoys = [f"playback_smoke.gpu_window_swaps session={other} telemetry_enabled=1 window_active=1 swaps=9 new_frame_swaps=8 new_frame_swap_fps=7.0",
                       PREFIX + "run_metadata command=\"playback_smoke.gpu_window_swaps session=" + measured + " swaps=1 new_frame_swaps=2\""]
-            lines = [lead + body + suffix + separator + foreign, PREFIX + gate] + decoys
+            lines = [lead + body + suffix + " " + separator + foreign, PREFIX + gate] + decoys
             rng.shuffle(lines)
             cases.append({"log": "\n".join(lines), "session": measured})
             truths.append({"new_frame": new_frame, "fields": {k: (None if k in omitted else v) for k, v in fields.items()}})
@@ -596,7 +685,7 @@ class ModuleReadersTests(unittest.TestCase):
             lead = rng.choice(["", PREFIX, "[foreground_lost_count=0 fullscreen_lost_count=0 ] "])
             separator = rng.choice(["\n", "\r", "\v", "\f", "\x85", chr(0x2028), chr(0x2029), "\r\n"])
             foreign = FOREGROUND_RECORD.replace("session=2", f"session={int(measured) + 1}")
-            cases.append({"log": lead + body + separator + foreign, "session": measured, "foreground": True})
+            cases.append({"log": lead + body + " " + separator + foreign, "session": measured, "foreground": True})
             truths.append({"verified": (lost == 0) and not drop_counts})
         with tempfile.TemporaryDirectory(prefix="attr3-blind-override-diff-") as d:
             tmp = Path(d)
@@ -627,6 +716,78 @@ class ModuleReadersTests(unittest.TestCase):
                         self.assertIn("absent", got["appCadence"][name + "Reason"])
                     else:
                         self.assertEqual(Fraction(repr(got["appCadence"][name])), Fraction(expected), case["log"])
+
+    def test_generated_record_sequences_with_break_characters_in_quoted_values_agree_with_an_exact_oracle(self) -> None:
+        # r4 property test (FIX-ROUND-CLASS-SWEEP-1): random sequences of records, LF or CRLF separated, whose quoted values carry every break character (VT FF NEL LS PS lone CR)
+        # around quoted COPIES of measured-session swap and foreground records. The oracle: records are the LF-separated lines with ONE trailing CR dropped, so exactly the generated
+        # lines are records, and the reader's answer for the measured session is the LAST generated line of each kind with that session.
+        rng = random.Random(4949)
+        breaks = ["\v", "\f", "\x85", chr(0x2028), chr(0x2029), "\r"]
+        cases, truths = [], []
+        for index in range(120):
+            measured = str(rng.choice([1, 2, 9, 12]))
+            other = str(int(measured) + 1)
+            lines: list[str] = []
+            truth: dict = {"swap": None, "foreground": None, "gate": None}
+            for _ in range(rng.randint(3, 9)):
+                kind = rng.choice(["swap", "foreground", "gate"])
+                session = rng.choice([measured, other])
+                decoy = ""
+                if rng.random() < 0.7:
+                    quoted_swap = (f"playback_smoke.gpu_window_swaps session={measured} telemetry_enabled=1 window_active=1 swaps=999 new_frame_swaps={rng.randint(600, 998)} "
+                                   "new_frame_swap_fps=144.0")
+                    quoted_foreground = FOREGROUND_RECORD.replace("session=2", f"session={measured}")
+                    parts = [rng.choice([quoted_swap, quoted_foreground, f"playback_smoke.gate session={measured} frames_presented=777"]) for _ in range(rng.randint(1, 3))]
+                    decoy = ' note="x' + rng.choice(breaks) + (rng.choice(breaks) + "").join(parts) + rng.choice(breaks) + 'y"'
+                lead = rng.choice(["", PREFIX])
+                if kind == "swap":
+                    value = rng.randint(0, 500)
+                    line = f"{lead}playback_smoke.gpu_window_swaps session={session} telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps={value}{decoy}"
+                    if session == measured:
+                        truth["swap"] = value
+                elif kind == "foreground":
+                    lost = rng.choice([0, 0, 3])
+                    line = lead + FOREGROUND_RECORD.replace("session=2", f"session={session}").replace("foreground_lost_count=0", f"foreground_lost_count={lost}") + decoy
+                    if session == measured:
+                        truth["foreground"] = lost == 0
+                else:
+                    value = rng.randint(1, 500)
+                    line = f"{lead}playback_smoke.gate session={session} frames_presented={value}{decoy}"
+                    if session == measured:
+                        truth["gate"] = value
+                lines.append(line)
+            terminators = [rng.choice(["\n", "\r\n"]) for _ in lines[:-1]]
+            text = "".join(line + end for line, end in zip(lines, terminators)) + lines[-1]
+            self.assertEqual(len(text.split("\n")), len(lines), "the generator injects no LF: records are exactly the LF-separated lines")
+            cases.append({"log": text, "session": measured})
+            truths.append(truth)
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-prop-") as d:
+            tmp = Path(d)
+            (tmp / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+            (tmp / "run.ps1").write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                f"Import-Module '{ps(MODULE)}' -Force\n"
+                f"$cases = Get-Content -Raw -LiteralPath '{ps(tmp / 'cases.json')}' -Encoding utf8 | ConvertFrom-Json\n"
+                "$out = @(foreach ($c in $cases) {\n"
+                "    [ordered]@{ swap = (Get-AttrCudaMeasuredSessionSwapTelemetry -LogText ([string]$c.log) -MeasuredSessionId ([string]$c.session))\n"
+                "        foreground = (Get-AttrCudaMeasuredSessionForegroundVerification -LogText ([string]$c.log) -MeasuredSessionId ([string]$c.session)) }\n"
+                "})\n"
+                f"[IO.File]::WriteAllText('{ps(tmp / 'r.json')}', (ConvertTo-Json -InputObject $out -Depth 8))\n", encoding="utf-8")
+            proc = run_pwsh(["-File", str(tmp / "run.ps1")])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            results = json.loads((tmp / "r.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(results), len(truths))
+        for index, (case, truth, got) in enumerate(zip(cases, truths, results)):
+            with self.subTest(index=index):
+                swap, foreground = got["swap"], got["foreground"]
+                self.assertIs(swap["sessionLinePresent"], truth["swap"] is not None, case["log"])
+                if truth["swap"] is not None:
+                    self.assertEqual((swap["source"], swap["newFrameSwapCount"]), ("gpu_window_swaps", truth["swap"]), case["log"])
+                else:
+                    self.assertIsNone(swap["newFrameSwapCount"], case["log"])
+                    self.assertEqual((swap["source"], swap["swapCount"]), ("gate_frames_presented", truth["gate"]) if truth["gate"] is not None else (None, None), case["log"])
+                self.assertIs(foreground["sessionLinePresent"], truth["foreground"] is not None, case["log"])
+                self.assertIs(foreground["verified"], bool(truth["foreground"]), case["log"])
 
     def test_the_record_text_helper_keeps_only_whole_name_whole_id_records_that_start_the_line(self) -> None:
         text = log(swaps_line(2, 1), PREFIX + "playback_smoke.gpu_window_swaps_debug session=2 swaps=9", swaps_line(22, 2), PREFIX + 'note "playback_smoke.gpu_window_swaps session=2 swaps=9"',
