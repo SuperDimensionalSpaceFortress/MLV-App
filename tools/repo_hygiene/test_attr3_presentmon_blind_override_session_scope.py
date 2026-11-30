@@ -310,6 +310,38 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         self.assertIs(got["foreground"]["verified"], False)
         self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
 
+    def test_an_unterminated_quote_ending_in_a_backslash_runs_to_the_end_of_its_line_only(self) -> None:
+        # adversary pass r2 A1, literal: the quote never closes and the line ends in a backslash; the next line is a real, separate record
+        swap = ("playback_smoke.gpu_window_swaps session=2 telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps=0 new_frame_swap_fps=0 "
+                'note="x new_frame_swaps=9 new_frame_swap_fps=144 x=\\')
+        got = self.run_one("\n".join([swap, FOREGROUND_RECORD]))
+        self.assertIs(got["overridden"], False, "the measured swap record reports zero")
+        self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+        self.assertIs(got["foreground"]["verified"], True, "the next line is its own record: still the measured foreground")
+
+    def test_an_unterminated_quote_never_lets_a_foreground_or_gate_field_through(self) -> None:
+        foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=4") + ' note="x foreground_lost_count=0 x=\\'
+        got = self.run_one("\n".join([SWAP_RECORD, foreground]))
+        self.assertIs(got["foreground"]["verified"], False)
+        self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
+        gate = 'playback_smoke.gate session=2 frames_presented=0 note="x frames_presented=999 x=\\'
+        got = self.run_one(gate, status="DISPLAY_ASLEEP")
+        self.assertEqual((got["swaps"]["source"], got["swaps"]["swapCount"]), ("gate_frames_presented", 0))
+
+    def test_a_line_break_of_any_kind_ends_the_record_so_a_foreign_record_never_overwrites_it(self) -> None:
+        # adversary pass r2 A2: CR, VT, FF, NEL, U+2028 and U+2029 are line breaks too; the foreign session=3 record after one of them is not part of the measured record
+        measured = SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0")
+        foreign = SWAP_RECORD.replace("session=2", "session=3").replace("new_frame_swaps=120", "new_frame_swaps=998")
+        foreign_foreground = FOREGROUND_RECORD.replace("session=2", "session=3")
+        bad_foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=2")
+        for separator in ("\r", "\v", "\f", "\u0085", " ", " ", "\r\n"):
+            with self.subTest(separator=separator.encode("unicode_escape")):
+                got = self.run_one(measured + separator + foreign + "\n" + bad_foreground + separator + foreign_foreground)
+                self.assertIs(got["overridden"], False)
+                self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertIn("foreground_lost_count=2", got["foreground"]["reason"])
+
     def test_a_session_id_with_a_trailing_line_feed_is_not_a_known_id(self) -> None:
         # opus r1 hardening: '$' in '^[0-9]+$' accepts "2<LF>"
         got = self.run_one("\n".join([SWAP_RECORD, FOREGROUND_RECORD]), session="2\n")
@@ -502,14 +534,18 @@ class ModuleReadersTests(unittest.TestCase):
             for name, value in fields.items():
                 if name not in omitted:
                     body += f" {name}={value}"
-            if rng.random() < 0.5:
-                body += ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 playback_smoke.gate session=' + measured + ' frames_presented=5 y"'
+            body += rng.choice(["", ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 playback_smoke.gate session=' + measured + ' frames_presented=5 y"',
+                                # adversary pass r2 A1: an UNTERMINATED quote that ends in a backslash still runs to the end of its line
+                                ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 x=\\'])
             suffix = rng.choice(["", " (C:/b/new_frame_swap_fps=999 new_frame_swaps=996 x/MainWindow.cpp:33923)"])
+            # adversary pass r2 A2: a line break of ANY kind ends the record; a foreign record after it never overwrites the measured one
+            separator = rng.choice(["\n", "\r", "\v", "\f", "\u0085", "\u2028", "\u2029", "\r\n"])
+            foreign = f"playback_smoke.gpu_window_swaps session={other} telemetry_enabled=1 window_active=1 swaps=999 new_frame_swaps=998 new_frame_swap_fps=144.0 new_frame_max_gap_ms=9.0"
             gate = (f"playback_smoke.gate session={measured} frames_presented=240 note=\"playback_smoke.gpu_window_swaps session={other} telemetry_enabled=1 "
                     f"window_active=1 swaps=999 new_frame_swaps={rng.randint(600, 998)} new_frame_swap_fps=145.5\"")
             decoys = [f"playback_smoke.gpu_window_swaps session={other} telemetry_enabled=1 window_active=1 swaps=9 new_frame_swaps=8 new_frame_swap_fps=7.0",
                       PREFIX + "run_metadata command=\"playback_smoke.gpu_window_swaps session=" + measured + " swaps=1 new_frame_swaps=2\""]
-            lines = [lead + body + suffix, PREFIX + gate] + decoys
+            lines = [lead + body + suffix + separator + foreign, PREFIX + gate] + decoys
             rng.shuffle(lines)
             cases.append({"log": "\n".join(lines), "session": measured})
             truths.append({"new_frame": new_frame, "fields": {k: (None if k in omitted else v) for k, v in fields.items()}})
@@ -517,13 +553,14 @@ class ModuleReadersTests(unittest.TestCase):
             measured = str(rng.choice([1, 2, 5]))
             lost = rng.choice([0, 0, 3])
             body = FOREGROUND_RECORD.replace("session=2", f"session={measured}").replace("foreground_lost_count=0", f"foreground_lost_count={lost}")
-            if rng.random() < 0.5:
-                body += ' note="x foreground_lost_count=0 fullscreen_lost_count=0 y"'
+            body += rng.choice(["", ' note="x foreground_lost_count=0 fullscreen_lost_count=0 y"', ' note="x foreground_lost_count=0 fullscreen_lost_count=0 x=\\'])
             drop_counts = rng.random() < 0.3
             if drop_counts:
                 body = body.replace(f" foreground_lost_count={lost}", "").replace(" fullscreen_lost_count=0", "")
             lead = rng.choice(["", PREFIX, "[foreground_lost_count=0 fullscreen_lost_count=0 ] "])
-            cases.append({"log": lead + body, "session": measured, "foreground": True})
+            separator = rng.choice(["\n", "\r", "\v", "\f", "\u0085", " ", " ", "\r\n"])
+            foreign = FOREGROUND_RECORD.replace("session=2", f"session={int(measured) + 1}")
+            cases.append({"log": lead + body + separator + foreign, "session": measured, "foreground": True})
             truths.append({"verified": (lost == 0) and not drop_counts})
         with tempfile.TemporaryDirectory(prefix="attr3-blind-override-diff-") as d:
             tmp = Path(d)
