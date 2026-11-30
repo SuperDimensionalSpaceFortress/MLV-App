@@ -3732,6 +3732,26 @@
         146,
         183
       ]
+    },
+    {
+      "path": "tests/console/test_export_render_pipe_timing_wiring.cpp",
+      "anchor": "ASSERT_EQ ( 0 , countOccurrences ( source , QStringLiteral ( \"mlv_stage_timing_note_elapsed(\\\"llrawproc\\\",\" ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): a source-text wiring check. It counts how often the call text mlv_stage_timing_note_elapsed(\"llrawproc\", appears in src/mlv/video_mlv.c and asserts zero, because every llrawproc site now goes through mlv_note_llrawproc_stage_group. No duration is read and no clock runs; the 0 is an occurrence count, and the scanner matches the 'elapsed' token inside the string literal's call name. It cannot tell a run from no run.",
+      "lines": [
+        87
+      ]
+    },
+    {
+      "path": "tests/console/test_export_render_pipe_timing_wiring.cpp",
+      "anchor": "ASSERT_EQ ( 0 , countOccurrences ( emitter , QStringLiteral ( \"mlv_stage_timing_note_elapsed(\" ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): a source-text wiring check. It asserts that the body text of mlv_emit_llrawproc_stage_group in src/mlv/video_mlv.c holds no mlv_stage_timing_note_elapsed( call, so the group is written only by the one mlv_stage_timing_note_group write. No duration is read and no clock runs; the 0 is an occurrence count, and the scanner matches the 'elapsed' token in the searched call name. It cannot tell a run from no run.",
+      "lines": [
+        119
+      ]
     }
   ]
 }
