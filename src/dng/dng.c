@@ -3396,6 +3396,7 @@ struct dngPayloadWriter
     size_t active_jobs;
     size_t jobs_started;
     size_t jobs_finished;
+    size_t jobs_committed; /* sol r7b A5: frames written and committed under their final name */
     int debug_hold_pending;
     unsigned debug_hold_bound;
     int debug_hold_result;
@@ -3591,6 +3592,10 @@ static void * dng_payload_writer_main(void * opaque)
         {
             writer->first_error = write_ret;
         }
+        if(write_ret == 0)
+        {
+            writer->jobs_committed++;
+        }
         if(writer->active_jobs > 0)
         {
             writer->active_jobs--;
@@ -3779,6 +3784,12 @@ int dngPayloadWriterDebugWaitHoldResult(dngPayloadWriter_t * writer, unsigned wa
 
 int finishDngPayloadWriter(dngPayloadWriter_t * writer)
 {
+    return finishDngPayloadWriterCounted(writer, NULL);
+}
+
+int finishDngPayloadWriterCounted(dngPayloadWriter_t * writer, size_t * committed)
+{
+    if(committed) *committed = 0;
     if(!writer) return 0;
 
     pthread_mutex_lock(&writer->mutex);
@@ -3792,6 +3803,7 @@ int finishDngPayloadWriter(dngPayloadWriter_t * writer)
     }
 
     const int ret = writer->first_error;
+    if(committed) *committed = writer->jobs_committed;
     pthread_cond_destroy(&writer->can_consume);
     pthread_cond_destroy(&writer->can_produce);
     pthread_mutex_destroy(&writer->mutex);

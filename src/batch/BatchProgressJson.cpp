@@ -130,8 +130,11 @@ static QString beforeFirstKey( const QString &rest, QString *afterOut )
     return rest.left( m.capturedStart( 0 ) ).trimmed();
 }
 
-/* key=value pairs; a value may contain spaces. */
-static void addKeyValues( QJsonObject *o, const QString &rest )
+/* key=value pairs; a value may contain spaces.
+ * sol r7b A3: tailKey names the one free-text field the runner puts LAST on the line (a path, a transfer
+ * expression, a reason). Its value runs to the end of the line as it is, so a " key=" inside it is never read
+ * as another field; no key after it is parsed. */
+static void addKeyValues( QJsonObject *o, const QString &rest, const QString &tailKey = QString() )
 {
     QRegularExpressionMatchIterator it = keyPattern().globalMatch( rest );
     QList<QRegularExpressionMatch> matches;
@@ -140,12 +143,18 @@ static void addKeyValues( QJsonObject *o, const QString &rest )
     {
         const QRegularExpressionMatch &m = matches.at( i );
         const QString key = m.captured( 1 );
+        const bool tail = !tailKey.isEmpty() && key == tailKey;
         /* sol A8: a parsed key never replaces the event's own identity fields. */
         static const QStringList reserved = { QStringLiteral("event"), QStringLiteral("clip"), QStringLiteral("state"),
                                               QStringLiteral("stage"), QStringLiteral("kind"), QStringLiteral("seq"),
                                               QStringLiteral("ms") };
         if( reserved.contains( key ) ) continue;
         const int valueStart = m.capturedEnd( 0 );
+        if( tail )
+        {
+            o->insert( key, QJsonValue( rest.mid( valueStart ) ) );
+            return;
+        }
         const int valueEnd = i + 1 < matches.size() ? matches.at( i + 1 ).capturedStart( 0 ) : rest.size();
         const QString value = rest.mid( valueStart, valueEnd - valueStart ).trimmed();
         /* "frames=12/40" -> frame 12, total 40 */
@@ -156,10 +165,15 @@ static void addKeyValues( QJsonObject *o, const QString &rest )
             o->insert( QStringLiteral("total"), typedValue( value.mid( slash + 1 ) ) );
             continue;
         }
-        /* sol r4b A9: a path or free text is a string even when it looks like a number ("--output 123") */
+        /* sol r4b A9: a path or free text is a string even when it looks like a number ("--output 123").
+         * sol r7b A3: a field is typed by its key, not by its shape: a transfer expression "1", a codec, a container
+         * or probe name, an ffmpeg rate ("25", "24000/1001") and an aspect ratio stay strings. */
         static const QStringList textKeys = { QStringLiteral("input"), QStringLiteral("output"), QStringLiteral("out"),
                                               QStringLiteral("ffmpeg"), QStringLiteral("error"), QStringLiteral("reason"),
-                                              QStringLiteral("message") };
+                                              QStringLiteral("message"), QStringLiteral("transfer"), QStringLiteral("codec"),
+                                              QStringLiteral("container"), QStringLiteral("container_probe"),
+                                              QStringLiteral("probe_source"), QStringLiteral("fps"), QStringLiteral("sar"),
+                                              QStringLiteral("dar") };
         o->insert( key, textKeys.contains( key ) ? QJsonValue( value ) : typedValue( value ) );
     }
 }
@@ -197,14 +211,14 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             const QString ffmpegKey = QStringLiteral(" ffmpeg=") + s_startFfmpeg;
             const bool knownFfmpeg = !s_startFfmpeg.isEmpty() && tail.endsWith( ffmpegKey );
             if( knownFfmpeg ) tail.chop( ffmpegKey.size() );
-            addKeyValues( &o, tail.trimmed() );
+            addKeyValues( &o, tail.trimmed(), QStringLiteral("ffmpeg") );
             o.insert( QStringLiteral("input"), s_startInput );
             o.insert( QStringLiteral("output"), s_startOutput );
             if( knownFfmpeg ) o.insert( QStringLiteral("ffmpeg"), s_startFfmpeg );
         }
         else
         {
-            addKeyValues( &o, rest );
+            addKeyValues( &o, rest, QStringLiteral("ffmpeg") ); /* the rendered START ends with ffmpeg= */
         }
     }
     else if( tag == QStringLiteral("FILE") )
@@ -258,7 +272,8 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     {
         o.insert( QStringLiteral("event"), QStringLiteral("fingerprint") );
         o.insert( QStringLiteral("kind"), tag == QStringLiteral("GRADE") ? QStringLiteral("grade") : QStringLiteral("raw") );
-        addKeyValues( &o, rest );
+        /* sol r7b A3: GRADE ends with transfer=<expression> (ReceiptGradeApplier::gradeFingerprint) */
+        addKeyValues( &o, rest, tag == QStringLiteral("GRADE") ? QStringLiteral("transfer") : QString() );
     }
     else if( tag == QStringLiteral("DONE") )
     {
@@ -309,7 +324,12 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         o.insert( QStringLiteral("event"), QStringLiteral("render") );
         o.insert( QStringLiteral("stage"), tag.mid( 7 ).toLower() );
         o.insert( QStringLiteral("clip"), clip );
-        addKeyValues( &o, afterClip );
+        /* sol r7b A3: RENDER_START ends with out=<path> and RENDER_AUDIO_DROPPED with reason=<text>
+         * (BatchRunner::exportRenderedVideoFile); either runs to the end of the line. */
+        QString tailKey;
+        if( tag == QStringLiteral("RENDER_START") ) tailKey = QStringLiteral("out");
+        else if( tag == QStringLiteral("RENDER_AUDIO_DROPPED") ) tailKey = QStringLiteral("reason");
+        addKeyValues( &o, afterClip, tailKey );
     }
     else
     {

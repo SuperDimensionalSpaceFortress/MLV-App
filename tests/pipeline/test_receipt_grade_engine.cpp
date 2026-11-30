@@ -542,6 +542,81 @@ TEST(ReceiptGradeEngine, AStretchTheGuiCannotShowIsUnsupported)
     for( const QString &u : ok.unsupported ) ASSERT_TRUE(!u.startsWith(QStringLiteral("stretch-")));
 }
 
+namespace {
+/* MainWindow::setSliders' stretch branch and getHorizontal/VerticalStretchFactor(false), written out with the
+ * combo indices as literals (independent of ReceiptGradeApplier::guiStretchPair on purpose). */
+void setSlidersStretchIndices(double rx, double ry, float clipAspect, int *h, int *v)
+{
+    const double aspect = clipAspect == 0.0f ? 1.0 : clipAspect;
+    const RawAspectStretchSelection sel = rawAspectStretchSelectionForRatio(aspect);
+    bool neutralApplies = true;
+    if( sel.valid && sel.horizontalIndex == 0 && sel.verticalIndex == 0 ) neutralApplies = false;
+    if( !sel.valid && ( !std::isfinite(aspect) || aspect <= 0.0 ) ) neutralApplies = false;
+    const bool neutral = neutralApplies && std::isfinite(rx) && std::isfinite(ry)
+        && std::fabs(rx - 1.0) <= 0.0001 && std::fabs(ry - 1.0) <= 0.0001;
+    if( ry == -1 || neutral )
+    {
+        *h = sel.valid ? sel.horizontalIndex : 0;
+        *v = sel.valid ? sel.verticalIndex : 3;
+        return;
+    }
+    if( rx == 1.0 ) *h = 0; else if( rx == 1.25 ) *h = 1; else if( rx == 1.3333 ) *h = 2; else if( rx == 1.5 ) *h = 3;
+    else if( rx == 1.6667 ) *h = 4; else if( rx == 1.75 ) *h = 5; else if( rx == 1.8 ) *h = 6; else *h = 7;
+    if( ry == 1.0 ) *v = 0; else if( ry == 1.6667 ) *v = 1; else if( ry == 3.0 ) *v = 2; else *v = 3;
+}
+double guiHorizontalFactor(int h, int v)
+{
+    const double f[] = { 1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0 };
+    return f[h] * ( v == 3 ? 3.0 : 1.0 );
+}
+double guiVerticalFactor(int v)
+{
+    const double f[] = { 1.0, 1.6667, 3.0, 1.0 };
+    return f[v];
+}
+} // namespace
+
+/* sol r7b A1 property: over generated receipt stretch pairs (every combo value, 1.00..2.20 in 0.01 steps, and
+ * off-combo, -1 and 0 Y values) and clip aspects (square, the combo ratios, an unmatched one), a pair is applied
+ * only when the GUI shows the same pair, and then the vignette is drawn with exactly the GUI's factors; every
+ * other pair is refused. guiStretchPair agrees with the literal setSliders transcription on every input. */
+TEST(ReceiptGradeEngine, StretchIsAppliedOnlyWhenTheGuiShowsTheSamePair)
+{
+    std::vector<double> xs = { 1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0, -1.0, 0.0, 1.00005 };
+    for( int k = 0; k <= 120; ++k ) xs.push_back(1.0 + k * 0.01);
+    const std::vector<double> ys = { 1.0, 1.6667, 3.0, 0.3333, -1.0, 0.0, 0.5, 2.0, 1.00005, 0.33335 };
+    const float aspects[] = { 0.0f, 1.0f, 0.3333f, 3.0f, 1.6667f, 0.6f, 0.75f, 2.4f };
+    const double comboX[] = { 1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0 };
+    int accepted = 0, refused = 0;
+    for( float aspect : aspects )
+        for( double rx : xs )
+            for( double ry : ys )
+            {
+                int h = 0, v = 0;
+                setSlidersStretchIndices(rx, ry, aspect, &h, &v);
+                double gx = 0.0, gy = 0.0;
+                ReceiptGradeApplier::guiStretchPair(rx, ry, aspect, &gx, &gy);
+                ASSERT_EQ(comboX[h], gx); /* getHorizontalStretchFactor(true): the entry itself */
+                ASSERT_EQ(v == 3 ? 0.3333 : guiVerticalFactor(v), gy); /* getVerticalStretchFactor(true) */
+
+                double ex = 0.0, ey = 0.0;
+                CdngSequenceExport::effectiveStretchFactors(rx, ry, aspect, &ex, &ey);
+                const bool applies = ReceiptGradeApplier::stretchMapsExactly(ex, ey) && ex == gx && ey == gy;
+                if( !applies ) { ++refused; continue; }
+                ++accepted;
+                ASSERT_EQ(guiHorizontalFactor(h, v), receipt_grade::vignetteStretchX(ex, ey));
+                ASSERT_EQ(guiVerticalFactor(v), receipt_grade::vignetteStretchY(ey));
+            }
+    ASSERT_TRUE(accepted > 0 && refused > 0);
+    for( int k = 0; k <= 120; ++k )
+    {
+        const double x = 1.0 + k * 0.01;
+        bool combo = false;
+        for( double c : comboX ) if( x == c ) combo = true;
+        ASSERT_EQ(combo, ReceiptGradeApplier::stretchMapsExactly(x, 1.0));
+    }
+}
+
 /* fable key3 B5: an external dark frame (mode 1) naming a missing file must refuse the rendered export
  * (exit 5), not be switched off silently. Mode 0 (off) is not refused. */
 TEST(ReceiptGradeEngine, MissingExternalDarkFrameIsUnsupported)

@@ -373,7 +373,29 @@ bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseNam
     static const QRegularExpression token( QStringLiteral("^(.+)\\.[0-9]+-[0-9]+\\.partial$"),
                                            QRegularExpression::CaseInsensitiveOption );
     const QRegularExpressionMatch m = token.match( leaf );
-    return m.hasMatch() && head.startsWith( m.captured( 1 ), Qt::CaseInsensitive );
+    if( !m.hasMatch() ) return false;
+    const QString kept = m.captured( 1 );
+    if( !head.startsWith( kept, Qt::CaseInsensitive ) ) return false;
+    /* sol r7b A4: dngPartialFilenameFor shortens a frame leaf only when <leaf><token> is longer than 255 bytes. It
+     * keeps 255 - token bytes and backs off over continuation bytes (10xxxxxx), so the kept prefix is exactly that
+     * cut of "<clip>_". Anything else (A.4242-1.partial for clip A: a short name is never shortened) is not this
+     * clip's partial. Bytes as CdngSequenceExport hands the name to dng.c. */
+    auto nameBytes = []( const QString &s ) {
+#ifdef Q_OS_UNIX
+        return s.toUtf8();
+#else
+        return s.toLatin1();
+#endif
+    };
+    const QByteArray headBytes = nameBytes( head );
+    const QByteArray keptBytes = nameBytes( kept );
+    const int tokenBytes = nameBytes( leaf ).size() - keptBytes.size();
+    const int limit = 255 - tokenBytes;
+    /* a cut at or past the end of "<clip>_" keeps all of it, and such a leaf starts with "<clip>_" (matched above) */
+    if( limit <= 0 || limit >= headBytes.size() ) return false;
+    int keep = limit;
+    while( keep > 0 && ( static_cast<unsigned char>( headBytes.at( keep ) ) & 0xC0 ) == 0x80 ) keep--;
+    return keptBytes.size() == keep;
 }
 
 QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter )

@@ -109,6 +109,9 @@ int writeDngFramePayload(dngFramePayload_t * payload, const char * dng_filename)
 void freeDngFramePayload(dngFramePayload_t * payload);
 dngPayloadWriter_t * createDngPayloadWriter(void);
 int finishDngPayloadWriter(dngPayloadWriter_t * writer);
+/* sol r7b A5: finishDngPayloadWriter, and *committed (when not NULL) is the number of queued frames that were
+ * written and committed under their final name. A frame is counted exported only once it is committed. */
+int finishDngPayloadWriterCounted(dngPayloadWriter_t * writer, size_t * committed);
 int saveDngFrameViaAsyncPayloadWriter(dngPayloadWriter_t * writer, mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);
 int saveDngFrameViaPayload(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);
 int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);

@@ -239,19 +239,25 @@ QByteArray toJson( const BatchJob &job )
 
 QString expandNamingRule( const QString &rule, const QString &clipBaseName, int index1, const QString &jobName )
 {
-    QString out = rule;
-    out.replace( QStringLiteral("{clip}"), clipBaseName );
-    out.replace( QStringLiteral("{job}"), jobName );
-    static const QRegularExpression padded( QStringLiteral("\\{index:(\\d{1,2})\\}") );
-    QRegularExpressionMatch m = padded.match( out );
-    while( m.hasMatch() )
+    /* sol r7b A2: one pass over the RULE only. A token's replacement text (a clip or job name that itself
+     * reads "{index}") is copied as it is and never scanned again as a naming rule. */
+    static const QRegularExpression token( QStringLiteral("\\{(?:(clip)|(job)|(index)(?::(\\d{1,2}))?)\\}") );
+    QString out;
+    out.reserve( rule.size() + clipBaseName.size() + jobName.size() );
+    int pos = 0;
+    QRegularExpressionMatchIterator it = token.globalMatch( rule );
+    while( it.hasNext() )
     {
-        const int width = m.captured( 1 ).toInt();
-        out.replace( m.capturedStart(), m.capturedLength(),
-                     QStringLiteral("%1").arg( index1, width, 10, QLatin1Char('0') ) );
-        m = padded.match( out );
+        const QRegularExpressionMatch m = it.next();
+        out += rule.mid( pos, m.capturedStart() - pos );
+        if( m.capturedLength( 1 ) > 0 ) out += clipBaseName;
+        else if( m.capturedLength( 2 ) > 0 ) out += jobName;
+        else if( m.capturedLength( 4 ) > 0 )
+            out += QStringLiteral("%1").arg( index1, m.captured( 4 ).toInt(), 10, QLatin1Char('0') );
+        else out += QString::number( index1 );
+        pos = m.capturedEnd();
     }
-    out.replace( QStringLiteral("{index}"), QString::number( index1 ) );
+    out += rule.mid( pos );
     return out;
 }
 

@@ -322,6 +322,53 @@ TEST(CdngSequenceExport, ResumeNeverTakesAShortUnrelatedPartial)
     ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("Ta.1-1.partial"), QStringLiteral("Take")));
 }
 
+/* sol r7b A4 differential: for clip names of every length around the limit (plain and with multi-byte
+ * characters), pids and counters, a "<prefix>.<pid>-<n>.partial" leaf whose prefix is a strict prefix of
+ * "<clip>_" is taken as the clip's partial exactly when dngPartialFilenameFor (the oracle) makes that very leaf
+ * for one of the clip's frames. */
+TEST(CdngSequenceExport, ResumeTakesAShortenedPartialOnlyWhenTheWriterMakesIt)
+{
+    auto nameBytes = [](const QString &s) {
+#ifdef Q_OS_UNIX
+        return s.toUtf8();
+#else
+        return s.toLatin1();
+#endif
+    };
+    const unsigned long pids[] = { 1ul, 4242ul, 4294967295ul };
+    const QString fills[] = { QStringLiteral("c"), QString(QChar(0x00E9)), QString(QChar(0x00BC)) };
+    int accepted = 0, refusedChecked = 0;
+    for( const QString &fill : fills )
+        for( int baseLen = 200; baseLen <= 246; ++baseLen )
+            for( unsigned long pid : pids )
+            {
+                QString base;
+                for( int i = 0; i < baseLen; ++i ) base += ( i % 3 == 0 ) ? QStringLiteral("c") : fill;
+                const QString head = base + QStringLiteral("_");
+                const QByteArray finalName = nameBytes(QStringLiteral("/out/") + base + QStringLiteral("/") + base
+                                                       + QStringLiteral("_000001.dng"));
+                std::string partial(dngPartialFilenameBytes(finalName.constData()), '\0');
+                ASSERT_EQ(0, dngPartialFilenameFor(finalName.constData(), pid, 77ul, &partial[0], partial.size()));
+                partial.resize(strlen(partial.c_str()));
+                const QByteArray oracleLeafBytes = QByteArray::fromStdString(partial.substr(partial.find_last_of('/') + 1));
+#ifdef Q_OS_UNIX
+                const QString oracleLeaf = QString::fromUtf8(oracleLeafBytes);
+#else
+                const QString oracleLeaf = QString::fromLatin1(oracleLeafBytes);
+#endif
+                ASSERT_TRUE(BatchRunner::isResumePartialOf(oracleLeaf, base));
+                const QString token = QStringLiteral(".%1-77.partial").arg(pid);
+                for( int k = 1; k < head.size(); ++k )
+                {
+                    const QString leaf = head.left(k) + token;
+                    const bool expected = ( leaf == oracleLeaf );
+                    ASSERT_EQ(expected, BatchRunner::isResumePartialOf(leaf, base));
+                    if( expected ) ++accepted; else ++refusedChecked;
+                }
+            }
+    ASSERT_TRUE(accepted > 0 && refusedChecked > 0);
+}
+
 /* sol r7b A5, the json's input: with the async writer, a frame is counted when it is QUEUED. Its commit then
  * fails (the final name is an existing folder), so the export fails having written nothing, and it must say
  * exported 0, not 1. */

@@ -48,6 +48,17 @@ public:
      * is a flat x,y,x,y list. Exposed for tests. */
     static QList<QVector<float>> parseCurveConfiguration(const QString &config, int maxLines);
 
+    /* sol r7b A1: true when the effective stretch pair is exactly one the GUI's stretch combos can show
+     * (MainWindow::setSliders compares with ==, and shows any other X as 2.0 and any other Y as the 1/3
+     * squeeze). applyGrade refuses any other pair (stretch-unmappable), never approximates it. */
+    static bool stretchMapsExactly(double stretchX, double stretchY);
+
+    /* sol r7b A1: the stretch pair MainWindow::setSliders puts in the combos for this receipt and clip
+     * (receipt stretchFactorX/Y, getMlvAspectRatio), as combo factors (getHorizontal/VerticalStretchFactor(true)).
+     * applyGrade refuses a receipt whose effective pair (CdngSequenceExport::effectiveStretchFactors) differs. */
+    static void guiStretchPair(double receiptStretchX, double receiptStretchY, float clipAspectRatio,
+                               double *stretchX, double *stretchY);
+
     /* One FINGERPRINT-style line of the applied grade, for logs and the parity check. */
     static QString gradeFingerprint(processingObject_t *processingObject);
 

@@ -300,6 +300,24 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         double stretchX = 1.0, stretchY = 1.0;
         CdngSequenceExport::effectiveStretchFactors( receipt->stretchFactorX(), receipt->stretchFactorY(),
                                                      getMlvAspectRatio( mlvObject ), &stretchX, &stretchY );
+        /* sol r7b A1: a pair the GUI's combos cannot show is drawn there with another stretch (any other X as
+         * 2.0, any other Y as the 1/3 squeeze), so the headless picture would differ: refuse, never approximate. */
+        double guiX = 0.0, guiY = 0.0;
+        guiStretchPair( receipt->stretchFactorX(), receipt->stretchFactorY(), getMlvAspectRatio( mlvObject ),
+                        &guiX, &guiY );
+        if( !stretchMapsExactly( stretchX, stretchY ) || stretchX != guiX || stretchY != guiY )
+        {
+            result.warnings << QStringLiteral("stretch %1 x %2 is not a stretch the GUI can show").arg( stretchX ).arg( stretchY );
+            result.unsupported << QStringLiteral("stretch-unmappable:x=%1,y=%2").arg( stretchX ).arg( stretchY );
+        }
+        /* MainWindow::getHorizontalStretchFactor(false) draws the vignette with 1.0 instead of a 3.0 factor when
+         * MLVAPP_EXPERIMENTAL_DUALISO_SKIP_STRETCH_X3 is set; the headless engine does not follow that switch. */
+        else if( vignetteStretchX( stretchX, stretchY ) == 3.0
+              && qEnvironmentVariableIsSet( "MLVAPP_EXPERIMENTAL_DUALISO_SKIP_STRETCH_X3" )
+              && qEnvironmentVariable( "MLVAPP_EXPERIMENTAL_DUALISO_SKIP_STRETCH_X3" ).trimmed() != QStringLiteral("0") )
+        {
+            result.unsupported << QStringLiteral("stretch-dualiso-skip-x3");
+        }
         processingSetVignetteStrength( processing, vignetteStrength( receipt->vignetteStrength() ) );
         processingSetVignetteMask( processing,
                                    getMlvWidth( mlvObject ), getMlvHeight( mlvObject ),
@@ -348,6 +366,53 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );
     return result;
+}
+
+bool ReceiptGradeApplier::stretchMapsExactly(double stretchX, double stretchY)
+{
+    /* The combo entries, compared with == as MainWindow::setSliders compares the receipt values. */
+    static const double horizontal[] = { STRETCH_H_100, STRETCH_H_125, STRETCH_H_133, STRETCH_H_150,
+                                         STRETCH_H_167, STRETCH_H_175, STRETCH_H_180, STRETCH_H_200 };
+    static const double vertical[] = { STRETCH_V_100, STRETCH_V_167, STRETCH_V_300, STRETCH_V_033 };
+    bool xOk = false;
+    for( double h : horizontal ) if( stretchX == h ) xOk = true;
+    bool yOk = false;
+    for( double v : vertical ) if( stretchY == v ) yOk = true;
+    return xOk && yOk;
+}
+
+void ReceiptGradeApplier::guiStretchPair(double receiptStretchX, double receiptStretchY, float clipAspectRatio,
+                                         double *stretchX, double *stretchY)
+{
+    static const double horizontal[] = { STRETCH_H_100, STRETCH_H_125, STRETCH_H_133, STRETCH_H_150,
+                                         STRETCH_H_167, STRETCH_H_175, STRETCH_H_180, STRETCH_H_200 };
+    static const double vertical[] = { STRETCH_V_100, STRETCH_V_167, STRETCH_V_300, STRETCH_V_033 };
+    /* MainWindow::setSliders: the clip's aspect (0 = square) picks the combos for a receipt Y of -1, or for a
+     * neutral receipt (mainWindowShouldApplyMlvAspectForNeutralReceiptStretch, transcribed here because its
+     * header is a GUI one); otherwise each receipt value is compared with == and anything else is the last
+     * entry (2.0, the 1/3 squeeze). */
+    const double aspect = clipAspectRatio == 0.0f ? 1.0 : clipAspectRatio;
+    const RawAspectStretchSelection selection = rawAspectStretchSelectionForRatio( aspect );
+    bool neutral = false;
+    if( !( selection.valid && selection.horizontalIndex == 0 && selection.verticalIndex == 0 )
+     && ( selection.valid || ( std::isfinite( aspect ) && aspect > 0.0 ) ) )
+    {
+        neutral = std::isfinite( receiptStretchX ) && std::isfinite( receiptStretchY )
+               && std::fabs( receiptStretchX - 1.0 ) <= 0.0001 && std::fabs( receiptStretchY - 1.0 ) <= 0.0001;
+    }
+    int h = 7, v = 3;
+    if( receiptStretchY == -1 || neutral )
+    {
+        h = selection.valid ? selection.horizontalIndex : 0;
+        v = selection.valid ? selection.verticalIndex : 3;
+    }
+    else
+    {
+        for( int i = 0; i < 7; ++i ) if( receiptStretchX == horizontal[i] ) { h = i; break; }
+        for( int i = 0; i < 3; ++i ) if( receiptStretchY == vertical[i] ) { v = i; break; }
+    }
+    if( stretchX ) *stretchX = horizontal[h];
+    if( stretchY ) *stretchY = vertical[v];
 }
 
 QString ReceiptGradeApplier::gradeFingerprint(processingObject_t *p)

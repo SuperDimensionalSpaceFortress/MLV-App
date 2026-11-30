@@ -399,7 +399,11 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
 
     if( payloadWriter )
     {
-        const int writerErr = finishDngPayloadWriter( payloadWriter );
+        /* sol r7b A5: the loop counted each frame when it was QUEUED; only the frames the writer committed
+         * are exported. A write or commit that failed in a writer thread is not. */
+        size_t committed = 0;
+        const int writerErr = finishDngPayloadWriterCounted( payloadWriter, &committed );
+        result.framesExported = static_cast<int>( committed );
         payloadWriter = nullptr;
         if( writerErr )
         {

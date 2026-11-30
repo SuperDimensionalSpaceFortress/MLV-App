@@ -351,6 +351,18 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     if( kind == QLatin1String("fail") )
     {
         job->message = event.value( QStringLiteral("error") ).toString();
+        /* sol r7b A5: frame events are provisional (the async CDNG writer reports a frame when it is queued, a
+         * rendered export when it is piped to ffmpeg). The FAIL line carries what was committed, so it settles
+         * the clip at that count, plus any resume credit. */
+        const QJsonValue exportedValue = event.value( QStringLiteral("exported") );
+        if( exportedValue.isDouble() )
+        {
+            const qint64 exported = qMax<qint64>( 0, static_cast<qint64>( exportedValue.toDouble() ) );
+            job->clipDone.insert( clip, credit + exported );
+            qint64 sumDone = 0;
+            for( qint64 v : job->clipDone ) sumDone += v;
+            job->framesDone = sumDone;
+        }
         return true;
     }
     if( kind == QLatin1String("error") )
