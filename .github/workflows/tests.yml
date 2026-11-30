@@ -253,9 +253,9 @@ jobs:
           python -m tools.repo_hygiene.k9_witness tree HEAD
 
       # CI-HYGIENE-PYTEST-RUN-PIN-1: each required pytest step writes a junit report (its own env's
-      # PYTEST_ADDOPTS, which overrides a job-level one) with the call-phase mark of
-      # tools/repo_hygiene/ci_pytest_floor_plugin.py (PYTHONPATH keeps it importable for a nested
-      # pytest), and the step after it fails the job unless the report exists and pytest reported
+      # PYTEST_ADDOPTS, which overrides a job-level one) and the record of
+      # tools/repo_hygiene/ci_pytest_floor_plugin.py beside it (PYTHONPATH keeps the plugin importable
+      # for a nested pytest), and the step after it fails the job unless both exist and pytest reported
       # and ran at least the step's committed floor of distinct tests
       # (tools/repo_hygiene/ci_pytest_count_floor.json). A narrowed, collect-only, setup-only or
       # replaced run reports fewer tests, or nothing, whatever the workflow text says.

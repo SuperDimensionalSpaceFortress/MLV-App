@@ -14,8 +14,9 @@ inherits the env from another directory) and the step after it runs
 
 which fails the job when the report is missing or unreadable, or when pytest REPORTED (collected and
 not deselected) or RAN (reported, called and not skipped or xfailed) fewer distinct tests than the
-step's committed floor in ci_pytest_count_floor.json (a test counts as ran only when the plugin
-marked its call phase), when the report records a failed or errored test (the
+step's committed floor in ci_pytest_count_floor.json (both counted from the plugin's record
+``<report>.floor.json``, which reads pytest's item objects; a test counts as ran only when pytest
+called it), when the report records a failed or errored test (the
 pytest step's exit code was swallowed), or when it holds a test outside the step's committed
 ``modules`` (another step's report copied over this one). A step owns a junit classname when one of
 its modules or packages is the most specific match for it across all steps. A text pin on the workflow can be dodged by a spelling it does
@@ -44,14 +45,18 @@ from pathlib import Path
 SCHEMA = "ci-pytest-count-floor.v1"
 DEFAULT_BASELINE = Path(__file__).resolve().with_name("ci_pytest_count_floor.json")
 _HEAD = re.compile(r"[0-9a-f]{40}")
-# The user property ci_pytest_floor_plugin.py puts on a test whose call phase ran (that module is
-# loaded into pytest; this script runs by path and stays standard-library only, so it is repeated).
-CALL_PROPERTY = "ci-pytest-floor-call"
+# The record ci_pytest_floor_plugin.py writes beside the junit report (that module is loaded into
+# pytest; this script runs by path and stays standard-library only, so both names are repeated).
+RECORD_SCHEMA = "ci-pytest-floor-record.v1"
+
+
+def record_path(report: Path) -> Path:
+    return report.with_suffix(".floor.json")
 
 
 def margin(measured: int) -> int:
-    """How far under its measurement a floor sits: 2 %, at least 2 tests."""
-    return max(2, math.ceil(measured * 0.02))
+    """How far under its measurement a floor sits: 2 %, at least 2 tests (integer arithmetic)."""
+    return max(2, (measured * 2 + 99) // 100)
 
 
 def _count(value: object) -> bool:
@@ -98,7 +103,8 @@ def baseline_problems(data: object) -> list[str]:
             problems.append(f"baseline: step {step!r} names no dotted test modules or packages")
     owners: dict[str, str] = {}
     for step, entry in steps.items():
-        for module in entry.get("modules") or [] if isinstance(entry, dict) else []:
+        modules = entry.get("modules") if isinstance(entry, dict) else None
+        for module in modules if isinstance(modules, list) else []:
             if isinstance(module, str) and owners.setdefault(module, step) != step:
                 problems.append(f"baseline: module {module!r} is named by steps {owners[module]!r} and {step!r}")
     return problems
@@ -118,30 +124,37 @@ def owning_step(classname: str, steps: dict) -> str | None:
     return best
 
 
-def _identity(case: ET.Element) -> tuple[str, str]:
-    return case.get("classname") or "", case.get("name") or ""
+def record_rows(record_text: str) -> list[dict]:
+    """The rows of a ci_pytest_floor_plugin.py record; raises ValueError when it is not one."""
+    try:
+        data = json.loads(record_text)
+    except ValueError as exc:
+        raise ValueError(f"the floor record is not json ({exc})") from None
+    rows = data.get("tests") if isinstance(data, dict) and data.get("schema") == RECORD_SCHEMA else None
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict)
+        and isinstance(row.get("module"), str)
+        and isinstance(row.get("key"), str)
+        and all(isinstance(row.get(flag), bool) for flag in ("called", "skipped", "failed"))
+        for row in rows
+    ):
+        raise ValueError(f"the floor record is not a {RECORD_SCHEMA} document")
+    return rows
 
 
-def _called(case: ET.Element) -> bool:
-    return any(
-        prop.get("name") == CALL_PROPERTY and prop.get("value") == "1" for prop in case.iterfind("properties/property")
-    )
+def report_counts(report_text: str, record_text: str) -> tuple[int, int]:
+    """(reported, ran): distinct tests the plugin's record holds, and those of them pytest called and
+    did not skip or xfail; raises ValueError when either document is not what it should be.
 
-
-def report_counts(report_text: str) -> tuple[int, int]:
-    """(reported, ran) from a pytest junit xml report; raises ValueError when it is not one.
-
-    Both count distinct tests, by (classname, name): one test collected many times under its own
-    name is one test (adversary r2 A2). ``ran`` is the smaller of two counts pytest writes
-    independently: the tests whose <testcase> carries the call-phase mark of
-    ci_pytest_floor_plugin.py and no <skipped> child, and the suites' ``tests`` minus ``skipped``
-    totals. pytest writes an element for every test whose setup ran, but only a test whose call
-    phase ran is marked, so ``--setup-only`` / ``--setup-plan`` leave unmarked elements (adversary
-    r1 A1) even when fixture subtests raise the totals to match them (adversary r2 A1)."""
+    The record is read from pytest's item objects, not from junit attributes a conftest can rewrite
+    (adversary r2 pass 5 A1-A3), and a test's ``key`` is its identity, so one test collected many
+    times is one test (pass 4 A2, pass 5 A2). ``called`` is set only by ``pytest_runtest_call``, so
+    ``--setup-only`` / ``--setup-plan`` call nothing (r1 A1) whatever fixture subtests add (pass 4
+    A1). ``ran`` is further capped by the junit suites' ``tests`` minus ``skipped`` totals."""
+    rows = record_rows(record_text)
+    reported = {row["key"] for row in rows}
+    called = {row["key"] for row in rows if row["called"] and not row["skipped"]}
     suites = _suites(report_text)
-    cases = [case for suite in suites for case in suite.iter("testcase")]
-    reported = {_identity(case) for case in cases}
-    called = {_identity(case) for case in cases if _called(case) and case.find("skipped") is None}
     by_totals = 0
     for suite in suites:
         try:
@@ -172,8 +185,8 @@ def _suites(report_text: str) -> list[ET.Element]:
     return suites
 
 
-def floor_problems(step: str, report_text: str | None, baseline: object) -> list[str]:
-    """Why ``step``'s report breaks its committed floor, or [] when it meets it."""
+def floor_problems(step: str, report_text: str | None, baseline: object, record_text: str | None = None) -> list[str]:
+    """Why ``step``'s report and floor record break its committed floor, or [] when they meet it."""
     problems = baseline_problems(baseline)
     if problems:
         return problems
@@ -182,20 +195,17 @@ def floor_problems(step: str, report_text: str | None, baseline: object) -> list
         return [f"{step}: this step has no committed floor in ci_pytest_count_floor.json"]
     if report_text is None:
         return [f"{step}: the junit report is missing: pytest never ran, or something other than pytest ran"]
+    if record_text is None:
+        return [f"{step}: the floor record is missing: pytest ran without ci_pytest_floor_plugin, or not at all"]
     try:
-        reported, ran = report_counts(report_text)
-        # A collection report (a module skipped or broken at import) is written with an empty
-        # classname and the module's dotted path as its name (adversary r1 pass 3 A1).
-        classnames = [
-            case.get("classname") or case.get("name") or ""
-            for suite in _suites(report_text)
-            for case in suite.iter("testcase")
-        ]
+        reported, ran = report_counts(report_text, record_text)
+        rows = record_rows(record_text)
     except ValueError as exc:
         return [f"{step}: {exc}"]
-    # Bind the report to this step's own tests (adversary r1 pass 2 A1: a shadowed `python` copied
-    # shard 8's guardrails report over the demote step's, and its counts cleared the demote floor).
-    foreign = [c for c in classnames if owning_step(c, baseline["steps"]) != step]  # type: ignore[index]
+    # Bind the run to this step's own tests by each test's file (adversary r1 pass 2 A1: a shadowed
+    # `python` copied shard 8's guardrails report over the demote step's; pass 5 A3: a conftest
+    # relabelled another step's tests with this step's junit classname).
+    foreign = [row["module"] for row in rows if owning_step(row["module"], baseline["steps"]) != step]  # type: ignore[index]
     if foreign:
         problems.append(
             f"{step}: the report holds {len(foreign)} tests outside this step's modules "
@@ -211,7 +221,7 @@ def floor_problems(step: str, report_text: str | None, baseline: object) -> list
             f"{step}: pytest ran {ran} tests, under the committed floor of {entry['min_ran']} "
             "(tests were skipped, collected only, or not run)"
         )
-    failed = _failed(report_text)
+    failed = max(_failed(report_text), sum(1 for row in rows if row["failed"]))
     if failed:
         # The pytest step's own exit code should already have failed the job; a report with failures
         # reaching this step means that exit code was swallowed, so the floor fails it instead.
@@ -230,18 +240,20 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(f"COUNT FLOOR FAILED {args.step}: cannot read the baseline {args.baseline}: {exc}")
         return 1
+    record = record_path(args.report)
     try:
         report_text = args.report.read_text(encoding="utf-8") if args.report.is_file() else None
+        record_text = record.read_text(encoding="utf-8") if record.is_file() else None
     except (OSError, UnicodeDecodeError) as exc:
-        print(f"COUNT FLOOR FAILED {args.step}: cannot read the report {args.report}: {exc}")
+        print(f"COUNT FLOOR FAILED {args.step}: cannot read the report {args.report} or its record {record}: {exc}")
         return 1
-    problems = floor_problems(args.step, report_text, baseline)
+    problems = floor_problems(args.step, report_text, baseline, record_text)
     if problems:
         for problem in problems:
             print(f"COUNT FLOOR FAILED {problem}")
         return 1
     entry = baseline["steps"][args.step]
-    reported, ran = report_counts(report_text)  # type: ignore[arg-type]
+    reported, ran = report_counts(report_text, record_text)  # type: ignore[arg-type]
     print(
         f"COUNT FLOOR OK {args.step}: reported={reported} (floor {entry['min_reported']}) "
         f"ran={ran} (floor {entry['min_ran']})"
