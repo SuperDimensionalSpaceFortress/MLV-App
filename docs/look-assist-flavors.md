@@ -253,11 +253,14 @@ computes `T_ch[T_Y[c * 257]]` and divides by 257, rounding, and writes a Cinemat
 plus `regrade-metrics.json` with S, GA and MAD per tile. With `--v3-table` it adds a v3 column (four 960 px columns,
 `regrade-cinematic-v1-v2-v3.png`), the v3 metrics, `dSRatioV3OverV2` and the warm-cool lean change `dLean` of each
 re-grade; without it the outputs are byte-identical to before. Gradation is the last stage before AgX, LUT and filter, so the
-re-grade is the engine's picture only when the capture had all three **off** and was rendered at **Film's own tone row**
-(the state file says `"tone": "film"`); otherwise the tool refuses (`REGRADE_INVALID`). Film lays its own tone row, not
-Cinematic's, so a Cinematic capture is invalid for this: its re-grade keeps Cinematic's tone. The app's default receipt
-has AgX on (`ReceiptSettings`), so a venue capture without a receipt is invalid too. `--illustrative` still composes an
-eyeball-only strip, marked `valid=false`.
+re-grade is the engine's picture only when the capture had all three **off** (the state file says so; otherwise the tool
+refuses, `REGRADE_INVALID`) and was rendered at **Film's own tone row**. Film lays its own tone row, not Cinematic's, and
+nothing the regrade mode reads binds a render setting to the capture: a state file's own claim is not a binding. So a
+**Film re-grade is refused until a capture binding exists**: the tool always answers `REGRADE_INVALID` (exit 18) with the
+reason `film-tone-unbound`, whatever the state file says, before any table or frame is read. A capture-bound,
+hash-checked input is queued as LOOK-REGRADE-CAPTURE-BOUND-STATE-1. The app's default receipt has AgX on
+(`ReceiptSettings`), so a venue capture without a receipt also carries the AgX reason. `--illustrative` still composes an
+eyeball-only strip, marked `valid=false` with every reason; it is never evidence.
 
 Licence: the control points are original and are evaluated by the already-vendored `tk::spline`; no third-party
 LUT or colour-science maths is borrowed.
