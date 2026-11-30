@@ -85,6 +85,11 @@ def _spawn_lines(source: str) -> list[int]:
         if (isinstance(node, ast.Attribute) and node.attr == "subprocess") or (
                 isinstance(node, ast.ImportFrom) and node.module != "subprocess" and any(a.name == "subprocess" for a in node.names)):
             lines.append(node.lineno)
+        # a8a89550-A3: the module looked up by its NAME as a string argument or subscript (`sys.modules['subprocess']`, `sys.modules.get(...)`,
+        # `getattr(x, 'subprocess')`) is reached without the import this scan follows.
+        if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == "subprocess") or (
+                isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == "subprocess" for a in node.args)):
+            lines.append(node.lineno)
         # 374c6f04-A2: a dynamic importer hands the module out under a name the import scan never saw, so importing the importer is the offender.
         if (isinstance(node, ast.Import) and any(a.name.split(".")[0] == "importlib" for a in node.names)) or (
                 isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "importlib"):
@@ -352,7 +357,10 @@ class SharedGitHelperTests(unittest.TestCase):
             "__import__ as an attribute of any object": "import sys\nsp = sys.modules['builtins'].__import__('subprocess')\nsp.run(['git'])\n",
             # 6b1950a7-A2 (minor): the module re-exported by another module (git_env keeps `subprocess` in its namespace)
             "from <module> import subprocess": "from tools.repo_hygiene.git_env import subprocess as sp\nsp.run(['git', 'ls-files'], creationflags=0x08000000)\n",
-            "<module>.subprocess attribute": "import tools.repo_hygiene.git_env as g\ng.subprocess.run(['git', 'ls-files'], creationflags=0x08000000)\n",
+            # 6b1950a7-A3 / a8a89550-A3 (minor): the module looked up by NAME in the interpreter's module table
+            "sys.modules subscript": "import sys\nsys.modules['subprocess'].run(['git', 'ls-files'], creationflags=0x08000000)\n",
+            "sys.modules.get": "import sys\nsys.modules.get('subprocess').run(['git'])\n",
+            "<module>.subprocess attribute":"import tools.repo_hygiene.git_env as g\ng.subprocess.run(['git', 'ls-files'], creationflags=0x08000000)\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
