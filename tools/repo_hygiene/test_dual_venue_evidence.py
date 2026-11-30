@@ -347,6 +347,10 @@ CPU_S1_HEAVY_LEGS = {"legs/m16-1457-native-cpu-fullscreen-s1-heavy.json": "legs/
 CPU_S1_HEAVY_UNPACED_LEG = "legs/m16-1243-headroom-stage-cpu-fullscreen-s1.json"   # the one unpaced (swap interval 0) leg of the pair: it carries presentTearingExpectedReason
 SHIPPED_LEGS = (*SHIPPED_LEGS, *CPU_S1_HEAVY_LEGS)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *EVERY_FRAME_OLDEST_FIRST_LEGS)
+# PLAYBACK-LOOK-ASSIST-ONOFF-AB-1: the Look-Assist-OFF isolation arm beside the t16 windowed s1 -teampart ON arm (a speed leg with generatorArgs.disableLookAssist true);
+# test_la_onoff_ab_leg pins its shape and criteria.
+LA_OFF_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-off.json",)
+SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -24993,7 +24997,7 @@ class TeamPartitionLegSpecTests(unittest.TestCase):
 
     def test_no_other_leg_sets_the_keys(self) -> None:
         for path in sorted((DV / "legs").glob("*.json")):
-            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS:   # (the sweep twins set them on purpose: test_each_omp_sweep_twin...)
+            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS:   # (the sweep twins and the LA-off twin of t16 set them on purpose: test_each_omp_sweep_twin..., test_la_onoff_ab_leg)
                 continue
             with self.subTest(leg=path.name):
                 ga = json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}
