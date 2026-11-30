@@ -163,8 +163,9 @@ static bool nativeTernaryTakes( const QByteArray &bytes )
 
 /* r3 (sol r1 B2): the receipt's transfer function reaches the native parser only when the ternary rewrite takes it;
  * otherwise, and when the native parser refuses it, it is the typed refusal transfer-function-invalid:<text> and the
- * engine keeps the function it had. */
-static void applyTransferFunction( processingObject_t *processing, const QString &text, ReceiptGradeResult *result )
+ * engine keeps the function it had. r4: a class member (it was file-static) so the differential test can take this
+ * exact step per expression instead of a whole grade per expression; applyGrade still calls it, unchanged. */
+void ReceiptGradeApplier::applyTransferFunction( processingObject_t *processing, const QString &text, ReceiptGradeResult *result )
 {
     QByteArray tf = localPathBytes( text );
     if( !nativeTernaryTakes( tf ) || processingSetTransferFunction( processing, tf.data() ) != 0 )

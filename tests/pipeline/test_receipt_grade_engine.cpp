@@ -845,6 +845,10 @@ TEST(ReceiptIndexRange, EveryReceiptTableIndexIsCheckedOverGeneratedValues)
      * observed for gamut; the profile field itself is still swept below. */
     ReceiptSettings base = f.receipt();
     base.setProfile(0);
+    /* r4 (hosted shard exact-65 took 167 s of its 240 s bound): every grade setter re-runs the 65536-entry gamma
+     * table through the transfer function, and this sweep grades about 550 times. The identity function keeps each
+     * grade cheap; no index field reads the transfer function, and every generated value is still graded. */
+    base.setTransferFunction(QStringLiteral("x"));
 
     uint32_t lcg = 0x9e3779b9u;
     std::string wrong;
@@ -955,6 +959,9 @@ TEST(ReceiptGradeEngine, AGradationCurveTheSplineCannotTakeIsRefused)
 {
     MlvPipelineFixture f;
     ASSERT_TRUE(openGraded(&f));
+    /* r4: the identity transfer function keeps each of the 65 grades below cheap (every grade setter re-runs the
+     * 65536-entry gamma table through it); the refusal checked here reads only the gradation curve. */
+    f.receipt().setTransferFunction(QStringLiteral("x"));
     f.receipt().setGradationCurve(QStringLiteral("100;0;100;1;?0;0;1;1;?0;0;1;1;?0;0;1;1;"));
     const ReceiptGradeResult literal = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
     ASSERT_TRUE(literal.unsupported.contains(QStringLiteral("gradation-curve-invalid:0")));
@@ -1211,7 +1218,13 @@ TEST(ReceiptGradeEngine, AMalformedTransferFunctionIsRefusedBeforeTheNativeParse
  * rewrite counts, plus literal ternaries. The oracle (nativeTernarySentinel, written independently of the product
  * check) says which ones would reach te_compile as the sentinel: each of those is refused. Every expression that is
  * not refused really goes through the native parser here (a sentinel that slipped through would crash this test),
- * and an expression is applied exactly when it is not refused. */
+ * and an expression is applied exactly when it is not refused.
+ *
+ * r4 (hosted shard exact-64 hit its 240 s bound: one whole applyGrade per expression, about 590 of them, took 194 s
+ * on the hub host, because every grade setter re-runs the 65536-entry gamma table): every expression now takes
+ * applyGrade's own transfer-function step, ReceiptGradeApplier::applyTransferFunction, on the graded engine. The
+ * literal ternaries go through the whole applyGrade as well and must come out the same, so the step's wiring in the
+ * grade stays covered. No expression is dropped. */
 TEST(ReceiptGradeEngine, EveryTransferFunctionTheNativeParserCannotTakeIsRefused)
 {
     const QStringList pieces = { QStringLiteral("x"), QStringLiteral("?"), QStringLiteral(":"), QStringLiteral("<"),
@@ -1225,28 +1238,46 @@ TEST(ReceiptGradeEngine, EveryTransferFunctionTheNativeParserCannotTakeIsRefused
         expressions << next;
         level = next;
     }
-    expressions << QStringLiteral("x < 0.5 ? 1 : 0") << QStringLiteral("x > 0.5 ? x : 1") << QStringLiteral("x < y ? 1 : 0")
-                << QStringLiteral("x > 0.5 ? 1 : 0 : 1") << QStringLiteral("x<1?(x?1:0):0") << QStringLiteral("x<1?1:0 + x>2?1:0")
-                << QStringLiteral("pow(x, 1/2.2)")
-                /* sibling: a split value printed with %lf past compile_ternary's 100 + strlen buffer is refused too */
-                << QStringLiteral("x < 1e300 ? 1 : 0");
+    const QStringList literals = {
+        QStringLiteral("x < 0.5 ? 1 : 0"), QStringLiteral("x > 0.5 ? x : 1"), QStringLiteral("x < y ? 1 : 0"),
+        QStringLiteral("x > 0.5 ? 1 : 0 : 1"), QStringLiteral("x<1?(x?1:0):0"), QStringLiteral("x<1?1:0 + x>2?1:0"),
+        QStringLiteral("pow(x, 1/2.2)"),
+        /* sibling: a split value printed with %lf past compile_ternary's 100 + strlen buffer is refused too */
+        QStringLiteral("x < 1e300 ? 1 : 0") };
+    expressions << literals;
     MlvPipelineFixture f;
     ASSERT_TRUE(openGraded(&f));
+    const QString defaultFunction = QString::fromLatin1(processingGetTransferFunction(f.processing()));
     std::string wrong;
     int sentinels = 0, applied = 0;
+    auto check = [&wrong]( const char *via, const QString &expression, bool sentinel, bool refused, bool taken ) {
+        if( ( sentinel && !refused ) || refused == taken )
+            if( wrong.size() < 400 ) wrong += std::string(via) + " [" + expression.toStdString() + "] sentinel="
+                                             + std::to_string(sentinel) + " refused=" + std::to_string(refused)
+                                             + " taken=" + std::to_string(taken) + "; ";
+    };
     for( const QString &expression : expressions )
     {
         if( expression.trimmed().isEmpty() ) continue;
-        f.receipt().setTransferFunction(expression);
-        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        ReceiptGradeResult r;
+        ReceiptGradeApplier::applyTransferFunction(f.processing(), expression, &r);
         const bool refused = hasToken(r, QStringLiteral("transfer-function-invalid:") + expression);
         const bool taken = QString::fromLatin1(processingGetTransferFunction(f.processing())) == expression;
         const bool sentinel = nativeTernarySentinel(expression.toStdString());
         if( sentinel ) ++sentinels;
         if( taken ) ++applied;
-        if( ( sentinel && !refused ) || refused == taken )
-            if( wrong.size() < 400 ) wrong += "[" + expression.toStdString() + "] sentinel=" + std::to_string(sentinel)
-                                             + " refused=" + std::to_string(refused) + " taken=" + std::to_string(taken) + "; ";
+        check("step", expression, sentinel, refused, taken);
+    }
+    /* the whole grade on the literals: the same outcome as the step, from an engine that holds another function */
+    for( const QString &expression : literals )
+    {
+        ASSERT_TRUE(defaultFunction != expression);
+        ASSERT_EQ(0, processingSetTransferFunction(f.processing(), defaultFunction.toLatin1().data()));
+        f.receipt().setTransferFunction(expression);
+        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        const bool refused = hasToken(r, QStringLiteral("transfer-function-invalid:") + expression);
+        const bool taken = QString::fromLatin1(processingGetTransferFunction(f.processing())) == expression;
+        check("grade", expression, nativeTernarySentinel(expression.toStdString()), refused, taken);
     }
     ASSERT_EQ(std::string(), wrong);
     ASSERT_TRUE(sentinels > 100);

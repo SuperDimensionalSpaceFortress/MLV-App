@@ -54,6 +54,14 @@ public:
      * result.unsupported (exit 5 RECEIPT_UNSUPPORTED) and does not hand that value to the engine. Never a clamp. */
     static QStringList receiptIndexRefusals(ReceiptSettings *receipt);
 
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r3 (sol r1 B2): the transfer-function step of applyGrade. The text reaches
+     * processingSetTransferFunction only when raw_processing.c's ternary rewrite takes it; otherwise, and when the
+     * native parser refuses it, it appends "transfer-function-invalid:<text>" to result->unsupported and the engine
+     * keeps the function it had. r4: exposed so a test can check many expressions without a whole grade each (one
+     * applyGrade re-runs the 65536-entry gamma table dozens of times). */
+    static void applyTransferFunction(processingObject_t *processingObject, const QString &text,
+                                      ReceiptGradeResult *result);
+
     /* Parse a Curves / HueVsDiagram configuration string ("x;y;x;y;...?x;y;...") into its lines. Each line
      * is a flat x,y,x,y list. Exposed for tests. */
     static QList<QVector<float>> parseCurveConfiguration(const QString &config, int maxLines);
