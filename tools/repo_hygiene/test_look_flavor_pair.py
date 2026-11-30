@@ -665,6 +665,21 @@ class FlavorRegradeRefusalTests(FlavorRegradeHarness):
                 self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
                 self.assertFalse(out.exists() and any(out.iterdir()))
 
+    def test_a_capture_not_rendered_at_films_tone_row_is_regrade_invalid_and_writes_nothing(self) -> None:
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r4 (adversary A1): Film lays its own tone row (contrast/pivot/shadows/highlights/vibrance), no
+        # longer Cinematic's, and the re-grade applies only the gradation tables. A capture at any other tone row (the night Cinematic
+        # capture, 74/43/-18/-41/11 against Film's 24/43/80/-46/-33) keeps that tone, so its re-grade is not the engine's Film picture.
+        # AgX, LUT and filter off is no longer enough: the state must also say tone == "film".
+        off = {"agx": False, "lut": False, "filter": False, "source": "current-head Night Cinematic capture"}
+        for state in (off, dict(off, tone="cinematic"), dict(off, tone="classic"), dict(off, tone="FILM"), dict(off, tone=None)):
+            with self.subTest(state=state):
+                proc, out = self.run_regrade({0: None}, b"\0" * (4 * 65536 * 2), b"\0" * (4 * 65536 * 2), state=state)
+                self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+                self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
+                self.assertIn("tone=", proc.stderr)
+                self.assertNotIn("LOOK_FLAVOR_REGRADE_OK", proc.stdout)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+
     def test_an_out_dir_outside_claude_state_is_refused(self) -> None:
         proc, out = self.run_regrade({0: None}, None, None, out_dir=self.tmp / "public" / "regrade")
         self.assertEqual(proc.returncode, 13, proc.stdout + proc.stderr)
