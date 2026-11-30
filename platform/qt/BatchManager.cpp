@@ -67,14 +67,24 @@ bool BatchManager::loadQueue( QString *error )
                                  "add, start and change jobs in the other window." );
         return false;
     }
-    if( !ok && error ) *error = loadError;
+    if( !ok )
+    {
+        /* sol r4b A4: a queue file that exists but cannot be read still holds jobs. Saving this window's empty
+         * list would erase them, so the window changes nothing until the file is readable again. */
+        m_readOnly = true;
+        m_loadFailed = true;
+        if( error ) *error = tr( "%1. This window will not change the batch queue, so the saved queue stays as it "
+                                 "is; fix or move %2 and reopen MLV App." ).arg( loadError, m_store.queueFilePath() );
+    }
     return ok;
 }
 
 bool BatchManager::refuseIfReadOnly( QString *error ) const
 {
     if( !m_readOnly ) return false;
-    if( error ) *error = tr( "The batch queue is open in another MLV App window; change it there." );
+    if( error ) *error = m_loadFailed
+        ? tr( "The saved batch queue could not be read, so this window does not change it." )
+        : tr( "The batch queue is open in another MLV App window; change it there." );
     return true;
 }
 
@@ -118,6 +128,17 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
 }
 
 bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString *error )
+{
+    /* sol r4b A10: the window writes a new job's receipts under jobs/<id> before it asks. A refused job takes
+     * them back out, so no refusal (read-only, validation, collision) leaves files the queue does not list.
+     * Only a new id: the files of a job the queue holds are never touched. */
+    const bool knownId = job.id.isEmpty() || m_store.indexOf( job.id ) >= 0;
+    if( addJobChecked( job, estimatedFrames, error ) ) return true;
+    if( !knownId && m_store.indexOf( job.id ) < 0 ) discardJobFiles( job.id );
+    return false;
+}
+
+bool BatchManager::addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error )
 {
     if( refuseIfReadOnly( error ) ) return false;
     if( isRenderedFormat( job.exportFormat ) && !renderedJobsAllowed() )

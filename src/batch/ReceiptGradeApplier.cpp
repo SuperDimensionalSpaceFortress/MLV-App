@@ -136,9 +136,10 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         int temperature = 6000;
         int tintValue = 0;
         ReceiptApplier::asShotWhiteBalanceControls( mlvObject, &temperature, &tintValue );
-        /* setWhiteBalanceFromMlv puts the as-shot balance on the sliders, which clamp it the same way */
-        receipt->setTemperature( clampToSlider( temperature, kTemperatureRange ) );
-        receipt->setTint( clampToSlider( tintValue, kTintRange ) );
+        /* setWhiteBalanceFromMlv writes the as-shot balance into the receipt unclamped, and setSliders hands
+         * that value to the temperature and tint handlers (sol r4b A1) */
+        receipt->setTemperature( temperature );
+        receipt->setTint( tintValue );
     }
     if( receipt->camMatrixUsed() == -1 )
     {
@@ -166,7 +167,12 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     processingSetHighlights( processing, highlights( receipt->highlights() ) );
 
     /* ---- Curves ---- */
-    applyGradationCurve( processing, receipt->gradationCurve() );
+    /* sol r4b A3: Curves::setConfiguration returns before it applies anything when the text runs out before
+     * the fourth line, so the GUI keeps whatever curve it had. That curve is not in the receipt; report it. */
+    if( ReceiptGradeApplier::parseCurveConfiguration( receipt->gradationCurve(), 4 ).size() < 4 )
+        result.unsupported << QStringLiteral("gradation-curve-incomplete");
+    else
+        applyGradationCurve( processing, receipt->gradationCurve() );
     applyHueVsCurve( processing, receipt->hueVsHue(), 0 );
     applyHueVsCurve( processing, receipt->hueVsSaturation(), 1 );
     applyHueVsCurve( processing, receipt->hueVsLuminance(), 2 );
@@ -177,6 +183,10 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     processingSetGradientExposure( processing, exposureGradientStops( receipt->gradientExposure() ) );
     processingSetSimpleContrastGradient( processing, contrastGradient( receipt->gradientContrast() ) );
     {
+        /* sol r4b A2: the start point goes through spinBoxGradientX/Y, whose range is -1000 to the clip's
+         * width/height + 1000 (MainWindow.ui minimum, setMaximum when a clip opens) */
+        receipt->setGradientStartX( qBound( -1000, receipt->gradientStartX(), (int)getMlvWidth( mlvObject ) + 1000 ) );
+        receipt->setGradientStartY( qBound( -1000, receipt->gradientStartY(), (int)getMlvHeight( mlvObject ) + 1000 ) );
         double endX = 0.0, endY = 0.0;
         gradientEndPoint( receipt->gradientStartX(), receipt->gradientStartY(),
                           receipt->gradientAngle(), receipt->gradientLength(), &endX, &endY );

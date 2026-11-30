@@ -297,4 +297,17 @@ QStringList toBatchArguments( const BatchJob &job )
     return a;
 }
 
+QString folderOutputClash(const QStringList &clipPaths)
+{
+    QHash<QString, QString> seen;
+    for( const QString &path : clipPaths )
+    {
+        const QString key = QFileInfo( path ).completeBaseName().toCaseFolded();
+        const auto it = seen.constFind( key );
+        if( it != seen.constEnd() ) return QStringLiteral("%1 and %2").arg( it.value(), path );
+        seen.insert( key, path );
+    }
+    return QString();
+}
+
 } // namespace batch_job

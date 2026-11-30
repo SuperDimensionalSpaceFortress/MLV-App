@@ -334,3 +334,43 @@ TEST(BatchResume, ResumeRestartsAtTheFirstMissingFrame)
     ASSERT_EQ(50u, resumeCutIn(400, 10, 50));   /* never past its cut-out */
     ASSERT_EQ(100u, resumeCutIn(0, 1, 100));    /* every frame on disk: the last one is written again */
 }
+
+/* sol r4b A8: folder clips whose names differ only in case would export to one output on a case-sensitive
+ * file system; the runner refuses them before writing. */
+TEST(BatchJob, FolderClipsWhoseNamesDifferOnlyInCaseClash)
+{
+    const QString ext = QStringLiteral("ml") + QLatin1Char('v');
+    const QStringList clash = { QStringLiteral("/clips/A.") + ext, QStringLiteral("/clips/B.") + ext,
+                                QStringLiteral("/clips/A.") + ext.toUpper() };
+    ASSERT_TRUE(!batch_job::folderOutputClash( clash ).isEmpty());
+    const QStringList distinct = { QStringLiteral("/clips/A.") + ext, QStringLiteral("/clips/B.") + ext };
+    ASSERT_TRUE(batch_job::folderOutputClash( distinct ).isEmpty());
+}
+
+/* sol r4b A9: the START line's paths are taken whole as strings: "input=" inside an output path does not
+ * replace the input, and an output named 123 stays the string "123". */
+TEST(BatchProgressJson, StartPathsStayWholeStrings)
+{
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setStartPaths( QStringLiteral("C:/clips/A"), QStringLiteral("D:/out input=other"), QString() );
+    QJsonObject o = BatchProgressJson::translate( QStringLiteral(
+        "[BATCH] START input=C:/clips/A output=D:/out input=other skip-errors=false resume=false max-frames=all "
+        "cdng-codec=lossless export-format=cdng rendered-codec=h264 rendered-container=mp4") );
+    ASSERT_EQ(std::string("start"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("C:/clips/A"), s(o.value("input").toString()));
+    ASSERT_EQ(std::string("D:/out input=other"), s(o.value("output").toString()));
+    ASSERT_EQ(std::string("cdng"), s(o.value("export-format").toString()));
+
+    BatchProgressJson::setStartPaths( QStringLiteral("C:/clips/A"), QStringLiteral("123"), QStringLiteral("C:/ff mpeg/ffmpeg") );
+    o = BatchProgressJson::translate( QStringLiteral(
+        "[BATCH] START input=C:/clips/A output=123 export-format=rendered rendered-codec=h264 rendered-container=mp4 "
+        "ffmpeg=C:/ff mpeg/ffmpeg") );
+    ASSERT_TRUE(o.value("output").isString());
+    ASSERT_EQ(std::string("123"), s(o.value("output").toString()));
+    ASSERT_EQ(std::string("C:/ff mpeg/ffmpeg"), s(o.value("ffmpeg").toString()));
+    ASSERT_EQ(std::string("mp4"), s(o.value("rendered-container").toString()));
+
+    BatchProgressJson::resetForTests();
+    o = BatchProgressJson::translate( QStringLiteral("[BATCH] START input=C:/clips/A output=123 export-format=cdng") );
+    ASSERT_TRUE(o.value("output").isString());
+}

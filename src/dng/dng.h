@@ -21,6 +21,7 @@
 #ifndef _dng_h
 #define _dng_h
 
+#include <stdio.h>
 #include <sys/types.h>
 #include "../mlv/mlv_object.h"
 
@@ -111,6 +112,14 @@ int finishDngPayloadWriter(dngPayloadWriter_t * writer);
 int saveDngFrameViaAsyncPayloadWriter(dngPayloadWriter_t * writer, mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);
 int saveDngFrameViaPayload(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);
 int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_index, char * dng_filename, const char *props_filename);
+
+/* IN-APP-BATCH-PROCESSING-1 (sol r3 A1, r4b A5): every DNG is written to its own partial file,
+ * <dng_filename>.<pid>-<n>.partial, created exclusively (never an existing file, never another writer's), and
+ * moved over dng_filename by dngCommitPartial once it is complete and closed. dngOpenPartial returns NULL
+ * when no partial file can be created; *partial_filename is malloc'd and freed by dngCommitPartial, which
+ * returns 0 on success and deletes the partial file on failure (or when write_failed is not 0). */
+FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename);
+int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
 

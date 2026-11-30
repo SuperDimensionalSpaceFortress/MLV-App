@@ -1078,6 +1078,15 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: No MLV files found in: %1\n").arg(inputPath));
             return 3;
         }
+        /* sol r4b A8: two clips that would write one output (names that differ only in case, on a
+         * case-sensitive file system) are refused before anything is written, for CDNG and rendered video. */
+        const QString clash = batch_job::folderOutputClash( mlvFiles );
+        if( !clash.isEmpty() )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: Two clips in %1 would write the same output: %2. Rename one of them.\n")
+                .arg(inputPath, clash));
+            return 2;
+        }
     }
     else
     {
@@ -1157,6 +1166,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 }
 
                 BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
+                BatchProgressJson::setStartPaths( clipCount == 1 ? inputPath : mlvPath,
+                                                  basePlan.outputPlan.outputPath,
+                                                  ffmpegBinaryPlan.resolvedExecutable ); /* sol r4b A9 */
                 BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
                            .arg( clipCount == 1 ? inputPath : mlvPath )
                            .arg( basePlan.outputPlan.outputPath )
@@ -1216,6 +1228,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     const uint32_t maxFrames = BatchContext::maxFrames();
     const int cdngCodecOffset =
         normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
+    BatchProgressJson::setStartPaths( inputPath, outputPath, QString() ); /* sol r4b A9 */
     BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 skip-errors=%3 resume=%4 max-frames=%5 cdng-codec=%6 export-format=%7 rendered-codec=%8 rendered-container=%9\n")
                .arg( inputPath )
                .arg( outputPath )
@@ -1387,9 +1400,10 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                           &stretchX, &stretchY );
 
     /* ---- Resume logic (--resume flag) ----
-     * Scan the output subfolder for existing DNG files.  If the clip is
-     * already fully exported, skip it entirely (exit 0, no file deletion).
-     * If partially exported, advance cutIn past the last completed frame. */
+     * Scan the output subfolder for existing DNG files and restart at the
+     * first frame of the range whose file is missing. When every frame file
+     * is there, the last frame is written again (resumeCutIn returns cutOut),
+     * so the clip still ends with a DONE line. */
     if( BatchContext::resumeEnabled() )
     {
         QString subFolder = outputRoot + QStringLiteral("/") + baseName;
@@ -1403,7 +1417,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
              * named exactly as CdngSequenceExport names it (CODEC_CNDG_DEFAULT: <clip>_<frame number>.dng),
              * and delete the partial files the stop left behind. */
             const QStringList partials =
-                subDir.entryList( QStringList() << baseName + QStringLiteral("_*.dng.partial"), QDir::Files );
+                subDir.entryList( QStringList() << baseName + QStringLiteral("_*.partial"), QDir::Files ); /* <frame>.dng.<pid>-<n>.partial */
             for( const QString &partial : partials ) subDir.remove( partial );
 
             uint32_t complete = 0;

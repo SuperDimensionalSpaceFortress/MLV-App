@@ -1235,9 +1235,10 @@ never takes the window down.
 - The queue is saved in the app data folder (`batch-queue/`) and comes
   back when you reopen the panel. Jobs that were running come back
   paused. Only one MLV App window can change the queue at a time; a second
-  window shows it read-only. If the queue cannot be saved, the panel
-  says so; a newly added job is not kept and a removed job stays, with
-  its receipt. Two jobs that would write the same output into one folder
+  window shows it read-only, and so does a window that cannot read the
+  saved queue (the file is left as it is). If the queue cannot be saved,
+  the panel says so; a newly added job is not kept and a removed job
+  stays, with its receipt. Two jobs that would write the same output into one folder
   are refused (a relative destination means the folder next to
   MLVApp).
 - **Rendered video** presets (ProRes, H.264) stay greyed out until the
@@ -1263,6 +1264,8 @@ file with `--job`.
   (`--export-format rendered --rendered-codec h264|h265|prores
   --rendered-container mov|mp4|mkv`, optional
   `--rendered-resize-width`). A folder input renders one file per clip.
+  Two clips in a folder whose names differ only in case would write one
+  output, so the run stops with exit 2 before exporting.
 - **Grade**: `--receipt <file.marxml>` applies a saved receipt (raw
   fixes, dual ISO, white balance, exposure, contrast, curves, LUT,
   filters, sharpening, vignette, CA and the rest of the grade). Without
@@ -1270,9 +1273,12 @@ file with `--job`.
   stage the batch path cannot reproduce (stabilisation, a missing LUT
   file, an external dark frame that is missing or that MLV App refuses,
   such as one of another resolution, or an internal dark frame the clip
-  does not carry) stops a rendered export with exit 5 instead of
-  exporting a different picture. A receipt value past the end of its
-  slider is used as the slider's end, as in the app.
+  does not carry, or a gradation curve with fewer than its four lines)
+  stops a rendered export with exit 5 instead of exporting a different
+  picture. A receipt value past the end of its slider is used as the
+  slider's end, as in the app; white balance, vignette radius, the CA
+  values and the deflicker target are used as written, because the app
+  applies them that way too.
 - **Job file** (`--job`): a JSON file with the clip list (each clip may
   carry its own receipt), the export format and codec, an optional cut
   range, a naming rule (`{clip}`, `{index}`, `{index:3}`, `{job}`) and

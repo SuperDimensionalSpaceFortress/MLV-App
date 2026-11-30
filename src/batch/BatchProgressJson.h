@@ -46,6 +46,11 @@ public:
      * kind). Empty (the default) falls back to "the text before the first key". */
     static void setCurrentClip( const QString &clipName );
 
+    /* sol r4b A9: the input, output and ffmpeg paths of the START line the runner prints next. A START line
+     * that carries exactly these takes them whole, as strings, so "input=" inside an output path or a path
+     * that looks like a number never changes a field. Empty values fall back to parsing. */
+    static void setStartPaths( const QString &input, const QString &output, const QString &ffmpeg );
+
     /* Reset the sequence counter and clock (tests). */
     static void resetForTests();
 

@@ -37,6 +37,7 @@ struct QueuedJob
     /* Run-local (not persisted): per-clip counts and the rate window of the current child. */
     QMap<QString, qint64> clipDone;
     QMap<QString, qint64> clipTotal;
+    int clipOccurrence = 0; /* sol r4b A7: FILE events seen in this run; keys clipDone/clipTotal */
     qint64 estimateTotal = 0;
     qint64 rateStartMs = -1;
     qint64 rateStartFrames = 0;

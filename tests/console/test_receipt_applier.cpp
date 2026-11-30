@@ -6864,11 +6864,20 @@ TEST(ReceiptApplier, ClampsReceiptValuesToTheGuiSliders)
     ASSERT_EQ( 100, r.saturation() );
     ASSERT_EQ( -100, r.vibrance() );
     ASSERT_EQ( 400, r.exposure() );
-    ASSERT_EQ( 1, r.caRadius() );
+    ASSERT_EQ( 0, r.caRadius() ); /* sol r4b A1: CA goes to its handler unclamped */
     ASSERT_EQ( 100, (int)r.lutStrength() );
     ASSERT_EQ( 40, r.contrast() );
     ASSERT_EQ( -1, r.temperature() ); /* as shot is resolved later, from the clip */
+    /* sol r4b A1: setSliders calls these handlers with the receipt value, so the GUI processes it unclamped */
     r.setTemperature( 50000 );
+    r.setTint( 150 );
+    r.setCaRed( 99 );
+    r.setVignetteRadius( 300 );
+    r.setDeflickerTarget( 99999 );
     ReceiptApplier::clampToGuiRanges( &r );
-    ASSERT_EQ( 10000, r.temperature() );
+    ASSERT_EQ( 50000, r.temperature() );
+    ASSERT_EQ( 150, r.tint() );
+    ASSERT_EQ( 99, r.caRed() );
+    ASSERT_EQ( 300, r.vignetteRadius() );
+    ASSERT_EQ( 99999, r.deflickerTarget() );
 }

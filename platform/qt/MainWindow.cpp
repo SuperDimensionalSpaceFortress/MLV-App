@@ -39128,6 +39128,15 @@ void MainWindow::showBatchQueue( void )
 void MainWindow::batchQueueAddClips( const QStringList &paths )
 {
     if( !m_pBatchManager || paths.isEmpty() ) return;
+    //sol r4b A10: a read-only window refuses before it writes any receipt into the queue's folder
+    if( m_pBatchManager->readOnly() )
+    {
+        QString error;
+        BatchJob probe;
+        m_pBatchManager->addJob( probe, 0, &error );
+        QMessageBox::information( this, tr( "Batch Queue" ), error );
+        return;
+    }
     if( !SESSION_EMPTY ) setReceipt( ACTIVE_RECEIPT ); //Save slider receipt
     QStringList problems;
     for( const QString &path : paths )

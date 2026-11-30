@@ -222,3 +222,26 @@ TEST(BatchWorkerPool, AChildThatCannotStartIsNeverLeftRunning)
     ASSERT_EQ(0, pool.runningCount());
     ASSERT_TRUE(!pool.isRunning(QStringLiteral("j1")));
 }
+
+/* sol r4b A7: one job that exports the same clip twice (two output names) counts both exports: each FILE event
+ * opens the next clip, so the second export's first frame does not replace the first export's 100. */
+TEST(BatchJobStore, OneClipExportedTwiceCountsBothExports)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A"));
+    job.clips << job.clips.first();
+    ASSERT_TRUE(store.add(job, 200, &error));
+    QueuedJob *q = store.find(QStringLiteral("a"));
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    file.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(100, 100, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 2000)));
+    ASSERT_EQ(101, (int)q->framesDone);
+    ASSERT_EQ(200, (int)q->framesTotal);
+    BatchJobStore::resetRun(q);
+    ASSERT_EQ(0, q->clipOccurrence);
+}

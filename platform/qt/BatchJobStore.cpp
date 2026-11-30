@@ -63,9 +63,12 @@ bool BatchJobStore::isFinished( QueuedJobState state )
 
 bool BatchJobStore::load( QString *error )
 {
-    m_jobs.clear();
     QFile file( queueFilePath() );
-    if( !file.exists() ) return true;
+    if( !file.exists() )
+    {
+        m_jobs.clear();
+        return true;
+    }
     if( !file.open( QIODevice::ReadOnly ) )
     {
         if( error ) *error = QStringLiteral("cannot read %1").arg( queueFilePath() );
@@ -84,6 +87,8 @@ bool BatchJobStore::load( QString *error )
         if( error ) *error = QStringLiteral("unsupported queue schema '%1'").arg( root.value( QStringLiteral("schema") ).toString() );
         return false;
     }
+    /* sol r4b A4: the list is replaced only once the file has been read */
+    m_jobs.clear();
     const QJsonArray jobs = root.value( QStringLiteral("jobs") ).toArray();
     for( const QJsonValue &value : jobs )
     {
@@ -221,6 +226,7 @@ void BatchJobStore::resetRun( QueuedJob *job )
 {
     job->clipDone.clear();
     job->clipTotal.clear();
+    job->clipOccurrence = 0;
     job->framesDone = 0;
     job->framesTotal = job->estimateTotal;
     job->fps = 0.0;
@@ -234,9 +240,17 @@ void BatchJobStore::resetRun( QueuedJob *job )
 bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
 {
     const QString kind = event.value( QStringLiteral("event") ).toString();
-    const QString clip = event.value( QStringLiteral("clip") ).toString();
     const qint64 ms = static_cast<qint64>( event.value( QStringLiteral("ms") ).toDouble( -1 ) );
-
+    /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
+     * name. The child exports its clips one after another and opens each with a FILE event, so progress is
+     * counted per FILE event, not per name. */
+    if( kind == QLatin1String("file") )
+    {
+        job->clipOccurrence++;
+        return true;
+    }
+    const QString clip = job->clipOccurrence > 0 ? QString::number( job->clipOccurrence )
+                                                 : event.value( QStringLiteral("clip") ).toString();
     if( kind == QLatin1String("frame") )
     {
         const qint64 done = static_cast<qint64>( event.value( QStringLiteral("frame") ).toDouble() );

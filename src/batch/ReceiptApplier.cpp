@@ -221,8 +221,10 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
     r->setExposure( clampToSlider( r->exposure(), kExposureRange ) );
     r->setContrast( clampToSlider( r->contrast(), kContrastRange ) );
     r->setPivot( clampToSlider( r->pivot(), kPivotRange ) );
-    if( r->temperature() != -1 ) r->setTemperature( clampToSlider( r->temperature(), kTemperatureRange ) );
-    r->setTint( clampToSlider( r->tint(), kTintRange ) );
+    /* sol r4b A1: temperature, tint, the deflicker target, vignette radius and the four CA values are left as
+     * they are. setSliders puts them on their widgets and then calls the handler with the receipt value itself
+     * (MainWindow.cpp on_horizontalSliderTemperature_valueChanged( receipt->temperature() ) and its siblings),
+     * so the GUI processes the unclamped value. */
     r->setClarity( clampToSlider( r->clarity(), kClarityRange ) );
     r->setVibrance( clampToSlider( r->vibrance(), kVibranceRange ) );
     r->setSaturation( clampToSlider( r->saturation(), kSaturationRange ) );
@@ -247,17 +249,12 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
     r->setRbfDenoiserRange( clampToSlider( r->rbfDenoiserRange(), kRbfRangeRange ) );
     r->setGrainStrength( clampToSlider( r->grainStrength(), kGrainStrengthRange ) );
     r->setGrainLumaWeight( clampToSlider( r->grainLumaWeight(), kGrainLumaWeightRange ) );
-    r->setDeflickerTarget( clampToSlider( r->deflickerTarget(), kDeflickerTargetRange ) );
+
     r->setToningStrength( (uint8_t)clampToSlider( r->toningStrength(), kToningStrengthRange ) );
     r->setLutStrength( (uint8_t)clampToSlider( r->lutStrength(), kLutStrengthRange ) );
     r->setFilterStrength( clampToSlider( r->filterStrength(), kFilterStrengthRange ) );
     r->setVignetteStrength( clampToSlider( r->vignetteStrength(), kVignetteStrengthRange ) );
     r->setVignetteShape( clampToSlider( r->vignetteShape(), kVignetteShapeRange ) );
-    r->setVignetteRadius( clampToSlider( r->vignetteRadius(), kVignetteRadiusRange ) );
-    r->setCaRed( clampToSlider( r->caRed(), kCaRedRange ) );
-    r->setCaBlue( clampToSlider( r->caBlue(), kCaBlueRange ) );
-    r->setCaDesaturate( clampToSlider( r->caDesaturate(), kCaDesaturateRange ) );
-    r->setCaRadius( clampToSlider( r->caRadius(), kCaRadiusRange ) );
 }
 /* -----------------------------------------------------------------------
  * applyToMlv()

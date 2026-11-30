@@ -2,6 +2,10 @@
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchPrompts.h"
 #include "../../src/batch/BatchRunner.h"
+#include "../../src/dng/dng.h"
+
+#include <cstdio>
+#include <string>
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
@@ -128,4 +132,35 @@ TEST(CdngSequenceExport, ResumeRewritesTheFirstMissingFrameAndClearsPartials)
     ASSERT_EQ(firstSize, QFileInfo(first).size());
     ASSERT_EQ(0, out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
     ASSERT_EQ(dngs.size(), out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+}
+
+/* sol r4b A5: two writers of one frame each get a partial file of their own, created exclusively, so one can
+ * never rename the other's half-written bytes into place. */
+TEST(CdngSequenceExport, EveryWriterGetsItsOwnPartialFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("F_000001.dng"));
+    const QByteArray finalName = finalPath.toLocal8Bit();
+    char *pa = nullptr;
+    char *pb = nullptr;
+    FILE *a = dngOpenPartial(finalName.constData(), &pa);
+    FILE *b = dngOpenPartial(finalName.constData(), &pb);
+    ASSERT_TRUE(a != nullptr && b != nullptr);
+    ASSERT_TRUE(std::string(pa) != std::string(pb));
+    fputs("complete frame A", a);
+    fputs("B", b); /* B stops after its header */
+    ASSERT_EQ(0, dngCommitPartial(a, pa, finalName.constData(), 0));
+    {
+        QFile f(finalPath);
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        ASSERT_EQ(std::string("complete frame A"), f.readAll().toStdString());
+    }
+    ASSERT_EQ(1, dngCommitPartial(b, pb, finalName.constData(), 1));
+    {
+        QFile f(finalPath);
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        ASSERT_EQ(std::string("complete frame A"), f.readAll().toStdString());
+    }
+    ASSERT_EQ(0, QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
 }

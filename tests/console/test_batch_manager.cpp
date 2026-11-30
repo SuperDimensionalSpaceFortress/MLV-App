@@ -246,3 +246,78 @@ TEST(BatchManager, ARemovalThatCannotBeSavedKeepsTheJobAndItsReceipt)
     ASSERT_TRUE(!QFileInfo( receipt ).exists());
     ASSERT_TRUE(!QFileInfo( jobFile ).exists());
 }
+
+/* sol r4b A4: a queue.json that exists but cannot be read (here: a schema this build does not know) makes the
+ * window read-only; adding a job is refused and the file keeps its bytes. */
+TEST(BatchManager, AQueueThatCannotBeReadIsNeverOverwritten)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QByteArray unreadable = "{\"schema\":\"mlvapp.batch-queue/9\",\"jobs\":[{\"job\":{\"id\":\"old\"}}]}";
+    writeQueue( store.path(), unreadable );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(!m.loadQueue( &error ));
+    ASSERT_TRUE(m.readOnly());
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("new"), QStringLiteral("C:/c/N"), QStringLiteral("N"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(!error.isEmpty());
+    QFile f( QDir( store.path() ).filePath( QStringLiteral("queue.json") ) );
+    ASSERT_TRUE(f.open( QIODevice::ReadOnly ));
+    ASSERT_EQ(std::string( unreadable.constData() ), f.readAll().toStdString());
+}
+
+/* sol r4b A6: the queue lock is still held while the worker pool is torn down (its destructor kills the
+ * children), so another window cannot take the queue and start the same job before they are gone. */
+TEST(BatchManager, TheQueueLockIsHeldUntilTheWorkersAreGone)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    const QString lockPath = QDir( store.path() ).filePath( QStringLiteral("queue.lock") );
+    BatchManager *m = new BatchManager( store.path() );
+    QString error;
+    ASSERT_TRUE(m->loadQueue( &error ));
+    bool heldWhileWorkersStop = false;
+    QObject::connect( &m->pool(), &QObject::destroyed, [&]() {
+        QLockFile probe( lockPath );
+        probe.setStaleLockTime( 0 );
+        heldWhileWorkersStop = !probe.tryLock( 0 );
+        if( !heldWhileWorkersStop ) probe.unlock();
+    } );
+    delete m;
+    ASSERT_TRUE(heldWhileWorkersStop);
+    QLockFile after( lockPath );
+    ASSERT_TRUE(after.tryLock( 0 ));
+    after.unlock();
+}
+
+/* sol r4b A10: the window writes a job's receipt before addJob decides. A refusal (here: no destination, and a
+ * read-only window) deletes it, so the queue folder never holds receipts of jobs it does not list. */
+TEST(BatchManager, ARefusedJobLeavesNoReceiptBehind)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    auto writeReceipt = []( const QString &path ) {
+        QDir().mkpath( QFileInfo( path ).absolutePath() );
+        QFile f( path );
+        f.open( QIODevice::WriteOnly );
+        f.write( "<receipt/>" );
+    };
+    BatchManager owner( store.path() );
+    QString error;
+    ASSERT_TRUE(owner.loadQueue( &error ));
+    BatchJob noDestination = cdngJob( owner.newJobId(), QStringLiteral("C:/c/A"), QStringLiteral("A"), QString() );
+    noDestination.clips[0].receiptPath = owner.store().receiptPathFor( noDestination.id, 0 );
+    writeReceipt( noDestination.clips[0].receiptPath );
+    ASSERT_TRUE(QFileInfo::exists( noDestination.clips[0].receiptPath ));
+    ASSERT_TRUE(!owner.addJob( noDestination, 0, &error ));
+    ASSERT_TRUE(!QFileInfo::exists( noDestination.clips[0].receiptPath ));
+
+    BatchManager reader( store.path() );
+    ASSERT_TRUE(!reader.loadQueue( &error ));
+    BatchJob fromReader = cdngJob( reader.newJobId(), QStringLiteral("C:/c/B"), QStringLiteral("B"), QStringLiteral("D:/out") );
+    fromReader.clips[0].receiptPath = reader.store().receiptPathFor( fromReader.id, 0 );
+    writeReceipt( fromReader.clips[0].receiptPath );
+    ASSERT_TRUE(!reader.addJob( fromReader, 0, &error ));
+    ASSERT_TRUE(!QFileInfo::exists( fromReader.clips[0].receiptPath ));
+}

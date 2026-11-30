@@ -86,6 +86,7 @@ private:
     bool launch( QueuedJob *job );
     bool persist( QString *error = nullptr );
     bool refuseIfReadOnly( QString *error ) const;
+    bool addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error );
     /* sol A2: the output name of `job` that another queued job already writes into the same destination, or
      * empty; *otherJobName names that job. onlyEarlierJobs: compare with the jobs queued before it only. */
     QString outputCollision( const BatchJob &job, QString *otherJobName, bool onlyEarlierJobs = false ) const;
@@ -94,10 +95,13 @@ private:
     /* Delete a job's document and receipt folder. */
     void discardJobFiles( const QString &id );
 
+    /* sol r4b A6: declared first so it is destroyed last. ~BatchWorkerPool kills and waits for the children;
+     * only then may another window take the queue and start the same jobs. */
+    std::unique_ptr<QLockFile> m_lock;
     BatchJobStore m_store;
     BatchWorkerPool m_pool;
-    std::unique_ptr<QLockFile> m_lock;
     bool m_readOnly = false;
+    bool m_loadFailed = false; /* sol r4b A4: queue.json exists but could not be read */
     bool m_queueRunning = false;
     QHash<QString, StopIntent> m_stopIntent;
     QHash<QString, QString> m_lastLog;

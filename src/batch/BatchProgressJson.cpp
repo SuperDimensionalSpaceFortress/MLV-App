@@ -24,6 +24,9 @@
 static bool s_enabled = false;
 static qint64 s_seq = 0;
 static QString s_currentClip;
+static QString s_startInput;
+static QString s_startOutput;
+static QString s_startFfmpeg;
 static FILE *s_jsonOut = nullptr;
 static QElapsedTimer &progressClock()
 {
@@ -58,10 +61,20 @@ void BatchProgressJson::setCurrentClip( const QString &clipName )
     s_currentClip = clipName;
 }
 
+void BatchProgressJson::setStartPaths( const QString &input, const QString &output, const QString &ffmpeg )
+{
+    s_startInput = input;
+    s_startOutput = output;
+    s_startFfmpeg = ffmpeg;
+}
+
 void BatchProgressJson::resetForTests()
 {
     s_seq = 0;
     s_currentClip.clear();
+    s_startInput.clear();
+    s_startOutput.clear();
+    s_startFfmpeg.clear();
     progressClock().restart();
 }
 
@@ -143,7 +156,11 @@ static void addKeyValues( QJsonObject *o, const QString &rest )
             o->insert( QStringLiteral("total"), typedValue( value.mid( slash + 1 ) ) );
             continue;
         }
-        o->insert( key, typedValue( value ) );
+        /* sol r4b A9: a path or free text is a string even when it looks like a number ("--output 123") */
+        static const QStringList textKeys = { QStringLiteral("input"), QStringLiteral("output"), QStringLiteral("out"),
+                                              QStringLiteral("ffmpeg"), QStringLiteral("error"), QStringLiteral("reason"),
+                                              QStringLiteral("message") };
+        o->insert( key, textKeys.contains( key ) ? QJsonValue( value ) : typedValue( value ) );
     }
 }
 
@@ -171,7 +188,24 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     if( tag == QStringLiteral("START") )
     {
         o.insert( QStringLiteral("event"), QStringLiteral("start") );
-        addKeyValues( &o, rest );
+        /* sol r4b A9: the runner's own paths first, so a "key=" inside one is never read as a field */
+        const QString known = QStringLiteral("input=%1 output=%2").arg( s_startInput, s_startOutput );
+        if( !s_startInput.isEmpty() && !s_startOutput.isEmpty()
+         && ( rest == known || rest.startsWith( known + QLatin1Char(' ') ) ) )
+        {
+            QString tail = rest.mid( known.size() );
+            const QString ffmpegKey = QStringLiteral(" ffmpeg=") + s_startFfmpeg;
+            const bool knownFfmpeg = !s_startFfmpeg.isEmpty() && tail.endsWith( ffmpegKey );
+            if( knownFfmpeg ) tail.chop( ffmpegKey.size() );
+            addKeyValues( &o, tail.trimmed() );
+            o.insert( QStringLiteral("input"), s_startInput );
+            o.insert( QStringLiteral("output"), s_startOutput );
+            if( knownFfmpeg ) o.insert( QStringLiteral("ffmpeg"), s_startFfmpeg );
+        }
+        else
+        {
+            addKeyValues( &o, rest );
+        }
     }
     else if( tag == QStringLiteral("FILE") )
     {

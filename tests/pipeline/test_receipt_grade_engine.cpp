@@ -111,8 +111,7 @@ void putOnGuiSliders(ReceiptSettings &r)
     r.setExposure( onSlider( r.exposure(), -400, 400 ) );
     r.setContrast( onSlider( r.contrast(), -100, 100 ) );
     r.setPivot( onSlider( r.pivot(), 0, 100 ) );
-    if( r.temperature() != -1 ) r.setTemperature( onSlider( r.temperature(), 2000, 10000 ) );
-    r.setTint( onSlider( r.tint(), -100, 100 ) );
+    /* temperature, tint, vignette radius and CA: setSliders calls their handlers with the receipt value */
     r.setClarity( onSlider( r.clarity(), -100, 100 ) );
     r.setVibrance( onSlider( r.vibrance(), -100, 100 ) );
     r.setSaturation( onSlider( r.saturation(), -100, 100 ) );
@@ -142,11 +141,6 @@ void putOnGuiSliders(ReceiptSettings &r)
     r.setFilterStrength( onSlider( r.filterStrength(), 0, 100 ) );
     r.setVignetteStrength( onSlider( r.vignetteStrength(), -100, 100 ) );
     r.setVignetteShape( onSlider( r.vignetteShape(), 0, 100 ) );
-    r.setVignetteRadius( onSlider( r.vignetteRadius(), 0, 100 ) );
-    r.setCaRed( onSlider( r.caRed(), -50, 50 ) );
-    r.setCaBlue( onSlider( r.caBlue(), -50, 50 ) );
-    r.setCaDesaturate( onSlider( r.caDesaturate(), 0, 100 ) );
-    r.setCaRadius( onSlider( r.caRadius(), 1, 20 ) );
 }
 
 void guiHandlerTranscription(ReceiptSettings &r, mlvObject_t *video, processingObject_t *p)
@@ -189,6 +183,9 @@ void guiHandlerTranscription(ReceiptSettings &r, mlvObject_t *video, processingO
     processingSetGradientExposure( p, r.gradientExposure() / 100.0 );
     processingSetSimpleContrastGradient( p, r.gradientContrast() / 100.0 );
     {
+        /* spinBoxGradientX/Y: -1000 .. clip size + 1000 */
+        r.setGradientStartX( onSlider( r.gradientStartX(), -1000, (int)getMlvWidth( video ) + 1000 ) );
+        r.setGradientStartY( onSlider( r.gradientStartY(), -1000, (int)getMlvHeight( video ) + 1000 ) );
         const double a = r.gradientAngle() / 10.0 * M_PI / 180.0;
         const double endX = r.gradientStartX() + r.gradientLength() * sin( a );
         const double endY = r.gradientStartY() - r.gradientLength() * cos( a );
@@ -355,6 +352,15 @@ TEST(ReceiptGradeEngine, OutOfRangeSlidersGradeAsTheSliderEnd)
         r.setCaRed(99);
         r.setGamma(0);
         r.setVignetteStrength(250);
+        /* sol r4b A1, A2: white balance reaches processing unclamped; the gradient start is clamped */
+        r.setTemperature(15000);
+        r.setTint(150);
+        r.setGradientEnabled(true);
+        r.setGradientStartX(-2000);
+        r.setGradientStartY(0);
+        r.setGradientAngle(900);
+        r.setGradientLength(3000);
+        r.setGradientExposure(100);
     };
     overdrive(headless.receipt());
     overdrive(gui.receipt());
@@ -365,9 +371,39 @@ TEST(ReceiptGradeEngine, OutOfRangeSlidersGradeAsTheSliderEnd)
     guiHandlerTranscription(gui.receipt(), gui.video(), gui.processing());
 
     ASSERT_NEAR(3.6, processingGetSaturation(headless.processing()), 1e-9);
+    ASSERT_EQ(15000, headless.receipt().temperature());
+    ASSERT_EQ(-1000, headless.receipt().gradientStartX());
     ASSERT_EQ(ReceiptGradeApplier::gradeFingerprint(gui.processing()).toStdString(),
               ReceiptGradeApplier::gradeFingerprint(headless.processing()).toStdString());
     ASSERT_EQ(0, countDifferentSamples(headless.renderFrame16(0), gui.renderFrame16(0)));
+}
+
+/* sol r4b A3: a gradation curve with fewer than four lines is never applied by Curves::setConfiguration (it
+ * returns before painting), so the GUI keeps an earlier curve the receipt does not carry. Headless reports it
+ * and leaves the curve alone instead of applying the partial text. */
+TEST(ReceiptGradeEngine, IncompleteGradationCurveIsUnsupported)
+{
+    MlvPipelineFixture partial;
+    MlvPipelineFixture none;
+    ASSERT_TRUE(openGraded(&partial));
+    ASSERT_TRUE(openGraded(&none));
+    partial.receipt().setGradationCurve(QStringLiteral("0;0;1;0.5;?"));
+    none.receipt().setGradationCurve(QString());
+    const ReceiptGradeResult r1 =
+        ReceiptGradeApplier::applyGrade(&partial.receipt(), partial.video(), partial.processing());
+    const ReceiptGradeResult r2 =
+        ReceiptGradeApplier::applyGrade(&none.receipt(), none.video(), none.processing());
+    ASSERT_TRUE(r1.unsupported.contains(QStringLiteral("gradation-curve-incomplete")));
+    ASSERT_TRUE(r2.unsupported.contains(QStringLiteral("gradation-curve-incomplete")));
+    ASSERT_EQ(ReceiptGradeApplier::gradeFingerprint(none.processing()).toStdString(),
+              ReceiptGradeApplier::gradeFingerprint(partial.processing()).toStdString());
+
+    MlvPipelineFixture full;
+    ASSERT_TRUE(openGraded(&full));
+    full.receipt().setGradationCurve(QStringLiteral("0;0;1;0.5;?0;0;1;1;?0;0;1;1;?0;0;1;1;"));
+    const ReceiptGradeResult r3 =
+        ReceiptGradeApplier::applyGrade(&full.receipt(), full.video(), full.processing());
+    ASSERT_FALSE(r3.unsupported.contains(QStringLiteral("gradation-curve-incomplete")));
 }
 
 TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
@@ -400,7 +436,7 @@ TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
         { "shadows",    [](ReceiptSettings &r) { r.setShadows(80); } },
         { "highlights", [](ReceiptSettings &r) { r.setHighlights(-80); } },
         { "clarity",    [](ReceiptSettings &r) { r.setClarity(80); } },
-        { "curve",      [](ReceiptSettings &r) { r.setGradationCurve(QStringLiteral("0;0;0.5;0.8;1;1;?")); } },
+        { "curve",      [](ReceiptSettings &r) { r.setGradationCurve(QStringLiteral("0;0;0.5;0.8;1;1;?0;0;1;1;?0;0;1;1;?0;0;1;1;?")); } },
         { "hue-vs-sat", [](ReceiptSettings &r) { r.setHueVsSaturation(QStringLiteral("0;-0.9;0.5;-0.9;1;-0.9;")); } },
         { "lut",        [lutPath](ReceiptSettings &r) { r.setLutEnabled(true); r.setLutName(lutPath); r.setLutStrength(100); } },
         { "filter",     [](ReceiptSettings &r) { r.setFilterEnabled(true); r.setFilterIndex(1); r.setFilterStrength(100); } },

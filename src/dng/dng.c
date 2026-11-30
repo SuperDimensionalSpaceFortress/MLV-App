@@ -3008,26 +3008,65 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
  * its final name, and `--resume` can trust every frame file it finds. */
 #define DNG_PARTIAL_SUFFIX ".partial"
 
-static FILE * dng_open_partial(const char * dng_filename, char ** partial_filename)
+/* sol r4b A5: two writers of one frame (two exports into one folder) must never share a partial file: one
+ * could rename the other's half-written bytes into place. Each partial file is named for this process and a
+ * process-wide counter and created with O_EXCL, so it is new and this writer's alone. */
+#if defined(_WIN32) || defined(__WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+static volatile long dng_partial_counter = 0;
+
+FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 {
     *partial_filename = NULL;
-    const size_t bytes = strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX);
+    const size_t bytes = strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX) + 48;
     char * partial = (char*)malloc(bytes);
     if(!partial) return NULL;
-    snprintf(partial, bytes, "%s%s", dng_filename, DNG_PARTIAL_SUFFIX);
-    FILE * dngf = fopen(partial, "wb");
-    if(!dngf)
+    for(int attempt = 0; attempt < 16; attempt++)
     {
-        free(partial);
-        return NULL;
+#if defined(_WIN32) || defined(__WIN32)
+        const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
+        snprintf(partial, bytes, "%s.%lu-%lu%s", dng_filename, (unsigned long)_getpid(), n, DNG_PARTIAL_SUFFIX);
+        const int fd = _open(partial, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
+        snprintf(partial, bytes, "%s.%lu-%lu%s", dng_filename, (unsigned long)getpid(), n, DNG_PARTIAL_SUFFIX);
+        const int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0666);
+#endif
+        if(fd < 0)
+        {
+            if(errno == EEXIST) continue;
+            break;
+        }
+#if defined(_WIN32) || defined(__WIN32)
+        FILE * dngf = _fdopen(fd, "wb");
+        if(!dngf) _close(fd);
+#else
+        FILE * dngf = fdopen(fd, "wb");
+        if(!dngf) close(fd);
+#endif
+        if(!dngf)
+        {
+            remove(partial);
+            break;
+        }
+        *partial_filename = partial;
+        return dngf;
     }
-    *partial_filename = partial;
-    return dngf;
+    free(partial);
+    return NULL;
 }
 
 /* Close the partial file and, when write_failed is 0 and the close succeeds, move it over dng_filename.
  * Returns 0 on success; on failure the partial file is deleted. */
-static int dng_commit_partial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed)
+int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed)
 {
     int ret = write_failed ? 1 : 0;
     if(fclose(dngf) != 0) ret = 1;
@@ -3220,7 +3259,7 @@ static int writeDngFramePayloadPrepared(dngFramePayload_t * payload,
     if(!payload || !dng_filename) return 1;
 
     char * partial_filename = NULL;
-    FILE * dngf = dng_open_partial(dng_filename, &partial_filename);
+    FILE * dngf = dngOpenPartial(dng_filename, &partial_filename);
     if(!dngf) return 1;
 
     const int ret = dng_write_buffers(dngf,
@@ -3228,7 +3267,7 @@ static int writeDngFramePayloadPrepared(dngFramePayload_t * payload,
                                       payload->header_size,
                                       payload->image_buf,
                                       payload->image_size);
-    return dng_commit_partial(dngf, partial_filename, dng_filename, ret);
+    return dngCommitPartial(dngf, partial_filename, dng_filename, ret);
 }
 
 static int writeDngFramePayloadProfiled(dngFramePayload_t * payload,
@@ -3861,7 +3900,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
     profile_frame_start = export_profile_stage_begin(&profile_frame);
 
     char * partial_filename = NULL;
-    FILE* dngf = dng_open_partial(dng_filename, &partial_filename);
+    FILE* dngf = dngOpenPartial(dng_filename, &partial_filename);
     if (!dngf)
     {
         export_profile_producer_finish(&profile_frame, profile_frame_start);
@@ -3873,7 +3912,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
     /* get filled dng_data struct */
     if(dng_get_frame(mlv_data, dng_data, frame_index, prop_filename, &profile_frame, 0) != 0)
     {
-        dng_commit_partial(dngf, partial_filename, dng_filename, 1);
+        dngCommitPartial(dngf, partial_filename, dng_filename, 1);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
         export_profile_frame_finish(&profile_frame, 0);
@@ -3888,7 +3927,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
                          (const uint8_t *)dng_data->image_buf,
                          dng_data->image_size) != 0)
     {
-        dng_commit_partial(dngf, partial_filename, dng_filename, 1);
+        dngCommitPartial(dngf, partial_filename, dng_filename, 1);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
@@ -3896,7 +3935,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
         return 1;
     }
 
-    if(dng_commit_partial(dngf, partial_filename, dng_filename, 0) != 0)
+    if(dngCommitPartial(dngf, partial_filename, dng_filename, 0) != 0)
     {
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
