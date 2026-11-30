@@ -107,64 +107,40 @@ def _wrapper_strips_prefix(text: str, prefix: str) -> bool:
     return False
 
 
-# ONE table of vectors for the safe.directory carry-over (r2, adversary ae420fb4-A2). The Python helper (tools.repo_hygiene.git_env) and the
-# PowerShell wrapper (Get-PinnedPayloadGitConfigEnvironment) are both driven by it, so the two parsers cannot drift, and the COUNT rows are
-# also run through real git (``LiveGitCountTests``) so the table itself cannot drift from git.
+# r2 STOP RULE (hub ruling HUB-TICK 20261130T1523Z): the safe.directory carry-over of r1 is GONE. Three adversary passes on r1 and a fourth on r2
+# (4636af7f: A1 a wrapped negative count, A2 a final-LF variable name read through `$`, A3 case-folded duplicate names) each found a NEW way
+# for a hand-written re-implementation of git's GIT_CONFIG_* parsing to disagree with git, so no GIT_* variable reaches a git child at all and
+# the repository's owner decides: a checkout owned by another account is refused with a typed, named remedy instead of being carried through.
 #
-# The rule, read from git's own behaviour (strtoul base 10, the whole string must be consumed, more than INT_MAX is refused, and every
-# GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i below the count must exist): a count git accepts keeps its ``safe.directory`` entries (renumbered
-# from 0, nothing else); a count git refuses is handed on UNCHANGED, alone, so the git child dies exactly as git itself does and the
-# ownership exception is never silently dropped (and nothing is admitted that git would not admit).
-_SAFE0 = {"GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/r"}
-_CARRIED_ONE = {"GIT_CONFIG_COUNT": "1", **_SAFE0}
-
-# (GIT_CONFIG_COUNT text, outcome with ONE safe.directory entry at index 0): "one" = git reads 1 entry, "zero" = git reads 0 entries,
-# "fatal" = git refuses (``bogus count``, ``too many entries``, or ``missing config key`` for a count the entries do not fill).
-COUNT_VECTORS = (
-    ("1", "one"), ("+1", "one"), (" 1", "one"), ("\t1", "one"), ("01", "one"), ("0" * 5000 + "1", "one"),
-    ("0", "zero"), ("+0", "zero"), ("-0", "zero"), ("", "zero"),
-    ("-1", "fatal"), ("+-1", "fatal"), ("1x", "fatal"), ("1 ", "fatal"), (" ", "fatal"), ("+", "fatal"), ("-", "fatal"), ("x", "fatal"),
-    ("1.5", "fatal"), ("0x1", "fatal"), ("1k", "fatal"), ("\u0663", "fatal"), ("\uff11", "fatal"),
-    ("2", "fatal"), ("2147483647", "fatal"), ("2147483648", "fatal"), ("4294967296", "fatal"), ("9" * 5000, "fatal"),
+# What git prints for a checkout owned by another account (git 2.56, ``GIT_TEST_ASSUME_DIFFERENT_OWNER=1`` produces the same text), and what it
+# prints for failures that are NOT an ownership refusal and must keep their plain return code.
+OWNERSHIP_STDERR = (
+    "fatal: detected dubious ownership in repository at 'C:/some/checkout'\nTo add an exception for this directory, call:\n\n"
+    "\tgit config --global --add safe.directory C:/some/checkout\n",
+    "fatal: detected dubious ownership in repository at '/srv/checkout'\n",
+    "FATAL: Detected Dubious Ownership in repository at '/srv/checkout'\n",
 )
+NOT_OWNERSHIP_STDERR = (
+    "fatal: not a git repository (or any of the parent directories): .git\n",
+    "fatal: pathspec 'x' did not match any files\n",
+    "error: pathspec ':(literal)platform/qt/FFmpeg/ffmpegWin64.zip' did not match any file(s) known to git\n",
+    "",
+)
+REMEDY = "git config --global safe.directory"
+TOKEN_OWNERSHIP = "git-ownership-refused"
 
 
-def _expected_child_env(count: str, outcome: str) -> dict:
-    if outcome == "one":
-        return dict(_CARRIED_ONE)
-    if outcome == "fatal":
-        return {"GIT_CONFIG_COUNT": count}
-    return {}
+def _fake_git(returncode: int, stderr: str, *, as_bytes: bool):
+    """A stand-in for ``subprocess.run`` that answers every git call with ``returncode`` and ``stderr`` (bytes like run_git's default capture,
+    or text like ``text=True``), and records the argv and environment it was started with."""
+    seen: dict = {}
 
+    def fake_run(argv, **kwargs):
+        seen["argv"], seen["env"] = list(argv), kwargs.get("env")
+        out, err = (b"", stderr.encode("utf-8")) if as_bytes else ("", stderr)
+        return subprocess.CompletedProcess(argv, returncode, out, err)
 
-def _case_table() -> list[tuple[str, dict, dict]]:
-    """(label, inherited environment, the GIT_CONFIG_* set the git child must receive)."""
-    cases = [(f"count {ascii(count[:12])}.. ({len(count)} chars)", dict(GIT_CONFIG_COUNT=count, **_SAFE0), _expected_child_env(count, outcome))
-             for count, outcome in COUNT_VECTORS]
-    cases += [
-        ("only safe.directory is carried, renumbered",
-         {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "core.bare", "GIT_CONFIG_VALUE_0": "not-a-bool", "GIT_CONFIG_KEY_1": "Safe.Directory",
-          "GIT_CONFIG_VALUE_1": "C:/r", "GIT_CONFIG_KEY_2": "core.worktree", "GIT_CONFIG_VALUE_2": "C:/elsewhere"}, _CARRIED_ONE),
-        ("a config with no safe.directory carries nothing",
-         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare", "GIT_CONFIG_VALUE_0": "not-a-bool"}, {}),
-        ("two entries keep their order",
-         {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/a", "GIT_CONFIG_KEY_1": "Safe.Directory",
-          "GIT_CONFIG_VALUE_1": "C:/b/*"},
-         {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/a", "GIT_CONFIG_KEY_1": "safe.directory",
-          "GIT_CONFIG_VALUE_1": "C:/b/*"}),
-        ("an entry at or past the count is not an entry",
-         {"GIT_CONFIG_COUNT": "1", **_SAFE0, "GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": "C:/past"}, _CARRIED_ONE),
-        ("a missing value is git's fatal error",
-         {"GIT_CONFIG_COUNT": "2", **_SAFE0, "GIT_CONFIG_KEY_1": "safe.directory"}, {"GIT_CONFIG_COUNT": "2"}),
-        ("a missing key is git's fatal error", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_VALUE_0": "C:/r"}, {"GIT_CONFIG_COUNT": "1"}),
-        ("entries without a count are not read", dict(_SAFE0), {}),
-        ("a look-alike name (dotless i) is not the count", {"G\u0131T_CONFIG_COUNT": "1", **_SAFE0}, {}),
-        ("a look-alike name (dotless i) is not a value", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
-                                                          "G\u0131T_CONFIG_VALUE_0": "C:/r"}, {"GIT_CONFIG_COUNT": "1"}),
-        ("a look-alike key text is not safe.directory",
-         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "\u017fafe.directory", "GIT_CONFIG_VALUE_0": "C:/r"}, {}),
-    ]
-    return cases
+    return fake_run, seen
 
 
 class ForeignGitStateTests(unittest.TestCase):
@@ -272,6 +248,11 @@ class SharedGitHelperTests(unittest.TestCase):
             "walrus alias": "import subprocess\n(sp := subprocess).run(['git'])\n",
             "module passed to a function": "import subprocess\ndef go(m):\n    return m.run(['git'])\ngo(subprocess)\n",
             "module held in a container": "import subprocess\nbox = [subprocess]\nbox[0].run(['git'])\n",
+            # 4636af7f-A4 (advisory, inside this file's scope): namespace access reaches a spawn API without naming it
+            "module namespace": "import subprocess\nsubprocess.__dict__['run'](['git', 'ls-files'], creationflags=0x08000000)\n",
+            "namespace by from-import": "from subprocess import __dict__ as api\napi['run'](['git'])\n",
+            "attribute lookup method": "import subprocess\nsubprocess.__getattribute__('run')(['git'])\n",
+            "vars of the module": "import subprocess\nvars(subprocess)['Popen'](['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -291,106 +272,165 @@ class SharedGitHelperTests(unittest.TestCase):
         self.assertFalse(_wrapper_strips_prefix("<#\n" + live + "#>\n", "GIT_"))
         self.assertFalse(_wrapper_strips_prefix(live.replace("GIT_", "GITX_"), "GIT_"))
 
-    # adversary 4703cce6-A1: stripping EVERY GIT_* also stripped GIT_CONFIG_* entries that carry `safe.directory`, so a checkout owned by
-    # another account (a sandbox user) read as "dubious ownership" (git exit 128) and an honest tracked archive was refused. Only
-    # `safe.directory` triples are carried over (r2: in the child environment, renumbered; r1 passed them as -c arguments, ae420fb4-A1);
-    # every other inherited config key stays out.
-    def test_only_safe_directory_config_entries_are_carried_over(self) -> None:
-        # r2: the entries travel in the child ENVIRONMENT (a renumbered GIT_CONFIG_COUNT / KEY_n / VALUE_n set), never as -c arguments.
-        from tools.repo_hygiene import git_env  # noqa: PLC0415
-
-        for label, env, expected in _case_table():
-            with self.subTest(label):
-                self.assertEqual(git_env.git_config_environment(env), expected)
-        self.assertEqual(git_env.git_config_environment({}), {})
-        self.assertFalse(hasattr(git_env, "safe_directory_config_args"), "the argv spelling is gone: no argument length depends on the entry count")
-
-    def test_the_entry_count_is_never_a_cap_or_a_crash_and_never_a_command_line(self) -> None:
-        # adversary ae420fb4-A1: 1600 entries as `-c` pairs made a 42297-character command line (WinError 206) and a tracked archive was
-        # refused. The entries now travel in the environment, so the command line does not grow with the count, and real git reads them all.
+    # r2 STOP RULE. adversary 4703cce6-A1 made r1 carry inherited `safe.directory` entries across the GIT_* strip so a checkout owned by another
+    # account (a sandbox user, "dubious ownership", git exit 128) stayed admissible; four adversary passes then found four more ways for the
+    # hand-written copy of git's GIT_CONFIG_* parsing to disagree with git (cap, huge count, `+1`, wrapped negative count, final-LF names,
+    # case-folded duplicates). No GIT_* variable, config ones included, reaches a git child any more: the carry-over code is gone, and the
+    # other-owner checkout gets a typed refusal that names the remedy (OwnershipRefusalTests below).
+    def test_no_inherited_git_variable_reaches_a_git_child_config_ones_included(self) -> None:
         from unittest import mock  # noqa: PLC0415
 
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        env = {"GIT_CONFIG_COUNT": "1600"}
-        for index in range(1600):
-            env[f"GIT_CONFIG_KEY_{index}"] = "safe.directory"
-            env[f"GIT_CONFIG_VALUE_{index}"] = f"C:/r{index}"
-        seen = {}
-        real_run = subprocess.run
-
-        def spy(argv, **kwargs):
-            seen["argv"] = list(argv)
-            return real_run(argv, **kwargs)
-
-        base = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-        with mock.patch.dict(os.environ, dict(base, **env), clear=True), mock.patch.object(git_env.subprocess, "run", spy):
-            done = git_env.run_git(ROOT, "config", "--get-all", "safe.directory", text=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.splitlines(), [f"C:/r{index}" for index in range(1600)], "real git read every entry, in order")
-        self.assertLess(len(subprocess.list2cmdline(seen["argv"])), 300, "the command line does not depend on the entry count")
-        self.assertNotIn("-c", seen["argv"])
-
-    def test_run_git_gives_git_a_refused_count_unchanged_so_git_itself_refuses(self) -> None:
-        # adversary ae420fb4-A2: a count git refuses was silently dropped (the child then ran as if nothing was wrong) or, for a spelling git
-        # accepts, the ownership exception was dropped. Now git decides: accepted spellings keep their entries, refused ones die as in git.
-        from unittest import mock  # noqa: PLC0415
-
-        from tools.repo_hygiene import git_env  # noqa: PLC0415
-
-        base = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-        with mock.patch.dict(os.environ, dict(base, GIT_CONFIG_COUNT="1x", **_SAFE0), clear=True):
-            refused = git_env.run_git(ROOT, "config", "--get-all", "safe.directory", text=True)
-        self.assertEqual(refused.returncode, 128, refused.stdout + refused.stderr)
-        self.assertIn("bogus count", refused.stderr)
-        with mock.patch.dict(os.environ, dict(base, GIT_CONFIG_COUNT="+1", **_SAFE0), clear=True):
-            accepted = git_env.run_git(ROOT, "config", "--get-all", "safe.directory", text=True)
-        self.assertEqual((accepted.returncode, accepted.stdout.strip()), (0, "C:/r"), accepted.stderr)
-
-    def test_run_git_passes_the_safe_directory_entries_and_no_other_git_variable(self) -> None:
-        from unittest import mock  # noqa: PLC0415
-
-        from tools.repo_hygiene import git_env  # noqa: PLC0415
-
-        env = dict(os.environ, GIT_INDEX_FILE="C:/foreign/index", GIT_DIR="C:/foreign/.git", GIT_CONFIG_COUNT="2",
-                   GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/repo", GIT_CONFIG_KEY_1="core.worktree", GIT_CONFIG_VALUE_1="C:/x")
-        seen = {}
-
-        def fake_run(argv, **kwargs):
-            seen["argv"], seen["env"] = list(argv), kwargs["env"]
-            return subprocess.CompletedProcess(argv, 0, b"", b"")
-
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(git_env.subprocess, "run", fake_run):
+        for name in ("git_config_environment", "parse_git_config_count", "safe_directory_config_args"):
+            self.assertFalse(hasattr(git_env, name), f"git_env.{name} is the carry-over the STOP RULE removed")
+        inherited = {
+            "GIT_INDEX_FILE": "C:/foreign/index", "GIT_DIR": "C:/foreign/.git", "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/repo", "GIT_CONFIG_KEY_1": "core.worktree",
+            "GIT_CONFIG_VALUE_1": "C:/x", "GIT_CONFIG_GLOBAL": "C:/g", "GIT_CONFIG_SYSTEM": "C:/s", "GIT_CONFIG_PARAMETERS": "'core.bare=x'",
+            "git_config_key_9": "safe.directory", "G\u0131T_CONFIG_COUNT": "1",
+        }
+        fake_run, seen = _fake_git(0, "", as_bytes=True)
+        with mock.patch.dict(os.environ, dict(os.environ, **inherited), clear=True), mock.patch.object(git_env.subprocess, "run", fake_run):
             git_env.run_git(Path("C:/repo"), "ls-files")
         self.assertEqual(seen["argv"], ["git", "-C", str(Path("C:/repo")), "ls-files"])
-        self.assertEqual({k: v for k, v in seen["env"].items() if k.upper().startswith("GIT_")},
-                         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/repo"})
+        self.assertEqual([name for name in seen["env"] if name.upper().startswith("GIT_")], [])
+        self.assertTrue(seen["env"], "the rest of the environment (PATH, SystemRoot, ...) still reaches the child")
 
+    def test_a_large_or_odd_inherited_config_set_changes_nothing_for_real_git(self) -> None:
+        # adversary ae420fb4-A1 / A2 / 4636af7f-A1..A3, one class: whatever GIT_CONFIG_* an environment carries (1600 entries that made a
+        # 42297-character command line, a count git refuses, a wrapped negative count, final-LF names, case-folded duplicates), the child's
+        # command line is the same short one and real git answers about the -C checkout. Nothing is parsed, so nothing can disagree with git.
+        from unittest import mock  # noqa: PLC0415
 
-class LiveGitCountTests(unittest.TestCase):
-    """The COUNT_VECTORS rows are what real git does, not what this file believes (r2, adversary ae420fb4-A2)."""
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        if shutil.which("git") is None:
-            raise unittest.SkipTest("git is not on PATH")
-
-    @staticmethod
-    def _classify(env_extra: dict) -> str:
-        done = _git(ROOT, "config", "--get-all", "safe.directory", env=env_extra)
-        if done.returncode == 128:
-            return "fatal"
-        return "one" if done.stdout.strip() == "C:/r" else "zero"
-
-    def test_every_count_vector_is_what_git_does_and_the_carried_set_behaves_the_same(self) -> None:
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        for count, outcome in COUNT_VECTORS:
-            with self.subTest(count=count[:12], chars=len(count)):
-                env = dict(GIT_CONFIG_COUNT=count, **_SAFE0)
-                self.assertEqual(self._classify(env), outcome, "the table drifted from git")
-                self.assertEqual(self._classify(git_env.git_config_environment(env)), outcome,
-                                 "the carried set must behave as git behaves on the original")
+        big = {"GIT_CONFIG_COUNT": "1600"}
+        for index in range(1600):
+            big[f"GIT_CONFIG_KEY_{index}"] = "safe.directory"
+            big[f"GIT_CONFIG_VALUE_{index}"] = f"C:/r{index}"
+        odd = [
+            dict(GIT_CONFIG_COUNT="1x", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r"),
+            dict(GIT_CONFIG_COUNT="-4294967295", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r"),
+            dict(GIT_CONFIG_COUNT="+1", **{"GIT_CONFIG_KEY_0\n": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/r"}),
+            dict(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool"),
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/r", "git_config_count": "2"},
+        ]
+        base = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        real_run = subprocess.run
+        for label, inherited in [("1600 entries", big)] + [(f"odd {number}", env) for number, env in enumerate(odd)]:
+            with self.subTest(label):
+                seen = {}
+
+                def spy(argv, **kwargs):
+                    seen["argv"] = list(argv)
+                    return real_run(argv, **kwargs)
+
+                try:
+                    with mock.patch.dict(os.environ, dict(base, **inherited), clear=True), mock.patch.object(git_env.subprocess, "run", spy):
+                        done = git_env.run_git(ROOT, "rev-parse", "--is-inside-work-tree", text=True)
+                except ValueError as exc:  # a name with a newline cannot be put in this process's environment on every platform
+                    self.skipTest(f"cannot set that variable here: {exc}")
+                self.assertEqual((done.returncode, done.stdout.strip()), (0, "true"), done.stderr)
+                self.assertLess(len(subprocess.list2cmdline(seen["argv"])), 300, "the command line does not depend on the inherited config")
+                self.assertNotIn("-c", seen["argv"])
+
+
+class OwnershipRefusalTests(unittest.TestCase):
+    """r2 STOP RULE: a -RepoRoot checkout owned by another account is refused with ``git-ownership-refused`` and the remedy
+    ``git config --global safe.directory <path>`` (it used to read as "must be Git-tracked", or be carried through by hand-written config
+    parsing). Every other git failure keeps its plain return code."""
+
+    def test_git_ownership_stderr_raises_the_typed_refusal_naming_the_token_the_path_and_the_remedy(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        for stderr in OWNERSHIP_STDERR:
+            for as_bytes in (True, False):
+                with self.subTest(stderr=stderr[:40], as_bytes=as_bytes):
+                    fake_run, _seen = _fake_git(128, stderr, as_bytes=as_bytes)
+                    with mock.patch.object(git_env.subprocess, "run", fake_run):
+                        with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
+                            git_env.run_git(Path("C:/some/checkout"), "ls-files", text=not as_bytes)
+                    message = str(caught.exception)
+                    self.assertIsInstance(caught.exception, OSError, "callers that already catch OSError turn it into their own refusal")
+                    self.assertIn(TOKEN_OWNERSHIP, message)
+                    self.assertIn(REMEDY, message)
+                    self.assertIn(str(Path("C:/some/checkout").as_posix()), message)
+
+    def test_a_git_failure_that_is_not_an_ownership_refusal_keeps_its_return_code(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        for stderr in NOT_OWNERSHIP_STDERR:
+            for returncode in (1, 128):
+                with self.subTest(stderr=stderr[:40], returncode=returncode):
+                    fake_run, _seen = _fake_git(returncode, stderr, as_bytes=True)
+                    with mock.patch.object(git_env.subprocess, "run", fake_run):
+                        done = git_env.run_git(Path("C:/some/checkout"), "ls-files")
+                    self.assertEqual(done.returncode, returncode)
+        # the words alone are not a refusal when git succeeded
+        fake_run, _seen = _fake_git(0, OWNERSHIP_STDERR[0], as_bytes=True)
+        with mock.patch.object(git_env.subprocess, "run", fake_run):
+            self.assertEqual(git_env.run_git(Path("C:/some/checkout"), "ls-files").returncode, 0)
+
+    def test_check_true_still_raises_called_process_error_and_the_ownership_refusal_wins(self) -> None:
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        fake_run, _seen = _fake_git(1, "error: something else\n", as_bytes=True)
+        with mock.patch.object(git_env.subprocess, "run", fake_run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                git_env.run_git(Path("C:/some/checkout"), "ls-files", check=True)
+        fake_run, _seen = _fake_git(128, OWNERSHIP_STDERR[0], as_bytes=True)
+        with mock.patch.object(git_env.subprocess, "run", fake_run):
+            with self.assertRaises(git_env.GitOwnershipRefusal):
+                git_env.run_git(Path("C:/some/checkout"), "ls-files", check=True)
+
+    def test_real_git_on_a_checkout_owned_by_another_account_is_refused_with_the_remedy(self) -> None:
+        # git's own test hook makes it believe the checkout belongs to someone else; run_git strips every GIT_* variable, so the hook is put in
+        # through the same seam the strip uses.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        if shutil.which("git") is None:
+            self.skipTest("git is not on PATH")
+        cleaned = git_env.clean_git_environment()
+        with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(cleaned, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")):
+            with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
+                git_env.run_git(ROOT, "rev-parse", "HEAD")
+        message = str(caught.exception)
+        self.assertIn(TOKEN_OWNERSHIP, message)
+        self.assertIn(f'{REMEDY} "{ROOT.as_posix()}"', message)
+        self.assertEqual(git_env.run_git(ROOT, "rev-parse", "--is-inside-work-tree", text=True).stdout.strip(), "true",
+                         "the same checkout is fine for its own owner")
+
+    def test_the_extractor_cli_refuses_with_the_typed_message_and_installs_nothing(self) -> None:
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import extract_vendored_native_payload as cli  # noqa: PLC0415
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        if shutil.which("git") is None:
+            self.skipTest("git is not on PATH")
+        cleaned = git_env.clean_git_environment()
+        with tempfile.TemporaryDirectory(prefix="pec-own-") as out_name:
+            err = io.StringIO()
+            with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(cleaned, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")):
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    code = cli.main(["--repo-root", str(ROOT), "--payload-id", PAYLOAD_ID, "--archive-reference", "ffmpegWin64.zip",
+                                     "--output-dir", out_name, "--record-only", "--verify-installed"])
+            self.assertEqual(code, 1, err.getvalue())
+            self.assertIn(TOKEN_OWNERSHIP, err.getvalue())
+            self.assertIn(REMEDY, err.getvalue())
+            self.assertNotIn("must be Git-tracked", err.getvalue(), "an ownership refusal is not an untracked-archive refusal")
+            self.assertEqual(list(Path(out_name).iterdir()), [], "a refused admission must install nothing")
 
 
 @unittest.skipUnless(PWSH and os.name == "nt", "the wrapper needs pwsh on Windows")
@@ -472,65 +512,63 @@ class OldExtractorRefusalTests(unittest.TestCase):
                 self.assertNotIn(TOKEN, result["reason"])
                 self.assertNotIn("predates", result["reason"])
 
-    def test_the_wrapper_hands_the_extractor_only_safe_directory_config(self) -> None:
-        # adversary 4703cce6-A1 (wrapper sibling :541): the wrapper dropped every GIT_*, GIT_CONFIG_* included, before the CLI could carry
-        # safe.directory over. GIT_CONFIG_COUNT/KEY_n/VALUE_n now reach the CLI (which keeps only safe.directory); nothing else does.
+    def test_the_wrapper_hands_the_extractor_no_git_variable_at_all(self) -> None:
+        # r2 STOP RULE (replaces the r1 test that pinned the safe.directory carry-over, adversary 4703cce6-A1 / 7a2ddc0d-A3 / ae420fb4-A2):
+        # GIT_CONFIG_COUNT / KEY_n / VALUE_n are stripped with the rest of GIT_*, whatever they hold, so the wrapper has no copy of git's
+        # config parsing to get wrong. The rest of the environment still reaches the child.
         self.extractor.write_text(
             "import os, sys\n"
-            "sys.stderr.write('SEEN=' + ','.join(f'{k}={os.environ[k]}' for k in sorted(os.environ) if k.upper().startswith('GIT_')) + ';\\n')\n"
+            "sys.stderr.write('SEEN=' + ','.join(f'{k}={os.environ[k]}' for k in sorted(os.environ) if k.upper().startswith('GIT_')) + ';')\n"
+            "sys.stderr.write(' KEPT=' + str('GITHUB_TOKEN_KEEP' in os.environ) + ';\\n')\n"
             "sys.exit(3)\n", encoding="utf-8")
 
-        def seen(env_extra: dict) -> str:
-            result = self._install(env_extra=env_extra)
-            return result["reason"].split("SEEN=", 1)[1].split(";", 1)[0]
+        def seen(env_extra: dict) -> tuple[str, str]:
+            result = self._install(env_extra=dict(env_extra, GITHUB_TOKEN_KEEP="1"))
+            return result["reason"].split("SEEN=", 1)[1].split(";", 1)[0], result["reason"].split("KEPT=", 1)[1].split(";", 1)[0]
 
         base = {"GIT_INDEX_FILE": "x", "GIT_DIR": "y", "GIT_TRACE": "z", "GIT_CONFIG_GLOBAL": "g"}
-        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r")),
-                         "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
-        # adversary 7a2ddc0d-A3: an inherited NON-safe.directory entry (core.bare=not-a-bool makes git exit 128; core.worktree re-aims it) is
-        # not restored; the safe.directory entry is renumbered to index 0 so the pair stays contiguous.
-        self.assertEqual(
-            seen(dict(base, GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool", GIT_CONFIG_KEY_1="Safe.Directory",
-                      GIT_CONFIG_VALUE_1="C:/r", GIT_CONFIG_KEY_2="core.worktree", GIT_CONFIG_VALUE_2="C:/elsewhere")),
-            "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
-        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool")), "")
-        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="0" * 5000 + "1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r")),
-                         "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
-        # r2 (adversary ae420fb4-A2): git accepts a count spelled `+1`, ` 1` or tab-1, so the exception survives; a count git refuses reaches the
-        # CLI UNCHANGED (and alone), so its git child dies as git does instead of running without the exception.
-        for count in ("+1", " 1", "\t1"):
-            self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT=count, **_SAFE0)), "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r", repr(count))
-        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1x", **_SAFE0)), "GIT_CONFIG_COUNT=1x")
-        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="-1", **_SAFE0)), "GIT_CONFIG_COUNT=-1")
-
-    def test_the_wrapper_parses_the_config_count_by_the_same_table_as_the_python_helper(self) -> None:
-        # r2: ONE table (_case_table) drives this and the Python helper test, so the two parsers cannot drift. One pwsh launch for all rows.
-        module = str(MODULE).replace("'", "''")
-        script = (
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
-            f"Import-Module '{module}' -Force\n"
-            "$cases = $env:PEC_CASES | ConvertFrom-Json\n"
-            "$out = foreach ($case in $cases) {\n"
-            "  $table = @{}\n"
-            "  foreach ($p in $case.env.PSObject.Properties) { $table[[string]$p.Name] = [string]$p.Value }\n"
-            "  $got = & (Get-Module release-runtime-admission) { param($t) Get-PinnedPayloadGitConfigEnvironment -Environment $t } $table\n"
-            "  $flat = [ordered]@{}\n"
-            "  foreach ($k in @($got.Keys | Sort-Object)) { $flat[[string]$k] = [string]$got[$k] }\n"
-            "  [pscustomobject]@{ label = $case.label; got = $flat }\n"
-            "}\n"
-            "ConvertTo-Json -InputObject @($out) -Depth 5 -Compress\n"
-        )
-        cases = _case_table()
-        payload = json.dumps([{"label": label, "env": env} for label, env, _ in cases])
-        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
-                              timeout=600, env=dict(os.environ, PEC_CASES=payload), encoding="utf-8")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        results = json.loads(proc.stdout)
-        self.assertEqual(len(results), len(cases))
-        for (label, _env, expected), result in zip(cases, results):
+        for label, env in {
+            "one safe.directory entry": dict(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r"),
+            "mixed entries": dict(GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool", GIT_CONFIG_KEY_1="Safe.Directory",
+                                  GIT_CONFIG_VALUE_1="C:/r", GIT_CONFIG_KEY_2="core.worktree", GIT_CONFIG_VALUE_2="C:/elsewhere"),
+            "a count git refuses": dict(GIT_CONFIG_COUNT="1x", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r"),
+            "a padded count": dict(GIT_CONFIG_COUNT="0" * 5000 + "1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r"),
+            "a count with a sign": dict(GIT_CONFIG_COUNT="+1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r"),
+        }.items():
             with self.subTest(label):
-                self.assertEqual(result["label"], label)
-                self.assertEqual(dict(result["got"]), expected)
+                self.assertEqual(seen(dict(base, **env)), ("", "True"))
+        self.assertNotIn("Get-PinnedPayloadGitConfigEnvironment", MODULE.read_text(encoding="utf-8"), "the carry-over function is gone")
+
+    def _exit_one_with(self, stderr_line: str) -> dict:
+        self.extractor.write_text("import sys\n" f"sys.stderr.write({stderr_line!r} + '\\n')\n" "sys.exit(1)\n", encoding="utf-8")
+        return self._install()
+
+    def test_an_ownership_refusal_from_the_extractor_carries_the_typed_token_and_the_remedy(self) -> None:
+        # r2 STOP RULE: the extractor (tools.repo_hygiene.git_env.GitOwnershipRefusal, reached through its "cannot verify Git tracking" wrapper)
+        # prints the token and the remedy; the wrapper turns that line into the stable `refusal` token and keeps the remedy in `reason`.
+        line = (f'vendored native payload extraction: FAIL: platform/qt/FFmpeg/ffmpegWin64.zip cannot verify Git tracking: {TOKEN_OWNERSHIP}: git will not '
+                f'read C:/other/checkout because it is owned by another account ("dubious ownership"); nothing was admitted. Remedy: run '
+                f'`{REMEDY} "C:/other/checkout"` as the account that runs this tool, then retry.')
+        result = self._exit_one_with(line)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["refusal"], TOKEN_OWNERSHIP)
+        self.assertEqual(result["exitCode"], 1)
+        self.assertIn(TOKEN_OWNERSHIP, result["reason"])
+        self.assertIn(f'{REMEDY} "C:/other/checkout"', result["reason"])
+        self.assertEqual(list(result["installed"] or []), [], "a refused admission installs nothing")
+        self.assertEqual(list(self.out.iterdir()), [], "nothing is installed")
+
+    def test_only_the_extractors_own_failure_line_earns_the_ownership_token(self) -> None:
+        for label, line in {
+            "another failure": "vendored native payload extraction: FAIL: platform/qt/FFmpeg/ffmpegWin64.zip must be Git-tracked at exactly this path",
+            "the token quoted in passing": f"note: {TOKEN_OWNERSHIP} is a token this tool prints; this line is not a refusal",
+            "the token on a line that is not the failure line": f"warning: {TOKEN_OWNERSHIP}: not from the extractor's FAIL line",
+        }.items():
+            with self.subTest(label):
+                result = self._exit_one_with(line)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["refusal"], "")
+                self.assertEqual(result["exitCode"], 1)
 
 
 if __name__ == "__main__":
