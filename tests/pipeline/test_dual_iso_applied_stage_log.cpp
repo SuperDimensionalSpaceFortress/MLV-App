@@ -30,10 +30,14 @@
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 // (1) llrpGetLastDualIsoOutcome() through both run entries (full-res applyLLRawProcObject and the scaled
@@ -400,7 +404,8 @@ struct ChildRun
     QString output;
 };
 
-ChildRun runChild(const QString & mode, const QString & timingFile, bool timingOn)
+ChildRun runChild(const QString & mode, const QString & timingFile, bool timingOn,
+                  const QString & childTest = QStringLiteral("DualIsoAppliedStageLog.ChildRendersUnderTheReExec"))
 {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove(QStringLiteral("MLVAPP_STAGE_TIMING"));
@@ -412,8 +417,7 @@ ChildRun runChild(const QString & mode, const QString & timingFile, bool timingO
     QProcess child;
     child.setProcessEnvironment(env);
     child.setProcessChannelMode(QProcess::MergedChannels);
-    child.start(QCoreApplication::applicationFilePath(),
-                { QStringLiteral("--gtest_filter=DualIsoAppliedStageLog.ChildRendersUnderTheReExec") });
+    child.start(QCoreApplication::applicationFilePath(), { QStringLiteral("--gtest_filter=") + childTest });
     ChildRun run;
     if (!child.waitForStarted(30000)) return run;
     run.finished = child.waitForFinished(300000);
@@ -554,4 +558,111 @@ TEST(DualIsoAppliedStageLog, MarkerFollowsEachDualIsoRecordWhenTimingIsOnAndNoth
     ASSERT_EQ(0, notApplied.exitCode);
     ASSERT_TRUE(notApplied.output.contains(childPass));
     assertMarkersFollowEachDualIsoRecord(notAppliedFile, QStringLiteral(MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED));
+}
+
+// r12 (adversary b6751c6b A1): one llrawproc run's records (llrawproc, llrawproc_dual_iso, the outcome marker, the render
+// mark) reach the stage log as ONE unit, so a concurrent run (the cache worker beside the render) never lands inside it.
+// The interleave is forced, not timed: the test seam (video_mlv.h) runs a hook after each write a group makes, and on the
+// first group's thread that hook lets the second thread write its whole group before the first goes on. A writer that
+// writes the records one by one is split there; one that writes the group at once is not.
+namespace
+{
+
+struct InterleaveGate
+{
+    std::mutex m;
+    std::condition_variable cv;
+    std::thread::id first;
+    bool firstWrote = false;
+    bool secondDone = false;
+    bool timedOut = false;
+};
+
+void letTheSecondGroupWriteAfterTheFirstWrite(void * context)
+{
+    InterleaveGate * gate = static_cast<InterleaveGate *>(context);
+    std::unique_lock<std::mutex> lock(gate->m);
+    if (std::this_thread::get_id() != gate->first || gate->firstWrote) return;
+    gate->firstWrote = true;
+    gate->cv.notify_all();
+    // a deadlock bound only (the second thread is released by the notify above, not by time)
+    if (!gate->cv.wait_for(lock, std::chrono::seconds(30), [gate] { return gate->secondDone; })) gate->timedOut = true;
+}
+
+} // namespace
+
+// Runs only under the re-exec below (the mode variable unset is a no-op pass).
+TEST(DualIsoAppliedStageLog, ChildWritesTwoInterleavedGroupsUnderTheReExec)
+{
+    if (qgetenv(kChildModeVar) != "interleave") return;
+    ASSERT_TRUE(mlv_stage_timing_enabled());
+
+    InterleaveGate gate;
+    mlvSetLlrawprocStageGroupWriteHookForTest(letTheSecondGroupWriteAfterTheFirstWrite, &gate);
+    std::thread render([&gate] {
+        {
+            std::lock_guard<std::mutex> lock(gate.m);
+            gate.first = std::this_thread::get_id();
+        }
+        mlvNoteLlrawprocStageGroupForTest(7, 5.0, 2.0, LLRP_DUAL_ISO_OUTCOME_APPLIED, 1);
+    });
+    bool secondSawFirst = false;
+    std::thread cache([&gate, &secondSawFirst] {
+        {
+            std::unique_lock<std::mutex> lock(gate.m);
+            secondSawFirst = gate.cv.wait_for(lock, std::chrono::seconds(30), [&gate] { return gate.firstWrote; });
+        }
+        mlvNoteLlrawprocStageGroupForTest(9, 4.0, 1.0, LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED, 0);
+        {
+            std::lock_guard<std::mutex> lock(gate.m);
+            gate.secondDone = true;
+        }
+        gate.cv.notify_all();
+    });
+    render.join();
+    cache.join();
+    mlvSetLlrawprocStageGroupWriteHookForTest(nullptr, nullptr);
+    ASSERT_TRUE(secondSawFirst);
+    ASSERT_FALSE(gate.timedOut);
+    // an UNKNOWN outcome (no run recorded) writes the two timing records and no marker, so no render mark either
+    mlvNoteLlrawprocStageGroupForTest(11, 3.0, 0.0, LLRP_DUAL_ISO_OUTCOME_UNKNOWN, 1);
+}
+
+TEST(DualIsoAppliedStageLog, ConcurrentRunsKeepEachGroupWholeUnderAForcedInterleave)
+{
+    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString file = dir.filePath(QStringLiteral("stage-timing-interleave.log"));
+    const ChildRun run = runChild(QStringLiteral("interleave"), file, true,
+                                  QStringLiteral("DualIsoAppliedStageLog.ChildWritesTwoInterleavedGroupsUnderTheReExec"));
+    if (run.exitCode != 0) std::cerr << run.output.toStdString() << "\n";
+    ASSERT_TRUE(run.finished);
+    ASSERT_EQ(0, run.exitCode);
+    ASSERT_TRUE(run.output.contains(QStringLiteral("[PASS] DualIsoAppliedStageLog.ChildWritesTwoInterleavedGroupsUnderTheReExec")));
+
+    QFile log(file);
+    ASSERT_TRUE(log.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QStringList lines = QString::fromUtf8(log.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    const QStringList expected = {
+        QStringLiteral("[mlv-stage-timing] frame=7 stage=llrawproc ms=5.000"),
+        QStringLiteral("[mlv-stage-timing] frame=7 stage=llrawproc_dual_iso ms=2.000"),
+        QStringLiteral("[mlv-stage-timing] frame=7 stage=llrawproc_dual_iso_applied ms=0.000"),
+        QStringLiteral("[mlv-stage-timing] frame=7 stage=llrawproc_dual_iso_render ms=0.000"),
+        QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc ms=4.000"),
+        QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc_dual_iso ms=1.000"),
+        QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc_dual_iso_not_attempted ms=0.000"),
+        QStringLiteral("[mlv-stage-timing] frame=11 stage=llrawproc ms=3.000"),
+        QStringLiteral("[mlv-stage-timing] frame=11 stage=llrawproc_dual_iso ms=0.000"),
+    };
+    if (lines != expected) {
+        std::cerr << "stage log (" << lines.size() << " lines):\n";
+        for (const QString & line : lines) std::cerr << "  " << line.toStdString() << "\n";
+    }
+    ASSERT_EQ(expected.size(), lines.size());
+    for (int i = 0; i < expected.size(); ++i) {
+        if (lines[i] != expected[i]) std::cerr << "line " << i << ": expected " << expected[i].toStdString() << "\n";
+        ASSERT_TRUE(lines[i] == expected[i]);
+    }
 }

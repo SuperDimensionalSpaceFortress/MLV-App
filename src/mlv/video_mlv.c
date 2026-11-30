@@ -116,6 +116,36 @@ static inline void mlv_note_llrawproc_dual_iso(uint64_t frameIndex)
         mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, frameIndex, 0.0);
     }
 }
+/* r12 RED seam (test only): called after each write the group makes to the stage-timing stream. */
+static void (*g_mlv_llrawproc_stage_group_write_hook)(void *) = NULL;
+static void * g_mlv_llrawproc_stage_group_write_hook_context = NULL;
+static inline void mlv_llrawproc_stage_group_wrote(void)
+{
+    if (g_mlv_llrawproc_stage_group_write_hook) g_mlv_llrawproc_stage_group_write_hook(g_mlv_llrawproc_stage_group_write_hook_context);
+}
+static void mlv_emit_llrawproc_stage_group(uint64_t frameIndex, double llrawproc_ms, double dual_iso_ms, int outcome, int render)
+{
+    const char * const marker = (outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED
+                              : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED
+                              : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED
+                              : NULL;
+    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_llrawproc_stage_group_wrote();
+    mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO, frameIndex, dual_iso_ms);
+    mlv_llrawproc_stage_group_wrote();
+    if (marker) { mlv_stage_timing_note_elapsed(marker, frameIndex, 0.0); mlv_llrawproc_stage_group_wrote(); }
+    if (marker && render) { mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, frameIndex, 0.0); mlv_llrawproc_stage_group_wrote(); }
+}
+void mlvSetLlrawprocStageGroupWriteHookForTest(void (*hook)(void *), void * context)
+{
+    g_mlv_llrawproc_stage_group_write_hook_context = context;
+    g_mlv_llrawproc_stage_group_write_hook = hook;
+}
+void mlvNoteLlrawprocStageGroupForTest(uint64_t frameIndex, double llrawproc_ms, double dual_iso_ms, int outcome, int render)
+{
+    if (!mlv_stage_timing_enabled()) return;
+    mlv_emit_llrawproc_stage_group(frameIndex, llrawproc_ms, dual_iso_ms, outcome, render);
+}
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_float_convert_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_debayered_frame_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_processing_ms = 0.0;
