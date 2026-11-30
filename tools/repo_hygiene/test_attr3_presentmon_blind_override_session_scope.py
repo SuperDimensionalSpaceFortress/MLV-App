@@ -328,6 +328,35 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         got = self.run_one(gate, status="DISPLAY_ASLEEP")
         self.assertEqual((got["swaps"]["source"], got["swaps"]["swapCount"]), ("gate_frames_presented", 0))
 
+    def test_only_whole_key_plain_value_tokens_are_fields_whatever_the_quoting(self) -> None:
+        # adversary pass r2 (second), literal A1: single quotes are quotes too. The record's fields are the leading run of ` key=value` tokens of plain characters; the first token
+        # that is anything else (a quote of any kind, a bracket, a location suffix, a key that is the tail of a longer token) ends the record, and nothing after it is a field.
+        for quote_open, quote_close in (("'", "'"), ("`", "`"), ("(", ")"), ("{", "}"), ("<", ">"), ("[", "]")):
+            with self.subTest(quote=quote_open):
+                swap = (SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0").replace("new_frame_swap_fps=59.940", "new_frame_swap_fps=0")
+                        + f" note={quote_open}x new_frame_swaps=9 new_frame_swap_fps=144 y{quote_close}")
+                foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=4") + f" note={quote_open}x foreground_lost_count=0 y{quote_close}"
+                got = self.run_one("\n".join([swap, foreground]))
+                self.assertIs(got["overridden"], False)
+                self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
+
+    def test_a_key_that_is_the_tail_of_a_longer_token_is_not_a_field(self) -> None:
+        # adversary pass r2 (second), literal A2: 'diagnostic.new_frame_swap_fps=144' is not the field new_frame_swap_fps
+        line = "playback_smoke.gpu_window_swaps session=2 telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps=120 diagnostic.new_frame_swap_fps=144"
+        got = self.run_one("\n".join([line, FOREGROUND_RECORD]))
+        self.assertIs(got["overridden"], True)
+        cadence = got["cadence"]
+        self.assertIsNone(cadence["newFrameSwapFps"])
+        self.assertIn("absent", cadence["newFrameSwapFpsReason"])
+        for token in ("x:new_frame_swaps=777", "a=b=new_frame_swaps=777", "{new_frame_swaps=777}"):
+            with self.subTest(token=token):
+                tail = SWAP_RECORD.replace(" new_frame_swaps=120", "") + " " + token
+                got = self.run_one("\n".join([tail, FOREGROUND_RECORD]))
+                self.assertIs(got["overridden"], False)
+                self.assertIsNone(got["override"]["newFrameSwapCount"])
+
     def test_a_line_break_of_any_kind_ends_the_record_so_a_foreign_record_never_overwrites_it(self) -> None:
         # adversary pass r2 A2: CR, VT, FF, NEL, U+2028 and U+2029 are line breaks too; the foreign session=3 record after one of them is not part of the measured record
         measured = SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0")
@@ -536,7 +565,12 @@ class ModuleReadersTests(unittest.TestCase):
                     body += f" {name}={value}"
             body += rng.choice(["", ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 playback_smoke.gate session=' + measured + ' frames_presented=5 y"',
                                 # adversary pass r2 A1: an UNTERMINATED quote that ends in a backslash still runs to the end of its line
-                                ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 x=\\'])
+                                ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 x=\\',
+                                # adversary pass r2 (second): quoting is not only a straight double quote, and a key is a whole token, never the tail of another token
+                                " note='x new_frame_swap_fps=143.5 new_frame_swaps=777 y'", " note=`x new_frame_swap_fps=143.5 new_frame_swaps=777 y`",
+                                " diagnostic.new_frame_swap_fps=143.5 diagnostic.new_frame_max_gap_ms=1 diagnostic.new_frame_p95_gap_ms=2 diagnostic.new_frame_swaps=777",
+                                " x:new_frame_swap_fps=143.5 x:new_frame_swaps=777", " (note x new_frame_swap_fps=143.5 y)", " {new_frame_swap_fps=143.5 new_frame_swaps=777}",
+                                " note=(x new_frame_swap_fps=143.5 new_frame_swaps=777 y)", " note=<x new_frame_swap_fps=143.5 new_frame_swaps=777 y>"])
             suffix = rng.choice(["", " (C:/b/new_frame_swap_fps=999 new_frame_swaps=996 x/MainWindow.cpp:33923)"])
             # adversary pass r2 A2: a line break of ANY kind ends the record; a foreign record after it never overwrites the measured one
             separator = rng.choice(["\n", "\r", "\v", "\f", "\u0085", "\u2028", "\u2029", "\r\n"])
@@ -553,7 +587,9 @@ class ModuleReadersTests(unittest.TestCase):
             measured = str(rng.choice([1, 2, 5]))
             lost = rng.choice([0, 0, 3])
             body = FOREGROUND_RECORD.replace("session=2", f"session={measured}").replace("foreground_lost_count=0", f"foreground_lost_count={lost}")
-            body += rng.choice(["", ' note="x foreground_lost_count=0 fullscreen_lost_count=0 y"', ' note="x foreground_lost_count=0 fullscreen_lost_count=0 x=\\'])
+            body += rng.choice(["", ' note="x foreground_lost_count=0 fullscreen_lost_count=0 y"', ' note="x foreground_lost_count=0 fullscreen_lost_count=0 x=\\',
+                                " note='x foreground_lost_count=0 fullscreen_lost_count=0 y'", " diagnostic.foreground_lost_count=0 diagnostic.fullscreen_lost_count=0",
+                                " {foreground_lost_count=0 fullscreen_lost_count=0}", " note=`x foreground_lost_count=0 fullscreen_lost_count=0 y`"])
             drop_counts = rng.random() < 0.3
             if drop_counts:
                 body = body.replace(f" foreground_lost_count={lost}", "").replace(" fullscreen_lost_count=0", "")
