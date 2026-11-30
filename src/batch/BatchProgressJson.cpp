@@ -126,9 +126,10 @@ static const QRegularExpression *recordGrammar( const QString &tag )
         { QStringLiteral("FRAME"), QRegularExpression( QStringLiteral("^(.+) (\\S+/\\S+)$"), dot ) },
         { QStringLiteral("RENDER_PROGRESS"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) elapsed=(\\S+)$"), dot ) },
         { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) partial_removed=(\\S+)$"), dot ) },
+        /* r3 (adversary 07b6b322 A1): container_probe is the probe executable's path (BatchRunner.cpp:810), spaces and all */
         { QStringLiteral("RENDER_VERIFIED"), QRegularExpression( QStringLiteral(
               "^(.+) decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ "
-              "container_probe=\\S+ probe_source=\\S+ codec=\\S+ container=\\S+ sar=\\S+ dar=\\S+$"), dot ) },
+              "container_probe=.* probe_source=\\S+ codec=\\S+ container=\\S+ sar=\\S+ dar=\\S+$"), dot ) },
         { QStringLiteral("RESUME"), QRegularExpression( QStringLiteral(
               "^(.+) (already_complete|advancing|no_advance|suffix_not_found|no_existing_frames|no_output_folder)((?: .*)?)$"), dot ) },
         { QStringLiteral("FAIL"), QRegularExpression( QStringLiteral("^(.+?) error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"), dot ) },
@@ -241,7 +242,8 @@ static void addKeyValues( QJsonObject *o, const QString &rest, const QString &ta
         /* sol A8: a parsed key never replaces the event's own identity fields. */
         static const QStringList reserved = { QStringLiteral("event"), QStringLiteral("clip"), QStringLiteral("state"),
                                               QStringLiteral("stage"), QStringLiteral("kind"), QStringLiteral("seq"),
-                                              QStringLiteral("ms"), QStringLiteral("clipAmbiguous") };
+                                              QStringLiteral("ms"), QStringLiteral("clipAmbiguous"),
+                                              QStringLiteral("pathsAmbiguous") };
         if( reserved.contains( key ) ) continue;
         const int valueStart = m.capturedEnd( 0 );
         if( tail )
@@ -310,6 +312,36 @@ static QString clipOf( const QString &tag, const QString &rest, bool restStartsW
     return beforeFirstKey( rest, afterOut );
 }
 
+/* r3 (adversary 07b6b322 A2, sibling: the START fallback): with no start paths known, a START record is read by the
+ * grammar BatchRunner prints it with (the CDNG run, or the rendered run that ends with ffmpeg=). Its input and output
+ * are free text in the MIDDLE of the record, so the fixed fields after them pin their ends and " key=" text inside a
+ * path is never a field. Where a path holds " output=", or the rendered record's fixed middle repeats inside a path,
+ * the boundary is a guess the event names (pathsAmbiguous). false: neither grammar fits (the caller parses keys). */
+static bool startByGrammar( QJsonObject *o, const QString &rest )
+{
+    static const QRegularExpression::PatternOptions dot = QRegularExpression::DotMatchesEverythingOption;
+    static const QRegularExpression cdng( QStringLiteral("^input=(.*) output=(.*) (skip-errors=\\S+ resume=\\S+ max-frames=\\S+ "
+        "cdng-codec=\\S+ export-format=\\S+ rendered-codec=\\S+ rendered-container=\\S+)$"), dot );
+    static const QRegularExpression rendered( QStringLiteral("^input=(.*) output=(.*) (export-format=\\S+ rendered-codec=\\S+ "
+        "rendered-container=\\S+) ffmpeg=(.*)$"), dot );
+    static const QRegularExpression middle( QStringLiteral(" export-format=\\S+ rendered-codec=\\S+ rendered-container=\\S+ ffmpeg=") );
+    QRegularExpressionMatch m = cdng.match( rest );
+    const bool isCdng = m.hasMatch();
+    if( !isCdng ) m = rendered.match( rest );
+    if( !m.hasMatch() ) return false;
+    o->insert( QStringLiteral("input"), m.captured( 1 ) );
+    o->insert( QStringLiteral("output"), m.captured( 2 ) );
+    addKeyValues( o, m.captured( 3 ) );
+    if( !isCdng ) o->insert( QStringLiteral("ffmpeg"), m.captured( 4 ) );
+    const QString paths = rest.left( m.capturedEnd( 2 ) );
+    const QString outputKey = QStringLiteral(" output=");
+    int middles = 0;
+    for( QRegularExpressionMatchIterator it = middle.globalMatch( rest ); it.hasNext(); it.next() ) ++middles;
+    if( paths.indexOf( outputKey ) != paths.lastIndexOf( outputKey ) || middles > 1 )
+        o->insert( QStringLiteral("pathsAmbiguous"), true );
+    return true;
+}
+
 QJsonObject BatchProgressJson::translate( const QString &lineIn )
 {
     const QString line = withoutLineEnding( lineIn );
@@ -349,7 +381,7 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             o.insert( QStringLiteral("output"), s_startOutput );
             if( knownFfmpeg ) o.insert( QStringLiteral("ffmpeg"), s_startFfmpeg );
         }
-        else
+        else if( !startByGrammar( &o, rest ) )
         {
             addKeyValues( &o, rest, QStringLiteral("ffmpeg") ); /* the rendered START ends with ffmpeg= */
         }
@@ -513,8 +545,32 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             afterClip = rest.mid( separatorAt + 1 );
             if( rest.indexOf( separator, separatorAt + 1 ) >= 0 ) o.insert( QStringLiteral("clipAmbiguous"), true );
         }
+        /* r3 (adversary 07b6b322 A1): with no current clip, RENDER_VERIFIED's clip ends where its fixed fields start;
+         * clipOf takes the last such place, and a shorter clip that fits too makes it a guess the event names */
+        if( tag == QStringLiteral("RENDER_VERIFIED") && !restStartsWithClip )
+        {
+            static const QRegularExpression shortest( QStringLiteral("^(.+?) decoded_frames=\\S+ decoded_duration=\\S+ "
+                "decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ container_probe=.* probe_source=\\S+ codec=\\S+ "
+                "container=\\S+ sar=\\S+ dar=\\S+$"), QRegularExpression::DotMatchesEverythingOption );
+            const QRegularExpressionMatch m = shortest.match( rest );
+            if( m.hasMatch() && m.captured( 1 ) != clip ) o.insert( QStringLiteral("clipAmbiguous"), true );
+        }
         o.insert( QStringLiteral("clip"), clip );
-        addKeyValues( &o, afterClip, tailKey );
+        /* r3 (adversary 07b6b322 A2): RENDER_VERIFIED's container_probe is the probe executable's path, in the MIDDLE of
+         * the record; the fixed fields before and after it pin its ends, so " key=" text inside it is never a field */
+        static const QRegularExpression verified( QStringLiteral("^(decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ "
+            "dimensions=\\S+ bytes=\\S+) container_probe=(.*) (probe_source=\\S+ codec=\\S+ container=\\S+ sar=\\S+ dar=\\S+)$"),
+            QRegularExpression::DotMatchesEverythingOption );
+        const QRegularExpressionMatch v = tag == QStringLiteral("RENDER_VERIFIED") ? verified.match( afterClip )
+                                                                                   : QRegularExpressionMatch();
+        if( v.hasMatch() )
+        {
+            addKeyValues( &o, v.captured( 1 ) );
+            o.insert( QStringLiteral("container_probe"), v.captured( 2 ) );
+            addKeyValues( &o, v.captured( 3 ) );
+        }
+        else
+            addKeyValues( &o, afterClip, tailKey );
     }
     else
     {

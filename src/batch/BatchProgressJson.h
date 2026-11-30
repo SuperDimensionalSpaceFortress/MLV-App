@@ -25,7 +25,9 @@
  *
  * r3 (adversary r2b A1): a clip-bearing event whose clip had to be cut from free text without the runner's current
  * clip (FAIL error=, RENDER_START codec=, RENDER_AUDIO_DROPPED reason=, where that key occurs more than once) also
- * carries "clipAmbiguous": true.
+ * carries "clipAmbiguous": true. A free-text field in the MIDDLE of a record (RENDER_VERIFIED's container_probe path;
+ * START's input and output when no start paths are known) is read by the record's grammar, so " key=" text inside it is
+ * never a field; a START whose path repeats " output=" carries "pathsAmbiguous": true (adversary 07b6b322 A1, A2).
  *
  * Numeric fields are numbers; everything else is a string. A number the runner follows with a parenthetical
  * ("cutIn=5 (was 1)") is the number, with the parenthetical's text beside it as <key>Note. Widget-free and
