@@ -128,10 +128,12 @@ OWNERSHIP_STDERR = (
     "warning: LF will be replaced by CRLF\r\nfatal: detected dubious ownership in repository at 'C:/some/checkout'\r\nTo add an exception"
     " for this directory, call:\r\n",
 )
-# 4636af7f-A1 / 374c6f04-A1: the classifier is git's own message shape, not a substring. A configuration error that merely QUOTES the words
-# (`bad boolean config value 'dubious ownership'`) is a different failure with its own diagnostic and must not be relabelled as foreign
-# ownership with a safe.directory remedy; neither is a line that only contains the words, nor a localized or re-cased spelling.
+# r3, a9b9404e-A1 / A2 (the class: a failure classified by TEXT that an attacker-influenced string can reach): r2 matched git's whole message line
+# and an embedded newline in a config VALUE put that very line into git's own `bad boolean config value` message. The words git prints, in
+# any spelling, decide nothing now; git's BEHAVIOUR does (OwnershipRefusalTests). These are the texts that used to be classified and must
+# keep their plain return code whenever the repository is readable.
 NOT_OWNERSHIP_STDERR = (
+    "fatal: bad boolean config value 'not-a-bool\nfatal: detected dubious ownership in repository at 'C:/unrelated'\ntrailer' for 'core.bare'\n",
     "fatal: not a git repository (or any of the parent directories): .git\n",
     "fatal: pathspec 'x' did not match any files\n",
     "error: pathspec ':(literal)platform/qt/FFmpeg/ffmpegWin64.zip' did not match any file(s) known to git\n",
@@ -158,6 +160,23 @@ def _fake_git(returncode: int, stderr: str, *, as_bytes: bool):
         return subprocess.CompletedProcess(argv, returncode, out, err)
 
     return fake_run, seen
+
+
+def _scripted_git(original: int, *, plain_probe: int, safe_probe: int, stderr: str = ""):
+    """A stand-in for ``subprocess.run`` that answers by BEHAVIOUR, the way git does: the ownership probe WITHOUT ``safe.directory`` returns
+    ``plain_probe``, the same probe WITH a ``safe.directory=`` pair returns ``safe_probe``, anything else is the original command and returns
+    ``original`` with ``stderr``. ``calls`` records every argv."""
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        has_safe = any(str(a).startswith("safe.directory=") for a in argv)
+        is_probe = list(argv[-2:]) == ["rev-parse", "--git-dir"]
+        code = (safe_probe if has_safe else plain_probe) if is_probe else original
+        err = stderr.encode("utf-8") if kwargs.get("text") is not True else stderr
+        return subprocess.CompletedProcess(argv, code, b"" if kwargs.get("text") is not True else "", err if not is_probe else b"")
+
+    return fake_run, calls
 
 
 def _own_repo(test: unittest.TestCase) -> Path:
@@ -285,6 +304,9 @@ class SharedGitHelperTests(unittest.TestCase):
             # 374c6f04-A2 (minor, same file): a module reached by a dynamic importer never enters `modules`; the importer is the offender
             "importlib.import_module": "import importlib\nsp = importlib.import_module('subprocess')\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
             "from importlib import": "from importlib import import_module as im\nim('subprocess').run(['git'])\n",
+            # a9b9404e-A3 (minor, same file): the importer's argument need not be one literal; the call itself is the offender
+            "__import__ with a built name": "__import__('sub' + 'process').run(['git', 'ls-files'], creationflags=0x08000000)\n",
+            "__import__ with a variable": "name = 'subprocess'\n__import__(name).run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -374,54 +396,132 @@ class OwnershipRefusalTests(unittest.TestCase):
     ``git config --global safe.directory <path>`` (it used to read as "must be Git-tracked", or be carried through by hand-written config
     parsing). Every other git failure keeps its plain return code."""
 
-    def test_git_ownership_stderr_raises_the_typed_refusal_naming_the_token_the_path_and_the_remedy(self) -> None:
+    def test_a_failure_git_itself_lifts_with_safe_directory_is_the_typed_refusal_whatever_it_printed(self) -> None:
+        # r3 (a9b9404e-A1): git decides, not its words. Exit 128, the same checkout unreadable without `safe.directory=<this path>` and readable
+        # with it, is an ownership refusal even when git printed nothing recognisable (a localized git, an empty stderr).
         from unittest import mock  # noqa: PLC0415
 
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        for stderr in OWNERSHIP_STDERR:
-            for as_bytes in (True, False):
-                with self.subTest(stderr=stderr[:40], as_bytes=as_bytes):
-                    fake_run, _seen = _fake_git(128, stderr, as_bytes=as_bytes)
+        for stderr in ("", "fatal: Eigentuemer des Repositorys ist nicht der aktuelle Benutzer\n", *OWNERSHIP_STDERR):
+            for as_text in (False, True):
+                with self.subTest(stderr=stderr[:40], as_text=as_text):
+                    fake_run, calls = _scripted_git(128, plain_probe=128, safe_probe=0, stderr=stderr)
                     with mock.patch.object(git_env.subprocess, "run", fake_run):
                         with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
-                            git_env.run_git(Path("C:/some/checkout"), "ls-files", text=not as_bytes)
+                            git_env.run_git(Path("C:/some/checkout"), "ls-files", text=as_text)
                     message = str(caught.exception)
                     self.assertIsInstance(caught.exception, OSError, "callers that already catch OSError turn it into their own refusal")
                     self.assertIn(TOKEN_OWNERSHIP, message)
                     self.assertIn(REMEDY, message)
-                    self.assertIn(str(Path("C:/some/checkout").as_posix()), message)
+                    self.assertIn("C:/some/checkout", message)
+                    probes = [c for c in calls if any(str(a).startswith("safe.directory=") for a in c)]
+                    self.assertEqual(len(probes), 1, "exactly one probe carries safe.directory")
+                    self.assertIn("safe.directory=C:/some/checkout", probes[0], "the pair names this exact checkout, never `*`")
+                    self.assertNotIn("safe.directory=*", [str(a) for c in calls for a in c])
 
     def test_a_git_failure_that_is_not_an_ownership_refusal_keeps_its_return_code(self) -> None:
+        # r3 (a9b9404e-A1): text that QUOTES git's ownership line, however it got there, relabels nothing while the checkout is readable.
         from unittest import mock  # noqa: PLC0415
 
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        for stderr in NOT_OWNERSHIP_STDERR:
-            for returncode in (1, 128):
-                with self.subTest(stderr=stderr[:40], returncode=returncode):
-                    fake_run, _seen = _fake_git(returncode, stderr, as_bytes=True)
+        for stderr in (*NOT_OWNERSHIP_STDERR, *OWNERSHIP_STDERR):
+            with self.subTest("readable checkout, failing command", stderr=stderr[:40]):
+                fake_run, calls = _scripted_git(128, plain_probe=0, safe_probe=0, stderr=stderr)
+                with mock.patch.object(git_env.subprocess, "run", fake_run):
+                    done = git_env.run_git(Path("C:/some/checkout"), "ls-files")
+                self.assertEqual(done.returncode, 128)
+                self.assertFalse(any(str(a).startswith("safe.directory=") for c in calls for a in c),
+                                 "a checkout the plain probe can read is never re-run with safe.directory")
+            with self.subTest("unreadable even with safe.directory", stderr=stderr[:40]):
+                fake_run, _calls = _scripted_git(128, plain_probe=128, safe_probe=128, stderr=stderr)
+                with mock.patch.object(git_env.subprocess, "run", fake_run):
+                    self.assertEqual(git_env.run_git(Path("C:/some/checkout"), "ls-files").returncode, 128)
+            for returncode in (0, 1, 2):
+                with self.subTest("not git's fatal exit", stderr=stderr[:40], returncode=returncode):
+                    fake_run, calls = _scripted_git(returncode, plain_probe=128, safe_probe=0, stderr=stderr)
                     with mock.patch.object(git_env.subprocess, "run", fake_run):
-                        done = git_env.run_git(Path("C:/some/checkout"), "ls-files")
-                    self.assertEqual(done.returncode, returncode)
-        # the words alone are not a refusal when git succeeded
-        fake_run, _seen = _fake_git(0, OWNERSHIP_STDERR[0], as_bytes=True)
-        with mock.patch.object(git_env.subprocess, "run", fake_run):
-            self.assertEqual(git_env.run_git(Path("C:/some/checkout"), "ls-files").returncode, 0)
+                        self.assertEqual(git_env.run_git(Path("C:/some/checkout"), "ls-files").returncode, returncode)
+                    self.assertEqual(len(calls), 1, "only git's exit 128 is ever probed")
 
     def test_check_true_still_raises_called_process_error_and_the_ownership_refusal_wins(self) -> None:
         from unittest import mock  # noqa: PLC0415
 
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        fake_run, _seen = _fake_git(1, "error: something else\n", as_bytes=True)
+        fake_run, _calls = _scripted_git(1, plain_probe=128, safe_probe=0, stderr="error: something else\n")
         with mock.patch.object(git_env.subprocess, "run", fake_run):
             with self.assertRaises(subprocess.CalledProcessError):
                 git_env.run_git(Path("C:/some/checkout"), "ls-files", check=True)
-        fake_run, _seen = _fake_git(128, OWNERSHIP_STDERR[0], as_bytes=True)
+        fake_run, _calls = _scripted_git(128, plain_probe=128, safe_probe=0)
         with mock.patch.object(git_env.subprocess, "run", fake_run):
             with self.assertRaises(git_env.GitOwnershipRefusal):
                 git_env.run_git(Path("C:/some/checkout"), "ls-files", check=True)
+        fake_run, _calls = _scripted_git(128, plain_probe=0, safe_probe=0, stderr=NOT_OWNERSHIP_STDERR[0])
+        with mock.patch.object(git_env.subprocess, "run", fake_run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                git_env.run_git(Path("C:/some/checkout"), "ls-files", check=True)
+
+    def test_the_helper_reads_no_git_output_to_classify_a_failure(self) -> None:
+        # r3 class guard: the failure class was "classify by text". No line of git_env.py may read a child's stdout or stderr, and the regex
+        # and decode helpers that served the text classifier are gone.
+        source = (ROOT / "tools" / "repo_hygiene" / "git_env.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        reads = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr in {"stderr", "stdout"}]
+        self.assertEqual(reads, [], "git_env.py must not read a git child's output")
+        self.assertNotIn("_OWNERSHIP_LINE", source)
+        self.assertNotIn("import re", source)
+
+    def test_real_git_keeps_the_return_code_of_a_failure_that_quotes_the_ownership_line(self) -> None:
+        # a9b9404e-A1, the adversary's own input: a config VALUE with an embedded newline puts git's ownership line into git's own
+        # `bad boolean config value` message. The checkout is this account's own, so the result is git's plain exit 128.
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        repo = _own_repo(self)
+        quoted = "not-a-bool\nfatal: detected dubious ownership in repository at 'C:/unrelated'\ntrailer"
+        done = git_env.run_git(repo, "-c", "safe.directory=*", "-c", f"core.bare={quoted}", "rev-parse", "HEAD", text=True)
+        self.assertEqual(done.returncode, 128, done.stderr)
+        self.assertIn("bad boolean", done.stderr)
+        with self.assertRaises(subprocess.CalledProcessError):
+            git_env.run_git(repo, "-c", "safe.directory=*", "-c", f"core.bare={quoted}", "rev-parse", "HEAD", check=True)
+
+    def test_real_git_keeps_the_return_code_of_a_command_that_fails_in_a_readable_checkout(self) -> None:
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        done = git_env.run_git(_own_repo(self), "rev-parse", "--verify", "refs/heads/no-such-branch-xyz")
+        self.assertEqual(done.returncode, 128)
+
+    def test_the_extractor_exit_code_for_an_ownership_refusal_is_one_pinned_value(self) -> None:
+        # r3 (a9b9404e-A2): the wrapper keys on this EXIT CODE, never on text in stderr; both ends carry the same number.
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        self.assertEqual(git_env.OWNERSHIP_EXIT_CODE, 75)
+        match = re.search(r"^\s*\$ownershipExitCode\s*=\s*(\d+)\b", MODULE.read_text(encoding="utf-8"), re.MULTILINE)
+        self.assertIsNotNone(match, "the wrapper names the extractor's ownership exit code in one variable")
+        self.assertEqual(int(match.group(1)), git_env.OWNERSHIP_EXIT_CODE)
+        self.assertNotRegex(MODULE.read_text(encoding="utf-8"), r"FAIL: \.\*\\bgit-ownership-refused", "the wrapper no longer matches stderr text for the token")
+
+    def test_a_quoted_ownership_token_in_an_unrelated_extraction_error_exits_one_not_the_ownership_code(self) -> None:
+        # a9b9404e-A2, the adversary's input: a manifest path that quotes the token is rejected by the CLI as an ordinary failure.
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        from tools.repo_hygiene import extract_vendored_native_payload as cli  # noqa: PLC0415
+
+        manifest = json.loads((ROOT / MANIFEST_REL).read_text(encoding="utf-8"))
+        for record in manifest["payloads"]:
+            if record.get("id") == PAYLOAD_ID:
+                record["path"] = f"/{TOKEN_OWNERSHIP}: x.zip"
+        with tempfile.TemporaryDirectory(prefix="pec-spoof-") as name:
+            base = Path(name)
+            (base / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["--repo-root", str(base), "--manifest", str(base / "manifest.json"), "--payload-id", PAYLOAD_ID,
+                                 "--archive-reference", "x.zip", "--output-dir", str(base / "out"), "--record-only"])
+        self.assertEqual(code, 1, err.getvalue())
+        self.assertIn(TOKEN_OWNERSHIP, err.getvalue(), "the quoted token reaches stderr, which is exactly why stderr cannot be the key")
 
     def test_real_git_on_a_checkout_owned_by_another_account_is_refused_with_the_remedy(self) -> None:
         # git's own test hook makes it believe the checkout belongs to someone else; run_git strips every GIT_* variable, so the hook is put in
@@ -459,7 +559,7 @@ class OwnershipRefusalTests(unittest.TestCase):
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     code = cli.main(["--repo-root", str(ROOT), "--payload-id", PAYLOAD_ID, "--archive-reference", "ffmpegWin64.zip",
                                      "--output-dir", out_name, "--record-only", "--verify-installed"])
-            self.assertEqual(code, 1, err.getvalue())
+            self.assertEqual(code, git_env.OWNERSHIP_EXIT_CODE, err.getvalue())
             self.assertIn(TOKEN_OWNERSHIP, err.getvalue())
             self.assertIn(REMEDY, err.getvalue())
             self.assertNotIn("must be Git-tracked", err.getvalue(), "an ownership refusal is not an untracked-archive refusal")
@@ -572,24 +672,54 @@ class OldExtractorRefusalTests(unittest.TestCase):
                 self.assertEqual(seen(dict(base, **env)), ("", "True"))
         self.assertNotIn("Get-PinnedPayloadGitConfigEnvironment", MODULE.read_text(encoding="utf-8"), "the carry-over function is gone")
 
-    def _exit_one_with(self, stderr_line: str) -> dict:
-        self.extractor.write_text("import sys\n" f"sys.stderr.write({stderr_line!r} + '\\n')\n" "sys.exit(1)\n", encoding="utf-8")
+    def _exit_with(self, code: int, stderr_line: str) -> dict:
+        self.extractor.write_text("import sys\n" f"sys.stderr.write({stderr_line!r} + '\\n')\n" f"sys.exit({code})\n", encoding="utf-8")
         return self._install()
 
+    def _exit_one_with(self, stderr_line: str) -> dict:
+        return self._exit_with(1, stderr_line)
+
     def test_an_ownership_refusal_from_the_extractor_carries_the_typed_token_and_the_remedy(self) -> None:
-        # r2 STOP RULE: the extractor (tools.repo_hygiene.git_env.GitOwnershipRefusal, reached through its "cannot verify Git tracking" wrapper)
-        # prints the token and the remedy; the wrapper turns that line into the stable `refusal` token and keeps the remedy in `reason`.
+        # r3 (a9b9404e-A2): the extractor's DEDICATED exit code (git_env.OWNERSHIP_EXIT_CODE, returned only for GitOwnershipRefusal) earns the
+        # stable `refusal` token, whatever stderr says (a localized message, a different spelling); `reason` keeps the remedy line.
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
         line = (f'vendored native payload extraction: FAIL: platform/qt/FFmpeg/ffmpegWin64.zip cannot verify Git tracking: {TOKEN_OWNERSHIP}: git will not '
                 f'read C:/other/checkout because it is owned by another account ("dubious ownership"); nothing was admitted. Remedy: run '
                 f'`{REMEDY} "C:/other/checkout"` as the account that runs this tool, then retry.')
-        result = self._exit_one_with(line)
+        result = self._exit_with(git_env.OWNERSHIP_EXIT_CODE, line)
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["refusal"], TOKEN_OWNERSHIP)
-        self.assertEqual(result["exitCode"], 1)
+        self.assertEqual(result["exitCode"], git_env.OWNERSHIP_EXIT_CODE)
         self.assertIn(TOKEN_OWNERSHIP, result["reason"])
         self.assertIn(f'{REMEDY} "C:/other/checkout"', result["reason"])
         self.assertEqual(list(result["installed"] or []), [], "a refused admission installs nothing")
         self.assertEqual(list(self.out.iterdir()), [], "nothing is installed")
+
+    def test_the_adversarys_quoted_manifest_path_does_not_earn_the_ownership_token(self) -> None:
+        # a9b9404e-A2: take the REAL extractor's stderr for a manifest path that quotes the token (exit 1 there), and hand exactly that exit
+        # code and text to the wrapper. Text cannot earn the token; only the dedicated exit code can.
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        from tools.repo_hygiene import extract_vendored_native_payload as cli  # noqa: PLC0415
+
+        manifest = json.loads((ROOT / MANIFEST_REL).read_text(encoding="utf-8"))
+        for record in manifest["payloads"]:
+            if record.get("id") == PAYLOAD_ID:
+                record["path"] = f"/{TOKEN_OWNERSHIP}: x.zip"
+        (self.base / "spoof-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["--repo-root", str(self.base), "--manifest", str(self.base / "spoof-manifest.json"), "--payload-id", PAYLOAD_ID,
+                             "--archive-reference", "x.zip", "--output-dir", str(self.base / "o"), "--record-only"])
+        line = err.getvalue().strip().splitlines()[0]
+        self.assertTrue(line.startswith("vendored native payload extraction: FAIL: "), line)
+        self.assertIn(f"{TOKEN_OWNERSHIP}: ", line, "the quoted token is on the extractor's own FAIL line")
+        result = self._exit_with(code, line)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["refusal"], "", "a quoted token earns no refusal classification")
+        self.assertEqual(result["exitCode"], 1)
 
     def test_only_the_extractors_own_failure_line_earns_the_ownership_token(self) -> None:
         for label, line in {
