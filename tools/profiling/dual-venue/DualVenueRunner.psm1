@@ -1841,26 +1841,67 @@ function Get-DvLookLabelEvidence {
     (windowed); `expectedText` is what the app derived from the look in force; `surface` is fullscreen_gpu_window / fullscreen_cpu_viewport / windowed_status_bar / none.
     `lookLabelShown` is true only when the surface is not none and it shows the expected, non-empty text. Informational: it never blocks a leg (a build without the
     line reports lookLabelShown=false with source 'absent from the run log'). Pure.
+    LOOK-LABEL-PLAYBACK-INFO-1: also the playback-info lines drawn under the look line -- infoShownText / infoExpectedText / infoFields, from the fields the app
+    appends after wait_ms= (null on a build that does not print them) -- and a `playing` block from the LAST gui_smoke.look_label_playing line (what the corner
+    drew while playing; null when absent). Informational only: neither ever blocks a leg nor changes lookLabelShown.
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText)
     $m = $null
+    $p = $null
     if (-not [string]::IsNullOrEmpty($LogText)) {
         # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 class sweep): the record bodies, quote-masked (Get-DvLogRecordBodies), so a
         # label record spelled inside another record's quoted span (`note='gui_smoke.look_label shown="a" ... wait_ms=0'`) has no `shown=` and answers
         # nothing; the app's own label text holds no `=`, so its shown / expected values read as before. Before r24 this reader split the raw text.
-        foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) {
+        # INFO-2 r2 (adversary pass 1 A10): the masked bodies the records are matched on, and the same bodies unmasked, line for line. The mask replaces
+        # a character with a character, so a group's index and length in the masked body are its index and length in the unmasked one: the quoted text is
+        # read from the unmasked body, exactly as logged (a literal U+001A in it stays U+001A and is never turned into `=`).
+        $bodies = Get-DvLogRecordBodies -LogText $LogText
+        $unmaskedBodies = Get-DvLogRecordBodies -LogText $LogText -Unmasked
+        for ($lineAt = 0; $lineAt -lt $bodies.Count; $lineAt++) {
+            $line = $bodies[$lineAt]
+            $unmaskedLine = $unmaskedBodies[$lineAt]
             # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi), so a tr-TR upper-case look_label record is read as every other culture reads it
-            $labelMatch = [regex]::Match($line, 'gui_smoke\.look_label shown="(?<shown>[^"]*)" expected="(?<expected>[^"]*)" surface=(?<surface>\S+) show_in_fullscreen=(?<sif>[01]) wait_ms=(?<wait>\d+)', $script:DvCi)
+            # LOOK-LABEL-PLAYBACK-INFO-1: wait_ms= is read as a whole token (toCount reads a non-digit token as null) and the playback-info fields the app appends after it are optional
+            # INFO-2 r2 (adversary pass 1 A4): the record marker is anchored to the START of the record ($script:DvRecordStart: bracketed log prefixes only), after an
+            # optional `interaction_trace event=` (how the interaction trace spells a record). It was only "not preceded by a name character", so
+            # `... capture=gui_smoke.look_label_playing shown="Look: Fake" ...` inside ANOTHER record counted as the app's own label record. (Supersedes the r21 A5 / A6
+            # token-boundary guard: `other.gui_smoke.look_label_playing ...` and `xgui_smoke.look_label ...` do not start a record either.)
+            $labelStart = $script:DvRecordStart + '(?:interaction_trace event=)?'
+            $labelMatch = [regex]::Match($line, ($labelStart + 'gui_smoke\.look_label shown="(?<shown>[^"]*)" expected="(?<expected>[^"]*)" surface=(?<surface>\S+) show_in_fullscreen=(?<sif>[01]) wait_ms=(?<wait>\S+)(?: info_shown="(?<infoShown>[^"]*)" info_expected="(?<infoExpected>[^"]*)" info_fields=(?<infoFields>\S+))?'), $script:DvCi)
             if ($labelMatch.Success) {
+                # r21 (A7) / r2 (A10): a quoted value is read from the unmasked body (see above), so the receipt gets the text back as it was logged.
+                # Only the quoted text values: surface / sif / wait / infoFields are unquoted tokens.
                 $m = @{}
-                foreach ($g in 'shown', 'expected', 'surface', 'sif', 'wait') { $m[$g] = $labelMatch.Groups[$g].Value }
+                foreach ($g in 'shown', 'expected') { $m[$g] = $unmaskedLine.Substring($labelMatch.Groups[$g].Index, $labelMatch.Groups[$g].Length) }
+                foreach ($g in 'surface', 'sif', 'wait') { $m[$g] = $labelMatch.Groups[$g].Value }
+                # a build that does not print the info fields leaves these groups unmatched, so the keys stay absent and infoPresent reads false
+                foreach ($g in 'infoShown', 'infoExpected') { if ($labelMatch.Groups[$g].Success) { $m[$g] = $unmaskedLine.Substring($labelMatch.Groups[$g].Index, $labelMatch.Groups[$g].Length) } }
+                if ($labelMatch.Groups['infoFields'].Success) { $m['infoFields'] = $labelMatch.Groups['infoFields'].Value }
+            }
+            else {
+                # same culture-invariant, start-anchored read for the playing record (LOOK-LABEL-PLAYBACK-INFO-1, sibling of the r13 label read above)
+                $playMatch = [regex]::Match($line, ($labelStart + 'gui_smoke\.look_label_playing shown="(?<shown>[^"]*)" info_shown="(?<infoShown>[^"]*)" surface=(?<surface>\S+) samples=(?<samples>\S+)'), $script:DvCi)
+                if ($playMatch.Success) {
+                    $p = @{}
+                    foreach ($g in 'shown', 'infoShown') { $p[$g] = $unmaskedLine.Substring($playMatch.Groups[$g].Index, $playMatch.Groups[$g].Length) }
+                    foreach ($g in 'surface', 'samples') { $p[$g] = $playMatch.Groups[$g].Value }
+                }
             }
         }
     }
+    # r1 adversary A4: a counter past Int32 (or Int64) never throws here: it reads as Int64, or null when even that overflows.
+    # r1 adversary A3: the whole token, digits only (1.5, 1junk, -1, +3 read as null, never truncated to a leading number).
+    $toCount = { param([string]$Digits) $n = [long]0; if ($Digits -cmatch '\A[0-9]+\z' -and [long]::TryParse($Digits, [ref]$n)) { $n } else { $null } }
+    $playing = $null
+    if ($null -ne $p) {
+        $playing = [ordered]@{ shownText = [string]$p['shown']; infoShownText = [string]$p['infoShown']; surface = [string]$p['surface']; samples = (& $toCount ([string]$p['samples'])) }
+    }
     if ($null -eq $m) {
         return [ordered]@{ source = 'absent from the run log'; lookLabelShown = $false; shownText = $null; expectedText = $null; surface = $null
-                           showInFullscreen = $null; waitMs = $null; reason = 'the run log has no gui_smoke.look_label line' }
+                           showInFullscreen = $null; waitMs = $null; reason = 'the run log has no gui_smoke.look_label line'
+                           infoShownText = $null; infoExpectedText = $null; infoFields = $null; playing = $playing }
     }
+    $infoPresent = $m.ContainsKey('infoFields') -and $null -ne $m['infoFields']
     $shown = [string]$m['shown']
     $expected = [string]$m['expected']
     $surface = [string]$m['surface']
@@ -1875,8 +1916,12 @@ function Get-DvLookLabelEvidence {
         expectedText = $expected
         surface = $surface
         showInFullscreen = ([int]$m['sif'] -eq 1)
-        waitMs = [int]$m['wait']
+        waitMs = (& $toCount ([string]$m['wait']))
         reason = $reason
+        infoShownText = $(if ($infoPresent) { [string]$m['infoShown'] } else { $null })
+        infoExpectedText = $(if ($infoPresent) { [string]$m['infoExpected'] } else { $null })
+        infoFields = $(if ($infoPresent) { [string]$m['infoFields'] } else { $null })
+        playing = $playing
     }
 }
 
@@ -1959,7 +2004,7 @@ function Get-DvWorkerThreadsEvidence {
         $mayOmit = ($resultToken -is [string]) -and ($resultToken -cin $script:FailureTerminals)
         $omitted = [System.Collections.Generic.List[string]]::new()
         $problems = [System.Collections.Generic.List[string]]::new()
-        if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 16) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 16") }
+        if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
         elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
@@ -2635,7 +2680,7 @@ function Get-DvTeamPartitionEvidence {
     <#
     .SYNOPSIS
     CPU-S1-FS-SPIKE-TEAM-PARTITION-1: did a leg that asks for the asymmetric playback OpenMP team partition (generatorArgs.reconOmpThreads = r and
-    generatorArgs.prepOmpThreads = p, both or neither, integers 1..16; the job sets MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p)
+    generatorArgs.prepOmpThreads = p, both or neither, integers 1..20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the venue's logical CPU count; above the product's default playback cap of 16 the leg also names playbackMaxThreads); the job sets MLVAPP_PLAYBACK_RECON_OMP_THREADS=r and MLVAPP_PLAYBACK_PREP_OMP_THREADS=p)
     run partitioned at exactly r+p? Read ONLY from the app's own `playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n>
     prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>` record for the MEASURED session (integers the app derived, no env
     text), matched as a whole line, never from the start line, the spec or the launcher's env block. FAIL CLOSED: `blocks` is true when the leg asked and there
@@ -2648,7 +2693,7 @@ function Get-DvTeamPartitionEvidence {
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $ga = Get-DvProp $Spec 'generatorArgs'
     # adversary A3 on 84d66a4b: a PRESENT key, null included, names the partition (absent is the only "not asked for"), so a malformed spec is refused,
-    # never read as a control leg. adversary A4: the leg's shape check (Get-DvLegSpecShapeRefusal) refuses anything but a JSON int 1..16 before a lease
+    # never read as a control leg. adversary A4: the leg's shape check (Get-DvLegSpecShapeRefusal) refuses anything but a JSON int 1..20 before a lease
     # opens; this reader applies the same rule, so the two never disagree.
     $hasKey = {
         param($o, [string]$k)
@@ -2658,7 +2703,7 @@ function Get-DvTeamPartitionEvidence {
     }
     $rawRecon = Get-DvProp $ga 'reconOmpThreads'
     $rawPrep = Get-DvProp $ga 'prepOmpThreads'
-    $isTeam = { param($v) ($v -is [int] -or $v -is [long]) -and $v -ge 1 -and $v -le 16 }
+    $isTeam = { param($v) ($v -is [int] -or $v -is [long]) -and $v -ge 1 -and $v -le 20 }
     $named = (& $hasKey $ga 'reconOmpThreads') -or (& $hasKey $ga 'prepOmpThreads')
     $requested = $named
     $requestedText = $(if ((& $isTeam $rawRecon) -and (& $isTeam $rawPrep)) { "$rawRecon+$rawPrep" } else { $null })
@@ -2707,7 +2752,7 @@ function Get-DvTeamPartitionEvidence {
     $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one'
     if ($requested) {
         $verdict = 'NOT_HONOURED'
-        if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 16 (both or neither)" }
+        if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
         elseif ($mentions -eq 0) { $reason = 'ROUTE_NOT_ENGAGED: the run log has no playback_smoke.omp_teams record for the measured session, so the binary does not report its OpenMP teams' }
         elseif ($null -eq $rec) { $reason = $unreadable }
         elseif ($rec.override -ne 0) { $reason = 'ROUTE_NOT_ENGAGED: the measured session''s playback_smoke.omp_teams says override=1 (MLVAPP_FORCE_THREADS / MLVAPP_FORCE_SINGLETHREAD make the partition inert)' }
@@ -3306,12 +3351,15 @@ function Get-DvLogRecordBodies {
     records from (Get-DvSmokeSummaryFields, Get-DvSmokeSessionLineRead, the due-wake, look-assist, prep-route, recon-release, team-partition, worker-threads
     and look-label readers), so no `<key>=` inside a quoted span supplies a field on any path.
     #>
-    param([AllowNull()][AllowEmptyString()][string]$LogText)
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [switch]$Unmasked)
     if ([string]::IsNullOrEmpty($LogText)) { return , [string[]]@() }
     # r7 (r6 adversary A1): a bare CR ends a record too ($script:DvLogLineBreak)
     $lines = $LogText -split $script:DvLogLineBreak
     # r5: only a line that holds ` (` can carry a location; the rest are returned as they are without a call
     for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].IndexOf(' (', [StringComparison]::Ordinal) -ge 0) { $lines[$i] = Get-DvLogRecordBody -Line $lines[$i] } }
+    # INFO-2 r2 (adversary pass 1 A10): -Unmasked returns the same bodies, line for line and character for character, without the quote mask, so a reader that
+    # matches on the masked body can read a quoted value exactly as it was logged (a mask is a character for a character: indexes line up).
+    if ($Unmasked) { return , [string[]]$lines }
     # r24: only a body that holds a quote can hold a quoted span; the rest are returned as they are without a call
     for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].IndexOfAny($script:DvQuoteChars) -ge 0) { $lines[$i] = ConvertTo-DvQuoteMaskedBody -Body $lines[$i] } }
     , [string[]]$lines
@@ -3890,13 +3938,13 @@ function Get-DvLegSpecShapeRefusal {
             $toggleCriteriaGap = Get-DvWindowToggleCriteriaGap -Spec $Spec
             if ($null -ne $toggleCriteriaGap) { return "WINDOW_TOGGLES_CRITERIA_UNBOUND: the leg names midPlayWindowToggles but $toggleCriteriaGap" }
         }
-        # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 16 -- a JSON int, the
+        # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1; was 16) -- a JSON int, the
         # convention look.contactSheetFrames uses (a JSON number with a fraction, 12.0 included, parses to a double and is no whole number here), never null --
         # and the two keys come together. Refused here, before a lease opens, for the leg and every batch preflight alike; absent stays "not asked for".
         $teamProps = @($genArgsProp.Value.PSObject.Properties['reconOmpThreads'], $genArgsProp.Value.PSObject.Properties['prepOmpThreads'])
         foreach ($teamProp in $teamProps) {
-            if ($null -ne $teamProp -and -not (($teamProp.Value -is [int] -or $teamProp.Value -is [long]) -and $teamProp.Value -ge 1 -and $teamProp.Value -le 16)) {
-                return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 16 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
+            if ($null -ne $teamProp -and -not (($teamProp.Value -is [int] -or $teamProp.Value -is [long]) -and $teamProp.Value -ge 1 -and $teamProp.Value -le 20)) {
+                return "generatorArgs.$($teamProp.Name) must be a whole number from 1 to 20 (it is $(ConvertTo-Json -InputObject $teamProp.Value -Compress -Depth 3))"
             }
         }
         if (($null -eq $teamProps[0]) -ne ($null -eq $teamProps[1])) {
@@ -5363,24 +5411,26 @@ $script:ExportCdngStageWindowTable = @(
     # applyLLRawProcObjectWorker(..., NULL, 0) (:6664-6667; body :5261-6588, every timer reset at :5280-5292). The scaled path llrawproc_apply_with_dims_internal (:6851-7337) is
     # playback-only, so none of its lines is a window here; and the literal 0 is stop_before_dual_iso, so the block at :5714-5725 never runs on export. The test Guard
     # (CdngStageContainmentGateTests) re-derives every window below from the C sources by call-site reachability from dng.c's call. The seven timed children (dng.c:571-577):
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5515-5535', 'llrawproc.c:5732-5739') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:5637-5647', 'llrawproc.c:5744-5751') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5668-5688', 'llrawproc.c:5756-5767', 'llrawproc.c:6487-6498') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5035-5043, only from inside its windows, :5785 and :6521)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5693-5719', 'llrawproc.c:5772-5787', 'llrawproc.c:6508-6523', 'llrawproc.c:5035-5043') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:5792-5805') }
-    # (dual_iso: :5907-5933, :5938-6366, :6557-6566)
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:5907-5933', 'llrawproc.c:5938-6366', 'llrawproc.c:6557-6566') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:6605-6618') }
-    # The lock times. shared_lock: the first lock :5369-5515 (or :5369-5603 when the stripes block :5512-5544 does not run; both lie inside the two windows listed), the stripes publish lock
-    # :5529-5539 and the relock :5541-5603, the reset lock :4941-4949 (:4949), AND the refine and publish lock times added to it (:6358, :6520).
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 forced companion: every llrawproc.c window below moved with that card's outcome writes; r7 re-derived each one from the merge of fork/master
+    # with derive_export_timer_windows, the Guard's own derivation, never by hand-merging either side's numbers)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5518-5538', 'llrawproc.c:5735-5742') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:5640-5650', 'llrawproc.c:5747-5754') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5671-5691', 'llrawproc.c:5759-5770', 'llrawproc.c:6497-6508') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5037-5045, only from inside its windows, :5788 and :6531)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:5696-5722', 'llrawproc.c:5775-5790', 'llrawproc.c:6518-6533', 'llrawproc.c:5037-5045') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:5795-5808') }
+    # (dual_iso: :5916-5942, :5947-6375, :6567-6580)
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:5916-5942', 'llrawproc.c:5947-6375', 'llrawproc.c:6567-6580') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:6619-6632') }
+    # The lock times. shared_lock: the first lock :5492-5638 (both of its accruals, :5498 and :5638, lie inside the first window listed), the stripes publish lock :5652-5663 and the
+    # relock :5664-5726 (the second window), the reset lock :5037-5045 (:5045), AND the refine and publish lock times added to it (:6488, :6654).
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5489-5635', 'llrawproc.c:5649-5723', 'llrawproc.c:5035-5043',
-        'llrawproc.c:6410-6477', 'llrawproc.c:6635-6639'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6410-6477') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6635-6639') }
-    # pre_dualiso_fix: the worker resets it (:5289) and writes it only inside `if (stop_before_dual_iso)` (:5714-5716), which export's literal 0 never enters, so on export it accrues
-    # NOWHERE and has no window (r17 key3 B1: the row carried the scaled call :6626-7096, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5492-5638', 'llrawproc.c:5652-5726', 'llrawproc.c:5037-5045',
+        'llrawproc.c:6420-6487', 'llrawproc.c:6649-6653'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6420-6487') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6649-6653') }
+    # pre_dualiso_fix: the worker resets it (:5385) and writes it only inside `if (stop_before_dual_iso)` (:5811-5813), which export's literal 0 never enters, so on export it accrues
+    # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.
     [ordered]@{ name = 'llrawproc_pre_dualiso_fix'; parent = 'llrawproc'; windows = @() }
     # llrawproc_other is the total less the seven timed children (dng.c:579-604), so it retains pre_dualiso_fix and the lock times
