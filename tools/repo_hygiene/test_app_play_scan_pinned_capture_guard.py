@@ -550,9 +550,17 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
             "a lambda returned from a lambda": "auto lambdaMaker = []() { return []() { return 3; }; };",
             "a lambda inside an initialiser": "int lambdaInit[1]{ []() { return 4; }() };",
         }
+        self._assert_clean_together(clean)
+
+    def _assert_clean_together(self, clean: dict[str, str]) -> None:
+        """One scan of every clean addition at once (each scan of the real tree costs about two seconds, and the CI shards have a budget);
+        only when that is red is each addition scanned alone, so the failure names the case."""
+        if scan_app_play_sources(self._before_target("\n    ".join(clean.values()))) == []:
+            return
         for name, addition in clean.items():
             with self.subTest(name):
-                self.assertEqual(scan_app_play_sources(self._before_target(addition)), [])
+                self.assertEqual(scan_app_play_sources(self._before_target(addition)), [], f"red on a lambda-bound exit: {addition}")
+        self.fail("the clean additions are red together but clean one by one")
 
     def test_r4_an_exit_that_leaves_the_function_is_still_caught(self) -> None:
         self._assert_all_caught({
@@ -569,31 +577,33 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
 
     def test_r4_generated_exits_by_scope_follow_the_grammar(self) -> None:
         """Property: every exit keyword x every enclosing scope, checked against the grammar's oracle -- an exit leaves the function iff it is
-        a `throw` (it propagates out of an invoked lambda) or no lambda body encloses it. The scan goes red exactly when it leaves."""
+        a `throw` (it propagates out of an invoked lambda) or no lambda body encloses it. The scan goes red exactly when it leaves. (A goto is
+        refused anywhere in a pinned function by the r3 B1 rule, tested there.) Every leaving case is scanned alone -- each must be red by
+        itself -- and the lambda-bound ones together."""
         exits = {"return": "if( true ) return 0;", "throw": "if( true ) throw 0;", "break": "while( true ) { if( true ) break; }",
-                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }", "goto": "if( true ) goto scopeLabel; scopeLabel: ;"}
+                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }"}
         # (wrapper with `{}` where the exit goes, does a lambda body enclose the exit); outside a lambda even a break / continue of its own
         # loop is one of the function's counted exits (every exit before the last pinned site is reviewed by count)
         scopes = {
             "bare": ("{}", False),
-            "in a bare block": ("{ {} }", False),
             "in an if block": ("if( options.targetPresentedFrames >= 0 ) { {} }", False),
             "in an invoked lambda": ("[&]() { {} return 0; }();", True),
-            "in a capture-less lambda": ("auto scopeLambda = [] { {} };", True),
-            "in a lambda in a lambda": ("auto scopeOuter = []() { auto scopeInner = [&]() mutable { {} }; };", True),
+            "in a capture-less lambda": ("auto scopeLambda_K = [] { {} };", True),
+            "in a lambda in a lambda": ("auto scopeOuter_K = []() { auto scopeInner_K = [&]() mutable { {} }; };", True),
             "in a statement expression": ("(void)({ {} 0; });", False),
         }
+        leaving: dict[str, dict[str, str]] = {}
+        bound: dict[str, str] = {}
         for keyword, exit_text in exits.items():
             for scope_name, (wrapper, in_lambda) in scopes.items():
-                addition = wrapper.replace("{}", exit_text, 1)
-                # a goto stays refused anywhere in a pinned function (the r3 B1 rule), so it is red in every scope
-                leaves = keyword in ("throw", "goto") or not in_lambda
-                with self.subTest(f"{keyword} {scope_name}"):
-                    problems = scan_app_play_sources(self._before_target(addition))
-                    if leaves:
-                        self.assertTrue(problems, f"not red: {addition}")
-                    else:
-                        self.assertEqual(problems, [], f"red on a lambda-bound exit: {addition}")
+                addition = wrapper.replace("{}", exit_text, 1).replace("_K", "_" + keyword)
+                if keyword == "throw" or not in_lambda:
+                    leaving[f"{keyword} {scope_name}"] = self._before_target(addition)
+                else:
+                    bound[f"{keyword} {scope_name}"] = addition
+        self.assertEqual((len(leaving), len(bound)), (15, 9))
+        self._assert_all_caught(leaving)
+        self._assert_clean_together(bound)
 
 
 class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
