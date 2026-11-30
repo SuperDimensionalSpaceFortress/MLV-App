@@ -75,7 +75,10 @@ def _spawn_lines(source: str) -> list[int]:
     for node in ast.walk(tree):
         # a9b9404e-A3 / 8de77872-A2: the builtin importer hands out any module under a name the scan never saw, whatever its argument looks like
         # (`'sub' + 'process'`, a variable) and however it is reached (`loader = __import__`, `[__import__][0]`); the NAME is the offender.
-        if isinstance(node, ast.Name) and node.id == "__import__":
+        # 427911b3-A2: the same importer reached as an attribute of any object (`builtins.__import__`, `sys.modules['builtins'].__import__`) or
+        # from-imported under another name (`from builtins import __import__ as load`) is named by an Attribute / alias, not by a Name.
+        if (isinstance(node, ast.Name) and node.id == "__import__") or (isinstance(node, ast.Attribute) and node.attr == "__import__") or (
+                isinstance(node, ast.ImportFrom) and any(a.name == "__import__" for a in node.names)):
             lines.append(node.lineno)
         # 374c6f04-A2: a dynamic importer hands the module out under a name the import scan never saw, so importing the importer is the offender.
         if (isinstance(node, ast.Import) and any(a.name.split(".")[0] == "importlib" for a in node.names)) or (
@@ -202,6 +205,23 @@ def _own_repo(test: unittest.TestCase) -> Path:
     return Path(tmp.name)
 
 
+def _foreign_owner_environment(test: unittest.TestCase, cleaned: dict[str, str]) -> dict[str, str]:
+    """The git environment under which git believes a checkout belongs to another account AND nobody has listed it as safe.
+
+    r4 (CI ubuntu shard 3/7, windows shard 3/8): ``GIT_TEST_ASSUME_DIFFERENT_OWNER=1`` alone is not enough on a hosted runner.
+    ``actions/checkout`` (``set-safe-directory: true``, the default) writes ``safe.directory = <the workspace>`` into the runner's GLOBAL git
+    config, and git honours that entry before it checks the owner, so the plain probe reads the checkout and there is no foreign owner to
+    refuse. The code was right (a checkout its operator has marked safe is not a refusal); the fixture inherited the operator's config.
+    A foreign-owned checkout in the real failure is one nobody has marked safe, so the fixture says that explicitly: the global config is an
+    empty file and the system config is off (``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_NOSYSTEM``, git 2.32+), put in through the same seam as
+    the owner hook because ``run_git`` strips every ``GIT_*`` variable it inherits."""
+    tmp = tempfile.TemporaryDirectory(prefix="pec-gitcfg-")
+    test.addCleanup(tmp.cleanup)
+    empty = Path(tmp.name) / "empty-global-config"
+    empty.write_text("", encoding="utf-8")
+    return dict(cleaned, GIT_TEST_ASSUME_DIFFERENT_OWNER="1", GIT_CONFIG_GLOBAL=str(empty), GIT_CONFIG_NOSYSTEM="1")
+
+
 class ForeignGitStateTests(unittest.TestCase):
     """71de8ab6-A4: admission judges the -RepoRoot checkout, never a checkout an inherited GIT_* variable names."""
 
@@ -321,6 +341,10 @@ class SharedGitHelperTests(unittest.TestCase):
             # 8de77872-A2 (minor): the importer NAMED, not only called
             "__import__ bound to a name": "loader = __import__\nloader('subprocess').run(['git', '--version'], creationflags=0x08000000)\n",
             "__import__ through a container": "box = [__import__]\nbox[0]('subprocess').run(['git'])\n",
+            # 427911b3-A2 (minor): the importer reached as an ATTRIBUTE of the builtins module, or from-imported under another name
+            "builtins.__import__": "import builtins\nsp = builtins.__import__('subprocess')\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
+            "from builtins import __import__": "from builtins import __import__ as load\nsp = load('subprocess')\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
+            "__import__ as an attribute of any object": "import sys\nsp = sys.modules['builtins'].__import__('subprocess')\nsp.run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -417,22 +441,30 @@ class OwnershipRefusalTests(unittest.TestCase):
 
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        for stderr in ("", "fatal: Eigentuemer des Repositorys ist nicht der aktuelle Benutzer\n", *OWNERSHIP_STDERR):
-            for as_text in (False, True):
-                with self.subTest(stderr=stderr[:40], as_text=as_text):
-                    fake_run, calls = _scripted_git(128, plain_probe=128, safe_probe=0, stderr=stderr)
-                    with mock.patch.object(git_env.subprocess, "run", fake_run):
-                        with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
-                            git_env.run_git(Path("C:/some/checkout"), "ls-files", text=as_text)
-                    message = str(caught.exception)
-                    self.assertIsInstance(caught.exception, OSError, "callers that already catch OSError turn it into their own refusal")
-                    self.assertIn(TOKEN_OWNERSHIP, message)
-                    self.assertIn(REMEDY, message)
-                    self.assertIn("C:/some/checkout", message)
-                    probes = [c for c in calls if any(str(a).startswith("safe.directory=") for a in c)]
-                    self.assertEqual(len(probes), 1, "exactly one probe carries safe.directory")
-                    self.assertIn("safe.directory=C:/some/checkout", probes[0], "the pair names this exact checkout, never `*`")
-                    self.assertNotIn("safe.directory=*", [str(a) for c in calls for a in c])
+        # r4 (CI ubuntu shard 3/7): the checkout is a REAL directory and the expected value is its resolved path. The r3 fixture was the
+        # Windows-literal ``C:/some/checkout``; ``Path.resolve()`` on POSIX joins a path with no drive meaning to the cwd
+        # (``/home/runner/work/.../C:/some/checkout``), so the assertion held on Windows only. The code was right (the pair names the path
+        # the way git resolves it); the fixture named a path that is not "this exact checkout" on POSIX. Same assertion, a path that is.
+        with tempfile.TemporaryDirectory(prefix="pec-lift-") as checkout_name:
+            checkout = Path(checkout_name)
+            resolved = checkout.resolve().as_posix()
+            for stderr in ("", "fatal: Eigentuemer des Repositorys ist nicht der aktuelle Benutzer\n", *OWNERSHIP_STDERR):
+                for as_text in (False, True):
+                    with self.subTest(stderr=stderr[:40], as_text=as_text):
+                        fake_run, calls = _scripted_git(128, plain_probe=128, safe_probe=0, stderr=stderr)
+                        with mock.patch.object(git_env.subprocess, "run", fake_run):
+                            with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
+                                git_env.run_git(checkout, "ls-files", text=as_text)
+                        message = str(caught.exception)
+                        self.assertIsInstance(caught.exception, OSError, "callers that already catch OSError turn it into their own refusal")
+                        self.assertIn(TOKEN_OWNERSHIP, message)
+                        self.assertIn(REMEDY, message)
+                        self.assertIn(resolved, message)
+                        probes = [c for c in calls if any(str(a).startswith("safe.directory=") for a in c)]
+                        self.assertEqual(len(probes), 1, "exactly one probe carries safe.directory")
+                        self.assertIn(f"safe.directory={resolved}", probes[0], "the pair names this exact checkout, never `*`")
+                        self.assertTrue(Path(resolved).is_absolute(), "git reads a safe.directory value only when it is an absolute path")
+                        self.assertNotIn("safe.directory=*", [str(a) for c in calls for a in c])
 
     def test_a_git_failure_that_is_not_an_ownership_refusal_keeps_its_return_code(self) -> None:
         # r3 (a9b9404e-A1): text that QUOTES git's ownership line, however it got there, relabels nothing while the checkout is readable.
@@ -565,8 +597,8 @@ class OwnershipRefusalTests(unittest.TestCase):
 
         if shutil.which("git") is None:
             self.skipTest("git is not on PATH")
-        cleaned = git_env.clean_git_environment()
-        with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(cleaned, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")):
+        foreign = _foreign_owner_environment(self, git_env.clean_git_environment())
+        with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(foreign)):
             with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
                 git_env.run_git(ROOT, "rev-parse", "HEAD")
         message = str(caught.exception)
@@ -574,6 +606,30 @@ class OwnershipRefusalTests(unittest.TestCase):
         self.assertIn(f'{REMEDY} "{ROOT.as_posix()}"', message)
         self.assertEqual(git_env.run_git(_own_repo(self), "rev-parse", "--is-inside-work-tree", text=True).stdout.strip(), "true",
                          "a checkout its own account owns is fine")
+
+    def test_a_checkout_its_operator_marked_safe_is_not_refused_even_when_git_thinks_another_account_owns_it(self) -> None:
+        # r4 (CI ubuntu shard 3/7, windows shard 3/8): the condition the hosted runner is in. ``actions/checkout`` lists the workspace in the
+        # GLOBAL ``safe.directory``; git then reads the checkout whatever its owner, the plain probe succeeds, and run_git must NOT call that a
+        # refusal (the operator has already done what the remedy asks). This is the case the r3 real-git tests ran into by accident.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        repo = _own_repo(self)
+        listed = repo.resolve().as_posix()
+        with tempfile.TemporaryDirectory(prefix="pec-gitcfg-") as cfg_name:
+            config = Path(cfg_name) / "global-config-with-the-checkout-marked-safe"
+            config.write_text(f"[safe]\n\tdirectory = {listed}\n", encoding="utf-8")
+            marked = dict(git_env.clean_git_environment(), GIT_TEST_ASSUME_DIFFERENT_OWNER="1", GIT_CONFIG_GLOBAL=str(config),
+                          GIT_CONFIG_NOSYSTEM="1")
+            with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(marked)):
+                done = git_env.run_git(repo, "rev-parse", "--is-inside-work-tree", text=True)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, "true"), done.stderr)
+            # and the same checkout with the entry absent IS the refusal, so the two cases differ only in what the operator configured
+            unlisted = _foreign_owner_environment(self, git_env.clean_git_environment())
+            with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(unlisted)):
+                with self.assertRaises(git_env.GitOwnershipRefusal):
+                    git_env.run_git(repo, "rev-parse", "--is-inside-work-tree", text=True)
 
     def test_the_extractor_cli_refuses_with_the_typed_message_and_installs_nothing(self) -> None:
         import contextlib  # noqa: PLC0415
@@ -585,10 +641,10 @@ class OwnershipRefusalTests(unittest.TestCase):
 
         if shutil.which("git") is None:
             self.skipTest("git is not on PATH")
-        cleaned = git_env.clean_git_environment()
+        foreign = _foreign_owner_environment(self, git_env.clean_git_environment())
         with tempfile.TemporaryDirectory(prefix="pec-own-") as out_name:
             err = io.StringIO()
-            with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(cleaned, GIT_TEST_ASSUME_DIFFERENT_OWNER="1")):
+            with mock.patch.object(git_env, "clean_git_environment", lambda env=None: dict(foreign)):
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     code = cli.main(["--repo-root", str(ROOT), "--payload-id", PAYLOAD_ID, "--archive-reference", "ffmpegWin64.zip",
                                      "--output-dir", out_name, "--record-only", "--verify-installed"])
@@ -647,7 +703,12 @@ class OldExtractorRefusalTests(unittest.TestCase):
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["refusal"], TOKEN)
         self.assertIn(TOKEN, result["reason"])
-        self.assertIn(str(self.extractor), result["reason"], "the refusal names the extractor it refused")
+        # r4 (CI windows shard 4/8): the refusal names the extractor by FILE, not by one spelling of its path. The runner's TEMP is an 8.3 short
+        # path (``C:\Users\RUNNER~1``) and the wrapper reported the long one (``C:\Users\runneradmin``): the same file. The wrapper's text is
+        # untouched; the assertion now asks "is the named path this file" (``os.path.samefile``, which compares file identity).
+        named = re.search(r"the extractor (.+?\.py) rejected the arguments", result["reason"])
+        self.assertIsNotNone(named, "the refusal names the extractor it refused")
+        self.assertTrue(os.path.samefile(named.group(1), self.extractor), f"the named path is not the refused extractor: {named.group(1)}")
         self.assertIn("--transaction-id", result["reason"], "the refusal names the cause")
         self.assertEqual(result["exitCode"], 2, "the extractor's own exit code is still reported")
         self.assertEqual(list(result["installed"] or []), [], "an old extractor is never admitted")
