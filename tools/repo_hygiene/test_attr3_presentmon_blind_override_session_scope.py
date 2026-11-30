@@ -16,8 +16,10 @@ The job's own override branch is EXECUTED (the real text sliced out of the gener
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 from tools.repo_hygiene.test_dual_venue_evidence import GENERATOR, lf, requires_windows_pwsh, run_pwsh
@@ -36,6 +38,17 @@ RECEIPT_SWAP_GUARD = "if ($displayAsleepOverridden) { " + RECEIPT_SWAP_READ + " 
 SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += [regex]::Replace($line, ' \\(.*$', ''); break }"
 
 PREFIX = "[2026-11-30T00:10:00.000Z] [INFO] [0x1b0c] "
+
+# r2 (sol r1 key on PR #949 at 0fbca6fe, B1/B2): the literal inputs of that key. A reader takes its fields from the BODY of the record only (the record name starts the record, after
+# the log line's own [..] prefix fields), never from a [..] prefix and never from text quoted inside another field's value.
+SWAP_RECORD = ("playback_smoke.gpu_window_swaps session=2 telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps=120 new_frame_swap_fps=59.940 "
+               "new_frame_max_gap_ms=25.125 new_frame_p95_gap_ms=17.500")
+FOREGROUND_RECORD = ("playback_smoke.foreground session=2 telemetry_enabled=1 foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count=0 "
+                     "fullscreen_at_begin=1 fullscreen_at_gate=1 fullscreen_lost_count=0")
+GATE_WITH_QUOTED_FOREIGN_SWAPS = ('playback_smoke.gate session=2 frames_presented=240 note="playback_smoke.gpu_window_swaps session=3 telemetry_enabled=1 window_active=1 '
+                                  'swaps=999 new_frame_swaps=998 unused=1"')
+SWAP_RECORD_PREFIXED_FPS = ("[new_frame_swap_fps=144 ] playback_smoke.gpu_window_swaps session=2 telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps=120 "
+                            "new_frame_max_gap_ms=25 new_frame_p95_gap_ms=17.5")
 
 
 def ps(path: Path) -> str:
@@ -246,6 +259,65 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         self.assertIsNone(first["swaps"]["source"])
         self.assertEqual((second["swaps"]["source"], second["swaps"]["swapCount"]), ("gate_frames_presented", 321))
 
+    def test_a_foreign_swap_record_quoted_in_the_measured_gate_record_never_supplies_the_count(self) -> None:
+        # sol r1 B1: the swap and the gate text were joined into ONE reader whose swap match is unanchored, so the quoted session=3 record inside the gate's note became "the last swaps line"
+        measured_zero = SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0")
+        for lead in ("", PREFIX):
+            with self.subTest(lead=lead):
+                text = "\n".join([lead + GATE_WITH_QUOTED_FOREIGN_SWAPS, lead + measured_zero, lead + FOREGROUND_RECORD])
+                got = self.run_one(text)
+                self.assertIs(got["overridden"], False, "the measured swap record reports zero: a quoted foreign record in the gate never overrules it")
+                self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+                self.assertEqual(got["swaps"]["newFrameSwapCount"], 0)
+                self.assertIsNone(got["override"]["refusal"])
+
+    def test_a_gate_record_with_a_quoted_swap_record_and_no_measured_swap_record_is_a_refusal_not_a_count(self) -> None:
+        text = "\n".join([GATE_WITH_QUOTED_FOREIGN_SWAPS, FOREGROUND_RECORD])
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertIsNone(got["override"]["newFrameSwapCount"])
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+        self.assertEqual((got["swaps"]["source"], got["swaps"]["swapCount"], got["swaps"]["newFrameSwapCount"]), ("gate_frames_presented", 240, None))
+
+    def test_a_swap_record_whose_own_note_quotes_a_gate_record_is_not_a_gate_fallback(self) -> None:
+        # the record is present but unusable (window_active=0); the gate record quoted inside its note must not become the coarser fallback
+        text = "\n".join([SWAP_RECORD.replace("window_active=1", "window_active=0") + ' note="x playback_smoke.gate session=2 frames_presented=77 y"', FOREGROUND_RECORD])
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertIsNone(got["swaps"]["source"])
+        self.assertIsNone(got["swaps"]["swapCount"])
+
+    def test_a_key_value_in_a_bracket_prefix_never_supplies_a_swap_field(self) -> None:
+        # the body has no new_frame_swaps: the count is unknown (null), never the prefix's 9
+        prefixed = "[new_frame_swaps=9 telemetry_enabled=1 window_active=1 swaps=5] " + SWAP_RECORD.replace(" new_frame_swaps=120", "")
+        got = self.run_one("\n".join([prefixed, FOREGROUND_RECORD]))
+        self.assertIs(got["overridden"], False)
+        self.assertIsNone(got["override"]["newFrameSwapCount"])
+        self.assertEqual(got["swaps"]["swapCount"], 240)
+
+    def test_a_key_value_in_a_bracket_prefix_never_supplies_a_foreground_field(self) -> None:
+        # the body lacks both lost counts; the prefix's zeros must not fill them in
+        body = FOREGROUND_RECORD.replace(" foreground_lost_count=0", "").replace(" fullscreen_lost_count=0", "")
+        got = self.run_one("\n".join([SWAP_RECORD, "[foreground_lost_count=0 fullscreen_lost_count=0 ] " + body]))
+        self.assertIs(got["overridden"], False)
+        self.assertIs(got["foreground"]["verified"], False)
+        self.assertIn("missing/unparseable", got["foreground"]["reason"])
+
+    def test_a_quoted_value_in_the_foreground_record_never_overwrites_a_real_field(self) -> None:
+        text = "\n".join([SWAP_RECORD, FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=4") + ' note="x foreground_lost_count=0 y"'])
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertIs(got["foreground"]["verified"], False)
+        self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
+
+    def test_a_session_id_with_a_trailing_line_feed_is_not_a_known_id(self) -> None:
+        # opus r1 hardening: '$' in '^[0-9]+$' accepts "2<LF>"
+        got = self.run_one("\n".join([SWAP_RECORD, FOREGROUND_RECORD]), session="2\n")
+        self.assertIs(got["overridden"], False)
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+        self.assertIn("unknown", got["override"]["refusalReason"])
+        self.assertIs(got["override"]["measuredSessionSwapLinePresent"], False)
+
 
 @requires_windows_pwsh
 class OverriddenLegCarriesTheAppsOwnCadenceTests(unittest.TestCase):
@@ -298,6 +370,23 @@ class OverriddenLegCarriesTheAppsOwnCadenceTests(unittest.TestCase):
     def test_a_leg_whose_override_did_not_fire_carries_no_cadence(self) -> None:
         self.assertIsNone(self.run_one(log(marker_line(2), swaps_line(2, 0, fps="0.000"), foreground_line(2)))["cadence"])
         self.assertIsNone(self.run_one(log(marker_line(2), swaps_line(2, 120)), session="2")["cadence"], "unverified foreground: no override, no cadence")
+
+    def test_a_cadence_field_in_a_bracket_prefix_is_not_the_records_field(self) -> None:
+        # sol r1 B2: '[new_frame_swap_fps=144 ] <record>' supplied 144 fps from the log PREFIX when the record body lacks the field
+        got = self.run_one("\n".join([SWAP_RECORD_PREFIXED_FPS, FOREGROUND_RECORD]))
+        self.assertIs(got["overridden"], True)
+        cadence = got["cadence"]
+        self.assertIsNone(cadence["newFrameSwapFps"])
+        self.assertIn("new_frame_swap_fps", cadence["newFrameSwapFpsReason"])
+        self.assertIn("absent", cadence["newFrameSwapFpsReason"])
+        self.assertEqual((cadence["newFrameMaxGapMs"], cadence["newFrameP95GapMs"]), (25.0, 17.5))
+
+    def test_a_cadence_field_quoted_in_the_records_own_value_is_not_the_records_field(self) -> None:
+        line = SWAP_RECORD.replace(" new_frame_swap_fps=59.940", "") + ' note="x new_frame_swap_fps=144 new_frame_max_gap_ms=1 y"'
+        cadence = self.run_one("\n".join([line, FOREGROUND_RECORD]))["cadence"]
+        self.assertIsNone(cadence["newFrameSwapFps"])
+        self.assertIn("absent", cadence["newFrameSwapFpsReason"])
+        self.assertEqual(cadence["newFrameMaxGapMs"], 25.125)
 
     def test_another_sessions_cadence_is_never_published_for_the_measured_leg(self) -> None:
         text = log(marker_line(2), swaps_line(2, 120, fps="59.940"), foreground_line(2), swaps_line(3, 900, fps="144.000", max_gap="2.000", p95="1.000"))
@@ -378,6 +467,93 @@ class ModuleReadersTests(unittest.TestCase):
         self.assertEqual(swaps["newFrameSwapCount"], 120)
         self.assertEqual((swaps["appCadence"]["newFrameSwapFps"], swaps["appCadence"]["newFrameMaxGapMs"], swaps["appCadence"]["newFrameP95GapMs"]), (59.94, 25.0, 17.5))
         self.assertIs(self.call(text, "Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId '2'")["verified"], True)
+
+    def test_the_swap_and_gate_records_are_read_separately(self) -> None:
+        text = "\n".join([GATE_WITH_QUOTED_FOREIGN_SWAPS, SWAP_RECORD.replace("new_frame_swaps=120", "new_frame_swaps=0")])
+        got = self.call(text, "Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '2'")
+        self.assertEqual((got["source"], got["swapCount"], got["newFrameSwapCount"]), ("gpu_window_swaps", 240, 0))
+        gate_only = self.call(GATE_WITH_QUOTED_FOREIGN_SWAPS, "Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '2'")
+        self.assertEqual((gate_only["source"], gate_only["swapCount"], gate_only["newFrameSwapCount"], gate_only["sessionLinePresent"], gate_only["appCadence"]),
+                         ("gate_frames_presented", 240, None, False, None))
+
+    def test_a_session_id_with_a_trailing_line_feed_reads_nothing_in_either_reader(self) -> None:
+        text = "\n".join([SWAP_RECORD, FOREGROUND_RECORD])
+        swaps = self.call(text, 'Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId ("2" + [char]10)')
+        self.assertIsNone(swaps["newFrameSwapCount"])
+        self.assertIs(swaps["sessionLinePresent"], False)
+        foreground = self.call(text, 'Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId ("2" + [char]10)')
+        self.assertIs(foreground["verified"], False)
+        self.assertIn("unknown", foreground["reason"])
+
+    def test_generated_logs_agree_with_an_exact_oracle(self) -> None:
+        # differential test (FIX-ROUND-CLASS-SWEEP-1): generated measured-session records carrying every decoy shape the key named (a [..] prefix with key=value, a quoted foreign record in a
+        # note, a Qt location suffix, other sessions' records, a gate record quoting a swap record). The oracle is the generator's own structured truth, compared exactly (fractions.Fraction).
+        rng = random.Random(949)
+        cases, truths = [], []
+        for index in range(90):
+            measured = str(rng.choice([1, 2, 7, 13]))
+            other = str(int(measured) + 1)
+            new_frame = rng.randint(0, 500)
+            fields = {"new_frame_swap_fps": f"{rng.randint(0, 143)}.{rng.randint(0, 999):03d}", "new_frame_max_gap_ms": f"{rng.randint(0, 99)}.{rng.randint(0, 999):03d}",
+                      "new_frame_p95_gap_ms": f"{rng.randint(0, 99)}.{rng.randint(0, 999):03d}"}
+            omitted = {name for name in fields if rng.random() < 0.4}
+            lead = rng.choice(["", PREFIX, "[a=1 new_frame_swap_fps=144 ] ", "[new_frame_max_gap_ms=1] [new_frame_p95_gap_ms=2 ] [new_frame_swaps=999] "])
+            body = f"playback_smoke.gpu_window_swaps session={measured} telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps={new_frame}"
+            for name, value in fields.items():
+                if name not in omitted:
+                    body += f" {name}={value}"
+            if rng.random() < 0.5:
+                body += ' note="x new_frame_swap_fps=143.5 new_frame_swaps=777 playback_smoke.gate session=' + measured + ' frames_presented=5 y"'
+            suffix = rng.choice(["", " (C:/b/new_frame_swap_fps=999 new_frame_swaps=996 x/MainWindow.cpp:33923)"])
+            gate = (f"playback_smoke.gate session={measured} frames_presented=240 note=\"playback_smoke.gpu_window_swaps session={other} telemetry_enabled=1 "
+                    f"window_active=1 swaps=999 new_frame_swaps={rng.randint(600, 998)} new_frame_swap_fps=145.5\"")
+            decoys = [f"playback_smoke.gpu_window_swaps session={other} telemetry_enabled=1 window_active=1 swaps=9 new_frame_swaps=8 new_frame_swap_fps=7.0",
+                      PREFIX + "run_metadata command=\"playback_smoke.gpu_window_swaps session=" + measured + " swaps=1 new_frame_swaps=2\""]
+            lines = [lead + body + suffix, PREFIX + gate] + decoys
+            rng.shuffle(lines)
+            cases.append({"log": "\n".join(lines), "session": measured})
+            truths.append({"new_frame": new_frame, "fields": {k: (None if k in omitted else v) for k, v in fields.items()}})
+        for foreground_index in range(30):
+            measured = str(rng.choice([1, 2, 5]))
+            lost = rng.choice([0, 0, 3])
+            body = FOREGROUND_RECORD.replace("session=2", f"session={measured}").replace("foreground_lost_count=0", f"foreground_lost_count={lost}")
+            if rng.random() < 0.5:
+                body += ' note="x foreground_lost_count=0 fullscreen_lost_count=0 y"'
+            drop_counts = rng.random() < 0.3
+            if drop_counts:
+                body = body.replace(f" foreground_lost_count={lost}", "").replace(" fullscreen_lost_count=0", "")
+            lead = rng.choice(["", PREFIX, "[foreground_lost_count=0 fullscreen_lost_count=0 ] "])
+            cases.append({"log": lead + body, "session": measured, "foreground": True})
+            truths.append({"verified": (lost == 0) and not drop_counts})
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-diff-") as d:
+            tmp = Path(d)
+            (tmp / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+            (tmp / "run.ps1").write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                f"Import-Module '{ps(MODULE)}' -Force\n"
+                f"$cases = Get-Content -Raw -LiteralPath '{ps(tmp / 'cases.json')}' -Encoding utf8 | ConvertFrom-Json\n"
+                "$out = @(foreach ($c in $cases) {\n"
+                "    if ($c.foreground) { Get-AttrCudaMeasuredSessionForegroundVerification -LogText ([string]$c.log) -MeasuredSessionId ([string]$c.session) }\n"
+                "    else { Get-AttrCudaMeasuredSessionSwapTelemetry -LogText ([string]$c.log) -MeasuredSessionId ([string]$c.session) }\n"
+                "})\n"
+                f"[IO.File]::WriteAllText('{ps(tmp / 'r.json')}', (ConvertTo-Json -InputObject $out -Depth 8))\n", encoding="utf-8")
+            proc = run_pwsh(["-File", str(tmp / "run.ps1")])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            results = json.loads((tmp / "r.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(results), len(truths))
+        for index, (case, truth, got) in enumerate(zip(cases, truths, results)):
+            with self.subTest(index=index):
+                if case.get("foreground"):
+                    self.assertIs(got["verified"], truth["verified"], case["log"])
+                    continue
+                self.assertEqual((got["source"], got["swapCount"], got["newFrameSwapCount"], got["sessionLinePresent"]), ("gpu_window_swaps", 240, truth["new_frame"], True), case["log"])
+                for field, name in (("new_frame_swap_fps", "newFrameSwapFps"), ("new_frame_max_gap_ms", "newFrameMaxGapMs"), ("new_frame_p95_gap_ms", "newFrameP95GapMs")):
+                    expected = truth["fields"][field]
+                    if expected is None:
+                        self.assertIsNone(got["appCadence"][name], case["log"])
+                        self.assertIn("absent", got["appCadence"][name + "Reason"])
+                    else:
+                        self.assertEqual(Fraction(repr(got["appCadence"][name])), Fraction(expected), case["log"])
 
     def test_the_record_text_helper_keeps_only_whole_name_whole_id_records_that_start_the_line(self) -> None:
         text = log(swaps_line(2, 1), PREFIX + "playback_smoke.gpu_window_swaps_debug session=2 swaps=9", swaps_line(22, 2), PREFIX + 'note "playback_smoke.gpu_window_swaps session=2 swaps=9"',
