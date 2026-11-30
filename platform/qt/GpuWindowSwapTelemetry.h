@@ -42,6 +42,24 @@ struct GpuWindowSwapTelemetryCounters
     quint64 lastSupersededSerial = 0;
     quint64 lastSupersededBySerial = 0;
 
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: every serialed frame the window accepts gets
+    // exactly one typed fate (see GpuWindowPresentFate and GpuWindowSwapTelemetryPolicy::
+    // noteSubmitAccepted/notePaint/noteClear). Balance rule, checked by summarize():
+    //   fateAcceptedCount + fateCarriedInOpen
+    //     == paintedCount + supersededCount + refusedAtPaintCount + clearedBeforePaintCount
+    //        + pendingAtGate
+    // fateCarriedInOpen is 1 when the window's fate slot was already open at session begin
+    // (a frame accepted before the session whose fate lands inside it). A refused SUBMIT
+    // never enters the slot, so it is counted on its own and is not part of the balance.
+    quint64 fateAcceptedCount = 0;
+    quint64 fateCarriedInOpen = 0;
+    quint64 paintedCount = 0;
+    quint64 refusedAtSubmitCount = 0;
+    quint64 lastRefusedAtSubmitSerial = 0;
+    quint64 refusedAtPaintCount = 0;
+    quint64 lastRefusedAtPaintSerial = 0;
+    quint64 clearedBeforePaintCount = 0;
+
     // CUDA-PLAYBACK-PRESENT-CADENCE-2 round 1: a "new frame" swap is a real swap whose
     // presentedSerialValid is true and whose presentedSerial is strictly greater than the
     // previous COUNTED new-frame swap's presentedSerial -- i.e. it displays content the
@@ -74,6 +92,27 @@ struct GpuWindowSwapTelemetryCounters
     int wglSwapIntervalAtFirstTimedSwap = -2;
 };
 
+/*! \brief GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the window's one pending-frame fate slot.
+ *  WINDOW state, not session state: it is not reset with the counters, so a frame accepted
+ *  outside a session still closes (uncounted) before the next session can mistake it for a
+ *  supersession. Open means "an accepted, serialed frame has no fate yet". */
+struct GpuWindowPresentFateSlot
+{
+    bool open = false;
+    quint64 serial = 0;
+};
+
+/*! \brief The fate a frame's slot closed with. \c None means the call closed nothing (the
+ *  slot was not open). */
+enum class GpuWindowPresentFate
+{
+    None,
+    Painted,
+    SupersededBeforePaint,
+    RefusedAtPaint,
+    ClearedBeforePaint
+};
+
 /*! \brief Derived, report-ready swap-cadence numbers for one playback smoke session's
  *  gate line. \c headGapMs/\c tailGapMs are 0 whenever \c swapCount is 0 -- there is no
  *  first/last swap to gap against -- so a caller cannot mistake "no swaps happened" for
@@ -96,6 +135,21 @@ struct GpuWindowSwapTelemetrySummary
     quint64 supersededCount = 0;
     quint64 lastSupersededSerial = 0;
     quint64 lastSupersededBySerial = 0;
+
+    // See GpuWindowSwapTelemetryCounters::fateAcceptedCount. pendingAtGate/pendingAtGateSerial
+    // come from the slot handed to summarize() (0 when none is given); fateBalanced is the
+    // balance rule over all of them.
+    quint64 fateAcceptedCount = 0;
+    quint64 fateCarriedInOpen = 0;
+    quint64 paintedCount = 0;
+    quint64 refusedAtSubmitCount = 0;
+    quint64 lastRefusedAtSubmitSerial = 0;
+    quint64 refusedAtPaintCount = 0;
+    quint64 lastRefusedAtPaintSerial = 0;
+    quint64 clearedBeforePaintCount = 0;
+    quint64 pendingAtGate = 0;
+    quint64 pendingAtGateSerial = 0;
+    bool fateBalanced = true;
 
     // See GpuWindowSwapTelemetryCounters::newFrameSwapCount. newFrameSwapFps mirrors
     // swapFps's own zero-guard (fewer than 2 new-frame swaps, or a zero-width span,
@@ -142,7 +196,8 @@ class GpuWindowSwapTelemetryPolicy
 public:
     static GpuWindowSwapTelemetrySummary summarize( const GpuWindowSwapTelemetryCounters &counters,
                                                       double sessionBeginQpcMs = 0.0,
-                                                      double gateQpcMs = 0.0 )
+                                                      double gateQpcMs = 0.0,
+                                                      const GpuWindowPresentFateSlot *slotAtGate = nullptr )
     {
         GpuWindowSwapTelemetrySummary summary;
         summary.swapCount = counters.swapCount;
@@ -154,6 +209,24 @@ public:
         summary.supersededCount = counters.supersededCount;
         summary.lastSupersededSerial = counters.lastSupersededSerial;
         summary.lastSupersededBySerial = counters.lastSupersededBySerial;
+
+        summary.fateAcceptedCount = counters.fateAcceptedCount;
+        summary.fateCarriedInOpen = counters.fateCarriedInOpen;
+        summary.paintedCount = counters.paintedCount;
+        summary.refusedAtSubmitCount = counters.refusedAtSubmitCount;
+        summary.lastRefusedAtSubmitSerial = counters.lastRefusedAtSubmitSerial;
+        summary.refusedAtPaintCount = counters.refusedAtPaintCount;
+        summary.lastRefusedAtPaintSerial = counters.lastRefusedAtPaintSerial;
+        summary.clearedBeforePaintCount = counters.clearedBeforePaintCount;
+        if ( slotAtGate && slotAtGate->open )
+        {
+            summary.pendingAtGate = 1;
+            summary.pendingAtGateSerial = slotAtGate->serial;
+        }
+        summary.fateBalanced =
+            counters.fateAcceptedCount + counters.fateCarriedInOpen
+            == counters.paintedCount + counters.supersededCount + counters.refusedAtPaintCount
+               + counters.clearedBeforePaintCount + summary.pendingAtGate;
 
         // fps is over (swapCount - 1) intervals spanning [firstSwapQpcMs, lastSwapQpcMs];
         // a single swap (or two swaps whose QPC timestamps happen to collide at clock
@@ -270,6 +343,75 @@ public:
                                  quint64 previousCountedNewFramePresentedSerial )
     {
         return presentedSerialValid && presentedSerial > previousCountedNewFramePresentedSerial;
+    }
+
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the fate state machine. \c counters == nullptr
+    // means "no active session": the slot still changes state, nothing is counted.
+
+    /*! \brief A present call accepted a frame into the window's one pending slot. A frame
+     *  still open there is superseded before paint. Serial 0 (a route that supplies no
+     *  serial) never opens the slot. Returns the fate it closed. */
+    static GpuWindowPresentFate noteSubmitAccepted( GpuWindowPresentFateSlot &slot,
+                                                    GpuWindowSwapTelemetryCounters *counters,
+                                                    quint64 serial )
+    {
+        GpuWindowPresentFate closed = GpuWindowPresentFate::None;
+        if ( slot.open )
+        {
+            closed = GpuWindowPresentFate::SupersededBeforePaint;
+            if ( counters )
+            {
+                ++counters->supersededCount;
+                counters->lastSupersededSerial = slot.serial;
+                counters->lastSupersededBySerial = serial;
+            }
+        }
+        slot.open = serial != 0;
+        slot.serial = serial;
+        if ( counters && serial != 0 ) ++counters->fateAcceptedCount;
+        return closed;
+    }
+
+    /*! \brief A present call refused its frame before it reached the pending slot. The slot
+     *  (and whatever frame it holds) is untouched. */
+    static void noteSubmitRefused( GpuWindowSwapTelemetryCounters *counters, quint64 serial )
+    {
+        if ( !counters ) return;
+        ++counters->refusedAtSubmitCount;
+        counters->lastRefusedAtSubmitSerial = serial;
+    }
+
+    /*! \brief paintGL() ran: it drew the pending frame (\c drew) or refused to. Either way
+     *  the open frame's fate is decided by this first paint that sees it. */
+    static GpuWindowPresentFate notePaint( GpuWindowPresentFateSlot &slot,
+                                           GpuWindowSwapTelemetryCounters *counters,
+                                           bool drew )
+    {
+        if ( !slot.open ) return GpuWindowPresentFate::None;
+        if ( counters )
+        {
+            if ( drew )
+            {
+                ++counters->paintedCount;
+            }
+            else
+            {
+                ++counters->refusedAtPaintCount;
+                counters->lastRefusedAtPaintSerial = slot.serial;
+            }
+        }
+        slot = GpuWindowPresentFateSlot();
+        return drew ? GpuWindowPresentFate::Painted : GpuWindowPresentFate::RefusedAtPaint;
+    }
+
+    /*! \brief clearPresented() dropped the pending frame before any paint saw it. */
+    static GpuWindowPresentFate noteClear( GpuWindowPresentFateSlot &slot,
+                                           GpuWindowSwapTelemetryCounters *counters )
+    {
+        if ( !slot.open ) return GpuWindowPresentFate::None;
+        if ( counters ) ++counters->clearedBeforePaintCount;
+        slot = GpuWindowPresentFateSlot();
+        return GpuWindowPresentFate::ClearedBeforePaint;
     }
 };
 
