@@ -89,16 +89,31 @@ def baseline_problems(data: object) -> list[str]:
 
 
 def report_counts(report_text: str) -> tuple[int, int]:
-    """(reported, ran) from a pytest junit xml report; raises ValueError when it is not one."""
-    cases = _cases(report_text)
-    return len(cases), sum(1 for case in cases if case.find("skipped") is None)
+    """(reported, ran) from a pytest junit xml report; raises ValueError when it is not one.
+
+    ``ran`` is the smaller of two counts pytest writes independently: the <testcase> elements with
+    no <skipped> child, and the suites' ``tests`` minus ``skipped`` totals. pytest writes an element
+    for every test whose setup ran but adds to ``tests`` only from the call phase (one more per
+    subtest), so ``--setup-only`` / ``--setup-plan`` leave empty elements that look passed and a
+    total of 0 (adversary r1 A1), while subtests only raise the total above the elements."""
+    suites = _suites(report_text)
+    cases = [case for suite in suites for case in suite.iter("testcase")]
+    by_elements = sum(1 for case in cases if case.find("skipped") is None)
+    by_totals = 0
+    for suite in suites:
+        try:
+            by_totals += int(suite.attrib["tests"]) - int(suite.attrib["skipped"])
+        except (KeyError, ValueError):
+            raise ValueError("a <testsuite> has no integer 'tests' and 'skipped' totals") from None
+    return len(cases), max(0, min(by_elements, by_totals))
 
 
 def _failed(report_text: str) -> int:
-    return sum(1 for case in _cases(report_text) if case.find("failure") is not None or case.find("error") is not None)
+    cases = [case for suite in _suites(report_text) for case in suite.iter("testcase")]
+    return sum(1 for case in cases if case.find("failure") is not None or case.find("error") is not None)
 
 
-def _cases(report_text: str) -> list[ET.Element]:
+def _suites(report_text: str) -> list[ET.Element]:
     try:
         root = ET.fromstring(report_text)
     except ET.ParseError as exc:
@@ -111,7 +126,7 @@ def _cases(report_text: str) -> list[ET.Element]:
         raise ValueError(f"the report's root element is <{root.tag}>, not a junit <testsuites>/<testsuite>")
     if not suites:
         raise ValueError("the report holds no <testsuite>")
-    return [case for suite in suites for case in suite.iter("testcase")]
+    return suites
 
 
 def floor_problems(step: str, report_text: str | None, baseline: object) -> list[str]:

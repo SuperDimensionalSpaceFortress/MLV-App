@@ -45,8 +45,13 @@ def floor_module():
     return importlib.import_module("tools.repo_hygiene.ci_pytest_count_floor")
 
 
-def junit(cases: list[str]) -> str:
-    """A pytest-shaped junit report; each case is 'pass', 'skip', 'xfail', 'fail' or 'error'."""
+def junit(cases: list[str], tests: int | None = None) -> str:
+    """A pytest-shaped junit report; each case is 'pass', 'skip', 'xfail', 'fail' or 'error'.
+
+    ``tests`` overrides the suite's ``tests`` total, which pytest counts from the call phase (plus
+    one per subtest), so a run that never calls a test (`--setup-only`) totals only its skips."""
+    skipped = sum(1 for kind in cases if kind in ("skip", "xfail"))
+    tests = len(cases) if tests is None else tests
     body = []
     for i, kind in enumerate(cases):
         inner = {
@@ -59,7 +64,7 @@ def junit(cases: list[str]) -> str:
         body.append(f'<testcase classname="tests.test_a" name="test_{i}" time="0.01">{inner}</testcase>')
     return (
         '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests">'
-        f'<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="{len(cases)}" time="1">'
+        f'<testsuite name="pytest" errors="0" failures="0" skipped="{skipped}" tests="{tests}" time="1">'
         + "".join(body)
         + "</testsuite></testsuites>"
     )
@@ -110,6 +115,20 @@ class CountFloorCheckerTests(unittest.TestCase):
         # Normal test additions only raise the counts, so they never fail.
         self.assertEqual(self.check(junit(["pass"] * 50), baseline(3, 2)), [])
 
+    def test_testcases_the_suite_totals_never_called_do_not_count_as_ran(self) -> None:
+        # Adversary r1 A1: `--setup-only` writes one empty <testcase> per test but its suite total
+        # counts no call, so the elements alone read as 1332 passed tests.
+        problems = self.check(junit(["pass"] * 4, tests=0), baseline(3, 3))
+        self.assertTrue(any("ran 0" in p for p in problems), problems)
+        # Subtests raise the suite total above the elements; the elements still bound ran.
+        self.assertEqual(self.check(junit(["pass"] * 3, tests=9), baseline(3, 3)), [])
+
+    def test_a_suite_without_readable_totals_fails(self) -> None:
+        report = junit(["pass"] * 3).replace(' tests="3"', "")
+        self.assertTrue(self.check(report, baseline(0, 0)))
+        report = junit(["pass"] * 3).replace(' skipped="0"', ' skipped="x"')
+        self.assertTrue(self.check(report, baseline(0, 0)))
+
     def test_a_report_with_a_failed_or_errored_test_fails_even_above_the_floor(self) -> None:
         # A swallowed pytest exit code (`python -m pytest ...; exit 0`, a step-level
         # continue-on-error) leaves a report whose failures would otherwise count as ran.
@@ -159,7 +178,7 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         """
     )
 
-    def run_pytest(self, *extra: str, addopts: str = "", conftest: str | None = None) -> list[str]:
+    def run_pytest(self, *extra: str, addopts: str = "", conftest: str | None = None, suite: str | None = None) -> list[str]:
         """Run pytest the way a required step does: the report path comes from the step's own
         PYTEST_ADDOPTS (`--junitxml='${{ runner.temp }}/pytest-floor-<step>.xml'`, single-quoted so
         pytest's shlex split keeps a Windows temp path's backslashes); ``addopts`` is appended to it."""
@@ -169,7 +188,7 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
             work.mkdir()
             temp.mkdir()
             Path(work, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-            Path(work, "test_suite.py").write_text(self.SUITE, encoding="utf-8")
+            Path(work, "test_suite.py").write_text(self.SUITE if suite is None else suite, encoding="utf-8")
             if conftest is not None:
                 Path(work, "conftest.py").write_text(conftest, encoding="utf-8")
             report = temp / "pytest-floor-s.xml"
@@ -198,6 +217,33 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         problems = self.run_pytest("--junitxml=elsewhere.xml")
         self.assertTrue(problems)
         self.assertIn("missing", problems[0])
+
+    def test_setup_only_and_setup_plan_are_below_the_floor(self) -> None:
+        # Adversary r1 A1 (literal input): `--setup-only` appended to the pytest command.
+        for mode in ("--setup-only", "--setup-plan"):
+            with self.subTest(mode=mode):
+                problems = self.run_pytest(mode)
+                self.assertTrue(any("ran 0" in p for p in problems), problems)
+                self.assertTrue(self.run_pytest(addopts=mode))
+
+    def test_a_suite_with_subtests_meets_its_floor(self) -> None:
+        suite = self.SUITE + textwrap.dedent(
+            """
+            import unittest
+
+            def test_sub(subtests):
+                for i in range(3):
+                    with subtests.test(i=i):
+                        pass
+
+            class TestCaseSub(unittest.TestCase):
+                def test_e(self):
+                    for i in range(2):
+                        with self.subTest(i=i):
+                            pass
+            """
+        )
+        self.assertEqual(self.run_pytest(suite=suite), [])
 
     def test_a_failing_test_with_its_exit_code_swallowed_fails_the_floor(self) -> None:
         conftest = textwrap.dedent(
@@ -292,44 +338,117 @@ def job_steps(job: str) -> list[str]:
     return ["      - " + s for s in ("\n" + steps).split("\n      - ")[1:]]
 
 
+# The only step condition a required pytest step or its floor check may carry (adversary r1 A2:
+# copying the pytest step's condition let `&& github.event_name == 'workflow_dispatch'` skip both on
+# every required event). Shard 8 is the matrix leg that runs them; every other job runs them always.
+ALLOWED_STEP_IF = {"repo-hygiene-python-windows-shard": "matrix.shard == 8"}
+_ANY_IF_KEY = re.compile(r"(?m)^[ \t]+[\"']?if[\"']?[ \t]*:.*$")
+
+
+def wiring_problems(workflow_text: str) -> list[str]:
+    """Why tests.yml does not run every required pytest step under its floor check, or []."""
+    problems: list[str] = []
+    seen: dict[str, str] = {}
+    for job_id, job in workflow_jobs(workflow_text.replace("\r\n", "\n")).items():
+        if "\n    steps:\n" not in job:
+            continue
+        steps = job_steps(job)
+        allowed_if = ALLOWED_STEP_IF.get(job_id)
+        if_lines = [f"        if: {allowed_if}"] if allowed_if else []
+        consumed: set[int] = set()
+        for index, step in enumerate(steps):
+            if index in consumed:
+                continue
+            code = re.sub(r"(?m)^[ \t]*#.*\n?", "", step)
+            if not re.search(r"\bpytest\b", re.sub(r"pytest-floor-[a-z0-9-]+\.xml", "", code)):
+                continue
+            where = f"{job_id}: {step.splitlines()[0].strip()}"
+            # The report option lives in the step's own env (a step env overrides a job-level
+            # PYTEST_ADDOPTS), and it is that env's only key.
+            env = re.search(r"(?m)^        env:\n((?:          .*\n)+)", code + "\n")
+            report = env and re.fullmatch(
+                r"          PYTEST_ADDOPTS: --junitxml='\$\{\{ runner\.temp \}\}/pytest-floor-([a-z0-9-]+)\.xml'\n",
+                env.group(1),
+            )
+            if not report:
+                problems.append(f"{where}: no step env writing exactly one floor report")
+                continue
+            name = report.group(1)
+            if name in seen:
+                problems.append(f"{where}: floor report {name} is written twice")
+            seen[name] = job_id
+            if _ANY_IF_KEY.findall(code) != if_lines:
+                problems.append(f"{where}: step condition {_ANY_IF_KEY.findall(code)} is not {if_lines}")
+            if index + 1 >= len(steps):
+                problems.append(f"{where}: no floor check follows it")
+                continue
+            consumed.add(index + 1)
+            check = re.sub(r"(?m)^[ \t]*#.*\n?", "", steps[index + 1]).rstrip("\n") + "\n"
+            expected = (
+                "      - name: Check the test-count floor of " + name + "\n"
+                + "".join(line + "\n" for line in if_lines)
+                + "        shell: " + GUARDED_SHELL + "\n"
+                + "        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step " + name
+                + " --report $env:RUNNER_TEMP\\pytest-floor-" + name + ".xml\n"
+            )
+            if check != expected:
+                problems.append(f"{where}: the next step is not exactly its floor check:\n{check}")
+    if seen != EXPECTED_STEPS:
+        problems.append(f"floor reports {seen} are not the required pytest steps {EXPECTED_STEPS}")
+    return problems
+
+
 class WorkflowWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW.read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.jobs = workflow_jobs(self.workflow)
 
     def test_every_pytest_step_writes_a_report_and_is_followed_by_its_floor_check(self) -> None:
-        seen = {}
-        for job_id, job in self.jobs.items():
-            steps = job_steps(job)
-            for index, step in enumerate(steps):
-                code = re.sub(r"(?m)^\s*#.*$", "", step)
-                if not re.search(r"\bpython -m pytest\b", code):
-                    continue
-                # The report option lives in the step's own env (a step env overrides a job-level
-                # PYTEST_ADDOPTS), and it is that env's only key.
-                env = re.search(r"(?m)^        env:\n((?:          .*\n)+)", code + "\n")
-                with self.subTest(job=job_id, step=step.splitlines()[0]):
-                    self.assertIsNotNone(env, "a pytest step carries its own env")
-                    reports = re.fullmatch(
-                        r"          PYTEST_ADDOPTS: --junitxml='\$\{\{ runner\.temp \}\}/pytest-floor-([a-z0-9-]+)\.xml'\n",
-                        env.group(1),
-                    )
-                    self.assertIsNotNone(reports, env.group(1))
-                    name = reports.group(1)
-                    self.assertNotIn(name, seen)
-                    seen[name] = job_id
-                    self.assertLess(index + 1, len(steps), "the floor check follows the pytest step")
-                    check = re.sub(r"(?m)^[ \t]*#.*\n?", "", steps[index + 1])
-                    pytest_if = re.findall(r"(?m)^        if: (.*)$", step)
-                    expected = (
-                        "      - name: Check the test-count floor of " + name + "\n"
-                        + ("        if: " + pytest_if[0] + "\n" if pytest_if else "")
-                        + "        shell: " + GUARDED_SHELL + "\n"
-                        + "        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step " + name
-                        + " --report $env:RUNNER_TEMP\\pytest-floor-" + name + ".xml\n"
-                    )
-                    self.assertEqual(check.rstrip("\n") + "\n", expected)
-        self.assertEqual(seen, EXPECTED_STEPS)
+        self.assertEqual(wiring_problems(self.workflow), [])
+
+    def mutate(self, old: str, new: str, count: int = 1) -> str:
+        self.assertEqual(self.workflow.count(old), count, old)
+        return self.workflow.replace(old, new)
+
+    def test_an_event_condition_on_a_pytest_step_and_its_check_is_refused(self) -> None:
+        # Adversary r1 A2 (literal input): both shard8 pytest steps and their floor checks gated on
+        # workflow_dispatch, so they skip on pull_request and merge_group.
+        gated = "        if: matrix.shard == 8 && github.event_name == 'workflow_dispatch'\n"
+        text = self.workflow
+        for name in ("shard8-guardrails", "shard8-demote-factory-bridge"):
+            check = f"      - name: Check the test-count floor of {name}\n        if: matrix.shard == 8\n"
+            self.assertIn(check, text)
+            text = text.replace(check, check.replace("        if: matrix.shard == 8\n", gated))
+        for step in ("Run coordination and self-healing guardrails", "Run demote-factory-bridge refusal-path tests"):
+            head = f"      - name: {step}\n        if: matrix.shard == 8\n"
+            self.assertIn(head, text)
+            text = text.replace(head, head.replace("        if: matrix.shard == 8\n", gated))
+        self.assertTrue(wiring_problems(text))
+
+    def test_a_condition_added_to_an_unconditioned_job_is_refused(self) -> None:
+        gate = "        if: github.event_name == 'workflow_dispatch'\n"
+        for spelling in (gate, gate.replace("if:", "'if':"), gate.replace("if:", '"if":')):
+            with self.subTest(spelling=spelling):
+                text = self.mutate(
+                    "      - name: Run heavy slot and dirty-save tests\n",
+                    "      - name: Run heavy slot and dirty-save tests\n" + spelling,
+                )
+                text = text.replace(
+                    "      - name: Check the test-count floor of slot-heavy\n",
+                    "      - name: Check the test-count floor of slot-heavy\n" + spelling,
+                )
+                self.assertTrue(wiring_problems(text))
+
+    def test_a_removed_or_loosened_floor_check_is_refused(self) -> None:
+        check = (
+            "      - name: Check the test-count floor of lane-containment\n"
+            "        shell: " + GUARDED_SHELL + "\n"
+            "        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step lane-containment"
+            " --report $env:RUNNER_TEMP\\pytest-floor-lane-containment.xml\n"
+        )
+        self.assertTrue(wiring_problems(self.mutate(check, "")))
+        loosened = check.replace("        shell:", "        continue-on-error: true\n        shell:")
+        self.assertTrue(wiring_problems(self.mutate(check, loosened)))
+        self.assertTrue(wiring_problems(self.mutate("--step lane-containment", "--step lane-containment || true")))
 
 
 if __name__ == "__main__":

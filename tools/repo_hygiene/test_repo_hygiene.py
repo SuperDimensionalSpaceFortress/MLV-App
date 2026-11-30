@@ -1584,7 +1584,13 @@ class RepoHygieneTests(unittest.TestCase):
             "Verify generated Python dependency locks",
         ):
             block = windows_shard[windows_shard.index(f"- name: {step}") :].split("\n      - ")[0]
-            self.assertIn(f"if: matrix.shard == {windows_tail}", block)
+            # The whole condition, not a substring: `matrix.shard == 8 && github.event_name ==
+            # 'workflow_dispatch'` would skip the step on every required event (CI-HYGIENE-PYTEST-RUN-PIN-1
+            # adversary r1 A2 sibling).
+            self.assertEqual(
+                re.findall(r"(?m)^[ \t]+[\"']?if[\"']?[ \t]*:.*$", re.sub(r"(?m)^[ \t]*#.*$", "", block)),
+                [f"        if: matrix.shard == {windows_tail}"],
+            )
 
     def test_lane_containment_runs_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
