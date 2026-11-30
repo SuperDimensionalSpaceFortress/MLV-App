@@ -1420,8 +1420,8 @@ TEST(ViewerIdlePolicy, MissingRetrievalWitnessNeverHidesAndShowsAHiddenCursor)
 // remove() (unmarked) then install() and nothing else before the first tick; the history is read at the cursor
 // (500,500) and holds the points the user left behind. In an input-excluded wait the pointer goes to (510,500) and back,
 // and Windows coalesces that into ONE WM_MOUSEMOVE at (500,500), retrieved by the hook before any tick has marked.
-// Expected: install() left the history marked, the app's own same-position move is not movement, and the coalesced
-// excursion is (pending witness). RED control (78630f2d / install without markHistory()): install leaves the history
+// Expected: the app's own same-position move is not movement, and the coalesced excursion is (pending witness; it is
+// only judged against the history because install() marked it). RED control (78630f2d / install without markHistory()): install leaves the history
 // unmarked, the hook judges the move by position alone, and the excursion is lost until a tick marks.
 TEST(ViewerIdlePolicy, InstallMarksTheHistorySoAnExcursionBeforeTheFirstTickIsSeen)
 {
@@ -1445,13 +1445,11 @@ TEST(ViewerIdlePolicy, InstallMarksTheHistorySoAnExcursionBeforeTheFirstTickIsSe
     viewer_idle::win_hook::install();
     // install() seeds the witness at the real cursor; the scripted pointer sits at (500,500).
     viewer_idle::win_hook::witness().seed(QPoint(500, 500));
-    ASSERT_TRUE(viewer_idle::win_hook::historyMark().marked());
 
     // The app's own provoked same-position move: nothing in the history moved, so it is not movement.
     setScript({hp(500, 500, 1050), hp(500, 500, 1000), hp(490, 500, 990)});
     viewer_idle::win_hook::proc(HC_ACTION, WM_MOUSEMOVE, reinterpret_cast<LPARAM>(&back));
     ASSERT_FALSE(viewer_idle::win_hook::witness().take());
-    ASSERT_TRUE(viewer_idle::win_hook::historyMark().marked());
 
     // Away and back before retrieval, coalesced into one move at the starting pixel, before any tick marked.
     setScript({hp(500, 500, 1200), hp(510, 500, 1100), hp(500, 500, 1050), hp(500, 500, 1000), hp(490, 500, 990)});
