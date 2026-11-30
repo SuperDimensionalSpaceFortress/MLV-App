@@ -1066,6 +1066,31 @@ TEST(ReceiptGradeEngine, ALutWithoutAUsableTableIsRefused)
                                 QStringLiteral("lut-")));
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass f832fae2 A1 (ReceiptGradeApplier.cpp:387; siblings MainWindow.cpp:38427,
+ * this file's HandlerTranscription): the json's input is the fixture receipt with only lutEnabled turned on, its
+ * lutName empty. An enabled LUT stage with no file names a table nobody can load (the GUI unloads and draws without
+ * one), so it is the typed refusal lut-missing, never an enabled stage apply_lut skips; a name of spaces is the
+ * same. With the stage off, an empty name is no refusal. */
+TEST(ReceiptGradeEngine, AnEnabledLutWithoutAFileNameIsRefused)
+{
+    for( const QString &name : { QString(), QStringLiteral("   ") } )
+    {
+        MlvPipelineFixture f;
+        ASSERT_TRUE(openGraded(&f));
+        ASSERT_TRUE(!f.receipt().lutEnabled());
+        f.receipt().setLutEnabled(true);
+        f.receipt().setLutName(name);
+        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        ASSERT_TRUE(hasTokenPrefix(r, QStringLiteral("lut-missing:")));
+        ASSERT_TRUE(f.processing()->lut->dimension < 2);
+    }
+    MlvPipelineFixture off;
+    ASSERT_TRUE(openGraded(&off));
+    off.receipt().setLutName(QString());
+    ASSERT_TRUE(!hasTokenPrefix(ReceiptGradeApplier::applyGrade(&off.receipt(), off.video(), off.processing()),
+                                QStringLiteral("lut-")));
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a41b56cb advisory A2 (cube_lut.c:118, pre-existing; siblings :128
  * :205, ReceiptGradeApplier.cpp:374 :377): a size line AFTER table data used to allocate a new, uninitialized table
  * and keep counting, so the json's input loaded with garbage and no refusal (and leaked the first table). It is the
