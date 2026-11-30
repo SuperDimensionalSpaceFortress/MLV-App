@@ -73,6 +73,10 @@ def _spawn_lines(source: str) -> list[int]:
     lines = []
     attribute_bases = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     for node in ast.walk(tree):
+        # 374c6f04-A2: a dynamic importer hands the module out under a name the import scan never saw, so importing the importer is the offender.
+        if (isinstance(node, ast.Import) and any(a.name.split(".")[0] == "importlib" for a in node.names)) or (
+                isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "importlib"):
+            lines.append(node.lineno)
         # r2, adversary ae420fb4-A3 (the class, not the spelling): the module may only be used as `<module>.<attribute>`. Any other use of its
         # name (`sp = subprocess`, `a = b = subprocess`, `(sp := subprocess)`, `go(subprocess)`, `[subprocess][0]`) hands the module on under
         # a name this guard does not follow, so the bare use is the offender.

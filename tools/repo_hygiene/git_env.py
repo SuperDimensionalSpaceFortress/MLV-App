@@ -23,6 +23,7 @@ What it does NOT do: choose the repository (``-C`` still does), change stdout/st
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Mapping
@@ -39,6 +40,7 @@ def clean_git_environment(env: Mapping[str, str] | None = None) -> dict[str, str
 
 
 OWNERSHIP_TOKEN = "git-ownership-refused"
+_OWNERSHIP_LINE = re.compile(r"^fatal: detected dubious ownership in repository at '.+'\r?$", re.MULTILINE)
 
 
 class GitOwnershipRefusal(OSError):
@@ -55,8 +57,14 @@ def _stderr_text(done: subprocess.CompletedProcess) -> str:
 
 
 def _ownership_refusal(repo_root: Path, done: subprocess.CompletedProcess) -> GitOwnershipRefusal | None:
-    """The typed refusal when ``done`` is git's ownership failure (exit 128 and ``dubious ownership`` in stderr), else ``None``."""
-    if done.returncode != 128 or "dubious ownership" not in _stderr_text(done).lower():
+    """The typed refusal when ``done`` is git's ownership failure, else ``None``.
+
+    git's message is one whole line, ``fatal: detected dubious ownership in repository at '<path>'``. Only that line, with exit 128, is the
+    refusal (adversary 374c6f04-A1): the words alone are not, because a configuration error can quote them
+    (``fatal: bad boolean config value 'dubious ownership' for 'core.bare'``) and that failure keeps its own diagnostic and return code.
+    A localized git prints another sentence and so stays a plain failure, which is the safe direction (the caller still refuses).
+    """
+    if done.returncode != 128 or _OWNERSHIP_LINE.search(_stderr_text(done)) is None:
         return None
     path = repo_root.as_posix()
     return GitOwnershipRefusal(
