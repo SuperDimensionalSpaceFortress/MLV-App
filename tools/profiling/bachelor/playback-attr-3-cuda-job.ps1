@@ -544,22 +544,7 @@ $venueAgentRoot = $DefaultAgentRoot
 $venueScratchRoot = $DefaultScratchRoot
 $venueExpectedHost = 'BACHELOR'
 $agentRootWasBound = $PSBoundParameters.ContainsKey('AgentRoot')
-# Owner audition (2026-11-29, Layi: "Let future benchmarks use the alexa look so i can audition it over the coming days"):
-# a LOOK leg (-ForceLookAssist) that names no -LookFlavor runs the ARRI Alexa flavor. NOT a shipping default; the app's own
-# default (shipping-defaults.json m_lookAssistFlavor) is unchanged. To switch back, set this to 'classic'.
-$auditionLookFlavor = 'alexa'
-if ($ForceLookAssist -and -not $PSBoundParameters.ContainsKey('LookFlavor')) { $LookFlavor = $auditionLookFlavor }
-# LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2, r2 A1): ValidateSet binds any letter case (-LookFlavor ALEXA) and, comparing
-# linguistically, ignores format characters (ALEXA + U+200B / U+00AD / U+FEFF), while the app selects its one lowercase
-# spelling exactly and the job compares ordinally (-ceq). The bound flavor is replaced by the ValidateSet member it equals
-# ordinally, ignoring case only; anything else is refused. The env var, the summary's lookFlavor and lookFlavorHonored then
-# all carry the spelling the app reports.
-# r4: the names are a literal copy of the ValidateSet above (LookFlavorSpellingIsCanonicalTests holds the two equal, in order), not
-# read back through $MyInvocation: that is a session root to the spliced-body scan, which then cannot bind any splice in this file.
-$lookFlavorNames = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
-$lookFlavorCanonical = @($lookFlavorNames | Where-Object { [string]::Equals([string]$_, $LookFlavor, [StringComparison]::OrdinalIgnoreCase) })
-if ($lookFlavorCanonical.Count -ne 1) { throw "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$LookFlavor' is not one of $($lookFlavorNames -join ', ') (ordinal, ignoring case only)" }
-$LookFlavor = [string]$lookFlavorCanonical[0]
+# LOOK-ASSIST-FLAVOR-DISTINCT-1 r7: the audition default and the canonical LookFlavor check moved below the owner-id decision (see there).
 function Resolve-DualVenueRoots {
     if ($Venue -eq 'bachelor') { return }
     $entry = Get-DualVenueEntry -VenueName $Venue
@@ -803,6 +788,27 @@ if (-not $isFixtureRehearsal) {
         throw 'PLAYBACK_ATTR3_AGENTROOT_INVALID -AgentRoot contains characters outside the allowlist'
     }
 }
+
+# Owner audition (2026-11-29, Layi: "Let future benchmarks use the alexa look so i can audition it over the coming days"):
+# a LOOK leg (-ForceLookAssist) that names no -LookFlavor runs the ARRI Alexa flavor. NOT a shipping default; the app's own
+# default (shipping-defaults.json m_lookAssistFlavor) is unchanged. To switch back, set this to 'classic'.
+$auditionLookFlavor = 'alexa'
+if ($ForceLookAssist -and -not $PSBoundParameters.ContainsKey('LookFlavor')) { $LookFlavor = $auditionLookFlavor }
+# LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2, r2 A1): ValidateSet binds any letter case (-LookFlavor ALEXA) and, comparing
+# linguistically, ignores format characters (ALEXA + U+200B / U+00AD / U+FEFF), while the app selects its one lowercase
+# spelling exactly and the job compares ordinally (-ceq). The bound flavor is replaced by the ValidateSet member it equals
+# ordinally, ignoring case only; anything else is refused. The env var, the summary's lookFlavor and lookFlavorHonored then
+# all carry the spelling the app reports.
+# r4: the names are a literal copy of the ValidateSet above (LookFlavorSpellingIsCanonicalTests holds the two equal, in order), not
+# read back through $MyInvocation: that is a session root to the spliced-body scan, which then cannot bind any splice in this file.
+# r7 (hosted CI red on 74d6c336): this check runs HERE, after the owner/fixture flag refusals, RepoRoot resolution, the resolver
+# call and the owner arm's AgentRoot check, never ahead of them. FirstThrowCapableStatementAstTests holds the owner-footage
+# PLAYBACK_ATTR3_CLIPPATH_REFUSED block as the first statement that can throw (a consent guard), and OwnerDecisionOrderingAstTests
+# holds the rest of the owner-id decision order; a flavor refusal must not mask any of them. Nothing above this line reads $LookFlavor.
+$lookFlavorNames = @('classic', 'cinematic', 'film', 'vision50d', 'alexa')
+$lookFlavorCanonical = @($lookFlavorNames | Where-Object { [string]::Equals([string]$_, $LookFlavor, [StringComparison]::OrdinalIgnoreCase) })
+if ($lookFlavorCanonical.Count -ne 1) { throw "LOOK_FLAVOR_NOT_CANONICAL -LookFlavor '$LookFlavor' is not one of $($lookFlavorNames -join ', ') (ordinal, ignoring case only)" }
+$LookFlavor = [string]$lookFlavorCanonical[0]
 
 # --- only now: Import-Module and the embedded-function extraction, and everything else --------
 # The owner/fixture decision above never needed either: Resolve-AttrCudaOwnerClipParts is
