@@ -11864,6 +11864,42 @@ class LookFlavorSpellingIsCanonicalTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("PAIR_THIRD_FLAVOR_NOT_CANONICAL", proc.stdout + proc.stderr, f"U+{ord(ch):04X}")
 
+    # r4 (fast-suites FAIL on 1eee1cd6): the r2 canonicalizer read the ValidateSet back through $MyInvocation.MyCommand.Parameters.
+    # $MyInvocation is a session root for the spliced-body scan (attr3_publish_write_scan.ps1 $script:sessionRootVariables): one
+    # reference anywhere in a splice source makes every member name it cannot fold ($table.venues.$VenueName) a possible route to the
+    # session state, so the scan could no longer bind any Get-AttrCudaEmbeddedFunctionSource call in the job generator (12 unproven
+    # bindings, SplicedBodyScanOnRealSourcesTests 5 failed). The canonical names are therefore a literal list that this test holds
+    # equal, in order, to the parameter's ValidateSet; and neither canonicalizing script names a session root variable.
+    CANONICALIZERS = (
+        (GENERATOR, "LookFlavor", "lookFlavorNames"),
+        (DV / "New-VenueFlavorPair.ps1", "ThirdFlavor", "thirdFlavorNames"),
+    )
+
+    def test_each_canonical_flavor_list_is_a_literal_copy_of_its_validateset_and_names_no_session_root(self) -> None:
+        scanner = (ROOT / "tools" / "repo_hygiene" / "attr3_publish_write_scan.ps1").read_text(encoding="utf-8")
+        roots_decl = re.search(r"^\$script:sessionRootVariables = @\(([^)]*)\)", scanner, re.M)
+        self.assertIsNotNone(roots_decl, "the scan's session root list moved")
+        roots = {r.lower() for r in re.findall(r"'([^']+)'", roots_decl.group(1))}
+        self.assertIn("myinvocation", roots)
+        for path, param, names_var in self.CANONICALIZERS:
+            with self.subTest(script=path.name):
+                text = path.read_text(encoding="utf-8")
+                validate = re.search(r"\[ValidateSet\(([^)]*)\)\]\s*\[string\]\$" + param + r"\b", text)
+                self.assertIsNotNone(validate, f"{path.name}: the -{param} ValidateSet moved")
+                literal = re.search(r"^\$" + names_var + r" = @\(([^)]*)\)\s*$", text, re.M)
+                self.assertIsNotNone(literal, f"{path.name}: ${names_var} is not a literal list")
+                self.assertEqual(re.findall(r"'([^']+)'", literal.group(1)), re.findall(r"'([^']+)'", validate.group(1)),
+                                 f"{path.name}: ${names_var} differs from the -{param} ValidateSet")
+                # The variables the parser sees (comments and single-quoted text are not variables), as the scan reads them.
+                proc = run_pwsh(["-Command",
+                                 "$t = $null; $e = $null; "
+                                 f"$a = [System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$t, [ref]$e); "
+                                 "@($a.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) | "
+                                 "ForEach-Object { $_.VariablePath.UserPath -replace '^[A-Za-z]+:', '' } | Sort-Object -Unique) -join [char]10"])
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                named = sorted({v for v in proc.stdout.split() if v.lower() in roots})
+                self.assertEqual(named, [], f"{path.name} names a session root the spliced-body scan reads as reaching the session")
+
 
 @requires_windows_pwsh
 class VisualCaptureGeneratorTests(unittest.TestCase):
