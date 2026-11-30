@@ -1263,12 +1263,16 @@ file with `--job`.
   filters, sharpening, vignette, CA and the rest of the grade). Without
   it, the GUI's default receipt is used when one is enabled. A receipt
   stage the batch path cannot reproduce (stabilisation, a missing LUT
-  file) stops a rendered export with exit 5 instead of exporting a
-  different picture.
+  file, an external dark frame whose file is missing) stops a rendered
+  export with exit 5 instead of exporting a different picture.
 - **Job file** (`--job`): a JSON file with the clip list (each clip may
   carry its own receipt), the export format and codec, an optional cut
   range, a naming rule (`{clip}`, `{index}`, `{index:3}`, `{job}`) and
-  the destination. The in-app Batch panel writes these files.
+  the destination. The in-app Batch panel writes these files. A field
+  of the wrong type or out of range, or two clips that would export to
+  the same name (case is ignored), stops the job with exit 2 before
+  anything is exported; use `{index}` or a per-clip `outputName` to keep
+  same-named clips apart.
 - **Other options**: `--skip-errors` (skip bad frames and keep going),
   `--resume` (continue a partly exported CDNG clip), `--max-frames N`,
   `--log <file>`, `--verbose`.

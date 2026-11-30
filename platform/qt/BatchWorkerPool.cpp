@@ -65,11 +65,29 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     connect( process, &QProcess::readyReadStandardError, this, [this, jobId]() { drainStderr( jobId, false ); } );
     connect( process, &QProcess::finished, this,
              [this, jobId]( int exitCode, QProcess::ExitStatus status ) { finish( jobId, exitCode, status ); } );
+    /* fable key3 B3: on Windows QProcess emits FailedToStart from inside start(). Finishing the job there would
+     * report it Failed before the caller marks it Running, and the caller would then overwrite Failed with
+     * Running for a child that does not exist. A failure inside start() is returned to the caller instead; a
+     * later (asynchronous) FailedToStart still finishes the job through the signal. */
     connect( process, &QProcess::errorOccurred, this, [this, jobId]( QProcess::ProcessError e ) {
-        if( e == QProcess::FailedToStart ) finish( jobId, -1, QProcess::CrashExit );
+        if( e != QProcess::FailedToStart ) return;
+        if( m_startingJobId == jobId ) { m_startFailed = true; return; }
+        finish( jobId, -1, QProcess::CrashExit );
     } );
 
+    m_startingJobId = jobId;
+    m_startFailed = false;
     process->start();
+    m_startingJobId.clear();
+    if( m_startFailed )
+    {
+        m_startFailed = false;
+        if( error ) *error = QStringLiteral("could not start %1: %2").arg( m_program, process->errorString() );
+        m_children.remove( jobId );
+        process->disconnect( this );
+        process->deleteLater();
+        return false;
+    }
     return true;
 }
 

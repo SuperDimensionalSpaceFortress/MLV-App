@@ -19,18 +19,31 @@ QList<QVector<float>> ReceiptGradeApplier::parseCurveConfiguration(const QString
 {
     QList<QVector<float>> lines;
     QString config = configIn;
+    /* One value: up to the next ';' (consumed), or, when no ';' comes before the next '?' or the end, the rest up
+     * to that '?' (kept, it ends the line). Every call consumes at least one character or reaches the '?', so a
+     * curve without a trailing ';' ("0;0;1;1") parses instead of looping forever. */
+    auto takeValue = [&config]() {
+        const int sep = config.indexOf( QLatin1Char(';') );
+        const int mark = config.indexOf( QLatin1Char('?') );
+        if( sep < 0 || ( mark >= 0 && mark < sep ) )
+        {
+            const int end = mark < 0 ? config.size() : mark;
+            const QString value = config.left( end );
+            config.remove( 0, end );
+            return value;
+        }
+        const QString value = config.left( sep );
+        config.remove( 0, sep + 1 );
+        return value;
+    };
     for( int i = 0; i < maxLines; i++ )
     {
         if( config.size() <= 0 ) break;
         QVector<float> line;
         while( config.size() > 0 && !config.startsWith( QLatin1Char('?') ) )
         {
-            QString val = config.left( config.indexOf( QLatin1Char(';') ) );
-            config.remove( 0, config.indexOf( QLatin1Char(';') ) + 1 );
-            const float valueX = val.toFloat();
-            val = config.left( config.indexOf( QLatin1Char(';') ) );
-            config.remove( 0, config.indexOf( QLatin1Char(';') ) + 1 );
-            const float valueY = val.toFloat();
+            const float valueX = takeValue().toFloat();
+            const float valueY = takeValue().toFloat();
             line.append( valueX );
             line.append( valueY );
         }
@@ -282,6 +295,19 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
 
     /* ---- Stabilisation is an ffmpeg filter pass in the GUI export, not a processing stage ---- */
     if( receipt->vidStabEnabled() ) result.unsupported << QStringLiteral("vidstab");
+    /* fable key3 B5: an external dark frame (mode 1) whose file is missing or not a clip cannot be subtracted;
+     * ReceiptApplier would turn the stage off silently, so the rendered export refuses it like a missing LUT. */
+    if( receipt->darkFrameEnabled() == 1 )
+    {
+        const QString darkFrame = receipt->darkFrameFileName();
+        const QFileInfo darkInfo( darkFrame );
+        if( darkFrame.isEmpty() || !darkInfo.exists()
+         || darkInfo.suffix().compare( QLatin1String("mlv"), Qt::CaseInsensitive ) != 0 )
+        {
+            result.warnings << QStringLiteral("dark frame file not found: %1").arg( darkFrame );
+            result.unsupported << QStringLiteral("dark-frame-missing:%1").arg( darkFrame );
+        }
+    }
 
     resetMlvCache( mlvObject );
     resetMlvCachedFrame( mlvObject );

@@ -121,6 +121,66 @@ TEST(BatchJob, ExpandsNamingRules)
     }
 }
 
+/* fable key3 B2: a field of the wrong type or out of range refuses the job naming the field, as the typed flag
+ * would (exit 2), instead of defaulting and exporting with exit 0. */
+TEST(BatchJob, RefusesFieldsOfTheWrongTypeOrRange)
+{
+    const QByteArray head("{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\",");
+    const struct { const char *field; const char *named; } bad[] = {
+        { "\"maxFrames\":\"abc\"", "maxFrames" },
+        { "\"maxFrames\":-5", "maxFrames" },
+        { "\"maxFrames\":2.9", "maxFrames" },
+        { "\"cutIn\":\"10\"", "cutIn" },
+        { "\"cutOut\":1e20", "cutOut" },
+        { "\"skipErrors\":\"true\"", "skipErrors" },
+        { "\"resume\":\"true\"", "resume" },
+        { "\"format\":7", "format" },
+        { "\"naming\":3", "naming" },
+        { "\"rendered\":{\"codec\":\"prores\",\"container\":\"mov\",\"resizeWidth\":\"1920\"}", "rendered.resizeWidth" },
+        { "\"rendered\":{\"resizeHeight\":70000}", "rendered.resizeHeight" },
+        { "\"rendered\":\"prores\"", "rendered" },
+    };
+    for( const auto &b : bad )
+    {
+        BatchJob job;
+        QString error;
+        QByteArray doc = head + QByteArray(b.field) + "}";
+        ASSERT_TRUE(!batch_job::fromJson(doc, &job, &error));
+        ASSERT_TRUE(error.contains(QLatin1String(b.named)));
+    }
+
+    BatchJob ok;
+    QString error;
+    ASSERT_TRUE(batch_job::fromJson(head + QByteArray("\"maxFrames\":12,\"cutIn\":0,\"skipErrors\":true}"), &ok, &error));
+    ASSERT_EQ(12, (int)ok.maxFrames);
+    ASSERT_TRUE(ok.skipErrors);
+}
+
+/* fable key3 B1: two clips that would export to the same name are refused before any export, naming both. */
+TEST(BatchJob, RefusesClipsThatExportToTheSameName)
+{
+    const char *bad[] = {
+        "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/cardA/M01-1234\",\"C:/cardB/M01-1234\"],\"output\":\"D:/o\"}",
+        "{\"schema\":\"mlvapp.batch-job/1\",\"naming\":\"{job}\",\"name\":\"day\",\"clips\":[\"C:/c/A\",\"C:/c/B\"],\"output\":\"D:/o\"}",
+        "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"x\"},{\"path\":\"C:/c/B\",\"outputName\":\"x\"}],\"output\":\"D:/o\"}",
+        "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A001\",\"C:/d/a001\"],\"output\":\"D:/o\"}",
+    };
+    for( const char *doc : bad )
+    {
+        BatchJob job;
+        QString error;
+        ASSERT_TRUE(!batch_job::fromJson(QByteArray(doc), &job, &error));
+        ASSERT_TRUE(error.contains(QStringLiteral("clips 1")));
+        ASSERT_TRUE(error.contains(QStringLiteral("and 2")));
+    }
+    /* {index} keeps same-named clips apart. */
+    BatchJob job;
+    QString error;
+    ASSERT_TRUE(batch_job::fromJson(QByteArray(
+        "{\"schema\":\"mlvapp.batch-job/1\",\"naming\":\"{clip}_{index}\",\"clips\":[\"C:/cardA/M01-1234\",\"C:/cardB/M01-1234\"],\"output\":\"D:/o\"}"),
+        &job, &error));
+}
+
 TEST(BatchJob, ProducesTheTypedBatchFlags)
 {
     const QStringList args = batch_job::toBatchArguments(sampleJob());

@@ -4,13 +4,18 @@
  *  - add refuses an empty or duplicate id; move and remove keep the order right;
  *  - frame events drive per-job frames, fps and ETA;
  *  - the cumulative bar is weighted by frames (a long clip moves it more), counts Done jobs as complete
- *    and leaves Cancelled ones out. */
+ *    and leaves Cancelled ones out;
+ *  - a worker child that cannot start is never left counted as running (fable key3 B3). */
 
 #include "../common/minitest.h"
 
 #include "../../platform/qt/BatchJobStore.h"
+#include "../../platform/qt/BatchWorkerPool.h"
 
+#include <QCoreApplication>
 #include <QDir>
+#include <QEventLoop>
+#include <QThread>
 #include <QFile>
 #include <QJsonObject>
 #include <QTemporaryDir>
@@ -173,4 +178,47 @@ TEST(BatchJobStore, CumulativeBarIsWeightedByFrames)
 
     BatchJobStore empty(QStringLiteral("unused"));
     ASSERT_NEAR(0.0, BatchJobStore::cumulativeFraction(empty.jobs()), 1e-12);
+}
+
+/* fable key3 B3: a child that cannot start is never left counted as running. On Windows QProcess reports
+ * FailedToStart from inside start(): start() then returns false (the manager marks the job Failed) and no
+ * jobFinished fires, so nothing can overwrite Failed with Running. Where the failure arrives later instead,
+ * it finishes the job with -1 exactly once. */
+TEST(BatchWorkerPool, AChildThatCannotStartIsNeverLeftRunning)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString jobFile = dir.filePath(QStringLiteral("job.json"));
+    {
+        QFile f(jobFile);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("{}");
+    }
+    BatchWorkerPool pool;
+    pool.setProgram(dir.filePath(QStringLiteral("no-such-program.exe")));
+    int finished = 0;
+    int lastExit = 0;
+    QObject::connect(&pool, &BatchWorkerPool::jobFinished, [&](const QString &, int exitCode, bool) {
+        ++finished; lastExit = exitCode; });
+
+    QString error;
+    const bool started = pool.start(QStringLiteral("j1"), jobFile, &error);
+    if( !started )
+    {
+        ASSERT_TRUE(!error.isEmpty());
+        ASSERT_EQ(0, finished);
+    }
+    else
+    {
+        /* Bounded by iterations, not by a clock: the async failure is a queued event. */
+        for( int i = 0; i < 500 && pool.runningCount() > 0; ++i )
+        {
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+            QThread::msleep(10);
+        }
+        ASSERT_EQ(1, finished);
+        ASSERT_EQ(-1, lastExit);
+    }
+    ASSERT_EQ(0, pool.runningCount());
+    ASSERT_TRUE(!pool.isRunning(QStringLiteral("j1")));
 }

@@ -1,17 +1,61 @@
 #include "BatchJob.h"
 
 #include <QFile>
+#include <QHash>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
 
+#include <cmath>
+
 namespace batch_job {
 
-static uint32_t nonNegative( const QJsonValue &value )
+/* fable key3 B2: a job field is validated like the typed flag it stands for. A field of the wrong JSON type
+ * or out of range refuses the job (exit 2, naming the field) instead of falling back to a default. */
+static bool readString( const QJsonObject &o, const char *key, const QString &fallback, QString *out, QString *error,
+                        const char *prefix = "" )
 {
-    const double d = value.toDouble( 0.0 );
-    return d > 0.0 ? static_cast<uint32_t>( d ) : 0u;
+    const QJsonValue v = o.value( QLatin1String( key ) );
+    if( v.isUndefined() || v.isNull() ) { *out = fallback; return true; }
+    if( !v.isString() )
+    {
+        if( error ) *error = QStringLiteral("job field '%1%2' must be a string").arg( QLatin1String( prefix ), QLatin1String( key ) );
+        return false;
+    }
+    *out = v.toString();
+    return true;
+}
+
+static bool readBool( const QJsonObject &o, const char *key, bool *out, QString *error, const char *prefix = "" )
+{
+    const QJsonValue v = o.value( QLatin1String( key ) );
+    if( v.isUndefined() || v.isNull() ) { *out = false; return true; }
+    if( !v.isBool() )
+    {
+        if( error ) *error = QStringLiteral("job field '%1%2' must be true or false").arg( QLatin1String( prefix ), QLatin1String( key ) );
+        return false;
+    }
+    *out = v.toBool();
+    return true;
+}
+
+/* A whole number in [0, max]; absent or null reads as 0 (unset). Checked before any cast, so 1e20 never
+ * reaches an out-of-range double-to-integer conversion. */
+static bool readCount( const QJsonObject &o, const char *key, double max, uint32_t *out, QString *error,
+                       const char *prefix = "" )
+{
+    const QJsonValue v = o.value( QLatin1String( key ) );
+    if( v.isUndefined() || v.isNull() ) { *out = 0u; return true; }
+    const double d = v.isDouble() ? v.toDouble() : -1.0;
+    if( !v.isDouble() || !std::isfinite( d ) || d < 0.0 || d > max || std::floor( d ) != d )
+    {
+        if( error ) *error = QStringLiteral("job field '%1%2' must be a whole number from 0 to %3")
+                                 .arg( QLatin1String( prefix ), QLatin1String( key ) ).arg( static_cast<qulonglong>( max ) );
+        return false;
+    }
+    *out = static_cast<uint32_t>( d );
+    return true;
 }
 
 bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
@@ -33,26 +77,42 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
     }
 
     BatchJob j;
-    j.id = o.value( QStringLiteral("id") ).toString();
-    j.name = o.value( QStringLiteral("name") ).toString();
-    j.receiptPath = o.value( QStringLiteral("receipt") ).toString();
-    j.outputPath = o.value( QStringLiteral("output") ).toString();
-    j.exportFormat = o.value( QStringLiteral("format") ).toString( QStringLiteral("cdng") );
-    j.cdngCodec = o.value( QStringLiteral("cdngCodec") ).toString();
-    const QJsonObject r = o.value( QStringLiteral("rendered") ).toObject();
-    j.renderedCodec = r.value( QStringLiteral("codec") ).toString();
-    j.renderedContainer = r.value( QStringLiteral("container") ).toString();
-    j.renderedResizeWidth = r.value( QStringLiteral("resizeWidth") ).toInt( 0 );
-    j.renderedResizeHeight = r.value( QStringLiteral("resizeHeight") ).toInt( 0 );
-    j.renderedResizeHeightLocked = r.value( QStringLiteral("resizeHeightLocked") ).toBool( false );
-    j.renderedFfmpeg = r.value( QStringLiteral("ffmpeg") ).toString();
-    j.cutIn = nonNegative( o.value( QStringLiteral("cutIn") ) );
-    j.cutOut = nonNegative( o.value( QStringLiteral("cutOut") ) );
-    j.namingRule = o.value( QStringLiteral("naming") ).toString( QStringLiteral("{clip}") );
+    const QJsonValue renderedValue = o.value( QStringLiteral("rendered") );
+    if( !renderedValue.isUndefined() && !renderedValue.isNull() && !renderedValue.isObject() )
+    {
+        if( error ) *error = QStringLiteral("job field 'rendered' must be an object");
+        return false;
+    }
+    const QJsonObject r = renderedValue.toObject();
+    uint32_t resizeWidth = 0, resizeHeight = 0;
+    if( !readString( o, "id", QString(), &j.id, error )
+     || !readString( o, "name", QString(), &j.name, error )
+     || !readString( o, "receipt", QString(), &j.receiptPath, error )
+     || !readString( o, "output", QString(), &j.outputPath, error )
+     || !readString( o, "format", QStringLiteral("cdng"), &j.exportFormat, error )
+     || !readString( o, "cdngCodec", QString(), &j.cdngCodec, error )
+     || !readString( r, "codec", QString(), &j.renderedCodec, error, "rendered." )
+     || !readString( r, "container", QString(), &j.renderedContainer, error, "rendered." )
+     || !readCount( r, "resizeWidth", 65535.0, &resizeWidth, error, "rendered." )
+     || !readCount( r, "resizeHeight", 65535.0, &resizeHeight, error, "rendered." )
+     || !readBool( r, "resizeHeightLocked", &j.renderedResizeHeightLocked, error, "rendered." )
+     || !readString( r, "ffmpeg", QString(), &j.renderedFfmpeg, error, "rendered." )
+     || !readCount( o, "cutIn", 4294967295.0, &j.cutIn, error )
+     || !readCount( o, "cutOut", 4294967295.0, &j.cutOut, error )
+     || !readString( o, "naming", QStringLiteral("{clip}"), &j.namingRule, error )
+     || !readBool( o, "skipErrors", &j.skipErrors, error )
+     || !readBool( o, "resume", &j.resume, error )
+     || !readCount( o, "maxFrames", 4294967295.0, &j.maxFrames, error ) )
+        return false;
+    j.renderedResizeWidth = static_cast<int>( resizeWidth );
+    j.renderedResizeHeight = static_cast<int>( resizeHeight );
     if( j.namingRule.trimmed().isEmpty() ) j.namingRule = QStringLiteral("{clip}");
-    j.skipErrors = o.value( QStringLiteral("skipErrors") ).toBool( false );
-    j.resume = o.value( QStringLiteral("resume") ).toBool( false );
-    j.maxFrames = nonNegative( o.value( QStringLiteral("maxFrames") ) );
+    const QJsonValue clipsValue = o.value( QStringLiteral("clips") );
+    if( !clipsValue.isUndefined() && !clipsValue.isArray() )
+    {
+        if( error ) *error = QStringLiteral("job field 'clips' must be an array");
+        return false;
+    }
 
     const QJsonArray clips = o.value( QStringLiteral("clips") ).toArray();
     for( const QJsonValue &v : clips )
@@ -62,12 +122,18 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
         {
             c.path = v.toString();
         }
-        else
+        else if( v.isObject() )
         {
             const QJsonObject co = v.toObject();
-            c.path = co.value( QStringLiteral("path") ).toString();
-            c.receiptPath = co.value( QStringLiteral("receipt") ).toString();
-            c.outputName = co.value( QStringLiteral("outputName") ).toString();
+            if( !readString( co, "path", QString(), &c.path, error, "clips[]." )
+             || !readString( co, "receipt", QString(), &c.receiptPath, error, "clips[]." )
+             || !readString( co, "outputName", QString(), &c.outputName, error, "clips[]." ) )
+                return false;
+        }
+        else
+        {
+            if( error ) *error = QStringLiteral("job clip %1 must be a path string or an object").arg( j.clips.size() + 1 );
+            return false;
         }
         if( c.path.trimmed().isEmpty() )
         {
@@ -85,6 +151,30 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
     {
         if( error ) *error = QStringLiteral("job has no output directory");
         return false;
+    }
+    /* fable key3 B1: two clips whose names expand to the same output would write into one folder or file, the
+     * second replacing the first (or, with resume, being reported already complete). Refuse the job before any
+     * export, naming both clips. Compared case-insensitively: on Windows A001 and a001 are the same folder. */
+    QHash<QString, int> seen;
+    for( int i = 0; i < j.clips.size(); ++i )
+    {
+        QString nameError;
+        const QString name = outputNameFor( j, i, &nameError );
+        if( name.isEmpty() )
+        {
+            if( error ) *error = nameError;
+            return false;
+        }
+        const QString key = name.toCaseFolded();
+        const auto it = seen.constFind( key );
+        if( it != seen.constEnd() )
+        {
+            if( error ) *error = QStringLiteral("clips %1 (%2) and %3 (%4) both export to '%5'; give one an outputName or use {index} in naming")
+                                     .arg( it.value() + 1 ).arg( j.clips.at( it.value() ).path )
+                                     .arg( i + 1 ).arg( j.clips.at( i ).path ).arg( name );
+            return false;
+        }
+        seen.insert( key, i );
     }
     j.loaded = true;
     *job = j;
