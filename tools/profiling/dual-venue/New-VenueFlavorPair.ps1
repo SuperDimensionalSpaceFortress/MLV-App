@@ -57,6 +57,9 @@ param(
     [switch]$RecoverIncomplete
 )
 $trio = -not [string]::IsNullOrWhiteSpace($FilmReceipt)
+# LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2 sibling): ValidateSet binds any letter case (-ThirdFlavor FILM); every check
+# below compares ordinally and the composer and record carry the value, so it is the canonical lowercase spelling.
+$ThirdFlavor = $ThirdFlavor.ToLowerInvariant()
 if (-not $trio -and $ThirdFlavor -cne 'film') { throw "PAIR_THIRD_FLAVOR_NEEDS_TRIO -ThirdFlavor $ThirdFlavor names the third receipt's flavor; pass that receipt as -FilmReceipt" }
 if ($trio -and $RecoverIncomplete) { throw 'PAIR_RECOVER_NOT_FOR_TRIO -RecoverIncomplete applies to the two-side pair only: the composer quarantines only the pair''s outputs, so a dead trio attempt (exit 17) is left as it is; use a new -OutDir' }
 $ErrorActionPreference = 'Stop'

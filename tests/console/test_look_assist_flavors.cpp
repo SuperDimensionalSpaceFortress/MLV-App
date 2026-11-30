@@ -19,6 +19,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <random>
+#include <utility>
+#include <vector>
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -1233,6 +1236,176 @@ TEST(LookAssistFlavors, ANanPointIsNeverAGradesCurveSoTheOffRestoreKeepsTheUsers
     ASSERT_TRUE( lookAssistGradeDecision( LookAssistFlavor::Alexa,
                                           QStringLiteral("1e-05;nan;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;") )
                  == QLatin1String( "skipped_user_curve" ) );
+}
+
+// ---- The curve-sameness oracle (LOOK-ASSIST-FLAVOR-DISTINCT-1 r2, sol r1c A1 class sweep). Independent of the product's
+// parser and comparison: its own tokenizer (lines on '?', pairs on ';', numbers by toFloat, the widget's storage), and an
+// exact difference in long double. A float and a double are exact in long double; near the 1e-6 boundary (|a - b| < 1e-5)
+// the operands share their leading bits, so their difference fits a long double's 64-bit mantissa, and far from it
+// rounding cannot flip the verdict. kOracleInexact counts (and the test refuses) any near-boundary difference that was
+// not exact.
+namespace
+{
+
+struct OracleCurve
+{
+    bool ok = false;
+    std::vector<std::pair<float, float>> lines[4];
+};
+
+int kOracleInexact = 0;
+
+OracleCurve oracleParseCurve( const QString &curve )
+{
+    OracleCurve c;
+    const QStringList lines = curve.split( QLatin1Char('?') );
+    if( lines.size() != 4 ) return c;
+    for( int i = 0; i < 4; ++i )
+    {
+        const QStringList t = lines[i].split( QLatin1Char(';'), Qt::SkipEmptyParts );
+        if( t.size() % 2 != 0 ) return c;
+        for( int k = 0; k + 1 < t.size(); k += 2 ) c.lines[i].push_back( { t[k].toFloat(), t[k + 1].toFloat() } );
+    }
+    c.ok = true;
+    return c;
+}
+
+bool oracleWithin( long double a, long double b )
+{
+    if( !std::isfinite( a ) || !std::isfinite( b ) ) return false;
+    const long double d = a - b;
+    const long double m = d < 0 ? -d : d;
+    // Only a difference near the 1e-6 boundary can be flipped by rounding; there the operands are close and it is exact.
+    if( m < 1e-5L && b + d != a ) ++kOracleInexact;
+    return m <= static_cast<long double>( 1e-6 );
+}
+
+bool oracleSame( const OracleCurve &a, const OracleCurve &b )
+{
+    if( !a.ok || !b.ok ) return false;
+    for( int i = 0; i < 4; ++i )
+    {
+        if( a.lines[i].size() != b.lines[i].size() ) return false;
+        for( size_t p = 0; p < a.lines[i].size(); ++p )
+            if( !oracleWithin( a.lines[i][p].first, b.lines[i][p].first ) || !oracleWithin( a.lines[i][p].second, b.lines[i][p].second ) )
+                return false;
+    }
+    return true;
+}
+
+bool oracleIsDefault( const QString &curve )
+{
+    if( curve.trimmed().isEmpty() ) return true;
+    const OracleCurve c = oracleParseCurve( curve );
+    if( !c.ok ) return false;
+    for( const auto &line : c.lines )
+    {
+        if( line.size() != 2 ) return false;
+        if( !oracleWithin( line[0].first, 1e-5 ) || !oracleWithin( line[0].second, 1e-5 ) ) return false;
+        if( !oracleWithin( line[1].first, 1.0 ) || !oracleWithin( line[1].second, 1.0 ) ) return false;
+    }
+    return true;
+}
+
+bool oracleOwnedBy( const QString &curve, const std::vector<QString> &laid )
+{
+    const OracleCurve c = oracleParseCurve( curve );
+    for( const QString &l : laid )
+        if( oracleSame( c, oracleParseCurve( l ) ) ) return true;
+    return false;
+}
+
+QString formatCurve( const std::vector<std::vector<QString>> &tokens )
+{
+    QStringList lines;
+    for( const auto &line : tokens )
+    {
+        QString s;
+        for( const QString &t : line ) s += t + QLatin1Char(';');
+        lines << s;
+    }
+    return lines.join( QLatin1Char('?') );
+}
+
+// One variant of a base curve: one to three values replaced by a nan / inf / -inf token, or moved by k * 1e-7
+// (k in [-20, 20], so 1e-6 apart is k = +-10) or by 1e-6 itself, printed with 9 or 17 significant digits; now and then a
+// point is dropped.
+QString perturbCurve( const QString &base, std::mt19937 &rng )
+{
+    std::vector<std::vector<QString>> tokens;
+    for( const QString &line : base.split( QLatin1Char('?') ) )
+    {
+        std::vector<QString> parts;
+        for( const QString &t : line.split( QLatin1Char(';'), Qt::SkipEmptyParts ) ) parts.push_back( t );
+        tokens.push_back( parts );
+    }
+    std::uniform_int_distribution<int> edits( 1, 3 ), kind( 0, 9 ), step( -20, 20 ), digits( 0, 1 );
+    const int n = edits( rng );
+    for( int e = 0; e < n; ++e )
+    {
+        std::uniform_int_distribution<int> lineAt( 0, static_cast<int>( tokens.size() ) - 1 );
+        std::vector<QString> &line = tokens[lineAt( rng )];
+        if( line.empty() ) continue;
+        std::uniform_int_distribution<int> tokenAt( 0, static_cast<int>( line.size() ) - 1 );
+        const int at = tokenAt( rng );
+        const int k = kind( rng );
+        const double v = line[at].toFloat();
+        if( k == 0 ) line[at] = QStringLiteral("nan");
+        else if( k == 1 ) line[at] = QStringLiteral("inf");
+        else if( k == 2 ) line[at] = QStringLiteral("-inf");
+        else if( k == 3 && line.size() > 2 ) { const int p = ( at / 2 ) * 2; line.erase( line.begin() + p, line.begin() + p + 2 ); }
+        else if( k == 4 ) line[at] = QString::number( v + ( digits( rng ) ? 1e-6 : -1e-6 ), 'g', 17 );
+        else line[at] = QString::number( v + step( rng ) * 1e-7, 'g', digits( rng ) ? 17 : 9 );
+    }
+    return formatCurve( tokens );
+}
+
+} // namespace
+
+TEST(LookAssistFlavors, CurveOwnershipAndTheDefaultTestAgreeWithAnExactOracleOverGeneratedCurves)
+{
+    // Property (sol r1c A1 class): for generated variants of every curve a grade lays and of the identity curve -- with nan,
+    // inf and -inf points, points 1e-7 .. 2e-6 apart, both printed precisions and dropped points -- each grade's ownership,
+    // the union, the default-curve test, the grade decision and the off restore are exactly what the oracle says.
+    std::vector<QString> film, vision, alexa;
+    for( const auto &sc : kSceneNames )
+    {
+        film.push_back( lookAssistFilmGradationCurve( sc.scene ) );
+        film.push_back( lookAssistFilmGradationCurveV2( sc.scene ) );
+        film.push_back( lookAssistFilmGradationCurveV1( sc.scene ) );
+        vision.push_back( lookAssistVision50dGradationCurve( sc.scene ) );
+        alexa.push_back( lookAssistAlexaGradationCurve( sc.scene ) );
+    }
+    const QString identity = QStringLiteral("1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;");
+    std::vector<QString> bases = film;
+    bases.insert( bases.end(), vision.begin(), vision.end() );
+    bases.insert( bases.end(), alexa.begin(), alexa.end() );
+    bases.push_back( identity );
+    std::mt19937 rng( 20261130u );
+    kOracleInexact = 0;
+    int cases = 0, owned = 0, notOwned = 0, defaults = 0, nonFinite = 0;
+    for( const QString &base : bases )
+        for( int i = 0; i < 300; ++i )
+        {
+            const QString c = i == 0 ? base : perturbCurve( base, rng );
+            const bool f = oracleOwnedBy( c, film ), v = oracleOwnedBy( c, vision ), a = oracleOwnedBy( c, alexa );
+            ASSERT_EQ( f, lookAssistFilmOwnsGradationCurve( c ) );
+            ASSERT_EQ( v, lookAssistVision50dOwnsGradationCurve( c ) );
+            ASSERT_EQ( a, lookAssistAlexaOwnsGradationCurve( c ) );
+            ASSERT_EQ( f || v || a, lookAssistGradeOwnsGradationCurve( c ) );
+            ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( c, identity ) == ( ( f || v || a ) ? identity : c ) );
+            const bool d = oracleIsDefault( c );
+            ASSERT_EQ( d, lookAssistIsDefaultGradationCurve( c ) );
+            ASSERT_TRUE( lookAssistGradeDecision( LookAssistFlavor::Alexa, c ) == ( d ? lookAssistAlexaGradeId() : QStringLiteral("skipped_user_curve") ) );
+            ++cases;
+            ( f || v || a ) ? ++owned : ++notOwned;
+            if( d ) ++defaults;
+            if( c.contains( QLatin1String( "nan" ) ) || c.contains( QLatin1String( "inf" ) ) ) ++nonFinite;
+        }
+    ASSERT_EQ( 0, kOracleInexact );
+    // The generator reaches every side of the property: owned and not, default and not, and the non-finite tokens.
+    ASSERT_TRUE( cases == static_cast<int>( bases.size() ) * 300 );
+    ASSERT_TRUE( owned > static_cast<int>( bases.size() ) && notOwned > 1000 && defaults > 1 && nonFinite > 1000 );
 }
 
 TEST(LookAssistFlavors, TheVision50dReceiptElementIsWrittenAndReadBack)

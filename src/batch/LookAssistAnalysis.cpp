@@ -9,6 +9,7 @@
 
 #include <QtGlobal>
 #include <algorithm>
+#include <cmath>
 #include <math.h>
 
 namespace lookassist
@@ -1981,6 +1982,14 @@ int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistG
     return read;
 }
 
+// One curve value is another's within 1e-6, as parsed. Both must be finite: toFloat reads "nan" and "inf", and a NaN
+// difference compares false both ways, so a "> 1e-6 means different" test would call a nan point equal to anything
+// (LOOK-ASSIST-FLAVOR-DISTINCT-1 r2, sol r1c A1). Every curve comparison below goes through this one test.
+static bool lookAssistGradationValueWithin( double a, double b )
+{
+    return std::isfinite( a ) && std::isfinite( b ) && std::fabs( a - b ) <= 1e-6;
+}
+
 bool lookAssistIsDefaultGradationCurve( const QString &curve )
 {
     if( curve.trimmed().isEmpty() ) return true;
@@ -1989,8 +1998,8 @@ bool lookAssistIsDefaultGradationCurve( const QString &curve )
     for( const std::vector<LookAssistGradationPoint> &line : lines )
     {
         if( line.size() != 2 ) return false;
-        if( fabs( line[0].x - 1e-5 ) > 1e-6 || fabs( line[0].y - 1e-5 ) > 1e-6 ) return false;
-        if( fabs( line[1].x - 1.0 ) > 1e-6 || fabs( line[1].y - 1.0 ) > 1e-6 ) return false;
+        if( !lookAssistGradationValueWithin( line[0].x, 1e-5 ) || !lookAssistGradationValueWithin( line[0].y, 1e-5 ) ) return false;
+        if( !lookAssistGradationValueWithin( line[1].x, 1.0 ) || !lookAssistGradationValueWithin( line[1].y, 1.0 ) ) return false;
     }
     return true;
 }
@@ -2019,7 +2028,8 @@ bool lookAssistFilmOwnsGradationCurve( const QString &curve )
             {
                 same = current[i].size() == film[i].size();
                 for( size_t p = 0; p < film[i].size() && same; ++p )
-                    same = fabs( current[i][p].x - film[i][p].x ) <= 1e-6 && fabs( current[i][p].y - film[i][p].y ) <= 1e-6;
+                    same = lookAssistGradationValueWithin( current[i][p].x, film[i][p].x )
+                        && lookAssistGradationValueWithin( current[i][p].y, film[i][p].y );
             }
             if( same ) return true;
         }
@@ -2075,14 +2085,15 @@ QString lookAssistVision50dGradationCurve( const LookAssistVision50dGrade &g )
 
 namespace
 {
-// Point for point, within 1e-6 as parsed: the same comparison Film's ownership makes.
+// Point for point, within 1e-6 as parsed, every value finite: the same comparison Film's ownership makes.
 bool sameGradationCurve( const std::vector<LookAssistGradationPoint> a[4], const std::vector<LookAssistGradationPoint> b[4] )
 {
     for( int i = 0; i < 4; ++i )
     {
         if( a[i].size() != b[i].size() ) return false;
         for( size_t p = 0; p < b[i].size(); ++p )
-            if( fabs( a[i][p].x - b[i][p].x ) > 1e-6 || fabs( a[i][p].y - b[i][p].y ) > 1e-6 ) return false;
+            if( !lookAssistGradationValueWithin( a[i][p].x, b[i][p].x ) || !lookAssistGradationValueWithin( a[i][p].y, b[i][p].y ) )
+                return false;
     }
     return true;
 }

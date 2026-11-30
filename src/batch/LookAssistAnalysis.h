@@ -762,7 +762,8 @@ int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistG
 
 /* True for the default curve (ReceiptSettings' default, or the widget's rewrite of it): four lines, each exactly the
  * two identity points (1e-5,1e-5) (1,1) within 1e-6. An empty string counts as default. The Film grade is laid only
- * over a default curve; a user's curve is never overwritten. */
+ * over a default curve; a user's curve is never overwritten. Every curve comparison here and in the ownership tests below
+ * requires both values finite: a nan or inf point (toFloat reads both) is never within 1e-6 of anything. */
 bool lookAssistIsDefaultGradationCurve( const QString &curve );
 
 /* The Film grade decision for one apply, as reported in grade=...: "film-v3" (the curve is laid), "skipped_user_curve"

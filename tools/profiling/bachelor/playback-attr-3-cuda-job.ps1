@@ -549,6 +549,10 @@ $agentRootWasBound = $PSBoundParameters.ContainsKey('AgentRoot')
 # default (shipping-defaults.json m_lookAssistFlavor) is unchanged. To switch back, set this to 'classic'.
 $auditionLookFlavor = 'alexa'
 if ($ForceLookAssist -and -not $PSBoundParameters.ContainsKey('LookFlavor')) { $LookFlavor = $auditionLookFlavor }
+# LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2): ValidateSet binds any letter case (-LookFlavor ALEXA), while the app reports
+# its one lowercase spelling and the job compares ordinally (-ceq). The bound flavor is the canonical spelling from here on,
+# so the env var, the summary's lookFlavor and lookFlavorHonored all carry the spelling the app reports.
+$LookFlavor = $LookFlavor.ToLowerInvariant()
 function Resolve-DualVenueRoots {
     if ($Venue -eq 'bachelor') { return }
     $entry = Get-DualVenueEntry -VenueName $Venue
