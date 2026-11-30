@@ -21,7 +21,7 @@ Three limits. First, the fan-out cap in `agents/orchestration-tiering.md` still 
 
 ## 3. Merges and keys go to the hub, not to the owner
 
-A side session never relays merges, keys or the merge queue through the owner. An interactive side session sends them to the hub session with SendMessage. A lane without a message tool (a review key, a producer) hands off through its verdict, receipt or summary file, which the launcher and the hub collect; that is its route. A standalone interactive session that cannot reach the hub by SendMessage and has no launcher posts the same hand-off as a comment on the PR itself, which the hub reads on its tick. Include:
+A side session never relays merges, keys or the merge queue through the owner. An interactive side session sends them to the hub session with SendMessage. A lane without a message tool (a review key, a producer) hands off through its verdict, receipt or summary file, which the launcher and hub collect; that is its route. A standalone session with no SendMessage route and no launcher states the missing route once in its final answer, with what it tried, and keeps the branch and evidence on disk for the hub. Include:
 
 - the PR numbers, their heads and the merge order;
 - the evidence for each;
