@@ -230,6 +230,8 @@ CANCEL_ONLY_SKIP_REQUIRED_JOBS = {"windows-gui-pilot"}
 # and Qt variables. The aggregates set neither.
 ALLOWED_GUARD_JOB_SHELL = "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". '{0}'\""
 ALLOWED_GUARD_JOB_ENV = {"QT_VERSION", "QT_OUTPUT_DIR"}
+# A guard step's env and run bodies sit ten spaces in, under the step's own eight-space keys.
+GUARD_STEP_BODY_INDENT = " " * 10
 
 
 def required_context_skip_problems(
@@ -249,7 +251,7 @@ def required_context_skip_problems(
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(jobs_text)
         header, _, steps = jobs_text[match.start() : end].partition("\n    steps:\n")
-        header = re.sub(r"(?m)^\s*#.*$", "", header)
+        header = re.sub(r"(?m)^[ \t]*#.*$", "", header)
         name = re.search(r"(?m)^    name: (.+)$", header)
         if name and name.group(1).strip() in required_names:
             found[name.group(1).strip()] = (match.group(1), header, steps)
@@ -292,14 +294,25 @@ def required_context_skip_problems(
             problems.append(f"{required} ({job_id}): job defaults {shells} are not the repo's pinned shell")
         if not defaults_present and shells:
             problems.append(f"{required} ({job_id}): a shell is set outside a job `defaults:` block")
-        job_env = re.search(r"(?ms)^    [\"']?env[\"']?[ \t]*:[ \t]*\n((?:      [^\n]*\n?)*)", header + "\n")
+        # The job's own `env:` block, read line by line (the indented lines under its key), not with a
+        # regex whose indent and `[^\n]*` both match spaces.
+        header_lines = header.split("\n")
+        job_env_lines: list[str] | None = None
+        for at, header_line in enumerate(header_lines):
+            if re.fullmatch(r"    [\"']?env[\"']?[ \t]*:[ \t]*", header_line):
+                job_env_lines = []
+                for following in header_lines[at + 1 :]:
+                    if not following.startswith("      "):
+                        break
+                    job_env_lines.append(following)
+                break
         if re.search(r"(?m)^    [\"']?env[\"']?[ \t]*:[ \t]*\S", header):
             problems.append(f"{required} ({job_id}): job env is not a plain block")
-        if job_env:
-            env_keys = set(re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*)[ \t]*:", job_env.group(1)))
+        if job_env_lines is not None:
+            env_keys = set(re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*)[ \t]*:", "\n".join(job_env_lines)))
             if env_keys - ALLOWED_GUARD_JOB_ENV:
                 problems.append(f"{required} ({job_id}): job env sets {sorted(env_keys - ALLOWED_GUARD_JOB_ENV)}")
-        parts = [p for p in re.split(r"(?m)^      - ", re.sub(r"(?m)^\s*#.*$", "", steps)) if p.strip()]
+        parts = [p for p in re.split(r"(?m)^      - ", re.sub(r"(?m)^[ \t]*#.*$", "", steps)) if p.strip()]
         guarded: set[str] = set()
         for part in parts:
             if "needs." in part and ".result" in part:
@@ -328,15 +341,28 @@ def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
     keys = re.findall(r"(?m)^        [\"']?([A-Za-z-]+)[\"']?[ \t]*:", body)
     if sorted(keys) != ["env", "name", "run"]:
         return None, f"holds keys {sorted(keys)}, not exactly name, env and run"
-    shape = re.search(r"(?s)^        name:[^\n]*\n        env:\n((?:          [^\n]*\n)+)        run: \|\n((?:          [^\n]*\n?)+)$", body)
-    if not shape:
+    # The name / env / run shape is read line by line, never with one regex over the indented bodies: an
+    # indent and a `[^\n]*` that both match spaces split a long whitespace line exponentially many ways
+    # when the match fails (CodeQL, CI-TESTS-WALL-TIME-1 r5).
+    lines = body.split("\n")[:-1]
+    env_end = 2
+    while env_end < len(lines) and lines[env_end].startswith(GUARD_STEP_BODY_INDENT):
+        env_end += 1
+    if not (
+        len(lines) > env_end + 1
+        and env_end > 2
+        and lines[0].startswith("        name:")
+        and lines[1] == "        env:"
+        and lines[env_end] == "        run: |"
+        and all(line.startswith(GUARD_STEP_BODY_INDENT) for line in lines[env_end + 1 :])
+    ):
         return None, "is not the name / env / run shape"
-    env_lines = [line.strip() for line in shape.group(1).split("\n") if line.strip()]
+    env_lines = [line.strip() for line in lines[2:env_end] if line.strip()]
     binding = re.fullmatch(r"([A-Z_]+): \$\{\{ needs\.([a-z0-9-]+)\.result \}\}", env_lines[0]) if len(env_lines) == 1 else None
     if not binding:
         return None, "does not bind exactly one variable to needs.<job>.result"
     var, need = binding.groups()
-    run_lines = [line.strip() for line in shape.group(2).split("\n") if line.strip()]
+    run_lines = [line.strip() for line in lines[env_end + 1 :] if line.strip()]
     if not run_lines:
         return None, "has an empty run body"
     assertion = re.fullmatch(rf'test "\${var}" = "success"|if \(\$env:{var} -ne \'success\'\) {{ throw "[^"`;|&<>()]*" }}', run_lines[-1])
@@ -1654,7 +1680,7 @@ class RepoHygieneTests(unittest.TestCase):
         gated = []
         for job_id in re.findall(r"(?m)^  ([a-z0-9-]+):$", jobs_text):
             header = self._workflow_job(workflow, job_id).split("\n    steps:", 1)[0]
-            header = re.sub(r"(?m)^\s*#.*$", "", header)
+            header = re.sub(r"(?m)^[ \t]*#.*$", "", header)
             if re.search(r"(?m)^    needs:.*\bwindows-dispatch-order\b", header):
                 gated.append(job_id)
                 with self.subTest(job=job_id):
@@ -1665,11 +1691,11 @@ class RepoHygieneTests(unittest.TestCase):
                         # inputs both end red, never condition-skipped).
                         self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_ALWAYS_IF])
                         steps = self._workflow_job(workflow, job_id).split("\n    steps:\n", 1)[1]
-                        first_step = re.sub(r"(?m)^\s*#.*$", "", ("\n" + steps).split("\n      - ")[1])
+                        first_step = re.sub(r"(?m)^[ \t]*#.*$", "", ("\n" + steps).split("\n      - ")[1])
                         self.assertIn("DISPATCH_RESULT: ${{ needs.windows-dispatch-order.result }}", first_step)
                         self.assertIn("if ($env:DISPATCH_RESULT -ne 'success') { throw", first_step)
                         # The guard must run unconditionally and its failure must stand (adversary r4 A2).
-                        self.assertNotRegex(first_step, r"(?m)^\s+[\"']?(?:if|continue-on-error)[\"']?[ \t]*:")
+                        self.assertNotRegex(first_step, r"(?m)^[ \t]+[\"']?(?:if|continue-on-error)[\"']?[ \t]*:")
                     else:
                         self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_IF])
         self.assertEqual(sorted(gated), sorted(DISPATCH_ORDER_JOBS + DISPATCH_ORDER_REQUIRED_JOBS))
