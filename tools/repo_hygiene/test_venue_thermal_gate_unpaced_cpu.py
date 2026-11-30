@@ -292,6 +292,60 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertEqual((row["status"], row["counted"], b["thermalWaits"]), ("RAN", True, 0), row)
         self.assertFalse([k for k in row if k.startswith("startHeat")], row)
 
+    # ---- BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1: the ceiling covers EVERY counted leg, paced and unpaced, CPU and CUDA ----
+    # Evidence: PLAYBACK-CPU-OMP-SWEEP-FULLSCREEN-COUNTED-1 r1 legs 3-6 (the OMP sweep legs are PACED) started at 69.4-73.4 C and gave the low T8/T4 readings; the agent's rule (88 C / 6 rows) held none.
+
+    def test_every_leg_r1_a_paced_cpu_leg_starting_at_70_c_waits_then_runs_after_cooling(self) -> None:
+        for spec in (self.paced, self.paced_false):
+            with self.subTest(spec=spec.name):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                r = self.run_batch([spec], "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="70.0,70.0,60.0")
+                b, row = self.one_row(r)
+                self.assertEqual((row["status"], row["class"], row["counted"]), ("RAN", "QUIET_PRELOAD_OK", True), row)
+                self.assertEqual((row["startHeatGate"], row["startHeatVerdict"], row["startHeatMeanC"], row["startHeatThrottled"]), ("ADMITTED_AFTER_WAIT", "clear", 60.0, 0), row)
+                self.assertEqual(b["thermalWaits"], 2, "two probes read warm (70 C) before the third read clear")
+
+    def test_every_leg_r1_a_cuda_leg_starting_at_70_c_waits_then_runs_after_cooling(self) -> None:
+        for spec in (self.unpaced, self.paced):
+            with self.subTest(spec=spec.name):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                r = self.run_batch([spec], "-Backend", "cuda", "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="70.0,60.0")
+                b, row = self.one_row(r)
+                self.assertEqual((row["status"], row["counted"], row["startHeatGate"], b["thermalWaits"]), ("RAN", True, "ADMITTED_AFTER_WAIT", 1), row)
+
+    def test_every_leg_r1_a_paced_leg_warm_at_the_cap_runs_tagged_uncounted_never_quiet(self) -> None:
+        r = self.run_batch([self.paced], "-ThermalWaitCapSec", "3", FAKE_HEAT="0", FAKE_MEAN="70.0")
+        _b, row = self.one_row(r)
+        self.assertEqual((row["class"], row["counted"], row["startHeatGate"], row["startHeatVerdict"]), ("THERMAL_WARM_UNMET", False, "CAP_HIT_WARM", "warm"), row)
+
+    def test_every_leg_r1_a_cool_paced_leg_runs_at_once_admitted(self) -> None:
+        r = self.run_batch([self.paced], "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="63.7")
+        b, row = self.one_row(r)
+        self.assertEqual((row["status"], row["counted"], row["startHeatGate"], row["startHeatWaitSec"], b["thermalWaits"]), ("RAN", True, "ADMITTED", 0, 0), row)
+
+    def test_every_leg_r1_a_paced_leg_with_an_unreadable_temperature_is_unknown_never_cool(self) -> None:
+        r = self.run_batch([self.paced], "-ThermalWaitCapSec", "3", FAKE_HEAT="NA")
+        _b, row = self.one_row(r)
+        self.assertEqual((row["class"], row["counted"], row["startHeatGate"], row["startHeatVerdict"]), ("THERMAL_WARM_UNMET", False, "CAP_HIT_UNKNOWN", "unknown"), row)
+
+    def test_every_leg_r1_the_cap_off_switch_turns_it_off_for_a_paced_leg_too(self) -> None:
+        r = self.run_batch([self.paced], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="77.0")
+        b, row = self.one_row(r)
+        self.assertEqual((row["status"], row["counted"], b["thermalWaits"]), ("RAN", True, 0), row)
+        self.assertFalse([k for k in row if k.startswith("startHeat")], row)
+
+    def test_every_leg_r1_the_old_parameter_names_still_work_as_aliases_of_the_new_ones(self) -> None:
+        # existing callers pass -UnpacedCpuStartMax*; the names the card chose (-StartMaxMeanC / -StartMaxThrottledRows) carry the same values
+        for extra, env, want in ((("-UnpacedCpuStartMaxMeanC", "80"), dict(FAKE_HEAT="0", FAKE_MEAN="77.0"), ("startHeatMaxMeanC", 80.0)),
+                                 (("-StartMaxMeanC", "80"), dict(FAKE_HEAT="0", FAKE_MEAN="77.0"), ("startHeatMaxMeanC", 80.0)),
+                                 (("-UnpacedCpuStartMaxThrottledRows", "6"), dict(FAKE_HEAT="5", FAKE_MEAN="50.0"), ("startHeatMaxThrottledRows", 6)),
+                                 (("-StartMaxThrottledRows", "6"), dict(FAKE_HEAT="5", FAKE_MEAN="50.0"), ("startHeatMaxThrottledRows", 6))):
+            with self.subTest(extra=extra):
+                tvlb.VenueLeaseBatchRunnerTests.setUp(self)
+                r = self.run_batch([self.paced], *extra, **env)
+                b, row = self.one_row(r)
+                self.assertEqual((row["startHeatGate"], row[want[0]], b["thermalWaits"]), ("ADMITTED", want[1], 0), row)
+
     def test_a_paced_leg_still_follows_the_agents_rule_alone(self) -> None:
         # hot by the agent's rule: waits and runs once clear, exactly as test_wait_then_cool_then_run_records_wait_sec says; no startHeat fields
         r = self.run_batch([self.paced], "-ThermalWaitCapSec", "120", FAKE_HEAT="9,0", FAKE_MEAN="77.0")
