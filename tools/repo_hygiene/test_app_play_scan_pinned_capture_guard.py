@@ -42,7 +42,9 @@ RESET_WINDOW = r"m_playbackSmokePinnedWindow\s*=\s*playback_frame_range::PinnedW
 RESET_LAST = r"m_playbackSmokeLastPresentedFrame\s*=\s*-1\s*;"
 
 
-class PinnedCaptureGuardMutationTests(unittest.TestCase):
+class _PinnedCaptureCase(unittest.TestCase):
+    """Shared sources and mutation helpers; the rows below are separate classes so the CI shard weights can balance them."""
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
@@ -71,6 +73,8 @@ class PinnedCaptureGuardMutationTests(unittest.TestCase):
                 problems = scan_app_play_sources(mutated)
                 self.assertTrue(problems, f"the scan did not go red on: {name}")
 
+
+class PinnedCaptureControlTests(_PinnedCaptureCase):
     # -- the unmutated tree stays clean -----------------------------------------------------------------------
 
     def test_the_header_the_membership_lives_in_is_scanned(self) -> None:
@@ -80,6 +84,8 @@ class PinnedCaptureGuardMutationTests(unittest.TestCase):
     def test_the_unmutated_real_sources_scan_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
 
+
+class PinnedCaptureMembershipTests(_PinnedCaptureCase):
     # -- row 1 (pass 7 A6): the membership expression replaced with `true` ------------------------------------
 
     def test_row1_the_pinned_window_membership_replaced_with_true_is_caught(self) -> None:
@@ -104,6 +110,8 @@ class PinnedCaptureGuardMutationTests(unittest.TestCase):
             "the arm call is dead": self._sub(ARM_GUARD, "if( false && m_sourceAdvance.consumed() > 0 )"),
         })
 
+
+class PinnedCaptureZeroedTargetTests(_PinnedCaptureCase):
     # -- row 1 (pass 7 A6): the pinned target zeroed before its use -------------------------------------------
 
     def test_row1_the_pinned_target_zeroed_before_its_use_is_caught(self) -> None:
@@ -127,6 +135,8 @@ class PinnedCaptureGuardMutationTests(unittest.TestCase):
                 "#define sourceFrameInsideAdmittedWindow(a,b,c,d) true"),
         })
 
+
+class PinnedCaptureSiblingSwapTests(_PinnedCaptureCase):
     # -- row 2 (pass 6 A5): a sibling member passed where the presented frame / window input belongs ----------
 
     def test_row2_a_sibling_member_in_place_of_the_pinned_input_is_caught(self) -> None:
@@ -157,6 +167,8 @@ class PinnedCaptureGuardMutationTests(unittest.TestCase):
                 "m_sourceAdvance.consumed(), m_playbackSmokeTargetPresentedFrames ); m_playbackSmokePinnedWindow.notePresent"),
         })
 
+
+class PinnedCaptureLedgerTests(_PinnedCaptureCase):
     # -- row 3: the siblings of the pinned-capture guard (the rest of the ledger, the header, the resets) --------
 
     def test_row3_the_ledger_helpers_and_resets_are_pinned(self) -> None:
@@ -180,6 +192,30 @@ class PinnedCaptureGuardMutationTests(unittest.TestCase):
                 r"m_playbackSmokePresentedFrames\s*=\s*0\s*;", ""),
             "the header declares a different default target": self._sub(
                 r"int\s+m_playbackSmokeTargetPresentedFrames\s*=\s*0\s*;", "int m_playbackSmokeTargetPresentedFrames = 480;", MWH),
+        })
+
+
+class PinnedCaptureHoldInputTests(_PinnedCaptureCase):
+    # -- row 3 (sibling sweep, RUN\sibling-sweep.md): the pacing / hold / requirement inputs the same mutations reach ----
+
+    def test_row3_the_hold_pacing_and_requirement_inputs_are_pinned(self) -> None:
+        self._assert_all_caught({
+            "pacing isolation zeroed before the unpaced hold": self._insert_before(
+                r"if\(\s*m_automationPacingIsolated\s*&&\s*mlvappPlaybackUnpacedRequested\(\)\s*&&\s*programmaticPlayConsumed\(\)",
+                "m_automationPacingIsolated = false;"),
+            "pacing isolation read as a constant by the pace guard": self._sub(
+                r"getPlaybackFramerate\(\)\s*,\s*m_automationPacingIsolated", "getPlaybackFramerate(), true"),
+            "pacing isolation set outside isolateAutomationPacing": self._insert_before(ARM_GUARD, "m_automationPacingIsolated = true;"),
+            "the paced hold is armed outside the measured loop": self._sub(
+                r"const\s+bool\s+pacedHoldArmed\s*=\s*m_pacedMeasuredHoldSession\s*!=\s*0", "const bool pacedHoldArmed = true"),
+            "the paced hold session is never cleared": self._sub(
+                r"m_pacedMeasuredHoldSession\s*=\s*0\s*;\s*endMeasuredDispatchLoop", "endMeasuredDispatchLoop"),
+            "the paced hold session is set before the present path": self._insert_before(ARM_GUARD, "m_pacedMeasuredHoldSession = 0;"),
+            "the smoke-active flag cleared before the arm guard": self._insert_before(ARM_GUARD, "m_playbackSmokeActive = false;"),
+            "the required frames zeroed before the arm guard": self._insert_before(ARM_GUARD, "m_playRequiredSourceFrames = 0;"),
+            # (a READ of m_playRequiredSourceFrames swapped for a constant / sibling is NOT asserted here: r31 in
+            # test_playback_launcher_receipt_oracle makes plain reads of it free; successor APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-2)
+            "a macro rewrites the pacing isolation flag": self._prepend("#define m_automationPacingIsolated false"),
         })
 
 

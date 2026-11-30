@@ -987,6 +987,7 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
     problems.extend(_scan_budget_writes(main_blank))
     problems.extend(_scan_verdict_latch(main_blank))
     problems.extend(_scan_header_members(sources.get(HEADER_SOURCE, "")))
+    problems.extend(_scan_pinned_capture(main_blank, main_keep, sources.get(PINNED_CAPTURE_HEADER, "")))
     problems.extend(_scan_main_pins(sources.get("platform/qt/main.cpp", "")))
     # Interactive handlers are never gated.
     for signature in ("void MainWindow::on_actionPlay_triggered(bool checked)",
@@ -1113,7 +1114,15 @@ COUNTER_MACRO_IDENTIFIERS = frozenset({
     "m_sourceAdvance", "m_playRequiredSourceFrames", "SourceFrameAdvanceCounter", "playback_frame_range",
     "armed", "startFrame", "highWater", "forwardSteps", "wrapOrBackwardTicks", "beginsIgnored", "externalJumpRebases",
     "begin", "noteEngineTick", "consumed",
-    "pacedMeasuredHoldLanding", "correctedStart", "dropFrameTick", "verdict", "requiredFrames"})
+    "pacedMeasuredHoldLanding", "correctedStart", "dropFrameTick", "verdict", "requiredFrames",
+    # APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1: the pinned capture's inputs and the helpers it reads them through (a macro over any of
+    # them rewrites a pinned statement while its text still matches)
+    "m_playbackSmokeTargetPresentedFrames", "m_playbackSmokePinnedWindow", "m_playbackSmokeLastPresentedFrame",
+    "m_playbackSmokePresentedFrames", "PinnedWindowPresents", "sourceFrameInsideAdmittedWindow", "pinnedWindowFirstFrame",
+    "pinnedPresentStopCount", "pinnedWindowObservedFrames", "pinnedUnpacedHoldReached", "pinnedCaptureObservedFrames",
+    "pinnedWindowShownCount", "measuredPlayLoopShouldStop", "pacedMeasuredHoldReached", "pacedMeasuredHoldApplies",
+    "notePresent", "arm", "displayFrame",
+    "m_automationPacingIsolated", "m_pacedMeasuredHoldSession", "m_playbackSmokeActive", "m_playbackSmokeSessionId"})
 
 
 # r3 fix iteration 2 (adversary A1 on 60e25099): the digraph `%:define` and a line-spliced `#de\<nl>fine` re-spelled that macro past
@@ -1282,6 +1291,14 @@ PINNED_HEADER_USES = {
     "m_playRequestedSeconds": (re.compile(r"\s*=\s*0\.0\s*;"), 1),
     "m_playPaceFps": (re.compile(r"\s*=\s*0\.0\s*;"), 1),
     "m_automationVerdict": (re.compile(r"\s*;|\s*\.\s*exitCode\s*\(\s*\)\s*;"), 2),      # the declaration + the exit-code accessor
+    # APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1: the pinned capture's inputs are declared here and nothing else touches them.
+    "m_playbackSmokeTargetPresentedFrames": (re.compile(r"\s*=\s*0\s*;"), 1),
+    "m_playbackSmokeLastPresentedFrame": (re.compile(r"\s*=\s*-1\s*;"), 1),
+    "m_playbackSmokePresentedFrames": (re.compile(r"\s*=\s*0\s*;"), 1),
+    "m_playbackSmokePinnedWindow": (re.compile(r"\s*;"), 1),
+    "m_automationPacingIsolated": (re.compile(r"\s*=\s*false\s*;"), 1),
+    "m_pacedMeasuredHoldSession": (re.compile(r"\s*=\s*0\s*;"), 1),
+    "m_playbackSmokeActive": (re.compile(r"\s*=\s*false\s*;"), 1),
 }
 
 
@@ -1301,6 +1318,248 @@ def _scan_header_members(text: str) -> list[str]:
                                 f"its declaration / read-only accessor: {_normalise(blank[match.start():match.start() + 70])}")
         if found != expected:
             problems.append(f"platform/qt/MainWindow.h: {member} has {found} reviewed use(s), pinned {expected}")
+    return problems
+
+
+# APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1 (#881 REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1: Grok G7 PR comment 7066092549, adversary pass 6 A5
+# and pass 7 A6): the pinned capture's INPUTS. A frame-pinned capture (--target-presented-frames) is judged on the PinnedWindowPresents ledger:
+# the present path arms it from the counter's start frame, the admitted requirement and the target, then notes every presented source frame;
+# the stop, the measured-play loop, the unpaced / paced holds and the exit-11 check all read the target and the ledger. #881's scan pinned
+# the loop's call text only, so two mutations left it clean -- the membership test replaced with `true` / the target zeroed before its use,
+# and a sibling member (the counter's start frame) handed over where the presented frame belongs. Three layers close the class, each
+# fail-closed (a legitimate change means editing THIS table, in review):
+#   1. PINNED_CAPTURE_STATEMENTS: the exact (comment-stripped, whitespace-normalised) statements that read the inputs, once, by function.
+#      A constant, a sibling member, a dead guard or a neighbour-statement inserted INTO a pinned statement changes it.
+#   2. PINNED_CAPTURE_MEMBERS: a use ledger per input -- every use by enclosing function and kind (write kinds with their one allowed
+#      right-hand side; the decision-relevant reads counted). A `= 0;` / `*= 0;` / reset inserted BEFORE a use leaves the pinned statement
+#      intact but adds a write; a use swapped for a sibling member moves a count. The header declarations are pinned in PINNED_HEADER_USES.
+#   3. PINNED_CAPTURE_HEADER_STATEMENTS: the ledger and its pure helpers in PlaybackFrameRange.h (the membership test, arm, notePresent,
+#      the shown / stop / observed counts, the holds) by exact definition, scanned whenever that header is in the scanned sources.
+# The identifiers they rely on are also protected from a #define (COUNTER_MACRO_IDENTIFIERS above).
+PINNED_CAPTURE_STATEMENTS = {
+    "MainWindow::runGuiPlaybackSmoke": (
+        "m_playbackSmokeTargetPresentedFrames = qMax( 0, options.targetPresentedFrames );",
+        "contactSheetEndFrame = contactSheetLoopCutOutFrame; } const playback_frame_range::PinnedWindowPresents &pinnedWindow = "
+        "m_playbackSmokePinnedWindow; const int64_t pinnedObservedFrames = playback_frame_range::pinnedWindowObservedFrames( "
+        "m_playbackSmokeTargetPresentedFrames, pinnedWindow ); if( m_playbackSmokeTargetPresentedFrames > 0 && pinnedObservedFrames "
+        "!= m_playbackSmokeTargetPresentedFrames ) {",
+        "<< static_cast<qlonglong>( pinnedWindow.repeats ) << \").\\n\"; return 11; } if( options.exerciseClipLifecycleStress && "
+        "!stressAttempted )",
+    ),
+    "MainWindow::playbackHandling": (
+        "const bool pacedHoldArmed = m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive && m_pacedMeasuredHoldSession == "
+        "m_playbackSmokeSessionId;",
+        "if( playback_frame_range::pacedMeasuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), "
+        "pacedHoldArmed, m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames ) ) { "
+        "notePacedMeasuredHold(); return; }",
+        "const bool pacedHoldClampArmed = playback_frame_range::pacedMeasuredHoldApplies( m_automationPacingIsolated, "
+        "mlvappPlaybackUnpacedRequested(), pacedHoldArmed, m_playbackSmokeTargetPresentedFrames, m_playRequiredSourceFrames );",
+        "if( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested() && programmaticPlayConsumed() && "
+        "playback_frame_range::pinnedUnpacedHoldReached( m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), "
+        "m_playRequiredSourceFrames ) ) return;",
+    ),
+    "MainWindow::notePlaybackSmokePresentedFrame": (
+        # the present path: the last presented frame, the raw count, the arm (guard, start frame, requirement, target) and the note
+        "m_playbackSmokeLastPresentedTime = now; m_playbackSmokeLastPresentedFrame = static_cast<int>( displayFrame ); "
+        "++m_playbackSmokePresentedFrames; if( m_playbackSmokeTargetPresentedFrames > 0 && m_sourceAdvance.consumed() > 0 ) "
+        "m_playbackSmokePinnedWindow.arm( playback_frame_range::pinnedWindowFirstFrame( m_sourceAdvance.startFrame ), "
+        "m_playRequiredSourceFrames, m_playbackSmokeTargetPresentedFrames ); m_playbackSmokePinnedWindow.notePresent( "
+        "static_cast<int64_t>( displayFrame ) ); const auto avgSmokeMs = [this]( double sum ) -> double",
+        # the stop: the distinct pinned-window frames shown, never raw presents alone
+        "&& ui->actionPlay->isChecked() ) { if( playback_frame_range::pinnedPresentStopCount( m_playbackSmokePinnedWindow ) < "
+        "m_playbackSmokeTargetPresentedFrames ) return; m_playbackInternalSliderAdvance = true;",
+    ),
+    "MainWindow::drawFrameReady": (
+        "ui->actionDropFrameMode->isChecked(), m_playbackSmokeTargetPresentedFrames > 0 );",
+    ),
+}
+
+_ANY = "any"
+# A write of the member itself: `=` / a compound assignment (closing parentheses may precede it) or a post-increment ADJACENT to it. Unlike
+# _WRITE_OP, a `) ++other;` after a flag read (`if( m_flag ) ++counter;`) is not a write of the member.
+_CAPTURE_SELF_WRITE = re.compile(r"(?:\s*\))*\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=))|\s*(?:\+\+|--)")
+_CAPTURE_FIELD_WRITE = re.compile(r"\s*(?:\.|->)\s*\w+(?:\s*\[[^\]]*\])*" + _WRITE_OP)
+_CAPTURE_UNREVIEWED_CALL = re.compile(r"\s*(?:\.|->)\s*(?!arm\b|notePresent\b|armed\b)\w+\s*\(")
+# member -> (kinds, pins). A kind is (name, before regex or None, after regex or None); a use matching none is a `read` unless it is a write
+# (an assignment, a compound assignment, ++ / --, a field write, a call that is not arm / notePresent / armed) or an escape (&, swap, move).
+# pins: {function: {kind: count | "any"}}; the "*" function holds the kinds that are free everywhere (a telemetry read).
+PINNED_CAPTURE_MEMBERS = {
+    "m_playbackSmokeTargetPresentedFrames": (
+        (("assign", None, re.compile(r"\s*=\s*qMax\(\s*0\s*,\s*options\.targetPresentedFrames\s*\)\s*;")),),
+        {"MainWindow::runGuiPlaybackSmoke": {"assign": 1, "read": 5},      # the one write; the loop, the exit-11 check and its message
+         "MainWindow::playbackHandling": {"read": 3},                       # the paced / unpaced holds
+         "MainWindow::notePlaybackSmokePresentedFrame": {"read": 5},        # the arm, the stop
+         "MainWindow::drawFrameReady": {"read": 1},                         # oldest-ready-first acquisition
+         "MainWindow::finishPlaybackSmokeTelemetry": {"read": _ANY}},       # the receipt echoes it
+    ),
+    "m_playbackSmokeLastPresentedFrame": (
+        (("reset", None, re.compile(r"\s*=\s*-1\s*;")),
+         ("present", None, re.compile(r"\s*=\s*static_cast<int>\(\s*displayFrame\s*\)\s*;"))),
+        {"MainWindow::runGuiPlaybackSmoke": {"read": 3},                    # the contact sheet's end frame and the not-met message
+         "MainWindow::beginPlaybackSmokeTelemetry": {"reset": 1},
+         "MainWindow::notePlaybackSmokePresentedFrame": {"read": 1, "present": 1},
+         "MainWindow::finishPlaybackSmokeTelemetry": {"read": _ANY}},
+    ),
+    "m_playbackSmokePinnedWindow": (
+        (("bind", re.compile(r"const\s+playback_frame_range::PinnedWindowPresents\s*&\s*\w+\s*=\s*$"), re.compile(r"\s*;")),
+         ("reset", None, re.compile(r"\s*=\s*playback_frame_range::PinnedWindowPresents\s*\(\s*\)\s*;")),
+         ("arm", None, re.compile(r"\s*\.\s*arm\s*\(")),
+         ("note", None, re.compile(r"\s*\.\s*notePresent\s*\("))),
+        {"MainWindow::runGuiPlaybackSmoke": {"read": 1, "bind": 1},         # the loop's stop count; the const binding the exit-11 check reads
+         "MainWindow::beginPlaybackSmokeTelemetry": {"reset": 1},
+         "MainWindow::notePlaybackSmokePresentedFrame": {"arm": 1, "note": 1, "read": 1}},
+    ),
+    "m_playbackSmokePresentedFrames": (
+        (("increment", re.compile(r"\+\+\s*$"), re.compile(r"\s*;")),
+         ("reset", None, re.compile(r"\s*=\s*0\s*;"))),
+        {"MainWindow::beginPlaybackSmokeTelemetry": {"reset": 1},
+         "MainWindow::notePlaybackSmokePresentedFrame": {"increment": 1},
+         "*": {"read": _ANY}},                                              # the raw count is read all over the telemetry
+    ),
+    # The sibling inputs the sweep (RUN\sibling-sweep.md) found open: what the holds, the pacing and the requirement are decided on.
+    "m_automationPacingIsolated": (
+        (("isolate", None, re.compile(r"\s*=\s*true\s*;")),),
+        {"MainWindow::isolateAutomationPacing": {"isolate": 1},
+         "MainWindow::runHeadlessPlaybackProfile": {"read": 1},
+         "MainWindow::runGuiPlaybackSmoke": {"read": 2},
+         "MainWindow::playbackHandling": {"read": 3},                       # the paced / unpaced holds and the clamp
+         "MainWindow::writeSettings": {"read": 1},
+         "MainWindow::getFramerate": {"read": 1},
+         "MainWindow::playbackPaceGuardFps": {"read": 1},
+         "MainWindow::finishPlaybackSmokeTelemetry": {"read": _ANY}},
+    ),
+    "m_pacedMeasuredHoldSession": (
+        (("arm", None, re.compile(r"\s*=\s*\(\s*options\.exerciseClipLifecycleStress\s*\|\|\s*!\s*m_playbackSmokeActive\s*\)\s*\?\s*0"
+                                  r"\s*:\s*m_playbackSmokeSessionId\s*;")),
+         ("clear", None, re.compile(r"\s*=\s*0\s*;"))),
+        {"MainWindow::runGuiPlaybackSmoke": {"arm": 1, "clear": 1},
+         "MainWindow::finishPlaybackSmokeTelemetry": {"clear": 1},
+         "MainWindow::measuredDispatchBegin": {"read": 1},
+         "MainWindow::playbackHandling": {"read": 2}},
+    ),
+    "m_playbackSmokeActive": (
+        (("begin", None, re.compile(r"\s*=\s*true\s*;")), ("end", None, re.compile(r"\s*=\s*false\s*;"))),
+        {"MainWindow::beginPlaybackSmokeTelemetry": {"begin": 1},
+         "MainWindow::finishPlaybackSmokeTelemetry": {"end": 1},
+         "*": {"read": _ANY}},                                              # the flag is read all over the present path
+    ),
+    "m_playRequiredSourceFrames": (
+        (("admit", None, re.compile(r"\s*=\s*verdict\.requiredFrames\s*;")),),
+        # Writes only. Its reads stay free (r31, test_playback_launcher_receipt_oracle: a plain read injected into the smoke is clean by
+        # contract), so a read swapped for a sibling / a constant is the open successor (APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-2).
+        {"MainWindow::programmaticPlay": {"admit": 2},
+         "*": {"read": _ANY}},
+    ),
+}
+
+# PlaybackFrameRange.h: the ledger and its pure helpers, by exact definition (comment-stripped, whitespace-normalised).
+PINNED_CAPTURE_HEADER = "platform/qt/PlaybackFrameRange.h"
+PINNED_CAPTURE_HEADER_STATEMENTS = (
+    "inline bool sourceFrameInsideAdmittedWindow( int64_t sourceFrame, bool counterArmed, int64_t windowStartFrame, "
+    "int64_t requiredSourceFrames ) { return counterArmed && requiredSourceFrames > 0 && sourceFrame >= windowStartFrame && "
+    "static_cast<uint64_t>( sourceFrame ) - static_cast<uint64_t>( windowStartFrame ) < static_cast<uint64_t>( requiredSourceFrames ); }",
+    "inline int64_t pinnedCaptureObservedFrames( int64_t targetPresentedFrames, int64_t presentedFrames, int64_t windowPresentedFrames ) "
+    "{ if( windowPresentedFrames == presentedFrames ) return presentedFrames; return windowPresentedFrames == targetPresentedFrames ? "
+    "presentedFrames : windowPresentedFrames; }",
+    "inline int64_t pinnedWindowFirstFrame( int64_t counterStartFrame ) { return counterStartFrame + 1; }",
+    "struct PinnedWindowPresents { int64_t windowStart = 0; int64_t windowFrames = 0; int64_t target = 0; int64_t identityFrame = -1; "
+    "std::vector<unsigned char> seen; int64_t distinct = 0; int64_t outside = 0; int64_t repeats = 0; int64_t lastFrame = -1; "
+    "bool armed() const { return windowFrames > 0; } void arm( int64_t firstFrame, int64_t frames, int64_t targetFrames ) { "
+    "if( armed() || frames <= 0 || targetFrames <= 0 ) return; windowStart = firstFrame; windowFrames = frames; target = targetFrames; "
+    "identityFrame = firstFrame + ( targetFrames < frames ? targetFrames : frames ) - 1; seen.assign( static_cast<size_t>( frames ), 0 ); "
+    "} void notePresent( int64_t sourceFrame ) { lastFrame = sourceFrame; if( armed() && sourceFrame == windowStart - 1 && distinct == 0 "
+    "&& outside == 0 ) { ++repeats; return; } if( !sourceFrameInsideAdmittedWindow( sourceFrame, armed(), windowStart, windowFrames ) ) "
+    "{ ++outside; return; } unsigned char &shown = seen[static_cast<size_t>( sourceFrame - windowStart )]; if( shown ) { ++repeats; "
+    "return; } shown = 1; ++distinct; } };",
+    "inline int64_t pinnedWindowShownCount( const PinnedWindowPresents &w ) { if( !w.armed() || w.distinct < w.target || w.lastFrame == "
+    "w.identityFrame ) return w.distinct; return w.target - 1; }",
+    "inline int64_t pinnedPresentStopCount( const PinnedWindowPresents &w ) { if( w.armed() && w.outside > 0 ) return w.target; "
+    "return pinnedWindowShownCount( w ); }",
+    "inline int64_t pinnedWindowObservedFrames( int64_t targetPresentedFrames, const PinnedWindowPresents &w ) { return "
+    "pinnedCaptureObservedFrames( targetPresentedFrames, w.distinct + w.outside, pinnedWindowShownCount( w ) ); }",
+    "inline bool pinnedUnpacedHoldReached( int64_t targetPresentedFrames, int64_t consumedSourceFrames, int64_t requiredSourceFrames ) "
+    "{ return targetPresentedFrames <= 0 || consumedSourceFrames > requiredSourceFrames; }",
+    "inline bool pacedMeasuredHoldApplies( bool automationIsolated, bool unpacedRequested, bool armedForOpenSession, "
+    "int64_t targetPresentedFrames, int64_t requiredSourceFrames ) { return automationIsolated && !unpacedRequested && "
+    "armedForOpenSession && targetPresentedFrames <= 0 && requiredSourceFrames > 0; }",
+    "inline bool pacedMeasuredHoldReached( bool automationIsolated, bool unpacedRequested, bool armedForOpenSession, "
+    "int64_t targetPresentedFrames, int64_t consumedSourceFrames, int64_t requiredSourceFrames ) { return pacedMeasuredHoldApplies( "
+    "automationIsolated, unpacedRequested, armedForOpenSession, targetPresentedFrames, requiredSourceFrames ) && "
+    "consumedSourceFrames >= requiredSourceFrames; }",
+    "inline bool measuredPlayLoopShouldStop( PlayStopState state, bool stressPending, int64_t targetPresentedFrames, "
+    "int64_t presentedFrames, int64_t requiredSourceFrames, bool playStillRunning, int64_t consumedSourceFrames ) { switch( state ) { "
+    "case PlayStopState::SafetyTimeout: case PlayStopState::EndedEarly: case PlayStopState::PaceTooSlow: return true; case "
+    "PlayStopState::Reached: if( stressPending ) return false; return !( targetPresentedFrames > 0 && presentedFrames < "
+    "targetPresentedFrames && targetPresentedFrames <= requiredSourceFrames && playStillRunning && ( consumedSourceFrames < "
+    "requiredSourceFrames || consumedSourceFrames - requiredSourceFrames < kMeasuredPlayMaxFramesInFlight ) ); case "
+    "PlayStopState::Continue: break; } return false; }",
+)
+
+
+def _scan_pinned_capture(blank: str, keep: str, header_text: str) -> list[str]:
+    """APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1: the pinned capture's inputs (the three layers above)."""
+    problems: list[str] = []
+    if blank:
+        spans = function_spans(blank)
+        by_name = {name: (start, end) for start, end, name in spans}
+        for function, statements in PINNED_CAPTURE_STATEMENTS.items():
+            span = by_name.get(function)
+            if span is None:
+                problems.append(f"pinned-capture: function not found: {function}")
+                continue
+            body = _normalise(keep[span[0]:span[1]])
+            for statement in statements:
+                occurrences = body.count(statement)
+                if occurrences != 1:
+                    problems.append(f"pinned-capture: {function}: pinned statement occurs {occurrences}x (must be exactly once): "
+                                    f"{statement[:110]}...")
+        for member, (kinds, pins) in PINNED_CAPTURE_MEMBERS.items():
+            found: dict[tuple[str, str], int] = {}
+            for match in re.finditer(rf"\b{member}\b", blank):
+                function = _enclosing(spans, match.start())
+                line = _line_of(blank, match.start())
+                before = blank[max(0, match.start() - 24):match.start()]
+                after = blank[match.end():match.end() + 160]
+                before_wide = blank[max(0, match.start() - 90):match.start()]
+                kind = ""
+                for name, before_re, after_re in kinds:
+                    if (before_re is None or before_re.search(before_wide)) and (after_re is None or after_re.match(after)):
+                        kind = name
+                        break
+                if kind:
+                    pass
+                elif _ESCAPE_BEFORE.search(before):
+                    problems.append(f"platform/qt/MainWindow.cpp:{line}: pinned-capture: {member} escapes by pointer / reference / swap / "
+                                    f"increment in {function}")
+                    continue
+                elif _CAPTURE_SELF_WRITE.match(after) or _CAPTURE_FIELD_WRITE.match(after) or _CAPTURE_UNREVIEWED_CALL.match(after):
+                    problems.append(f"platform/qt/MainWindow.cpp:{line}: pinned-capture: {member} written in {function} other than at a "
+                                    f"reviewed site: {_normalise(blank[max(0, match.start() - 20):match.start() + 70])}")
+                    continue
+                else:
+                    kind = "read"
+                found[(function, kind)] = found.get((function, kind), 0) + 1
+            for (function, kind), count in sorted(found.items()):
+                expected = pins.get(function, {}).get(kind, pins.get("*", {}).get(kind))
+                if expected == _ANY:
+                    continue
+                if expected is None:
+                    problems.append(f"pinned-capture: unreviewed {kind} of {member} in {function} x{count} (a new use of a pinned-capture "
+                                    "input is reviewed in app_play_scan.py PINNED_CAPTURE_MEMBERS)")
+                elif count != expected:
+                    problems.append(f"pinned-capture: {member} {kind} in {function} x{count}, pinned x{expected}")
+            for function, kind_counts in pins.items():
+                for kind, expected in kind_counts.items():
+                    if function != "*" and expected != _ANY and (function, kind) not in found:
+                        problems.append(f"pinned-capture: {member} {kind} in {function} x0, pinned x{expected} (a reviewed use vanished)")
+    if header_text:
+        _, header_keep = strip_cpp(header_text)
+        header_body = _normalise(header_keep)
+        for statement in PINNED_CAPTURE_HEADER_STATEMENTS:
+            occurrences = header_body.count(statement)
+            if occurrences != 1:
+                problems.append(f"{PINNED_CAPTURE_HEADER}: pinned-capture: pinned definition occurs {occurrences}x (must be exactly once): "
+                                f"{statement[:110]}...")
     return problems
 
 

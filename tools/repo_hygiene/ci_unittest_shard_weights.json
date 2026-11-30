@@ -884,7 +884,13 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 2.0,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureControlTests": 8.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureMembershipTests": 16.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureZeroedTargetTests": 19.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureSiblingSwapTests": 20.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureLedgerTests": 16.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureHoldInputTests": 16.0
   },
   "windows": {
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.AllNaFieldTests": 0.2,
@@ -1769,7 +1775,13 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 0.1,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 0.1,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 0.3,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.1
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.1,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureControlTests": 8.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureMembershipTests": 16.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureZeroedTargetTests": 19.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureSiblingSwapTests": 20.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureLedgerTests": 16.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureHoldInputTests": 16.0
   }
  },
  "unit": "module.Class"
