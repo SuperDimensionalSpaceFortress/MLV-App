@@ -252,9 +252,16 @@ jobs:
           python tools/docs/check_pinned_tokens.py
           python -m tools.repo_hygiene.k9_witness tree HEAD
 
+      # CI-HYGIENE-PYTEST-RUN-PIN-1: each required pytest step writes a junit report (its own env's
+      # PYTEST_ADDOPTS, which overrides a job-level one), and the step after it fails the job unless
+      # the report exists and pytest reported and ran at least the step's committed floor
+      # (tools/repo_hygiene/ci_pytest_count_floor.json). A narrowed, collect-only or replaced run
+      # reports fewer tests, or nothing, whatever the workflow text says.
       - name: Run coordination and self-healing guardrails
         if: matrix.shard == 8
         shell: pwsh
+        env:
+          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-shard8-guardrails.xml'
         run: |
           python -m pytest `
             tools\coordination\stuck_queue_checks\test_stuck_queue_checks.py `
@@ -271,13 +278,25 @@ jobs:
             --ignore=tests\coordination\test_lane_dirty_save.py `
             -q
 
+      - name: Check the test-count floor of shard8-guardrails
+        if: matrix.shard == 8
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step shard8-guardrails --report $env:RUNNER_TEMP\pytest-floor-shard8-guardrails.xml
+
       - name: Run demote-factory-bridge refusal-path tests
         if: matrix.shard == 8
         shell: pwsh
+        env:
+          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-shard8-demote-factory-bridge.xml'
         run: |
           python -m pytest `
             tools\coordination\test_demote_factory_bridge.py `
             -q
+
+      - name: Check the test-count floor of shard8-demote-factory-bridge
+        if: matrix.shard == 8
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step shard8-demote-factory-bridge --report $env:RUNNER_TEMP\pytest-floor-shard8-demote-factory-bridge.xml
 
       - name: Verify generated Python dependency locks
         if: matrix.shard == 8
@@ -320,7 +339,13 @@ jobs:
 
       - name: Run lane containment tests
         shell: pwsh
+        env:
+          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-lane-containment.xml'
         run: python -m pytest tests\coordination\test_lane_containment.py -q
+
+      - name: Check the test-count floor of lane-containment
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step lane-containment --report $env:RUNNER_TEMP\pytest-floor-lane-containment.xml
 
   repo-hygiene-python-windows-coordination-heavy:
     # Hosted per-file times from run 39097564082 (head 8b504fdd, shard 8 guardrails step 31.0 min,
@@ -358,6 +383,8 @@ jobs:
 
       - name: Run heavy coordination tests
         shell: pwsh
+        env:
+          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-coordination-heavy.xml'
         run: |
           python -m pytest `
             tests\coordination\test_doctrine_outbox.py `
@@ -365,6 +392,10 @@ jobs:
             tests\coordination\test_doctrine_outbox_hooks.py `
             tests\coordination\test_retire_lane_worktree.py `
             -q
+
+      - name: Check the test-count floor of coordination-heavy
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step coordination-heavy --report $env:RUNNER_TEMP\pytest-floor-coordination-heavy.xml
 
   repo-hygiene-python-windows-slot-heavy:
     # CI-TESTS-WALL-TIME-1. Shard 8's guardrails step ran 25-34 min (1500-2056 s over three green runs of
@@ -402,12 +433,18 @@ jobs:
 
       - name: Run heavy slot and dirty-save tests
         shell: pwsh
+        env:
+          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-slot-heavy.xml'
         run: |
           python -m pytest `
             tests\coordination\test_heavy_slot_ab.py `
             tests\coordination\test_heavy_slot_order_proof.py `
             tests\coordination\test_lane_dirty_save.py `
             -q
+
+      - name: Check the test-count floor of slot-heavy
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step slot-heavy --report $env:RUNNER_TEMP\pytest-floor-slot-heavy.xml
 
   repo-hygiene-python-windows-guardrails-heavy:
     # CI-SHARD8-GUARDRAILS-COST-2 r2. Shard 8's "Run coordination and self-healing guardrails" step
@@ -446,11 +483,17 @@ jobs:
 
       - name: Run heavy guardrail tests
         shell: pwsh
+        env:
+          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-guardrails-heavy.xml'
         run: |
           python -m pytest `
             tools\coordination\test_coordination_guardrails.py `
             tests\coordination\test_build_guard.py `
             -q
+
+      - name: Check the test-count floor of guardrails-heavy
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step guardrails-heavy --report $env:RUNNER_TEMP\pytest-floor-guardrails-heavy.xml
 
   repo-hygiene-python-windows-unittest-heavy:
     # The 7-way windows unittest partition was expected at 1439 of its 1440 s budget (48 % of

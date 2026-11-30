@@ -66,6 +66,7 @@ def junit(cases: list[str]) -> str:
 
 
 def baseline(min_reported: int, min_ran: int) -> dict:
+    # A floor sits exactly the margin (2 tests, for counts this small) under its measurement.
     return {
         "schema": "ci-pytest-count-floor.v1",
         "steps": {
@@ -73,7 +74,7 @@ def baseline(min_reported: int, min_ran: int) -> dict:
                 "job": "j",
                 "min_reported": min_reported,
                 "min_ran": min_ran,
-                "measured": {"run": 1, "head": "0" * 40, "reported": min_reported, "ran": min_ran},
+                "measured": {"run": 1, "head": "0" * 40, "reported": min_reported + 2, "ran": min_ran + 2},
                 "reason": "test fixture",
             }
         },
@@ -109,6 +110,14 @@ class CountFloorCheckerTests(unittest.TestCase):
         # Normal test additions only raise the counts, so they never fail.
         self.assertEqual(self.check(junit(["pass"] * 50), baseline(3, 2)), [])
 
+    def test_a_report_with_a_failed_or_errored_test_fails_even_above_the_floor(self) -> None:
+        # A swallowed pytest exit code (`python -m pytest ...; exit 0`, a step-level
+        # continue-on-error) leaves a report whose failures would otherwise count as ran.
+        for kind in ("fail", "error"):
+            with self.subTest(kind=kind):
+                problems = self.check(junit(["pass", "pass", "pass", kind]), baseline(3, 3))
+                self.assertTrue(any("1 failed or errored" in p for p in problems), problems)
+
     def test_an_unreadable_or_foreign_report_fails(self) -> None:
         for text in ("", "not xml", "<testsuites>", "<html><testcase/></html>"):
             with self.subTest(text=text):
@@ -123,7 +132,8 @@ class CountFloorCheckerTests(unittest.TestCase):
             base = Path(tmp) / "b.json"
             base.write_text(json.dumps(baseline(2, 2)), encoding="utf-8")
             report = Path(tmp) / "r.xml"
-            argv = [sys.executable, "-m", "tools.repo_hygiene.ci_pytest_count_floor", "--baseline", str(base),
+            # Run as the workflow runs it: the script by path, from the repo root.
+            argv = [sys.executable, "tools/repo_hygiene/ci_pytest_count_floor.py", "--baseline", str(base),
                     "--step", "s", "--report", str(report)]
             missing = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
@@ -149,19 +159,25 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         """
     )
 
-    def run_pytest(self, *extra: str, env: dict | None = None, conftest: str | None = None) -> list[str]:
+    def run_pytest(self, *extra: str, addopts: str = "", conftest: str | None = None) -> list[str]:
+        """Run pytest the way a required step does: the report path comes from the step's own
+        PYTEST_ADDOPTS (`--junitxml='${{ runner.temp }}/pytest-floor-<step>.xml'`, single-quoted so
+        pytest's shlex split keeps a Windows temp path's backslashes); ``addopts`` is appended to it."""
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
-            Path(tmp, "test_suite.py").write_text(self.SUITE, encoding="utf-8")
+            work = Path(tmp, "work")
+            temp = Path(tmp, "runner temp")
+            work.mkdir()
+            temp.mkdir()
+            Path(work, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            Path(work, "test_suite.py").write_text(self.SUITE, encoding="utf-8")
             if conftest is not None:
-                Path(tmp, "conftest.py").write_text(conftest, encoding="utf-8")
-            report = Path(tmp, "report.xml")
+                Path(work, "conftest.py").write_text(conftest, encoding="utf-8")
+            report = temp / "pytest-floor-s.xml"
             run_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
-            run_env.update(env or {})
+            run_env["PYTEST_ADDOPTS"] = (f"--junitxml='{temp}/pytest-floor-s.xml' " + addopts).strip()
             subprocess.run(
-                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *extra, "test_suite.py",
-                 f"--junitxml={report}", "-q"],
-                cwd=tmp, env=run_env, capture_output=True, text=True,
+                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *extra, "test_suite.py", "-q"],
+                cwd=work, env=run_env, capture_output=True, text=True, timeout=300,
             )
             text = report.read_text(encoding="utf-8") if report.exists() else None
             return floor_module().floor_problems("s", text, baseline(5, 4))
@@ -169,14 +185,33 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
     def test_the_whole_suite_meets_its_floor(self) -> None:
         self.assertEqual(self.run_pytest(), [])
 
-    def test_pytest_addopts_collect_only_is_below_the_floor(self) -> None:
-        # r5 pass 10 A2: job env `PYTEST_ADDOPTS: --collect-only`.
-        self.assertTrue(self.run_pytest(env={"PYTEST_ADDOPTS": "--collect-only"}))
+    def test_collect_only_is_below_the_floor(self) -> None:
+        # r5 pass 10 A2: `PYTEST_ADDOPTS: --collect-only` (the step's own env now carries the
+        # report option and overrides a job-level PYTEST_ADDOPTS; appended to it, or on the
+        # command line, collect-only still reports no run).
+        self.assertTrue(self.run_pytest(addopts="--collect-only"))
+        self.assertTrue(self.run_pytest("--co"))
 
-    def test_pytest_addopts_cannot_move_the_report(self) -> None:
-        # The command line's --junitxml comes after PYTEST_ADDOPTS, so it wins; a narrowing option
-        # smuggled in the environment still shows up in the counts.
-        self.assertTrue(self.run_pytest(env={"PYTEST_ADDOPTS": "-k test_one"}))
+    def test_moving_the_report_leaves_it_missing(self) -> None:
+        # The command line comes after PYTEST_ADDOPTS, so a `--junitxml` there wins and the floor
+        # step finds no report at the committed path.
+        problems = self.run_pytest("--junitxml=elsewhere.xml")
+        self.assertTrue(problems)
+        self.assertIn("missing", problems[0])
+
+    def test_a_failing_test_with_its_exit_code_swallowed_fails_the_floor(self) -> None:
+        conftest = textwrap.dedent(
+            """
+            def pytest_collection_modifyitems(config, items):
+                def boom(): raise AssertionError("red")
+                items[0].obj = boom
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("failed or errored" in p for p in problems), problems)
+
+    def test_a_k_filter_in_the_environment_is_below_the_floor(self) -> None:
+        self.assertTrue(self.run_pytest(addopts="-k test_one"))
 
     def test_an_attached_k_filter_is_below_the_floor(self) -> None:
         # r5 pass 9 A1: `-ktest_x` is one token, so a text check for `-k` misses it.
@@ -270,20 +305,27 @@ class WorkflowWiringTests(unittest.TestCase):
                 code = re.sub(r"(?m)^\s*#.*$", "", step)
                 if not re.search(r"\bpython -m pytest\b", code):
                     continue
-                reports = re.findall(r"--junitxml=\$env:RUNNER_TEMP\\pytest-floor-([a-z0-9-]+)\.xml(?=[ `\n])", code)
+                # The report option lives in the step's own env (a step env overrides a job-level
+                # PYTEST_ADDOPTS), and it is that env's only key.
+                env = re.search(r"(?m)^        env:\n((?:          .*\n)+)", code + "\n")
                 with self.subTest(job=job_id, step=step.splitlines()[0]):
-                    self.assertEqual(len(reports), 1, "a pytest step writes exactly one floor report")
-                    name = reports[0]
+                    self.assertIsNotNone(env, "a pytest step carries its own env")
+                    reports = re.fullmatch(
+                        r"          PYTEST_ADDOPTS: --junitxml='\$\{\{ runner\.temp \}\}/pytest-floor-([a-z0-9-]+)\.xml'\n",
+                        env.group(1),
+                    )
+                    self.assertIsNotNone(reports, env.group(1))
+                    name = reports.group(1)
                     self.assertNotIn(name, seen)
                     seen[name] = job_id
                     self.assertLess(index + 1, len(steps), "the floor check follows the pytest step")
-                    check = steps[index + 1]
+                    check = re.sub(r"(?m)^[ \t]*#.*\n?", "", steps[index + 1])
                     pytest_if = re.findall(r"(?m)^        if: (.*)$", step)
                     expected = (
                         "      - name: Check the test-count floor of " + name + "\n"
                         + ("        if: " + pytest_if[0] + "\n" if pytest_if else "")
                         + "        shell: " + GUARDED_SHELL + "\n"
-                        + "        run: python -m tools.repo_hygiene.ci_pytest_count_floor --step " + name
+                        + "        run: python tools/repo_hygiene/ci_pytest_count_floor.py --step " + name
                         + " --report $env:RUNNER_TEMP\\pytest-floor-" + name + ".xml\n"
                     )
                     self.assertEqual(check.rstrip("\n") + "\n", expected)

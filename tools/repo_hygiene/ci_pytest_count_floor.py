@@ -1,0 +1,180 @@
+"""Runtime test-count floor for the required pytest steps of .github/workflows/tests.yml.
+
+CI-HYGIENE-PYTEST-RUN-PIN-1. Each required pytest step writes a junit xml report through its own
+step env (``PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-<step>.xml'``; a step env
+overrides a job-level PYTEST_ADDOPTS, and the quotes keep a Windows path's backslashes through
+pytest's shlex split) and the step after it runs
+
+    python tools/repo_hygiene/ci_pytest_count_floor.py --step <step> --report <that report>
+
+(by path, not ``-m``: the merged #948 text checks refuse a ``-m`` token anywhere after the heavy jobs'
+``pytest``; the script imports only the standard library)
+
+which fails the job when the report is missing or unreadable, or when pytest REPORTED (collected and
+not deselected) or RAN (reported and not skipped or xfailed) fewer tests than the step's committed
+floor in ci_pytest_count_floor.json, or when the report records a failed or errored test (the
+pytest step's exit code was swallowed). A text pin on the workflow can be dodged by a spelling it does
+not read (``function python { }``, ``PYTEST_ADDOPTS: --collect-only``, an attached ``-ktest_x``, a
+conftest that deselects or skips); every one of those changes the counts pytest itself reports, so
+this check catches the whole class at run time, whatever the YAML says.
+
+The floor of a step is its measured count minus a margin, ``max(2, ceil(2 % of the count))``, so
+normal test additions (which only raise the counts) never fail and a few environment-dependent skips
+do not either. The baseline is never written by CI and this module has no write path: when a change
+removes tests and a count falls under its floor, that change re-measures the step from a hosted run
+and edits its entry (``measured.run``, ``measured.head``, the counts, both floors) with a new
+``reason`` line saying why, in the same committed diff, where review sees it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+SCHEMA = "ci-pytest-count-floor.v1"
+DEFAULT_BASELINE = Path(__file__).resolve().with_name("ci_pytest_count_floor.json")
+_HEAD = re.compile(r"^[0-9a-f]{40}$")
+
+
+def margin(measured: int) -> int:
+    """How far under its measurement a floor sits: 2 %, at least 2 tests."""
+    return max(2, math.ceil(measured * 0.02))
+
+
+def _count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def baseline_problems(data: object) -> list[str]:
+    """Why a baseline document is not a valid committed floor, or [] when it is."""
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        return [f"baseline: schema is not {SCHEMA!r}"]
+    steps = data.get("steps")
+    if not isinstance(steps, dict) or not steps:
+        return ["baseline: 'steps' is not a non-empty mapping"]
+    problems = []
+    for step, entry in steps.items():
+        if not isinstance(entry, dict):
+            problems.append(f"baseline: step {step!r} is not a mapping")
+            continue
+        measured = entry.get("measured")
+        if not isinstance(entry.get("job"), str) or not entry["job"]:
+            problems.append(f"baseline: step {step!r} names no job")
+        if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+            problems.append(f"baseline: step {step!r} has no reason line")
+        if not isinstance(measured, dict):
+            problems.append(f"baseline: step {step!r} has no measurement")
+            continue
+        if not (isinstance(measured.get("run"), int) and not isinstance(measured.get("run"), bool)):
+            problems.append(f"baseline: step {step!r} measurement names no run id")
+        if not isinstance(measured.get("head"), str) or not _HEAD.match(measured["head"]):
+            problems.append(f"baseline: step {step!r} measurement names no 40-hex head")
+        for kind in ("reported", "ran"):
+            floor, count = entry.get(f"min_{kind}"), measured.get(kind)
+            if not (_count(floor) and _count(count)):
+                problems.append(f"baseline: step {step!r} min_{kind} or measured.{kind} is not a count")
+            elif floor != count - margin(count):
+                problems.append(
+                    f"baseline: step {step!r} min_{kind}={floor} is not measured.{kind} {count} minus the "
+                    f"margin {margin(count)} (= {count - margin(count)}); re-measure instead of moving the floor"
+                )
+        if _count(measured.get("ran")) and _count(measured.get("reported")) and measured["ran"] > measured["reported"]:
+            problems.append(f"baseline: step {step!r} measured more ran than reported tests")
+    return problems
+
+
+def report_counts(report_text: str) -> tuple[int, int]:
+    """(reported, ran) from a pytest junit xml report; raises ValueError when it is not one."""
+    cases = _cases(report_text)
+    return len(cases), sum(1 for case in cases if case.find("skipped") is None)
+
+
+def _failed(report_text: str) -> int:
+    return sum(1 for case in _cases(report_text) if case.find("failure") is not None or case.find("error") is not None)
+
+
+def _cases(report_text: str) -> list[ET.Element]:
+    try:
+        root = ET.fromstring(report_text)
+    except ET.ParseError as exc:
+        raise ValueError(f"the report is not well-formed xml ({exc})") from None
+    if root.tag == "testsuites":
+        suites = root.findall("testsuite")
+    elif root.tag == "testsuite":
+        suites = [root]
+    else:
+        raise ValueError(f"the report's root element is <{root.tag}>, not a junit <testsuites>/<testsuite>")
+    if not suites:
+        raise ValueError("the report holds no <testsuite>")
+    return [case for suite in suites for case in suite.iter("testcase")]
+
+
+def floor_problems(step: str, report_text: str | None, baseline: object) -> list[str]:
+    """Why ``step``'s report breaks its committed floor, or [] when it meets it."""
+    problems = baseline_problems(baseline)
+    if problems:
+        return problems
+    entry = baseline["steps"].get(step)  # type: ignore[index]
+    if entry is None:
+        return [f"{step}: this step has no committed floor in ci_pytest_count_floor.json"]
+    if report_text is None:
+        return [f"{step}: the junit report is missing: pytest never ran, or something other than pytest ran"]
+    try:
+        reported, ran = report_counts(report_text)
+    except ValueError as exc:
+        return [f"{step}: {exc}"]
+    if reported < entry["min_reported"]:
+        problems.append(
+            f"{step}: pytest reported {reported} tests, under the committed floor of {entry['min_reported']} "
+            "(tests were deselected, filtered or not collected)"
+        )
+    if ran < entry["min_ran"]:
+        problems.append(
+            f"{step}: pytest ran {ran} tests, under the committed floor of {entry['min_ran']} "
+            "(tests were skipped, collected only, or not run)"
+        )
+    failed = _failed(report_text)
+    if failed:
+        # The pytest step's own exit code should already have failed the job; a report with failures
+        # reaching this step means that exit code was swallowed, so the floor fails it instead.
+        problems.append(f"{step}: the report records {failed} failed or errored tests")
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--step", required=True)
+    parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
+    args = parser.parse_args(argv)
+    try:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"COUNT FLOOR FAILED {args.step}: cannot read the baseline {args.baseline}: {exc}")
+        return 1
+    try:
+        report_text = args.report.read_text(encoding="utf-8") if args.report.is_file() else None
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"COUNT FLOOR FAILED {args.step}: cannot read the report {args.report}: {exc}")
+        return 1
+    problems = floor_problems(args.step, report_text, baseline)
+    if problems:
+        for problem in problems:
+            print(f"COUNT FLOOR FAILED {problem}")
+        return 1
+    entry = baseline["steps"][args.step]
+    reported, ran = report_counts(report_text)  # type: ignore[arg-type]
+    print(
+        f"COUNT FLOOR OK {args.step}: reported={reported} (floor {entry['min_reported']}) "
+        f"ran={ran} (floor {entry['min_ran']})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
