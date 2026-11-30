@@ -1413,3 +1413,64 @@ TEST(ViewerIdlePolicy, MissingRetrievalWitnessNeverHidesAndShowsAHiddenCursor)
         ASSERT_FALSE(c.hidden());
     }
 }
+
+#ifdef Q_OS_WIN
+// P20 (PLAYER-CURSOR-AUTOHIDE-ROW-BINDING-1, mutation M6b, r6 pass 8 A1): install() itself marks the move history, so a
+// coalesced away-and-back that happens BETWEEN install() and the first idle tick is seen. Entering fullscreen runs
+// remove() (unmarked) then install() and nothing else before the first tick; the history is read at the cursor
+// (500,500) and holds the points the user left behind. In an input-excluded wait the pointer goes to (510,500) and back,
+// and Windows coalesces that into ONE WM_MOUSEMOVE at (500,500), retrieved by the hook before any tick has marked.
+// Expected: install() left the history marked, the app's own same-position move is not movement, and the coalesced
+// excursion is (pending witness). RED control (78630f2d / install without markHistory()): install leaves the history
+// unmarked, the hook judges the move by position alone, and the excursion is lost until a tick marks.
+TEST(ViewerIdlePolicy, InstallMarksTheHistorySoAnExcursionBeforeTheFirstTickIsSeen)
+{
+    viewer_idle::win_hook::HistoryReader savedHistory = viewer_idle::win_hook::historyReader();
+    viewer_idle::win_hook::CursorReader savedCursor = viewer_idle::win_hook::cursorReader();
+    viewer_idle::win_hook::LastInputReader savedInput = viewer_idle::win_hook::lastInputReader();
+    viewer_idle::win_hook::historyReader() = scriptedHistory;
+    viewer_idle::win_hook::cursorReader() = scriptedCursor;
+    viewer_idle::win_hook::lastInputReader() = scriptedLastInput;
+    g_cursor = QPoint(500, 500);
+    g_lastInput = 4000;
+    MOUSEHOOKSTRUCT back = {};
+    back.pt.x = 500;
+    back.pt.y = 500;
+
+    // Entering fullscreen: the previous session's mark is gone (remove), then install() runs, with nothing else
+    // before the first tick. The hook may refuse to install in a headless session; the mark does not depend on it.
+    viewer_idle::win_hook::remove();
+    ASSERT_FALSE(viewer_idle::win_hook::historyMark().marked());
+    setScript({hp(500, 500, 1000), hp(490, 500, 990)});
+    viewer_idle::win_hook::install();
+    // install() seeds the witness at the real cursor; the scripted pointer sits at (500,500).
+    viewer_idle::win_hook::witness().seed(QPoint(500, 500));
+    ASSERT_TRUE(viewer_idle::win_hook::historyMark().marked());
+
+    // The app's own provoked same-position move: nothing in the history moved, so it is not movement.
+    setScript({hp(500, 500, 1050), hp(500, 500, 1000), hp(490, 500, 990)});
+    viewer_idle::win_hook::proc(HC_ACTION, WM_MOUSEMOVE, reinterpret_cast<LPARAM>(&back));
+    ASSERT_FALSE(viewer_idle::win_hook::witness().take());
+    ASSERT_TRUE(viewer_idle::win_hook::historyMark().marked());
+
+    // Away and back before retrieval, coalesced into one move at the starting pixel, before any tick marked.
+    setScript({hp(500, 500, 1200), hp(510, 500, 1100), hp(500, 500, 1050), hp(500, 500, 1000), hp(490, 500, 990)});
+    viewer_idle::win_hook::proc(HC_ACTION, WM_MOUSEMOVE, reinterpret_cast<LPARAM>(&back));
+    ASSERT_TRUE(viewer_idle::win_hook::witness().take());
+    ASSERT_FALSE(viewer_idle::win_hook::historyMark().marked());   // used up; the next tick marks afresh
+
+    // Control: the same excursion with the history left unmarked (what install() leaves without its mark) is judged by
+    // position alone and is not seen.
+    viewer_idle::win_hook::remove();
+    viewer_idle::win_hook::witness().seed(QPoint(500, 500));
+    ASSERT_FALSE(viewer_idle::win_hook::historyMark().marked());
+    setScript({hp(500, 500, 1200), hp(510, 500, 1100), hp(500, 500, 1050), hp(500, 500, 1000), hp(490, 500, 990)});
+    viewer_idle::win_hook::proc(HC_ACTION, WM_MOUSEMOVE, reinterpret_cast<LPARAM>(&back));
+    ASSERT_FALSE(viewer_idle::win_hook::witness().take());
+
+    viewer_idle::win_hook::historyReader() = savedHistory;
+    viewer_idle::win_hook::cursorReader() = savedCursor;
+    viewer_idle::win_hook::lastInputReader() = savedInput;
+    viewer_idle::win_hook::remove();
+}
+#endif
