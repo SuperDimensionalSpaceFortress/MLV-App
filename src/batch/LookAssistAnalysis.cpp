@@ -2179,7 +2179,10 @@ bool lookAssistGradeOwnsGradationCurve( const QString &curve )
 
 QString lookAssistGradationCurveAfterFilmRestore( const QString &currentCurve, const QString &baselineCurve )
 {
-    // Any Look Assist grade's curve (Film's or Kodak Vision3 50D's) goes back to the baseline; a user's edit is kept.
+    // Any Look Assist grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) goes back to the baseline; a user's edit
+    // is kept. Ownership is by shape on purpose, across flavors: a curve any of the three grades lays is owned whichever
+    // flavor the receipt names (docs/look-assist-flavors.md). Binding it to the laying grade is
+    // LOOK-ASSIST-CURVE-OWNERSHIP-BY-LAYING-GRADE-1.
     return lookAssistGradeOwnsGradationCurve( currentCurve ) ? baselineCurve : currentCurve;
 }
 

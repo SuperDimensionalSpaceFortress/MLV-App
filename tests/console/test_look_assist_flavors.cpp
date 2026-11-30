@@ -1408,6 +1408,50 @@ TEST(LookAssistFlavors, CurveOwnershipAndTheDefaultTestAgreeWithAnExactOracleOve
     ASSERT_TRUE( owned > static_cast<int>( bases.size() ) && notOwned > 1000 && defaults > 1 && nonFinite > 1000 );
 }
 
+TEST(LookAssistFlavors, CurveOwnershipIsByShapeAcrossFlavorsSoAnAlexaCurveUnderAFilmReceiptIsRestored)
+{
+    // Pins the documented by-shape design (docs/look-assist-flavors.md; HUB RULING 2026-11-30T18:26:24Z, sol r5 A1
+    // DISTINGUISH): ownership is the union Film || Vision50d || Alexa over the curve's shape, whatever flavor the receipt
+    // names, as master's Film || Vision50d union already was. Binding ownership to the grade that laid the curve needs a
+    // persisted receipt field and is queued as LOOK-ASSIST-CURVE-OWNERSHIP-BY-LAYING-GRADE-1.
+    FlavorEnvGuard guard;
+    qunsetenv( "MLVAPP_LOOK_ASSIST_FLAVOR" );
+    const QString identity = ReceiptSettings().gradationCurve();
+    const QString alexa = lookAssistAlexaGradationCurve( LookAssistScene::Shade );
+    ASSERT_FALSE( lookAssistFilmOwnsGradationCurve( alexa ) );
+    ASSERT_FALSE( lookAssistVision50dOwnsGradationCurve( alexa ) );
+    ASSERT_TRUE( lookAssistGradeOwnsGradationCurve( alexa ) );
+
+    // The adversary's input: a Film receipt, Look Assist off, identity baseline, the current curve exactly Alexa's Shade
+    // curve. The union owns that shape, so the off restore puts the baseline back and clears the field.
+    ReceiptSettings r;
+    r.setLookAssistEnabled( false );
+    r.setLookAssistFlavor( QStringLiteral("film") );
+    r.setLookAssistBaselineGradationCurve( identity );
+    r.setGradationCurve( alexa );
+    ASSERT_FALSE( ReceiptApplier::applyHeadlessLookAssist( &r, nullptr, nullptr, 0 ) );
+    ASSERT_TRUE( r.gradationCurve() == identity );
+    ASSERT_TRUE( r.lookAssistBaselineGradationCurve().isEmpty() );
+
+    // A user's edit (one knot of the Y line moved) is not any grade's shape, so it is kept.
+    QStringList lines = alexa.split( QLatin1Char('?') );
+    QStringList y = lines[0].split( QLatin1Char(';'), Qt::SkipEmptyParts );
+    ASSERT_EQ( 12, y.size() );
+    y[5] = QString::number( y[5].toDouble() + 0.02, 'g', 9 );
+    lines[0] = y.join( QLatin1Char(';') ) + QLatin1Char(';');
+    const QString edited = lines.join( QLatin1Char('?') );
+    ASSERT_FALSE( edited == alexa );
+    ASSERT_FALSE( lookAssistGradeOwnsGradationCurve( edited ) );
+    ReceiptSettings user;
+    user.setLookAssistEnabled( false );
+    user.setLookAssistFlavor( QStringLiteral("film") );
+    user.setLookAssistBaselineGradationCurve( identity );
+    user.setGradationCurve( edited );
+    ASSERT_FALSE( ReceiptApplier::applyHeadlessLookAssist( &user, nullptr, nullptr, 0 ) );
+    ASSERT_TRUE( user.gradationCurve() == edited );
+    ASSERT_TRUE( user.lookAssistBaselineGradationCurve().isEmpty() );
+}
+
 TEST(LookAssistFlavors, TheVision50dReceiptElementIsWrittenAndReadBack)
 {
     // Written: the GUI writer keeps the element for any non-Classic flavor (its two guards are pinned by
