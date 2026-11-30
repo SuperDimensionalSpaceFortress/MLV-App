@@ -1846,6 +1846,50 @@ class RepoHygieneTests(unittest.TestCase):
             ["Batch Compile: no job carries this name"],
         )
 
+    def test_required_guard_step_check_has_no_catastrophic_backtracking(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r5 (CodeQL alert at test_repo_hygiene.py:331, "Inefficient regular expression"):
+        # the step-shape check once ran `(?:          [^\n]*\n?)+$` over the run body, where the indent and the
+        # `[^\n]*` that follows it both match spaces, so a long whitespace line that fails to match at the end
+        # has exponentially many ways to split. The witness is CodeQL's: the prefix `name / env / blank line /
+        # run: |` and then many repetitions of ten spaces. It runs in a child process so a regression times out
+        # instead of hanging the suite.
+        script = (
+            "import json, sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from tools.repo_hygiene.test_repo_hygiene import required_guard_step_problem\n"
+            "n = int(sys.argv[2])\n"
+            "witness = 'name: x\\n        env:\\n          \\n        run: |\\n' + ' ' * (10 * (n + 1)) + '\\n       stray'\n"
+            "valid = ('name: x\\n        env:\\n          GATE: ${{ needs.some-job.result }}\\n'\n"
+            "         '        run: |\\n          echo \"gate: $GATE\"\\n' + ' ' * (10 * n) + '\\n'\n"
+            "         '          test \"$GATE\" = \"success\"')\n"
+            "out = {}\n"
+            "for label, step in (('witness', witness), ('valid', valid)):\n"
+            "    started = time.perf_counter()\n"
+            "    result = required_guard_step_problem(step)\n"
+            "    out[label] = [time.perf_counter() - started, list(result)]\n"
+            "print(json.dumps(out))\n"
+        )
+        for n in (20, 40, 80):
+            with self.subTest(repetitions=n):
+                try:
+                    done = subprocess.run(
+                        [sys.executable, "-c", script, str(ROOT), str(n)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        cwd=str(ROOT),
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"required_guard_step_problem did not return within 15 s for {n} repetitions of ten spaces")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                timings = json.loads(done.stdout.strip().splitlines()[-1])
+                for label, (elapsed, _) in timings.items():
+                    self.assertLess(elapsed, 0.5, f"{label} took {elapsed:.2f} s at {n} repetitions")
+                # The verdicts the YAML shape requires: a run body whose last line is not indented like the
+                # rest is not the name / env / run shape, and a plain whitespace line inside run is harmless.
+                self.assertEqual(timings["witness"][1], [None, "is not the name / env / run shape"])
+                self.assertEqual(timings["valid"][1], ["some-job", None])
+
     def test_route_validators_name_only_the_provider_only_reason(self) -> None:
         # CI-TESTS-WALL-TIME-1 r4 N1: the tooling-only N/A route is gone, so the validators' error text
         # must describe the one reason they accept.
