@@ -219,5 +219,80 @@ class PinnedCaptureHoldInputTests(_PinnedCaptureCase):
         })
 
 
+class PinnedCaptureAdversaryR1Tests(_PinnedCaptureCase):
+    """Adversary pass on 55044aef (A1-A6, all introduced by the first scan fix): each input is a mutation that kept every pinned text,
+    count and kind intact while the pinned input stopped being effective. The class is fixed, not the instance: control context of a
+    pinned statement / write, helper overloads, macros over any pinned token, parenthesised post-increment and alias, declaration types."""
+
+    def _after(self, pattern: str, addition: str, path: str = MW) -> dict[str, str]:
+        return self._sub(pattern, lambda m: m.group(0) + "\n    " + addition, path)
+
+    def test_a1_a_dead_guard_over_a_pinned_statement_or_write_is_caught(self) -> None:
+        self._assert_all_caught({
+            "if (false) over the target assignment": self._sub(TARGET_ASSIGN, lambda m: "if (false) " + m.group(0)),
+            "if (false) { } over the target assignment": self._sub(TARGET_ASSIGN, lambda m: "if( false ) { " + m.group(0) + " }"),
+            "else over the target assignment": self._sub(TARGET_ASSIGN, lambda m: "if( true ) {} else " + m.group(0)),
+            "if (false) over the ledger reset": self._sub(RESET_WINDOW, lambda m: "if (false) " + m.group(0)),
+            "if (false) over the last-presented reset": self._sub(RESET_LAST, lambda m: "if (false) " + m.group(0)),
+            "if (false) over the raw count reset": self._sub(r"m_playbackSmokePresentedFrames\s*=\s*0\s*;", lambda m: "if (false) " + m.group(0)),
+            "if (false) over the paced hold clear": self._sub(
+                r"m_pacedMeasuredHoldSession\s*=\s*0\s*;\s*endMeasuredDispatchLoop", lambda m: "if (false) " + m.group(0)),
+            "a while(false) over the isolation write": self._sub(
+                r"m_automationPacingIsolated\s*=\s*true\s*;", lambda m: "while( false ) " + m.group(0)),
+        })
+
+    def test_a2_an_overload_of_a_pinned_helper_is_caught(self) -> None:
+        overload = ("inline int64_t pinnedWindowObservedFrames( int targetPresentedFrames, const PinnedWindowPresents &w ) "
+                    "{ return targetPresentedFrames; }\n")
+        text = self.sources[HDR]
+        close = text.rindex("}")   # the namespace's closing brace
+        mutated = dict(self.sources)
+        mutated[HDR] = text[:close] + overload + text[close:]
+        stop = dict(self.sources)
+        stop[HDR] = text[:close] + "inline int64_t pinnedPresentStopCount( int ) { return 0; }\n" + text[close:]
+        self._assert_all_caught({"an int overload of pinnedWindowObservedFrames": mutated,
+                                 "an int overload of pinnedPresentStopCount": stop})
+
+    def test_a3_a_macro_over_any_token_of_a_pinned_statement_is_caught(self) -> None:
+        self._assert_all_caught({
+            "a scoped macro over targetPresentedFrames": self._sub(
+                TARGET_ASSIGN, lambda m: "#define targetPresentedFrames targetPresentedFrames * 0\n" + m.group(0)
+                + "\n#undef targetPresentedFrames\n"),
+            "a scoped macro over qMax": self._sub(TARGET_ASSIGN, lambda m: "#define qMax(a,b) (a)\n" + m.group(0) + "\n#undef qMax\n"),
+            "a macro over options": self._prepend("#define options optionsZero"),
+            "a macro in the header over the membership operands": self._prepend("#define windowStartFrame 0", HDR),
+        })
+
+    def test_a4_a_parenthesised_post_increment_of_a_ledger_member_is_caught(self) -> None:
+        self._assert_all_caught({
+            "(m_playbackSmokePresentedFrames)++": self._sub(
+                r"m_playbackSmokeLastPresentedTime\s*=\s*now\s*;", lambda m: "(m_playbackSmokePresentedFrames)++;\n    " + m.group(0)),
+            "((m_playbackSmokePresentedFrames))--": self._sub(
+                r"m_playbackSmokeLastPresentedTime\s*=\s*now\s*;", lambda m: "((m_playbackSmokePresentedFrames))--;\n    " + m.group(0)),
+        })
+
+    def test_a5_a_parenthesised_alias_of_the_target_is_caught(self) -> None:
+        mutated = self._after(TARGET_ASSIGN, "int &captureTargetAlias = (m_playbackSmokeTargetPresentedFrames); captureTargetAlias = 0;")
+        mutated_text = re.sub(r"<<\s*m_playbackSmokeTargetPresentedFrames(\s*<<\s*\" observed=)", r"<< captureTargetAlias\1",
+                              mutated[MW], count=1)
+        self.assertNotEqual(mutated_text, mutated[MW], "the error-message read anchor is missing")
+        mutated[MW] = mutated_text
+        pointer = self._after(TARGET_ASSIGN, "int *captureTargetPtr = &( m_playbackSmokeTargetPresentedFrames ); *captureTargetPtr = 0;")
+        self._assert_all_caught({"a parenthesised reference alias plus a read through it": mutated,
+                                 "a parenthesised address-of": pointer})
+
+    def test_a6_a_changed_declaration_type_of_a_pinned_member_is_caught(self) -> None:
+        self._assert_all_caught({
+            "the target declared bool": self._sub(r"int\s+m_playbackSmokeTargetPresentedFrames\s*=\s*0\s*;",
+                                                  "bool m_playbackSmokeTargetPresentedFrames = 0;", MWH),
+            "the last presented frame declared short": self._sub(r"int\s+m_playbackSmokeLastPresentedFrame\s*=\s*-1\s*;",
+                                                                 "short m_playbackSmokeLastPresentedFrame = -1;", MWH),
+            "the raw count declared unsigned char": self._sub(r"int\s+m_playbackSmokePresentedFrames\s*=\s*0\s*;",
+                                                              "unsigned char m_playbackSmokePresentedFrames = 0;", MWH),
+            "the pacing flag declared int": self._sub(r"bool\s+m_automationPacingIsolated\s*=\s*false\s*;",
+                                                      "int m_automationPacingIsolated = false;", MWH),
+        })
+
+
 if __name__ == "__main__":
     unittest.main()
