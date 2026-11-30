@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 import unittest
 
+from tools.repo_hygiene import app_play_scan as aps
 from tools.repo_hygiene.app_play_scan import scan_app_play_sources
 from tools.repo_hygiene.test_playback_clip_length_gate import _load_play_sources
 
@@ -532,8 +533,21 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
                          "            return m_lookLabelFullscreenShown ? m_lookLabelOverlayText : m_lookLabelText;\n"
                          "        };")
 
+    EXIT_FINDING = "return/throw/break/continue/goto before its last pinned site"
+
     def _before_target(self, addition: str) -> dict[str, str]:
         return self._sub(TARGET_ASSIGN, lambda m: addition + "\n    " + m.group(0))
+
+    def _assert_exit_counted(self, mutations: dict[str, dict[str, str]]) -> None:
+        """Each mutation must raise the EXIT-COUNT finding itself (not merely some finding). Read from the pinned-capture layer alone: it
+        is the layer that owns the count, and it costs well under half a full scan (the CI shards have a budget)."""
+        for name, mutated in mutations.items():
+            with self.subTest(name):
+                text = mutated[MW]
+                blank, keep = aps.strip_cpp(text)
+                problems = aps._scan_pinned_capture(blank, keep, mutated.get(aps.PINNED_CAPTURE_HEADER, ""),
+                                                    mutated.get(aps.HEADER_SOURCE, ""), text)
+                self.assertTrue(any(self.EXIT_FINDING in problem for problem in problems), f"the exit was not counted: {name}: {problems}")
 
     def test_r4_the_master_look_label_lambda_scans_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self._before_target(self.LOOK_LABEL_LAMBDA)), [])
@@ -563,16 +577,15 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
         self.fail("the clean additions are red together but clean one by one")
 
     def test_r4_an_exit_that_leaves_the_function_is_still_caught(self) -> None:
-        self._assert_all_caught({
+        self._assert_exit_counted({
+            # (a throw in a capture-less lambda and a guarded return in a bare block are cases of the property below)
             "a throw inside an invoked lambda": self._before_target("[]() { throw 0; }();"),
-            "a throw inside a capture-less lambda": self._before_target("[] { if( true ) throw 1; }();"),
             "a guarded return just after a lambda closes": self._before_target("auto lambdaThen = []() { return 0; }; if( true ) return 0;"),
             "a return inside a GNU statement expression": self._before_target("int statementExpression = ({ if( true ) return 0; 0; });"),
             "a return inside a statement expression in an array initialiser": self._before_target(
                 "int statementArray[1]{ ({ if( true ) return 0; 0; }) };"),
             "a return inside a statement expression inside a lambda's call arguments": self._before_target(
                 "[]( int ) {}( ({ if( true ) return 0; 0; }) );"),
-            "a guarded return in a bare block after a lambda": self._before_target("{ auto lambdaBare = []{ return 0; }; if( 1 ) return 0; }"),
         })
 
     def test_r4_generated_exits_by_scope_follow_the_grammar(self) -> None:
@@ -602,7 +615,7 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
                 else:
                     bound[f"{keyword} {scope_name}"] = addition
         self.assertEqual((len(leaving), len(bound)), (15, 9))
-        self._assert_all_caught(leaving)
+        self._assert_exit_counted(leaving)
         self._assert_clean_together(bound)
 
 
