@@ -61,7 +61,7 @@
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "81d8a6164f20afab8fe14c97158a4efc07fdc108",
+    "source_state_commit": "2645a5b17a0328d1daae4561543e7bda7e7271de",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
@@ -84,7 +84,7 @@
       "compiler": "MinGW 13.1",
       "evidence": {
         "path": ".github/workflows/tests.yml",
-        "sha256": "a25b3b8d5a569d74e6803bdcae6a2f167777e9f031a016def423296215c17f9b",
+        "sha256": "13f0d3c794ee00c4bd8535b97401893b4d19fb37c0f5d4bf26f2abf9c34b6543",
         "hash_mode": "lf_normalized_sha256"
       }
     },
@@ -111,7 +111,7 @@
       },
       {
         "path": "tests/pipeline/test_gpu_preview_processing.cpp",
-        "sha256": "ca83b4daab45efe654a016ffbf32793d18f5ca37c5d326781332504640625cbd",
+        "sha256": "9cac55367634afbe57a964859b41f686c7a5777794efb907d74a8ee21efd8456",
         "hash_mode": "lf_normalized_sha256"
       }
     ],
