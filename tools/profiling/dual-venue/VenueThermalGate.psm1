@@ -28,9 +28,10 @@ Import-Module (Join-Path $PSScriptRoot 'VenueRawJson.psm1') -DisableNameChecking
 
 $script:HeatMaxThrottledRows = 6
 $script:HeatMeanMaxC = 88.0
-# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the start-heat ceiling for UNPACED CPU legs only (Get-VenueUnpacedCpuStartHeat). Derived from the r1 receipts of
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, applied to EVERY leg by BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1: the start-heat ceiling (Get-VenueUnpacedCpuStartHeat; the name is #936's, the verdict is
+# the same for a paced or CUDA leg). Derived from the r1 receipts of
 # BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1: the largest start mean with no fps loss beyond noise was 63.7 C (0 throttled rows); the smallest with a loss was 70.2 C; 66 C sits
-# inside that interval. Invoke-VenueLeaseBatch.ps1 -UnpacedCpuStartMaxMeanC / -UnpacedCpuStartMaxThrottledRows carry the same defaults (test_venue_thermal_gate.py holds them equal).
+# inside that interval. Invoke-VenueLeaseBatch.ps1 -StartMaxMeanC / -StartMaxThrottledRows (aliases -UnpacedCpuStartMax*) carry the same defaults (test_venue_thermal_gate.py holds them equal).
 $script:UnpacedCpuStartMeanMaxC = 66.0
 $script:UnpacedCpuStartMaxThrottledRows = 0
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -139,7 +140,9 @@ function Get-VenueHeatVerdict {
 }
 
 function Test-VenueUnpacedCpuLeg {
-    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the one class the tighter start-heat gate applies to: an UNPACED leg (its spec's generatorArgs.unpaced is the JSON boolean true) on the CPU
+    # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1: the start-heat ceiling now covers EVERY leg; this class decides only what an UNREADABLE reading means: for an unpaced CPU leg unknown is never cool
+    # (it waits, then runs tagged), for any other leg unknown stays ungated as item 10 says.
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the class: an UNPACED leg (its spec's generatorArgs.unpaced is the JSON boolean true) on the CPU
     # backend. Paced legs and CUDA legs keep the agent's rule alone. -Unpaced must be a real boolean true: the text "true", 1, an array or $null is not "unpaced" (a leg that is
     # not known to be unpaced is not gated by the stricter rule, which only ever ADDS a wait). -Backend is compared as the runner names it, case-insensitively, exactly 'cpu': an empty
     # backend (the spec's own default) is not classified here.
