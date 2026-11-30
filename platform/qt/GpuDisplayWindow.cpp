@@ -433,8 +433,8 @@ void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)
     // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the window holds exactly one pending frame, not a
     // queue. Its fate lives in m_presentFateSlot, which only the fate hooks write: a frame
     // still open there was accepted and never seen by a paint, so this submission supersedes
-    // it. (The old test, m_texturePresentationActive, is also dropped by refusals, clears,
-    // staged-slot adoption and texture loss, so a painted frame read as superseded.) The slot
+    // it. (The old test, the texture-presentation flag paintGL sets, is also dropped by refusals,
+    // clears, staged-slot adoption and texture loss, so a painted frame read as superseded.) The slot
     // moves even outside a session, so a frame accepted after one gate cannot be counted as
     // superseded in the next; only the counting is session-gated (counters == nullptr).
     GpuWindowSwapTelemetryCounters *counters =
