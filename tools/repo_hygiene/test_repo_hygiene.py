@@ -195,6 +195,14 @@ def merge_group_trigger_problem(trigger_section: str) -> str | None:
     return None
 
 
+# CI-TESTS-WALL-TIME-1: shard 8's guardrails step gave these to repo-hygiene-python-windows-slot-heavy.
+SLOT_HEAVY_PATHS = [
+    "tests\\coordination\\test_heavy_slot_ab.py",
+    "tests\\coordination\\test_heavy_slot_order_proof.py",
+    "tests\\coordination\\test_lane_dirty_save.py",
+]
+
+
 class RepoHygieneTests(unittest.TestCase):
     def test_job_timeout_pin_rejects_an_absent_or_unbounded_deadline(self) -> None:
         def workflow(job_header: str) -> str:
@@ -932,7 +940,7 @@ class RepoHygieneTests(unittest.TestCase):
         bridge_workflow = (ROOT / ".github" / "workflows" / "factory-bridge.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(workflow.count('python-version-file: ".python-version"'), 10)
+        self.assertEqual(workflow.count('python-version-file: ".python-version"'), 11)
         self.assertEqual(bridge_workflow.count('python-version-file: ".python-version"'), 1)
         # The moved job retains the same locked dependency policy; count both
         # reviewed workflow surfaces so relocation cannot weaken its checks.
@@ -951,7 +959,7 @@ class RepoHygieneTests(unittest.TestCase):
             for line in workflow.splitlines()
             if "-m pip install " in line
         ]
-        self.assertEqual(len(install_lines), 21)
+        self.assertEqual(len(install_lines), 23)
         for line in install_lines:
             for required_flag in (
                 "--disable-pip-version-check",
@@ -963,7 +971,7 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(required_flag, line, f"unsafe Python install command: {line}")
             lock_path = line.rsplit(" -r ", 1)[1].strip()
             self.assertIn(lock_path, allowed_locks, f"unapproved Python lock: {lock_path}")
-        self.assertEqual(workflow.count("python -m pip check"), 10)
+        self.assertEqual(workflow.count("python -m pip check"), 11)
 
         observed_locks: dict[str, dict[str, str]] = {}
         for relative_path, roots in PYTHON_LOCK_ROOTS.items():
@@ -1075,12 +1083,14 @@ class RepoHygieneTests(unittest.TestCase):
 
         expected_timeouts = {
             "protected-check-route": 10,
+            "windows-dispatch-order": 5,
             "repo-hygiene-python-ubuntu-shard": 30,
             "repo-hygiene-python": 5,
             "repo-hygiene-python-windows-shard": 50,
             "repo-hygiene-python-windows-containment": 45,
             "repo-hygiene-python-windows-coordination-heavy": 45,
             "repo-hygiene-python-windows-guardrails-heavy": 45,
+            "repo-hygiene-python-windows-slot-heavy": 45,
             "repo-hygiene-python-windows-unittest-heavy": 50,
             "repo-hygiene-python-windows": 5,
             "windows-product-oracles-part": 60,
@@ -1096,7 +1106,7 @@ class RepoHygieneTests(unittest.TestCase):
         expected_remote_uses = [
             ("actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09", "v5"),
             ("actions/setup-python", "ece7cb06caefa5fff74198d8649806c4678c61a1", "v6"),
-        ] * 10 + [
+        ] * 11 + [
             ("actions/upload-artifact", "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", "v7"),
         ] * 3
         uses_entries = []
@@ -1135,7 +1145,7 @@ class RepoHygieneTests(unittest.TestCase):
             r"\s+persist-credentials: false\s*$",
             workflow,
         )
-        self.assertEqual(len(checkout_blocks), 10)
+        self.assertEqual(len(checkout_blocks), 11)
 
         aqt_steps = re.findall(
             r"(?ms)^      - name: Install Qt 6\.10\.2 \+ MinGW 13\.1\r?\n"
@@ -1312,6 +1322,7 @@ class RepoHygieneTests(unittest.TestCase):
                         f"    needs: [{shard_id}, repo-hygiene-python-windows-containment, "
                         "repo-hygiene-python-windows-coordination-heavy, "
                         "repo-hygiene-python-windows-guardrails-heavy, "
+                        "repo-hygiene-python-windows-slot-heavy, "
                         "repo-hygiene-python-windows-unittest-heavy]",
                         aggregator,
                     )
@@ -1326,6 +1337,9 @@ class RepoHygieneTests(unittest.TestCase):
                     # And the unittest heavy job (CI-WINDOWS-UNITTEST-SHARD-8-1).
                     self.assertIn("needs.repo-hygiene-python-windows-unittest-heavy.result", aggregator)
                     self.assertIn('test "$UNITTEST_HEAVY_RESULT" = "success"', aggregator)
+                    # And the heavy slot job (CI-TESTS-WALL-TIME-1).
+                    self.assertIn("needs.repo-hygiene-python-windows-slot-heavy.result", aggregator)
+                    self.assertIn('test "$SLOT_HEAVY_RESULT" = "success"', aggregator)
                 else:
                     self.assertIn(f"    needs: {shard_id}", aggregator)
                 self.assertIn(f"needs.{shard_id}.result", aggregator)
@@ -1400,7 +1414,7 @@ class RepoHygieneTests(unittest.TestCase):
         # ...plus test_build_guard.py, which the heavy guardrails job runs (CI-SHARD8-GUARDRAILS-COST-2 r2).
         self.assertEqual(
             re.findall(r"--ignore=(\S+)", strip_comments(shard_job)),
-            [containment_path, *heavy_paths, "tests\\coordination\\test_build_guard.py"],
+            [containment_path, *heavy_paths, "tests\\coordination\\test_build_guard.py", *SLOT_HEAVY_PATHS],
         )
         self.assertEqual(re.findall(r"pytest (\S+)", strip_comments(containment_job)), [containment_path])
 
@@ -1477,6 +1491,50 @@ class RepoHygieneTests(unittest.TestCase):
         )
         # A condition would let the job skip, and the aggregate would then be the only guard.
         self.assertNotRegex(strip_comments(heavy_job), r"(?m)^    if:")
+
+    def test_heavy_slot_files_run_in_exactly_one_windows_job(self) -> None:
+        # CI-TESTS-WALL-TIME-1: the three slowest files of shard 8's guardrails step.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        slot_id = "repo-hygiene-python-windows-slot-heavy"
+        shard_job = self._workflow_job(workflow, "repo-hygiene-python-windows-shard")
+        slot_job = self._workflow_job(workflow, slot_id)
+
+        def strip_comments(text: str) -> str:
+            return re.sub(r"(?m)^\s*#.*$", "", text)
+
+        tokens = strip_comments(slot_job).replace("`", " ").split()
+        self.assertEqual([t for t in tokens if t.startswith(("tests\\", "tools\\"))], SLOT_HEAVY_PATHS)
+        self.assertEqual(sum(1 for t in tokens if t == "pytest"), 1)
+        command = tokens[tokens.index("pytest") + 1 :]
+        for narrowing in ("--ignore", "--deselect", "--ignore-glob"):
+            self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
+        for narrowing in ("-k", "-m"):
+            self.assertNotIn(narrowing, command)
+        shard_tokens = strip_comments(shard_job).replace("`", " ").split()
+        for path in SLOT_HEAVY_PATHS:
+            self.assertIn(f"--ignore={path}", shard_tokens)
+
+        jobs_text = workflow[workflow.index("\njobs:") :]
+        job_ids = re.findall(r"(?m)^  ([a-z0-9-]+):\r?$", jobs_text)
+        for path in SLOT_HEAVY_PATHS:
+            with self.subTest(path=path):
+                collectors = []
+                for job_id in job_ids:
+                    job_tokens = strip_comments(self._workflow_job(workflow, job_id)).replace("`", " ").split()
+                    ignored = f"--ignore={path}" in job_tokens
+                    directory = path.rsplit("\\", 1)[0]
+                    if path in job_tokens or (directory in job_tokens and not ignored):
+                        collectors.append(job_id)
+                self.assertEqual(collectors, [slot_id])
+
+        def setup_steps(job: str, first_own_step: str) -> str:
+            return job[job.index("      - uses: actions/checkout@") : job.index(first_own_step)]
+
+        self.assertEqual(
+            setup_steps(slot_job, "      - name: Run heavy slot and dirty-save tests"),
+            setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
+        )
+        self.assertNotRegex(strip_comments(slot_job), r"(?m)^    if:")
 
     def test_heavy_guardrail_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -2120,8 +2178,8 @@ class RepoHygieneTests(unittest.TestCase):
 
         expected_remote_inventory = Counter(
             {
-                ("actions/checkout", "v5"): 16,
-                ("actions/setup-python", "v6"): 15,
+                ("actions/checkout", "v5"): 17,
+                ("actions/setup-python", "v6"): 16,
                 ("actions/upload-artifact", "v7"): 13,
                 ("ConorMacBride/install-package", "v1"): 3,
             }

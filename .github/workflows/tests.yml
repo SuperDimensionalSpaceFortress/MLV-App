@@ -258,6 +258,9 @@ jobs:
             --ignore=tests\coordination\test_doctrine_outbox_hooks.py `
             --ignore=tests\coordination\test_retire_lane_worktree.py `
             --ignore=tests\coordination\test_build_guard.py `
+            --ignore=tests\coordination\test_heavy_slot_ab.py `
+            --ignore=tests\coordination\test_heavy_slot_order_proof.py `
+            --ignore=tests\coordination\test_lane_dirty_save.py `
             -q
 
       - name: Run demote-factory-bridge refusal-path tests
@@ -353,6 +356,48 @@ jobs:
             tests\coordination\test_retire_lane_worktree.py `
             -q
 
+  repo-hygiene-python-windows-slot-heavy:
+    # CI-TESTS-WALL-TIME-1. Shard 8's guardrails step ran 25-34 min (1500-2056 s over three green runs of
+    # 2026-11-29) and shard 8 was the longest job of run 46328059179 (39.3 min). Mapping its `-q` progress
+    # lines onto the collection order: test_heavy_slot_ab.py about 464 s, test_heavy_slot_order_proof.py
+    # about 340 s and test_lane_dirty_save.py about 267 s, about 18 min together. They run here, in parallel
+    # with the shard matrix, and shard 8 ignores exactly these three files, so each is collected in exactly
+    # one job. The aggregate `Repo Hygiene Python (windows-latest)` below requires this job, so a failed,
+    # cancelled or skipped run still fails the required check.
+    name: Repo Hygiene Python windows slot heavy
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    runs-on: windows-latest
+    # About 20 min expected (18 min of tests plus setup); 45 leaves more than 2x for runner variance, the
+    # same cap as the other split-out coordination jobs.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: ".python-version"
+
+      - name: Install repo hygiene test dependencies
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: |
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/pip.txt
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/repo-hygiene.txt
+          python -m pip check
+
+      - name: Run heavy slot and dirty-save tests
+        shell: pwsh
+        run: |
+          python -m pytest `
+            tests\coordination\test_heavy_slot_ab.py `
+            tests\coordination\test_heavy_slot_order_proof.py `
+            tests\coordination\test_lane_dirty_save.py `
+            -q
+
   repo-hygiene-python-windows-guardrails-heavy:
     # CI-SHARD8-GUARDRAILS-COST-2 r2. Shard 8's "Run coordination and self-healing guardrails" step
     # was 38-48 min of a 42-51 min job with a 50 min cap (merge_group run 41756920548 was cancelled
@@ -412,7 +457,11 @@ jobs:
     # 42597216 left 57 s of slack across 7 shards plus 11 parts at the 85 % limit (19275 s of weight).
     # Fourteen parts since CI-WINDOWS-UNITTEST-SHARD-HEADROOM-3 r2: seven light shards and twelve parts sat
     # on the limit with no headroom, so eight light classes moved into the heavy set and parts went 12 -> 14.
-    name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/14
+    # Twenty-three parts since CI-TESTS-WALL-TIME-1: re-derived from hosted logs the windows suite weighs about 28300 s,
+    # not the 20400 s the table held, so jobs expected at 24 min ran 33-43 min (heavy part 2/14 up to 45). Three
+    # venue-lease-batch classes that alone exceeded one part were split in two, 19 more classes moved here, and
+    # parts went 14 -> 23: every part and light shard is expected at or under 92 % of the 1074 s limit.
+    name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/23
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     runs-on: windows-latest
@@ -421,7 +470,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
 
     steps:
       - name: Record the job start for the shard budget clock
@@ -459,7 +508,7 @@ jobs:
     # (not `!cancelled()`) keeps it running when the whole run is cancelled, so a cancel
     # leaves the required check failed rather than condition-skipped, which GitHub accepts.
     name: Repo Hygiene Python (windows-latest)
-    needs: [repo-hygiene-python-windows-shard, repo-hygiene-python-windows-containment, repo-hygiene-python-windows-coordination-heavy, repo-hygiene-python-windows-guardrails-heavy, repo-hygiene-python-windows-unittest-heavy]
+    needs: [repo-hygiene-python-windows-shard, repo-hygiene-python-windows-containment, repo-hygiene-python-windows-coordination-heavy, repo-hygiene-python-windows-guardrails-heavy, repo-hygiene-python-windows-slot-heavy, repo-hygiene-python-windows-unittest-heavy]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -491,6 +540,13 @@ jobs:
         run: |
           echo "windows guardrails heavy result: $GUARDRAILS_HEAVY_RESULT"
           test "$GUARDRAILS_HEAVY_RESULT" = "success"
+
+      - name: Require the heavy slot job to have passed
+        env:
+          SLOT_HEAVY_RESULT: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}
+        run: |
+          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"
+          test "$SLOT_HEAVY_RESULT" = "success"
 
       - name: Require the heavy unittest job to have passed
         env:
@@ -539,8 +595,8 @@ jobs:
           if ($head -ne $env:EXPECTED_ROUTE_HEAD) { throw "protected-check head mismatch" }
           if ($tree -notmatch '^[0-9a-f]{40}$') { throw "protected-check tree malformed" }
           if ($diff -notmatch '^[0-9a-f]{64}$') { throw "protected-check diff digest malformed" }
-          if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {
-            throw "product N/A lacks the exact provider-only reason"
+          if ($route -eq 'false' -and $reason -notin @('EXPLICIT_NA_PROVIDER_CONTROL_ONLY', 'EXPLICIT_NA_TOOLING_ONLY')) {
+            throw "product N/A lacks an exact non-product reason"
           }
           if ($route -eq 'true' -and $reason -notin @('ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES', 'UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES', 'MANUAL_DISPATCH_RUN_REAL_ORACLES', 'MERGE_GROUP_RUN_REAL_ORACLES')) {
             throw "product run lacks a recognized fail-closed reason"
@@ -1078,8 +1134,8 @@ jobs:
           if ($head -ne $env:EXPECTED_ROUTE_HEAD) { throw "protected-check head mismatch" }
           if ($tree -notmatch '^[0-9a-f]{40}$') { throw "protected-check tree malformed" }
           if ($diff -notmatch '^[0-9a-f]{64}$') { throw "protected-check diff digest malformed" }
-          if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {
-            throw "GUI N/A lacks the exact provider-only reason"
+          if ($route -eq 'false' -and $reason -notin @('EXPLICIT_NA_PROVIDER_CONTROL_ONLY', 'EXPLICIT_NA_TOOLING_ONLY')) {
+            throw "GUI N/A lacks an exact non-product reason"
           }
           if ($route -eq 'true' -and $reason -notin @('ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES', 'UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES', 'MANUAL_DISPATCH_RUN_REAL_ORACLES', 'MERGE_GROUP_RUN_REAL_ORACLES')) {
             throw "GUI run lacks a recognized fail-closed reason"
