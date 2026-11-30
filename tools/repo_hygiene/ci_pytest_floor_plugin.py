@@ -45,8 +45,12 @@ def _dotted(path: object, base: Path) -> str:
         rel = Path(str(path)).resolve().relative_to(base)
     except (TypeError, ValueError, OSError):
         return ""
+    # A path that is the base itself (a node id with an empty file part: a nested pytest on a file
+    # outside its rootdir) has no name and no dotted spelling; it must not raise inside pytest.
+    if not rel.name or rel.suffix != ".py":
+        return ""
     parts = rel.with_suffix("").parts
-    if rel.suffix != ".py" or not parts or not all(part.isidentifier() for part in parts):
+    if not parts or not all(part.isidentifier() for part in parts):
         return ""
     return ".".join(parts)
 
