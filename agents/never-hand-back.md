@@ -17,9 +17,11 @@ If you are about to ask the owner to do something, first name the route an agent
 
 Run three adversarial agents in one message: one argues against the default, one finds what outranks it in the plan, queue and rulings, and one is the post-mortem that ties each claim to evidence. Synthesize, act in the same turn, then report what was done and what stays open. The owner's veto stays open after the fact; do not wait for it first.
 
+Two limits. First, this rule never waives an approval gate the repo's own docs set (a golden re-bless, the closeout content review, anything that says a human must approve). The hub takes the documented approval or delegation path, and where that path truly needs the owner, it records that as one open item. It does not act around the gate. Second, a lane that cannot start agents (a read-only key, or any lane whose containment denies Agent/Task) does not run the swarm itself. It states the fork and its evidence in its verdict or receipt for the hub to adjudicate, and does not ask the owner.
+
 ## 3. Merges and keys go to the hub, not to the owner
 
-A side session never relays merges, keys or the merge queue through the owner. Send them to the hub session with SendMessage. Include:
+A side session never relays merges, keys or the merge queue through the owner. An interactive side session sends them to the hub session with SendMessage. A lane without a message tool (a review key, a producer) hands off through its verdict, receipt or summary file, which the launcher and the hub collect; that is its route. Include:
 
 - the PR numbers, their heads and the merge order;
 - the evidence for each;
@@ -39,4 +41,4 @@ State each such item once, together with the route you already tried. Anything e
 
 ## 5. GUI checks over SSH
 
-A GUI run started over SSH lands in Session 0, which uses the Intel iGPU, not the 4090. Use the GPU preference setting that selects the high-performance GPU, run in the console session, or use a headless CLI equivalent. A Session 0 result is not evidence about the 4090.
+A GUI run started over SSH lands in Session 0, which uses the Intel iGPU, not the 4090. A Session 0 result is not evidence about the 4090. Do not change the owner's Windows graphics settings to get around it (NA-8). Run the GUI check in the console session through the tracked profiling runners, or use a headless CLI equivalent when the check does not need a window. If the console is locked and the check needs a window, that is physical presence: state it once, with the route you tried.
