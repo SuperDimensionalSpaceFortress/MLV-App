@@ -520,6 +520,82 @@ class PinnedCaptureAdversaryR3FixTests(_AdversaryR3Case):
         })
 
 
+class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
+    """r4 (hosted CI on c2620052, merge ref with master 58a0353f): LOOK-LABEL-PLAYBACK-INFO-1 added a local lambda to
+    MainWindow::runGuiPlaybackSmoke whose body is `return ...;`. A lambda's return / break / continue / goto bind to the lambda, never to
+    the function that holds it, so they cannot make a pinned site unreachable; the exit count went 50 -> 51 on that alone. The class: an
+    exit is attributed to the innermost function-like scope, and only a `throw` (which leaves an invoked lambda) still counts from inside
+    one. The mutations that kill a pinned site must still go red."""
+
+    # the exact construct master added (platform/qt/MainWindow.cpp, LOOK-LABEL-PLAYBACK-INFO-1), byte for byte apart from indentation
+    LOOK_LABEL_LAMBDA = ("const auto lookLabelExpectedDrawn = [this]() {\n"
+                         "            return m_lookLabelFullscreenShown ? m_lookLabelOverlayText : m_lookLabelText;\n"
+                         "        };")
+
+    def _before_target(self, addition: str) -> dict[str, str]:
+        return self._sub(TARGET_ASSIGN, lambda m: addition + "\n    " + m.group(0))
+
+    def test_r4_the_master_look_label_lambda_scans_clean(self) -> None:
+        self.assertEqual(scan_app_play_sources(self._before_target(self.LOOK_LABEL_LAMBDA)), [])
+
+    def test_r4_exits_bound_to_a_lambda_scan_clean(self) -> None:
+        clean = {
+            "a capture-less lambda with no parameter list": "auto lambdaNoParams = [&] { return 0; };",
+            "a mutable lambda with a trailing return type": "auto lambdaMutable = [=]() mutable -> int { return 1; };",
+            "a noexcept lambda": "auto lambdaNoexcept = []( int v ) noexcept { if( v ) return v; return 0; };",
+            "a lambda with its own loop": ("auto lambdaLoop = []() { for( int i = 0; i < 2; ++i ) { if( i ) break; continue; } "
+                                           "switch( 1 ) { case 1: break; } return 0; };"),
+            "a lambda inside a lambda": "auto lambdaOuter = []() { auto lambdaInner = []() -> int { return 1; }; return lambdaInner(); };",
+            "a lambda passed as an argument": "std::function<int()> lambdaArg( []() { return 2; } );",
+            "a lambda returned from a lambda": "auto lambdaMaker = []() { return []() { return 3; }; };",
+            "a lambda inside an initialiser": "int lambdaInit[1]{ []() { return 4; }() };",
+        }
+        for name, addition in clean.items():
+            with self.subTest(name):
+                self.assertEqual(scan_app_play_sources(self._before_target(addition)), [])
+
+    def test_r4_an_exit_that_leaves_the_function_is_still_caught(self) -> None:
+        self._assert_all_caught({
+            "a throw inside an invoked lambda": self._before_target("[]() { throw 0; }();"),
+            "a throw inside a capture-less lambda": self._before_target("[] { if( true ) throw 1; }();"),
+            "a guarded return just after a lambda closes": self._before_target("auto lambdaThen = []() { return 0; }; if( true ) return 0;"),
+            "a return inside a GNU statement expression": self._before_target("int statementExpression = ({ if( true ) return 0; 0; });"),
+            "a return inside a statement expression in an array initialiser": self._before_target(
+                "int statementArray[1]{ ({ if( true ) return 0; 0; }) };"),
+            "a return inside a statement expression inside a lambda's call arguments": self._before_target(
+                "[]( int ) {}( ({ if( true ) return 0; 0; }) );"),
+            "a guarded return in a bare block after a lambda": self._before_target("{ auto lambdaBare = []{ return 0; }; if( 1 ) return 0; }"),
+        })
+
+    def test_r4_generated_exits_by_scope_follow_the_grammar(self) -> None:
+        """Property: every exit keyword x every enclosing scope, checked against the grammar's oracle -- an exit leaves the function iff it is
+        a `throw` (it propagates out of an invoked lambda) or no lambda body encloses it. The scan goes red exactly when it leaves."""
+        exits = {"return": "if( true ) return 0;", "throw": "if( true ) throw 0;", "break": "for( ;; ) { if( true ) break; }",
+                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }", "goto": "if( true ) goto scopeLabel; scopeLabel: ;"}
+        # (wrapper with `{}` where the exit goes, does a lambda body enclose the exit); outside a lambda even a break / continue of its own
+        # loop is one of the function's counted exits (every exit before the last pinned site is reviewed by count)
+        scopes = {
+            "bare": ("{}", False),
+            "in a bare block": ("{ {} }", False),
+            "in an if block": ("if( options.targetPresentedFrames >= 0 ) { {} }", False),
+            "in an invoked lambda": ("[&]() { {} return 0; }();", True),
+            "in a capture-less lambda": ("auto scopeLambda = [] { {} };", True),
+            "in a lambda in a lambda": ("auto scopeOuter = []() { auto scopeInner = [&]() mutable { {} }; };", True),
+            "in a statement expression": ("(void)({ {} 0; });", False),
+        }
+        for keyword, exit_text in exits.items():
+            for scope_name, (wrapper, in_lambda) in scopes.items():
+                addition = wrapper.replace("{}", exit_text, 1)
+                # a goto stays refused anywhere in a pinned function (the r3 B1 rule), so it is red in every scope
+                leaves = keyword in ("throw", "goto") or not in_lambda
+                with self.subTest(f"{keyword} {scope_name}"):
+                    problems = scan_app_play_sources(self._before_target(addition))
+                    if leaves:
+                        self.assertTrue(problems, f"not red: {addition}")
+                    else:
+                        self.assertEqual(problems, [], f"red on a lambda-bound exit: {addition}")
+
+
 class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
     """Fable H4: a #define of an unrelated generic word that only the pinned-capture statements happen to contain fails with a message that
     names the pinned capture, not the source-frame counter."""
