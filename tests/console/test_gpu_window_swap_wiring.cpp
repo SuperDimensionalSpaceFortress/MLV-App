@@ -329,14 +329,45 @@ QString acceptFateHookBody(const QString & source)
     return source.mid(at, next - at);
 }
 
-// Drops // line comments and /* */ block comments (string literals in this file never hold
-// either marker next to the slot's name), so a census counts code, not prose.
+// Drops // line comments and /* */ block comments OUTSIDE string and character literals, so a
+// census counts code, not prose, and a "//" inside a literal (a URL in a log line) can never
+// hide the live code after it on the same line (adversary r1 pass 2 A1). A literal keeps its
+// quotes and loses its contents (escapes included), so text spelled inside a log string is not
+// code either; a newline is kept for every line comment dropped.
 QString stripCommentsInFateTest(const QString & source)
 {
-    QString code = source;
-    code.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"),
-                                   QRegularExpression::DotMatchesEverythingOption));
-    code.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
+    QString code;
+    code.reserve(source.size());
+    enum class State { Code, String, Char, LineComment, BlockComment };
+    State state = State::Code;
+    const int n = static_cast<int>(source.size());
+    for (int i = 0; i < n; ++i) {
+        const QChar c = source.at(i);
+        const QChar next = i + 1 < n ? source.at(i + 1) : QChar();
+        switch (state) {
+        case State::Code:
+            if (c == QLatin1Char('/') && next == QLatin1Char('/')) { state = State::LineComment; ++i; }
+            else if (c == QLatin1Char('/') && next == QLatin1Char('*')) { state = State::BlockComment; ++i; code += QLatin1Char(' '); }
+            else {
+                if (c == QLatin1Char('"')) state = State::String;
+                else if (c == QLatin1Char('\'')) state = State::Char;
+                code += c;
+            }
+            break;
+        case State::String:
+        case State::Char:
+            if (c == QLatin1Char('\\') && i + 1 < n) { ++i; }
+            else if ((state == State::String && c == QLatin1Char('"'))
+                  || (state == State::Char && c == QLatin1Char('\''))) { code += c; state = State::Code; }
+            break;
+        case State::LineComment:
+            if (c == QLatin1Char('\n')) { code += c; state = State::Code; }
+            break;
+        case State::BlockComment:
+            if (c == QLatin1Char('*') && next == QLatin1Char('/')) { state = State::Code; ++i; }
+            break;
+        }
+    }
     return code;
 }
 
@@ -350,7 +381,41 @@ int countMatchesInFateTest(const QString & haystack, const QString & pattern)
     }
     return count;
 }
+
+// Every direct write to the fate slot or its fields, in code (comments dropped): plain or
+// compound assignment, prefix or postfix increment/decrement.
+int fateSlotWriteCount(const QString & source)
+{
+    const QString code = stripCommentsInFateTest(source);
+    return countMatchesInFateTest(code, QStringLiteral(
+               "\\bm_presentFateSlot\\b(\\s*\\.\\s*\\w+)?\\s*(=(?!=)|[-+*/%|&^]=|<<=|>>=|\\+\\+|--)"))
+         + countMatchesInFateTest(code, QStringLiteral("(\\+\\+|--)\\s*(\\w+\\s*->\\s*)?m_presentFateSlot\\b"));
+}
 } // namespace
+
+TEST(GpuWindowPresentFateWiring, SlotWriteCensusSeesWritesBehindLiteralsAndCompoundOperators)
+{
+    // The census must not be blinded: a "//" inside a string literal is not a comment
+    // (adversary r1 pass 2 A1), and compound operators are writes (pass 1 A1).
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    ASSERT_EQ(0, fateSlotWriteCount(source));
+    const QString anchor = QStringLiteral("m_tailClock.start();");
+    ASSERT_EQ(1, countOccurrences(source, anchor));
+    const auto injected = [&](const QString & line) {
+        QString mutated = source;
+        mutated.replace(anchor, anchor + QStringLiteral("\n    ") + line);
+        return fateSlotWriteCount(mutated);
+    };
+    ASSERT_EQ(1, injected(QStringLiteral("qInfo() << \"https://example.invalid\"; m_presentFateSlot.open = true;")));
+    ASSERT_EQ(1, injected(QStringLiteral("qInfo() << \"a /* b\"; m_presentFateSlot.serial = 3; // */")));
+    ASSERT_EQ(1, injected(QStringLiteral("const char q = '\"'; m_presentFateSlot.open |= true;")));
+    ASSERT_EQ(1, injected(QStringLiteral("++m_presentFateSlot.serial;")));
+    ASSERT_EQ(1, injected(QStringLiteral("m_presentFateSlot = GpuWindowPresentFateSlot();")));
+    // ...while a write that only appears inside a comment or a literal is not one.
+    ASSERT_EQ(0, injected(QStringLiteral("// m_presentFateSlot.open = true;")));
+    ASSERT_EQ(0, injected(QStringLiteral("/* m_presentFateSlot.open = true; */")));
+    ASSERT_EQ(0, injected(QStringLiteral("qInfo() << \"m_presentFateSlot.open = true\";")));
+}
 
 // Rewritten by GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1 (the old shape pinned the defect itself,
 // "if ( !m_pendingPresentationSerialValid || m_texturePresentationActive ) return;"). New
@@ -447,9 +512,7 @@ TEST(GpuWindowPresentFateWiring, EveryFateHookChecksTelemetryEnabledFirstAndCoun
     // (plain or compound assignment, increment or decrement; adversary r1 A1: "|=" slipped past
     // a plain-"=" census).
     const QString code = stripCommentsInFateTest(source);
-    ASSERT_EQ(0, countMatchesInFateTest(code, QStringLiteral(
-        "\\bm_presentFateSlot\\b(\\s*\\.\\s*\\w+)?\\s*(=(?!=)|[-+*/%|&^]=|<<=|>>=|\\+\\+|--)")));
-    ASSERT_EQ(0, countMatchesInFateTest(code, QStringLiteral("(\\+\\+|--)\\s*(\\w+\\s*->\\s*)?m_presentFateSlot\\b")));
+    ASSERT_EQ(0, fateSlotWriteCount(source));
     // ...and every code mention of the slot is one of these eight, each in its own hook, so an
     // alias (a reference or pointer taken elsewhere) or a new writer cannot appear unpinned.
     struct SlotUse { const char *begin; const char *end; const char *use; };

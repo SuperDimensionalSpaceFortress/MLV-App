@@ -326,9 +326,12 @@ private:
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */
     static void swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOpenGLContext *glContext);
     /* Fate telemetry (CUDA-PLAYBACK-PRESENT-CADENCE-1; GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1):
-     * the ACCEPT hook, called by setPresentedImage() and by
+     * the ACCEPT hook, called by setPresentedImage() at its top and by
      * setPresentedGpuPlaybackReconAmazePostWbTexture() once it has accepted the frame, before
-     * either mutates any pending state, with the NEW submission's presentationSerial. It
+     * either writes the new frame's pending serial, with the NEW submission's
+     * presentationSerial. (The recon route may already have run destroyTexture() to reallocate
+     * its texture, which resets pending dimensions and flags but neither the pending serial nor
+     * the fate slot, so the frame it replaces still gets its fate here.) It
      * reads m_presentFateSlot, which only the fate hooks write, never
      * m_texturePresentationActive, which refusals, clears, staged-slot adoption and texture
      * loss also drop: a frame still open in the slot (accepted, never seen by a paint) is
