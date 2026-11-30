@@ -1729,6 +1729,71 @@ def _brace_is_plain(code: str, brace: int, floor: int) -> bool:
 
 
 _FLOW_EXIT = re.compile(r"\b(?:return|throw|break|continue|goto)\b")
+# r4: the specifiers that may stand between a lambda's parameter list and its body (`mutable`, `constexpr`, `noexcept`, a trailing return)
+_LAMBDA_SPECIFIER_TAIL = re.compile(r"(?:\bmutable|\bconstexpr|\bconsteval|\bnoexcept|->\s*[\w:<>*&\s,]+?)\s*$")
+
+
+def _is_lambda_introducer(code: str, close_bracket: int, floor: int) -> bool:
+    """Is the `]` at ``close_bracket`` the end of a lambda introducer `[...]`? Its `[` must stand where an expression starts (after an
+    operator, `(`, `,`, `{`, `;`, `return`): `a[2]{ ... }` is an array declarator, `f()[0]` a subscript."""
+    depth, index = 0, close_bracket
+    while index >= floor:
+        if code[index] == "]":
+            depth += 1
+        elif code[index] == "[":
+            depth -= 1
+            if depth == 0:
+                break
+        index -= 1
+    if index < floor:
+        return False
+    before = code[max(floor, index - 12):index].rstrip()
+    if re.search(r"(?<![\w])(?:return|co_return|co_yield)$", before):
+        return True
+    return not before or not (before[-1].isalnum() or before[-1] in "_)]")
+
+
+def _brace_is_lambda_body(code: str, brace: int, floor: int) -> bool:
+    """r4 (hosted CI on the master merge, LOOK-LABEL-PLAYBACK-INFO-1): is the block opened at ``brace`` a lambda's body -- `[..] {`,
+    `[..]( .. ) {`, with any of `mutable` / `constexpr` / `noexcept` / `-> T` between? Identified POSITIVELY: a GNU statement expression
+    `({`, an initialiser `a[2]{` or a local class body is not one, so an exit inside those keeps counting."""
+    cursor = brace - 1
+    while cursor >= floor and code[cursor].isspace():
+        cursor -= 1
+    tail = code[max(floor, cursor - 120):cursor + 1]
+    while True:
+        stripped = _LAMBDA_SPECIFIER_TAIL.search(tail)
+        if not stripped or stripped.start() == len(tail):
+            break
+        tail = tail[:stripped.start()].rstrip()
+    cursor = max(floor, cursor - 120) + len(tail) - 1
+    if cursor < floor:
+        return False
+    if code[cursor] == "]":
+        return _is_lambda_introducer(code, cursor, floor)
+    if code[cursor] == ")":
+        opening = _matching_open_paren(code, cursor)
+        if opening <= floor:
+            return False
+        before = opening - 1
+        while before >= floor and code[before].isspace():
+            before -= 1
+        if before >= floor and code[before] == "]":
+            return _is_lambda_introducer(code, before, floor)
+    return False
+
+
+def _exit_binds_to_a_lambda(blank: str, span_start: int, exit_at: int, braces: tuple[int, ...]) -> bool:
+    """r4: a `return` / `break` / `continue` / `goto` binds to the innermost function-like scope, so it leaves only the lambda whose body
+    holds it; a `throw` propagates out of an invoked lambda and always counts. Control and bare blocks are transparent; the innermost
+    OTHER block decides (a statement expression or an initialiser keeps the exit counted -- `({ return 0; })` returns from the function)."""
+    if blank.startswith("throw", exit_at):
+        return False
+    for brace in reversed(braces[1:]):
+        if _brace_is_control(blank, brace, span_start) or _brace_is_plain(blank, brace, span_start):
+            continue
+        return _brace_is_lambda_body(blank, brace, span_start)
+    return False
 
 
 def _walk_contexts(blank: str, span_start: int, offsets) -> dict[int, tuple[tuple[int, ...], int]]:
@@ -1837,13 +1902,15 @@ _CONDITIONAL_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|e
 PINNED_CAPTURE_DIRECTIVES = {"MainWindow::beginPlaybackSmokeTelemetry": 3}
 # r3 fix iteration 1 (adversary A4): the `return` / `throw` / `break` / `continue` / `goto` tokens before the LAST pinned site of each function
 # (measured on the real tree, reviewed; a function not listed has none). Filled from the first real-tree scan below.
+# r4: only the FUNCTION's own exits count -- a return / break / continue / goto inside a lambda body binds to the lambda (_exit_binds_to_a_lambda);
+# re-measured on the lane head and on its merge with master 58a0353f (identical: master's one new exit is a lambda's `return`).
 PINNED_CAPTURE_EXITS: dict[str, int] = {
     "MainWindow::drawFrameReady": 1,
-    "MainWindow::finishPlaybackSmokeTelemetry": 8,
-    "MainWindow::notePlaybackSmokePresentedFrame": 13,
+    "MainWindow::finishPlaybackSmokeTelemetry": 2,
+    "MainWindow::notePlaybackSmokePresentedFrame": 9,
     "MainWindow::playbackHandling": 1,
     "MainWindow::programmaticPlay": 2,
-    "MainWindow::runGuiPlaybackSmoke": 50,
+    "MainWindow::runGuiPlaybackSmoke": 23,
 }
 # a line splice (backslash-newline, or the trigraph ??/) joins lines before the scanner's tokenizer looks, so it can spell a pinned member
 # across a break (`m_playbackSmokeTargetPresent\<nl>edFrames = 0;`) or extend a `//` comment over the next line; MainWindow.cpp has none.
@@ -1962,8 +2029,11 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
             snapshots = _walk_contexts(blank, span_start, offsets + exits)
             # r3 fix iteration 1 (adversary A4): `if( true ) return 0;` is guarded by a head, so the unconditional-exit check below lets it
             # through. The exits before the last pinned site are COUNTED instead -- any added one is reviewed here, whatever its condition.
-            if len(exits) != PINNED_CAPTURE_EXITS.get(function, 0):
-                problems.append(f"pinned-capture: {function} holds {len(exits)} return/throw/break/continue/goto before its last pinned site, "
+            # r4: an exit that binds to a lambda body (not a throw) cannot leave this function, so it is not one of its exits.
+            function_exits = [exit_at for exit_at in exits if not _exit_binds_to_a_lambda(blank, span_start, exit_at, snapshots[exit_at][0])]
+            if len(function_exits) != PINNED_CAPTURE_EXITS.get(function, 0):
+                problems.append(f"pinned-capture: {function} holds {len(function_exits)} return/throw/break/continue/goto before its last pinned site "
+                                f"(lines {', '.join(str(_line_of(blank, exit_at)) for exit_at in function_exits[-60:])}), "
                                 f"pinned {PINNED_CAPTURE_EXITS.get(function, 0)} (an exit with a constant-true condition makes the pinned code "
                                 "unreachable while every text, count and depth stays as reviewed)")
             for _, role, label, offset in function_sites:
