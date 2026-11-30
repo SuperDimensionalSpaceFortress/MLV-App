@@ -90,6 +90,8 @@ class _Cases:
                 "$ErrorActionPreference = 'Stop'\n"
                 f"Import-Module '{ps(module)}' -Force\n"
                 "function Invoke-OverrideSlice($rawLog, $measuredSmokeSessionId, $displayReport) {\n"
+                # the job reads this once, long before the slice starts (the early whole-log read the override consumed before this card)
+                "$earlyAppSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog\n"
                 + slice_text + "\n"
                 "    [ordered]@{ overridden = [bool]$displayAsleepOverridden; override = $displayAsleepOverride; cadence = $displayAsleepAppCadence\n"
                 "        foreground = $displayAsleepForegroundVerification; swaps = $earlyAppSwapTelemetry }\n"
