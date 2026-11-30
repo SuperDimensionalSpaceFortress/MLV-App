@@ -7815,11 +7815,13 @@ function Get-AttrCudaMeasuredSessionRecordText {
 
     if ($MeasuredSessionId -cnotmatch '^[0-9]+\z') { return '' }
     $kept = @()
-    foreach ($line in ($LogText -split "`r?`n")) {
+    # r2 (adversary A2): a line break of ANY kind (CRLF, CR, LF, VT, FF, NEL, U+2028, U+2029) ends a record, not only LF -- one record's text never runs on into the next.
+    foreach ($line in ([regex]::Split($LogText, '\r\n|[\r\n\v\f\u0085  ]'))) {
         foreach ($name in $RecordName) {
             $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$).*)')))
             if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {
-                $recordBody = [regex]::Replace($sessionMatch[0].Groups['body'].Value, '"(?:[^"\\]|\\.)*(?:"|\z)', '""')
+                # r2: a quoted value is blanked; one that never closes (an escape such as a trailing backslash included) runs to the end of its line, fail closed (adversary A1)
+                $recordBody = [regex]::Replace($sessionMatch[0].Groups['body'].Value, '"(?:[^"\\]|\\.?)*(?:"|\z)', '""')
                 $kept += [regex]::Replace($recordBody, ' \(.*$', '')
                 break
             }
