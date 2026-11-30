@@ -9,6 +9,8 @@
  *    none of them is silently a no-op in a batch export.
  *  - UnsupportedStagesAreReported: vidstab and a missing LUT file come back as unsupported, never silent.
  *  - MissingExternalDarkFrameIsUnsupported: dark-frame mode 1 with a missing file is refused, not switched off.
+ *  - RejectedExternalDarkFrameIsUnsupported: a dark frame the engine refuses is reported too (sol r3 A6).
+ *  - OutOfRangeSlidersGradeAsTheSliderEnd: receipt values past a slider's ends grade as in the GUI (r3 A7).
  *
  * The GUI-window parity (the real MainWindow::setSliders against the headless engine) is
  * `MLVApp --receipt-parity`, which needs a desktop session and is refused on the hub VM. */
@@ -96,8 +98,60 @@ void richGrade(ReceiptSettings &r)
 
 /* The GUI handler sequence setSliders fires, written out with the handler bodies as they were in
  * MainWindow.cpp before BATCH-RECEIPT-ENGINE-UNIFY-1 (independent of ReceiptGradeMapping.h on purpose). */
+int onSlider(int value, int minimum, int maximum)
+{
+    return value < minimum ? minimum : ( value > maximum ? maximum : value );
+}
+
+/* sol r3 A7: setSliders puts each value on its slider, and the slider clamps it to the range MainWindow.ui
+ * gives it; the handler then reads the slider. Written out with the .ui ranges as literals, independent of
+ * receipt_grade::kSliderRanges on purpose (GradeSliderRangesMatchMainWindowUi pins those to the .ui). */
+void putOnGuiSliders(ReceiptSettings &r)
+{
+    r.setExposure( onSlider( r.exposure(), -400, 400 ) );
+    r.setContrast( onSlider( r.contrast(), -100, 100 ) );
+    r.setPivot( onSlider( r.pivot(), 0, 100 ) );
+    if( r.temperature() != -1 ) r.setTemperature( onSlider( r.temperature(), 2000, 10000 ) );
+    r.setTint( onSlider( r.tint(), -100, 100 ) );
+    r.setClarity( onSlider( r.clarity(), -100, 100 ) );
+    r.setVibrance( onSlider( r.vibrance(), -100, 100 ) );
+    r.setSaturation( onSlider( r.saturation(), -100, 100 ) );
+    r.setDs( onSlider( r.ds(), 0, 100 ) );
+    r.setDr( onSlider( r.dr(), 0, 100 ) );
+    r.setLs( onSlider( r.ls(), 0, 100 ) );
+    r.setLr( onSlider( r.lr(), 0, 100 ) );
+    r.setLightening( onSlider( r.lightening(), 0, 100 ) );
+    r.setShadows( onSlider( r.shadows(), -100, 100 ) );
+    r.setHighlights( onSlider( r.highlights(), -100, 100 ) );
+    r.setGradientExposure( onSlider( r.gradientExposure(), -400, 400 ) );
+    r.setGradientContrast( onSlider( r.gradientContrast(), -100, 100 ) );
+    r.setGradientAngle( onSlider( r.gradientAngle(), -1799, 1800 ) );
+    r.setGradientLength( onSlider( r.gradientLength(), 1, 9999 ) );
+    r.setSharpen( onSlider( r.sharpen(), 0, 100 ) );
+    r.setShMasking( onSlider( r.shMasking(), 0, 100 ) );
+    r.setChromaBlur( onSlider( r.chromaBlur(), 0, 10 ) );
+    r.setGamma( onSlider( r.gamma(), 1, 400 ) );
+    r.setDenoiserStrength( onSlider( r.denoiserStrength(), 0, 100 ) );
+    r.setRbfDenoiserLuma( onSlider( r.rbfDenoiserLuma(), 0, 100 ) );
+    r.setRbfDenoiserChroma( onSlider( r.rbfDenoiserChroma(), 0, 100 ) );
+    r.setRbfDenoiserRange( onSlider( r.rbfDenoiserRange(), 0, 100 ) );
+    r.setGrainStrength( onSlider( r.grainStrength(), 0, 100 ) );
+    r.setGrainLumaWeight( onSlider( r.grainLumaWeight(), 0, 100 ) );
+    r.setToningStrength( (uint8_t)onSlider( r.toningStrength(), 0, 100 ) );
+    r.setLutStrength( (uint8_t)onSlider( r.lutStrength(), 0, 100 ) );
+    r.setFilterStrength( onSlider( r.filterStrength(), 0, 100 ) );
+    r.setVignetteStrength( onSlider( r.vignetteStrength(), -100, 100 ) );
+    r.setVignetteShape( onSlider( r.vignetteShape(), 0, 100 ) );
+    r.setVignetteRadius( onSlider( r.vignetteRadius(), 0, 100 ) );
+    r.setCaRed( onSlider( r.caRed(), -50, 50 ) );
+    r.setCaBlue( onSlider( r.caBlue(), -50, 50 ) );
+    r.setCaDesaturate( onSlider( r.caDesaturate(), 0, 100 ) );
+    r.setCaRadius( onSlider( r.caRadius(), 1, 20 ) );
+}
+
 void guiHandlerTranscription(ReceiptSettings &r, mlvObject_t *video, processingObject_t *p)
 {
+    putOnGuiSliders( r );
     processingSetExposureStops( p, r.exposure() / 100.0 + 1.2 );
     processingSetSimpleContrast( p, r.contrast() / 100.0 );
     processingSetPivot( p, r.pivot() / 100.0 );
@@ -283,6 +337,39 @@ TEST(ReceiptGradeEngine, HandlerTranscriptionPixelParity)
     ASSERT_EQ(0, countDifferentSamples(a, b));
 }
 
+/* sol r3 A7: a receipt the loader accepts with values past the GUI sliders' ends (saturation 200 grades as
+ * 3.6 in the GUI, not 7.6) renders the same through the headless engine as through the GUI handlers. */
+TEST(ReceiptGradeEngine, OutOfRangeSlidersGradeAsTheSliderEnd)
+{
+    MlvPipelineFixture headless;
+    MlvPipelineFixture gui;
+    ASSERT_TRUE(openGraded(&headless));
+    ASSERT_TRUE(openGraded(&gui));
+    auto overdrive = [](ReceiptSettings &r) {
+        richGrade(r);
+        r.setAllowCreativeAdjustments(true);
+        r.setSaturation(200);
+        r.setVibrance(200);
+        r.setExposure(900);
+        r.setShadows(-300);
+        r.setCaRed(99);
+        r.setGamma(0);
+        r.setVignetteStrength(250);
+    };
+    overdrive(headless.receipt());
+    overdrive(gui.receipt());
+
+    const ReceiptGradeResult result =
+        ReceiptGradeApplier::applyGrade(&headless.receipt(), headless.video(), headless.processing());
+    ASSERT_TRUE(result.unsupported.isEmpty());
+    guiHandlerTranscription(gui.receipt(), gui.video(), gui.processing());
+
+    ASSERT_NEAR(3.6, processingGetSaturation(headless.processing()), 1e-9);
+    ASSERT_EQ(ReceiptGradeApplier::gradeFingerprint(gui.processing()).toStdString(),
+              ReceiptGradeApplier::gradeFingerprint(headless.processing()).toStdString());
+    ASSERT_EQ(0, countDifferentSamples(headless.renderFrame16(0), gui.renderFrame16(0)));
+}
+
 TEST(ReceiptGradeEngine, EveryGradeStageChangesPixels)
 {
     QTemporaryDir dir;
@@ -413,4 +500,56 @@ TEST(ReceiptGradeEngine, MissingExternalDarkFrameIsUnsupported)
     off.receipt().setDarkFrameFileName(QStringLiteral("does-not-exist-darkframe.raw"));
     ASSERT_FALSE(darkFrameReported(
         ReceiptGradeApplier::applyGrade(&off.receipt(), off.video(), off.processing())));
+}
+
+/* sol r3 A6: an external dark frame that exists but the engine refuses (here: not a readable clip; a
+ * resolution mismatch takes the same llrpValidateExtDarkFrame refusal) is reported unsupported, never
+ * switched off silently. A real clip the engine refuses (the fixture is lossless) is reported the same way;
+ * the repo has no uncompressed fixture clip that could stand as an accepted dark frame. Mode 2 on a clip
+ * without an internal dark frame is reported too. */
+TEST(ReceiptGradeEngine, RejectedExternalDarkFrameIsUnsupported)
+{
+    auto reported = []( const ReceiptGradeResult &r, const char *prefix ) {
+        for( const QString &u : r.unsupported ) if( u.startsWith( QLatin1String( prefix ) ) ) return true;
+        return false; };
+    const QString clipSuffix = QStringLiteral("ml") + QLatin1Char('v');
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString bogus = QDir(dir.path()).filePath(QStringLiteral("dark.") + clipSuffix);
+    {
+        QFile f(bogus);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("not a clip");
+    }
+
+    MlvPipelineFixture rejected;
+    ASSERT_TRUE(openGraded(&rejected));
+    rejected.receipt().setRawFixesEnabled(true);
+    rejected.receipt().setDarkFrameEnabled(1);
+    rejected.receipt().setDarkFrameFileName(bogus);
+    ReceiptApplier::applyToMlv(&rejected.receipt(), rejected.video(), rejected.processing());
+    const ReceiptGradeResult r1 =
+        ReceiptGradeApplier::applyGrade(&rejected.receipt(), rejected.video(), rejected.processing());
+    ASSERT_TRUE(reported(r1, "dark-frame-rejected:"));
+    ASSERT_FALSE(reported(r1, "dark-frame-missing:"));
+
+    MlvPipelineFixture lossless;
+    ASSERT_TRUE(openGraded(&lossless));
+    lossless.receipt().setRawFixesEnabled(true);
+    lossless.receipt().setDarkFrameEnabled(1);
+    lossless.receipt().setDarkFrameFileName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.") + clipSuffix));
+    ReceiptApplier::applyToMlv(&lossless.receipt(), lossless.video(), lossless.processing());
+    const ReceiptGradeResult r2 =
+        ReceiptGradeApplier::applyGrade(&lossless.receipt(), lossless.video(), lossless.processing());
+    ASSERT_TRUE(reported(r2, "dark-frame-rejected:"));
+    ASSERT_FALSE(reported(r2, "dark-frame-missing:"));
+
+    MlvPipelineFixture internal;
+    ASSERT_TRUE(openGraded(&internal));
+    internal.receipt().setDarkFrameEnabled(2);
+    ReceiptApplier::applyToMlv(&internal.receipt(), internal.video(), internal.processing());
+    const bool hasInternal = llrpGetDarkFrameIntStatus(internal.video()) != 0;
+    const ReceiptGradeResult r3 =
+        ReceiptGradeApplier::applyGrade(&internal.receipt(), internal.video(), internal.processing());
+    ASSERT_EQ(!hasInternal, reported(r3, "dark-frame-internal-missing"));
 }

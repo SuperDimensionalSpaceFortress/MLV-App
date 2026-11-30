@@ -1397,84 +1397,41 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
 
         if( subDir.exists() )
         {
-            /* Scan for clipBaseName_NNNNNN.dng files */
-            QStringList dngFilter;
-            dngFilter << baseName + QStringLiteral("_*.dng");
-            QFileInfoList dngFiles = subDir.entryInfoList( dngFilter, QDir::Files );
+            /* sol r3 A1: a frame file under its final name is whole (dng.c writes <name>.partial and renames it
+             * when complete), but a stop can leave ANY frame missing, not only the newest: the async writer's
+             * threads finish out of order. Resume from the first frame of the range whose file is missing,
+             * named exactly as CdngSequenceExport names it (CODEC_CNDG_DEFAULT: <clip>_<frame number>.dng),
+             * and delete the partial files the stop left behind. */
+            const QStringList partials =
+                subDir.entryList( QStringList() << baseName + QStringLiteral("_*.dng.partial"), QDir::Files );
+            for( const QString &partial : partials ) subDir.remove( partial );
 
-            if( !dngFiles.isEmpty() )
+            uint32_t complete = 0;
+            uint32_t firstMissing = 0; /* 1-based; 0 = every frame of the range has its file */
+            for( uint32_t fi = cutIn - 1; fi < cutOut; fi++ )
             {
-                /* Find the highest numeric suffix among existing DNG files.
-                 * Filename pattern: clipBaseName_NNNNNN.dng
-                 * We extract NNNNNN from each matching file. */
-                uint32_t highestSuffix = 0;
-                int validCount = 0;
-                QString prefix = baseName + QStringLiteral("_");
-
-                for( const QFileInfo &fi : dngFiles )
+                const QString frameName = QStringLiteral("%1_%2.dng")
+                    .arg( baseName )
+                    .arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') );
+                if( !QFileInfo( subDir.filePath( frameName ) ).isFile() )
                 {
-                    QString fn = fi.completeBaseName(); /* clipBaseName_NNNNNN */
-                    if( !fn.startsWith(prefix) ) continue;
-                    QString numStr = fn.mid( prefix.length() );
-                    bool ok = false;
-                    uint32_t num = numStr.toUInt( &ok );
-                    if( ok )
-                    {
-                        validCount++;
-                        if( num > highestSuffix ) highestSuffix = num;
-                    }
+                    firstMissing = fi + 1;
+                    break;
                 }
-
-                if( validCount > 0 )
-                {
-                    /* Map suffix → frame_index by scanning video_index[].
-                     * Do NOT assume suffix == frame_index.  The MLV file's
-                     * VIDF blocks store arbitrary frame_number values. */
-                    int resumeFrameIndex = -1;
-                    for( uint32_t fi = 0; fi < totalFrames; fi++ )
-                    {
-                        if( getMlvFrameNumber( mlvObject, fi ) == highestSuffix )
-                        {
-                            resumeFrameIndex = (int)fi;
-                            break;
-                        }
-                    }
-
-                    if( resumeFrameIndex >= 0 )
-                    {
-                        /* sol A1: never trust the highest frame on disk; a stopped run can leave the frames in
-                         * flight half-written. Re-export the last kResumeRedoFrames (BatchResume.h). */
-                        const uint32_t kResumeRedoFrames = batch_resume::kResumeRedoFrames;
-                        const uint32_t newCutIn =
-                            batch_resume::resumeCutIn( (uint32_t)resumeFrameIndex + 1, cutIn, cutOut );
-
-                        /* Clamp: never go below the receipt's original cutIn */
-                        if( newCutIn > cutIn )
-                        {
-                            effectiveCutIn = newCutIn;
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) existing=%4 highestSuffix=%5 redo=%6\n")
-                                       .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
-                                       .arg( validCount ).arg( highestSuffix ).arg( kResumeRedoFrames ));
-                        }
-                        else
-                        {
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance highestSuffix=%2 maps_to_frame=%3 below_cutIn=%4\n")
-                                       .arg( baseName ).arg( highestSuffix )
-                                       .arg( resumeFrameIndex ).arg( cutIn ));
-                        }
-                    }
-                    else
-                    {
-                        /* Suffix not found in video_index — files may be from a different clip.
-                         * Play it safe: export from original cutIn (overwrite). */
-                        BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 suffix_not_found highestSuffix=%2 exporting_from=%3\n")
-                                   .arg( baseName ).arg( highestSuffix ).arg( cutIn ));
-                    }
-                }
+                complete++;
+            }
+            const uint32_t newCutIn = batch_resume::resumeCutIn( firstMissing, cutIn, cutOut );
+            if( newCutIn > cutIn )
+            {
+                effectiveCutIn = newCutIn;
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6\n")
+                           .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
+                           .arg( complete ).arg( firstMissing ).arg( partials.size() ));
             }
             else
             {
-                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_existing_frames\n").arg( baseName ));
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4\n")
+                           .arg( baseName ).arg( firstMissing ).arg( cutIn ).arg( partials.size() ));
             }
         }
         else

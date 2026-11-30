@@ -2,6 +2,7 @@
 #include "BatchContext.h"
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
+#include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
@@ -213,6 +214,51 @@ static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,
 
 }
 
+void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
+{
+    using namespace receipt_grade;
+    if( !r ) return;
+    r->setExposure( clampToSlider( r->exposure(), kExposureRange ) );
+    r->setContrast( clampToSlider( r->contrast(), kContrastRange ) );
+    r->setPivot( clampToSlider( r->pivot(), kPivotRange ) );
+    if( r->temperature() != -1 ) r->setTemperature( clampToSlider( r->temperature(), kTemperatureRange ) );
+    r->setTint( clampToSlider( r->tint(), kTintRange ) );
+    r->setClarity( clampToSlider( r->clarity(), kClarityRange ) );
+    r->setVibrance( clampToSlider( r->vibrance(), kVibranceRange ) );
+    r->setSaturation( clampToSlider( r->saturation(), kSaturationRange ) );
+    r->setDs( clampToSlider( r->ds(), kDsRange ) );
+    r->setDr( clampToSlider( r->dr(), kDrRange ) );
+    r->setLs( clampToSlider( r->ls(), kLsRange ) );
+    r->setLr( clampToSlider( r->lr(), kLrRange ) );
+    r->setLightening( clampToSlider( r->lightening(), kLighteningRange ) );
+    r->setShadows( clampToSlider( r->shadows(), kShadowsRange ) );
+    r->setHighlights( clampToSlider( r->highlights(), kHighlightsRange ) );
+    r->setGradientExposure( clampToSlider( r->gradientExposure(), kGradientExposureRange ) );
+    r->setGradientContrast( clampToSlider( r->gradientContrast(), kGradientContrastRange ) );
+    r->setGradientAngle( clampToSlider( r->gradientAngle(), kGradientAngleRange ) );
+    r->setGradientLength( clampToSlider( r->gradientLength(), kGradientLengthRange ) );
+    r->setSharpen( clampToSlider( r->sharpen(), kSharpenRange ) );
+    r->setShMasking( clampToSlider( r->shMasking(), kShMaskingRange ) );
+    r->setChromaBlur( clampToSlider( r->chromaBlur(), kChromaBlurRange ) );
+    r->setGamma( clampToSlider( r->gamma(), kGammaRange ) );
+    r->setDenoiserStrength( clampToSlider( r->denoiserStrength(), kDenoiserStrengthRange ) );
+    r->setRbfDenoiserLuma( clampToSlider( r->rbfDenoiserLuma(), kRbfLumaRange ) );
+    r->setRbfDenoiserChroma( clampToSlider( r->rbfDenoiserChroma(), kRbfChromaRange ) );
+    r->setRbfDenoiserRange( clampToSlider( r->rbfDenoiserRange(), kRbfRangeRange ) );
+    r->setGrainStrength( clampToSlider( r->grainStrength(), kGrainStrengthRange ) );
+    r->setGrainLumaWeight( clampToSlider( r->grainLumaWeight(), kGrainLumaWeightRange ) );
+    r->setDeflickerTarget( clampToSlider( r->deflickerTarget(), kDeflickerTargetRange ) );
+    r->setToningStrength( (uint8_t)clampToSlider( r->toningStrength(), kToningStrengthRange ) );
+    r->setLutStrength( (uint8_t)clampToSlider( r->lutStrength(), kLutStrengthRange ) );
+    r->setFilterStrength( clampToSlider( r->filterStrength(), kFilterStrengthRange ) );
+    r->setVignetteStrength( clampToSlider( r->vignetteStrength(), kVignetteStrengthRange ) );
+    r->setVignetteShape( clampToSlider( r->vignetteShape(), kVignetteShapeRange ) );
+    r->setVignetteRadius( clampToSlider( r->vignetteRadius(), kVignetteRadiusRange ) );
+    r->setCaRed( clampToSlider( r->caRed(), kCaRedRange ) );
+    r->setCaBlue( clampToSlider( r->caBlue(), kCaBlueRange ) );
+    r->setCaDesaturate( clampToSlider( r->caDesaturate(), kCaDesaturateRange ) );
+    r->setCaRadius( clampToSlider( r->caRadius(), kCaRadiusRange ) );
+}
 /* -----------------------------------------------------------------------
  * applyToMlv()
  *
@@ -230,6 +276,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
                                  processingObject_t *processingObject)
 {
+    /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
+    clampToGuiRanges( receipt );
+
     /* ---- Raw fixes enable/disable ---- */
     llrpSetFixRawMode( mlvObject, (int)receipt->rawFixesEnabled() );
 

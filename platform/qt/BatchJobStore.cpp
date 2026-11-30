@@ -196,6 +196,11 @@ bool BatchJobStore::remove( const QString &id )
     return true;
 }
 
+void BatchJobStore::insert( int index, const QueuedJob &job )
+{
+    m_jobs.insert( qBound( 0, index, int( m_jobs.size() ) ), job );
+}
+
 bool BatchJobStore::move( const QString &id, int delta )
 {
     const int from = indexOf( id );

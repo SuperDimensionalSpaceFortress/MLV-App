@@ -1268,13 +1268,23 @@ static int runReceiptParity(QApplication &app)
         return 2;
     }
 
+    /* sol r3 A5: --frame abc, 1.5 or 4294967295 is refused (exit 2), never read as frame 0. */
+    bool frameOk = false;
+    const int frameIndex = parser.value(frameOpt).trimmed().toInt(&frameOk, 10);
+    if( !frameOk || frameIndex < 0 )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --frame must be a 0-based frame number, got '"
+                            << parser.value(frameOpt) << "'.\n";
+        return 2;
+    }
+
     QByteArray appName = QCoreApplication::applicationFilePath().toLocal8Bit();
     char *parityArgv[] = { appName.data(), nullptr };
     int parityArgc = 1;
     MainWindow window(parityArgc, parityArgv);
     window.hide();
     return window.runReceiptParity(parser.value(inputOpt), parser.value(receiptOpt),
-                                   parser.value(frameOpt).toInt(), parser.value(outputOpt));
+                                   frameIndex, parser.value(outputOpt));
 }
 
 static int runGuiPlaybackSmoke(QApplication &app)

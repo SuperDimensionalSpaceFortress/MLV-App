@@ -122,6 +122,8 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     using namespace receipt_grade;
     ReceiptGradeResult result;
     if( !receipt || !mlvObject || !processing ) return result;
+    /* sol r3 A7: headless Look Assist may have rewritten grade fields since applyToMlv clamped them */
+    ReceiptApplier::clampToGuiRanges( receipt );
 
     /* ---- setSliders order: exposure, contrast, pivot ---- */
     processingSetExposureStops( processing, exposureStops( receipt->exposure() ) );
@@ -134,8 +136,9 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         int temperature = 6000;
         int tintValue = 0;
         ReceiptApplier::asShotWhiteBalanceControls( mlvObject, &temperature, &tintValue );
-        receipt->setTemperature( temperature );
-        receipt->setTint( tintValue );
+        /* setWhiteBalanceFromMlv puts the as-shot balance on the sliders, which clamp it the same way */
+        receipt->setTemperature( clampToSlider( temperature, kTemperatureRange ) );
+        receipt->setTint( clampToSlider( tintValue, kTintRange ) );
     }
     if( receipt->camMatrixUsed() == -1 )
     {
@@ -307,6 +310,20 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
             result.warnings << QStringLiteral("dark frame file not found: %1").arg( darkFrame );
             result.unsupported << QStringLiteral("dark-frame-missing:%1").arg( darkFrame );
         }
+        /* sol r3 A6: a file that exists can still be refused by the engine (another resolution, a lossless
+         * clip, unreadable); ReceiptApplier ran first and left the external frame unloaded, so ask the engine
+         * instead of re-checking the file here. */
+        else if( !llrpGetDarkFrameExtStatus( mlvObject ) )
+        {
+            result.warnings << QStringLiteral("dark frame file rejected: %1").arg( darkFrame );
+            result.unsupported << QStringLiteral("dark-frame-rejected:%1").arg( darkFrame );
+        }
+    }
+    /* Sibling of A6: an internal dark frame (mode 2) on a clip that carries none is turned off the same way. */
+    else if( receipt->darkFrameEnabled() == 2 && !llrpGetDarkFrameIntStatus( mlvObject ) )
+    {
+        result.warnings << QStringLiteral("clip has no internal dark frame");
+        result.unsupported << QStringLiteral("dark-frame-internal-missing");
     }
 
     resetMlvCache( mlvObject );

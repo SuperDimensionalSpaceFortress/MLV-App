@@ -8565,7 +8565,9 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
             }
         }
     }
-    const bool pass = sameGeometry && mismatched == 0;
+    /* sol r3 A6 sibling: a receipt the rendered export refuses (an unreproducible stage) is never a parity
+     * pass, even when both paths happened to render the same frame without that stage. */
+    const bool pass = sameGeometry && mismatched == 0 && grade.unsupported.isEmpty();
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );

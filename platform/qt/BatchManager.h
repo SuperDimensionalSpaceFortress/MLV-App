@@ -87,8 +87,12 @@ private:
     bool persist( QString *error = nullptr );
     bool refuseIfReadOnly( QString *error ) const;
     /* sol A2: the output name of `job` that another queued job already writes into the same destination, or
-     * empty; *otherJobName names that job. */
-    QString outputCollision( const BatchJob &job, QString *otherJobName ) const;
+     * empty; *otherJobName names that job. onlyEarlierJobs: compare with the jobs queued before it only. */
+    QString outputCollision( const BatchJob &job, QString *otherJobName, bool onlyEarlierJobs = false ) const;
+    /* The absolute destination the child writes into (relative paths resolve against its working directory). */
+    QString resolvedDestination( const QString &outputPath ) const;
+    /* Delete a job's document and receipt folder. */
+    void discardJobFiles( const QString &id );
 
     BatchJobStore m_store;
     BatchWorkerPool m_pool;

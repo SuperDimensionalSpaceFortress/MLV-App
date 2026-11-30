@@ -151,6 +151,22 @@ TEST(BatchJob, RefusesFieldsOfTheWrongTypeOrRange)
         ASSERT_TRUE(error.contains(QLatin1String(b.named)));
     }
 
+    /* sol r3 A4: a schema of the wrong type is refused like any other field, never read as absent. */
+    const char *badSchemas[] = { "17", "true", "[]", "{}" };
+    for( const char *schema : badSchemas )
+    {
+        BatchJob job;
+        QString error;
+        const QByteArray doc = QByteArray("{\"schema\":") + schema + ",\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\"}";
+        ASSERT_TRUE(!batch_job::fromJson(doc, &job, &error));
+        ASSERT_TRUE(error.contains(QLatin1String("schema")));
+    }
+    {
+        BatchJob job;
+        QString error;
+        ASSERT_TRUE(batch_job::fromJson(QByteArray("{\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\"}"), &job, &error));
+    }
+
     BatchJob ok;
     QString error;
     ASSERT_TRUE(batch_job::fromJson(head + QByteArray("\"maxFrames\":12,\"cutIn\":0,\"skipErrors\":true}"), &ok, &error));
@@ -307,13 +323,14 @@ TEST(BatchProgressJson, AClipNameThatLooksLikeKeysStaysOneClip)
 
 /* sol A1: --resume never trusts the highest frame on disk; it re-exports the last 16 up to it (more than the
  * 13 a stopped async writer can have in flight), stays inside the cut range, and never skips a clip whole. */
-TEST(BatchResume, ResumeReExportsTheFramesAStopCanLeaveHalfWritten)
+/* sol r3 A1: resume restarts at the first missing frame, however old (a stalled async writer thread can
+ * leave frame 1 missing while frames 2..100 are whole). */
+TEST(BatchResume, ResumeRestartsAtTheFirstMissingFrame)
 {
     using batch_resume::resumeCutIn;
-    ASSERT_EQ(16u, batch_resume::kResumeRedoFrames);
-    ASSERT_EQ(85u, resumeCutIn(100, 1, 200));   /* frames 85..100 are exported again */
-    ASSERT_EQ(1u, resumeCutIn(2, 1, 3));        /* the three-frame clip paused after frame 1: all of it again */
-    ASSERT_EQ(10u, resumeCutIn(12, 10, 50));    /* never below the receipt's cut-in */
-    ASSERT_EQ(200u, resumeCutIn(400, 1, 200));  /* files past the range: the range's last frame is redone */
-    ASSERT_EQ(185u, resumeCutIn(200, 1, 200));  /* a complete-looking clip still redoes its tail */
+    ASSERT_EQ(1u, resumeCutIn(1, 1, 100));      /* frame 1 missing, 2..100 on disk: all of it again */
+    ASSERT_EQ(57u, resumeCutIn(57, 1, 100));    /* 1..56 whole: from 57 */
+    ASSERT_EQ(10u, resumeCutIn(3, 10, 50));     /* never below the receipt's cut-in */
+    ASSERT_EQ(50u, resumeCutIn(400, 10, 50));   /* never past its cut-out */
+    ASSERT_EQ(100u, resumeCutIn(0, 1, 100));    /* every frame on disk: the last one is written again */
 }

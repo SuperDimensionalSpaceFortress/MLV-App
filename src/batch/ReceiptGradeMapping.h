@@ -44,6 +44,64 @@ inline double vignetteStrength( int slider )     { return slider * 1.27; }
 inline double vignetteRadius( int slider )       { return slider / 100.0; }
 inline double vignetteShape( int slider )        { return slider / 100.0; }
 inline double caCorrection( int slider )         { return slider / 10.0; }
+/* sol r3 A7: the GUI reaches the engine through its sliders, and a slider clamps the receipt value to its
+ * range before the handler maps it (saturation 200 grades as 100). The headless engine clamps the same way,
+ * to these ranges, which a console test pins against MainWindow.ui. Ranges the GUI sets at runtime (raw
+ * black/white, gradient position, cut in/out) are not here. */
+struct SliderRange { const char *widget; int minimum; int maximum; };
+constexpr SliderRange kExposureRange         { "horizontalSliderExposure",         -400,   400 };
+constexpr SliderRange kContrastRange         { "horizontalSliderContrast",         -100,   100 };
+constexpr SliderRange kPivotRange            { "horizontalSliderPivot",               0,   100 };
+constexpr SliderRange kTemperatureRange      { "horizontalSliderTemperature",      2000, 10000 };
+constexpr SliderRange kTintRange             { "horizontalSliderTint",             -100,   100 };
+constexpr SliderRange kClarityRange          { "horizontalSliderClarity",          -100,   100 };
+constexpr SliderRange kVibranceRange         { "horizontalSliderVibrance",         -100,   100 };
+constexpr SliderRange kSaturationRange       { "horizontalSliderSaturation",       -100,   100 };
+constexpr SliderRange kDsRange               { "horizontalSliderDS",                  0,   100 };
+constexpr SliderRange kDrRange               { "horizontalSliderDR",                  0,   100 };
+constexpr SliderRange kLsRange               { "horizontalSliderLS",                  0,   100 };
+constexpr SliderRange kLrRange               { "horizontalSliderLR",                  0,   100 };
+constexpr SliderRange kLighteningRange       { "horizontalSliderLighten",             0,   100 };
+constexpr SliderRange kShadowsRange          { "horizontalSliderShadows",          -100,   100 };
+constexpr SliderRange kHighlightsRange       { "horizontalSliderHighlights",       -100,   100 };
+constexpr SliderRange kGradientExposureRange { "horizontalSliderExposureGradient", -400,   400 };
+constexpr SliderRange kGradientContrastRange { "horizontalSliderContrastGradient", -100,   100 };
+constexpr SliderRange kGradientAngleRange    { "dialGradientAngle",               -1799,  1800 };
+constexpr SliderRange kGradientLengthRange   { "spinBoxGradientLength",               1,  9999 };
+constexpr SliderRange kSharpenRange          { "horizontalSliderSharpen",             0,   100 };
+constexpr SliderRange kShMaskingRange        { "horizontalSliderShMasking",           0,   100 };
+constexpr SliderRange kChromaBlurRange       { "horizontalSliderChromaBlur",          0,    10 };
+constexpr SliderRange kGammaRange            { "horizontalSliderGamma",               1,   400 };
+constexpr SliderRange kDenoiserStrengthRange { "horizontalSliderDenoiseStrength",     0,   100 };
+constexpr SliderRange kRbfLumaRange          { "horizontalSliderRbfDenoiseLuma",      0,   100 };
+constexpr SliderRange kRbfChromaRange        { "horizontalSliderRbfDenoiseChroma",    0,   100 };
+constexpr SliderRange kRbfRangeRange         { "horizontalSliderRbfDenoiseRange",     0,   100 };
+constexpr SliderRange kGrainStrengthRange    { "horizontalSliderGrainStrength",       0,   100 };
+constexpr SliderRange kGrainLumaWeightRange  { "horizontalSliderGrainLumaWeight",     0,   100 };
+constexpr SliderRange kDeflickerTargetRange  { "spinBoxDeflickerTarget",              0,  9999 };
+constexpr SliderRange kToningStrengthRange   { "horizontalSliderToningStrength",      0,   100 };
+constexpr SliderRange kLutStrengthRange      { "horizontalSliderLutStrength",         0,   100 };
+constexpr SliderRange kFilterStrengthRange   { "horizontalSliderFilterStrength",      0,   100 };
+constexpr SliderRange kVignetteStrengthRange { "horizontalSliderVignetteStrength", -100,   100 };
+constexpr SliderRange kVignetteShapeRange    { "horizontalSliderVignetteShape",       0,   100 };
+constexpr SliderRange kVignetteRadiusRange   { "horizontalSliderVignetteRadius",      0,   100 };
+constexpr SliderRange kCaRedRange            { "horizontalSliderCaRed",             -50,    50 };
+constexpr SliderRange kCaBlueRange           { "horizontalSliderCaBlue",            -50,    50 };
+constexpr SliderRange kCaDesaturateRange     { "horizontalSliderCaDesaturate",        0,   100 };
+constexpr SliderRange kCaRadiusRange         { "horizontalSliderCaRadius",            1,    20 };
+constexpr SliderRange kSliderRanges[] = {
+    kExposureRange, kContrastRange, kPivotRange, kTemperatureRange, kTintRange, kClarityRange, kVibranceRange,
+    kSaturationRange, kDsRange, kDrRange, kLsRange, kLrRange, kLighteningRange, kShadowsRange, kHighlightsRange,
+    kGradientExposureRange, kGradientContrastRange, kGradientAngleRange, kGradientLengthRange, kSharpenRange,
+    kShMaskingRange, kChromaBlurRange, kGammaRange, kDenoiserStrengthRange, kRbfLumaRange, kRbfChromaRange,
+    kRbfRangeRange, kGrainStrengthRange, kGrainLumaWeightRange, kDeflickerTargetRange, kToningStrengthRange,
+    kLutStrengthRange, kFilterStrengthRange, kVignetteStrengthRange, kVignetteShapeRange, kVignetteRadiusRange,
+    kCaRedRange, kCaBlueRange, kCaDesaturateRange, kCaRadiusRange };
+inline int clampToSlider( int value, const SliderRange &range )
+{
+    return value < range.minimum ? range.minimum : ( value > range.maximum ? range.maximum : value );
+}
+
 /* The denoise-window combo shows windows 2.. as indices 0..; the receipt stores the window itself. */
 inline int denoiserWindowFromComboIndex( int index ) { return index + 2; }
 

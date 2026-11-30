@@ -69,7 +69,10 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
         return false;
     }
     const QJsonObject o = doc.object();
-    const QString schema = o.value( QStringLiteral("schema") ).toString();
+    /* sol r3 A4: schema is read like every other field, so schema=17, true, [] or {} is refused (exit 2)
+     * instead of reading as an absent schema. */
+    QString schema;
+    if( !readString( o, "schema", QString(), &schema, error ) ) return false;
     if( !schema.isEmpty() && schema != QLatin1String( kSchema ) )
     {
         if( error ) *error = QStringLiteral("unsupported job schema '%1' (expected %2)").arg( schema, QLatin1String( kSchema ) );

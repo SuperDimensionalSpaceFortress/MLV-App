@@ -1236,7 +1236,10 @@ never takes the window down.
   back when you reopen the panel. Jobs that were running come back
   paused. Only one MLV App window can change the queue at a time; a second
   window shows it read-only. If the queue cannot be saved, the panel
-  says so and a newly added job is not kept.
+  says so; a newly added job is not kept and a removed job stays, with
+  its receipt. Two jobs that would write the same output into one folder
+  are refused (a relative destination means the folder next to
+  MLVApp).
 - **Rendered video** presets (ProRes, H.264) stay greyed out until the
   receipt parity check (`MLVApp --receipt-parity`) has passed on a real
   machine. Until then, use **File → Export** for rendered video. The
@@ -1265,8 +1268,11 @@ file with `--job`.
   filters, sharpening, vignette, CA and the rest of the grade). Without
   it, the GUI's default receipt is used when one is enabled. A receipt
   stage the batch path cannot reproduce (stabilisation, a missing LUT
-  file, an external dark frame whose file is missing) stops a rendered
-  export with exit 5 instead of exporting a different picture.
+  file, an external dark frame that is missing or that MLV App refuses,
+  such as one of another resolution, or an internal dark frame the clip
+  does not carry) stops a rendered export with exit 5 instead of
+  exporting a different picture. A receipt value past the end of its
+  slider is used as the slider's end, as in the app.
 - **Job file** (`--job`): a JSON file with the clip list (each clip may
   carry its own receipt), the export format and codec, an optional cut
   range, a naming rule (`{clip}`, `{index}`, `{index:3}`, `{job}`) and
@@ -1276,9 +1282,10 @@ file with `--job`.
   anything is exported; use `{index}` or a per-clip `outputName` to keep
   same-named clips apart.
 - **Other options**: `--skip-errors` (skip bad frames and keep going),
-  `--resume` (continue a partly exported CDNG clip; the last 16 frames
-  already on disk are written again, since a stopped export can leave
-  the frames it was writing incomplete), `--max-frames N`,
+  `--resume` (continue a partly exported CDNG clip from its first
+  missing frame; each DNG is written as `<name>.partial` and renamed
+  when complete, so a stopped export never leaves a half-written frame,
+  and resume deletes the partial files), `--max-frames N`,
   `--log <file>`, `--verbose`.
 - **Progress**: human-readable `[BATCH] ...` lines on STDOUT, errors on
   STDERR. With `--progress-json`, STDOUT carries one JSON event per

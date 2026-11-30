@@ -3002,6 +3002,48 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
     }
 }
 
+/* sol r3 A1 (IN-APP-BATCH-PROCESSING-1): a DNG is written as <name>.partial and renamed to <name> only once
+ * every byte is on disk and the file is closed. A run stopped mid-write (the Batch panel's Pause kills the
+ * child; the async writer's threads finish out of order) therefore never leaves a half-written frame under
+ * its final name, and `--resume` can trust every frame file it finds. */
+#define DNG_PARTIAL_SUFFIX ".partial"
+
+static FILE * dng_open_partial(const char * dng_filename, char ** partial_filename)
+{
+    *partial_filename = NULL;
+    const size_t bytes = strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX);
+    char * partial = (char*)malloc(bytes);
+    if(!partial) return NULL;
+    snprintf(partial, bytes, "%s%s", dng_filename, DNG_PARTIAL_SUFFIX);
+    FILE * dngf = fopen(partial, "wb");
+    if(!dngf)
+    {
+        free(partial);
+        return NULL;
+    }
+    *partial_filename = partial;
+    return dngf;
+}
+
+/* Close the partial file and, when write_failed is 0 and the close succeeds, move it over dng_filename.
+ * Returns 0 on success; on failure the partial file is deleted. */
+static int dng_commit_partial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed)
+{
+    int ret = write_failed ? 1 : 0;
+    if(fclose(dngf) != 0) ret = 1;
+    if(!ret)
+    {
+#if defined(_WIN32) || defined(__WIN32)
+        if(!MoveFileExA(partial_filename, dng_filename, MOVEFILE_REPLACE_EXISTING)) ret = 1;
+#else
+        if(rename(partial_filename, dng_filename) != 0) ret = 1;
+#endif
+    }
+    if(ret) remove(partial_filename);
+    free(partial_filename);
+    return ret;
+}
+
 static int dng_write_buffers(FILE * dngf,
                              const uint8_t * header_buf,
                              size_t header_size,
@@ -3177,7 +3219,8 @@ static int writeDngFramePayloadPrepared(dngFramePayload_t * payload,
 {
     if(!payload || !dng_filename) return 1;
 
-    FILE * dngf = fopen(dng_filename, "wb");
+    char * partial_filename = NULL;
+    FILE * dngf = dng_open_partial(dng_filename, &partial_filename);
     if(!dngf) return 1;
 
     const int ret = dng_write_buffers(dngf,
@@ -3185,8 +3228,7 @@ static int writeDngFramePayloadPrepared(dngFramePayload_t * payload,
                                       payload->header_size,
                                       payload->image_buf,
                                       payload->image_size);
-    fclose(dngf);
-    return ret;
+    return dng_commit_partial(dngf, partial_filename, dng_filename, ret);
 }
 
 static int writeDngFramePayloadProfiled(dngFramePayload_t * payload,
@@ -3818,7 +3860,8 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
     export_profile_frame_begin(&profile_frame, mlv_data, dng_data, frame_index);
     profile_frame_start = export_profile_stage_begin(&profile_frame);
 
-    FILE* dngf = fopen(dng_filename, "wb");
+    char * partial_filename = NULL;
+    FILE* dngf = dng_open_partial(dng_filename, &partial_filename);
     if (!dngf)
     {
         export_profile_producer_finish(&profile_frame, profile_frame_start);
@@ -3830,7 +3873,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
     /* get filled dng_data struct */
     if(dng_get_frame(mlv_data, dng_data, frame_index, prop_filename, &profile_frame, 0) != 0)
     {
-        fclose(dngf);
+        dng_commit_partial(dngf, partial_filename, dng_filename, 1);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
         export_profile_frame_finish(&profile_frame, 0);
@@ -3845,7 +3888,7 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
                          (const uint8_t *)dng_data->image_buf,
                          dng_data->image_size) != 0)
     {
-        fclose(dngf);
+        dng_commit_partial(dngf, partial_filename, dng_filename, 1);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
         export_profile_producer_finish(&profile_frame, profile_frame_start);
         export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
@@ -3853,7 +3896,14 @@ int saveDngFrame(mlvObject_t * mlv_data, dngObject_t * dng_data, uint32_t frame_
         return 1;
     }
 
-    fclose(dngf);
+    if(dng_commit_partial(dngf, partial_filename, dng_filename, 0) != 0)
+    {
+        export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
+        export_profile_producer_finish(&profile_frame, profile_frame_start);
+        export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);
+        export_profile_frame_finish(&profile_frame, 0);
+        return 1;
+    }
     export_profile_stage_end(&profile_frame, EXPORT_PROFILE_DISK_WRITE, profile_stage_start);
     export_profile_producer_finish(&profile_frame, profile_frame_start);
     export_profile_stage_end(&profile_frame, EXPORT_PROFILE_FRAME_TOTAL, profile_frame_start);

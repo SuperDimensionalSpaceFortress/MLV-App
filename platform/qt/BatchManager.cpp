@@ -78,17 +78,32 @@ bool BatchManager::refuseIfReadOnly( QString *error ) const
     return true;
 }
 
-QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobName ) const
+QString BatchManager::resolvedDestination( const QString &outputPath ) const
 {
-    auto destination = []( const QString &path ) {
-        return QDir::cleanPath( QDir::fromNativeSeparators( path ) ).toCaseFolded(); };
+    /* sol r3 A2: the child runs in its program's directory (BatchWorkerPool::start), so a relative destination
+     * means that directory, not this process's. Resolve it the same way, then canonicalize when it exists so
+     * "out", "C:/Apps/MLVApp/out" and a short or linked spelling of it compare equal. */
+    const QString base = QFileInfo( m_pool.program() ).absolutePath();
+    const QString absolute = QDir::cleanPath( QDir( base ).absoluteFilePath( QDir::fromNativeSeparators( outputPath ) ) );
+    const QString canonical = QFileInfo( absolute ).canonicalFilePath();
+    return canonical.isEmpty() ? absolute : canonical;
+}
+
+QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobName, bool onlyEarlierJobs ) const
+{
+    auto destination = [this]( const QString &path ) { return resolvedDestination( path ).toCaseFolded(); };
     const QString dir = destination( job.outputPath );
     QSet<QString> names;
     for( int i = 0; i < job.clips.size(); ++i )
         names.insert( batch_job::outputNameFor( job, i, nullptr ).toCaseFolded() );
     for( const QueuedJob &q : m_store.jobs() )
     {
-        if( q.job.id == job.id || destination( q.job.outputPath ) != dir ) continue;
+        if( q.job.id == job.id )
+        {
+            if( onlyEarlierJobs ) break;
+            continue;
+        }
+        if( destination( q.job.outputPath ) != dir ) continue;
         for( int i = 0; i < q.job.clips.size(); ++i )
         {
             const QString name = batch_job::outputNameFor( q.job, i, nullptr );
@@ -136,6 +151,7 @@ bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString 
     if( !m_store.writeJobFile( *q, error ) )
     {
         m_store.remove( job.id );
+        discardJobFiles( job.id );
         return false;
     }
     /* sol A4: an accepted job must survive a restart. If queue.json cannot be written, take the job back out
@@ -143,7 +159,7 @@ bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString 
     if( !persist( error ) )
     {
         m_store.remove( job.id );
-        QFile::remove( m_store.jobFilePath( job.id ) );
+        discardJobFiles( job.id );
         persist();
         return false;
     }
@@ -156,11 +172,27 @@ void BatchManager::removeJob( const QString &id )
 {
     if( m_readOnly ) return;
     if( m_pool.isRunning( id ) ) return; /* stop it first */
-    if( !m_store.remove( id ) ) return;
+    const int index = m_store.indexOf( id );
+    if( index < 0 ) return;
+    /* sol r3 A3: queue.json is saved without the job first; only then are its job document and receipts
+     * deleted. If the save fails the job stays in the queue with its files, so a restart never reloads a row
+     * whose receipt is gone. */
+    const QueuedJob removed = m_store.at( index );
+    m_store.remove( id );
+    if( !persist() )
+    {
+        m_store.insert( index, removed );
+        emit queueChanged();
+        return;
+    }
+    discardJobFiles( id );
+    emit queueChanged();
+}
+
+void BatchManager::discardJobFiles( const QString &id )
+{
     QFile::remove( m_store.jobFilePath( id ) );
     QDir( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) ).removeRecursively();
-    persist();
-    emit queueChanged();
 }
 
 void BatchManager::moveJob( const QString &id, int delta )
@@ -302,6 +334,19 @@ bool BatchManager::launch( QueuedJob *job )
     {
         job->state = QueuedJobState::Failed;
         job->message = tr( "Rendered-video jobs are not enabled in the batch queue yet (receipt parity check)." );
+        persist();
+        emit jobChanged( job->job.id );
+        return false;
+    }
+    /* sol r3 A2: addJob is not the only way in either; two jobs read from queue.json can share an output.
+     * Refuse the later one at launch, before it writes over the earlier one's frames. */
+    QString otherJob;
+    const QString clash = outputCollision( job->job, &otherJob, true );
+    if( !clash.isEmpty() )
+    {
+        job->state = QueuedJobState::Failed;
+        job->message = tr( "'%1' is also the output of queued job '%2' in %3; remove one of them or change its "
+                           "destination." ).arg( clash, otherJob, job->job.outputPath );
         persist();
         emit jobChanged( job->job.id );
         return false;

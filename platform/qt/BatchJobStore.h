@@ -73,6 +73,8 @@ public:
     /* Append a job (Queued, with framesTotal = estimatedFrames). The id must be set and unique. */
     bool add( const BatchJob &job, qint64 estimatedFrames, QString *error );
     bool remove( const QString &id );
+    /* Put a removed job back at index (clamped), for a removal whose save failed. */
+    void insert( int index, const QueuedJob &job );
     /* Move a job by delta places; false at the ends. */
     bool move( const QString &id, int delta );
 
