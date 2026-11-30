@@ -7937,8 +7937,11 @@ function Test-DvCriteria {
         }
         $actual = $prop.Value; $want = $c.value; $ok = $false
         switch ([string]$c.op) {
-            'eq' { $ok = ($actual -eq $want) }
-            'ne' { $ok = ($actual -ne $want) }
+            # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
+            # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every
+            # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } else { $actual -ne $want }) }
             'gt' { $ok = ([double]$actual -gt [double]$want) }
             'ge' { $ok = ([double]$actual -ge [double]$want) }
             'lt' { $ok = ([double]$actual -lt [double]$want) }

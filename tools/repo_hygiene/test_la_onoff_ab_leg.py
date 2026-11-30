@@ -119,6 +119,36 @@ class LookAssistOffTwinSpecTests(unittest.TestCase):
                     self.assertFalse(judge(criteria, absent)["pass"], "an absent metric is never a pass")
                     self.assertFalse(judge(criteria, dict(good, lookAssistForced=None))["pass"])
 
+    def test_a_non_boolean_look_assist_forced_is_never_the_boolean_false(self) -> None:
+        """Adversary A1 on 2180ebe6: PowerShell's `0 -eq $false` and `'false' -eq $false` are true, so a summary whose lookAssistForced was 0, 0.0, "false", "False" or
+        "FALSE" passed every OFF branch (Get-DvVerbatimMetrics copies any scalar). A criterion whose value is a boolean is met only by a real boolean."""
+        off = load(OFF_REL)
+        for role in ("acceptance", "supplementary"):
+            for backend, criteria in off["criteria"][role].items():
+                for bad in (0, 0.0, "false", "False", "FALSE", "", 1, "true"):
+                    with self.subTest(role=role, backend=backend, value=repr(bad)):
+                        metrics = {"lookAssistForced": bad, "gpuFramesTotal": 100 if backend == "cuda" else 0}
+                        verdict = judge(criteria, metrics)
+                        self.assertFalse(verdict["pass"], f"lookAssistForced={bad!r} passed the OFF arm")
+                        self.assertTrue(any("lookAssistForced" in f for f in verdict["failures"]), verdict["failures"])
+
+    def test_every_boolean_valued_criterion_needs_a_real_boolean_whatever_the_op(self) -> None:
+        """The class behind A1 (every caller of Test-DvCriteria: Invoke-VenueLeg, the export outcome, the receipt validator): eq and ne with a boolean value
+        compare type and value; non-boolean metrics never pass, numeric and string criteria keep their coercive comparison."""
+        cases = [
+            ({"metric": "m", "op": "eq", "value": False}, {"m": False}, True), ({"metric": "m", "op": "eq", "value": False}, {"m": 0}, False),
+            ({"metric": "m", "op": "eq", "value": False}, {"m": "false"}, False), ({"metric": "m", "op": "eq", "value": False}, {"m": True}, False),
+            ({"metric": "m", "op": "eq", "value": True}, {"m": True}, True), ({"metric": "m", "op": "eq", "value": True}, {"m": 1}, False),
+            ({"metric": "m", "op": "eq", "value": True}, {"m": "True"}, False),
+            ({"metric": "m", "op": "ne", "value": True}, {"m": False}, True), ({"metric": "m", "op": "ne", "value": True}, {"m": 0}, False),
+            ({"metric": "m", "op": "ne", "value": True}, {"m": "x"}, False), ({"metric": "m", "op": "ne", "value": True}, {"m": True}, False),
+            ({"metric": "m", "op": "eq", "value": 0}, {"m": 0}, True), ({"metric": "m", "op": "eq", "value": 0}, {"m": 0.0}, True),
+            ({"metric": "m", "op": "eq", "value": "cinematic"}, {"m": "cinematic"}, True), ({"metric": "m", "op": "ne", "value": 0}, {"m": 3}, True),
+        ]
+        for criterion, metrics, expected in cases:
+            with self.subTest(criterion=criterion, metrics=metrics):
+                self.assertEqual(judge([criterion], metrics)["pass"], expected)
+
     def test_the_on_arm_criteria_accept_what_the_off_arm_rejects(self) -> None:
         """The pair is a real A/B: the ON arm demands the forced look the OFF arm forbids."""
         on, off = load(ON_REL), load(OFF_REL)
