@@ -77,36 +77,33 @@ def log(*lines: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-class _Cases:
+def run_cases(slice_text: str, cases: list[dict], module: Path = MODULE) -> list[dict]:
     """One pwsh run for a whole table of cases (the module is imported once)."""
+    with tempfile.TemporaryDirectory(prefix="attr3-blind-override-") as d:
+        tmp = Path(d)
+        cases_path, result_path, script_path = tmp / "cases.json", tmp / "result.json", tmp / "run.ps1"
+        cases_path.write_text(json.dumps(cases), encoding="utf-8")
+        script_path.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(module)}' -Force\n"
+            "function Invoke-OverrideSlice($rawLog, $measuredSmokeSessionId, $displayReport) {\n"
+            # the job reads this once, long before the slice starts (the early whole-log read the override consumed before this card)
+            "$earlyAppSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog\n"
+            + slice_text + "\n"
+            "    [ordered]@{ overridden = [bool]$displayAsleepOverridden; override = $displayAsleepOverride; cadence = $displayAsleepAppCadence\n"
+            "        foreground = $displayAsleepForegroundVerification; swaps = $earlyAppSwapTelemetry }\n"
+            "}\n"
+            f"$cases = Get-Content -Raw -LiteralPath '{ps(cases_path)}' -Encoding utf8 | ConvertFrom-Json\n"
+            "$out = @(foreach ($c in $cases) { Invoke-OverrideSlice ([string]$c.log) $c.session ([pscustomobject]@{ status = $c.status; reason = 'PresentMon displayed zero rows' }) })\n"
+            f"[IO.File]::WriteAllText('{ps(result_path)}', (ConvertTo-Json -InputObject $out -Depth 8))\n", encoding="utf-8")
+        proc = run_pwsh(["-File", str(script_path)])
+        if proc.returncode != 0:
+            raise AssertionError(proc.stdout + proc.stderr)
+        return json.loads(result_path.read_text(encoding="utf-8"))
 
-    @staticmethod
-    def run(slice_text: str, cases: list[dict], module: Path = MODULE) -> list[dict]:
-        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-") as d:
-            tmp = Path(d)
-            cases_path, result_path, script_path = tmp / "cases.json", tmp / "result.json", tmp / "run.ps1"
-            cases_path.write_text(json.dumps(cases), encoding="utf-8")
-            script_path.write_text(
-                "$ErrorActionPreference = 'Stop'\n"
-                f"Import-Module '{ps(module)}' -Force\n"
-                "function Invoke-OverrideSlice($rawLog, $measuredSmokeSessionId, $displayReport) {\n"
-                # the job reads this once, long before the slice starts (the early whole-log read the override consumed before this card)
-                "$earlyAppSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog\n"
-                + slice_text + "\n"
-                "    [ordered]@{ overridden = [bool]$displayAsleepOverridden; override = $displayAsleepOverride; cadence = $displayAsleepAppCadence\n"
-                "        foreground = $displayAsleepForegroundVerification; swaps = $earlyAppSwapTelemetry }\n"
-                "}\n"
-                f"$cases = Get-Content -Raw -LiteralPath '{ps(cases_path)}' -Encoding utf8 | ConvertFrom-Json\n"
-                "$out = @(foreach ($c in $cases) { Invoke-OverrideSlice ([string]$c.log) $c.session ([pscustomobject]@{ status = $c.status; reason = 'PresentMon displayed zero rows' }) })\n"
-                f"[IO.File]::WriteAllText('{ps(result_path)}', (ConvertTo-Json -InputObject $out -Depth 8))\n", encoding="utf-8")
-            proc = run_pwsh(["-File", str(script_path)])
-            if proc.returncode != 0:
-                raise AssertionError(proc.stdout + proc.stderr)
-            return json.loads(result_path.read_text(encoding="utf-8"))
 
-    @staticmethod
-    def one(slice_text: str, text: str, session: str | None, status: str = "DISPLAY_ASLEEP", module: Path = MODULE) -> dict:
-        return _Cases.run(slice_text, [{"log": text, "session": session, "status": status}], module)[0]
+def run_case(slice_text: str, text: str, session: str | None, status: str = "DISPLAY_ASLEEP", module: Path = MODULE) -> dict:
+    return run_cases(slice_text, [{"log": text, "session": session, "status": status}], module)[0]
 
 
 OVERRIDE_SLICE = _slice(TEMPLATE, SLICE_START, SLICE_END)
@@ -117,7 +114,7 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
     """The override branch, executed: PresentMon says DISPLAY_ASLEEP, and the app's own evidence decides whether that is overruled."""
 
     def run_one(self, text: str, session: str | None = "2", status: str = "DISPLAY_ASLEEP") -> dict:
-        return _Cases.one(OVERRIDE_SLICE, text, session, status)
+        return run_case(OVERRIDE_SLICE, text, session, status)
 
     def test_an_earlier_session_with_swaps_does_not_overrule_a_measured_zero(self) -> None:
         # the warm-up (session 1) swapped and was verified; the measured session (2) displayed nothing new
@@ -217,7 +214,7 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         # the module's coarser fallback (playback_smoke.gate frames_presented) must not borrow another session's gate line either
         cases = [{"log": log(gate_line(1, 500)), "session": "2", "status": "DISPLAY_ASLEEP"},
                  {"log": log(gate_line(2, 321), gate_line(3, 999)), "session": "2", "status": "DISPLAY_ASLEEP"}]
-        first, second = _Cases.run(OVERRIDE_SLICE, cases)
+        first, second = run_cases(OVERRIDE_SLICE, cases)
         self.assertIsNone(first["swaps"]["swapCount"])
         self.assertIsNone(first["swaps"]["source"])
         self.assertEqual((second["swaps"]["source"], second["swaps"]["swapCount"]), ("gate_frames_presented", 321))
@@ -228,7 +225,7 @@ class OverriddenLegCarriesTheAppsOwnCadenceTests(unittest.TestCase):
     """ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1: the three numbers from the measured session's line, labelled as the app's, with a reason when one is missing."""
 
     def run_one(self, text: str, session: str = "2") -> dict:
-        return _Cases.one(OVERRIDE_SLICE, text, session)
+        return run_case(OVERRIDE_SLICE, text, session)
 
     def test_the_cadence_is_parsed_from_the_measured_session_line_and_labelled_as_the_apps(self) -> None:
         text = log(swaps_line(1, 5, fps="1.000", max_gap="9.000", p95="8.000"), marker_line(2), swaps_line(2, 120, fps="59.940", max_gap="25.125", p95="17.500"), foreground_line(2))
@@ -445,7 +442,7 @@ class MutationTests(unittest.TestCase):
     LATER_SESSION_LOG = log(marker_line(1), swaps_line(1, 0, fps="0.000", max_gap="0.000", p95="0.000"), foreground_line(1), swaps_line(2, 120), foreground_line(2))
 
     def test_the_unmutated_job_refuses_the_later_sessions_swaps(self) -> None:
-        self.assertIs(_Cases.one(OVERRIDE_SLICE, self.LATER_SESSION_LOG, "1")["overridden"], False)
+        self.assertIs(run_case(OVERRIDE_SLICE, self.LATER_SESSION_LOG, "1")["overridden"], False)
 
     def mutated_module(self, directory: str) -> Path:
         text = lf(MODULE.read_text(encoding="utf-8"))
@@ -456,30 +453,30 @@ class MutationTests(unittest.TestCase):
 
     def test_mutation_without_the_session_filter_a_later_session_overrules_the_measured_zero(self) -> None:
         with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
-            got = _Cases.one(OVERRIDE_SLICE, self.LATER_SESSION_LOG, "1", module=self.mutated_module(d))
+            got = run_case(OVERRIDE_SLICE, self.LATER_SESSION_LOG, "1", module=self.mutated_module(d))
         self.assertIs(got["overridden"], True, "the pre-fix state: a later session's swaps line overruled PresentMon's verified zero")
 
     def test_mutation_without_the_session_filter_another_sessions_foreground_satisfies_the_check(self) -> None:
         text = log(marker_line(2), swaps_line(2, 120), foreground_line(1))
-        self.assertIs(_Cases.one(OVERRIDE_SLICE, text, "2")["overridden"], False)
+        self.assertIs(run_case(OVERRIDE_SLICE, text, "2")["overridden"], False)
         with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
-            got = _Cases.one(OVERRIDE_SLICE, text, "2", module=self.mutated_module(d))
+            got = run_case(OVERRIDE_SLICE, text, "2", module=self.mutated_module(d))
         self.assertIs(got["overridden"], True)
 
     def test_mutation_without_the_job_reading_the_measured_session_the_whole_log_read_returns(self) -> None:
         mutated = lf(OVERRIDE_SLICE).replace(SWAP_READ, "$earlyAppSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog")
         mutated = mutated.replace(FOREGROUND_READ, "$displayAsleepForegroundVerification = Get-AttrCudaForegroundVerification -LogText $rawLog")
         self.assertNotIn("Get-AttrCudaMeasuredSession", mutated)
-        got = _Cases.one(mutated, self.LATER_SESSION_LOG, "1")
+        got = run_case(mutated, self.LATER_SESSION_LOG, "1")
         self.assertIs(got["overridden"], True, "the pre-fix state")
 
     def test_mutation_without_the_refusal_branch_a_missing_session_line_is_a_silent_pass(self) -> None:
         text = log(swaps_line(1, 120), foreground_line(1), marker_line(2), foreground_line(2))
-        got = _Cases.one(OVERRIDE_SLICE, text, "2")
+        got = run_case(OVERRIDE_SLICE, text, "2")
         self.assertEqual(got["override"]["refusal"], REFUSAL)
         mutated = lf(OVERRIDE_SLICE).replace("$displayAsleepOverrideRefusal = 'OVERRIDE_REFUSED_NO_SESSION_EVIDENCE'", "$displayAsleepOverrideRefusal = $null")
         self.assertNotEqual(mutated, lf(OVERRIDE_SLICE))
-        self.assertIsNone(_Cases.one(mutated, text, "2")["override"]["refusal"])
+        self.assertIsNone(run_case(mutated, text, "2")["override"]["refusal"])
 
 
 if __name__ == "__main__":
