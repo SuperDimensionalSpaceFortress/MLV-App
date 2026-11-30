@@ -37,11 +37,18 @@ def record_path(report: Path) -> Path:
 
 
 def _dotted(path: object, base: Path) -> str:
+    """The dotted module of a ``.py`` file under ``base``, or "" when the path has no one-to-one
+    dotted spelling: every directory and the file stem must be a Python identifier, so a root file
+    named ``tools.coordination.test_x.py`` (importable under ``--import-mode=importlib``) never
+    spells ``tools/coordination/test_x.py``'s module (adversary r3 pass 7 A2)."""
     try:
         rel = Path(str(path)).resolve().relative_to(base)
     except (TypeError, ValueError, OSError):
         return ""
-    return ".".join(rel.with_suffix("").parts)
+    parts = rel.with_suffix("").parts
+    if rel.suffix != ".py" or not parts or not all(part.isidentifier() for part in parts):
+        return ""
+    return ".".join(parts)
 
 
 def _module(item, base: Path, root: Path) -> str:  # noqa: ANN001 (pytest.Item)
@@ -79,18 +86,25 @@ class _Recorder:
     def __init__(self, config) -> None:  # noqa: ANN001
         self.config = config
         self.rows: dict[str, dict] = {}
+        self.items: dict[str, object] = {}  # node id -> the very item object the row was read from
+        self.base = Path(str(config.invocation_params.dir)).resolve()
+        self.root = Path(str(config.rootpath)).resolve()
 
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
-        base = Path(str(self.config.invocation_params.dir)).resolve()
-        root = Path(str(self.config.rootpath)).resolve()
         for item in session.items:
-            module = _module(item, base, root)
+            module = _module(item, self.base, self.root)
+            self.items[item.nodeid] = item
             self.rows[item.nodeid] = {"module": module, "key": _key(item, module),
                                       "called": False, "skipped": False, "failed": False}
 
     def pytest_runtest_call(self, item) -> None:  # noqa: ANN001
-        if item.nodeid in self.rows:
-            self.rows[item.nodeid]["called"] = True
+        # A row is called only by the item object it was read from, still reading as the same test:
+        # an item swapped in after the record keeps its node id but is another object (adversary r3
+        # pass 7 A1), and an item whose function or file was swapped since reads as another key.
+        row = self.rows.get(item.nodeid)
+        if row is not None and self.items.get(item.nodeid) is item \
+                and _key(item, _module(item, self.base, self.root)) == row["key"]:
+            row["called"] = True
 
     def pytest_runtest_logreport(self, report) -> None:  # noqa: ANN001
         row = self.rows.get(report.nodeid)
