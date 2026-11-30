@@ -987,7 +987,7 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
     problems.extend(_scan_budget_writes(main_blank))
     problems.extend(_scan_verdict_latch(main_blank))
     problems.extend(_scan_header_members(sources.get(HEADER_SOURCE, "")))
-    problems.extend(_scan_pinned_capture(main_blank, main_keep, sources.get(PINNED_CAPTURE_HEADER, "")))
+    problems.extend(_scan_pinned_capture(main_blank, main_keep, sources.get(PINNED_CAPTURE_HEADER, ""), sources.get(HEADER_SOURCE, "")))
     problems.extend(_scan_main_pins(sources.get("platform/qt/main.cpp", "")))
     # Interactive handlers are never gated.
     for signature in ("void MainWindow::on_actionPlay_triggered(bool checked)",
@@ -1156,7 +1156,7 @@ def _scan_counter_macros(sources: dict[str, str], main_blank: str) -> list[str]:
         normalised = _COUNTER_RESPELL_SPLICE.sub("", text.replace("??=", "#").replace("??/", "\\").replace("%:", "#"))
         blank = main_blank if path == "platform/qt/MainWindow.cpp" and normalised == text else strip_cpp(normalised)[0]
         for match in _COUNTER_DEFINE_ANYWHERE.finditer(blank):
-            if match.group(1) in COUNTER_MACRO_IDENTIFIERS:
+            if match.group(1) in COUNTER_MACRO_IDENTIFIERS or match.group(1) in _pinned_capture_macro_tokens():
                 problems.append(f"{path}:{_line_of(blank, match.start())}: #define of {match.group(1)}, a token the source-frame "
                                 "counter's pinned reads and writes rely on")
         first_opening = _QUALIFIER_OPENING.search(blank) if path == _QUALIFIER_DEFINING_SOURCE else None
@@ -1496,7 +1496,131 @@ PINNED_CAPTURE_HEADER_STATEMENTS = (
 )
 
 
-def _scan_pinned_capture(blank: str, keep: str, header_text: str) -> list[str]:
+PINNED_CAPTURE_DECLARATIONS = (
+    "int m_playbackSmokeTargetPresentedFrames = 0;",
+    "int m_playbackSmokeLastPresentedFrame = -1;",
+    "int m_playbackSmokePresentedFrames = 0;",
+    "playback_frame_range::PinnedWindowPresents m_playbackSmokePinnedWindow;",
+    "bool m_automationPacingIsolated = false;",
+    "uint64_t m_pacedMeasuredHoldSession = 0;",
+    "bool m_playbackSmokeActive = false;",
+)
+# How many times each pinned helper's NAME appears in PlaybackFrameRange.h (its definition plus the pinned helpers' own calls).
+PINNED_CAPTURE_HEADER_NAME_COUNTS = {
+    "sourceFrameInsideAdmittedWindow": 2, "pinnedCaptureObservedFrames": 2, "pinnedWindowFirstFrame": 1, "pinnedWindowShownCount": 3,
+    "pinnedPresentStopCount": 1, "pinnedWindowObservedFrames": 1, "pinnedUnpacedHoldReached": 1, "pacedMeasuredHoldApplies": 2,
+    "pacedMeasuredHoldReached": 1, "measuredPlayLoopShouldStop": 1, "PinnedWindowPresents": 4,
+}
+# Statement texts that begin in the middle of a statement (a stream chain, a condition tail, an argument tail): the control context is
+# pinned for the statements that begin at a statement boundary only.
+_CAPTURE_FRAGMENT_STARTS = ("<<", "&&", "ui->")
+# (function, index into PINNED_CAPTURE_STATEMENTS[function]) -> the number of control constructs that govern the statement (default 0).
+PINNED_CAPTURE_STATEMENT_DEPTHS: dict[tuple[str, int], int] = {
+    ("MainWindow::runGuiPlaybackSmoke", 1): 1,          # starts inside `if( contactSheetSpanWrapped ) {` (the pin includes its closing brace)
+    ("MainWindow::playbackHandling", 0): 1,             # the hold statements sit in the engine tick's reviewed enclosing block
+    ("MainWindow::playbackHandling", 1): 1,
+    ("MainWindow::playbackHandling", 2): 1,
+    ("MainWindow::playbackHandling", 3): 1,
+}
+# (member, function, kind) -> the control depth of each write of that kind (default: 0 each).
+PINNED_CAPTURE_WRITE_DEPTHS: dict[tuple[str, str, str], tuple[int, ...]] = {
+    ("m_playbackSmokePinnedWindow", "MainWindow::notePlaybackSmokePresentedFrame", "arm"): (1,),    # `if( target > 0 && consumed() > 0 ) arm(...)`
+    ("m_playRequiredSourceFrames", "MainWindow::programmaticPlay", "admit"): (0, 1),                # the admitted Play; the adopted running Play
+}
+
+_CAPTURE_ESCAPE_BEFORE = re.compile(
+    r"(?:(?<!&)&\s*(?:\w+\s*=\s*)?(?:\(\s*)*|\b(?:swap|exchange|move|ref)\s*\(\s*|\+\+\s*(?:\(\s*)*|--\s*(?:\(\s*)*)$")
+_CAPTURE_PAREN_POST_INC = re.compile(r"\s*(?:\)\s*)+(?:\+\+|--)")
+_CAPTURE_OPEN_PAREN = re.compile(r"\(\s*$")
+_CAPTURE_CONTROL_PAREN = re.compile(r"\b(?:if|while|for|switch|catch)\s*\(\s*$")
+_CONTROL_WORDS = ("if", "while", "for", "switch", "catch")
+_PINNED_CAPTURE_TOKENS: frozenset[str] | None = None
+
+
+def _pinned_capture_macro_tokens() -> frozenset[str]:
+    """Adversary pass A3: EVERY identifier of a pinned statement, header definition, declaration or ledger member. A `#define` over any
+    of them (`targetPresentedFrames`, `qMax`, `options`) rewrites the pinned statement while its text still matches."""
+    global _PINNED_CAPTURE_TOKENS
+    if _PINNED_CAPTURE_TOKENS is None:
+        texts = [statement for statements in PINNED_CAPTURE_STATEMENTS.values() for statement in statements]
+        texts += list(PINNED_CAPTURE_HEADER_STATEMENTS) + list(PINNED_CAPTURE_DECLARATIONS) + list(PINNED_CAPTURE_MEMBERS)
+        _PINNED_CAPTURE_TOKENS = frozenset(token for text in texts for token in re.findall(r"[A-Za-z_]\w*", text))
+    return _PINNED_CAPTURE_TOKENS
+
+
+def _matching_open_paren(code: str, close_paren: int) -> int:
+    depth = 0
+    for index in range(close_paren, -1, -1):
+        if code[index] == ")":
+            depth += 1
+        elif code[index] == "(":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _brace_is_control(code: str, brace: int, floor: int) -> bool:
+    """Is the block opened at ``brace`` the body of an if / else / do / try / while / for / switch / catch?"""
+    cursor = brace - 1
+    while cursor >= floor and code[cursor].isspace():
+        cursor -= 1
+    if cursor < floor:
+        return False
+    if code[cursor] == ")":
+        opening = _matching_open_paren(code, cursor)
+        if opening < 0:
+            return False
+        head = code[max(floor, opening - 12):opening].rstrip()
+        return any(head.endswith(word) and not (len(head) > len(word) and (head[-len(word) - 1].isalnum() or head[-len(word) - 1] == "_"))
+                   for word in _CONTROL_WORDS)
+    word = re.search(r"(?<![\w])(else|do|try)$", code[max(floor, cursor - 6):cursor + 1])
+    return bool(word)
+
+
+def _braceless_control_heads(prefix: str) -> int:
+    """How many braceless `if (..)` / `else` / `while (..)` / `for (..)` / `do` heads precede a statement in ``prefix``."""
+    count, index, size = 0, 0, len(prefix)
+    while True:
+        match = re.compile(r"\s*(?:(else|do)\b|(if|while|for|switch)\b)").match(prefix, index)
+        if not match:
+            return count
+        count += 1
+        index = match.end()
+        if match.group(2):
+            open_at = prefix.find("(", index)
+            if open_at < 0:
+                return count
+            depth, cursor = 0, open_at
+            while cursor < size:
+                if prefix[cursor] == "(":
+                    depth += 1
+                elif prefix[cursor] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                cursor += 1
+            if cursor >= size:
+                return count
+            index = cursor + 1
+
+
+def _control_depth(blank: str, span_start: int, offset: int) -> int:
+    """The control constructs that govern the statement starting at ``offset``: enclosing control blocks plus braceless heads."""
+    stack: list[int] = []
+    for index in range(span_start, offset):
+        char = blank[index]
+        if char == "{":
+            stack.append(index)
+        elif char == "}" and stack:
+            stack.pop()
+    depth = sum(1 for brace in stack[1:] if _brace_is_control(blank, brace, span_start))
+    boundary = max(blank.rfind(";", span_start, offset), blank.rfind("{", span_start, offset), blank.rfind("}", span_start, offset))
+    prefix = re.sub(r"(?:\+\+|--)\s*$", "", blank[boundary + 1:offset])
+    return depth + _braceless_control_heads(prefix)
+
+
+def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_text: str = "") -> list[str]:
     """APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1: the pinned capture's inputs (the three layers above)."""
     problems: list[str] = []
     if blank:
@@ -1508,13 +1632,26 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str) -> list[str]:
                 problems.append(f"pinned-capture: function not found: {function}")
                 continue
             body = _normalise(keep[span[0]:span[1]])
-            for statement in statements:
+            for statement_index, statement in enumerate(statements):
                 occurrences = body.count(statement)
                 if occurrences != 1:
                     problems.append(f"pinned-capture: {function}: pinned statement occurs {occurrences}x (must be exactly once): "
                                     f"{statement[:110]}...")
+                    continue
+                if statement.startswith(_CAPTURE_FRAGMENT_STARTS):
+                    continue
+                # adversary pass A1: the text of a pinned statement is not enough -- `if (false) <statement>` keeps it. Its CONTROL
+                # CONTEXT (the if / else / while / for / switch heads that govern it) is pinned too, 0 unless reviewed here.
+                located = re.search(r"\s+".join(re.escape(token) for token in statement.split(" ")), keep[span[0]:span[1]])
+                if located:
+                    depth = _control_depth(blank, span[0], span[0] + located.start())
+                    expected_depth = PINNED_CAPTURE_STATEMENT_DEPTHS.get((function, statement_index), 0)
+                    if depth != expected_depth:
+                        problems.append(f"pinned-capture: {function}: pinned statement is governed by {depth} control construct(s), "
+                                        f"pinned {expected_depth} (a dead guard keeps its text): {statement[:80]}...")
         for member, (kinds, pins) in PINNED_CAPTURE_MEMBERS.items():
             found: dict[tuple[str, str], int] = {}
+            depths: dict[tuple[str, str], list[int]] = {}
             for match in re.finditer(rf"\b{member}\b", blank):
                 function = _enclosing(spans, match.start())
                 line = _line_of(blank, match.start())
@@ -1528,17 +1665,27 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str) -> list[str]:
                         break
                 if kind:
                     pass
-                elif _ESCAPE_BEFORE.search(before):
+                elif _CAPTURE_ESCAPE_BEFORE.search(before_wide):
                     problems.append(f"platform/qt/MainWindow.cpp:{line}: pinned-capture: {member} escapes by pointer / reference / swap / "
                                     f"increment in {function}")
                     continue
-                elif _CAPTURE_SELF_WRITE.match(after) or _CAPTURE_FIELD_WRITE.match(after) or _CAPTURE_UNREVIEWED_CALL.match(after):
+                elif (_CAPTURE_SELF_WRITE.match(after) or _CAPTURE_FIELD_WRITE.match(after) or _CAPTURE_UNREVIEWED_CALL.match(after)
+                      or (_CAPTURE_PAREN_POST_INC.match(after) and _CAPTURE_OPEN_PAREN.search(before_wide)
+                          and not _CAPTURE_CONTROL_PAREN.search(before_wide))):
                     problems.append(f"platform/qt/MainWindow.cpp:{line}: pinned-capture: {member} written in {function} other than at a "
                                     f"reviewed site: {_normalise(blank[max(0, match.start() - 20):match.start() + 70])}")
                     continue
                 else:
                     kind = "read"
                 found[(function, kind)] = found.get((function, kind), 0) + 1
+                if kind != "read":
+                    depths.setdefault((function, kind), []).append(_control_depth(blank, by_name[function][0], match.start())
+                                                                    if function in by_name else 0)
+            for (function, kind), depth_list in sorted(depths.items()):
+                expected_depths = PINNED_CAPTURE_WRITE_DEPTHS.get((member, function, kind), (0,) * len(depth_list))
+                if tuple(sorted(depth_list)) != tuple(sorted(expected_depths)):
+                    problems.append(f"pinned-capture: {member} {kind} in {function} is governed by control depth(s) {sorted(depth_list)}, "
+                                    f"pinned {sorted(expected_depths)} (a dead guard over a write keeps its count)")
             for (function, kind), count in sorted(found.items()):
                 expected = pins.get(function, {}).get(kind, pins.get("*", {}).get(kind))
                 if expected == _ANY:
@@ -1560,6 +1707,24 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str) -> list[str]:
             if occurrences != 1:
                 problems.append(f"{PINNED_CAPTURE_HEADER}: pinned-capture: pinned definition occurs {occurrences}x (must be exactly once): "
                                 f"{statement[:110]}...")
+        # adversary pass A2: an OVERLOAD of a pinned helper (`pinnedWindowObservedFrames( int, ... )`) leaves the pinned definition intact
+        # while the call site selects the overload. Every mention of a pinned helper's name is counted: a new one is reviewed here.
+        header_blank = strip_cpp(header_text)[0]
+        for name, expected in PINNED_CAPTURE_HEADER_NAME_COUNTS.items():
+            found_names = len(re.findall(rf"(?<!\w){name}(?!\w)", header_blank))
+            if found_names != expected:
+                problems.append(f"{PINNED_CAPTURE_HEADER}: pinned-capture: `{name}` is named {found_names}x, pinned {expected} (an overload "
+                                "or a hiding function redirects the pinned call)")
+    if window_header_text:
+        # adversary pass A6: the declaration's TYPE is pinned, not only its initializer (`bool m_playbackSmokeTargetPresentedFrames = 0;`
+        # truncates 480 to 1 while every use stays as reviewed).
+        _, window_keep = strip_cpp(window_header_text)
+        window_body = _normalise(window_keep)
+        for declaration in PINNED_CAPTURE_DECLARATIONS:
+            pattern = r"(?:^|(?<=[;{}:]))\s*" + r"\s+".join(re.escape(token) for token in declaration.split(" "))
+            declared = len(re.findall(pattern, window_body))
+            if declared != 1:
+                problems.append(f"platform/qt/MainWindow.h: pinned-capture: declaration `{declaration}` occurs {declared}x (must be exactly once)")
     return problems
 
 

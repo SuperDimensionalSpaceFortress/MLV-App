@@ -890,7 +890,8 @@
    "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureZeroedTargetTests": 19.0,
    "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureSiblingSwapTests": 20.0,
    "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureLedgerTests": 16.0,
-   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureHoldInputTests": 16.0
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureHoldInputTests": 16.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureAdversaryR1Tests": 20.0
   },
   "windows": {
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.AllNaFieldTests": 0.2,
@@ -1781,7 +1782,8 @@
    "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureZeroedTargetTests": 19.0,
    "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureSiblingSwapTests": 20.0,
    "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureLedgerTests": 16.0,
-   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureHoldInputTests": 16.0
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureHoldInputTests": 16.0,
+   "tools.repo_hygiene.test_app_play_scan_pinned_capture_guard.PinnedCaptureAdversaryR1Tests": 6.0
   }
  },
  "unit": "module.Class"
