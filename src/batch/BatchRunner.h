@@ -1,6 +1,7 @@
 #ifndef BATCHRUNNER_H
 #define BATCHRUNNER_H
 
+#include <QAtomicInt>
 #include <QString>
 #include "BatchRenderedVideoPlan.h"
 #include "RawAspectStretchPolicy.h"
@@ -21,6 +22,19 @@ public:
      * outputPath: root output directory
      * Returns process exit code (see CLAUDE.md exit code table). */
     static int run(const QString &inputPath, const QString &outputPath);
+
+    /* sol r5 A1: the rendered partial file for finalPath, <name>.mlvapp-partial-<pid>-<n>.<ext>, new on every
+     * call, so no partial name is ever another clip's output. sol r6 A1: the file is created (empty) by this
+     * call, skipping every name that already exists, so it belongs to the caller, who removes or renames it.
+     * sol r6 A3: <name> is shortened so the leaf fits 255. Empty when finalPath is, or no file can be created. */
+    static QString renderedPartialPathFor( const QString &finalPath );
+    /* sol r6 A1/A3: the same with the process id and counter given, so a test can replay a fixed pid and
+     * counter. renderedPartialCandidate is the name for one (pid, n), with no file-system access. */
+    static QString renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter );
+    static QString renderedPartialCandidate( const QString &finalPath, qint64 pid, int n );
+    /* sol r6 A3: true when leaf (a file in clip baseName's CDNG folder) is a partial a stopped run of that clip
+     * left: <clip>_*.partial, or that name shortened to 255 by dngPartialFilenameFor. */
+    static bool isResumePartialOf( const QString &leaf, const QString &baseName );
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)
@@ -44,7 +58,8 @@ private:
      * Returns ProcessResult. */
     static ProcessResult exportSingleFile(const QString &mlvPath,
                                           const QString &outputRoot,
-                                          ReceiptSettings *receipt);
+                                          ReceiptSettings *receipt,
+                                          const QString &outputName = QString());
 
     /* Export ONE clip to ONE rendered-video file (E4-1, H.264 first).
      *
@@ -56,6 +71,7 @@ private:
      *
      * Returns a process exit code from the CLAUDE.md table: 0 success, 2 usage/plan
      * refusal, 3 input unreadable, 4 export failure. */
+
     static int exportRenderedVideoFile(
         const QString &mlvPath,
         ReceiptSettings *receipt,

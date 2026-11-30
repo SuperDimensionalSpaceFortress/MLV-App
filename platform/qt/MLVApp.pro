@@ -321,8 +321,15 @@ SOURCES += \
     ../../src/batch/CdngSequenceExport.cpp \
     ../../src/batch/MlvTrim.cpp \
     ../../src/batch/BatchLogger.cpp \
+    ../../src/batch/BatchProgressJson.cpp \
+    BatchJobStore.cpp \
+    BatchWorkerPool.cpp \
+    BatchManager.cpp \
+    BatchPanel.cpp \
+    ../../src/batch/BatchJob.cpp \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
+    ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
     FullscreenControlBar.cpp
 
@@ -588,6 +595,12 @@ HEADERS += MainWindow.h \
     ../../src/batch/BatchLogger.h \
     ../../src/batch/ReceiptLoader.h \
     ../../src/batch/ReceiptApplier.h \
+    ../../src/batch/ReceiptGradeApplier.h \
+    ../../src/batch/ReceiptGradeMapping.h \
+    BatchJobStore.h \
+    BatchWorkerPool.h \
+    BatchManager.h \
+    BatchPanel.h \
     ../../src/batch/LookAssistAnalysis.h \
     FullscreenControlBarPolicy.h \
     FullscreenControlBar.h

@@ -1211,20 +1211,100 @@ pass runs after gamma/profile conversion and before output.
 - **Post-export scripting** (macOS): see
   [Section 11.9](#119-post-export-scripting-macos).
 
+### Batch Queue panel
+
+**View → Batch Queue** opens a dock that exports in the background
+while you keep working in the main window. Each job runs in its own
+`MLVApp --batch --job ... --progress-json` process, so a failing export
+never takes the window down.
+
+- **Add clips**: select clips in the session and press **Add selected
+  clips**, or drop clip files on the panel. Each clip becomes one job
+  and keeps a copy of its receipt as it was when you added it, so later
+  slider edits do not change a queued job. A dropped clip that is not
+  in the session uses the batch defaults.
+- **Preset, destination, name**: these apply to the jobs you add next.
+  Name tokens: `{clip}`, `{index}`, `{index:3}` (zero-padded), `{job}`.
+- **Progress**: every row shows its own bar, frames, fps and ETA. The
+  **Batch** bar at the bottom is weighted by frames, so a long clip
+  moves it more than a short one.
+- **Controls**: per job, **Pause** / **Resume** (a CinemaDNG job resumes
+  from the frames already written), **Cancel**, **Retry**, **Up** /
+  **Down** and **Remove**. For the whole queue: **Start queue**,
+  **Pause queue**, **Cancel all**, **Clear finished**.
+- The queue is saved in the app data folder (`batch-queue/`) and comes
+  back when you reopen the panel. Jobs that were running come back
+  paused. Only one MLV App window can change the queue at a time; a second
+  window shows it read-only, and so does a window that cannot read the
+  saved queue (the file is left as it is). If the queue cannot be saved,
+  the panel says so; a newly added job is not kept and a removed job
+  stays, with its receipt. Two jobs that would write the same output into one folder
+  are refused (a relative destination means the folder next to
+  MLVApp).
+- **Rendered video** presets (ProRes, H.264) stay greyed out until the
+  receipt parity check (`MLVApp --receipt-parity`) has passed on a real
+  machine. Until then, use **File → Export** for rendered video. The
+  modal Export dialog works as before.
+
 ### CLI flags
 
 ```bash
-MLVApp --batch <session.marsx>
+MLVApp --batch --input <clip-or-folder> --output <dir> [--receipt <file.marxml>] [options]
+MLVApp --batch --job <job.json> [--progress-json] [--log <file>]
 MLVApp --trim-mlv <in.mlv> <out.mlv> <start_frame> <end_frame>
 ```
 
-`--batch` opens the named session, runs every clip's export per the
-saved Export Settings, then exits (no GUI). Progress to STDOUT,
-errors to STDERR. Exit 0 on success, non-zero on any failure
-(missing file, codec error, disk full). Render-server wrapper:
+`--batch` exports without opening a window. It does **not** read a
+session (`.masxml`) file: give it clips with `--input` (one clip, or a
+folder of clips) and a destination with `--output`, or give it a job
+file with `--job`.
+
+- **Format**: `--export-format cdng` (default; one DNG folder per clip,
+  `--cdng-codec uncompressed|lossless|fast-pass`) or a rendered video
+  (`--export-format rendered --rendered-codec h264|h265|prores
+  --rendered-container mov|mp4|mkv`, optional
+  `--rendered-resize-width`). A folder input renders one file per clip.
+  Two clips in a folder whose names differ only in case would write one
+  output, so the run stops with exit 2 before exporting.
+- **Grade**: `--receipt <file.marxml>` applies a saved receipt (raw
+  fixes, dual ISO, white balance, exposure, contrast, curves, LUT,
+  filters, sharpening, vignette, CA and the rest of the grade). Without
+  it, the GUI's default receipt is used when one is enabled. A receipt
+  stage the batch path cannot reproduce (stabilisation, a missing LUT
+  file, an external dark frame that is missing or that MLV App refuses,
+  such as one of another resolution, or an internal dark frame the clip
+  does not carry, or a gradation curve with fewer than its four lines)
+  stops a rendered export with exit 5 instead of exporting a different
+  picture. A receipt value past the end of its slider is used as the
+  slider's end, as in the app; white balance, vignette radius, the CA
+  values and the deflicker target are used as written, because the app
+  applies them that way too.
+- **Job file** (`--job`): a JSON file with the clip list (each clip may
+  carry its own receipt), the export format and codec, an optional cut
+  range, a naming rule (`{clip}`, `{index}`, `{index:3}`, `{job}`) and
+  the destination. The in-app Batch panel writes these files. A field
+  of the wrong type or out of range, or two clips that would export to
+  the same name (case is ignored), stops the job with exit 2 before
+  anything is exported; use `{index}` or a per-clip `outputName` to keep
+  same-named clips apart.
+- **Other options**: `--skip-errors` (skip bad frames and keep going),
+  `--resume` (continue a partly exported CDNG clip from its first
+  missing frame; each DNG is written as `<name>.partial` and renamed
+  when complete, so a stopped export never leaves a half-written frame,
+  and resume deletes the partial files), `--max-frames N`,
+  `--log <file>`, `--verbose`.
+- **Progress**: human-readable `[BATCH] ...` lines on STDOUT, errors on
+  STDERR. With `--progress-json`, STDOUT carries one JSON event per
+  line (`start`, `file`, `resume`, `fingerprint`, `frame`, `done`,
+  `fail`, `complete`, `error`) and the human lines move to STDERR.
+- **Exit codes**: 0 success, 1 some clips failed (with
+  `--skip-errors`), 2 usage error, 3 input not readable, 4 export
+  failure, 5 receipt problem.
+
+Render-server wrapper:
 
 ```bash
-MLVApp --batch myjob.marsx > myjob.log 2>&1
+MLVApp --batch --input /cards/A001 --output /renders --receipt look.marxml > job.log 2>&1
 if [ $? -eq 0 ]; then echo "OK"; else echo "FAIL"; fi
 ```
 

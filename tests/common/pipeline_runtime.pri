@@ -43,6 +43,8 @@ SOURCES += \
     $$REPO_ROOT/src/processing/tinyexpr/tinyexpr.c \
     $$REPO_ROOT/src/dng/dng.c \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
+    $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
+    $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \

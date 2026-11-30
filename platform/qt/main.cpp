@@ -18,6 +18,8 @@
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/batch/BatchLogger.h"
+#include "../../src/batch/BatchJob.h"
+#include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/MlvTrim.h"
 #include "../../src/batch/EnvFlags.h"
 #include "debug/ForceSingleThread.h"
@@ -66,6 +68,18 @@ static bool hasPlaybackProfileFlag(int argc, char *argv[])
     for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--profile-playback") == 0) return true;
+    }
+    return false;
+}
+
+/* BATCH-RECEIPT-ENGINE-UNIFY-1: --receipt-parity renders one frame through the real GUI receipt path
+ * (MainWindow::setSliders) and through the headless engine (ReceiptApplier + ReceiptGradeApplier) and compares
+ * the pixels. It constructs a MainWindow, so it is an automation run and the hub-VM guard refuses it there. */
+static bool hasReceiptParityFlag(int argc, char *argv[])
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--receipt-parity") == 0) return true;
     }
     return false;
 }
@@ -504,7 +518,68 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("mode"));
     parser.addOption(cdngCodecOpt);
 
-    parser.process(app);
+    QCommandLineOption jobOpt(
+        QStringLiteral("job"),
+        QStringLiteral("Run a job file (JSON: clips, per-clip receipts, export format and codec, cut range, naming rule, destination). Replaces --input/--output; the job's settings are validated exactly as the equivalent flags."),
+        QStringLiteral("file"));
+    parser.addOption(jobOpt);
+
+    QCommandLineOption progressJsonOpt(
+        QStringLiteral("progress-json"),
+        QStringLiteral("Write one JSON event per line to stdout (start, file, resume, fingerprint, frame, done, fail, complete, error); the human log moves to stderr."));
+    parser.addOption(progressJsonOpt);
+
+    /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: --job expands into the flags it means before parsing, so every
+     * existing check (and its exit code) applies to a job exactly as to typed flags. */
+    QStringList batchArgs = app.arguments();
+    if( batchArgs.contains( QStringLiteral("--progress-json") ) )
+        BatchProgressJson::setEnabled( true );
+    {
+        int jobIndex = -1;
+        QString jobPath;
+        for( int i = 1; i < batchArgs.size(); ++i )
+        {
+            const QString &a = batchArgs.at( i );
+            if( a == QStringLiteral("--job") && i + 1 < batchArgs.size() )
+            {
+                jobIndex = i;
+                jobPath = batchArgs.at( i + 1 );
+                batchArgs.removeAt( i + 1 );
+                batchArgs.removeAt( i );
+                break;
+            }
+            if( a.startsWith( QStringLiteral("--job=") ) )
+            {
+                jobIndex = i;
+                jobPath = a.mid( 6 );
+                batchArgs.removeAt( i );
+                break;
+            }
+        }
+        if( jobIndex >= 0 )
+        {
+            for( const QString &a : batchArgs )
+            {
+                if( a == QStringLiteral("-i") || a == QStringLiteral("--input") || a.startsWith( QStringLiteral("--input=") )
+                 || a == QStringLiteral("-o") || a == QStringLiteral("--output") || a.startsWith( QStringLiteral("--output=") ) )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
+                    return 2;
+                }
+            }
+            BatchJob job;
+            QString jobError;
+            if( !batch_job::loadFile( jobPath, &job, &jobError ) )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: invalid job file %1: %2\n").arg( jobPath, jobError ));
+                return 2;
+            }
+            batchArgs << batch_job::toBatchArguments( job );
+            BatchContext::setJob( job );
+        }
+    }
+
+    parser.process(batchArgs);
 
     /* Init log file mirror as early as possible so that --help and
      * missing-arg errors are captured in the log file too. */
@@ -1165,6 +1240,51 @@ static int runPlaybackProfile(QApplication &app)
     MainWindow window(profileArgc, profileArgv);
     window.hide();
     return window.runHeadlessPlaybackProfile(options);
+}
+
+static int runReceiptParity(QApplication &app)
+{
+    if (hubHostPlaybackRefused()) return hub_host_playback_guard::kRefusalExitCode;
+    QCommandLineParser parser;
+    parser.setApplicationDescription(
+        QStringLiteral("MLVApp receipt parity - one frame through the GUI receipt path and through the headless batch engine, compared pixel by pixel."));
+    parser.addOption(QCommandLineOption(QStringLiteral("receipt-parity"), QStringLiteral("Run the receipt parity check.")));
+    const QCommandLineOption inputOpt(QStringList() << QStringLiteral("i") << QStringLiteral("input"),
+                                      QStringLiteral("Input clip."), QStringLiteral("path"));
+    const QCommandLineOption receiptOpt(QStringList() << QStringLiteral("r") << QStringLiteral("receipt"),
+                                        QStringLiteral("Receipt (.marxml) to apply on both paths."), QStringLiteral("file"));
+    const QCommandLineOption frameOpt(QStringLiteral("frame"), QStringLiteral("0-based frame index (default 0)."),
+                                      QStringLiteral("index"), QStringLiteral("0"));
+    const QCommandLineOption outputOpt(QStringList() << QStringLiteral("o") << QStringLiteral("output"),
+                                       QStringLiteral("JSON report path."), QStringLiteral("path"));
+    parser.addOption(inputOpt);
+    parser.addOption(receiptOpt);
+    parser.addOption(frameOpt);
+    parser.addOption(outputOpt);
+    parser.process(app);
+    if( !parser.isSet(inputOpt) || !parser.isSet(receiptOpt) || !parser.isSet(outputOpt) )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --input, --receipt and --output are required.\n";
+        return 2;
+    }
+
+    /* sol r3 A5: --frame abc, 1.5 or 4294967295 is refused (exit 2), never read as frame 0. */
+    bool frameOk = false;
+    const int frameIndex = parser.value(frameOpt).trimmed().toInt(&frameOk, 10);
+    if( !frameOk || frameIndex < 0 )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --frame must be a 0-based frame number, got '"
+                            << parser.value(frameOpt) << "'.\n";
+        return 2;
+    }
+
+    QByteArray appName = QCoreApplication::applicationFilePath().toLocal8Bit();
+    char *parityArgv[] = { appName.data(), nullptr };
+    int parityArgc = 1;
+    MainWindow window(parityArgc, parityArgv);
+    window.hide();
+    return window.runReceiptParity(parser.value(inputOpt), parser.value(receiptOpt),
+                                   frameIndex, parser.value(outputOpt));
 }
 
 static int runGuiPlaybackSmoke(QApplication &app)
@@ -1843,6 +1963,7 @@ int main(int argc, char *argv[])
     // saves reaches the owner's interactive settings. Done before the first QSettings anywhere (CrashForensics too).
     // Fail closed: an automation run that cannot get its own store does not start.
     const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)
+        || hasReceiptParityFlag(argc, argv)
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
@@ -1886,7 +2007,7 @@ int main(int argc, char *argv[])
     bool profile_playback = hasPlaybackProfileFlag(argc, argv);
     bool gui_playback_smoke = hasGuiPlaybackSmokeFlag(argc, argv);
     const bool normal_gui =
-        !batch && !trim_mlv && !profile_playback && !gui_playback_smoke;
+        !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
 
     if (normal_gui && CrashForensics::cudaPlaybackProfilingSettingsEnabled())
     {
@@ -2022,6 +2143,12 @@ int main(int argc, char *argv[])
     {
         a.setQuitOnLastWindowClosed(false);
         return runGuiPlaybackSmoke(a);
+    }
+
+    if (hasReceiptParityFlag(argc, argv))
+    {
+        a.setQuitOnLastWindowClosed(false);
+        return runReceiptParity(a);
     }
 
     /* Normal GUI mode — unchanged */

@@ -807,10 +807,12 @@ TEST(LookAssistFlavors, TheFilmCurveStringRoundTripsThroughTheWidgetFormat)
     const QString curves = readSource( QStringLiteral("platform/qt/Curves.cpp") );
     const int at = curves.indexOf( QStringLiteral("void Curves::setConfiguration(QString config)") );
     ASSERT_TRUE( at >= 0 );
-    const QString body = curves.mid( at, 1100 );
+    // IN-APP-BATCH-PROCESSING-1 (fable B4): the widget now takes each value through takeValue(), which also ends a
+    // value at the end of the text or before a '?', so a curve without a trailing ';' cannot hang it.
+    const QString body = curves.mid( at, 2200 );
     ASSERT_TRUE( body.contains( QStringLiteral("!config.startsWith( \"?\" )") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("config.indexOf( \";\" )") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("val.toFloat()") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("takeValue().toFloat()") ) );
     ASSERT_TRUE( curves.contains( QStringLiteral("QString( \"%1;%2;\" ).arg(") ) );
     const QString analysis = readSource( QStringLiteral("src/batch/LookAssistAnalysis.cpp") );
     const int parseAt = analysis.indexOf( QStringLiteral("int lookAssistParseGradationCurve(") );
