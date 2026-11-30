@@ -374,6 +374,16 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         o.insert( QStringLiteral("event"), QStringLiteral("warning") );
         o.insert( QStringLiteral("message"), rest );
     }
+    else if( tag == QStringLiteral("RENDER_COMMAND") )
+    {
+        /* adversary 11c87cea A5: RENDER_COMMAND carries "<executable> <arguments>" (BatchRunner.cpp, verbose
+         * only), not a clip name; the clip is the one being exported and the command stays whole, so an
+         * argument such as "title=x" is never read as a field. */
+        o.insert( QStringLiteral("event"), QStringLiteral("render") );
+        o.insert( QStringLiteral("stage"), QStringLiteral("command") );
+        o.insert( QStringLiteral("clip"), s_currentClip );
+        o.insert( QStringLiteral("command"), rest );
+    }
     else if( tag.startsWith( QStringLiteral("RENDER_") ) )
     {
         o.insert( QStringLiteral("event"), QStringLiteral("render") );
@@ -394,16 +404,40 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     return o;
 }
 
+QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
+{
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3): the runner's clip name may hold a line break (a
+     * legal POSIX file name). It is replaced by a marker the text does not contain before the text is split into
+     * lines, and put back in each line, so the name stays whole and can never start an event of its own. */
+    QString work = text;
+    QString marker;
+    if( !s_currentClip.isEmpty()
+     && ( s_currentClip.contains( QLatin1Char('\n') ) || s_currentClip.contains( QLatin1Char('\r') ) )
+     && work.contains( s_currentClip ) )
+    {
+        marker = QString( QChar( 0xFDD0 ) );
+        while( work.contains( marker ) || s_currentClip.contains( marker ) ) marker += QChar( 0xFDD1 );
+        work.replace( s_currentClip, marker );
+    }
+    QList<QJsonObject> events;
+    for( const QString &piece : work.split( QLatin1Char('\n') ) )
+    {
+        QString line = piece;
+        if( !marker.isEmpty() ) line.replace( marker, s_currentClip );
+        if( line.trimmed().isEmpty() ) continue;
+        events.append( translate( line ) );
+    }
+    return events;
+}
+
 void BatchProgressJson::emitText( const QString &text )
 {
-    /* adversary 8f704e5d A4: events go only to the stream setEnabled set aside, never to the shared stdout */
-    if( !s_jsonOut ) return;
-    const QStringList lines = text.split( QLatin1Char('\n') );
+    /* adversary 8f704e5d A4: events go only to the stream setEnabled set aside, never to the shared stdout;
+     * adversary 11c87cea A4: and only while JSON mode is on */
+    if( !s_enabled || !s_jsonOut ) return;
     FILE *out = s_jsonOut;
-    for( const QString &line : lines )
+    for( QJsonObject event : translateText( text ) )
     {
-        if( line.trimmed().isEmpty() ) continue;
-        QJsonObject event = translate( line );
         event.insert( QStringLiteral("seq"), static_cast<double>( ++s_seq ) );
         event.insert( QStringLiteral("ms"), static_cast<double>( progressClock().elapsed() ) );
         QByteArray bytes = QJsonDocument( event ).toJson( QJsonDocument::Compact );

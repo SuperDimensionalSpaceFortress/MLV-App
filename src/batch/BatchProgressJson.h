@@ -27,6 +27,7 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QList>
 #include <QString>
 
 class BatchProgressJson
@@ -43,8 +44,13 @@ public:
      * a "log" event. seq and ms are NOT set here (emitLine adds them). */
     static QJsonObject translate( const QString &line );
 
-    /* Translate every line of `text` and write each event to the set-aside stdout as one compact JSON line.
-     * Writes nothing unless setEnabled(true) succeeded. */
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3): the events for every non-blank line of `text`,
+     * without seq and ms. A line break inside the current clip name (setCurrentClip) does not split a line, so a
+     * clip name can never start an event of its own. */
+    static QList<QJsonObject> translateText( const QString &text );
+
+    /* Translate every line of `text` (translateText) and write each event to the set-aside stdout as one
+     * compact JSON line. Writes nothing unless setEnabled(true) succeeded and JSON mode is still on. */
     static void emitText( const QString &text );
 
     /* sol A8: the clip the runner is exporting now. A "<TAG> <clip> k=v" line whose text starts with this

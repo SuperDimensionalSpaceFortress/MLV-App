@@ -77,6 +77,13 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
 
     FILE *fp;
     fp = fopen( filename, "r" );
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A1): a path that exists but cannot be opened as a file
+     * (a directory, a file held without read sharing) is an error, never a NULL stream handed to fgets. */
+    if( !fp )
+    {
+        sprintf(error_message, "Could not open file.");
+        return -4;
+    }
 
     //Settings standard parameters, which mustn't be in cube file
     for( int i = 0; i < 3; i++ )

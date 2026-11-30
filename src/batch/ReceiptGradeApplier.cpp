@@ -64,6 +64,27 @@ static void splitPoints( const QVector<float> &line, std::vector<float> *xs, std
     }
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A2): spline1dccc (spline_helper.cpp) moves an x that does not
+ * grow to the previous x + 0.000001 in float, which is lost at a large x, and tk::spline::set_points then asserts
+ * strictly growing x. True when the engine's spline takes this line: fewer than two points (the engine resets the
+ * curve without a spline), or finite points whose x, after that same move, strictly grow. */
+static bool splineTakesLine( const std::vector<float> &xsIn, const std::vector<float> &ys )
+{
+    if( xsIn.size() < 2 ) return true;
+    for( float y : ys ) if( !std::isfinite( y ) ) return false;
+    std::vector<float> xs = xsIn;
+    for( float x : xs ) if( !std::isfinite( x ) ) return false;
+    float last = xs[0];
+    for( size_t i = 1; i < xs.size(); i++ )
+    {
+        if( last >= xs[i] ) xs[i] = last + 0.000001;
+        last = xs[i];
+    }
+    for( size_t i = 0; i + 1 < xs.size(); i++ )
+        if( !( (double)xs[i] < (double)xs[i + 1] ) ) return false;
+    return true;
+}
+
 static void applyGradationCurve( processingObject_t *processing, const QString &config )
 {
     /* Curves.cpp: white, red, green, blue -> LINENR_W 0, LINENR_R 1, LINENR_G 2, LINENR_B 3. */
@@ -210,10 +231,22 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     /* ---- Curves ---- */
     /* sol r4b A3: Curves::setConfiguration returns before it applies anything when the text runs out before
      * the fourth line, so the GUI keeps whatever curve it had. That curve is not in the receipt; report it. */
-    if( ReceiptGradeApplier::parseCurveConfiguration( receipt->gradationCurve(), 4 ).size() < 4 )
+    const QList<QVector<float>> gradationLines = ReceiptGradeApplier::parseCurveConfiguration( receipt->gradationCurve(), 4 );
+    if( gradationLines.size() < 4 )
         result.unsupported << QStringLiteral("gradation-curve-incomplete");
     else
-        applyGradationCurve( processing, receipt->gradationCurve() );
+    {
+        /* adversary 11c87cea A2: a line the spline cannot take is refused before any line reaches the engine */
+        QStringList invalid;
+        std::vector<float> xs, ys;
+        for( int channel = 0; channel < gradationLines.size(); channel++ )
+        {
+            splitPoints( gradationLines.at( channel ), &xs, &ys );
+            if( !splineTakesLine( xs, ys ) ) invalid << QStringLiteral("gradation-curve-invalid:%1").arg( channel );
+        }
+        if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve() );
+        else result.unsupported << invalid;
+    }
     /* sol r5 A4: HueVsDiagram::setConfiguration returns at once on an empty string, so the GUI keeps the curve
      * it had, which the receipt does not carry; report it rather than leave the default in place. */
     {
