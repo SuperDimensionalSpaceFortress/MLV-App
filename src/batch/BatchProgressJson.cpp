@@ -110,6 +110,15 @@ static QString beforeFirstKeyIgnoringClip( const QString &rest, QString *afterOu
     return rest.left( m.capturedStart( 0 ) ).trimmed();
 }
 
+/* sol r7b A3: the key=value text after the clip keeps its END as it is: the last field may be a path that
+ * ends in a space, and the per-value trim in addKeyValues already drops the separators of the other fields. */
+static QString leftTrimmed( const QString &s )
+{
+    int i = 0;
+    while( i < s.size() && s.at( i ).isSpace() ) ++i;
+    return s.mid( i );
+}
+
 /* The text before the first key=value ("<clip> k=v ..." -> "<clip>"), trimmed. */
 static QString beforeFirstKey( const QString &rest, QString *afterOut )
 {
@@ -117,7 +126,7 @@ static QString beforeFirstKey( const QString &rest, QString *afterOut )
     if( !s_currentClip.isEmpty()
      && ( rest == s_currentClip || rest.startsWith( s_currentClip + QLatin1Char(' ') ) ) )
     {
-        if( afterOut ) *afterOut = rest.mid( s_currentClip.size() ).trimmed();
+        if( afterOut ) *afterOut = leftTrimmed( rest.mid( s_currentClip.size() ) );
         return s_currentClip;
     }
     const QRegularExpressionMatch m = keyPattern().match( rest );
@@ -126,7 +135,7 @@ static QString beforeFirstKey( const QString &rest, QString *afterOut )
         if( afterOut ) afterOut->clear();
         return rest.trimmed();
     }
-    if( afterOut ) *afterOut = rest.mid( m.capturedStart( 0 ) ).trimmed();
+    if( afterOut ) *afterOut = leftTrimmed( rest.mid( m.capturedStart( 0 ) ) );
     return rest.left( m.capturedStart( 0 ) ).trimmed();
 }
 
