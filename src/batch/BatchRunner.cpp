@@ -7,6 +7,7 @@
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
 #include "ReceiptGradeApplier.h"
+#include "LookSidecar.h"
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
 
@@ -1540,6 +1541,19 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         lookAssistApplied,
         receipt->exposure()
     );
+
+    /* CDNG-LOOK-ASSIST-SIDECAR-1 (--look-sidecar / job "lookSidecar"): the Look Assist look as a .cube beside
+     * the DNG folder. It runs only after the last frame is written, on clones of the processing object, so
+     * the DNG bytes are exactly those of an export without it. A sidecar that cannot be written is a warning,
+     * never a failed export. */
+    if( BatchContext::lookSidecar() && result.success )
+    {
+        const look_sidecar::SidecarResult sidecar = look_sidecar::writeForCdngExport(
+            receipt, mlvObject, processingObject, false, lookAssistApplied, result.outputFolder );
+        const QString line = look_sidecar::logLine( baseName, sidecar );
+        if( sidecar.written || !sidecar.skippedReason.isEmpty() ) BatchLogger::out( line );
+        else BatchLogger::err( line );
+    }
 
     /* Clean up */
     freeMlvObject( mlvObject );

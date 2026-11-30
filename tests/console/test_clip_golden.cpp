@@ -304,7 +304,8 @@ static int run_batch_export(const QString & batch_exe,
                             const QString & receipt,
                             const QString & output_dir,
                             const QList<QPair<QString, QString>> & extra_environment,
-                            std::map<std::string, std::string> * output_hashes)
+                            std::map<std::string, std::string> * output_hashes,
+                            const QStringList & extra_arguments = QStringList())
 {
     QProcess process;
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
@@ -322,7 +323,8 @@ static int run_batch_export(const QString & batch_exe,
                          << QStringLiteral("--batch")
                          << QStringLiteral("--input") << input
                          << QStringLiteral("--output") << output_dir
-                         << QStringLiteral("--receipt") << receipt);
+                         << QStringLiteral("--receipt") << receipt
+                         << extra_arguments);
     process.start();
     if (!process.waitForStarted()) {
         return -1;
@@ -495,6 +497,51 @@ TEST(ClipGolden, BatchKillSwitchAndDisabledReceiptSuppressLookAssistDngDefaults)
     ASSERT_TRUE(!disabled_hashes.empty());
     ASSERT_TRUE(env_off_hashes == disabled_hashes);
     ASSERT_TRUE(look_on_hashes != env_off_hashes);
+}
+
+/* CDNG-LOOK-ASSIST-SIDECAR-1, end to end through `MLVApp --batch`: --look-sidecar adds the Look Assist .cube and
+ * notes beside the DNG folder and leaves every DNG byte-identical to the export without it; without the flag
+ * nothing beyond the DNGs (and WAV) is written. */
+TEST(ClipGolden, BatchLookSidecarLeavesDngBytesUnchanged)
+{
+    const QString fixture_path = clip_fixture_path();
+    if (!QFileInfo::exists(fixture_path)) {
+        SKIP_TEST("The tiny dual-ISO fixture clip is not present");
+    }
+    const QString batch_exe = batch_executable_path();
+    if (batch_exe.isEmpty() || !QFileInfo::exists(batch_exe)) {
+        SKIP_TEST("Set MLVAPP_BATCH_EXE to a built MLVApp binary with batch support");
+    }
+    const QString repo_root = find_repo_root();
+    ASSERT_TRUE(!repo_root.isEmpty());
+
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    const QString receipt = temp_dir.filePath(QStringLiteral("look_enabled.marxml"));
+    ASSERT_TRUE(write_look_toggle_receipt_fixture(receipt, true));
+    const QString off_dir = temp_dir.filePath(QStringLiteral("off"));
+    const QString on_dir = temp_dir.filePath(QStringLiteral("on"));
+    ASSERT_TRUE(QDir().mkpath(off_dir));
+    ASSERT_TRUE(QDir().mkpath(on_dir));
+
+    std::map<std::string, std::string> off_hashes;
+    std::map<std::string, std::string> on_hashes;
+    ASSERT_EQ(0, run_batch_export(batch_exe, repo_root, fixture_path, receipt, off_dir, {}, &off_hashes));
+    ASSERT_EQ(0, run_batch_export(batch_exe, repo_root, fixture_path, receipt, on_dir, {}, &on_hashes,
+                                  QStringList() << QStringLiteral("--look-sidecar")));
+    ASSERT_TRUE(!off_hashes.empty());
+    ASSERT_TRUE(off_hashes == on_hashes);
+
+    const QString clip = QFileInfo(fixture_path).completeBaseName();
+    const QStringList off_entries = QDir(off_dir).entryList(QDir::Files);
+    const QStringList on_entries = QDir(on_dir).entryList(QDir::Files);
+    ASSERT_TRUE(off_entries.isEmpty());
+    ASSERT_EQ(2, on_entries.size());
+    ASSERT_TRUE(on_entries.contains(clip + QStringLiteral(".look-assist.cube")));
+    ASSERT_TRUE(on_entries.contains(clip + QStringLiteral(".look-assist.txt")));
+    QFile cube(QDir(on_dir).filePath(clip + QStringLiteral(".look-assist.cube")));
+    ASSERT_TRUE(cube.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(cube.readAll().contains("LUT_3D_SIZE 33"));
 }
 
 TEST(ClipGolden, TinyDualIsoHeadlessPlaybackProfileProducesJson)

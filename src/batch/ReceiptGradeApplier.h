@@ -36,10 +36,14 @@ class ReceiptGradeApplier
 public:
     /* Apply the grade half of the receipt. Call AFTER ReceiptApplier::applyToMlv (and after headless Look
      * Assist, which rewrites grade fields of the receipt). receipt is non-const: like setSliders, a
-     * temperature of -1 or a camera-matrix mode of -1 is resolved from the clip and written back. */
+     * temperature of -1 or a camera-matrix mode of -1 is resolved from the clip and written back.
+     * touchClip = false grades the processing object only: the clip's chromatic-aberration correction and
+     * frame caches are left alone and mlvObject is only read (CDNG-LOOK-ASSIST-SIDECAR-1 grades clones of
+     * a live clip's processing object). */
     static ReceiptGradeResult applyGrade(ReceiptSettings *receipt,
                                          mlvObject_t *mlvObject,
-                                         processingObject_t *processingObject);
+                                         processingObject_t *processingObject,
+                                         bool touchClip = true);
 
     /* The receipt's debayer choice on the clip (MainWindow::startExportPipe's receipt branch). */
     static void applyDebayer(ReceiptSettings *receipt, mlvObject_t *mlvObject);

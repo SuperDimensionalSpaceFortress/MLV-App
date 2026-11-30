@@ -38,6 +38,10 @@ bool BatchContext::resumeEnabled() { return s_resumeEnabled; }
 void BatchContext::setMaxFrames(uint32_t frames) { s_maxFrames = frames; }
 uint32_t BatchContext::maxFrames() { return s_maxFrames; }
 
+bool BatchContext::s_lookSidecar = false;
+void BatchContext::setLookSidecar(bool enabled) { s_lookSidecar = enabled; }
+bool BatchContext::lookSidecar() { return s_lookSidecar; }
+
 void BatchContext::setCdngCodecOffset(int offset) { s_cdngCodecOffset = offset; }
 int BatchContext::cdngCodecOffset() { return s_cdngCodecOffset; }
 

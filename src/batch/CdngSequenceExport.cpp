@@ -160,6 +160,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         result.elapsedSeconds = timer.elapsed() / 1000.0;
         return result;
     }
+    result.outputFolder = pathName;
 
     /* --- Export WAV audio if requested --- */
     if( doesMlvHaveAudio( mlvObject ) && audioExport )

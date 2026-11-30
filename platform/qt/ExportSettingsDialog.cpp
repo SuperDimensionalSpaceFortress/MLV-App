@@ -80,7 +80,7 @@ bool exportPresetLessThan(const ExportPreset &v1, const ExportPreset &v2)
 //Until here for Preset Saving
 
 //Constructor
-ExportSettingsDialog::ExportSettingsDialog(QWidget *parent, Scripting *scripting, uint8_t currentCodecProfile, uint8_t currentCodecOption, uint8_t debayerMode, bool resize, uint16_t resizeWidth, uint16_t resizeHeight, bool fpsOverride, double fps, bool exportAudio, bool heightLocked, uint8_t smooth, bool hdrBlending) :
+ExportSettingsDialog::ExportSettingsDialog(QWidget *parent, Scripting *scripting, uint8_t currentCodecProfile, uint8_t currentCodecOption, uint8_t debayerMode, bool resize, uint16_t resizeWidth, uint16_t resizeHeight, bool fpsOverride, double fps, bool exportAudio, bool heightLocked, uint8_t smooth, bool hdrBlending, bool lookSidecar) :
     QDialog(parent),
     ui(new Ui::ExportSettingsDialog)
 {
@@ -102,6 +102,7 @@ ExportSettingsDialog::ExportSettingsDialog(QWidget *parent, Scripting *scripting
     ui->toolButtonLockHeight->setChecked( heightLocked );
     ui->comboBoxSmoothing->setCurrentIndex( smooth );
     ui->checkBoxHdrBlending->setChecked( hdrBlending );
+    ui->checkBoxLookSidecar->setChecked( lookSidecar );
 
     //Disable some options for AVFoundation
     if( ui->comboBoxOption->currentText() == QString( "Apple AVFoundation" ) )
@@ -201,6 +202,12 @@ bool ExportSettingsDialog::isExportAudioEnabled()
     return ui->checkBoxExportAudio->isChecked();
 }
 
+//Get the Look Assist sidecar checkbox (CinemaDNG only; the choice is kept while another codec is selected)
+bool ExportSettingsDialog::isLookSidecarEnabled()
+{
+    return ui->checkBoxLookSidecar->isChecked();
+}
+
 //Get if height locked
 bool ExportSettingsDialog::isHeightLocked()
 {
@@ -231,6 +238,9 @@ void ExportSettingsDialog::on_comboBoxCodec_currentIndexChanged(int index)
 
     ui->comboBoxOption->clear();
     if( !ui->checkBoxFpsOverride->isChecked() ) ui->checkBoxExportAudio->setEnabled( true );
+    ui->checkBoxLookSidecar->setEnabled( index == CODEC_CDNG
+                                      || index == CODEC_CDNG_LOSSLESS
+                                      || index == CODEC_CDNG_FAST );
     ui->label_Info->clear();
     ui->label_Info->setToolTip( "" );
 

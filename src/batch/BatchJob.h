@@ -18,7 +18,8 @@
  *                   "resizeHeightLocked": false, "ffmpeg": "" },
  *     "cutIn": 0, "cutOut": 0,             0 = the clip receipt's own range
  *     "naming": "{clip}",                  tokens {clip} {index} {index:N} {job}
- *     "skipErrors": false, "resume": false, "maxFrames": 0
+ *     "skipErrors": false, "resume": false, "maxFrames": 0,
+ *     "lookSidecar": false                 CDNG: the Look Assist look as a .cube beside each DNG folder
  *   }
  */
 

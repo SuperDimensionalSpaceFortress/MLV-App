@@ -938,6 +938,72 @@ packed into 16-bit samples), naming scheme (default or DaVinci
 Resolve), per-clip aspect ratio written into the exported DNG header
 so downstream tools show the right stretch.
 
+#### Include Look Assist look (sidecar)
+
+A CinemaDNG export is raw and ungraded. This option, off by default,
+also writes the clip's Look Assist look beside it, as a starting point
+for Resolve or another NLE. The DNG frames are not changed: they are
+byte for byte the files you get with the option off, so highlight
+latitude, white balance and re-debayering in the NLE all stay
+available. Turn it on in **Export Settings** (CinemaDNG codecs), in the
+**Batch** panel, or with `--look-sidecar` on the command line.
+
+For each clip whose Look Assist look was applied, two files appear
+next to the clip's DNG folder (`<folder>` is the folder name):
+
+- `<folder>.look-assist.cube`: a 33×33×33 3D LUT.
+- `<folder>.look-assist.txt`: notes on the LUT. They give the input
+  transform the LUT expects, the output encoding, which parts of the
+  grade the LUT holds, and a self-check.
+
+A clip without Look Assist gets no sidecar. The log says
+`LOOK_SIDECAR ... skipped reason=look-assist-not-applied`.
+
+**Input transform the LUT expects.** Decode the DNGs
+display-referred:
+- color space Rec.709 primaries (D65), gamma BT.709 (Rec.709),
+  full-range levels;
+- white balance **As Shot** (the DNG's AsShotNeutral, which Look
+  Assist sets);
+- exposure 0 with **BaselineExposure not applied**, because the look's
+  exposure is already in the LUT;
+- highlight recovery off.
+
+In DaVinci Resolve, open Camera RAW and set **Decode Using** "Clip",
+**White Balance** "As Shot", **Color Space** "Rec.709", **Gamma**
+"Rec.709" and **Exposure** 0, with **Highlight Recovery** off. Then put
+the `.cube` on a node. If your decoder applies the DNG's
+BaselineExposure, lower its exposure by that amount; the notes file
+gives the value.
+
+**What the LUT holds.** The LUT output is MLV App's own graded render,
+in the receipt's output profile. MLV App builds the LUT by running its
+own processing pipeline on the lattice, not from an approximation:
+- The input side is MLV App's neutral decode of the clip: default
+  controls, Rec.709 profile, AgX off, and the clip's camera matrix and
+  white balance. It is inverted numerically.
+- Every per-pixel control is in the LUT: exposure, contrast, white
+  balance, vibrance, saturation, curves, hue-vs curves, toning,
+  profile, gamut, transfer function, AgX, the LUT and the film filter.
+- Shadows/highlights are held as they act on large, even areas.
+- Spatial stages are not in the LUT: sharpening, denoise, vignette,
+  gradient, CA, chroma blur, grain, clarity and highlight
+  reconstruction.
+- In tests, the LUT applied to the neutral decode reproduces MLV App's
+  grade within 0.02 in any channel and 0.004 on average (0..1 scale).
+  This holds wherever the neutral decode can show the colour.
+- Some LUT inputs are colours no camera colour decodes to, often
+  saturated corners. They hold the grade of the nearest colour found.
+  Footage never lands there before the LUT. The notes file gives the
+  count as "unreachable".
+- A decoder whose camera matrix differs from MLV App's will show
+  slightly different colours before the LUT.
+
+**Adobe (Lightroom, Camera Raw).** No Adobe metadata is written.
+DNG profile tags would change the DNG files themselves. A Camera Raw
+`.xmp` would restate the look in Adobe's own controls, whose math
+differs from MLV App's. Neither would carry the look faithfully.
+
 ### 11.5 MLV export
 
 Re-wrap or transform to another MLV:
@@ -1258,6 +1324,11 @@ never takes the window down.
   it. If any of them changes, the option locks again until you verify
   again. A failed verification also locks it. A job queued with the GPU
   while no valid proof exists runs on the CPU, and its row says why.
+- **Include Look Assist look (sidecar)**, off by default, adds the
+  clip's Look Assist look as a `.cube` LUT beside each CinemaDNG folder
+  of the jobs you add while it is ticked. The DNGs are unchanged. See
+  [Include Look Assist look](#include-look-assist-look-sidecar) in
+  section 11.4.
   The proof covers the clips it was run on, so verify with the kind of
   footage you export.
 - **Parallel jobs** and **CPU target**: several jobs run at once. Two
@@ -1319,9 +1390,12 @@ file with `--job`.
 - **Job file** (`--job`): a JSON file with the clip list (each clip may
   carry its own receipt), the export format and codec, an optional cut
   range, a naming rule (`{clip}`, `{index}`, `{index:3}`, `{job}`) and
-  the destination. The in-app Batch panel writes these files.
+  the destination. `"lookSidecar": true` asks for the Look Assist
+  sidecar. The in-app Batch panel writes these files.
 - **Other options**: `--skip-errors` (skip bad frames and keep going),
   `--resume` (continue a partly exported CDNG clip), `--max-frames N`,
+  `--look-sidecar` (CDNG: also write each clip's Look Assist look as a
+  `.cube` beside its DNG folder; the DNGs are unchanged),
   `--log <file>`, `--verbose`.
 - **Progress**: human-readable `[BATCH] ...` lines on STDOUT, errors on
   STDERR. With `--progress-json`, STDOUT carries one JSON event per

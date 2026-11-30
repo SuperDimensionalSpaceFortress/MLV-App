@@ -4490,6 +4490,71 @@ void apply_processing_object( processingObject_t * processing,
     }
 }
 
+/* CDNG-LOOK-ASSIST-SIDECAR-1: the per-pixel core of the 16-bit pipeline, evaluated "flat-field".
+ * Each pixel is rendered as the centre of a large uniform patch of its own colour: the shadows/highlights
+ * and clarity blur is the pixel itself, and nothing spatial runs (no transformation, vignette, gradient
+ * mask, highlight reconstruction, denoise, CA, chroma separation, sharpening or grain). Everything per-pixel
+ * runs exactly as in applyProcessingObject: levels, white balance and camera matrix, exposure, contrast,
+ * the shadows/highlights and clarity curves, gamut, transfer function, vibrance, saturation, toning,
+ * curves, hue-vs curves, AgX, the 3D LUT and the film filter. Used to sample a grade on a colour lattice.
+ * input is not modified. Returns 0 on success, nonzero on bad arguments or allocation failure. */
+int processingApplyFlatField( processingObject_t * processing,
+                              const uint16_t * input,
+                              uint16_t * output,
+                              int pixelCount )
+{
+    if( !processing || !input || !output || pixelCount <= 0 ) return 1;
+    const size_t words = (size_t)pixelCount * 3u;
+    uint16_t * work = (uint16_t *)malloc( words * sizeof(uint16_t) );
+    uint16_t * blur = (uint16_t *)malloc( words * sizeof(uint16_t) );
+    if( !work || !blur )
+    {
+        free( work );
+        free( blur );
+        return 2;
+    }
+    memcpy( work, input, words * sizeof(uint16_t) );
+
+    /* The blur buffer the core reads is the LEVELLED blur of the frame (recursive_bf_wrap_with_output_lut is
+     * given pre_calc_levels); on a uniform patch that is the levelled pixel. The opt-in curve-index mask
+     * (MLVAPP_ENABLE_SH_CURVE_INDEX_MASK) stores the luma index the core otherwise computes from it. */
+    const uint16_t * levels = processing->pre_calc_levels;
+    const int curve_index = processing_shadows_highlights_curve_index_mask_enabled();
+    int32_t ** pm = processing->pre_calc_matrix;
+    for( size_t px = 0; px < (size_t)pixelCount; ++px )
+    {
+        const uint16_t l0 = levels[ input[px * 3 + 0] ];
+        const uint16_t l1 = levels[ input[px * 3 + 1] ];
+        const uint16_t l2 = levels[ input[px * 3 + 2] ];
+        if( curve_index )
+        {
+            const int32_t bval = ( ( pm[0][l0] << 2 ) + ( pm[4][l1] * 11 ) + pm[8][l2] ) >> 4;
+            blur[px * 3 + 0] = (uint16_t)LIMIT16( bval );
+            blur[px * 3 + 1] = blur[px * 3 + 0];
+            blur[px * 3 + 2] = blur[px * 3 + 0];
+        }
+        else
+        {
+            blur[px * 3 + 0] = l0;
+            blur[px * 3 + 1] = l1;
+            blur[px * 3 + 2] = l2;
+        }
+    }
+
+    /* Highlight reconstruction needs the frame's highest-green analysis; the gradient needs its mask. */
+    const int highlight_reconstruction = processing->highlight_reconstruction;
+    const uint8_t gradient_enable = processing->gradient_enable;
+    processing->highlight_reconstruction = 0;
+    processing->gradient_enable = 0;
+    apply_processing_object( processing, pixelCount, 1, work, output, blur, NULL, NULL, NULL );
+    processing->highlight_reconstruction = highlight_reconstruction;
+    processing->gradient_enable = gradient_enable;
+
+    free( work );
+    free( blur );
+    return 0;
+}
+
 void applyProcessingObject8( processingObject_t * processing,
                              int imageX, int imageY,
                              uint16_t * __restrict inputImage,

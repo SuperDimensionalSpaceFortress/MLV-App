@@ -343,6 +343,7 @@ SOURCES += \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
+    ../../src/batch/LookSidecar.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
     FullscreenControlBar.cpp
 
@@ -609,6 +610,7 @@ HEADERS += MainWindow.h \
     ../../src/batch/ReceiptLoader.h \
     ../../src/batch/ReceiptApplier.h \
     ../../src/batch/ReceiptGradeApplier.h \
+    ../../src/batch/LookSidecar.h \
     ../../src/batch/ReceiptGradeMapping.h \
     BatchJobStore.h \
     GpuExportProof.h \

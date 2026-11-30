@@ -543,6 +543,19 @@ It won't bring good results in shots with much movement and much detail.</string
          </widget>
         </item>
         <item>
+         <widget class="QCheckBox" name="checkBoxLookSidecar">
+          <property name="toolTip">
+           <string>CinemaDNG only. Writes the clip's Look Assist look as a .cube LUT (and a notes file) beside its DNG folder, as a starting point in Resolve or another NLE. The DNG frames stay raw and byte-identical.</string>
+          </property>
+          <property name="text">
+           <string>Include Look Assist look (sidecar)</string>
+          </property>
+          <property name="checked">
+           <bool>false</bool>
+          </property>
+         </widget>
+        </item>
+        <item>
          <spacer name="horizontalSpacer_2">
           <property name="orientation">
            <enum>Qt::Horizontal</enum>

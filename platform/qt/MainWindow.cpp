@@ -15,6 +15,7 @@
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptGradeApplier.h"
+#include "../../src/batch/LookSidecar.h"
 #include "BatchManager.h"
 #include "BatchPanel.h"
 #include "DualIsoLevelSyncPolicy.h"
@@ -14708,6 +14709,7 @@ void MainWindow::readSettings()
     m_fpsOverride = set.value( "fpsOverride", false ).toBool();
     m_frameRate = set.value( "frameRate", 25 ).toDouble();
     m_audioExportEnabled = set.value( "audioExportEnabled", true ).toBool();
+    m_lookSidecarEnabled = set.value( "lookSidecarEnabled", false ).toBool(); /* CDNG-LOOK-ASSIST-SIDECAR-1: default off */
     ui->groupBoxRawCorrection->setChecked( set.value( "expandedRawCorrection", false ).toBool() );
     ui->groupBoxCutInOut->setChecked( set.value( "expandedCutInOut", false ).toBool() );
     ui->groupBoxDebayer->setChecked( set.value( "expandedDebayer", true ).toBool() );
@@ -14788,6 +14790,7 @@ void MainWindow::writeSettings()
     set.setValue( "fpsOverride", m_fpsOverride );
     set.setValue( "frameRate", m_frameRate );
     set.setValue( "audioExportEnabled", m_audioExportEnabled );
+    set.setValue( "lookSidecarEnabled", m_lookSidecarEnabled );
     set.setValue( "expandedRawCorrection", ui->groupBoxRawCorrection->isChecked() );
     set.setValue( "expandedCutInOut", ui->groupBoxCutInOut->isChecked() );
     set.setValue( "expandedDebayer", ui->groupBoxDebayer->isChecked() );
@@ -15996,7 +15999,9 @@ void MainWindow::startExportCdng(QString fileName)
     /* exportCdngSequence forces chroma smoothing off for the export render (raw DNGs). Save the live
      * playback chroma mode and restore it afterwards so the GUI preview keeps its smoothing. */
     const int guiExportChromaSmoothPrev = llrpGetChromaSmoothMode( m_pMlvObject );
-    CdngSequenceExport::exportCdngSequence(
+    const bool lookAssistDngDefaults = m_exportQueue.first()->lookAssistEnabled()
+                                    && m_exportQueue.first()->lookAssistBaselineValid();
+    const ProcessResult cdngResult = CdngSequenceExport::exportCdngSequence(
         m_pMlvObject,
         pathName,
         clipBaseName,
@@ -16009,10 +16014,19 @@ void MainWindow::startExportCdng(QString fileName)
         m_audioExportEnabled,
         ui->checkBoxRawFixEnable->isChecked(),
         guiProgress,
-        m_exportQueue.first()->lookAssistEnabled()
-            && m_exportQueue.first()->lookAssistBaselineValid(),
+        lookAssistDngDefaults,
         m_exportQueue.first()->exposure() );
     llrpSetChromaSmoothMode( m_pMlvObject, guiExportChromaSmoothPrev );
+
+    /* CDNG-LOOK-ASSIST-SIDECAR-1: the look as a .cube beside the DNG folder, only after the last frame is
+     * written (the DNGs cannot change). m_pProcessingObject holds this clip's grade (setSliders ran for it). */
+    if( m_lookSidecarEnabled && cdngResult.success && !m_exportAbortPressed )
+    {
+        const look_sidecar::SidecarResult sidecar = look_sidecar::writeForCdngExport(
+            m_exportQueue.first(), m_pMlvObject, m_pProcessingObject, true,
+            lookAssistDngDefaults, cdngResult.outputFolder );
+        qInfo().noquote() << look_sidecar::logLine( clipBaseName, sidecar ).trimmed();
+    }
 
     //Enable GUI drawing
     m_dontDraw = false;
@@ -26422,7 +26436,8 @@ void MainWindow::on_actionExportSettings_triggered()
                                                                       m_audioExportEnabled,
                                                                       m_resizeFilterHeightLocked,
                                                                       m_smoothFilterSetting,
-                                                                      m_hdrExport );
+                                                                      m_hdrExport,
+                                                                      m_lookSidecarEnabled );
     pExportSettings->exec();
     m_codecProfile = pExportSettings->encoderSetting();
     m_codecOption = pExportSettings->encoderOption();
@@ -26436,6 +26451,7 @@ void MainWindow::on_actionExportSettings_triggered()
     m_resizeFilterHeightLocked = pExportSettings->isHeightLocked();
     m_smoothFilterSetting = pExportSettings->smoothSetting();
     m_hdrExport = pExportSettings->hdrBlending();
+    m_lookSidecarEnabled = pExportSettings->isLookSidecarEnabled();
     delete pExportSettings;
 
     if( m_fileLoaded )

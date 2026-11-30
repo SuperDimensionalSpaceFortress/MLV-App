@@ -179,6 +179,13 @@ void applyProcessingObject( processingObject_t * processing,
                             uint16_t * __restrict inputImage, 
                             uint16_t * __restrict outputImage,
                             int threads, int imageChanged, uint64_t frameIndex );
+/* The per-pixel core of applyProcessingObject on pixelCount RGB16 pixels, each rendered as the centre of a
+ * large uniform patch of its own colour (shadows/highlights and clarity see the pixel as their blur; no
+ * spatial stage runs). For sampling a grade on a colour lattice. 0 = success. */
+int processingApplyFlatField( processingObject_t * processing,
+                              const uint16_t * input,
+                              uint16_t * output,
+                              int pixelCount );
 int processingCanUseDirect8BitOutput(const processingObject_t * processing);
 const char * processingGetDirect8IncompatibilityReason(const processingObject_t * processing);
 /* Nonzero when the runtime dispatcher selected the AVX2+FMA variant of the

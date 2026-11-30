@@ -53,6 +53,7 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
     j.skipErrors = o.value( QStringLiteral("skipErrors") ).toBool( false );
     j.resume = o.value( QStringLiteral("resume") ).toBool( false );
     j.maxFrames = nonNegative( o.value( QStringLiteral("maxFrames") ) );
+    j.lookSidecar = o.value( QStringLiteral("lookSidecar") ).toBool( false );
 
     const QJsonArray clips = o.value( QStringLiteral("clips") ).toArray();
     for( const QJsonValue &v : clips )
@@ -136,6 +137,7 @@ QJsonObject toJsonObject( const BatchJob &job )
     o.insert( QStringLiteral("skipErrors"), job.skipErrors );
     o.insert( QStringLiteral("resume"), job.resume );
     o.insert( QStringLiteral("maxFrames"), static_cast<double>( job.maxFrames ) );
+    if( job.lookSidecar ) o.insert( QStringLiteral("lookSidecar"), true );
     return o;
 }
 
@@ -201,6 +203,7 @@ QStringList toBatchArguments( const BatchJob &job )
     if( job.skipErrors ) a << QStringLiteral("--skip-errors");
     if( job.resume ) a << QStringLiteral("--resume");
     if( job.maxFrames > 0 ) a << QStringLiteral("--max-frames") << QString::number( job.maxFrames );
+    if( job.lookSidecar ) a << QStringLiteral("--look-sidecar");
     return a;
 }
 
