@@ -910,6 +910,66 @@ TEST(ReceiptIndexRange, GuiComboSizesMatchMainWindowUi)
     ASSERT_EQ(receipt_grade::kCamMatrixComboEntries, entries("comboBoxUseCameraMatrix"));
 }
 
+/* adversary pass 11c87cea A1 (ReceiptGradeApplier.cpp:324): a LUT path that exists but cannot be read as a file
+ * (the json's sibling input: a directory with that name; a file another process holds without read sharing takes
+ * the same fopen failure) is the typed refusal lut-unloadable, never a crash in the LUT reader. */
+TEST(ReceiptGradeEngine, AnUnreadableLutIsRefusedNotACrash)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString lutDir = QDir(dir.path()).filePath(QStringLiteral("look.cube"));
+    ASSERT_TRUE(QDir().mkpath(lutDir));
+
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setLutEnabled(true);
+    f.receipt().setLutName(lutDir);
+    const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    bool refused = false;
+    for( const QString &u : r.unsupported ) if( u.startsWith(QStringLiteral("lut-unloadable:")) ) refused = true;
+    ASSERT_TRUE(refused);
+}
+
+/* adversary pass 11c87cea A2 (ReceiptGradeApplier.cpp:76): spline1dccc nudges an x that does not grow by 0.000001
+ * in float and tk::spline then asserts strictly growing x. At x = 100 the nudge is lost, so the json's input
+ * aborted the grade. A gradation line whose x values, after that same nudge, do not strictly grow (or are not
+ * finite) is the typed refusal gradation-curve-invalid:<channel>; every other line is applied. Property over
+ * generated point pairs; the expectation is computed here, independently of the applier. */
+TEST(ReceiptGradeEngine, AGradationCurveTheSplineCannotTakeIsRefused)
+{
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setGradationCurve(QStringLiteral("100;0;100;1;?0;0;1;1;?0;0;1;1;?0;0;1;1;"));
+    const ReceiptGradeResult literal = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_TRUE(literal.unsupported.contains(QStringLiteral("gradation-curve-invalid:0")));
+
+    auto splineTakes = []( float a, float b ) {
+        if( !std::isfinite(a) || !std::isfinite(b) ) return false;
+        float x0 = a, x1 = b;
+        if( x0 >= x1 ) x1 = x0 + 0.000001;
+        return (double)x0 < (double)x1;
+    };
+    const float xs[] = { 0.0f, 0.5f, 1.0f, 1.0f + 1e-7f, 2.0f, 100.0f, 1e6f, -1.0f };
+    std::string wrong;
+    int refusedCount = 0, appliedCount = 0;
+    for( float a : xs )
+        for( float b : xs )
+        {
+            const QString curve = QStringLiteral("%1;0;%2;1;?0;0;1;1;?0;0;1;1;?0;0;1;1;")
+                                      .arg( (double)a, 0, 'g', 9 ).arg( (double)b, 0, 'g', 9 );
+            const float pa = curve.section(QLatin1Char(';'), 0, 0).toFloat();
+            const float pb = curve.section(QLatin1Char(';'), 2, 2).toFloat();
+            f.receipt().setGradationCurve(curve);
+            const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+            const bool refused = r.unsupported.contains(QStringLiteral("gradation-curve-invalid:0"));
+            const bool expectRefused = !splineTakes(pa, pb);
+            if( refused != expectRefused ) wrong += curve.left(24).toStdString() + (refused ? " refused " : " applied ");
+            if( refused ) ++refusedCount; else ++appliedCount;
+        }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_TRUE(refusedCount > 0 && appliedCount > 0);
+}
+
 /* The refusal list itself, on the literal inputs and on a receipt with every index at its first invalid value. */
 TEST(ReceiptIndexRange, RefusalsNameEveryOutOfRangeField)
 {

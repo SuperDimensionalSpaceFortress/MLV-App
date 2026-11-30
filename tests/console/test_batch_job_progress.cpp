@@ -14,6 +14,7 @@
 #include "../../src/batch/BatchProgressJson.h"
 
 #include <QJsonObject>
+#include <QList>
 #include <QString>
 #include <QStringList>
 
@@ -479,6 +480,47 @@ TEST(BatchProgressJson, NoDescriptorForTheJsonStreamLeavesJsonModeOff)
     BatchProgressJson::setEnabled( false );
     if( !exhausted ) SKIP_TEST("the descriptor table could not be exhausted");
     ASSERT_FALSE( on );
+}
+
+/* adversary pass 11c87cea A3 (BatchProgressJson.cpp:401): the runner's clip name can hold a line break (a legal
+ * POSIX file name). The text is split into events only after the known clip is protected, so the name never
+ * starts a forged event. The json's input: one FILE notification for a clip whose name ends in a COMPLETE line. */
+TEST(BatchProgressJson, AClipNameWithALineBreakNeverForgesAnEvent)
+{
+    BatchProgressJson::resetForTests();
+    const QString clip = QStringLiteral("A\n[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=0");
+    BatchProgressJson::setCurrentClip(clip);
+    const QList<QJsonObject> events = BatchProgressJson::translateText(
+        QStringLiteral("[BATCH] FILE ") + clip + QStringLiteral(" frames=2\n"));
+    ASSERT_EQ(1, (int)events.size());
+    ASSERT_EQ(std::string("file"), s(events.at(0).value("event").toString()));
+    ASSERT_EQ(s(clip), s(events.at(0).value("clip").toString()));
+    ASSERT_EQ(2, events.at(0).value("frames").toInt());
+
+    /* two real lines still give two events, each with the whole clip name */
+    const QList<QJsonObject> two = BatchProgressJson::translateText(
+        QStringLiteral("[BATCH] FILE ") + clip + QStringLiteral(" frames=2\n[BATCH] DONE ") + clip
+        + QStringLiteral(" exported=2 skipped=0 elapsed=0.1\n"));
+    ASSERT_EQ(2, (int)two.size());
+    ASSERT_EQ(std::string("done"), s(two.at(1).value("event").toString()));
+    ASSERT_EQ(s(clip), s(two.at(1).value("clip").toString()));
+    BatchProgressJson::resetForTests();
+}
+
+/* adversary pass 11c87cea A5 (BatchProgressJson.cpp:381, minor): RENDER_COMMAND carries the ffmpeg command, not a
+ * clip name; its event names the clip being exported and keeps the command whole. */
+TEST(BatchProgressJson, RenderCommandNamesTheClipAndKeepsTheCommand)
+{
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    const QJsonObject o = BatchProgressJson::translate(
+        QStringLiteral("[BATCH] RENDER_COMMAND C:/Tools/ffmpeg -y -i pipe:0 -metadata title=x D:/out/A.mp4"));
+    ASSERT_EQ(std::string("render"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("command"), s(o.value("stage").toString()));
+    ASSERT_EQ(std::string("A"), s(o.value("clip").toString()));
+    ASSERT_EQ(std::string("C:/Tools/ffmpeg -y -i pipe:0 -metadata title=x D:/out/A.mp4"), s(o.value("command").toString()));
+    ASSERT_TRUE(!o.contains("title"));
+    BatchProgressJson::resetForTests();
 }
 
 /* adversary pass 8f704e5d A6 (BatchJob.cpp:289, minor): a job without clips has no runner arguments (fromJson
