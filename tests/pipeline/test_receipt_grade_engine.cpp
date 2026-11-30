@@ -1066,6 +1066,48 @@ TEST(ReceiptGradeEngine, ALutWithoutAUsableTableIsRefused)
                                 QStringLiteral("lut-")));
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a41b56cb advisory A2 (cube_lut.c:118, pre-existing; siblings :128
+ * :205, ReceiptGradeApplier.cpp:374 :377): a size line AFTER table data used to allocate a new, uninitialized table
+ * and keep counting, so the json's input loaded with garbage and no refusal (and leaked the first table). It is the
+ * typed refusal lut-unloadable. A size line repeated BEFORE any data still loads (the last one counts), as before. */
+TEST(ReceiptGradeEngine, ALutSizeLineAfterTableDataIsRefused)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto writeLut = [&dir](const QString &name, const QByteArray &body) {
+        const QString path = QDir(dir.path()).filePath(name);
+        QFile lut(path);
+        if( !lut.open(QIODevice::WriteOnly) ) return QString();
+        lut.write(body);
+        return path;
+    };
+    const QString late = writeLut(QStringLiteral("late.cube"), "LUT_1D_SIZE 2\n0 0 0\n1 1 1\nLUT_1D_SIZE 2\n");
+    const QString late3d = writeLut(QStringLiteral("late3d.cube"),
+                                    "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\nLUT_3D_SIZE 2\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
+    const QString early = writeLut(QStringLiteral("early.cube"),
+                                   "LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
+    ASSERT_TRUE(!late.isEmpty() && !late3d.isEmpty() && !early.isEmpty());
+    for( const QString &path : { late, late3d } )
+    {
+        MlvPipelineFixture f;
+        ASSERT_TRUE(openGraded(&f));
+        f.receipt().setLutEnabled(true);
+        f.receipt().setLutStrength(100);
+        f.receipt().setLutName(path);
+        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        ASSERT_TRUE(hasToken(r, QStringLiteral("lut-unloadable:") + path));
+        ASSERT_TRUE(f.processing()->lut->dimension < 2);
+    }
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setLutEnabled(true);
+    f.receipt().setLutStrength(100);
+    f.receipt().setLutName(early);
+    const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_TRUE(!hasTokenPrefix(r, QStringLiteral("lut-")));
+    ASSERT_EQ(2, (int)f.processing()->lut->dimension);
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A4 (ReceiptGradeApplier.cpp:96, minor; siblings :109 :253
  * :260): a curve channel with no points resets through the native setter, as the widgets do (Curves and HueVsDiagram
  * clear the line and paint it, and the engine resets a line of fewer than two points), so a processing object that

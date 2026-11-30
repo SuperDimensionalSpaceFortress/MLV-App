@@ -713,6 +713,59 @@ TEST(BatchProgressJson, ARunnerPathWithALineBreakNeverForgesAnEvent)
     BatchProgressJson::resetForTests();
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a41b56cb A1 (BatchProgressJson.cpp:492; siblings :290 :296 :322
+ * :328 :355 :361 :412 :509 :511 :526): known strings may OVERLAP in the text. An output path "LE A\n" ends inside
+ * "[BATCH] FILE A\n...", starting before the clip; it must never take a line break of the clip's occurrence. The
+ * json's input first (the input path's clip-file suffix is built here, never typed), then a property: every
+ * substring of the FILE line that holds a line break and overlaps the clip's occurrence without being it, set as
+ * each START path in turn, still gives the one file event with the whole clip. */
+TEST(BatchProgressJson, OverlappingKnownStringsNeverForgeAnEvent)
+{
+    const QString forged = QStringLiteral("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=0");
+    const QString clip = QStringLiteral("A\nz\n") + forged + QStringLiteral("\nx");
+    const QString ext = QStringLiteral(".ml") + QLatin1Char('v');
+    const QString line = QStringLiteral("[BATCH] FILE ") + clip + QStringLiteral(" frames=2\n");
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(clip);
+    BatchProgressJson::setStartPaths(QStringLiteral("/clips/") + clip + ext, QStringLiteral("LE A\n"), QString());
+    QList<QJsonObject> events = BatchProgressJson::translateText(line);
+    ASSERT_EQ(1, (int)events.size());
+    ASSERT_EQ(std::string("file"), s(events.at(0).value("event").toString()));
+    ASSERT_EQ(s(clip), s(events.at(0).value("clip").toString()));
+    ASSERT_EQ(2, events.at(0).value("frames").toInt());
+
+    const int clipAt = QStringLiteral("[BATCH] FILE ").size();
+    std::string wrong;
+    int checked = 0;
+    for( int a = 0; a < line.size(); ++a )
+        for( int b = a + 1; b <= line.size(); ++b )
+        {
+            const QString other = line.mid(a, b - a);
+            if( !other.contains(QLatin1Char('\n')) || other == clip ) continue;
+            if( !( a < clipAt + clip.size() && b > clipAt ) ) continue;
+            for( int slot = 0; slot < 3; ++slot )
+            {
+                QString paths[3] = { QStringLiteral("C:/c/B"), QStringLiteral("D:/o"), QStringLiteral("C:/f") };
+                paths[slot] = other;
+                BatchProgressJson::resetForTests();
+                BatchProgressJson::setCurrentClip(clip);
+                BatchProgressJson::setStartPaths(paths[0], paths[1], paths[2]);
+                events = BatchProgressJson::translateText(line);
+                const bool ok = events.size() == 1
+                             && events.at(0).value("event").toString() == QStringLiteral("file")
+                             && events.at(0).value("clip").toString() == clip
+                             && events.at(0).value("frames").toInt() == 2;
+                if( !ok && wrong.size() < 400 )
+                    wrong += "[" + std::to_string(a) + "," + std::to_string(b) + ") slot " + std::to_string(slot)
+                           + " events=" + std::to_string(events.size()) + "; ";
+                ++checked;
+            }
+        }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_TRUE(checked > 1000);
+    BatchProgressJson::resetForTests();
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A2 (BatchJob.cpp:171; siblings :277 :314): Windows drops the
  * trailing dots and spaces of a folder name and ignores case, so "A", "A." and "a . ." name one output folder. Two
  * clips whose output names differ only that way are refused before any export, naming both; a name made only of dots
