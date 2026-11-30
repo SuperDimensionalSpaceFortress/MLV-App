@@ -1,0 +1,475 @@
+"""Tests for ATTR3-PRESENTMON-BLIND-OVERRIDE-2 (with ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1 folded in): the DISPLAY_ASLEEP / PresentMon-blind override reads only the
+MEASURED session's records, and an overridden leg publishes the app's own cadence.
+
+CLASS: a verdict that overrules a measuring tool must stand on evidence tied to the interval that was measured, never on "the last matching line of the whole log".
+Source: fable r1 key on #185 at 3c23c441 (2026-09-28); design-GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1-20261129T2358Z ruled both siblings still real.
+
+  1. the override read the LAST playback_smoke.gpu_window_swaps line and the LAST playback_smoke.foreground line of the WHOLE app log, so one new-frame swap from any session
+     (a warm-up, a contact-sheet capture pass opened after the measured interval) overruled PresentMon's verified zero. Both reads now take the record whose session= field is
+     the measured session id; no such record means no override and the typed refusal OVERRIDE_REFUSED_NO_SESSION_EVIDENCE, never a fallback to another session's line;
+  2. an overridden leg wrote MEASUREMENT_CAPTURED with an empty presentMonStats and only newFrameSwapCount. It now also carries appCadence (the app's own
+     new_frame_swap_fps / new_frame_max_gap_ms / new_frame_p95_gap_ms from the measured session's line; source="app-gpu_window_swaps"); a field the line lacks is null with a reason.
+
+The job's own override branch is EXECUTED (the real text sliced out of the generator's template, run in pwsh against the module's real functions). Every rule has a mutation test.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools.repo_hygiene.test_dual_venue_evidence import GENERATOR, lf, requires_windows_pwsh, run_pwsh
+from tools.repo_hygiene.test_dve_leg_terminals import MODULE, TEMPLATE, _slice
+
+SLICE_START = "$displayAsleepForegroundVerification = Get-AttrCudaForegroundVerification -LogText $rawLog"
+SLICE_END = "if ($displayReport.status -ne 'OK' -and -not $displayAsleepOverridden) {"
+RECEIPT_START = "Save-Json ([ordered]@{\n    result = $(if ($FixtureRehearsal) { 'FIXTURE_REHEARSAL_CAPTURED' } else { 'MEASUREMENT_CAPTURED' })"
+REFUSAL = "OVERRIDE_REFUSED_NO_SESSION_EVIDENCE"
+SOURCE = "app-gpu_window_swaps"
+SCOPED_READ = "-MeasuredSessionId $measuredSmokeSessionId"
+SWAP_READ = "$earlyAppSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
+FOREGROUND_READ = "$displayAsleepForegroundVerification = Get-AttrCudaMeasuredSessionForegroundVerification -LogText $rawLog " + SCOPED_READ
+RECEIPT_SWAP_READ = "$appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
+SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += $line; break }"
+
+PREFIX = "[2026-11-30T00:10:00.000Z] [INFO] [0x1b0c] "
+
+
+def ps(path: Path) -> str:
+    return str(path).replace("'", "''")
+
+
+def swaps_line(session: int | str, new_frame_swaps: int | None = 120, fps: str | None = "59.940", max_gap: str | None = "25.000", p95: str | None = "17.500",
+               telemetry_enabled: int = 1, window_active: int = 1, lead: str = PREFIX) -> str:
+    """playback_smoke.gpu_window_swaps in the field order MainWindow.cpp finishPlaybackSmokeTelemetry prints it; None leaves the field out."""
+    fields = [f"session={session}", f"window_active={window_active}", f"telemetry_enabled={telemetry_enabled}", "swaps=240", "swap_fps=60.000", "max_gap_ms=20.000",
+              "max_gap_before_serial=1", "max_gap_after_serial=2", "frames_presented=240", "swaps_minus_frames_presented=0", "head_gap_ms=1.000", "tail_gap_ms=1.000",
+              "first_swap_utc=2026-11-30T00:10:00.000Z", "last_swap_utc=2026-11-30T00:10:04.000Z", "superseded_before_paint=0", "last_superseded_serial=0",
+              "last_superseded_by_serial=0"]
+    if new_frame_swaps is not None:
+        fields.append(f"new_frame_swaps={new_frame_swaps}")
+    if fps is not None:
+        fields.append(f"new_frame_swap_fps={fps}")
+    if max_gap is not None:
+        fields.append(f"new_frame_max_gap_ms={max_gap}")
+    if p95 is not None:
+        fields.append(f"new_frame_p95_gap_ms={p95}")
+    return lead + "playback_smoke.gpu_window_swaps " + " ".join(fields)
+
+
+def foreground_line(session: int | str, foreground_lost_count: int = 0, lead: str = PREFIX) -> str:
+    """playback_smoke.foreground in MainWindow.cpp's field order; the defaults are a verified fullscreen+foreground run."""
+    return (lead + f"playback_smoke.foreground session={session} telemetry_enabled=1 foreground_at_begin=1 foreground_at_gate=1 foreground_lost_count={foreground_lost_count} "
+            "fullscreen_at_begin=1 fullscreen_at_gate=1 viewport_at_begin=1920x1080 viewport_at_gate=1920x1080 fullscreen_lost_count=0")
+
+
+def gate_line(session: int | str, frames_presented: int = 240) -> str:
+    return PREFIX + f"playback_smoke.gate session={session} verdict=pass frames_presented={frames_presented}"
+
+
+def marker_line(session: int | str) -> str:
+    return PREFIX + f"playback_smoke.measured_session id={session}"
+
+
+def log(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+class _Cases:
+    """One pwsh run for a whole table of cases (the module is imported once)."""
+
+    @staticmethod
+    def run(slice_text: str, cases: list[dict], module: Path = MODULE) -> list[dict]:
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-") as d:
+            tmp = Path(d)
+            cases_path, result_path, script_path = tmp / "cases.json", tmp / "result.json", tmp / "run.ps1"
+            cases_path.write_text(json.dumps(cases), encoding="utf-8")
+            script_path.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                f"Import-Module '{ps(module)}' -Force\n"
+                "function Invoke-OverrideSlice($rawLog, $measuredSmokeSessionId, $displayReport) {\n"
+                + slice_text + "\n"
+                "    [ordered]@{ overridden = [bool]$displayAsleepOverridden; override = $displayAsleepOverride; cadence = $displayAsleepAppCadence\n"
+                "        foreground = $displayAsleepForegroundVerification; swaps = $earlyAppSwapTelemetry }\n"
+                "}\n"
+                f"$cases = Get-Content -Raw -LiteralPath '{ps(cases_path)}' -Encoding utf8 | ConvertFrom-Json\n"
+                "$out = @(foreach ($c in $cases) { Invoke-OverrideSlice ([string]$c.log) $c.session ([pscustomobject]@{ status = $c.status; reason = 'PresentMon displayed zero rows' }) })\n"
+                f"[IO.File]::WriteAllText('{ps(result_path)}', (ConvertTo-Json -InputObject $out -Depth 8))\n", encoding="utf-8")
+            proc = run_pwsh(["-File", str(script_path)])
+            if proc.returncode != 0:
+                raise AssertionError(proc.stdout + proc.stderr)
+            return json.loads(result_path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def one(slice_text: str, text: str, session: str | None, status: str = "DISPLAY_ASLEEP", module: Path = MODULE) -> dict:
+        return _Cases.run(slice_text, [{"log": text, "session": session, "status": status}], module)[0]
+
+
+OVERRIDE_SLICE = _slice(TEMPLATE, SLICE_START, SLICE_END)
+
+
+@requires_windows_pwsh
+class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
+    """The override branch, executed: PresentMon says DISPLAY_ASLEEP, and the app's own evidence decides whether that is overruled."""
+
+    def run_one(self, text: str, session: str | None = "2", status: str = "DISPLAY_ASLEEP") -> dict:
+        return _Cases.one(OVERRIDE_SLICE, text, session, status)
+
+    def test_an_earlier_session_with_swaps_does_not_overrule_a_measured_zero(self) -> None:
+        # the warm-up (session 1) swapped and was verified; the measured session (2) displayed nothing new
+        text = log(swaps_line(1, 120), foreground_line(1), marker_line(2), swaps_line(2, 0, fps="0.000", max_gap="0.000", p95="0.000"), foreground_line(2))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+        self.assertIsNone(got["cadence"])
+
+    def test_a_later_session_with_swaps_does_not_overrule_a_measured_zero(self) -> None:
+        # the contact-sheet capture pass opens sessions AFTER the measured interval, so its lines are LAST in the log: the old "last line" read took them
+        text = log(marker_line(1), swaps_line(1, 0, fps="0.000", max_gap="0.000", p95="0.000"), foreground_line(1), swaps_line(2, 120), foreground_line(2))
+        got = self.run_one(text, session="1")
+        self.assertIs(got["overridden"], False, "a later session's new-frame swaps must not overrule the measured session's verified zero")
+        self.assertEqual(got["override"]["newFrameSwapCount"], 0)
+
+    def test_the_measured_session_alone_with_swaps_and_a_verified_foreground_still_fires(self) -> None:
+        got = self.run_one(log(marker_line(2), swaps_line(2, 120), foreground_line(2)))
+        self.assertIs(got["overridden"], True)
+        self.assertIs(got["override"]["triggered"], True)
+        self.assertEqual(got["override"]["newFrameSwapCount"], 120)
+        self.assertIs(got["override"]["foregroundVerified"], True)
+        self.assertIsNone(got["override"]["refusal"])
+
+    def test_the_measured_session_fires_even_when_other_sessions_surround_it(self) -> None:
+        text = log(swaps_line(1, 0, fps="0.000", max_gap="0.000", p95="0.000"), foreground_line(1, foreground_lost_count=3), marker_line(2), swaps_line(2, 77), foreground_line(2),
+                   swaps_line(3, 0, fps="0.000", max_gap="0.000", p95="0.000"), foreground_line(3, foreground_lost_count=9))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], True)
+        self.assertEqual(got["override"]["newFrameSwapCount"], 77)
+
+    def test_a_missing_measured_swap_line_is_a_typed_refusal_not_a_fallback(self) -> None:
+        # other sessions swapped and were verified; the measured session (2) left NO gpu_window_swaps record
+        text = log(swaps_line(1, 120), foreground_line(1), marker_line(2), foreground_line(2), swaps_line(3, 200), foreground_line(3))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertIs(got["override"]["triggered"], False)
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+        self.assertIs(got["override"]["measuredSessionSwapLinePresent"], False)
+        self.assertIn("gpu_window_swaps", got["override"]["refusalReason"])
+        self.assertIsNone(got["override"]["newFrameSwapCount"], "no measured-session record: no count, never another session's")
+
+    def test_a_foreground_line_from_another_session_never_satisfies_the_foreground_check(self) -> None:
+        text = log(marker_line(2), swaps_line(2, 120), foreground_line(1), foreground_line(3))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertIs(got["foreground"]["verified"], False)
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+        self.assertIs(got["override"]["measuredSessionForegroundLinePresent"], False)
+        self.assertIn("foreground", got["override"]["refusalReason"])
+
+    def test_a_bad_measured_foreground_is_not_rescued_by_a_later_good_one_from_another_session(self) -> None:
+        text = log(marker_line(2), swaps_line(2, 120), foreground_line(2, foreground_lost_count=4), foreground_line(3))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertIs(got["foreground"]["verified"], False)
+        self.assertIn("foreground_lost_count=4", got["foreground"]["reason"])
+        self.assertIsNone(got["override"]["refusal"], "the measured session HAS a foreground record: the existing not-verified outcome applies, not the missing-evidence refusal")
+
+    def test_an_unknown_session_id_never_fires_and_is_refused(self) -> None:
+        text = log(swaps_line(1, 120), foreground_line(1))
+        for session in (None, "", "x", "1 "):
+            with self.subTest(session=session):
+                got = self.run_one(text, session=session)
+                self.assertIs(got["overridden"], False)
+                self.assertEqual(got["override"]["refusal"], REFUSAL)
+                self.assertIn("unknown", got["override"]["refusalReason"])
+
+    def test_a_session_id_that_is_only_a_prefix_of_another_is_not_that_session(self) -> None:
+        text = log(swaps_line(22, 120), foreground_line(22), swaps_line("2x", 120), foreground_line("2x"))
+        got = self.run_one(text, session="2")
+        self.assertIs(got["overridden"], False)
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+
+    def test_a_record_name_inside_another_record_is_not_a_record(self) -> None:
+        inner = swaps_line(2, 120, lead="")
+        text = log(PREFIX + 'run_metadata command="' + inner + '"', marker_line(2), foreground_line(2))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], False)
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+
+    def test_the_refusal_only_applies_to_a_presentmon_display_asleep(self) -> None:
+        for status in ("OK", "PRESENTMON_UNAVAILABLE"):
+            with self.subTest(status=status):
+                got = self.run_one(log(swaps_line(1, 120), foreground_line(1)), session="2", status=status)
+                self.assertIs(got["overridden"], False)
+                self.assertIsNone(got["override"]["refusal"])
+
+    def test_an_older_log_without_a_session_field_cannot_fire_the_override(self) -> None:
+        # a record with no session= field belongs to no session: the measured session has no evidence
+        line = swaps_line(2, 120).replace("session=2 ", "")
+        got = self.run_one(log(line, foreground_line(2)))
+        self.assertIs(got["overridden"], False)
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+
+    def test_the_gate_fallback_is_scoped_too(self) -> None:
+        # the module's coarser fallback (playback_smoke.gate frames_presented) must not borrow another session's gate line either
+        cases = [{"log": log(gate_line(1, 500)), "session": "2", "status": "DISPLAY_ASLEEP"},
+                 {"log": log(gate_line(2, 321), gate_line(3, 999)), "session": "2", "status": "DISPLAY_ASLEEP"}]
+        first, second = _Cases.run(OVERRIDE_SLICE, cases)
+        self.assertIsNone(first["swaps"]["swapCount"])
+        self.assertIsNone(first["swaps"]["source"])
+        self.assertEqual((second["swaps"]["source"], second["swaps"]["swapCount"]), ("gate_frames_presented", 321))
+
+
+@requires_windows_pwsh
+class OverriddenLegCarriesTheAppsOwnCadenceTests(unittest.TestCase):
+    """ATTR3-OVERRIDE-NULL-CADENCE-FIELDS-1: the three numbers from the measured session's line, labelled as the app's, with a reason when one is missing."""
+
+    def run_one(self, text: str, session: str = "2") -> dict:
+        return _Cases.one(OVERRIDE_SLICE, text, session)
+
+    def test_the_cadence_is_parsed_from_the_measured_session_line_and_labelled_as_the_apps(self) -> None:
+        text = log(swaps_line(1, 5, fps="1.000", max_gap="9.000", p95="8.000"), marker_line(2), swaps_line(2, 120, fps="59.940", max_gap="25.125", p95="17.500"), foreground_line(2))
+        got = self.run_one(text)
+        self.assertIs(got["overridden"], True)
+        cadence = got["cadence"]
+        self.assertEqual(cadence["source"], SOURCE)
+        self.assertEqual(cadence["sessionId"], "2")
+        self.assertEqual(cadence["newFrameSwapFps"], 59.94)
+        self.assertEqual(cadence["newFrameMaxGapMs"], 25.125)
+        self.assertEqual(cadence["newFrameP95GapMs"], 17.5)
+        for name in ("newFrameSwapFpsReason", "newFrameMaxGapMsReason", "newFrameP95GapMsReason"):
+            self.assertIsNone(cadence[name])
+
+    def test_a_field_the_line_does_not_carry_is_null_with_a_reason_never_zero_and_never_omitted(self) -> None:
+        for field, missing in (("newFrameSwapFps", "new_frame_swap_fps"), ("newFrameMaxGapMs", "new_frame_max_gap_ms"), ("newFrameP95GapMs", "new_frame_p95_gap_ms")):
+            with self.subTest(field=field):
+                kwargs = {"fps": None} if field == "newFrameSwapFps" else {"max_gap": None} if field == "newFrameMaxGapMs" else {"p95": None}
+                cadence = self.run_one(log(marker_line(2), swaps_line(2, 120, **kwargs), foreground_line(2)))["cadence"]
+                self.assertIn(field, cadence)
+                self.assertIsNone(cadence[field])
+                self.assertIn(missing, cadence[field + "Reason"])
+                self.assertIn("absent", cadence[field + "Reason"])
+                for other in ("newFrameSwapFps", "newFrameMaxGapMs", "newFrameP95GapMs"):
+                    if other != field:
+                        self.assertIsNotNone(cadence[other], "only the missing field is null")
+
+    def test_an_unreadable_field_is_null_with_a_reason(self) -> None:
+        for token in ("nan", "inf", "-3.000", "abc"):
+            with self.subTest(token=token):
+                cadence = self.run_one(log(marker_line(2), swaps_line(2, 120, p95=token), foreground_line(2)))["cadence"]
+                self.assertIsNone(cadence["newFrameP95GapMs"])
+                self.assertIn("new_frame_p95_gap_ms", cadence["newFrameP95GapMsReason"])
+                self.assertIn(token, cadence["newFrameP95GapMsReason"])
+
+    def test_every_field_missing_is_three_nulls_with_three_reasons(self) -> None:
+        cadence = self.run_one(log(marker_line(2), swaps_line(2, 120, fps=None, max_gap=None, p95=None), foreground_line(2)))["cadence"]
+        self.assertEqual(cadence["source"], SOURCE)
+        for name in ("newFrameSwapFps", "newFrameMaxGapMs", "newFrameP95GapMs"):
+            self.assertIsNone(cadence[name])
+            self.assertTrue(cadence[name + "Reason"])
+
+    def test_a_leg_whose_override_did_not_fire_carries_no_cadence(self) -> None:
+        self.assertIsNone(self.run_one(log(marker_line(2), swaps_line(2, 0, fps="0.000"), foreground_line(2)))["cadence"])
+        self.assertIsNone(self.run_one(log(marker_line(2), swaps_line(2, 120)), session="2")["cadence"], "unverified foreground: no override, no cadence")
+
+    def test_another_sessions_cadence_is_never_published_for_the_measured_leg(self) -> None:
+        text = log(marker_line(2), swaps_line(2, 120, fps="59.940"), foreground_line(2), swaps_line(3, 900, fps="144.000", max_gap="2.000", p95="1.000"))
+        cadence = self.run_one(text)["cadence"]
+        self.assertEqual(cadence["newFrameSwapFps"], 59.94)
+
+
+@requires_windows_pwsh
+class ModuleReadersTests(unittest.TestCase):
+    """The two module readers called directly: scoped when -MeasuredSessionId is bound, the old whole-log read when it is not (every other caller keeps working)."""
+
+    def call(self, text: str, body: str) -> dict:
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mod-") as d:
+            tmp = Path(d)
+            (tmp / "log.txt").write_text(text, encoding="utf-8")
+            (tmp / "run.ps1").write_text("$ErrorActionPreference = 'Stop'\n"
+                                         f"Import-Module '{ps(MODULE)}' -Force\n"
+                                         f"$log = [IO.File]::ReadAllText('{ps(tmp / 'log.txt')}')\n"
+                                         f"$r = {body}\n"
+                                         f"[IO.File]::WriteAllText('{ps(tmp / 'r.json')}', (ConvertTo-Json -InputObject $r -Depth 8))\n", encoding="utf-8")
+            proc = run_pwsh(["-File", str(tmp / "run.ps1")])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads((tmp / "r.json").read_text(encoding="utf-8"))
+
+    def test_the_whole_log_readers_are_untouched_and_still_take_the_last_line(self) -> None:
+        # every other caller of the two readers keeps the old whole-log read; only the override's inputs move to the measured-session functions
+        got = self.call(log(swaps_line(1, 120), swaps_line(2, 7)), "Get-AttrCudaAppSwapTelemetry -LogText $log")
+        self.assertEqual((got["source"], got["newFrameSwapCount"]), ("gpu_window_swaps", 7))
+        none = self.call("nothing here\n", "Get-AttrCudaForegroundVerification -LogText $log")
+        self.assertEqual((none["verified"], none["reason"]), (False, "no playback_smoke.foreground line found in the log"))
+
+    def test_swap_read_takes_only_the_named_session(self) -> None:
+        text = log(swaps_line(1, 120), swaps_line(2, 7), swaps_line(3, 900))
+        for session, expected in (("1", 120), ("2", 7), ("3", 900)):
+            got = self.call(text, f"Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '{session}'")
+            self.assertEqual((got["source"], got["swapCount"], got["newFrameSwapCount"], got["sessionScoped"], got["sessionLinePresent"]), ("gpu_window_swaps", 240, expected, True, True), session)
+        got = self.call(text, "Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '4'")
+        self.assertEqual((got["source"], got["swapCount"], got["newFrameSwapCount"], got["sessionLinePresent"], got["appCadence"]), (None, None, None, False, None))
+
+    def test_swap_read_keeps_the_base_readers_verdict_shape_for_an_old_line(self) -> None:
+        # a build that predates new_frame_swaps: the count is $null (not 0), as the base reader says, and the cadence is null+reason per field
+        line = swaps_line(2, None, fps=None, max_gap=None, p95=None)
+        got = self.call(log(line), "Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '2'")
+        self.assertIsNone(got["newFrameSwapCount"])
+        self.assertIsNone(got["appCadence"]["newFrameSwapFps"])
+
+    def test_the_gate_fallback_reads_only_the_named_session(self) -> None:
+        text = log(gate_line(1, 500), gate_line(2, 321), gate_line(3, 999))
+        got = self.call(text, "Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '2'")
+        self.assertEqual((got["source"], got["swapCount"], got["sessionLinePresent"], got["appCadence"]), ("gate_frames_presented", 321, False, None))
+
+    def test_foreground_read_takes_only_the_named_session(self) -> None:
+        text = log(foreground_line(1), foreground_line(2, foreground_lost_count=2))
+        self.assertIs(self.call(text, "Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId '1'")["verified"], True)
+        bad = self.call(text, "Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId '2'")
+        self.assertEqual((bad["verified"], bad["sessionLinePresent"]), (False, True))
+        self.assertIn("foreground_lost_count=2", bad["reason"])
+        none = self.call(text, "Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId '9'")
+        self.assertEqual((none["verified"], none["sessionLinePresent"]), (False, False))
+        self.assertIn("measured session 9", none["reason"])
+
+    def test_an_unknown_id_reads_nothing_even_when_a_record_exists(self) -> None:
+        text = log(swaps_line(1, 120), foreground_line(1))
+        for ident in ("''", "$null", "'abc'", "'-1'", "'1.0'", "'01x'"):
+            with self.subTest(ident=ident):
+                swaps = self.call(text, f"Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId {ident}")
+                self.assertIsNone(swaps["newFrameSwapCount"])
+                self.assertIs(swaps["sessionLinePresent"], False)
+                foreground = self.call(text, f"Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId {ident}")
+                self.assertIs(foreground["verified"], False)
+                self.assertIn("unknown", foreground["reason"])
+
+    def test_the_record_text_helper_keeps_only_whole_name_whole_id_records_that_start_the_line(self) -> None:
+        text = log(swaps_line(2, 1), PREFIX + "playback_smoke.gpu_window_swaps_debug session=2 swaps=9", swaps_line(22, 2), PREFIX + 'note "playback_smoke.gpu_window_swaps session=2 swaps=9"',
+                   "playback_smoke.gpu_window_swaps session=2 bare=1")
+        got = self.call(text, "[ordered]@{ text = (Get-AttrCudaMeasuredSessionRecordText -LogText $log -RecordName @('playback_smoke.gpu_window_swaps') -MeasuredSessionId '2') }")["text"]
+        kept = got.split("\n")
+        self.assertEqual(len(kept), 2)
+        self.assertIn("new_frame_swaps=1", kept[0])
+        self.assertEqual(kept[1], "playback_smoke.gpu_window_swaps session=2 bare=1")
+
+
+class JobWiringTests(unittest.TestCase):
+    """The emitted job: the override's two inputs and the receipt's count are re-read session-scoped inside the bracketed region, and the cadence rides on both receipts."""
+
+    def test_the_three_override_inputs_take_the_measured_session_id(self) -> None:
+        region = _region(TEMPLATE)
+        for read in (SWAP_READ, FOREGROUND_READ, RECEIPT_SWAP_READ):
+            self.assertIn(read, region)
+
+    def test_no_override_input_is_consumed_before_its_scoped_re_read(self) -> None:
+        text = lf(TEMPLATE)
+        consumer = text.index("$displayAsleepOverridden =\n")
+        self.assertLess(text.index(SWAP_READ), consumer)
+        self.assertLess(text.index(FOREGROUND_READ), consumer)
+        self.assertLess(text.index(RECEIPT_SWAP_READ), text.index("$presentMonAppSwapCount = $appSwapTelemetry.swapCount"))
+
+    def test_every_whole_log_call_of_the_two_readers_is_followed_by_its_scoped_re_read(self) -> None:
+        # the baseline whole-log calls stay verbatim (the byte-identity pin); each is overwritten by a measured-session read before anything consumes it,
+        # and no OTHER call of either whole-log reader exists in the job
+        lines = [l.strip() for l in lf(TEMPLATE).split("\n")]
+        for reader, scoped_read in (("Get-AttrCudaAppSwapTelemetry", (SWAP_READ, RECEIPT_SWAP_READ)), ("Get-AttrCudaForegroundVerification", (FOREGROUND_READ,))):
+            calls = [l for l in lines if l.startswith("$") and f"= {reader} " in l]
+            self.assertEqual(len(calls), len(scoped_read), f"{reader}: one whole-log call per measured-session re-read, no other call")
+            for call, scoped in zip(calls, scoped_read):
+                variable = call.split(" = ")[0]
+                self.assertTrue(scoped.startswith(variable + " = "), f"{variable} is re-read from the measured session")
+                self.assertGreater(lines.index(scoped), lines.index(call))
+
+    def test_the_splice_embeds_exactly_the_three_new_functions_in_its_own_brackets(self) -> None:
+        text = lf(TEMPLATE)
+        start = text.index("ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>`r`n\" + (Get-AttrCudaEmbeddedFunctionSource -Name @(")
+        splice = text[start:text.index("ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<\"", start)]
+        for name in ("Get-AttrCudaMeasuredSessionRecordText", "Get-AttrCudaMeasuredSessionSwapTelemetry", "Get-AttrCudaMeasuredSessionForegroundVerification"):
+            self.assertIn(f"'{name}'", splice)
+
+    def test_the_cadence_rides_on_the_evidence_manifest_and_on_the_measurement_captured_summary(self) -> None:
+        text = lf(TEMPLATE)
+        summary = text[text.index(RECEIPT_START):]
+        summary = summary[:summary.index("\n}) (Join-Path $Pub 'summary.json')")]
+        self.assertIn("    appCadence = $displayAsleepAppCadence\n", summary)
+        self.assertIn("    newFrameSwapCount = $appSwapTelemetry.newFrameSwapCount\n", summary, "the existing field stays")
+        self.assertIn("    displayAsleepOverride = $displayAsleepOverride\n", summary, "the existing field stays")
+        manifest = text[text.index("    presentMonStats = $pmStats\n"):]
+        self.assertIn("    appCadence = $displayAsleepAppCadence\n", manifest[:manifest.index("    provenance = $provenance")])
+
+    def test_the_display_asleep_terminal_carries_the_override_record_and_keeps_its_result(self) -> None:
+        text = lf(TEMPLATE)
+        terminal = text[text.index("    $displayFailure = [ordered]@{\n        schema='playback-attr-3-cuda-venue.v1'; result=$displayReport.status"):]
+        terminal = terminal[:terminal.index("    $displayExitCode = ")]
+        self.assertIn("$displayFailure['displayAsleepOverride'] = $displayAsleepOverride", terminal)
+        self.assertIn("result=$displayReport.status", terminal)
+        self.assertIn("$displayExitCode = if ($displayReport.status -eq 'DISPLAY_ASLEEP') { 24 } else { 23 }", text)
+
+    def test_the_new_regions_are_ascii_only_and_the_refusal_name_is_spelled_once_in_the_job(self) -> None:
+        region = _region(TEMPLATE)
+        region.encode("ascii")
+        self.assertEqual(lf(TEMPLATE).count(f"'{REFUSAL}'"), 1)
+
+
+def _region(text: str) -> str:
+    out: list[str] = []
+    inside = False
+    for line in lf(text).split("\n"):
+        if "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 >>>" in line:
+            inside = True
+            continue
+        if "ATTR3-PRESENTMON-BLIND-OVERRIDE-2 <<<" in line:
+            inside = False
+            continue
+        if inside:
+            out.append(line)
+    return "\n".join(out)
+
+
+@requires_windows_pwsh
+class MutationTests(unittest.TestCase):
+    """Each rule has a mutation: take the rule out and the wrong verdict comes back."""
+
+    LATER_SESSION_LOG = log(marker_line(1), swaps_line(1, 0, fps="0.000", max_gap="0.000", p95="0.000"), foreground_line(1), swaps_line(2, 120), foreground_line(2))
+
+    def test_the_unmutated_job_refuses_the_later_sessions_swaps(self) -> None:
+        self.assertIs(_Cases.one(OVERRIDE_SLICE, self.LATER_SESSION_LOG, "1")["overridden"], False)
+
+    def mutated_module(self, directory: str) -> Path:
+        text = lf(MODULE.read_text(encoding="utf-8"))
+        self.assertEqual(text.count(SESSION_FILTER), 1)
+        copy = Path(directory) / "AttrCudaArtifacts.psm1"
+        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) { $kept += $line; break }"), encoding="utf-8")
+        return copy
+
+    def test_mutation_without_the_session_filter_a_later_session_overrules_the_measured_zero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
+            got = _Cases.one(OVERRIDE_SLICE, self.LATER_SESSION_LOG, "1", module=self.mutated_module(d))
+        self.assertIs(got["overridden"], True, "the pre-fix state: a later session's swaps line overruled PresentMon's verified zero")
+
+    def test_mutation_without_the_session_filter_another_sessions_foreground_satisfies_the_check(self) -> None:
+        text = log(marker_line(2), swaps_line(2, 120), foreground_line(1))
+        self.assertIs(_Cases.one(OVERRIDE_SLICE, text, "2")["overridden"], False)
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
+            got = _Cases.one(OVERRIDE_SLICE, text, "2", module=self.mutated_module(d))
+        self.assertIs(got["overridden"], True)
+
+    def test_mutation_without_the_job_reading_the_measured_session_the_whole_log_read_returns(self) -> None:
+        mutated = lf(OVERRIDE_SLICE).replace(SWAP_READ, "$earlyAppSwapTelemetry = Get-AttrCudaAppSwapTelemetry -LogText $rawLog")
+        mutated = mutated.replace(FOREGROUND_READ, "$displayAsleepForegroundVerification = Get-AttrCudaForegroundVerification -LogText $rawLog")
+        self.assertNotIn("Get-AttrCudaMeasuredSession", mutated)
+        got = _Cases.one(mutated, self.LATER_SESSION_LOG, "1")
+        self.assertIs(got["overridden"], True, "the pre-fix state")
+
+    def test_mutation_without_the_refusal_branch_a_missing_session_line_is_a_silent_pass(self) -> None:
+        text = log(swaps_line(1, 120), foreground_line(1), marker_line(2), foreground_line(2))
+        got = _Cases.one(OVERRIDE_SLICE, text, "2")
+        self.assertEqual(got["override"]["refusal"], REFUSAL)
+        mutated = lf(OVERRIDE_SLICE).replace("$displayAsleepOverrideRefusal = 'OVERRIDE_REFUSED_NO_SESSION_EVIDENCE'", "$displayAsleepOverrideRefusal = $null")
+        self.assertNotEqual(mutated, lf(OVERRIDE_SLICE))
+        self.assertIsNone(_Cases.one(mutated, text, "2")["override"]["refusal"])
+
+
+if __name__ == "__main__":
+    unittest.main()
