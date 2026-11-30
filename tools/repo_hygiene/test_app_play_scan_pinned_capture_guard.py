@@ -590,11 +590,12 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
 
     def test_r4_generated_exits_by_scope_follow_the_grammar(self) -> None:
         """Property: every exit keyword x every enclosing scope, checked against the grammar's oracle -- an exit leaves the function iff it is
-        a `throw` (it propagates out of an invoked lambda) or no lambda body encloses it. The scan goes red exactly when it leaves. (A goto is
-        refused anywhere in a pinned function by the r3 B1 rule, tested there.) Every leaving case is scanned alone -- each must be red by
-        itself -- and the lambda-bound ones together."""
+        a `throw` (it propagates out of an invoked lambda) or no lambda body encloses it. The scan goes red exactly when it leaves. (A goto
+        outside a lambda is also refused outright by the r3 B1 rule; inside one it is bound to the lambda since r4.) Every leaving case is
+        scanned alone -- each must raise the exit count by itself -- and the lambda-bound ones together, through the full scan."""
         exits = {"return": "if( true ) return 0;", "throw": "if( true ) throw 0;", "break": "while( true ) { if( true ) break; }",
-                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }"}
+                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }",
+                 "goto": "if( true ) goto scopeLabel_K; scopeLabel_K: ;"}
         # (wrapper with `{}` where the exit goes, does a lambda body enclose the exit); outside a lambda even a break / continue of its own
         # loop is one of the function's counted exits (every exit before the last pinned site is reviewed by count)
         scopes = {
@@ -614,7 +615,7 @@ class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
                     leaving[f"{keyword} {scope_name}"] = self._before_target(addition)
                 else:
                     bound[f"{keyword} {scope_name}"] = addition
-        self.assertEqual((len(leaving), len(bound)), (15, 9))
+        self.assertEqual((len(leaving), len(bound)), (18, 12))
         self._assert_exit_counted(leaving)
         self._assert_clean_together(bound)
 

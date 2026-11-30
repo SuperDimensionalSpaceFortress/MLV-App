@@ -2086,7 +2086,10 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
                 open_conditionals += {"if": 1, "ifdef": 1, "ifndef": 1, "endif": -1}.get(directive.group(1), 0)
             if open_conditionals != 0:
                 problems.append(f"pinned-capture: {function} starts inside {open_conditionals} open conditional-compilation block(s)")
-            if re.search(r"\bgoto\b", blank[span_start:span_end]):
+            # r4 sibling: a goto inside a lambda body jumps only inside that lambda (a pinned site inside a lambda is refused as opaque above)
+            gotos = [m.start() for m in re.finditer(r"\bgoto\b", blank[:span_end]) if m.start() >= span_start]
+            goto_snapshots = _walk_contexts(blank, span_start, gotos) if gotos else {}
+            if any(not _exit_binds_to_a_lambda(blank, span_start, at, goto_snapshots[at][0]) for at in gotos):
                 problems.append(f"pinned-capture: {function} contains a goto (it can jump over a pinned statement)")
     if header_text:
         _, header_keep = strip_cpp(header_text)
