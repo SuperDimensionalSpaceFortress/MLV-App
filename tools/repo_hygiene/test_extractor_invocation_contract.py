@@ -71,7 +71,13 @@ def _spawn_lines(source: str) -> list[int]:
         elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             functions.update((alias.asname or alias.name) for alias in node.names if alias.name in SPAWN_APIS)
     lines = []
+    attribute_bases = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     for node in ast.walk(tree):
+        # r2, adversary ae420fb4-A3 (the class, not the spelling): the module may only be used as `<module>.<attribute>`. Any other use of its
+        # name (`sp = subprocess`, `a = b = subprocess`, `(sp := subprocess)`, `go(subprocess)`, `[subprocess][0]`) hands the module on under
+        # a name this guard does not follow, so the bare use is the offender.
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in modules and id(node) not in attribute_bases:
+            lines.append(node.lineno)
         # adversary 7a2ddc0d-A4: a spawn API is an offender wherever it is NAMED, not only where it is called, so `spawn = subprocess.run`,
         # `getattr(subprocess, "run")` and `from subprocess import *` cannot hide the call from the guard.
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and node.attr in SPAWN_APIS:
@@ -133,7 +139,7 @@ def _expected_child_env(count: str, outcome: str) -> dict:
 
 def _case_table() -> list[tuple[str, dict, dict]]:
     """(label, inherited environment, the GIT_CONFIG_* set the git child must receive)."""
-    cases = [(f"count {count[:12]!r}.. ({len(count)} chars)", dict(GIT_CONFIG_COUNT=count, **_SAFE0), _expected_child_env(count, outcome))
+    cases = [(f"count {ascii(count[:12])}.. ({len(count)} chars)", dict(GIT_CONFIG_COUNT=count, **_SAFE0), _expected_child_env(count, outcome))
              for count, outcome in COUNT_VECTORS]
     cases += [
         ("only safe.directory is carried, renumbered",
@@ -152,6 +158,11 @@ def _case_table() -> list[tuple[str, dict, dict]]:
          {"GIT_CONFIG_COUNT": "2", **_SAFE0, "GIT_CONFIG_KEY_1": "safe.directory"}, {"GIT_CONFIG_COUNT": "2"}),
         ("a missing key is git's fatal error", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_VALUE_0": "C:/r"}, {"GIT_CONFIG_COUNT": "1"}),
         ("entries without a count are not read", dict(_SAFE0), {}),
+        ("a look-alike name (dotless i) is not the count", {"G\u0131T_CONFIG_COUNT": "1", **_SAFE0}, {}),
+        ("a look-alike name (dotless i) is not a value", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                                                          "G\u0131T_CONFIG_VALUE_0": "C:/r"}, {"GIT_CONFIG_COUNT": "1"}),
+        ("a look-alike key text is not safe.directory",
+         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "\u017fafe.directory", "GIT_CONFIG_VALUE_0": "C:/r"}, {}),
     ]
     return cases
 
@@ -282,7 +293,8 @@ class SharedGitHelperTests(unittest.TestCase):
 
     # adversary 4703cce6-A1: stripping EVERY GIT_* also stripped GIT_CONFIG_* entries that carry `safe.directory`, so a checkout owned by
     # another account (a sandbox user) read as "dubious ownership" (git exit 128) and an honest tracked archive was refused. Only
-    # `safe.directory` triples are carried over, as -c arguments; every other inherited config key stays out.
+    # `safe.directory` triples are carried over (r2: in the child environment, renumbered; r1 passed them as -c arguments, ae420fb4-A1);
+    # every other inherited config key stays out.
     def test_only_safe_directory_config_entries_are_carried_over(self) -> None:
         # r2: the entries travel in the child ENVIRONMENT (a renumbered GIT_CONFIG_COUNT / KEY_n / VALUE_n set), never as -c arguments.
         from tools.repo_hygiene import git_env  # noqa: PLC0415
@@ -495,6 +507,7 @@ class OldExtractorRefusalTests(unittest.TestCase):
         # r2: ONE table (_case_table) drives this and the Python helper test, so the two parsers cannot drift. One pwsh launch for all rows.
         module = str(MODULE).replace("'", "''")
         script = (
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
             f"Import-Module '{module}' -Force\n"
             "$cases = $env:PEC_CASES | ConvertFrom-Json\n"
             "$out = foreach ($case in $cases) {\n"

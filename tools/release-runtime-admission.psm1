@@ -378,6 +378,60 @@ function Restore-PinnedPayloadTransaction {
     return [pscustomobject][ordered]@{ restored = $restored; errors = $errors; found = $true }
 }
 
+# PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 r2 (adversary ae420fb4-A2): the GIT_CONFIG_* set the extractor child receives. The SAME rule as
+# tools.repo_hygiene.git_env.git_config_environment (one table of vectors in test_extractor_invocation_contract.py drives both):
+#   - git reads GIT_CONFIG_COUNT with strtoul(base 10): leading C whitespace, an optional sign, decimal digits, the WHOLE string consumed,
+#     '' is 0, a negative number or more than INT_MAX is refused (exit 128);
+#   - when git would accept the whole set (the count parses and every KEY_i / VALUE_i below it exists) the safe.directory entries are carried,
+#     renumbered from 0, and nothing else;
+#   - when git would refuse it, the count is handed on UNCHANGED and alone, so the child's git dies as git does (the exception is never
+#     silently dropped, and nothing is admitted that git would not admit).
+# Names that are not plain ASCII are never the count or an entry (a look-alike such as a dotless i is not the variable git reads).
+function Get-PinnedPayloadGitConfigEnvironment {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Environment)
+    $names = @{}
+    foreach ($key in $Environment.Keys) {
+        if (([string]$key) -cmatch '\A[\x00-\x7F]+\z') { $names[([string]$key).ToUpperInvariant()] = [string]$Environment[$key] }
+    }
+    if (-not $names.ContainsKey('GIT_CONFIG_COUNT')) { return @{} }
+    $raw = [string]$names['GIT_CONFIG_COUNT']
+    $count = -1L
+    if ($raw.Length -eq 0) {
+        $count = 0L
+    } elseif ($raw -match '\A[ \t\n\v\f\r]*([+-]?)([0-9]+)\z') {
+        $significant = $Matches[2].TrimStart('0')
+        if ($significant.Length -eq 0) { $count = 0L }
+        elseif ($Matches[1] -ne '-' -and $significant.Length -le 10 -and [long]$significant -le 2147483647) { $count = [long]$significant }
+    }
+    if ($count -lt 0) { return @{ GIT_CONFIG_COUNT = $raw } }
+    if ($count -eq 0) { return @{} }
+    $keys = @{}
+    $values = @{}
+    foreach ($name in @($names.Keys)) {
+        if ($name -match '\AGIT_CONFIG_(KEY|VALUE)_(0|[1-9][0-9]{0,17})\z') {
+            if ($Matches[1] -eq 'KEY') { $keys[[long]$Matches[2]] = [string]$names[$name] } else { $values[[long]$Matches[2]] = [string]$names[$name] }
+        }
+    }
+    $presentKeys = @($keys.Keys | Where-Object { $_ -lt $count }).Count
+    $presentValues = @($values.Keys | Where-Object { $_ -lt $count }).Count
+    if ($presentKeys -ne $count -or $presentValues -ne $count) { return @{ GIT_CONFIG_COUNT = $raw } }
+    $carried = [System.Collections.Generic.List[string]]::new()
+    for ($index = 0L; $index -lt $count; $index++) {
+        $entryKey = [string]$keys[$index]
+        if ($entryKey -cmatch '\A[\x00-\x7F]*\z' -and $entryKey.ToLowerInvariant() -ceq 'safe.directory') { $carried.Add([string]$values[$index]) }
+    }
+    $child = @{}
+    if ($carried.Count -gt 0) {
+        $child['GIT_CONFIG_COUNT'] = [string]$carried.Count
+        for ($slot = 0; $slot -lt $carried.Count; $slot++) {
+            $child["GIT_CONFIG_KEY_$slot"] = 'safe.directory'
+            $child["GIT_CONFIG_VALUE_$slot"] = $carried[$slot]
+        }
+    }
+    return $child
+}
+
 function Install-PinnedVendoredPayload {
     [CmdletBinding()]
     param(
@@ -541,37 +595,13 @@ function Invoke-PinnedPayloadInstall {
     # exception, so a `safe.directory` entry (a checkout owned by another account) still reaches the extractor; its git helper
     # (tools.repo_hygiene.git_env) keeps ONLY safe.directory from them and drops every other key. Same prefix, same rule, in both places.
     # Adversary 7a2ddc0d-A3: ONLY safe.directory entries are carried (re-numbered 0..n-1), never the other keys of the same triples
-    # (core.bare=x makes git exit 128; core.worktree re-aims it). The count may be any size or spelling and the entries read are the keys
-    # that exist (adversary 7a2ddc0d-A1/A2), the same rule as tools.repo_hygiene.git_env.safe_directory_config_args.
-    $safeDirectories = [System.Collections.Generic.List[string]]::new()
-    $configCount = if ($psi.Environment.ContainsKey('GIT_CONFIG_COUNT')) { [string]$psi.Environment['GIT_CONFIG_COUNT'] } else { '' }
-    if ($configCount -match '^[0-9]+$') {
-        $significant = $configCount.TrimStart('0')
-        if ($significant.Length -eq 0) { $significant = '0' }
-        $limit = if ($significant.Length -le 18) { [long]$significant } else { [long]::MaxValue }
-        $indexes = [System.Collections.Generic.SortedSet[long]]::new()
-        foreach ($name in @($psi.Environment.Keys)) {
-            if ([string]$name -match '^GIT_CONFIG_KEY_([0-9]{1,18})$') { [void]$indexes.Add([long]$Matches[1]) }
-        }
-        foreach ($index in $indexes) {
-            $keyName = "GIT_CONFIG_KEY_$index"
-            $valueName = "GIT_CONFIG_VALUE_$index"
-            if ($index -lt $limit -and $psi.Environment.ContainsKey($keyName) -and $psi.Environment.ContainsKey($valueName) -and
-                ([string]$psi.Environment[$keyName]).Trim() -ieq 'safe.directory') {
-                $safeDirectories.Add([string]$psi.Environment[$valueName])
-            }
-        }
-    }
+    # (core.bare=x makes git exit 128; core.worktree re-aims it). r2 (ae420fb4-A2): the count is read the way git reads it and a count git
+    # refuses is handed on unchanged, by Get-PinnedPayloadGitConfigEnvironment, the same rule as tools.repo_hygiene.git_env.git_config_environment.
+    $gitConfig = Get-PinnedPayloadGitConfigEnvironment -Environment $psi.Environment
     foreach ($name in @($psi.Environment.Keys)) {
         if ([string]$name -like 'GIT_*') { [void]$psi.Environment.Remove([string]$name) }
     }
-    if ($safeDirectories.Count -gt 0) {
-        $psi.Environment['GIT_CONFIG_COUNT'] = [string]$safeDirectories.Count
-        for ($slot = 0; $slot -lt $safeDirectories.Count; $slot++) {
-            $psi.Environment["GIT_CONFIG_KEY_$slot"] = 'safe.directory'
-            $psi.Environment["GIT_CONFIG_VALUE_$slot"] = $safeDirectories[$slot]
-        }
-    }
+    foreach ($name in @($gitConfig.Keys)) { $psi.Environment[[string]$name] = [string]$gitConfig[$name] }
 
     # Adversary 500e2892-A1: the listing taken before the child exists is what places a process outside its tree on a timeout.
     $baseline = Get-PinnedPayloadBaseline
@@ -1204,4 +1234,4 @@ function Test-PinnedZipMember {
     return [pscustomobject]$check
 }
 
-Export-ModuleMember -Function Test-ReviewedReleaseRuntimeExtraName, Install-PinnedVendoredPayload, Stop-PinnedPayloadChild, Open-PinnedFileHold, Test-PinnedZipMember, Get-PinnedPayloadBaseline
+Export-ModuleMember -Function Test-ReviewedReleaseRuntimeExtraName, Install-PinnedVendoredPayload, Stop-PinnedPayloadChild, Open-PinnedFileHold, Test-PinnedZipMember, Get-PinnedPayloadBaseline, Get-PinnedPayloadGitConfigEnvironment
