@@ -574,6 +574,23 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                                   cwd=elsewhere, env=self.step_env(temp), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_a_nested_pytest_on_a_file_outside_its_rootdir_does_not_crash_the_plugin(self) -> None:
+        # Hosted coordination-heavy run 46530708056 (b46d621a): test_doctrine_outbox.py's hermetic
+        # tests run pytest from a temp cwd (C:) on a file in the workspace (D:); pytest gave the item a
+        # node id with an empty file part, which resolved to the invocation directory itself, and the
+        # plugin raised INTERNALERROR (`WindowsPath('.') has an empty name`). Same shape: a file
+        # outside --rootdir, the rootdir being the cwd.
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd, elsewhere, temp = Path(tmp, "cwd"), Path(tmp, "elsewhere"), Path(tmp, "runner temp")
+            for folder in (cwd, elsewhere, temp):
+                folder.mkdir()
+            Path(elsewhere, "test_n.py").write_text("def test_n(): pass\n", encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", str(elsewhere / "test_n.py"),
+                                   f"--rootdir={cwd}", "-q"],
+                                  cwd=cwd, env=self.step_env(temp), capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("INTERNALERROR", proc.stdout + proc.stderr)
+
 
 def margin(measured: int) -> int:
     return max(2, (measured * 2 + 99) // 100)
