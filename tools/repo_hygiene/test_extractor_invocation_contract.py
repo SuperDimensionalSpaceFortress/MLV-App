@@ -171,12 +171,19 @@ def _scripted_git(original: int, *, plain_probe: int, safe_probe: int, stderr: s
     ``plain_probe``, the same probe WITH a ``safe.directory=`` pair returns ``safe_probe``, anything else is the original command and returns
     ``original`` with ``stderr``. ``calls`` records every argv."""
     calls: list[list[str]] = []
+    # r3 pass 7 (A1): ``plain_probe`` may be a sequence, one answer per successive plain probe (the last one repeats), so a test can make the
+    # checkout change state between the probes.
+    plain_answers = list(plain_probe) if isinstance(plain_probe, (list, tuple)) else [plain_probe]
 
     def fake_run(argv, **kwargs):
         calls.append(list(argv))
         has_safe = any(str(a).startswith("safe.directory=") for a in argv)
         is_probe = list(argv[-2:]) == ["rev-parse", "--git-dir"]
-        code = (safe_probe if has_safe else plain_probe) if is_probe else original
+        if is_probe and not has_safe:
+            plain = plain_answers.pop(0) if len(plain_answers) > 1 else plain_answers[0]
+        else:
+            plain = plain_probe
+        code = (safe_probe if has_safe else plain) if is_probe else original
         err = stderr.encode("utf-8") if kwargs.get("text") is not True else stderr
         return subprocess.CompletedProcess(argv, code, b"" if kwargs.get("text") is not True else "", err if not is_probe else b"")
 
@@ -311,6 +318,9 @@ class SharedGitHelperTests(unittest.TestCase):
             # a9b9404e-A3 (minor, same file): the importer's argument need not be one literal; the call itself is the offender
             "__import__ with a built name": "__import__('sub' + 'process').run(['git', 'ls-files'], creationflags=0x08000000)\n",
             "__import__ with a variable": "name = 'subprocess'\n__import__(name).run(['git'])\n",
+            # 8de77872-A2 (minor): the importer NAMED, not only called
+            "__import__ bound to a name": "loader = __import__\nloader('subprocess').run(['git', '--version'], creationflags=0x08000000)\n",
+            "__import__ through a container": "box = [__import__]\nbox[0]('subprocess').run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -448,6 +458,25 @@ class OwnershipRefusalTests(unittest.TestCase):
                     with mock.patch.object(git_env.subprocess, "run", fake_run):
                         self.assertEqual(git_env.run_git(Path("C:/some/checkout"), "ls-files").returncode, returncode)
                     self.assertEqual(len(calls), 1, "only git's exit 128 is ever probed")
+
+    def test_a_checkout_that_changes_state_between_the_probes_is_not_called_foreign_owned(self) -> None:
+        # r3 pass 7 (8de77872-A1): the command and the plain probe fail for a reason that is NOT ownership (a bad config value in this account's
+        # own checkout), another process repairs it, and the lifted probe then succeeds. 128 / 128 / 0 alone would claim a foreign owner. The
+        # ownership claim needs the plain probe to fail again AFTER the lifted one succeeded: the checkout was unreadable on both sides of it.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        fake_run, calls = _scripted_git(128, plain_probe=[128, 0], safe_probe=0)
+        with mock.patch.object(git_env.subprocess, "run", fake_run):
+            done = git_env.run_git(Path("C:/some/checkout"), "ls-files")
+        self.assertEqual(done.returncode, 128, "a state change between the probes keeps the command's own return code")
+        self.assertEqual(len(calls), 4, "the command, the plain probe, the lifted probe, and the plain probe again")
+        # a checkout that stays unreadable without the pair on both sides of the lifted probe is still foreign-owned
+        fake_run, _calls = _scripted_git(128, plain_probe=[128, 128], safe_probe=0)
+        with mock.patch.object(git_env.subprocess, "run", fake_run):
+            with self.assertRaises(git_env.GitOwnershipRefusal):
+                git_env.run_git(Path("C:/some/checkout"), "ls-files")
 
     def test_check_true_still_raises_called_process_error_and_the_ownership_refusal_wins(self) -> None:
         from unittest import mock  # noqa: PLC0415
