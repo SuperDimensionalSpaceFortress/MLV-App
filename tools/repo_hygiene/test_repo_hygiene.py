@@ -285,7 +285,11 @@ def required_context_skip_problems(
         # r4 pass 7 A1): a job-level `defaults.run.shell` such as `pwsh -Command "exit 0; # {0}"` runs
         # every step through a wrapper that exits before the guard's script, and a top-level `defaults:`
         # or `env:` reaches every job. `needs` in block style is not parsed here, so it is refused.
-        top_level = workflow[: workflow.index("\njobs:")]
+        # Root keys can sit after the `jobs:` mapping as well as before it (adversary r5 pass 9 A3), so the
+        # unindented lines that follow it are read with the ones above it.
+        top_level = workflow[: workflow.index("\njobs:")] + "\n" + "\n".join(
+            line for line in jobs_text.split("\n")[2:] if re.match(r"[^\s#]", line)
+        )
         if re.search(r"(?m)^[\"']?(?:defaults|env)[\"']?[ \t]*:", top_level):
             problems.append(f"{required} ({job_id}): the workflow sets top-level defaults or env")
         if re.search(r"(?m)^(?:[\"'?&*!]|<<)", top_level):
@@ -318,6 +322,10 @@ def required_context_skip_problems(
         if re.search(r"(?m)^    [\"']?env[\"']?[ \t]*:[ \t]*\S", header):
             problems.append(f"{required} ({job_id}): job env is not a plain block")
         if job_env_lines is not None:
+            # Every line of the block must be a plain key at the one indent this check reads; a key at any
+            # other depth would be skipped by the key scan below (adversary r5 pass 9 A2).
+            if any(not re.fullmatch(r"      [A-Za-z_][A-Za-z0-9_]*[ \t]*:.*", env_line) for env_line in job_env_lines):
+                problems.append(f"{required} ({job_id}): job env is not a flat block of plain keys")
             env_keys = set(re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*)[ \t]*:", "\n".join(job_env_lines)))
             if env_keys - ALLOWED_GUARD_JOB_ENV:
                 problems.append(f"{required} ({job_id}): job env sets {sorted(env_keys - ALLOWED_GUARD_JOB_ENV)}")
@@ -391,6 +399,19 @@ def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
         if not text or re.search(r"\$", re.sub(rf"\$(?:env:)?{var}\b", "", text.group(1))):
             return None, f"runs `{line}`, which is not a print line of literal text"
     return need, None
+
+
+def pinned_pytest_command_problem(job_text: str, targets: list[str]) -> str | None:
+    """Why a heavy job's one pytest command is not exactly its named targets plus `-q`, or None.
+
+    The whole command is pinned rather than a list of option spellings to refuse: `-ktest_x`, `-mslow` and
+    `--co` are each one token that no spelling check names (adversary r5 pass 9 A1).
+    """
+    tokens = re.sub(r"(?m)^[ \t]*#.*$", "", job_text).replace("`", " ").split()
+    if tokens.count("pytest") != 1:
+        return f"{tokens.count('pytest')} pytest commands"
+    command = tokens[tokens.index("pytest") + 1 :]
+    return None if command == targets + ["-q"] else f"the command is {command}, not the targets and -q"
 
 
 SLOT_HEAVY_PATHS = [
@@ -1661,6 +1682,7 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual([t for t in heavy_tokens if t.startswith("tests\\")], heavy_paths)
         self.assertEqual(sum(1 for t in heavy_tokens if t == "pytest"), 1)
         self.assertNotIn("--ignore", " ".join(heavy_tokens))
+        self.assertIsNone(pinned_pytest_command_problem(heavy_job, heavy_paths))  # r5 pass 9 A1, sibling
         for path in heavy_paths:
             self.assertIn(f"--ignore={path}", strip_comments(shard_job).replace("`", " ").split())
 
@@ -2010,11 +2032,56 @@ class RepoHygieneTests(unittest.TestCase):
                 "Repo Hygiene Python",
             ),
         )
+        # adversary r5 pass 9 A2 and A3: an env key at another depth, and root keys after the jobs mapping.
+        ubuntu_name = "    name: Repo Hygiene Python (ubuntu-latest)\n"
+        self.assertIn(ubuntu_name, workflow)
+        mutants += (
+            (
+                "pass 9 A2 job env key at eight spaces",
+                workflow,
+                workflow.replace(ubuntu_name, ubuntu_name + "    env:\n        UNRECOGNIZED_RESULT: harmless\n", 1),
+                "Repo Hygiene Python (ubuntu-latest)",
+            ),
+            (
+                "pass 9 A3 env after the jobs mapping",
+                workflow,
+                workflow.rstrip("\n") + "\n\nenv:\n  UNRECOGNIZED_RESULT: harmless\n",
+                "top-level",
+            ),
+            (
+                "pass 9 A3 defaults after the jobs mapping",
+                workflow,
+                workflow.rstrip("\n") + "\n\ndefaults:\n  run:\n    shell: bash\n",
+                "top-level",
+            ),
+            (
+                "pass 9 A3 escaped root key after the jobs mapping",
+                workflow,
+                workflow.rstrip("\n") + '\n\n"def\\u0061ults":\n  run:\n    shell: bash\n',
+                "top-level",
+            ),
+        )
         for label, old, new, carries in mutants:
             with self.subTest(mutant=label):
                 self.assertNotEqual(old, new)
                 found = required_context_skip_problems(workflow.replace(old, new, 1) if old is not workflow else new)
                 self.assertTrue(found and all(carries in f for f in found), found)
+
+    def test_heavy_job_pytest_commands_are_pinned_exactly(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r5, adversary pass 9 A1: `-ktest_x` is one token that a check for the token
+        # `-k` never sees, and it narrows the moved tests to one case.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        slot_job = self._workflow_job(workflow, "repo-hygiene-python-windows-slot-heavy")
+        self.assertIsNone(pinned_pytest_command_problem(slot_job, SLOT_HEAVY_PATHS))
+        for label, mutated in (
+            ("attached -k", slot_job.replace("            -q\n", "            -q -ktest_ahead_when_an_older_young_shared_ticket\n", 1)),
+            ("attached -m", slot_job.replace("            -q\n", "            -q -mslow\n", 1)),
+            ("collect only", slot_job.replace("            -q\n", "            -q --co\n", 1)),
+            ("a target dropped", slot_job.replace("            tests\\coordination\\test_lane_dirty_save.py `\n", "", 1)),
+        ):
+            with self.subTest(mutant=label):
+                self.assertNotEqual(mutated, slot_job)
+                self.assertIsNotNone(pinned_pytest_command_problem(mutated, SLOT_HEAVY_PATHS))
 
     def test_route_validators_name_only_the_provider_only_reason(self) -> None:
         # CI-TESTS-WALL-TIME-1 r4 N1: the tooling-only N/A route is gone, so the validators' error text
@@ -2047,6 +2114,7 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
         for narrowing in ("-k", "-m"):
             self.assertNotIn(narrowing, command)
+        self.assertIsNone(pinned_pytest_command_problem(slot_job, SLOT_HEAVY_PATHS))
         shard_tokens = strip_comments(shard_job).replace("`", " ").split()
         for path in SLOT_HEAVY_PATHS:
             self.assertIn(f"--ignore={path}", shard_tokens)
@@ -2095,6 +2163,7 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertFalse(any(t.startswith(narrowing) for t in command), narrowing)
         for narrowing in ("-k", "-m"):
             self.assertNotIn(narrowing, command)
+        self.assertIsNone(pinned_pytest_command_problem(guardrails_job, guardrails_paths))  # r5 pass 9 A1, sibling
 
         # Shard 8 gave up exactly these two: the first is no longer a target, the second is ignored.
         shard_tokens = strip_comments(shard_job).replace("`", " ").split()
