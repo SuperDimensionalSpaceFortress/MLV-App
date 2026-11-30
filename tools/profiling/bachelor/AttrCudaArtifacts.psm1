@@ -7799,7 +7799,8 @@ function Get-AttrCudaMeasuredSessionRecordText {
     followed by anything but a space) are never kept. An unknown id (empty, not one plain decimal) keeps nothing. Returns the kept lines joined
     by LF ('' when none), for the unchanged readers to parse. r2: each kept line is the record BODY only -- the log line's own [..] prefix is dropped, and the body is
     cut after its leading run of ' key=value' tokens of plain characters, so a quoted value (any quote), a bracket, the Qt " (<source path>:<line>)" location suffix or a
-    key that is the tail of a longer token can never supply or overwrite a field of the record; a line break of any kind ends a record.
+    key that is the tail of a longer token can never supply or overwrite a field of the record. r4: a record is one LF-separated line (one trailing CR dropped), as the app's writer separates
+    records; VT, FF, NEL, U+2028, U+2029 and a lone CR stay inside their line, where the allow-list ends the record at the first of them. A key the record names twice is left out entirely (unreadable, never last-wins).
     Self-contained (embedded verbatim into the job).
     #>
     [CmdletBinding()]
@@ -7816,9 +7817,13 @@ function Get-AttrCudaMeasuredSessionRecordText {
 
     if ($MeasuredSessionId -cnotmatch '^[0-9]+\z') { return '' }
     $kept = @()
-    # r2 (adversary A2): a line break of ANY kind (CRLF, CR, LF, VT, FF, NEL, U+2028, U+2029) ends a record, not only LF -- one record's text never runs on into the next.
-    # r3: written as Replace-to-LF then .Split() (both on the spliced-body scan's admitted list); [regex]::Split is not, and the break set and the result are the same.
-    foreach ($line in ([regex]::Replace($LogText, '\r\n|[\r\n\v\f\x85\p{Zl}\p{Zp}]', "`n").Split([char]10))) {
+    # r4 (fable key3 r3 blocker): the log is framed exactly as its WRITER separates records and as the base readers above frame it (`r?`n): split on LF alone, then drop ONE trailing CR of
+    # a CRLF. The app folds only CR and LF inside a message (LogLineField.h:76-79), so a VT, FF, NEL, U+2028, U+2029 or a lone CR inside a quoted value is text of THAT record, never the
+    # start of another -- r2/r3 split on all of them and let a measured record quoted in another record's value become a real record. r2's concern (one record's text running on into the
+    # next) stays closed by the field allow-list below, which ends the record at the first token that is not a whole plain key=value. .Split([char]10) and -replace are on the spliced-body
+    # scan's admitted list; [regex]::Split is not.
+    foreach ($rawLine in $LogText.Split([char]10)) {
+        $line = $rawLine -replace '\r\z', ''
         foreach ($name in $RecordName) {
             $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$).*)')))
             if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {
@@ -7827,7 +7832,22 @@ function Get-AttrCudaMeasuredSessionRecordText {
                 # Qt ' (<path>:<line>)' location suffix, a key that is the tail of a longer token such as 'diagnostic.new_frame_swap_fps=144', a value with '=' in it -- ends the
                 # record, and nothing after it is a field (fail closed). An allow-list, not a mask: no quoting shape has to be foreseen.
                 $recordFields = [regex]::Match($sessionMatch[0].Groups['body'].Value, ('^' + [regex]::Escape($name) + '(?: [A-Za-z0-9_]+=[A-Za-z0-9_.:+\-]*(?=[ ]|\z))*'))
-                $kept += $recordFields.Value
+                # r4 (ATTR3-MEASURED-RECORD-DUPLICATE-KEY-UNREADABLE-1): a key the record names more than once (keys compare without regard to case, as the readers' hashtables do) is unreadable --
+                # every occurrence is left out, so the field reads as absent and a reader never takes the first or the last of two competing values.
+                $recordTokens = @($recordFields.Value.Split(' '))
+                $keyCounts = @{}
+                foreach ($recordToken in $recordTokens) {
+                    if ($recordToken -match '=') {
+                        $recordKey = ($recordToken -split '=', 2)[0]
+                        $keyCounts[$recordKey] = 1 + [int]$keyCounts[$recordKey]
+                    }
+                }
+                $keptTokens = @()
+                foreach ($recordToken in $recordTokens) {
+                    if (($recordToken -match '=') -and ($keyCounts[($recordToken -split '=', 2)[0]] -gt 1)) { continue }
+                    $keptTokens += $recordToken
+                }
+                $kept += ($keptTokens -join ' ')
                 break
             }
         }
@@ -7862,7 +7882,7 @@ function Get-AttrCudaMeasuredSessionSwapTelemetry {
     $swapRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.gpu_window_swaps') -MeasuredSessionId $MeasuredSessionId
     $gateRecordText = Get-AttrCudaMeasuredSessionRecordText -LogText $LogText -RecordName @('playback_smoke.gate') -MeasuredSessionId $MeasuredSessionId
     # r2 (sol r1 B1): the swap record and the gate record are read SEPARATELY, never as one joined text into one reader -- a gate record that quotes a swap record in a field value
-    # (the record text above has already blanked every quoted value) can never supply swap fields, and a swap record never supplies the coarser gate fallback.
+    # (the record text above keeps only the leading run of plain key=value tokens, so a quoted value is never part of it) can never supply swap fields, and a swap record never supplies the coarser gate fallback.
     $base = Get-AttrCudaAppSwapTelemetry -LogText $swapRecordText
     if ($base.source -ne 'gpu_window_swaps') {
         $base = Get-AttrCudaAppSwapTelemetry -LogText $gateRecordText
