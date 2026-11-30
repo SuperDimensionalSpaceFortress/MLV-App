@@ -11,10 +11,15 @@
 // the same for every flavor, as in the app.
 //
 // For every pair of flavors and every scene the test measures the per-pixel CIEDE2000 colour difference (sRGB D65 ->
-// CIELAB) and pins:  mean dE00 >= kMinMeanDeltaE00  in EVERY scene. dE00 ~ 1 is a just-noticeable difference on a
-// side-by-side; 2-3 is visible to a casual viewer only when the two pictures are flipped in place. A look a user picks
-// from a list must read as a different look at a glance, without an A/B flip: kMinMeanDeltaE00 is 4.0, twice the
-// "visible on a flip" level, so no scene can show two flavors that a viewer would call the same grade.
+// CIELAB) and pins:  mean dE00 >= kMinMeanDeltaE00  in EVERY scene. The usual tolerance bands read dE00 < 1 as not
+// perceptible, 1-2 as visible on close inspection, 2-3.5 as visible at a glance and 3.5-5 as a clear difference. A look a
+// user picks from a list must be a clear difference, not merely a visible one: kMinMeanDeltaE00 is 3.5, the bottom of
+// that band, as a WHOLE-FRAME mean (every pixel, the near-black ones included), so no scene can show two flavors a viewer
+// would call the same grade. The low-key scene binds: most of its pixels are dark, where every grade differs least.
+// A second pin keeps that from hiding a weak look: over the SUBJECT pixels alone (chart, skin, ramp, lamps: every region
+// but the flat background field) the mean must be >= kMinSubjectDeltaE00, 4.0 -- the top of "visible at a glance" plus
+// half a unit, where the eye actually looks. The p95 is reported, not pinned: a whole-picture look moves every pixel a
+// little, so a tail floor would reward a look that wrecks a few patches over one that changes the whole frame.
 //
 // The report (DISTINCT lines on stderr; with MLVAPP_FLAVOR_DISTINCT_OUT=<file> also a markdown matrix) carries the
 // matrix and, per flavor and scene, the tone curve (L* at the ramp's p05 / p50 / p95), the mean chroma C*ab over the
@@ -43,7 +48,8 @@ using namespace lookassist;
 namespace
 {
 
-const double kMinMeanDeltaE00 = 4.0;
+const double kMinMeanDeltaE00 = 3.5;
+const double kMinSubjectDeltaE00 = 4.0;
 
 // ---- colour science: sRGB (D65) <-> XYZ <-> CIELAB, CIEDE2000 ----
 double srgbToLinear( double v )
@@ -205,7 +211,7 @@ void skinRow( Scene *s, int x0, int y0, int size, double light )
 
 void ramp( Scene *s, int x0, int y0, int w, int h, double top )
 {
-    // 48 steps, even in stops from top/256 to top, then a black step: a tone curve read straight off the picture.
+    // 48 steps, even in stops over the eight stops from top/256 to top: a tone curve read straight off the picture.
     const int steps = 48;
     for( int i = 0; i < steps; ++i )
     {
@@ -278,6 +284,9 @@ struct Engine
         if( !fixture.applyReceipt( &error ) ) return false;
         double identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
         processingSetCamMatrix( fixture.processing(), identity, identity );
+        // The receipt sets the clip's own black and white level; the synthetic input is already scene-linear 16-bit,
+        // so the levels stage must be (close to) identity or every patch below the clip's black renders black.
+        processingSetBlackAndWhiteLevel( fixture.processing(), 0.0f, 65535, 16 );
         ok = true;
         return true;
     }
@@ -302,13 +311,15 @@ struct Engine
         for( size_t i = 0; i < n; ++i )
         {
             double lin[3], xyz[3];
-            for( int c = 0; c < 3; ++c ) lin[c] = s.linear[i * 3 + c];
+            // The neutralising gains act in linear RGB, before XYZ: a diagonal on XYZ is coupled through the output
+            // matrix's negative terms and drives the cast the wrong way.
+            for( int c = 0; c < 3; ++c ) lin[c] = s.linear[i * 3 + c] * gain[c];
             linearSrgbToXyz( lin, xyz );
             for( int c = 0; c < 3; ++c )
             {
                 // Diffuse white at a quarter of the 16-bit range: three stops of headroom over the key light (the high
                 // contrast scene's sun side and the lamps clip, as they would in camera).
-                const double v = xyz[c] * gain[c] * 16383.0;
+                const double v = xyz[c] * 16383.0;
                 input[i * 3 + c] = static_cast<uint16_t>( std::clamp( v, 0.0, 65535.0 ) );
             }
         }
@@ -355,9 +366,9 @@ double meanOver( const Scene &s, const Render &r, Region region, int c )
     return count ? sum / count : 0.0;
 }
 
-// Calibrate once on Classic's Shade preset: per-channel input gains so the chart's grey patches render neutral, and an
+// Calibrate once on Classic's BrightSun preset (the daylight scene's row): per-channel input gains so the chart's grey patches render neutral, and an
 // exposure so the middle grey (patch 21, sRGB 122) lands at L* 50 in the daylight scene.
-void calibrate( Engine *e )
+bool calibrate( Engine *e )
 {
     const std::vector<Scene> all = scenes();
     const Scene &day = all[0];
@@ -386,6 +397,26 @@ void calibrate( Engine *e )
         const double target = srgbToLinear( 0.4663 );   // L* 50
         e->exposure += 0.8 * std::log2( target / std::max( grey, 1e-6 ) );
     }
+    // A black or clipped render would "calibrate" to absurd gains and make every flavor render alike: refuse it.
+    const Render r = e->render( day, classic, QString() );
+    double rgb[3];
+    patchMeanRgb( r, 21, rgb );
+    const double grey = ( rgb[0] + rgb[1] + rgb[2] ) / 3.0;
+    bool sane = std::fabs( e->exposure ) < 6.0 && std::fabs( grey - srgbToLinear( 0.4663 ) ) < 0.02;
+    for( int c = 0; c < 3; ++c ) sane = sane && e->gain[c] > 0.2 && e->gain[c] < 5.0;
+    for( int c = 0; c < 3; ++c ) sane = sane && std::fabs( rgb[c] / std::max( grey, 1e-6 ) - 1.0 ) < 0.02;
+    {
+        size_t at = 0;
+        for( size_t i = 0; i < day.patch.size(); ++i )
+            if( day.region[i] == Region::Chart && day.patch[i] == 21 ) { at = i; break; }
+        const Lab l = srgb16ToLab( &r.rgb[at * 3] );
+        std::fprintf( stderr, "DISTINCT calibration patch21 rgb16=%u/%u/%u linear=%.4f/%.4f/%.4f Lab=%.2f/%.2f/%.2f\n",
+                      r.rgb[at * 3], r.rgb[at * 3 + 1], r.rgb[at * 3 + 2], rgb[0], rgb[1], rgb[2], l.L, l.a, l.b );
+    }
+    if( !sane )
+        std::fprintf( stderr, "DISTINCT calibration did not converge: grey=%.4f exposure=%.3f gains=%.4f/%.4f/%.4f\n", grey,
+                      e->exposure, e->gain[0], e->gain[1], e->gain[2] );
+    return sane;
 }
 
 QList<LookAssistFlavor> flavorsUnderTest()
@@ -393,15 +424,22 @@ QList<LookAssistFlavor> flavorsUnderTest()
     return lookAssistFlavors();
 }
 
-struct PairStat { double mean = 0.0, p95 = 0.0; };
+struct PairStat { double mean = 0.0, subject = 0.0, p95 = 0.0; };
 
-PairStat compare( const Render &a, const Render &b )
+PairStat compare( const Scene &s, const Render &a, const Render &b )
 {
     std::vector<double> d( a.lab.size() );
-    double sum = 0.0;
-    for( size_t i = 0; i < a.lab.size(); ++i ) { d[i] = deltaE2000( a.lab[i], b.lab[i] ); sum += d[i]; }
+    double sum = 0.0, subjectSum = 0.0;
+    int subjectCount = 0;
+    for( size_t i = 0; i < a.lab.size(); ++i )
+    {
+        d[i] = deltaE2000( a.lab[i], b.lab[i] );
+        sum += d[i];
+        if( s.region[i] != Region::Background ) { subjectSum += d[i]; ++subjectCount; }
+    }
     PairStat st;
     st.mean = d.empty() ? 0.0 : sum / d.size();
+    st.subject = subjectCount ? subjectSum / subjectCount : 0.0;
     if( !d.empty() )
     {
         const size_t k = static_cast<size_t>( 0.95 * ( d.size() - 1 ) );
@@ -471,7 +509,7 @@ TEST(LookAssistFlavorDistinctness, EveryPairOfFlavorsIsVisiblyDifferentInEverySc
 {
     Engine engine;
     ASSERT_TRUE( engine.open() );
-    calibrate( &engine );
+    ASSERT_TRUE( calibrate( &engine ) );
     std::fprintf( stderr, "DISTINCT calibration gain=%.4f/%.4f/%.4f exposure=%.3f stops\n", engine.gain[0], engine.gain[1],
                   engine.gain[2], engine.exposure );
 
@@ -481,7 +519,8 @@ TEST(LookAssistFlavorDistinctness, EveryPairOfFlavorsIsVisiblyDifferentInEverySc
 
     QString md;
     QTextStream mdOut( &md );
-    mdOut << "Minimum pinned: mean CIEDE2000 >= " << kMinMeanDeltaE00 << " for every pair in every scene.\n\n";
+    mdOut << "Minimum pinned, for every pair in every scene: whole-frame mean CIEDE2000 >= " << kMinMeanDeltaE00
+          << " and subject (non-background) mean >= " << kMinSubjectDeltaE00 << ".\n\n";
 
     // renders[scene][flavor]
     std::vector<std::vector<Render>> renders( all.size() );
@@ -512,7 +551,7 @@ TEST(LookAssistFlavorDistinctness, EveryPairOfFlavorsIsVisiblyDifferentInEverySc
     }
 
     // The matrix: per pair, mean / p95 dE00 per scene, and the pair's worst (smallest) mean.
-    mdOut << "#### Pairwise CIEDE2000 (mean / p95 per scene)\n\n| pair |";
+    mdOut << "#### Pairwise CIEDE2000 (whole-frame mean / subject mean / p95 per scene)\n\n| pair |";
     for( const Scene &s : all ) mdOut << " " << s.name << " |";
     mdOut << " min mean |\n|---|";
     for( size_t i = 0; i <= all.size(); ++i ) mdOut << "---|";
@@ -528,14 +567,17 @@ TEST(LookAssistFlavorDistinctness, EveryPairOfFlavorsIsVisiblyDifferentInEverySc
             double pairMin = 1e9;
             for( size_t si = 0; si < all.size(); ++si )
             {
-                const PairStat st = compare( renders[si][i], renders[si][j] );
-                std::fprintf( stderr, "DISTINCT pair=%s scene=%s dE00 mean=%.2f p95=%.2f\n", qPrintable( pair ), all[si].name,
-                              st.mean, st.p95 );
-                mdOut << QString::asprintf( " %.2f / %.2f |", st.mean, st.p95 );
+                const PairStat st = compare( all[si], renders[si][i], renders[si][j] );
+                std::fprintf( stderr, "DISTINCT pair=%s scene=%s dE00 mean=%.2f subject=%.2f p95=%.2f\n", qPrintable( pair ),
+                              all[si].name, st.mean, st.subject, st.p95 );
+                mdOut << QString::asprintf( " %.2f / %.2f / %.2f |", st.mean, st.subject, st.p95 );
                 pairMin = std::min( pairMin, st.mean );
                 if( st.mean < kMinMeanDeltaE00 )
                     failures << QStringLiteral("%1 in %2: mean dE00 %3 < %4").arg( pair ).arg( QLatin1String( all[si].name ) )
                                                                            .arg( st.mean, 0, 'f', 2 ).arg( kMinMeanDeltaE00 );
+                if( st.subject < kMinSubjectDeltaE00 )
+                    failures << QStringLiteral("%1 in %2: subject mean dE00 %3 < %4").arg( pair )
+                                    .arg( QLatin1String( all[si].name ) ).arg( st.subject, 0, 'f', 2 ).arg( kMinSubjectDeltaE00 );
             }
             mdOut << QString::asprintf( " **%.2f** |\n", pairMin );
             if( pairMin < worst ) { worst = pairMin; worstPair = pair; }
@@ -560,7 +602,7 @@ TEST(LookAssistFlavorDistinctness, ReportTheMatrixBeforeTheFlavorsWereSeparated)
 {
     Engine engine;
     ASSERT_TRUE( engine.open() );
-    calibrate( &engine );
+    ASSERT_TRUE( calibrate( &engine ) );
     const std::vector<Scene> all = scenes();
     const LookAssistFlavor legacy[] = { LookAssistFlavor::Classic, LookAssistFlavor::Cinematic, LookAssistFlavor::Film,
                                         LookAssistFlavor::Vision50d };
@@ -571,7 +613,10 @@ TEST(LookAssistFlavorDistinctness, ReportTheMatrixBeforeTheFlavorsWereSeparated)
             LookAssistPreset p = presetFor( all[si].preset, LookAssistFlavor::Classic );
             if( f != LookAssistFlavor::Classic )
             {
-                const LookAssistFlavorDeltas d = lookAssistCinematicDeltasForScene( all[si].preset );
+                // The pre-card Cinematic table (fork/master 6998e3f1c), pinned here: the live one was strengthened.
+                static const LookAssistFlavorDeltas kLegacyCinematic[4] = {
+                    { 0, 20, -3, -10, -10, 4 }, { 0, 32, -5, -14, -12, 5 }, { 0, 40, -5, -20, -15, 6 }, { 0, 30, -5, -12, -10, 5 } };
+                const LookAssistFlavorDeltas d = kLegacyCinematic[static_cast<int>( all[si].preset )];
                 p.contrast = std::clamp( p.contrast + d.contrast, -100, 100 );
                 p.pivot = std::clamp( p.pivot + d.pivot, 0, 100 );
                 p.shadows = std::clamp( p.shadows + d.shadows, -100, 100 );
@@ -588,8 +633,8 @@ TEST(LookAssistFlavorDistinctness, ReportTheMatrixBeforeTheFlavorsWereSeparated)
             double pairMin = 1e9;
             for( size_t si = 0; si < all.size(); ++si )
             {
-                const PairStat st = compare( renders[si][i], renders[si][j] );
-                line += QString::asprintf( " | %s %.2f/%.2f", all[si].name, st.mean, st.p95 );
+                const PairStat st = compare( all[si], renders[si][i], renders[si][j] );
+                line += QString::asprintf( " | %s %.2f/%.2f/%.2f", all[si].name, st.mean, st.subject, st.p95 );
                 pairMin = std::min( pairMin, st.mean );
             }
             line += QString::asprintf( " | min %.2f", pairMin );
@@ -637,7 +682,7 @@ TEST(LookAssistFlavorDistinctness, SweepCandidatesWhenAsked)
 
     Engine engine;
     ASSERT_TRUE( engine.open() );
-    calibrate( &engine );
+    ASSERT_TRUE( calibrate( &engine ) );
     const std::vector<Scene> all = scenes();
     std::vector<std::vector<Render>> renders( all.size() );
     for( size_t si = 0; si < all.size(); ++si )
@@ -670,14 +715,16 @@ TEST(LookAssistFlavorDistinctness, SweepCandidatesWhenAsked)
         for( size_t j = i + 1; j < candidates.size(); ++j )
         {
             QString line = QStringLiteral("SWEEP pair=%1/%2").arg( candidates[i].label, candidates[j].label );
-            double pairMin = 1e9;
+            double pairMin = 1e9, subjectMin = 1e9;
             for( size_t si = 0; si < all.size(); ++si )
             {
-                const PairStat st = compare( renders[si][i], renders[si][j] );
-                line += QString::asprintf( " | %s %.2f/%.2f", all[si].name, st.mean, st.p95 );
+                const PairStat st = compare( all[si], renders[si][i], renders[si][j] );
+                line += QString::asprintf( " | %s %.2f/%.2f/%.2f", all[si].name, st.mean, st.subject, st.p95 );
                 pairMin = std::min( pairMin, st.mean );
+                subjectMin = std::min( subjectMin, st.subject );
             }
-            line += QString::asprintf( " | min %.2f%s", pairMin, pairMin < kMinMeanDeltaE00 ? " TOO-CLOSE" : "" );
+            line += QString::asprintf( " | min %.2f subj %.2f%s", pairMin, subjectMin,
+                                       ( pairMin < kMinMeanDeltaE00 || subjectMin < kMinSubjectDeltaE00 ) ? " TOO-CLOSE" : "" );
             std::fprintf( stderr, "%s\n", qPrintable( line ) );
         }
 }

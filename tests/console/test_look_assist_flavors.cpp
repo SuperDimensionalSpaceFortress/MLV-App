@@ -119,10 +119,12 @@ TEST(LookAssistFlavors, CinematicTableIsPinned)
 {
     struct Row { LookAssistScene scene; int exposure, contrast, pivot, shadows, highlights, vibrance; };
     const Row rows[] = {
-        { LookAssistScene::Night,             0, 20, -3, -10, -10, 4 },
-        { LookAssistScene::ArtificialLights,  0, 32, -5, -14, -12, 5 },
-        { LookAssistScene::Shade,             0, 40, -5, -20, -15, 6 },
-        { LookAssistScene::BrightSun,         0, 30, -5, -12, -10, 5 },
+        // LOOK-ASSIST-FLAVOR-DISTINCT-1 strengthened the table (it was +20..+40 contrast, -10..-20 shadows) so Cinematic
+        // clears the distinctness floor against Classic (tests/pipeline/test_look_assist_flavor_distinctness.cpp).
+        { LookAssistScene::Night,             0, 60, -3, -50, -15, 8 },
+        { LookAssistScene::ArtificialLights,  0, 70, -5, -55, -15, 8 },
+        { LookAssistScene::Shade,             0, 70, -5, -55, -15, 8 },
+        { LookAssistScene::BrightSun,         0, 70, -5, -55, -15, 8 },
     };
     for( const Row &r : rows )
     {
@@ -1078,7 +1080,8 @@ TEST(LookAssistFlavors, TheFilmGradeIsLaidAndPutBackAtEverySite)
     // The selector: item 2 is "Film grade" (not "Film": the Profile preset is a different thing) with its tooltip.
     ASSERT_TRUE( ui.contains( QStringLiteral("<string>Film grade</string>") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );") ) );
-    ASSERT_TRUE( window.contains( QStringLiteral("tr( \"Colour-graded look: cool shadows, warm highlights\" ), Qt::ToolTipRole );") ) );
+    // Its tooltip is its LOOK-ASSIST-FLAVOR-TOOLTIPS-1 blurb (the same text as help.htm).
+    ASSERT_TRUE( window.contains( QStringLiteral("setItemData( 2, tr( \"A matte colour grade:") ) );
 }
 
 // ---- LOOK-ASSIST-KODAK-VISION-50D-1: the Kodak Vision3 50D grade (vision50d) ----

@@ -1341,7 +1341,9 @@ TEST(LookAssistFilmGrade, FilmIsADifferentGradedPictureFromCinematic)
         filmAgain = run( c, true, true );
     }
     ASSERT_TRUE( cine.ok && film.ok && filmAgain.ok );
-    ASSERT_TRUE( film.receipt == cine.receipt );            // the same sliders: the difference is the grade
+    // LOOK-ASSIST-FLAVOR-DISTINCT-1: Film no longer lays Cinematic's tone row, so its sliders differ too (each flavor's
+    // sliders are pinned as Classic + its own row by FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures).
+    ASSERT_TRUE( film.receipt != cine.receipt );
     ASSERT_TRUE( film.sha256 != cine.sha256 );
     ASSERT_TRUE( film.sha256 == filmAgain.sha256 );
 }

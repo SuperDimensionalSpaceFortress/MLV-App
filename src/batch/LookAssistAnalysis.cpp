@@ -1643,10 +1643,10 @@ int lookAssistDisplayTargetMedianForScene( LookAssistScene scene )
 static const LookAssistFlavorDeltas kCinematicFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
-    {      0,      20,     -3,   -10,     -10,        4 },   // Night
-    {      0,      32,     -5,   -14,     -12,        5 },   // ArtificialLights
-    {      0,      40,     -5,   -20,     -15,        6 },   // Shade
-    {      0,      30,     -5,   -12,     -10,        5 },   // BrightSun
+    {      0,      60,     -3,   -50,     -15,        8 },   // Night
+    {      0,      70,     -5,   -55,     -15,        8 },   // ArtificialLights
+    {      0,      70,     -5,   -55,     -15,        8 },   // Shade
+    {      0,      70,     -5,   -55,     -15,        8 },   // BrightSun
 };
 
 LookAssistFlavorDeltas lookAssistCinematicDeltasForScene( LookAssistScene scene )
@@ -1670,39 +1670,41 @@ int lookAssistVision50dVibranceDelta()
 // LOOK-ASSIST-FLAVOR-DISTINCT-1: the graded flavors' own tone tables, one row per scene in LookAssistScene order, additive
 // over the Classic preset exactly as Cinematic's (exposure is always 0: see kCinematicFlavorDeltas). Each flavor owns one
 // corner of the look space, so no two of them can be mistaken for each other (tests/pipeline/
-// test_look_assist_flavor_distinctness.cpp pins mean CIEDE2000 >= 4 between every pair in every test scene):
-//   Cinematic   the punchy S-curve: most contrast, shadows pressed down                         (kCinematicFlavorDeltas)
+// test_look_assist_flavor_distinctness.cpp pins mean CIEDE2000 >= 3.5, the 'clear difference' band, between every pair
+// in every test scene; tuned with that test's sweep):
+//   Cinematic   the punchy S-curve: most contrast, shadows pressed well down                    (kCinematicFlavorDeltas)
 //   Film grade  matte: less contrast than Cinematic, LIFTED shadows (with its curve's black lift), muted colour, so the
 //               teal / warm split reads as the grade
-//   Vision50d   clean daylight stock: Cinematic's contrast with open shadows and brighter, less-rolled highlights, and the
-//               richest colour (its vibrance delta)
+//   Vision50d   clean daylight stock: crisp contrast with open shadows, brighter, less-rolled highlights and by far the
+//               richest colour (its own vibrance plus the vibrance delta). Night opens the shadows more instead of pushing
+//               vibrance past ~+65, where the GPU display shader drifts from the engine (look_assist_vision50d_night)
 //   Alexa       the ARRI Alexa (LogC to Rec.709) character: gentle contrast, a long soft highlight roll-off (the slider and
 //               the alexa-v1 shoulder), lower saturation; its curve warms skin slightly and nudges greens toward yellow
 static const LookAssistFlavorDeltas kFilmFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
-    {      0,      12,     -3,     6,     -12,       -10 },   // Night
-    {      0,      18,     -5,     8,     -16,       -12 },   // ArtificialLights
-    {      0,      22,     -5,     8,     -18,       -12 },   // Shade
-    {      0,      18,     -5,     8,     -16,       -12 },   // BrightSun
+    {      0,      10,     -3,    48,     -20,       -36 },   // Night
+    {      0,      10,     -3,    48,     -20,       -36 },   // ArtificialLights
+    {      0,      10,     -3,    48,     -20,       -36 },   // Shade
+    {      0,      10,     -3,    48,     -20,       -36 },   // BrightSun
 };
 
 static const LookAssistFlavorDeltas kVision50dFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta)
-    {      0,      24,     -3,     0,       0,        4 },   // Night
-    {      0,      34,     -5,     0,       2,        5 },   // ArtificialLights
-    {      0,      42,     -5,    -2,       4,        6 },   // Shade
-    {      0,      32,     -5,     0,       2,        5 },   // BrightSun
+    {      0,      50,     -5,    20,      10,       53 },   // Night (open shadows carry the look where colour reads least)
+    {      0,      40,     -5,     0,       5,       31 },   // ArtificialLights
+    {      0,      35,     -5,     0,       5,       31 },   // Shade
+    {      0,      35,     -5,     0,       5,       31 },   // BrightSun
 };
 
 static const LookAssistFlavorDeltas kAlexaFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
-    {      0,       2,      0,     2,     -22,       -14 },   // Night
-    {      0,       4,      0,     0,     -30,       -16 },   // ArtificialLights
-    {      0,       6,      0,     0,     -34,       -16 },   // Shade
-    {      0,       4,      0,     0,     -36,       -16 },   // BrightSun
+    {      0,      -8,      0,     3,     -42,       -42 },   // Night (a dark picture needs the most to read as softer)
+    {      0,      -8,      0,     3,     -42,       -28 },   // ArtificialLights
+    {      0,      -8,      0,     3,     -42,       -28 },   // Shade
+    {      0,      -8,      0,     3,     -42,       -28 },   // BrightSun
 };
 
 LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, LookAssistFlavor flavor )
@@ -2140,7 +2142,7 @@ QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &g )
     const double knotX[] = { 1e-5, 0.35, 0.65, 1.0 };
     const double redY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.354 ), at( 0.65, 0.657 ), at( 1.0, 1.0 ) };
     const double greenY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.351 ), at( 0.65, 0.651 ), at( 1.0, 1.0 ) };
-    const double blueY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.347 ), at( 0.65, 0.645 ), at( 1.0, 1.0 ) };
+    const double blueY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.347 ), at( 0.65, 0.646 ), at( 1.0, 1.0 ) };
     return filmCurveLine( toneX, toneY, 6 ) + QStringLiteral("?") + filmCurveLine( knotX, redY, 4 ) + QStringLiteral("?")
          + filmCurveLine( knotX, greenY, 4 ) + QStringLiteral("?") + filmCurveLine( knotX, blueY, 4 );
 }

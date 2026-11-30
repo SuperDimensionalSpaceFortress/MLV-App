@@ -353,7 +353,9 @@ param(
     # on gui_smoke.visual_state (look_assist_flavor); the job records that report as lookFlavorReported and
     # lookFlavorHonored = (reported equals requested). An app that reports nothing is 'none' -> not honoured.
     # Only emitted for a LOOK leg (-ForceLookAssist); the default 'classic' adds nothing.
-    [ValidateSet('classic', 'cinematic', 'film', 'vision50d')]
+    # LOOK-ASSIST-FLAVOR-DISTINCT-1: 'alexa' (ARRI Alexa) added. A LOOK leg that names no flavor gets the owner's audition
+    # flavor ($auditionLookFlavor below); every other run keeps 'classic'.
+    [ValidateSet('classic', 'cinematic', 'film', 'vision50d', 'alexa')]
     [string]$LookFlavor = 'classic',
 
     # PLAYBACK-BACHELOR-PRESENT-JITTER-1: a capture-free PACE leg -- -ForceLookAssist (and -LookFlavor) without
@@ -542,6 +544,11 @@ $venueAgentRoot = $DefaultAgentRoot
 $venueScratchRoot = $DefaultScratchRoot
 $venueExpectedHost = 'BACHELOR'
 $agentRootWasBound = $PSBoundParameters.ContainsKey('AgentRoot')
+# Owner audition (2026-11-29, Layi: "Let future benchmarks use the alexa look so i can audition it over the coming days"):
+# a LOOK leg (-ForceLookAssist) that names no -LookFlavor runs the ARRI Alexa flavor. NOT a shipping default; the app's own
+# default (shipping-defaults.json m_lookAssistFlavor) is unchanged. To switch back, set this to 'classic'.
+$auditionLookFlavor = 'alexa'
+if ($ForceLookAssist -and -not $PSBoundParameters.ContainsKey('LookFlavor')) { $LookFlavor = $auditionLookFlavor }
 function Resolve-DualVenueRoots {
     if ($Venue -eq 'bachelor') { return }
     $entry = Get-DualVenueEntry -VenueName $Venue

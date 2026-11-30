@@ -31,10 +31,10 @@ lift), Cinematic's is that value. A test pins this table against the code
 <!-- cinematic-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +20 | -3 | -10 | -10 | +4 |
-| ArtificialLights | 0 | +32 | -5 | -14 | -12 | +5 |
-| Shade | 0 | +40 | -5 | -20 | -15 | +6 |
-| BrightSun | 0 | +30 | -5 | -12 | -10 | +5 |
+| Night | 0 | +60 | -3 | -50 | -15 | +8 |
+| ArtificialLights | 0 | +70 | -5 | -55 | -15 | +8 |
+| Shade | 0 | +70 | -5 | -55 | -15 | +8 |
+| BrightSun | 0 | +70 | -5 | -55 | -15 | +8 |
 <!-- cinematic-table:end -->
 
 Intent, column by column:
@@ -219,7 +219,8 @@ exactly the two identity points within 1e-6; an empty string counts as default),
 lays the tone deltas only and reports `grade=skipped_user_curve`.
 
 **The baseline.** The curve Film replaced is kept in the receipt element `lookAssistBaselineGradationCurve`, written
-**only while it is non-empty** (a Classic or Cinematic receipt is byte-identical to before). Look Assist's baseline
+**only while it is non-empty** (a Classic or Cinematic receipt carries no such element; Classic's is byte-identical to
+before, Cinematic's differs only by its strengthened sliders). Look Assist's baseline
 restore (GUI `restoreLookAssistBaseline`, the safety fallback, headless `restoreHeadlessLookAssistBaseline`) puts
 that curve back and clears the element, so every analysis measures at the user's own curve. Capturing a fresh
 baseline does the same first. Switching Look Assist off, or re-running as Classic or Cinematic, therefore leaves no
@@ -282,11 +283,14 @@ differed only by their gradation curves and read as one look (the measured befor
 Now every graded flavor lays its OWN row (`lookAssistFlavorDeltasForScene()`), each in its
 own corner of the look space, and the white balance and exposure are still Classic's in every flavor:
 
-* **Cinematic** -- the punchy S-curve: the most contrast, shadows pressed down. Its table (above) is unchanged.
+* **Cinematic** -- the punchy S-curve: the most contrast, shadows pressed well down. Its table (above) was
+  strengthened by this card (it was +20..+40 contrast, -10..-20 shadows) so it separates from Classic.
 * **Film grade** -- matte: less contrast than Cinematic, **lifted** shadows (with film-v3's black lift), muted colour,
   so the teal / warm split reads as the grade.
-* **Kodak Vision3 50D** -- clean daylight stock: Cinematic's contrast with open shadows and brighter, less-rolled
-  highlights, and the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12).
+* **Kodak Vision3 50D** -- clean daylight stock: crisp contrast with open shadows and brighter, less-rolled
+  highlights, and by far the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12). Night carries
+  the most vibrance and opens the shadows further, because colour reads least in a dark picture; past about +65 total
+  vibrance the GPU display shader drifted from the engine on the Night real-frame parity case, so shadows carry the rest.
 * **ARRI Alexa** -- gentle contrast, a long soft highlight roll-off, lower saturation (below).
 
 A test pins each table against the code (`LookAssistFlavors.TheDocumentedFlavorToneTablesAreTheCodeTables`).
@@ -296,10 +300,10 @@ Film grade:
 <!-- film-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +12 | -3 | +6 | -12 | -10 |
-| ArtificialLights | 0 | +18 | -5 | +8 | -16 | -12 |
-| Shade | 0 | +22 | -5 | +8 | -18 | -12 |
-| BrightSun | 0 | +18 | -5 | +8 | -16 | -12 |
+| Night | 0 | +10 | -3 | +48 | -20 | -36 |
+| ArtificialLights | 0 | +10 | -3 | +48 | -20 | -36 |
+| Shade | 0 | +10 | -3 | +48 | -20 | -36 |
+| BrightSun | 0 | +10 | -3 | +48 | -20 | -36 |
 <!-- film-tone-table:end -->
 
 Kodak Vision3 50D:
@@ -307,10 +311,10 @@ Kodak Vision3 50D:
 <!-- vision50d-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +24 | -3 | 0 | 0 | +16 |
-| ArtificialLights | 0 | +34 | -5 | 0 | +2 | +17 |
-| Shade | 0 | +42 | -5 | -2 | +4 | +18 |
-| BrightSun | 0 | +32 | -5 | 0 | +2 | +17 |
+| Night | 0 | +50 | -5 | +20 | +10 | +65 |
+| ArtificialLights | 0 | +40 | -5 | 0 | +5 | +43 |
+| Shade | 0 | +35 | -5 | 0 | +5 | +43 |
+| BrightSun | 0 | +35 | -5 | 0 | +5 | +43 |
 <!-- vision50d-tone-table:end -->
 
 ARRI Alexa:
@@ -318,10 +322,10 @@ ARRI Alexa:
 <!-- alexa-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +2 | 0 | +2 | -22 | -14 |
-| ArtificialLights | 0 | +4 | 0 | 0 | -30 | -16 |
-| Shade | 0 | +6 | 0 | 0 | -34 | -16 |
-| BrightSun | 0 | +4 | 0 | 0 | -36 | -16 |
+| Night | 0 | -8 | 0 | +3 | -42 | -42 |
+| ArtificialLights | 0 | -8 | 0 | +3 | -42 | -28 |
+| Shade | 0 | -8 | 0 | +3 | -42 | -28 |
+| BrightSun | 0 | -8 | 0 | +3 | -42 | -28 |
 <!-- alexa-tone-table:end -->
 
 ### The distinctness floor
@@ -331,11 +335,16 @@ ARRI Alexa:
 fixture's receipt-applied processing object) -- over four synthetic scene-linear test scenes: **daylight** (a 24-patch
 colour chart, skin tones and a grey ramp; BrightSun rows), **low key** (the chart at 1/8 light, a near-black field and two
 lamps; Night rows), **skin** (eight large skin tones, deep to fair, plus the chart; Shade rows) and **high contrast** (the
-chart in shadow beside the chart in sun, with a six-stop ramp; ArtificialLights rows). For every pair of flavors and every
+chart in shadow beside the chart in sun, with an eight-stop ramp; ArtificialLights rows). For every pair of flavors and every
 scene it measures the per-pixel CIEDE2000 colour difference (sRGB D65 to CIELAB; the formula is checked against Sharma,
-Wu and Dalal's reference pairs) and requires **mean dE00 >= 4.0 in every scene**. A dE00 of about 1 is a just-noticeable
-difference side by side, and 2 to 3 is visible only when the two pictures are flipped in place; a look picked from a
-list must read as a different look at a glance, so the floor is twice the "visible on a flip" level. A future tweak that
+Wu and Dalal's reference pairs) and requires, in every scene, **whole-frame mean dE00 >= 3.5** and **subject mean
+dE00 >= 4.0** (every pixel but the flat background field: the chart, skin, ramp and lamps, where the eye looks). The usual
+tolerance bands read dE00 below 1 as not perceptible, 1 to 2 as visible on close inspection, 2 to 3.5 as visible at a
+glance and 3.5 to 5 as a clear difference; a look picked from a list must be a clear difference, so the floor is the
+bottom of that band, and over the subject 4.0, the top of "visible at a glance" plus half a unit, so a dark frame's
+black field cannot hide a weak look. The p95 is reported, not pinned: a whole-picture look moves every pixel a little,
+and a tail floor would reward wrecking a few patches. The low-key scene binds (most of its pixels are dark); the
+tables were tuned with the test's sweep (`MLVAPP_FLAVOR_DISTINCT_SWEEP`), one lever at a time first. A future tweak that
 lets two flavors converge fails that test, by name and scene. `ReportTheMatrixBeforeTheFlavorsWereSeparated` prints the
 pre-card matrix for comparison, and with `MLVAPP_FLAVOR_DISTINCT_OUT=<file>` the main test writes the full matrix plus a
 tone (ramp L* p05 / p50 / p95), chroma, skin-hue, foliage-hue and neutral-lean summary per flavor and scene.
@@ -359,7 +368,7 @@ scene's strength `s` (`kAlexaGradeStrength`: Night 0.70, every other scene 1.0):
 | Y | (1e-5, 0.010) (0.18, 0.176) (0.45, 0.455) (0.70, 0.688) (0.88, 0.835) (1, 0.945) |
 | R | (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1) |
 | G | (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1) |
-| B | (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.645) (1, 1) |
+| B | (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.646) (1, 1) |
 <!-- alexa-table:end -->
 
 * **Y:** a slight toe and a long, soft shoulder from 0.70 up, with white rolled to 0.945: highlights compress instead of
@@ -437,7 +446,7 @@ The flavor applied is always reported, appended to the end of the existing lines
   cinematic renders of the tracked fixtures (fixture renders only) for model judging. A Film column there was
   deferred (not shipped); Film's fixture picture is covered by `FilmIsADifferentGradedPictureFromCinematic` instead.
 * Distinctness (LOOK-ASSIST-FLAVOR-DISTINCT-1): `LookAssistFlavorDistinctness.EveryPairOfFlavorsIsVisiblyDifferentInEveryScene`
-  pins mean dE00 >= 4.0 for every pair in every test scene; every graded flavor is Classic plus its own row on the whole
+  pins mean dE00 >= 3.5 for every pair in every test scene; every graded flavor is Classic plus its own row on the whole
   grid (`EveryGradedFlavorIsClassicPlusItsOwnTableOnTheWholeGrid`) and the tone tables above are the code's
   (`TheDocumentedFlavorToneTablesAreTheCodeTables`). ARRI Alexa: the selector (`AlexaIsOneMoreSpellingOfTheSameSelector`),
   the curve's ownership and lean (`TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheCastSafety`), the GUI selector

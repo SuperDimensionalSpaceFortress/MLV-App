@@ -2391,8 +2391,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->comboBoxLookAssistFlavor->setItemData( 1, lookAssistFlavorName( LookAssistFlavor::Cinematic ) );
     // "Film grade", not "Film": the Profile preset "Film" is a different thing.
     ui->comboBoxLookAssistFlavor->setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "A punchy S-curve: deeper shadows, denser mid-tones and controlled highlights, with slightly richer colour. It suits narrative and dramatic footage. Compared with Classic it has clearly more contrast and darker blacks." ), Qt::ToolTipRole );
-    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "A matte colour grade: lifted, milky blacks, muted colour, cool teal shadows and warm highlights. It suits moody, nostalgic and music-video footage. Compared with Classic it is softer in contrast, less saturated and visibly split-toned." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "A punchy S-curve: deep shadows, denser mid-tones and controlled highlights, with slightly richer colour. It suits narrative and dramatic footage. Compared with Classic it has much more contrast and far darker shadows." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "A matte colour grade: lifted, milky blacks, the most muted colour of all the flavors, cool teal shadows and warm highlights. It suits moody, nostalgic and music-video footage. Compared with Classic it is flatter in the blacks, much less saturated and visibly split-toned." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 3, lookAssistFlavorName( LookAssistFlavor::Vision50d ) );
     ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast with open shadows, clean bright highlights and the richest colour of all the flavors. It suits sunny daylight exteriors, landscapes and travel footage. Compared with Classic it is punchier and noticeably more saturated." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );

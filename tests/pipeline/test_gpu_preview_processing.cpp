@@ -3583,7 +3583,9 @@ TEST(GpuPreviewProcessing, EngineAnchoredLookAssistFlavorsMatchEngineWithReceipt
 {
     /* Classic: the venue clip's Night preset (contrast 14 pivot 46 shadows 32
      * highlights -26 vibrance 3). Cinematic: the same preset through the
-     * production flavor table, which must land on the venue's 34/43/22/-36/7. */
+     * production flavor table. The venue captured 34/43/22/-36/7 on the table
+     * before LOOK-ASSIST-FLAVOR-DISTINCT-1 strengthened it (+20 -> +60 contrast,
+     * -10 -> -50 shadows on Night); the strengthened row lands on 74/43/-18/-41/11. */
     LookAssistPreset classic;
     classic.contrast = 14;
     classic.pivot = 46;
@@ -3592,11 +3594,11 @@ TEST(GpuPreviewProcessing, EngineAnchoredLookAssistFlavorsMatchEngineWithReceipt
     classic.vibrance = 3;
     LookAssistPreset cinematic = classic;
     lookAssistApplyFlavorDeltas(&cinematic, LookAssistScene::Night, LookAssistFlavor::Cinematic);
-    ASSERT_EQ(34, cinematic.contrast);
+    ASSERT_EQ(74, cinematic.contrast);
     ASSERT_EQ(43, cinematic.pivot);
-    ASSERT_EQ(22, cinematic.shadows);
-    ASSERT_EQ(-36, cinematic.highlights);
-    ASSERT_EQ(7, cinematic.vibrance);
+    ASSERT_EQ(-18, cinematic.shadows);
+    ASSERT_EQ(-41, cinematic.highlights);
+    ASSERT_EQ(11, cinematic.vibrance);
 
     run_look_assist_flavor_real_frame_case("look_assist_cinematic_night_real_frame", cinematic);
     run_look_assist_flavor_real_frame_case("look_assist_classic_night_real_frame", classic);   /* control */
