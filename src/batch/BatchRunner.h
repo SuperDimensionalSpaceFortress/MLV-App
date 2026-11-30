@@ -22,6 +22,10 @@ public:
      * Returns process exit code (see CLAUDE.md exit code table). */
     static int run(const QString &inputPath, const QString &outputPath);
 
+    /* sol r5 A1: the rendered partial file for finalPath, <name>.mlvapp-partial-<pid>-<n>.<ext>, new on every
+     * call, so no partial name is ever another clip's output. Empty when finalPath is. */
+    static QString renderedPartialPathFor( const QString &finalPath );
+
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)
     { return CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn, effectiveCutIn); }
@@ -57,9 +61,6 @@ private:
      *
      * Returns a process exit code from the CLAUDE.md table: 0 success, 2 usage/plan
      * refusal, 3 input unreadable, 4 export failure. */
-    /* sol r5 A1: the rendered partial file for finalPath, <name>.mlvapp-partial-<pid>-<n>.<ext>, new on every
-     * call, so no partial name is ever another clip's output. Empty when finalPath is. */
-    static QString renderedPartialPathFor( const QString &finalPath );
 
     static int exportRenderedVideoFile(
         const QString &mlvPath,
