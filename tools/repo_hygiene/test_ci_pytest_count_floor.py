@@ -528,6 +528,40 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                 problems = self.run_pytest(conftest=conftest, others={"test_other_step.py": other})
                 self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
+    def test_items_swapped_after_the_record_do_not_count_as_ran(self) -> None:
+        # Adversary r3 pass 7 A1 (literal shape): a hookwrapper around pytest_collection_finish
+        # replaces every item, after the recorder's snapshot, with a copy of the first test under the
+        # original name (so the original node id); the copies' calls must not mark the originals.
+        conftest = textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.hookimpl(hookwrapper=True)
+            def pytest_collection_finish(session):
+                yield
+                original = list(session.items)
+                first = original[0]
+                session.items[:] = [pytest.Function.from_parent(first.parent, name=item.name, callobj=first.obj)
+                                    for item in original]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("pytest ran" in p for p in problems), problems)
+
+    def test_a_dotted_file_name_spelling_a_steps_module_is_foreign(self) -> None:
+        # Adversary r3 pass 7 A2 (literal shape): under importlib import mode, a root file named
+        # `tests.test_a.py` encodes to the step's module `tests.test_a`, as tests/test_a.py would.
+        conftest = textwrap.dedent(
+            """
+            def pytest_configure(config):
+                config.option.importmode = "importlib"
+                config.args[:] = ["tests.test_a.py"]
+            """
+        )
+        other = "".join(f"def test_{i}(): pass\n" for i in range(6))
+        problems = self.run_pytest(conftest=conftest, others={"tests.test_a.py": other})
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
     def test_a_nested_pytest_in_another_directory_still_loads_the_plugin(self) -> None:
         # tests/coordination/test_doctrine_outbox.py runs pytest from a temp cwd, inheriting the
         # step's PYTEST_ADDOPTS; the step's PYTHONPATH keeps the plugin importable there.
