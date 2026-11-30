@@ -242,7 +242,7 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
 void unload_lut( lut_t *lut )
 {
     if( !lut ) return;
-    if( lut->dimension == 0 ) return;
+    /* r3 (sol H1): no early return at dimension 0: "LUT_3D_SIZE 0" leaves a malloc(0) block that must go too */
     if( lut->cube ) free( lut->cube );
     lut->cube = NULL; /* r2: never a freed pointer left behind for a later free or a "!cube" check */
     lut->dimension = 0;

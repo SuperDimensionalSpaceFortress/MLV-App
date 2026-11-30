@@ -19,6 +19,13 @@
  *   error / warning {message}                            a typed problem
  *   render       {stage, clip, ...}                       rendered-video start / verified / cancelled
  *   log          {text}                                   any other line
+ *   framing-ambiguous {text}                              r3 (sol r1 B1): text that is one record holding a known
+ *                                                         string with a line break AND, byte for byte, several genuine
+ *                                                         records; text carries it whole (translateText)
+ *
+ * r3 (adversary r2b A1): a clip-bearing event whose clip had to be cut from free text without the runner's current
+ * clip (FAIL error=, RENDER_START codec=, RENDER_AUDIO_DROPPED reason=, where that key occurs more than once) also
+ * carries "clipAmbiguous": true.
  *
  * Numeric fields are numbers; everything else is a string. A number the runner follows with a parenthetical
  * ("cutIn=5 (was 1)") is the number, with the parenthetical's text beside it as <key>Note. Widget-free and
@@ -47,7 +54,10 @@ public:
     /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3), r2 (adversary a423ff7f A1): the events for every
      * non-blank line of `text`, without seq and ms. A line break inside any known runner string (the current clip
      * name, setCurrentClip, and the three START paths, setStartPaths) does not split a line, wherever the line
-     * carries the string, so none of them can ever start an event of its own. */
+     * carries the string, so none of them can ever start an event of its own.
+     * r3 (sol r1 B1): such a string can also match genuine runner text across the newline between two records. Where
+     * the text could be either (every other reading's pieces start with "[BATCH] " and fit the runner's record
+     * grammar), the line is one framing-ambiguous event carrying the text whole: no record is swallowed or forged. */
     static QList<QJsonObject> translateText( const QString &text );
 
     /* Translate every line of `text` (translateText) and write each event to the set-aside stdout as one
@@ -57,7 +67,10 @@ public:
     /* sol A8: the clip the runner is exporting now. A "<TAG> <clip> k=v" line whose text starts with this
      * name takes it whole as the clip, so a name holding " event=done" or " frames=1/2" is never read as
      * keys. Keys parsed from a line also never replace the event's own fields (event, clip, state, stage,
-     * kind). Empty (the default) falls back to "the text before the first key". */
+     * kind). Empty (the default): r3 (adversary r2b A1) a record with a fixed tail (FILE, DONE, FRAME,
+     * RENDER_PROGRESS, RENDER_CANCELLED, RENDER_VERIFIED, RESUME) takes everything before that tail as the clip,
+     * whole; a record whose clip is followed by free text cuts at its first field and marks a guess clipAmbiguous;
+     * any other line falls back to "the text before the first key". */
     static void setCurrentClip( const QString &clipName );
 
     /* sol r4b A9: the input, output and ffmpeg paths of the START line the runner prints next. A START line

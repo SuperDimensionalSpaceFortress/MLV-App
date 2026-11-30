@@ -1,6 +1,7 @@
 #include "BatchProgressJson.h"
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QStringList>
@@ -102,6 +103,56 @@ static bool endsWithKnownString( const QString &line )
     return false;
 }
 
+/* r2 (adversary a423ff7f A1): the line's own CR/LF ending goes, never the last character of a known path */
+static QString withoutLineEnding( const QString &lineIn )
+{
+    QString line = lineIn;
+    while( ( line.endsWith( QLatin1Char('\n') ) || line.endsWith( QLatin1Char('\r') ) ) && !endsWithKnownString( line ) )
+        line.chop( 1 );
+    return line;
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r3 (sol r1 B1, adversary r2b A1): the runner's record grammar, the text after
+ * "[BATCH] <TAG> " as BatchRunner.cpp and CdngSequenceExport.cpp print it. A tag with a fixed tail after the clip
+ * (FILE, DONE, FRAME, RENDER_PROGRESS, RENDER_CANCELLED, RENDER_VERIFIED, RESUME) names its clip as group 1, so the
+ * clip is everything before that tail, whole, even with no current clip set. The framing check (translateText) uses
+ * the same grammar to ask whether a piece of text could be a genuine record. A tag not listed is free text. */
+static const QRegularExpression *recordGrammar( const QString &tag )
+{
+    static const QRegularExpression::PatternOptions dot = QRegularExpression::DotMatchesEverythingOption;
+    static const QHash<QString, QRegularExpression> grammar = {
+        { QStringLiteral("FILE"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+)$"), dot ) },
+        { QStringLiteral("DONE"), QRegularExpression( QStringLiteral("^(.+) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"), dot ) },
+        { QStringLiteral("FRAME"), QRegularExpression( QStringLiteral("^(.+) (\\S+/\\S+)$"), dot ) },
+        { QStringLiteral("RENDER_PROGRESS"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) elapsed=(\\S+)$"), dot ) },
+        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) partial_removed=(\\S+)$"), dot ) },
+        { QStringLiteral("RENDER_VERIFIED"), QRegularExpression( QStringLiteral(
+              "^(.+) decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ "
+              "container_probe=\\S+ probe_source=\\S+ codec=\\S+ container=\\S+ sar=\\S+ dar=\\S+$"), dot ) },
+        { QStringLiteral("RESUME"), QRegularExpression( QStringLiteral(
+              "^(.+) (already_complete|advancing|no_advance|suffix_not_found|no_existing_frames|no_output_folder)((?: .*)?)$"), dot ) },
+        { QStringLiteral("FAIL"), QRegularExpression( QStringLiteral("^(.+?) error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"), dot ) },
+        { QStringLiteral("COMPLETE"), QRegularExpression( QStringLiteral("^files=\\S+ succeeded=\\S+ failed=\\S+ total_elapsed=\\S+$"), dot ) },
+        { QStringLiteral("START"), QRegularExpression( QStringLiteral("^input=.* output=.*$"), dot ) },
+        { QStringLiteral("RENDER_START"), QRegularExpression( QStringLiteral("^.+ codec=.* out=.*$"), dot ) },
+        { QStringLiteral("RENDER_AUDIO_DROPPED"), QRegularExpression( QStringLiteral("^.+ reason=.*$"), dot ) } };
+    const auto it = grammar.constFind( tag );
+    return it == grammar.constEnd() ? nullptr : &it.value();
+}
+
+/* r3 (sol r1 B1): could this text be ONE genuine runner record? A line without the runner prefix is a log line (any
+ * text); a runner line must fit its tag's grammar. */
+static bool plausibleRecord( const QString &text )
+{
+    static const QString prefix = QStringLiteral("[BATCH] ");
+    const QString line = withoutLineEnding( text );
+    if( !line.startsWith( prefix ) ) return true;
+    const QString body = line.mid( prefix.size() );
+    const int sp = body.indexOf( QLatin1Char(' ') );
+    const QRegularExpression *g = recordGrammar( sp < 0 ? body : body.left( sp ) );
+    return !g || g->match( sp < 0 ? QString() : body.mid( sp + 1 ) ).hasMatch();
+}
+
 void BatchProgressJson::resetForTests()
 {
     s_seq = 0;
@@ -190,7 +241,7 @@ static void addKeyValues( QJsonObject *o, const QString &rest, const QString &ta
         /* sol A8: a parsed key never replaces the event's own identity fields. */
         static const QStringList reserved = { QStringLiteral("event"), QStringLiteral("clip"), QStringLiteral("state"),
                                               QStringLiteral("stage"), QStringLiteral("kind"), QStringLiteral("seq"),
-                                              QStringLiteral("ms") };
+                                              QStringLiteral("ms"), QStringLiteral("clipAmbiguous") };
         if( reserved.contains( key ) ) continue;
         const int valueStart = m.capturedEnd( 0 );
         if( tail )
@@ -241,12 +292,27 @@ static void addKeyValues( QJsonObject *o, const QString &rest, const QString &ta
     }
 }
 
+/* r3 (adversary r2b A1): the clip of a "<TAG> <clip> k=v ..." line. The runner's own clip first (sol A8); else, for a
+ * tag whose record has a fixed tail, everything before that tail, whole; else the text before the first key. */
+static QString clipOf( const QString &tag, const QString &rest, bool restStartsWithClip, QString *afterOut )
+{
+    static const QStringList fixedTail = { QStringLiteral("FILE"), QStringLiteral("DONE"), QStringLiteral("RENDER_PROGRESS"),
+                                           QStringLiteral("RENDER_CANCELLED"), QStringLiteral("RENDER_VERIFIED") };
+    if( !restStartsWithClip && fixedTail.contains( tag ) )
+    {
+        const QRegularExpressionMatch m = recordGrammar( tag )->match( rest );
+        if( m.hasMatch() )
+        {
+            if( afterOut ) *afterOut = leftTrimmed( rest.mid( m.capturedEnd( 1 ) ) );
+            return m.captured( 1 );
+        }
+    }
+    return beforeFirstKey( rest, afterOut );
+}
+
 QJsonObject BatchProgressJson::translate( const QString &lineIn )
 {
-    QString line = lineIn;
-    /* r2 (adversary a423ff7f A1): the line's own CR/LF ending goes, never the last character of a known path */
-    while( ( line.endsWith( QLatin1Char('\n') ) || line.endsWith( QLatin1Char('\r') ) ) && !endsWithKnownString( line ) )
-        line.chop( 1 );
+    const QString line = withoutLineEnding( lineIn );
     QJsonObject o;
 
     static const QString prefix = QStringLiteral("[BATCH] ");
@@ -261,8 +327,10 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     const QString tag = sp < 0 ? body : body.left( sp );
     const QString rest = sp < 0 ? QString() : body.mid( sp + 1 );
     /* For "<TAG> <clip> k=v ..." lines: the clip name (which may contain spaces), then the key=values. */
+    const bool restStartsWithClip = !s_currentClip.isEmpty()
+        && ( rest == s_currentClip || rest.startsWith( s_currentClip + QLatin1Char(' ') ) );
     QString afterClip;
-    QString clip = beforeFirstKey( rest, &afterClip );
+    QString clip = clipOf( tag, rest, restStartsWithClip, &afterClip );
 
     if( tag == QStringLiteral("START") )
     {
@@ -304,6 +372,12 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             count = rest.mid( s_currentClip.size() ).trimmed();
             o.insert( QStringLiteral("clip"), s_currentClip );
         }
+        else if( const QRegularExpressionMatch m = recordGrammar( tag )->match( rest ); m.hasMatch() )
+        {
+            /* r3 (adversary r2b A1, sibling): no current clip: the clip is everything before the count, whole */
+            count = m.captured( 2 );
+            o.insert( QStringLiteral("clip"), m.captured( 1 ) );
+        }
         else
         {
             const QString trimmed = rest.trimmed();
@@ -336,6 +410,14 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             o.insert( QStringLiteral("clip"), clip );
             addKeyValues( &o, afterState );
         }
+        else if( const QRegularExpressionMatch m = recordGrammar( tag )->match( rest ); m.hasMatch() )
+        {
+            /* r3 (adversary r2b A1, sibling :327-345): no current clip: the state is the LAST runner state word, the
+             * clip everything before it, whole (a clip may hold " advancing" or a " key=") */
+            o.insert( QStringLiteral("state"), m.captured( 2 ) );
+            o.insert( QStringLiteral("clip"), m.captured( 1 ) );
+            addKeyValues( &o, leftTrimmed( m.captured( 3 ) ) );
+        }
         else
         {
             const int sp3 = clip.lastIndexOf( QLatin1Char(' ') );
@@ -365,8 +447,12 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         const bool knownClip = !s_currentClip.isEmpty() && rest.startsWith( s_currentClip + QStringLiteral(" error=") );
         const int errorAt = knownClip ? s_currentClip.size() : rest.indexOf( QStringLiteral(" error=") );
         const QString failRest = errorAt < 0 ? afterClip : rest.mid( errorAt + 1 );
-        /* adversary 8f704e5d A2: a known clip is taken whole, never trimmed */
-        o.insert( QStringLiteral("clip"), knownClip ? s_currentClip : ( errorAt < 0 ? clip : rest.left( errorAt ).trimmed() ) );
+        /* adversary 8f704e5d A2: a known clip is taken whole, never trimmed.
+         * r3 (adversary r2b A1, sibling :365-369): nor is a clip without context; the clip and the error are both
+         * free text, so where " error=" occurs again the boundary is a guess and the event says so (clipAmbiguous) */
+        o.insert( QStringLiteral("clip"), knownClip ? s_currentClip : ( errorAt < 0 ? clip : rest.left( errorAt ) ) );
+        if( !knownClip && errorAt >= 0 && rest.indexOf( QStringLiteral(" error="), errorAt + 1 ) >= 0 )
+            o.insert( QStringLiteral("clipAmbiguous"), true );
         /* r2 (adversary a423ff7f A1, sibling :348): the error text may carry a known path with a line break in it */
         static const QRegularExpression re( QStringLiteral("^error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"),
                                             QRegularExpression::DotMatchesEverythingOption );
@@ -412,12 +498,22 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     {
         o.insert( QStringLiteral("event"), QStringLiteral("render") );
         o.insert( QStringLiteral("stage"), tag.mid( 7 ).toLower() );
-        o.insert( QStringLiteral("clip"), clip );
         /* sol r7b A3: RENDER_START ends with out=<path> and RENDER_AUDIO_DROPPED with reason=<text>
          * (BatchRunner::exportRenderedVideoFile); either runs to the end of the line. */
         QString tailKey;
-        if( tag == QStringLiteral("RENDER_START") ) tailKey = QStringLiteral("out");
-        else if( tag == QStringLiteral("RENDER_AUDIO_DROPPED") ) tailKey = QStringLiteral("reason");
+        QString separator;
+        if( tag == QStringLiteral("RENDER_START") ) { tailKey = QStringLiteral("out"); separator = QStringLiteral(" codec="); }
+        else if( tag == QStringLiteral("RENDER_AUDIO_DROPPED") ) { tailKey = QStringLiteral("reason"); separator = QStringLiteral(" reason="); }
+        /* r3 (adversary r2b A1, sibling :411-421): no current clip: the clip runs, whole, to the record's first field
+         * (codec= / reason=), and where that field's key occurs again the boundary is a guess the event names */
+        const int separatorAt = separator.isEmpty() || restStartsWithClip ? -1 : rest.indexOf( separator );
+        if( separatorAt >= 0 )
+        {
+            clip = rest.left( separatorAt );
+            afterClip = rest.mid( separatorAt + 1 );
+            if( rest.indexOf( separator, separatorAt + 1 ) >= 0 ) o.insert( QStringLiteral("clipAmbiguous"), true );
+        }
+        o.insert( QStringLiteral("clip"), clip );
         addKeyValues( &o, afterClip, tailKey );
     }
     else
@@ -442,12 +538,19 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
      * or the text ends: ".../A\n[BATCH] WARNING" is a line ending in "/A" as well as the clip "A\n". There its trailing
      * breaks are the line's own and that occurrence covers the string less them. (Where the runner prints such a
      * string last on its line, its own newline follows the string, so the string stays whole.)
-     * Known limit: an occurrence covers its newlines however it arose, so a known string that holds
-     * "<text>\n[BATCH] ..." and happens to match real runner text across a line boundary joins those two lines into
-     * one event (an event can be lost to the line before it, never forged). */
+     * r3 (sol r1 B1): an occurrence covers its newlines however it arose, and a known string that holds
+     * "<text>\n[BATCH] ..." can also match GENUINE runner text across the newline between two records. Every line
+     * that a covering occurrence joined is therefore weighed against the other readings: for each set of its
+     * occurrences taken as coincidence, the newlines only they cover become record boundaries; such a reading is
+     * possible when every boundary is followed by the runner prefix "[BATCH] " (every runner record starts with it)
+     * and every piece fits the runner's record grammar (recordGrammar). If any other reading is possible, the bytes
+     * cannot tell a known string from separate records, so the line is the typed refusal
+     * {"event":"framing-ambiguous","text":<the line, whole>}: no record is swallowed into another event, none forged. */
     static const QString lineStart = QStringLiteral("[BATCH] ");
     auto isBreak = []( QChar c ) { return c == QLatin1Char('\n') || c == QLatin1Char('\r'); };
     QVector<bool> covered( text.size(), false );
+    struct Span { int start; int end; };
+    QVector<Span> spans; /* the occurrences that cover a newline */
     for( const QString &k : knownRunnerStrings() )
     {
         if( !k.contains( QLatin1Char('\n') ) ) continue; /* only a newline splits a line */
@@ -458,17 +561,64 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
             int end = at + k.size();
             if( trailing > 0 && ( end == text.size() || QStringView( text ).mid( end ).startsWith( lineStart ) ) )
                 end -= trailing;
-            for( int i = at; i < end; ++i ) covered[i] = true;
+            bool newline = false;
+            for( int i = at; i < end; ++i ) { covered[i] = true; newline = newline || text.at( i ) == QLatin1Char('\n'); }
+            if( newline ) spans.append( Span{ at, end } );
         }
     }
+    /* Is there a reading of text[from, to) other than one record? */
+    auto ambiguous = [&]( int from, int to ) {
+        QVector<Span> inLine;
+        for( const Span &sp : spans ) if( sp.start >= from && sp.end <= to ) inLine.append( sp );
+        if( inLine.isEmpty() ) return false;
+        if( inLine.size() > 12 ) return true; /* too many readings to weigh: refuse rather than guess */
+        QVector<int> newlines;
+        for( int p = from; p < to; ++p ) if( text.at( p ) == QLatin1Char('\n') ) newlines.append( p );
+        for( int mask = 1; mask < ( 1 << inLine.size() ); ++mask )
+        {
+            QVector<int> boundaries;
+            for( int p : newlines )
+            {
+                bool inMask = false, outside = false;
+                for( int s = 0; s < inLine.size(); ++s )
+                    if( inLine.at( s ).start <= p && p < inLine.at( s ).end )
+                    {
+                        if( mask & ( 1 << s ) ) inMask = true;
+                        else outside = true;
+                    }
+                if( inMask && !outside ) boundaries.append( p );
+            }
+            if( boundaries.isEmpty() ) continue;
+            bool possible = true;
+            int pieceStart = from;
+            for( int b = 0; b <= boundaries.size() && possible; ++b )
+            {
+                const int pieceEnd = b < boundaries.size() ? boundaries.at( b ) : to;
+                const QString piece = text.mid( pieceStart, pieceEnd - pieceStart );
+                possible = ( b == 0 || piece.startsWith( lineStart ) ) && plausibleRecord( piece );
+                pieceStart = pieceEnd + 1;
+            }
+            if( possible ) return true;
+        }
+        return false;
+    };
     QList<QJsonObject> events;
     int start = 0;
     for( int i = 0; i <= text.size(); ++i )
     {
         if( i < text.size() && ( text.at( i ) != QLatin1Char('\n') || covered.at( i ) ) ) continue;
         const QString line = text.mid( start, i - start );
+        const int from = start;
         start = i + 1;
         if( line.trimmed().isEmpty() ) continue;
+        if( ambiguous( from, i ) )
+        {
+            QJsonObject refused;
+            refused.insert( QStringLiteral("event"), QStringLiteral("framing-ambiguous") );
+            refused.insert( QStringLiteral("text"), line );
+            events.append( refused );
+            continue;
+        }
         events.append( translate( line ) );
     }
     return events;

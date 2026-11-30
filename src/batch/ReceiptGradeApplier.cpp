@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QVector>
 
+#include <cstdlib>
 #include <vector>
 
 /* Curves::setConfiguration / HueVsDiagram::setConfiguration, without the widget: the string holds up to
@@ -129,6 +130,45 @@ static QByteArray localPathBytes( const QString &path )
 #else
     return path.toLatin1();
 #endif
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r3 (sol r1 B2): true when raw_processing.c's compile_ternary hands te_compile a real
+ * string for these bytes (read up to the first NUL, as strlen does). It returns the sentinel (char*)1 when the '?',
+ * ':' and '<'/'>' counts differ, or when its one ternary has no digit from the last comparison operator to the next
+ * '?'; processingSetTransferFunction checks only for NULL, so te_compile would dereference address 1. Two or more
+ * ternaries give NULL, which the native refuses itself; they are refused here too. Sibling: the split value is
+ * printed with %lf into a buffer of 100 + strlen bytes, so a value such as 1e300 (300 digits) would write past it;
+ * a split value of 1e30 or more is refused. */
+static bool nativeTernaryTakes( const QByteArray &bytes )
+{
+    const char *f = bytes.constData();
+    const int n = static_cast<int>( qstrlen( f ) );
+    int questions = 0, colons = 0, comparisons = 0, lastComparison = -1;
+    for( int i = 0; i < n; ++i )
+    {
+        if( f[i] == '?' ) ++questions;
+        else if( f[i] == ':' ) ++colons;
+        else if( f[i] == '<' || f[i] == '>' ) { ++comparisons; lastComparison = i; }
+    }
+    if( questions != colons || comparisons != colons || questions > 1 ) return false;
+    if( questions == 0 ) return true;
+    for( int i = lastComparison; i < n && f[i] != '?'; ++i )
+        if( f[i] >= '0' && f[i] <= '9' )
+        {
+            const double split = atof( f + i ); /* the native reads it the same way; never negative here */
+            return split < 1e30;
+        }
+    return false;
+}
+
+/* r3 (sol r1 B2): the receipt's transfer function reaches the native parser only when the ternary rewrite takes it;
+ * otherwise, and when the native parser refuses it, it is the typed refusal transfer-function-invalid:<text> and the
+ * engine keeps the function it had. */
+static void applyTransferFunction( processingObject_t *processing, const QString &text, ReceiptGradeResult *result )
+{
+    QByteArray tf = localPathBytes( text );
+    if( !nativeTernaryTakes( tf ) || processingSetTransferFunction( processing, tf.data() ) != 0 )
+        result->unsupported << QStringLiteral("transfer-function-invalid:%1").arg( text );
 }
 
 void ReceiptGradeApplier::applyDebayer(ReceiptSettings *receipt, mlvObject_t *mlvObject)
@@ -320,16 +360,14 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         processingSetTonemappingFunction( processing, receipt->tonemap() );
     if( receipt->gamut() != -1 && indexOk( "gamut" ) ) processingSetGamut( processing, receipt->gamut() );
     if( !receipt->transferFunction().isEmpty() )
-    {
-        QByteArray tf = localPathBytes( receipt->transferFunction() );
-        processingSetTransferFunction( processing, tf.data() );
-    }
+        applyTransferFunction( processing, receipt->transferFunction(), &result );
     processingSetGamma( processing, gamma( receipt->gamma() ) );
     {
         /* The gamma handler writes the engine's transfer function back into the line edit, whose handler
-         * sets it again: reproduce the round trip so the resulting string is the same. */
+         * sets it again: reproduce the round trip so the resulting string is the same.
+         * r3 (sol r1 B2, sibling :332): the same guard, so no string ever reaches the native parser unchecked. */
         QByteArray tf = QByteArray( processingGetTransferFunction( processing ) );
-        processingSetTransferFunction( processing, tf.data() );
+        if( nativeTernaryTakes( tf ) ) processingSetTransferFunction( processing, tf.data() );
     }
 
     if( receipt->allowCreativeAdjustments() ) processingAllowCreativeAdjustments( processing );
