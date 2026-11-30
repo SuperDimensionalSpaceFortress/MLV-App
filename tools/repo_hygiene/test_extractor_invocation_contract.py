@@ -73,6 +73,10 @@ def _spawn_lines(source: str) -> list[int]:
     lines = []
     attribute_bases = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
     for node in ast.walk(tree):
+        # a9b9404e-A3 / 8de77872-A2: the builtin importer hands out any module under a name the scan never saw, whatever its argument looks like
+        # (`'sub' + 'process'`, a variable) and however it is reached (`loader = __import__`, `[__import__][0]`); the NAME is the offender.
+        if isinstance(node, ast.Name) and node.id == "__import__":
+            lines.append(node.lineno)
         # 374c6f04-A2: a dynamic importer hands the module out under a name the import scan never saw, so importing the importer is the offender.
         if (isinstance(node, ast.Import) and any(a.name.split(".")[0] == "importlib" for a in node.names)) or (
                 isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "importlib"):
@@ -93,10 +97,6 @@ def _spawn_lines(source: str) -> list[int]:
             lines.append(node.lineno)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in functions:
-                lines.append(node.lineno)
-            elif node.func.id == "__import__":
-                # a9b9404e-A3: a dynamic importer hands out any module under a name the scan never saw, whatever its argument looks like
-                # (`'sub' + 'process'`, a variable); the call itself is the offender.
                 lines.append(node.lineno)
             elif node.func.id in {"getattr", "eval", "exec"} and node.args:
                 first = node.args[0]

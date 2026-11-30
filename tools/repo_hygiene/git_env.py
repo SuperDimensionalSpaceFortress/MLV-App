@@ -87,10 +87,11 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     """The typed refusal when git ITSELF says ownership is the only thing standing between it and ``repo_root``, else ``None``.
 
     Behaviour, not words (adversary a9b9404e-A1: r2 matched git's message line and a config value holding a newline put that line into git's
-    own ``bad boolean config value`` message). Two fixed, inert probes, ``git -C <root> rev-parse --git-dir``, and no output is read:
+    own ``bad boolean config value`` message). Fixed, inert probes, ``git -C <root> rev-parse --git-dir``, and no output is read:
     1. WITHOUT any config: if git can read the checkout, ownership is not the problem, so the failure keeps its return code.
     2. With ``-c safe.directory=<this exact checkout>`` (one command-line pair we write ourselves, never inherited config, never ``*``): if git
        can read it now, the one thing that changed was git's ownership rule, so git itself says this is a foreign-owned checkout.
+    3. The plain probe again, so a checkout that changed state between 1 and 2 is not mistaken for a foreign-owned one.
     The result is only a classification and is never used to admit anything. The probe is the fixed ``rev-parse --git-dir`` and not the caller's
     own command, because the checkout is another account's: re-running arbitrary arguments there (``hash-object`` runs clean filters, ``status``
     runs ``core.fsmonitor``) would execute that account's repository configuration, which is exactly what git's refusal protects against;
@@ -103,6 +104,11 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     path = repo_root.resolve().as_posix()  # git compares the real path of the checkout
     lifted =["-C", str(repo_root), "-c", f"safe.directory={path}", "-c", "core.fsmonitor=false", "rev-parse", "--git-dir"]
     if _start_git(lifted, text=False).returncode != 0:
+        return None
+    # Pass 7 (8de77872-A1): a checkout whose state changed between the probes (a bad config value in this account's own checkout repaired by
+    # another process) reads 128 / 128 / 0 as well. The plain probe runs once more: the claim stands only when the checkout was unreadable
+    # WITHOUT the pair on both sides of the lifted probe.
+    if _start_git(plain, text=False).returncode == 0:
         return None
     return GitOwnershipRefusal(
         f'{OWNERSHIP_TOKEN}: git will not read {path} because it is owned by another account ("dubious ownership"); nothing was admitted. '
