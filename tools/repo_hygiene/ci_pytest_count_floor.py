@@ -165,7 +165,13 @@ def floor_problems(step: str, report_text: str | None, baseline: object) -> list
         return [f"{step}: the junit report is missing: pytest never ran, or something other than pytest ran"]
     try:
         reported, ran = report_counts(report_text)
-        classnames = [case.get("classname") or "" for suite in _suites(report_text) for case in suite.iter("testcase")]
+        # A collection report (a module skipped or broken at import) is written with an empty
+        # classname and the module's dotted path as its name (adversary r1 pass 3 A1).
+        classnames = [
+            case.get("classname") or case.get("name") or ""
+            for suite in _suites(report_text)
+            for case in suite.iter("testcase")
+        ]
     except ValueError as exc:
         return [f"{step}: {exc}"]
     # Bind the report to this step's own tests (adversary r1 pass 2 A1: a shadowed `python` copied

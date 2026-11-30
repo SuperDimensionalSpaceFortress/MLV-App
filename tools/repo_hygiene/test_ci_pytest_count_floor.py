@@ -246,6 +246,29 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         )
         self.assertEqual(self.run_pytest(suite=suite), [])
 
+    def test_a_module_skipped_at_collection_meets_its_floor(self) -> None:
+        # The real shape of adversary r1 pass 3 A1: pytest's own junit writer, a module-level skip.
+        with tempfile.TemporaryDirectory() as tmp:
+            work, temp = Path(tmp, "work"), Path(tmp, "runner temp")
+            work.mkdir()
+            temp.mkdir()
+            Path(work, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            Path(work, "test_suite.py").write_text(self.SUITE, encoding="utf-8")
+            Path(work, "test_skipped_module.py").write_text(
+                "import pytest\npytest.skip('absent tool', allow_module_level=True)\n", encoding="utf-8"
+            )
+            run_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+            run_env["PYTEST_ADDOPTS"] = f"--junitxml='{temp}/r.xml'"
+            subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q"],
+                           cwd=work, env=run_env, capture_output=True, text=True, timeout=300)
+            text = (temp / "r.xml").read_text(encoding="utf-8")
+        self.assertIn('classname=""', text)
+        base = baseline(6, 4)
+        base["steps"]["s"]["modules"] = ["test_suite", "test_skipped_module"]
+        self.assertEqual(floor_module().floor_problems("s", text, base), [])
+        base["steps"]["s"]["modules"] = ["test_suite"]
+        self.assertTrue(floor_module().floor_problems("s", text, base))
+
     def test_a_failing_test_with_its_exit_code_swallowed_fails_the_floor(self) -> None:
         conftest = textwrap.dedent(
             """
@@ -341,6 +364,30 @@ class CommittedBaselineTests(unittest.TestCase):
                         foreign = any("outside this step's modules" in p for p in floor_module().floor_problems(step, one, data))
                         self.assertEqual(foreign, step != owner)
         self.assertEqual(floor_module().owning_step("tests.coordination.test_doctrine_outbox_routes", steps), "shard8-guardrails")
+
+    def test_a_module_skipped_at_collection_belongs_to_its_step(self) -> None:
+        # Adversary r1 pass 3 A1 (literal input): a module-level skip (test_heavy_slot_exclusive_
+        # short_order.py skips when heavy-slot.ps1 is absent, as on hosted runners) is written as
+        # <testcase classname="" name="<dotted module>">; its module is in `name`.
+        data = self.load()
+        cases = "".join(
+            f'<testcase classname="tests.coordination.test_defect_ledger" name="test_{i}" time="0.01" />'
+            for i in range(1898)
+        )
+        report = (
+            '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
+            'errors="0" failures="0" skipped="2" tests="1900" time="1">' + cases
+            + '<testcase classname="" name="tests.coordination.test_heavy_slot_exclusive_short_order">'
+            '<skipped message="collection skipped" /></testcase>'
+            '<testcase classname="tests.coordination.test_defect_ledger" name="test_skip"><skipped /></testcase>'
+            "</testsuite></testsuites>"
+        )
+        self.assertEqual(floor_module().floor_problems("shard8-guardrails", report, data), [])
+        # The same shape naming another step's module is still foreign.
+        foreign = report.replace('name="tests.coordination.test_heavy_slot_exclusive_short_order"',
+                                 'name="tests.coordination.test_lane_containment"')
+        problems = floor_module().floor_problems("shard8-guardrails", foreign, data)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
     def test_baseline_problems_refuses_a_floor_lowered_without_a_measurement(self) -> None:
         data = self.load()
