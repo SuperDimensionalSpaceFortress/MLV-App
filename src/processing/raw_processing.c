@@ -708,6 +708,18 @@ unsigned long processingDebugFinalMatrixPrintCount(void)
 #include "processing.c"
 /* Default image profiles */
 #include "image_profiles.c"
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 (sol r8b A4): both tables are in this translation unit, so sizeof is their size. */
+int processingGetImageProfileCount(void)
+{
+    return (int)( sizeof(default_image_profiles) / sizeof(default_image_profiles[0]) );
+}
+
+int processingGetGamutCount(void)
+{
+    return (int)( sizeof(colour_gamuts) / sizeof(colour_gamuts[0]) );
+}
+
 /* White balance cr4p */
 #include "white_balance.c"
 

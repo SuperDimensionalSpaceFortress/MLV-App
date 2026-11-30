@@ -157,6 +157,11 @@ void processingSetGammaGradient(processingObject_t * processing, double gammaVal
 
 /* Set one of default image profiles */
 void processingSetImageProfile(processingObject_t * processing, int imageProfile);
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 (sol r8b A4): the row counts of default_image_profiles and colour_gamuts, so the
+ * valid arguments are 0..count-1. processingSetImageProfile and processingSetGamut index those tables without a
+ * check; a caller holding an index from outside the program (a receipt) checks it against these first. */
+int processingGetImageProfileCount(void);
+int processingGetGamutCount(void);
 /* imageProfile argument options: */
 #define PROFILE_STANDARD    0   /* Gamma Corrected */
 #define PROFILE_TONEMAPPED  1   /* Gamma Corrected + Tonemapped */

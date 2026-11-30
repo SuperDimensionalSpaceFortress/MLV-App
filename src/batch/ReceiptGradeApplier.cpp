@@ -115,6 +115,35 @@ void ReceiptGradeApplier::applyDebayer(ReceiptSettings *receipt, mlvObject_t *ml
     }
 }
 
+static void refuseOutside( QStringList *refusals, const char *field, int value, int firstValid, int lastValid )
+{
+    if( value < firstValid || value > lastValid )
+        *refusals << QStringLiteral("%1-out-of-range:%2").arg( QLatin1String( field ) ).arg( value );
+}
+
+QStringList ReceiptGradeApplier::receiptIndexRefusals(ReceiptSettings *receipt)
+{
+    using namespace receipt_grade;
+    QStringList refusals;
+    if( !receipt ) return refusals;
+    /* receipt profile p selects default_image_profiles[p - 1]; 0 keeps the engine's profile */
+    if( receipt->profile() != 0 )
+        refuseOutside( &refusals, "profile", receipt->profile(), 1, processingGetImageProfileCount() );
+    if( receipt->gamut() != -1 )
+        refuseOutside( &refusals, "gamut", receipt->gamut(), 0, processingGetGamutCount() - 1 );
+    /* tonemap_function is an id, not a table index (tonemap_functions[] is not read); the ids are the TONEMAP_ set */
+    if( receipt->tonemap() != -1 )
+        refuseOutside( &refusals, "tonemap", receipt->tonemap(), TONEMAP_None, TONEMAP_PanasonicVLog );
+    /* filter.c picks its network from these ids and leaves it unset for any other one */
+    refuseOutside( &refusals, "filter", receipt->filterIndex(), FILTER_FILM_FJ, FILTER_CINE3 );
+    refuseOutside( &refusals, "denoiser-window", receipt->denoiserWindow(),
+                   denoiserWindowFromComboIndex( 0 ), denoiserWindowFromComboIndex( kDenoiserWindowComboEntries - 1 ) );
+    refuseOutside( &refusals, "debayer", receipt->debayer(), ReceiptSettings::None, ReceiptSettings::DCB );
+    if( receipt->camMatrixUsed() != -1 )
+        refuseOutside( &refusals, "cam-matrix", receipt->camMatrixUsed(), 0, kCamMatrixComboEntries - 1 );
+    return refusals;
+}
+
 ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
                                                    mlvObject_t *mlvObject,
                                                    processingObject_t *processing)
@@ -124,6 +153,15 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     if( !receipt || !mlvObject || !processing ) return result;
     /* sol r3 A7: headless Look Assist may have rewritten grade fields since applyToMlv clamped them */
     ReceiptApplier::clampToGuiRanges( receipt );
+
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (sol r8b A4): a receipt index outside its native table is refused here and
+     * never reaches the engine, which keeps the value it had (no clamp, no out-of-bounds read). */
+    const QStringList indexRefusals = receiptIndexRefusals( receipt );
+    result.unsupported << indexRefusals;
+    auto indexOk = [&indexRefusals]( const char *field ) {
+        const QString prefix = QStringLiteral("%1-out-of-range:").arg( QLatin1String( field ) );
+        for( const QString &token : indexRefusals ) if( token.startsWith( prefix ) ) return false;
+        return true; };
 
     /* ---- setSliders order: exposure, contrast, pivot ---- */
     processingSetExposureStops( processing, exposureStops( receipt->exposure() ) );
@@ -145,11 +183,14 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     {
         receipt->setCamMatrixUsed( isMcrawLoaded( mlvObject ) ? 0 : 1 );
     }
-    switch( receipt->camMatrixUsed() )
+    if( indexOk( "cam-matrix" ) )
     {
-        case 0:  processingDontUseCamMatrix( processing );  break;
-        case 2:  processingUseCamMatrixDanne( processing ); break;
-        default: processingUseCamMatrix( processing );      break;
+        switch( receipt->camMatrixUsed() )
+        {
+            case 0:  processingDontUseCamMatrix( processing );  break;
+            case 2:  processingUseCamMatrixDanne( processing ); break;
+            default: processingUseCamMatrix( processing );      break;
+        }
     }
     processingSetWhiteBalanceKelvin( processing, receipt->temperature() );
     processingSetWhiteBalanceTint( processing, tint( receipt->tint() ) );
@@ -216,12 +257,13 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     else processingDisableChromaSeparation( processing );
 
     /* ---- Profile chain: profile (0 = keep), then tonemap / gamut / transfer function / gamma overrides ---- */
-    if( receipt->profile() != 0 )
+    if( receipt->profile() != 0 && indexOk( "profile" ) )
     {
         processingSetImageProfile( processing, receipt->profile() - 1 );
     }
-    if( receipt->tonemap() != -1 ) processingSetTonemappingFunction( processing, receipt->tonemap() );
-    if( receipt->gamut() != -1 ) processingSetGamut( processing, receipt->gamut() );
+    if( receipt->tonemap() != -1 && indexOk( "tonemap" ) )
+        processingSetTonemappingFunction( processing, receipt->tonemap() );
+    if( receipt->gamut() != -1 && indexOk( "gamut" ) ) processingSetGamut( processing, receipt->gamut() );
     if( !receipt->transferFunction().isEmpty() )
     {
         QByteArray tf = localPathBytes( receipt->transferFunction() );
@@ -245,7 +287,8 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
 
     /* ---- Denoise and grain ---- */
     processingSetDenoiserStrength( processing, receipt->denoiserStrength() );
-    processingSetDenoiserWindow( processing, denoiserWindowFromComboIndex( receipt->denoiserWindow() - 2 ) );
+    if( indexOk( "denoiser-window" ) )
+        processingSetDenoiserWindow( processing, denoiserWindowFromComboIndex( receipt->denoiserWindow() - 2 ) );
     processingSetRbfDenoiserLuma( processing, receipt->rbfDenoiserLuma() );
     processingSetRbfDenoiserChroma( processing, receipt->rbfDenoiserChroma() );
     processingSetRbfDenoiserRange( processing, receipt->rbfDenoiserRange() );
@@ -290,7 +333,7 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     /* ---- Film filter ---- */
     if( receipt->filterEnabled() ) processingEnableFilters( processing );
     else processingDisableFilters( processing );
-    filterObjectSetFilter( processing->filter, receipt->filterIndex() );
+    if( indexOk( "filter" ) ) filterObjectSetFilter( processing->filter, receipt->filterIndex() );
     filterObjectSetFilterStrength( processing->filter, filterStrength( receipt->filterStrength() ) );
 
     /* ---- Vignette (mask drawn with the GUI's stretch pair) ---- */

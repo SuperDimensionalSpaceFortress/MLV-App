@@ -105,6 +105,12 @@ inline int clampToSlider( int value, const SliderRange &range )
 /* The denoise-window combo shows windows 2.. as indices 0..; the receipt stores the window itself. */
 inline int denoiserWindowFromComboIndex( int index ) { return index + 2; }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 (sol r8b A4): entry counts of the GUI combos whose index the receipt stores, pinned
+ * against MainWindow.ui by ReceiptIndexRange.GuiComboSizesMatchMainWindowUi. A receipt value outside them is
+ * refused by ReceiptGradeApplier::receiptIndexRefusals. */
+constexpr int kDenoiserWindowComboEntries = 6; /* comboBoxDenoiseWindow: windows 2..7 (2x2 .. 7x7) */
+constexpr int kCamMatrixComboEntries      = 3; /* comboBoxUseCameraMatrix: 0 off, 1 on, 2 Danne */
+
 /* The stretch pair the vignette mask is drawn with: MainWindow::getHorizontalStretchFactor(false) /
  * getVerticalStretchFactor(false). A 1/3 vertical squeeze (STRETCH_V_033) is shown as 3x horizontal. */
 inline double vignetteStretchX( double stretchX, double stretchY )

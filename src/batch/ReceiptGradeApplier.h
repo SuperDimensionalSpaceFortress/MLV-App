@@ -41,8 +41,18 @@ public:
                                          mlvObject_t *mlvObject,
                                          processingObject_t *processingObject);
 
-    /* The receipt's debayer choice on the clip (MainWindow::startExportPipe's receipt branch). */
+    /* The receipt's debayer choice on the clip (MainWindow::startExportPipe's receipt branch). An id outside
+     * DebayerAlgorithm changes nothing; applyGrade refuses it (debayer-out-of-range). */
     static void applyDebayer(ReceiptSettings *receipt, mlvObject_t *mlvObject);
+
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (sol r8b A4): every receipt value applyGrade hands to the engine as a
+     * native table index or enum id, checked against that table's real size before any native call: profile
+     * (1..processingGetImageProfileCount(), 0 keeps), gamut (0..processingGetGamutCount()-1, -1 keeps), tonemap
+     * (TONEMAP_None..TONEMAP_PanasonicVLog, -1 keeps), filter (FILTER_FILM_FJ..FILTER_CINE3), denoiser-window
+     * (the 6 combo windows 2..7), debayer (DebayerAlgorithm None..DCB), cam-matrix (0..2, -1 is resolved from the
+     * clip). Each value outside is one token "<field>-out-of-range:<value>"; applyGrade puts them in
+     * result.unsupported (exit 5 RECEIPT_UNSUPPORTED) and does not hand that value to the engine. Never a clamp. */
+    static QStringList receiptIndexRefusals(ReceiptSettings *receipt);
 
     /* Parse a Curves / HueVsDiagram configuration string ("x;y;x;y;...?x;y;...") into its lines. Each line
      * is a flat x,y,x,y list. Exposed for tests. */

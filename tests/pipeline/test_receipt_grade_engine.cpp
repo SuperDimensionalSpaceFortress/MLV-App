@@ -714,8 +714,9 @@ TEST(ReceiptGradeEngine, EmptyHueCurveIsUnsupported)
  * The sizes below are literals read off the native sources, independent of the applier on purpose:
  * default_image_profiles (image_profiles.c) 13 rows, colour_gamuts (processing.c) 12 rows, TONEMAP_None..
  * TONEMAP_PanasonicVLog 13 ids, FILTER_FILM_FJ..FILTER_CINE3 9 ids (filter.c leaves its network unset for any
- * other id), comboBoxDenoiseWindow 7 entries for windows 2..8 (index + 2), DebayerAlgorithm None..DCB 9 ids,
- * comboBoxUseCameraMatrix 3 entries. */
+ * other id), comboBoxDenoiseWindow 6 entries for windows 2..7 (index + 2), DebayerAlgorithm None..DCB 9 ids,
+ * comboBoxUseCameraMatrix 3 entries. (The RED commit had 7 entries / 2..8 here: a .ui count that took the
+ * layout's next <item> as an entry. GuiComboSizesMatchMainWindowUi now pins every count to the .ui.) */
 namespace {
 
 bool loadLiteralReceipt(const QByteArray &xml, ReceiptSettings *receipt)
@@ -813,7 +814,7 @@ TEST(ReceiptIndexRange, EveryReceiptTableIndexIsCheckedOverGeneratedValues)
           [](ReceiptSettings &r, int v) { r.setFilterIndex(static_cast<uint8_t>(v)); },
           [](ReceiptSettings &r) { return (int)r.filterIndex(); },
           [](processingObject_t *p, mlvObject_t *) { return p->filter->filter_option; } },
-        { "denoiser-window", 2, 8, false, 0,
+        { "denoiser-window", 2, 7, false, 0,
           [](ReceiptSettings &r, int v) { r.setDenoiserWindow(v); },
           [](ReceiptSettings &r) { return r.denoiserWindow(); },
           [](processingObject_t *p, mlvObject_t *) { return (int)processingGetDenoiserWindow(p); } },
@@ -873,4 +874,63 @@ TEST(ReceiptIndexRange, EveryReceiptTableIndexIsCheckedOverGeneratedValues)
     }
     ASSERT_EQ(std::string(), wrong);
     ASSERT_TRUE(refusedCount > 0 && acceptedCount > 0);
+}
+
+/* The property's literals are the native tables' real sizes (sizeof in the translation unit that defines them). */
+TEST(ReceiptIndexRange, NativeTableSizesMatchTheTestLiterals)
+{
+    ASSERT_EQ(13, processingGetImageProfileCount());
+    ASSERT_EQ(12, processingGetGamutCount());
+}
+
+/* The GUI combos whose index a receipt stores hold exactly the entries the engine knows: the profile combo is
+ * "Select Preset..." plus one entry per image profile, the gamut combo one per colour_gamuts row, the filter combo
+ * one per FILTER_ id, and the denoise-window / camera-matrix combos the counts ReceiptGradeMapping.h refuses past.
+ * Entries are counted up to the combo's own </widget>, never into the layout that follows it. */
+TEST(ReceiptIndexRange, GuiComboSizesMatchMainWindowUi)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.ui")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString ui = QString::fromUtf8(file.readAll());
+    auto entries = [&ui](const char *widget) {
+        const int at = ui.indexOf(QStringLiteral("name=\"%1\"").arg(QLatin1String(widget)));
+        if( at < 0 ) return -1;
+        const int end = ui.indexOf(QStringLiteral("</widget>"), at);
+        if( end < 0 ) return -1;
+        int n = 0;
+        for( int i = ui.indexOf(QStringLiteral("<item>"), at); i >= 0 && i < end;
+             i = ui.indexOf(QStringLiteral("<item>"), i + 1) )
+            ++n;
+        return n;
+    };
+    ASSERT_EQ(processingGetImageProfileCount() + 1, entries("comboBoxProfile"));
+    ASSERT_EQ(processingGetGamutCount(), entries("comboBoxProcessingGamut"));
+    ASSERT_EQ(FILTER_CINE3 + 1, entries("comboBoxFilterName"));
+    ASSERT_EQ(receipt_grade::kDenoiserWindowComboEntries, entries("comboBoxDenoiseWindow"));
+    ASSERT_EQ(receipt_grade::kCamMatrixComboEntries, entries("comboBoxUseCameraMatrix"));
+}
+
+/* The refusal list itself, on the literal inputs and on a receipt with every index at its first invalid value. */
+TEST(ReceiptIndexRange, RefusalsNameEveryOutOfRangeField)
+{
+    ReceiptSettings ok;
+    ASSERT_TRUE(ReceiptGradeApplier::receiptIndexRefusals(&ok).isEmpty());
+
+    ReceiptSettings bad;
+    bad.setProfile(static_cast<uint8_t>(processingGetImageProfileCount() + 1));
+    bad.setGamut(static_cast<int8_t>(processingGetGamutCount()));
+    bad.setTonemap(static_cast<int8_t>(TONEMAP_PanasonicVLog + 1));
+    bad.setFilterIndex(static_cast<uint8_t>(FILTER_CINE3 + 1));
+    bad.setDenoiserWindow(1);
+    bad.setDebayer(static_cast<uint8_t>(ReceiptSettings::DCB + 1));
+    bad.setCamMatrixUsed(3);
+    const QStringList refusals = ReceiptGradeApplier::receiptIndexRefusals(&bad);
+    ASSERT_EQ(7, (int)refusals.size());
+    ASSERT_TRUE(refusals.contains(QStringLiteral("profile-out-of-range:14")));
+    ASSERT_TRUE(refusals.contains(QStringLiteral("gamut-out-of-range:12")));
+    ASSERT_TRUE(refusals.contains(QStringLiteral("tonemap-out-of-range:13")));
+    ASSERT_TRUE(refusals.contains(QStringLiteral("filter-out-of-range:9")));
+    ASSERT_TRUE(refusals.contains(QStringLiteral("denoiser-window-out-of-range:1")));
+    ASSERT_TRUE(refusals.contains(QStringLiteral("debayer-out-of-range:9")));
+    ASSERT_TRUE(refusals.contains(QStringLiteral("cam-matrix-out-of-range:3")));
 }
