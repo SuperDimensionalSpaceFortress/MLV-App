@@ -83,6 +83,58 @@ def _start_git(argv_tail: list[str], *, text: bool) -> subprocess.CompletedProce
     )
 
 
+def _stat_row(path: Path) -> tuple:
+    """``(inode, size, mtime_ns)`` of ``path``, ``None`` when it is absent, ``("unreadable",)`` when it cannot be examined at all."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return (None,)
+    except OSError:
+        return ("unreadable",)
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _config_witness(repo_root: Path) -> tuple:
+    """A fingerprint of the repository config files git reads for this checkout, from ``stat`` alone (no git, no parsing of anything git
+    printed), so two readings can be compared without trusting that the repository held still between them.
+
+    r4 (427911b3-A1 / 6b1950a7-A1): a classification built from observations at different moments is only as good as the claim that nothing
+    moved in between, and no count of probes can show that (a writer that repairs a config value before one probe and restores it before the
+    next defeats any finite count). So the ownership claim also needs this witness to be identical before the first probe and after the last:
+    a config file rewritten or replaced in between, restored or not, is "the state moved" and the failure keeps its return code.
+    Files: in the git directory ``config``, ``config.worktree`` and ``commondir``; for a linked worktree (``.git`` is a file naming the git
+    directory) that pointer file and the same three in that directory and in its common directory; for a bare repository the same three in
+    the root. A file that cannot be examined at all reads the same way twice, so it never changes a claim by itself."""
+    dot_git = repo_root / ".git"
+    git_dirs: list[Path] = []
+    try:
+        if dot_git.is_dir():
+            git_dirs.append(dot_git)
+        elif dot_git.is_file():
+            first = dot_git.read_text(encoding="utf-8", errors="replace").strip().splitlines()[:1]
+            if first and first[0].startswith("gitdir:"):
+                target = Path(first[0][len("gitdir:"):].strip())
+                target = target if target.is_absolute() else repo_root / target
+                git_dirs.append(target)
+                common_file = target / "commondir"
+                if common_file.is_file():
+                    named = common_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()[:1]
+                    if named:
+                        common = Path(named[0].strip())
+                        git_dirs.append(common if common.is_absolute() else target / common)
+        else:
+            git_dirs.append(repo_root)
+    except OSError:
+        git_dirs.append(repo_root)
+    rows: list[tuple] = []
+    if dot_git.is_file():  # a linked worktree's pointer file; a .git DIRECTORY's own mtime moves with any unrelated lock file, so it is not read
+        rows.append((str(dot_git), _stat_row(dot_git)))
+    for git_dir in git_dirs:
+        for name in ("config", "config.worktree", "commondir"):
+            rows.append((str(git_dir / name), _stat_row(git_dir / name)))
+    return tuple(rows)
+
+
 def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     """The typed refusal when git ITSELF says ownership is the only thing standing between it and ``repo_root``, else ``None``.
 
@@ -99,6 +151,7 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     leaves the failure plain, which is the safe direction: the caller still refuses.
     """
     plain = ["-C", str(repo_root), "rev-parse", "--git-dir"]
+    witness = _config_witness(repo_root)
     if _start_git(plain, text=False).returncode == 0:
         return None
     path = repo_root.resolve().as_posix()  # git compares the real path of the checkout
@@ -109,6 +162,10 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     # another process) reads 128 / 128 / 0 as well. The plain probe runs once more: the claim stands only when the checkout was unreadable
     # WITHOUT the pair on both sides of the lifted probe.
     if _start_git(plain, text=False).returncode == 0:
+        return None
+    # r4 (6b1950a7-A1): and the config files git read must be the same files they were before the first probe, so a writer that repaired a
+    # value for the lifted probe and put it back for this one is not mistaken for a foreign owner (see ``_config_witness``).
+    if _config_witness(repo_root) != witness:
         return None
     return GitOwnershipRefusal(
         f'{OWNERSHIP_TOKEN}: git will not read {path} because it is owned by another account ("dubious ownership"); nothing was admitted. '

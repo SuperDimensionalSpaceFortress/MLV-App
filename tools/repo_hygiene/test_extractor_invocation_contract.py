@@ -80,6 +80,11 @@ def _spawn_lines(source: str) -> list[int]:
         if (isinstance(node, ast.Name) and node.id == "__import__") or (isinstance(node, ast.Attribute) and node.attr == "__import__") or (
                 isinstance(node, ast.ImportFrom) and any(a.name == "__import__" for a in node.names)):
             lines.append(node.lineno)
+        # 6b1950a7-A2: another module's copy of the module (`from tools.repo_hygiene.git_env import subprocess as sp`, `git_env.subprocess.run`) is
+        # the module reached by a name this scan does not follow; it is imported only as `import subprocess`, so any other route to it is the offender.
+        if (isinstance(node, ast.Attribute) and node.attr == "subprocess") or (
+                isinstance(node, ast.ImportFrom) and node.module != "subprocess" and any(a.name == "subprocess" for a in node.names)):
+            lines.append(node.lineno)
         # 374c6f04-A2: a dynamic importer hands the module out under a name the import scan never saw, so importing the importer is the offender.
         if (isinstance(node, ast.Import) and any(a.name.split(".")[0] == "importlib" for a in node.names)) or (
                 isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "importlib"):
@@ -345,6 +350,9 @@ class SharedGitHelperTests(unittest.TestCase):
             "builtins.__import__": "import builtins\nsp = builtins.__import__('subprocess')\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
             "from builtins import __import__": "from builtins import __import__ as load\nsp = load('subprocess')\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
             "__import__ as an attribute of any object": "import sys\nsp = sys.modules['builtins'].__import__('subprocess')\nsp.run(['git'])\n",
+            # 6b1950a7-A2 (minor): the module re-exported by another module (git_env keeps `subprocess` in its namespace)
+            "from <module> import subprocess": "from tools.repo_hygiene.git_env import subprocess as sp\nsp.run(['git', 'ls-files'], creationflags=0x08000000)\n",
+            "<module>.subprocess attribute": "import tools.repo_hygiene.git_env as g\ng.subprocess.run(['git', 'ls-files'], creationflags=0x08000000)\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -509,6 +517,56 @@ class OwnershipRefusalTests(unittest.TestCase):
         with mock.patch.object(git_env.subprocess, "run", fake_run):
             with self.assertRaises(git_env.GitOwnershipRefusal):
                 git_env.run_git(Path("C:/some/checkout"), "ls-files")
+
+    def test_a_config_rewritten_and_restored_between_the_probes_is_not_called_foreign_owned(self) -> None:
+        # r4 (427911b3-A1 / 6b1950a7-A1, introduced major): the probes read 128 / 128 / 0 / 128 because a writer REPAIRED the checkout's own
+        # .git/config before the lifted probe and RESTORED the bad value before the last plain probe. No count of probes closes a state that
+        # is put back, so the claim also needs the files git reads for this checkout to be the same files at the start and at the end of the
+        # probes (a stat witness: inode, size and mtime; no git output is read). A rewrite in between, restored or not, is "the state moved",
+        # and the failure keeps its plain return code. The rewrites below carry their own mtimes so the test does not depend on the clock.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        bad = "[core]\n\tbare = not-a-bool\n"
+        good = "[core]\n\tbare = false\n"
+        for label, flap in (("the config is rewritten and restored", True), ("the config does not move", False)):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="pec-flap-") as name:
+                checkout = Path(name)
+                (checkout / ".git").mkdir()
+                config = checkout / ".git" / "config"
+                config.write_text(bad, encoding="utf-8")
+                writes = [0]
+
+                def rewrite(text: str, config=config, writes=writes) -> None:
+                    config.write_text(text, encoding="utf-8")
+                    writes[0] += 1
+                    stamp = 1_700_000_000_000_000_000 + writes[0] * 1_000_000_000
+                    os.utime(config, ns=(stamp, stamp))
+
+                plain_seen = [0]
+
+                def fake_run(argv, **kwargs):
+                    is_probe = list(argv[-2:]) == ["rev-parse", "--git-dir"]
+                    has_safe = any(str(a).startswith("safe.directory=") for a in argv)
+                    if not is_probe:
+                        return subprocess.CompletedProcess(argv, 128, b"", b"")
+                    if has_safe:
+                        if flap:
+                            rewrite(good)
+                        return subprocess.CompletedProcess(argv, 0, b"", b"")
+                    plain_seen[0] += 1
+                    if plain_seen[0] == 2 and flap:
+                        rewrite(bad)
+                    return subprocess.CompletedProcess(argv, 128, b"", b"")
+
+                with mock.patch.object(git_env.subprocess, "run", fake_run):
+                    if flap:
+                        done = git_env.run_git(checkout, "ls-files")
+                        self.assertEqual(done.returncode, 128, "a state that moved between the probes keeps the command's own return code")
+                    else:
+                        with self.assertRaises(git_env.GitOwnershipRefusal):
+                            git_env.run_git(checkout, "ls-files")
 
     def test_check_true_still_raises_called_process_error_and_the_ownership_refusal_wins(self) -> None:
         from unittest import mock  # noqa: PLC0415
