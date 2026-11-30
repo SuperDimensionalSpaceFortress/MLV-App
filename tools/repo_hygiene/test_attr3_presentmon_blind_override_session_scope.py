@@ -32,7 +32,7 @@ SCOPED_READ = "-MeasuredSessionId $measuredSmokeSessionId"
 SWAP_READ = "$earlyAppSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
 FOREGROUND_READ = "$displayAsleepForegroundVerification = Get-AttrCudaMeasuredSessionForegroundVerification -LogText $rawLog " + SCOPED_READ
 RECEIPT_SWAP_READ = "$appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
-SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += $line; break }"
+SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += [regex]::Replace($line, ' \\(.*$', ''); break }"
 
 PREFIX = "[2026-11-30T00:10:00.000Z] [INFO] [0x1b0c] "
 
@@ -346,6 +346,15 @@ class ModuleReadersTests(unittest.TestCase):
                 self.assertIs(foreground["verified"], False)
                 self.assertIn("unknown", foreground["reason"])
 
+    def test_a_location_suffix_never_supplies_a_field(self) -> None:
+        # adversary A1: Qt appends " (<source path>:<line>)"; a path token that looks like key=value must not overwrite a real field of the record
+        suffix = " (C:/build/new_frame_swap_fps=999 new_frame_max_gap_ms=998 new_frame_p95_gap_ms=997 new_frame_swaps=996 telemetry_enabled=0 folder/MainWindow.cpp:33923)"
+        text = log(swaps_line(2, 120) + suffix, foreground_line(2) + " (C:/x/foreground_lost_count=5 y/MainWindow.cpp:33893)")
+        swaps = self.call(text, "Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $log -MeasuredSessionId '2'")
+        self.assertEqual(swaps["newFrameSwapCount"], 120)
+        self.assertEqual((swaps["appCadence"]["newFrameSwapFps"], swaps["appCadence"]["newFrameMaxGapMs"], swaps["appCadence"]["newFrameP95GapMs"]), (59.94, 25.0, 17.5))
+        self.assertIs(self.call(text, "Get-AttrCudaMeasuredSessionForegroundVerification -LogText $log -MeasuredSessionId '2'")["verified"], True)
+
     def test_the_record_text_helper_keeps_only_whole_name_whole_id_records_that_start_the_line(self) -> None:
         text = log(swaps_line(2, 1), PREFIX + "playback_smoke.gpu_window_swaps_debug session=2 swaps=9", swaps_line(22, 2), PREFIX + 'note "playback_smoke.gpu_window_swaps session=2 swaps=9"',
                    "playback_smoke.gpu_window_swaps session=2 bare=1")
@@ -442,7 +451,7 @@ class MutationTests(unittest.TestCase):
         text = lf(MODULE.read_text(encoding="utf-8"))
         self.assertEqual(text.count(SESSION_FILTER), 1)
         copy = Path(directory) / "AttrCudaArtifacts.psm1"
-        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) { $kept += $line; break }"), encoding="utf-8")
+        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) { $kept += [regex]::Replace($line, ' \\(.*$', ''); break }"), encoding="utf-8")
         return copy
 
     def test_mutation_without_the_session_filter_a_later_session_overrules_the_measured_zero(self) -> None:

@@ -7797,7 +7797,9 @@ function Get-AttrCudaMeasuredSessionRecordText {
     with one of the record names (after at most three [..] prefix fields, so a record name quoted inside another record is not a record) and whose
     own FIRST field is session=<the whole id>. A record of another session, a record with no session= field and a longer record name (a name
     followed by anything but a space) are never kept. An unknown id (empty, not one plain decimal) keeps nothing. Returns the kept lines joined
-    by LF ('' when none), for the unchanged readers to parse. Self-contained (embedded verbatim into the job).
+    by LF ('' when none), for the unchanged readers to parse. Each kept line is cut at its first ' (' -- the Qt " (<source path>:<line>)" location suffix, never
+    a field (a field value holds no space) -- so a path token shaped like key=value can never overwrite a real field of the record (adversary A1).
+    Self-contained (embedded verbatim into the job).
     #>
     [CmdletBinding()]
     param(
@@ -7816,7 +7818,7 @@ function Get-AttrCudaMeasuredSessionRecordText {
     foreach ($line in ($LogText -split "`r?`n")) {
         foreach ($name in $RecordName) {
             $sessionMatch = @([regex]::Matches($line, ('^(?:\[[^\]\r\n]*\] ){0,3}' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$)')))
-            if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += $line; break }
+            if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) { $kept += [regex]::Replace($line, ' \(.*$', ''); break }
         }
     }
     return ($kept -join "`n")
