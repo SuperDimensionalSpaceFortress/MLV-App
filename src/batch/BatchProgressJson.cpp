@@ -11,12 +11,14 @@
 #include <io.h>
 #define BPJ_DUP _dup
 #define BPJ_DUP2 _dup2
+#define BPJ_CLOSE _close
 #define BPJ_FILENO _fileno
 #define BPJ_FDOPEN _fdopen
 #else
 #include <unistd.h>
 #define BPJ_DUP dup
 #define BPJ_DUP2 dup2
+#define BPJ_CLOSE close
 #define BPJ_FILENO fileno
 #define BPJ_FDOPEN fdopen
 #endif
@@ -35,20 +37,32 @@ static QElapsedTimer &progressClock()
     return timer;
 }
 
-void BatchProgressJson::setEnabled( bool enabled )
+bool BatchProgressJson::setEnabled( bool enabled )
 {
-    s_enabled = enabled;
     progressClock();
-    if( enabled && !s_jsonOut )
+    if( !enabled )
+    {
+        s_enabled = false;
+        return true;
+    }
+    if( !s_jsonOut )
     {
         /* Keep the real stdout for the JSON stream only, and point file descriptor 1 at stderr, so a printf
          * anywhere in the engine (the camera-matrix dumps, decoder diagnostics) can never land in the middle
-         * of the event stream a reader parses line by line. */
+         * of the event stream a reader parses line by line.
+         * INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 8f704e5d A4): JSON mode is on only once all three steps
+         * worked. If the dup, the fdopen or the dup2 fails, nothing is left half done and JSON mode stays off,
+         * so an event can never share stdout with human text; the caller sees false and refuses the run. */
         fflush( stdout );
         const int jsonFd = BPJ_DUP( BPJ_FILENO( stdout ) );
-        if( jsonFd >= 0 ) s_jsonOut = BPJ_FDOPEN( jsonFd, "w" );
-        if( s_jsonOut ) BPJ_DUP2( BPJ_FILENO( stderr ), BPJ_FILENO( stdout ) );
+        if( jsonFd < 0 ) { s_enabled = false; return false; }
+        FILE *json = BPJ_FDOPEN( jsonFd, "w" );
+        if( !json ) { BPJ_CLOSE( jsonFd ); s_enabled = false; return false; }
+        if( BPJ_DUP2( BPJ_FILENO( stderr ), BPJ_FILENO( stdout ) ) < 0 ) { fclose( json ); s_enabled = false; return false; }
+        s_jsonOut = json;
     }
+    s_enabled = true;
+    return true;
 }
 
 bool BatchProgressJson::enabled()
@@ -183,7 +197,27 @@ static void addKeyValues( QJsonObject *o, const QString &rest, const QString &ta
                                               QStringLiteral("container"), QStringLiteral("container_probe"),
                                               QStringLiteral("probe_source"), QStringLiteral("fps"), QStringLiteral("sar"),
                                               QStringLiteral("dar") };
-        o->insert( key, textKeys.contains( key ) ? QJsonValue( value ) : typedValue( value ) );
+        if( textKeys.contains( key ) )
+        {
+            o->insert( key, QJsonValue( value ) );
+            continue;
+        }
+        /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 8f704e5d A1): the runner follows some numbers with a
+         * parenthetical ("cutIn=5 (was 1)"). The number stays the field's JSON number and the parenthetical's
+         * text goes beside it as <key>Note, so a reader that expects a number never gets a string. */
+        static const QRegularExpression withNote( QStringLiteral("^(\\S+)\\s+\\((.*)\\)$") );
+        const QRegularExpressionMatch noted = withNote.match( value );
+        if( noted.hasMatch() )
+        {
+            const QJsonValue number = typedValue( noted.captured( 1 ) );
+            if( number.isDouble() )
+            {
+                o->insert( key, number );
+                o->insert( key + QStringLiteral("Note"), noted.captured( 2 ) );
+                continue;
+            }
+        }
+        o->insert( key, typedValue( value ) );
     }
 }
 
@@ -240,10 +274,21 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
     {
         /* "[BATCH] FRAME <clip> <done>/<total>": the count is the last token. */
         o.insert( QStringLiteral("event"), QStringLiteral("frame") );
-        const QString trimmed = rest.trimmed();
-        const int sp3 = trimmed.lastIndexOf( QLatin1Char(' ') );
-        const QString count = sp3 < 0 ? trimmed : trimmed.mid( sp3 + 1 );
-        o.insert( QStringLiteral("clip"), sp3 < 0 ? QString() : trimmed.left( sp3 ) );
+        /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 8f704e5d A2): the runner's own clip name first, whole (a
+         * leading or trailing space included), as FILE, DONE and RESUME take it; the count follows it. */
+        QString count;
+        if( !s_currentClip.isEmpty() && rest.startsWith( s_currentClip + QLatin1Char(' ') ) )
+        {
+            count = rest.mid( s_currentClip.size() ).trimmed();
+            o.insert( QStringLiteral("clip"), s_currentClip );
+        }
+        else
+        {
+            const QString trimmed = rest.trimmed();
+            const int sp3 = trimmed.lastIndexOf( QLatin1Char(' ') );
+            count = sp3 < 0 ? trimmed : trimmed.mid( sp3 + 1 );
+            o.insert( QStringLiteral("clip"), sp3 < 0 ? QString() : trimmed.left( sp3 ) );
+        }
         const int slash = count.indexOf( QLatin1Char('/') );
         if( slash > 0 )
         {
@@ -298,7 +343,8 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         const bool knownClip = !s_currentClip.isEmpty() && rest.startsWith( s_currentClip + QStringLiteral(" error=") );
         const int errorAt = knownClip ? s_currentClip.size() : rest.indexOf( QStringLiteral(" error=") );
         const QString failRest = errorAt < 0 ? afterClip : rest.mid( errorAt + 1 );
-        o.insert( QStringLiteral("clip"), errorAt < 0 ? clip : rest.left( errorAt ).trimmed() );
+        /* adversary 8f704e5d A2: a known clip is taken whole, never trimmed */
+        o.insert( QStringLiteral("clip"), knownClip ? s_currentClip : ( errorAt < 0 ? clip : rest.left( errorAt ).trimmed() ) );
         static const QRegularExpression re( QStringLiteral("^error=(.*) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$") );
         const QRegularExpressionMatch m = re.match( failRest );
         if( m.hasMatch() )
@@ -350,8 +396,10 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
 
 void BatchProgressJson::emitText( const QString &text )
 {
+    /* adversary 8f704e5d A4: events go only to the stream setEnabled set aside, never to the shared stdout */
+    if( !s_jsonOut ) return;
     const QStringList lines = text.split( QLatin1Char('\n') );
-    FILE *out = s_jsonOut ? s_jsonOut : stdout;
+    FILE *out = s_jsonOut;
     for( const QString &line : lines )
     {
         if( line.trimmed().isEmpty() ) continue;

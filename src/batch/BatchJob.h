@@ -54,7 +54,8 @@ QString folderOutputClash(const QStringList &clipPaths);
 QString expandNamingRule(const QString &rule, const QString &clipBaseName, int index1, const QString &jobName);
 
 /* The batch flags this job means, in QCommandLineParser form (without the program name): --input <first
- * clip> --output <dir> --export-format ... . The runner then validates them exactly as typed flags. */
+ * clip> --output <dir> --export-format ... . The runner then validates them exactly as typed flags. Empty for a
+ * job without clips (fromJson never returns one). */
 QStringList toBatchArguments(const BatchJob &job);
 
 } // namespace batch_job

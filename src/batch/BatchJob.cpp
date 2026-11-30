@@ -286,6 +286,9 @@ QString outputNameFor( const BatchJob &job, int index, QString *error )
 QStringList toBatchArguments( const BatchJob &job )
 {
     QStringList a;
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 8f704e5d A6): fromJson refuses a job without clips; one built
+     * by hand has no runner arguments (never an access past the end of the clip list). */
+    if( job.clips.isEmpty() ) return a;
     a << QStringLiteral("--input") << job.clips.first().path
       << QStringLiteral("--output") << job.outputPath
       << QStringLiteral("--export-format") << job.exportFormat;

@@ -20,7 +20,9 @@
  *   render       {stage, clip, ...}                       rendered-video start / verified / cancelled
  *   log          {text}                                   any other line
  *
- * Numeric fields are numbers; everything else is a string. Widget-free and testable.
+ * Numeric fields are numbers; everything else is a string. A number the runner follows with a parenthetical
+ * ("cutIn=5 (was 1)") is the number, with the parenthetical's text beside it as <key>Note. Widget-free and
+ * testable.
  */
 
 #include <QByteArray>
@@ -30,14 +32,19 @@
 class BatchProgressJson
 {
 public:
-    static void setEnabled( bool enabled );
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 8f704e5d A4): true when JSON mode is on, i.e. stdout has been
+     * set aside for the event stream and file descriptor 1 now points at stderr. false when that could not be
+     * done (no descriptor or stream left); JSON mode then stays off and the caller must refuse --progress-json
+     * rather than run with events and human text on one stdout. setEnabled(false) always succeeds. */
+    static bool setEnabled( bool enabled );
     static bool enabled();
 
     /* The JSON object for ONE text line (without the trailing newline). Never fails: an unknown line is
      * a "log" event. seq and ms are NOT set here (emitLine adds them). */
     static QJsonObject translate( const QString &line );
 
-    /* Translate every line of `text` and write each event to stdout as one compact JSON line. */
+    /* Translate every line of `text` and write each event to the set-aside stdout as one compact JSON line.
+     * Writes nothing unless setEnabled(true) succeeded. */
     static void emitText( const QString &text );
 
     /* sol A8: the clip the runner is exporting now. A "<TAG> <clip> k=v" line whose text starts with this

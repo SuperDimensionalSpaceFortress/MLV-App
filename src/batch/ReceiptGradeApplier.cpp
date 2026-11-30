@@ -229,9 +229,19 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     }
 
     /* ---- Linear gradient (enable, exposure, contrast, then the mask from start/angle/length) ---- */
-    processingSetGradientEnable( processing, receipt->isGradientEnabled() );
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 8f704e5d A3): setMlvProcessing frees a mask it cannot size for
+     * the clip, leaves it NULL and switches its stage off (video_mlv.c). The grade keeps that state: it never
+     * builds into a NULL mask or switches the stage back on, and a receipt that needs the stage is refused. */
+    const bool gradientMask = processing->gradient_mask != nullptr;
+    if( gradientMask ) processingSetGradientEnable( processing, receipt->isGradientEnabled() );
+    else
+    {
+        processingSetGradientEnable( processing, 0 );
+        if( receipt->isGradientEnabled() ) result.unsupported << QStringLiteral("gradient-mask-unavailable");
+    }
     processingSetGradientExposure( processing, exposureGradientStops( receipt->gradientExposure() ) );
     processingSetSimpleContrastGradient( processing, contrastGradient( receipt->gradientContrast() ) );
+    if( gradientMask )
     {
         /* sol r4b A2: the start point goes through spinBoxGradientX/Y, whose range is -1000 to the clip's
          * width/height + 1000 (MainWindow.ui minimum, setMaximum when a clip opens) */
@@ -361,13 +371,23 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         {
             result.unsupported << QStringLiteral("stretch-dualiso-skip-x3");
         }
-        processingSetVignetteStrength( processing, vignetteStrength( receipt->vignetteStrength() ) );
-        processingSetVignetteMask( processing,
-                                   getMlvWidth( mlvObject ), getMlvHeight( mlvObject ),
-                                   vignetteRadius( receipt->vignetteRadius() ),
-                                   vignetteShape( receipt->vignetteShape() ),
-                                   vignetteStretchX( stretchX, stretchY ),
-                                   vignetteStretchY( stretchY ) );
+        /* adversary 8f704e5d A3: as the gradient above, a NULL vignette mask is never built into and its stage
+         * stays off (strength 0); a receipt with a vignette is refused. */
+        if( processing->vignette_mask )
+        {
+            processingSetVignetteStrength( processing, vignetteStrength( receipt->vignetteStrength() ) );
+            processingSetVignetteMask( processing,
+                                       getMlvWidth( mlvObject ), getMlvHeight( mlvObject ),
+                                       vignetteRadius( receipt->vignetteRadius() ),
+                                       vignetteShape( receipt->vignetteShape() ),
+                                       vignetteStretchX( stretchX, stretchY ),
+                                       vignetteStretchY( stretchY ) );
+        }
+        else
+        {
+            processingSetVignetteStrength( processing, 0 );
+            if( receipt->vignetteStrength() != 0 ) result.unsupported << QStringLiteral("vignette-mask-unavailable");
+        }
     }
 
     /* ---- Chromatic aberration ---- */
