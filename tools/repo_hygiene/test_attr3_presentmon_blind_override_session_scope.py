@@ -460,6 +460,28 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
                 self.assertIs(got["overridden"], False)
                 self.assertIs(got["foreground"]["verified"], False)
 
+    # r4 adversary pass A1: the session= field is a key too. A record that names it twice has no readable session identity, so it is no record of the measured session at all
+    # (not a record whose OTHER fields are then read), whatever the two values are.
+    def test_a_record_naming_session_twice_is_no_record_of_the_measured_session(self) -> None:
+        for session_fields in ("session=2 session=3", "session=2 session=2"):
+            with self.subTest(session_fields=session_fields):
+                swap = SWAP_RECORD.replace("session=2", session_fields)
+                foreground = FOREGROUND_RECORD.replace("session=2", session_fields)
+                got = self.run_one("\n".join([swap, foreground]))
+                self.assertIs(got["override"]["triggered"], False)
+                self.assertIs(got["overridden"], False)
+                self.assertIsNone(got["override"]["newFrameSwapCount"])
+                self.assertIs(got["override"]["measuredSessionSwapLinePresent"], False)
+                self.assertIs(got["override"]["measuredSessionForegroundLinePresent"], False)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertEqual(got["override"]["refusal"], REFUSAL)
+
+    def test_a_gate_record_naming_session_twice_is_not_the_gate_fallback(self) -> None:
+        got = self.run_one('playback_smoke.gate session=2 session=3 frames_presented=999')
+        self.assertIsNone(got["swaps"]["source"])
+        self.assertIsNone(got["swaps"]["swapCount"])
+        self.assertIs(got["overridden"], False)
+
     def test_a_session_id_with_a_trailing_line_feed_is_not_a_known_id(self) -> None:
         # opus r1 hardening: '$' in '^[0-9]+$' accepts "2<LF>"
         got = self.run_one("\n".join([SWAP_RECORD, FOREGROUND_RECORD]), session="2\n")
