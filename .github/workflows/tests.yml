@@ -83,7 +83,10 @@ jobs:
     # route would skip every job behind this one even when this one succeeds. Each of them therefore
     # runs on `!cancelled() && needs.windows-dispatch-order.result == 'success'`, which depends on
     # this job alone and still stops on a cancelled run (test_repo_hygiene pins it). If this job does
-    # not succeed, they are skipped and their required aggregates fail, which is closed.
+    # not succeed, the six hygiene jobs are skipped and their required aggregate fails, which is
+    # closed. Batch Compile is itself a required check with no aggregate, and GitHub accepts a
+    # skipped required check, so it is not skipped: it runs under `always()` and its first step
+    # fails unless this job succeeded.
     name: Windows Dispatch Order
     needs: protected-check-route
     if: ${{ always() }}
@@ -606,7 +609,7 @@ jobs:
           if ($tree -notmatch '^[0-9a-f]{40}$') { throw "protected-check tree malformed" }
           if ($diff -notmatch '^[0-9a-f]{64}$') { throw "protected-check diff digest malformed" }
           if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {
-            throw "product N/A lacks an exact non-product reason"
+            throw "product N/A lacks the exact provider-only reason"
           }
           if ($route -eq 'true' -and $reason -notin @('ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES', 'UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES', 'MANUAL_DISPATCH_RUN_REAL_ORACLES', 'MERGE_GROUP_RUN_REAL_ORACLES')) {
             throw "product run lacks a recognized fail-closed reason"
@@ -1147,7 +1150,7 @@ jobs:
           if ($tree -notmatch '^[0-9a-f]{40}$') { throw "protected-check tree malformed" }
           if ($diff -notmatch '^[0-9a-f]{64}$') { throw "protected-check diff digest malformed" }
           if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {
-            throw "GUI N/A lacks an exact non-product reason"
+            throw "GUI N/A lacks the exact provider-only reason"
           }
           if ($route -eq 'true' -and $reason -notin @('ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES', 'UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES', 'MANUAL_DISPATCH_RUN_REAL_ORACLES', 'MERGE_GROUP_RUN_REAL_ORACLES')) {
             throw "GUI run lacks a recognized fail-closed reason"
@@ -1259,9 +1262,12 @@ jobs:
 
   batch-compile:
     name: Batch Compile
-    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order. This is a required
+    # check with no aggregate, and GitHub counts a skipped required check as passing, so it runs
+    # under `always()` and the first step fails it unless the gate succeeded (a failed or cancelled
+    # gate leaves it red, never skipped).
     needs: windows-dispatch-order
-    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
+    if: ${{ always() }}
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -1274,6 +1280,13 @@ jobs:
       QT_OUTPUT_DIR: ${{ github.workspace }}\qt
 
     steps:
+      - name: Require the Windows dispatch gate to have succeeded
+        env:
+          DISPATCH_RESULT: ${{ needs.windows-dispatch-order.result }}
+        run: |
+          Write-Output "windows dispatch gate result: $env:DISPATCH_RESULT"
+          if ($env:DISPATCH_RESULT -ne 'success') { throw "windows-dispatch-order did not succeed: $env:DISPATCH_RESULT" }
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false

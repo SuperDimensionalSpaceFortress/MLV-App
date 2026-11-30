@@ -1334,8 +1334,9 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("if ('${{ github.event_name }}' -eq 'workflow_dispatch')", route_job)
         self.assertIn("$forceReal = @('--force-real')", route_job)
 
-        gui_start = workflow.index("\n  windows-gui-pilot:")
-        gui_job = workflow[gui_start:]
+        # The GUI job alone: slicing to the end of the file would take in Batch Compile, the last job,
+        # whose own `always()` is pinned in test_jobs_behind_the_dispatch_gate_depend_on_it_alone.
+        gui_job = self._workflow_job(workflow, "windows-gui-pilot")
         self.assertIn("    needs: protected-check-route", gui_job)
         self.assertIn("    if: ${{ always() && !cancelled() }}", gui_job)
         self.assertNotRegex(gui_job, r"\n    if: \$\{\{ always\(\) \}\}")
