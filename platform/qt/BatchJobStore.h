@@ -13,6 +13,7 @@
 
 #include "../../src/batch/BatchTypes.h"
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QMap>
@@ -105,6 +106,9 @@ public:
 private:
     QString m_directory;
     QList<QueuedJob> m_jobs;
+    /* sol r6 A4: queue.json entries this build cannot read (not an object, a job fromJson refuses, an unsafe or
+     * repeated id). They are not listed, but save() writes them back verbatim, so a save never erases them. */
+    QJsonArray m_unreadable;
 };
 
 #endif // BATCHJOBSTORE_H

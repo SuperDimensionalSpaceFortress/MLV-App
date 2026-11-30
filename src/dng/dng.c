@@ -3028,9 +3028,28 @@ size_t dngPartialFilenameBytes(const char * dng_filename)
     return strlen(dng_filename) + sizeof(DNG_PARTIAL_SUFFIX) + 48;
 }
 
+/* sol r6 A3: the longest file name (leaf) the file systems we write to accept: NAME_MAX 255 bytes, and NTFS 255
+ * UTF-16 units, which a 255-byte leaf never exceeds. */
+#define DNG_PARTIAL_NAME_MAX 255
+
 int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes)
 {
-    const int written = snprintf(out, out_bytes, "%s.%lu-%lu%s", dng_filename, pid, n, DNG_PARTIAL_SUFFIX);
+    char token[64];
+    const int token_len = snprintf(token, sizeof(token), ".%lu-%lu%s", pid, n, DNG_PARTIAL_SUFFIX);
+    if(token_len < 0 || (size_t)token_len >= sizeof(token) || token_len >= DNG_PARTIAL_NAME_MAX) return 1;
+    /* The leaf starts after the last separator ('/' or '\\'; MLV App writes both on Windows). A final leaf the
+     * file system accepts must not fail because <leaf><token> is longer than the limit: the leaf is shortened
+     * to fit, never inside a UTF-8 sequence, and the token stays whole, so the name is still this writer's. */
+    const size_t len = strlen(dng_filename);
+    size_t leaf_start = len;
+    while(leaf_start > 0 && dng_filename[leaf_start - 1] != '/' && dng_filename[leaf_start - 1] != '\\') leaf_start--;
+    size_t keep = len - leaf_start;
+    if(keep + (size_t)token_len > DNG_PARTIAL_NAME_MAX)
+    {
+        keep = DNG_PARTIAL_NAME_MAX - (size_t)token_len;
+        while(keep > 0 && ((unsigned char)dng_filename[leaf_start + keep] & 0xC0) == 0x80) keep--;
+    }
+    const int written = snprintf(out, out_bytes, "%.*s%s", (int)(leaf_start + keep), dng_filename, token);
     return (written < 0 || (size_t)written >= out_bytes) ? 1 : 0;
 }
 

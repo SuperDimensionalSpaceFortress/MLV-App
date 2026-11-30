@@ -99,20 +99,41 @@ QString BatchManager::resolvedDestination( const QString &outputPath ) const
     return canonical.isEmpty() ? absolute : canonical;
 }
 
-QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobName, bool onlyEarlierJobs ) const
+bool BatchManager::hasClaimedOutput( const QueuedJob &q )
+{
+    switch( q.state )
+    {
+    case QueuedJobState::Running:
+    case QueuedJobState::Paused:
+    case QueuedJobState::Done:
+        return true;
+    case QueuedJobState::Failed:
+    case QueuedJobState::Cancelled:
+        return q.framesDone > 0;
+    case QueuedJobState::Queued:
+        return false;
+    }
+    return true;
+}
+
+QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobName, bool atLaunch ) const
 {
     auto destination = [this]( const QString &path ) { return resolvedDestination( path ).toCaseFolded(); };
     const QString dir = destination( job.outputPath );
     QSet<QString> names;
     for( int i = 0; i < job.clips.size(); ++i )
         names.insert( batch_job::outputNameFor( job, i, nullptr ).toCaseFolded() );
+    bool pastSelf = false;
     for( const QueuedJob &q : m_store.jobs() )
     {
         if( q.job.id == job.id )
         {
-            if( onlyEarlierJobs ) break;
+            pastSelf = true;
             continue;
         }
+        /* sol r6 A2: at launch a later job counts once it has written (it was moved behind this one, or ran
+         * before it); a later job still waiting is refused at its own launch instead. */
+        if( atLaunch && pastSelf && !hasClaimedOutput( q ) ) continue;
         if( destination( q.job.outputPath ) != dir ) continue;
         for( int i = 0; i < q.job.clips.size(); ++i )
         {

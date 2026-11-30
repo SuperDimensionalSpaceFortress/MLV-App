@@ -82,6 +82,7 @@ bool BatchJobStore::load( QString *error )
     if( !file.exists() )
     {
         m_jobs.clear();
+        m_unreadable = QJsonArray();
         return true;
     }
     if( !file.open( QIODevice::ReadOnly ) )
@@ -102,17 +103,37 @@ bool BatchJobStore::load( QString *error )
         if( error ) *error = QStringLiteral("unsupported queue schema '%1'").arg( root.value( QStringLiteral("schema") ).toString() );
         return false;
     }
+    /* sol r6 A4: "jobs" that is missing or not a list is a queue this build cannot interpret, not an empty one;
+     * reading it as empty would let the next save replace every job the file holds. */
+    const QJsonValue jobsValue = root.value( QStringLiteral("jobs") );
+    if( !jobsValue.isArray() )
+    {
+        if( error ) *error = QStringLiteral("queue file has no list of jobs");
+        return false;
+    }
     /* sol r4b A4: the list is replaced only once the file has been read */
     m_jobs.clear();
-    const QJsonArray jobs = root.value( QStringLiteral("jobs") ).toArray();
+    m_unreadable = QJsonArray();
+    const QJsonArray jobs = jobsValue.toArray();
     for( const QJsonValue &value : jobs )
     {
+        /* sol r6 A4: an entry that cannot be read is not listed, but it is kept verbatim and saved back */
+        if( !value.isObject() )
+        {
+            m_unreadable.append( value );
+            continue;
+        }
         const QJsonObject o = value.toObject();
         QueuedJob q;
         QString jobError;
-        if( !batch_job::fromJson( QJsonDocument( o.value( QStringLiteral("job") ).toObject() ).toJson(), &q.job, &jobError ) )
-            continue; /* a damaged entry is dropped, the rest of the queue survives */
-        if( !isSafeJobId( q.job.id ) || indexOf( q.job.id ) >= 0 ) continue;
+        const QJsonValue jobValue = o.value( QStringLiteral("job") );
+        if( !jobValue.isObject()
+         || !batch_job::fromJson( QJsonDocument( jobValue.toObject() ).toJson(), &q.job, &jobError )
+         || !isSafeJobId( q.job.id ) || indexOf( q.job.id ) >= 0 )
+        {
+            m_unreadable.append( value );
+            continue;
+        }
         q.state = stateFromName( o.value( QStringLiteral("state") ).toString() );
         if( q.state == QueuedJobState::Running ) q.state = QueuedJobState::Paused;
         q.framesDone = static_cast<qint64>( o.value( QStringLiteral("framesDone") ).toDouble() );
@@ -140,6 +161,7 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("message"), q.message );
         jobs.append( o );
     }
+    for( const QJsonValue &kept : m_unreadable ) jobs.append( kept ); /* sol r6 A4 */
     QJsonObject root;
     root.insert( QStringLiteral("schema"), QLatin1String( kSchema ) );
     root.insert( QStringLiteral("jobs"), jobs );
@@ -294,16 +316,21 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         job->framesDone = sumDone;
         job->framesTotal = qMax( sumTotal, sumDone );
 
+        /* sol r6 A5: the rate counts frames processed in this run. A resume credit is work done by an earlier
+         * run, so it counts toward progress (framesDone) but never toward the speed. */
+        qint64 sumCredit = 0;
+        for( qint64 v : job->clipCredit ) sumCredit += v;
+        const qint64 processed = sumDone - sumCredit;
         if( ms >= 0 )
         {
             if( job->rateStartMs < 0 )
             {
                 job->rateStartMs = ms;
-                job->rateStartFrames = sumDone;
+                job->rateStartFrames = processed;
             }
             else if( ms > job->rateStartMs )
             {
-                job->fps = ( sumDone - job->rateStartFrames ) * 1000.0 / double( ms - job->rateStartMs );
+                job->fps = ( processed - job->rateStartFrames ) * 1000.0 / double( ms - job->rateStartMs );
                 job->etaMs = job->fps > 0.0
                     ? static_cast<qint64>( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
             }
@@ -340,7 +367,10 @@ qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )
     for( const QueuedJob &q : jobs )
     {
         if( q.state == QueuedJobState::Cancelled ) continue;
-        total += qMax( q.framesTotal, q.framesDone );
+        /* sol r6 A6: a failed job is settled at the frames it exported; the rest of its estimate is neither
+         * done nor still to come */
+        if( q.state == QueuedJobState::Failed ) total += q.framesDone;
+        else total += qMax( q.framesTotal, q.framesDone );
     }
     return total;
 }
@@ -352,8 +382,7 @@ qint64 BatchJobStore::cumulativeFramesDone( const QList<QueuedJob> &jobs )
     {
         if( q.state == QueuedJobState::Cancelled ) continue;
         if( q.state == QueuedJobState::Done ) done += qMax( q.framesTotal, q.framesDone );
-        else if( q.state == QueuedJobState::Failed ) done += qMax( q.framesTotal, q.framesDone ); /* settled */
-        else done += q.framesDone;
+        else done += q.framesDone; /* sol r6 A6: a failed job counts only the frames it exported */
     }
     return done;
 }

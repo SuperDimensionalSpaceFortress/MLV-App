@@ -283,3 +283,30 @@ TEST(CdngSequenceExport, DngPartialNamesFitNameMax)
                 ASSERT_EQ(std::string("C:\\out\\"), partial.substr(0, 7));
             }
 }
+
+/* sol r6 A3 sibling (resume): every partial dngPartialFilenameFor makes for a clip's frame, shortened or not, is
+ * recognised by the resume sweep as that clip's, and nothing else is: not the finished frame, not another clip's
+ * partial, not a file without the writer's token that does not start with "<clip>_". */
+TEST(CdngSequenceExport, ResumeFindsEveryPartialOfTheClipAndNoOther)
+{
+    const unsigned long pids[] = { 1ul, 4242ul, 4294967295ul };
+    for( int baseLen = 1; baseLen <= 244; baseLen += 7 )
+        for( unsigned long pid : pids )
+        {
+            const std::string base(baseLen, 'c');
+            const std::string finalName = "/out/" + base + "/" + base + "_000001.dng";
+            std::string partial(dngPartialFilenameBytes(finalName.c_str()), '\0');
+            ASSERT_EQ(0, dngPartialFilenameFor(finalName.c_str(), pid, 77ul, &partial[0], partial.size()));
+            partial.resize(strlen(partial.c_str()));
+            const QString leaf = QString::fromStdString(partial.substr(partial.find_last_of('/') + 1));
+            const QString clip = QString::fromStdString(base);
+            ASSERT_TRUE(leaf.toUtf8().size() <= 255);
+            ASSERT_TRUE(BatchRunner::isResumePartialOf(leaf, clip));
+            ASSERT_TRUE(!BatchRunner::isResumePartialOf(QString::fromStdString(base + "_000001.dng"), clip));
+            ASSERT_TRUE(!BatchRunner::isResumePartialOf(leaf, QStringLiteral("d") + clip));
+        }
+    ASSERT_TRUE(BatchRunner::isResumePartialOf(QStringLiteral("A_000003.dng.partial"), QStringLiteral("A")));
+    ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("B_000003.dng.1-1.partial"), QStringLiteral("A")));
+    ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("notes.partial"), QStringLiteral("A")));
+    ASSERT_TRUE(!BatchRunner::isResumePartialOf(QStringLiteral("A_1.dng.1-1.partial"), QString()));
+}

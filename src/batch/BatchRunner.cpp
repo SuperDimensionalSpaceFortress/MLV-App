@@ -324,20 +324,77 @@ QString BatchRunner::renderedPartialPathFor( const QString &finalPath )
     return renderedPartialPathFor( finalPath, QCoreApplication::applicationPid(), s_partialCounter );
 }
 
+namespace {
+/* sol r6 A3: the length the file system limits a name to: 255 UTF-16 units on NTFS, 255 bytes (NAME_MAX)
+ * elsewhere. */
+constexpr int kRenderedNameMax = 255;
+int renderedLeafUnits( const QString &leaf )
+{
+#ifdef Q_OS_WIN
+    return leaf.length();
+#else
+    return leaf.toUtf8().size();
+#endif
+}
+}
+
 QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 pid, int n )
 {
-    QString partialPath = batchRenderedVideoPartialOutputPath( finalPath );
-    if( partialPath.isEmpty() ) return partialPath;
-    const QString token = QStringLiteral("-%1-%2").arg( pid ).arg( n );
-    const QString suffix = QFileInfo( finalPath.trimmed() ).suffix();
-    if( suffix.isEmpty() ) partialPath += token;
-    else partialPath.insert( partialPath.length() - suffix.length() - 1, token );
-    return partialPath;
+    /* <stem>.mlvapp-partial-<pid>-<n>.<ext>: batchRenderedVideoPartialOutputPath's marker with this writer's
+     * token, the extension ffmpeg reads kept last. */
+    const QString trimmed = finalPath.trimmed();
+    if( trimmed.isEmpty() ) return QString();
+    const QFileInfo info( trimmed );
+    const QString leaf = info.fileName();
+    const QString suffix = info.suffix();
+    const QString dirPrefix = trimmed.left( trimmed.length() - leaf.length() );
+    QString stem = suffix.isEmpty() ? leaf : leaf.left( leaf.length() - suffix.length() - 1 );
+    const QString token = QStringLiteral(".mlvapp-partial-%1-%2").arg( pid ).arg( n )
+                        + ( suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix );
+    /* sol r6 A3: a final name the file system accepts must not fail because its partial name is longer than
+     * the limit; the stem is shortened (never inside a surrogate pair), the token stays whole */
+    while( !stem.isEmpty() && renderedLeafUnits( stem + token ) > kRenderedNameMax )
+    {
+        stem.chop( 1 );
+        if( !stem.isEmpty() && stem.at( stem.length() - 1 ).isHighSurrogate() ) stem.chop( 1 );
+    }
+    return dirPrefix + stem + token;
+}
+
+bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseName )
+{
+    if( baseName.isEmpty() ) return false;
+    const QString head = baseName + QStringLiteral("_");
+    /* <clip>_<frame>.dng.<pid>-<n>.partial, and any older <clip>_*.partial */
+    if( leaf.startsWith( head, Qt::CaseInsensitive ) && leaf.endsWith( QStringLiteral(".partial"), Qt::CaseInsensitive ) )
+        return true;
+    /* sol r6 A3: the same name shortened to 255 before its .<pid>-<n>.partial token: what is left of the frame
+     * name is a non-empty prefix of "<clip>_" */
+    static const QRegularExpression token( QStringLiteral("^(.+)\\.[0-9]+-[0-9]+\\.partial$"),
+                                           QRegularExpression::CaseInsensitiveOption );
+    const QRegularExpressionMatch m = token.match( leaf );
+    return m.hasMatch() && head.startsWith( m.captured( 1 ), Qt::CaseInsensitive );
 }
 
 QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter )
 {
-    return renderedPartialCandidate( finalPath, pid, counter.fetchAndAddRelaxed( 1 ) + 1 );
+    /* sol r6 A1: a name is only this writer's once it has created the file. A candidate that already exists
+     * (another clip published under that name, or another writer holds it) is skipped, never deleted, so every
+     * later removal of the partial deletes this writer's own file only. ffmpeg runs with -y and overwrites the
+     * reserved empty file. */
+    for( int attempt = 0; attempt < 64; ++attempt )
+    {
+        const QString candidate = renderedPartialCandidate( finalPath, pid, counter.fetchAndAddRelaxed( 1 ) + 1 );
+        if( candidate.isEmpty() ) return candidate;
+        QFile reserve( candidate );
+        if( reserve.open( QIODevice::WriteOnly | QIODevice::NewOnly ) )
+        {
+            reserve.close();
+            return candidate;
+        }
+        if( !QFileInfo::exists( candidate ) ) return QString(); /* no folder, or not writable: no name is reservable */
+    }
+    return QString();
 }
 
 int BatchRunner::exportRenderedVideoFile(
@@ -483,23 +540,22 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Atomic write target -------------------------------------------- */
     const QString finalPath = plan.outputPlan.outputPath;
     /* sol r5 A1: the partial name carries this process's id and a counter, so it can never be another clip's
-     * output (a clip named "take.mlvapp-partial" exports to the plain marker name) and the removal of a stale
-     * partial below never deletes a file this run published. */
+     * output (a clip named "take.mlvapp-partial" exports to the plain marker name).
+     * sol r6 A1: and it is created here, before ffmpeg starts, skipping any name that already exists, so no
+     * file another clip published is ever taken or deleted as this clip's partial. */
+    if( !finalPath.trimmed().isEmpty() ) QDir().mkpath( QFileInfo( finalPath ).absolutePath() );
     const QString partialPath = BatchRunner::renderedPartialPathFor( finalPath );
-    const QString arguments =
-        batchRenderedVideoFfmpegArgumentsWithOutputPath( plan.ffmpegCommandPlan,
-                                                         partialPath );
+    const QString arguments = partialPath.isEmpty() ? QString()
+        : batchRenderedVideoFfmpegArgumentsWithOutputPath( plan.ffmpegCommandPlan, partialPath );
     if( partialPath.isEmpty() || arguments.isEmpty() )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
+        if( !partialPath.isEmpty() ) QFile::remove( partialPath ); /* this writer's own reserved file */
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not reserve a partial file or build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
             .arg(baseName, finalPath));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return 2;
     }
-
-    QDir().mkpath( QFileInfo( finalPath ).absolutePath() );
-    QFile::remove( partialPath ); /* a previous cancelled run may have left one */
 
     const uint32_t framesToExport = cutOut - cutIn + 1;
     const int srcWidth  = static_cast<int>(getMlvWidth( mlvObject ));
@@ -1443,9 +1499,13 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
              * threads finish out of order. Resume from the first frame of the range whose file is missing,
              * named exactly as CdngSequenceExport names it (CODEC_CNDG_DEFAULT: <clip>_<frame number>.dng),
              * and delete the partial files the stop left behind. */
-            const QStringList partials =
-                subDir.entryList( QStringList() << baseName + QStringLiteral("_*.partial"), QDir::Files ); /* <frame>.dng.<pid>-<n>.partial */
-            for( const QString &partial : partials ) subDir.remove( partial );
+            /* sol r6 A3: a partial of a long frame name is shortened to 255 (dngPartialFilenameFor), so it need
+             * not start with "<clip>_"; isResumePartialOf matches those too.
+             * sol r6 A8: only a removal that succeeded is counted. */
+            int partialsRemoved = 0;
+            const QStringList candidates = subDir.entryList( QStringList() << QStringLiteral("*.partial"), QDir::Files );
+            for( const QString &partial : candidates )
+                if( BatchRunner::isResumePartialOf( partial, baseName ) && subDir.remove( partial ) ) partialsRemoved++;
 
             uint32_t complete = 0;
             uint32_t firstMissing = 0; /* 1-based; 0 = every frame of the range has its file */
@@ -1468,13 +1528,13 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6 credit=%7\n")
                            .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
-                           .arg( complete ).arg( firstMissing ).arg( partials.size() )
+                           .arg( complete ).arg( firstMissing ).arg( partialsRemoved )
                            .arg( effectiveCutIn - cutIn ));
             }
             else
             {
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4\n")
-                           .arg( baseName ).arg( firstMissing ).arg( cutIn ).arg( partials.size() ));
+                           .arg( baseName ).arg( firstMissing ).arg( cutIn ).arg( partialsRemoved ));
             }
         }
         else

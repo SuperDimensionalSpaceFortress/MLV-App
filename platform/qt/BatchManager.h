@@ -88,8 +88,12 @@ private:
     bool refuseIfReadOnly( QString *error ) const;
     bool addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error );
     /* sol A2: the output name of `job` that another queued job already writes into the same destination, or
-     * empty; *otherJobName names that job. onlyEarlierJobs: compare with the jobs queued before it only. */
-    QString outputCollision( const BatchJob &job, QString *otherJobName, bool onlyEarlierJobs = false ) const;
+     * empty; *otherJobName names that job. atLaunch: compare with the jobs queued before it, and with any later
+     * job that has already claimed its output (sol r6 A2: queue order is not proof of who wrote first). */
+    QString outputCollision( const BatchJob &job, QString *otherJobName, bool atLaunch = false ) const;
+    /* sol r6 A2: true when q has started writing its output or will resume into it: Running, Paused or Done, or
+     * Failed/Cancelled with exported frames. */
+    static bool hasClaimedOutput( const QueuedJob &q );
     /* The absolute destination the child writes into (relative paths resolve against its working directory). */
     QString resolvedDestination( const QString &outputPath ) const;
     /* Delete a job's document and receipt folder. */

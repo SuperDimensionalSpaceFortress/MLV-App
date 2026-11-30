@@ -350,8 +350,9 @@ TEST(BatchJobStore, AFailedJobCountsOnlyTheFramesItExported)
     ASSERT_EQ(50, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
     ASSERT_NEAR(1.0, BatchJobStore::cumulativeFraction(store.jobs()), 1e-12);
 
-    /* failed part way: its 30 exported frames count, the 70 it never wrote do not */
-    q->framesDone = 30;
+    /* failed part way: its 30 exported frames count, the 70 it never wrote do not (re-found: add() may move
+     * the list, so q can dangle) */
+    store.find(QStringLiteral("gone"))->framesDone = 30;
     ASSERT_EQ(80, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
     ASSERT_EQ(80, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
 }
@@ -375,9 +376,13 @@ TEST(BatchJobStore, AnUnreadableEntrySurvivesASave)
     ASSERT_TRUE(disk.load(&error));
     ASSERT_EQ(1, disk.count());
     ASSERT_TRUE(disk.save(&error));
-    QFile back(disk.queueFilePath());
-    ASSERT_TRUE(back.open(QIODevice::ReadOnly));
-    const QByteArray bytes = back.readAll();
+    QByteArray bytes;
+    {
+        /* closed before the next save: Windows refuses to replace a file that is still open */
+        QFile back(disk.queueFilePath());
+        ASSERT_TRUE(back.open(QIODevice::ReadOnly));
+        bytes = back.readAll();
+    }
     ASSERT_TRUE(bytes.contains("keepme"));
     ASSERT_TRUE(bytes.contains("not a list"));
     BatchJobStore again(dir.path());
