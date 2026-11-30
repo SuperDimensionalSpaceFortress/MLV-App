@@ -69,6 +69,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows-dispatch-order:
+    # CI-TESTS-WALL-TIME-1. Hosted Windows runners are one pool shared by every pull_request and
+    # merge_group run in flight, and queued jobs are dispatched roughly first in, first out. The
+    # product-oracle parts and the GUI pilot need protected-check-route, so they used to be queued
+    # about a minute after the 27 Windows hygiene jobs and waited behind them: in run 46328059179 part
+    # 2/3 waited 21.4 min for a runner and was the critical path (57.6 min wall), and in ten runs of
+    # 2026-11-29 the oracle parts started 1-84 min after the run did. The Windows hygiene jobs and
+    # Batch Compile need this job instead, which starts when the route finishes (the moment the oracle
+    # and GUI jobs are queued) and takes a few seconds, so those jobs are queued after them. It runs
+    # whatever the route's result is (`if: always()`): the hygiene jobs never depended on the route.
+    # If this job does not succeed, they are skipped and their required aggregates fail, which is
+    # closed.
+    name: Windows Dispatch Order
+    needs: protected-check-route
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Release the Windows hygiene jobs after the oracle parts are queued
+        env:
+          ROUTE_RESULT: ${{ needs.protected-check-route.result }}
+        run: echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
+
   repo-hygiene-python-ubuntu-shard:
     name: Repo Hygiene Python ubuntu shard ${{ matrix.shard }}/7
     runs-on: ubuntu-latest
@@ -158,6 +181,8 @@ jobs:
 
   repo-hygiene-python-windows-shard:
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
     runs-on: windows-latest
     # One Windows runner took 39-61 min for the whole suite (73.5 min on PR #225, cap 75).
     # Shards 1-7 each run a seventh of the unittest classes, weighted by measured seconds
@@ -258,6 +283,8 @@ jobs:
     # collected in exactly one job. The aggregate `Repo Hygiene Python (windows-latest)` below
     # requires this job, so a failed, cancelled or skipped run still fails the required check.
     name: Repo Hygiene Python windows lane containment
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
     runs-on: windows-latest
     # About 15-20 min measured; 45 leaves more than 2x for runner variance.
     timeout-minutes: 45
@@ -292,6 +319,8 @@ jobs:
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
     name: Repo Hygiene Python windows coordination heavy
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
     runs-on: windows-latest
     # About 16-20 min expected (14.4 min of tests plus setup); 45 leaves more than 2x for runner
     # variance, the same margin as the lane containment job.
@@ -334,6 +363,8 @@ jobs:
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
     name: Repo Hygiene Python windows guardrails heavy
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
     runs-on: windows-latest
     # About 24-27 min expected (21-23 min of tests plus setup); 45 leaves more than 1.6x for runner
     # variance, the same cap as the other two split-out coordination jobs.
@@ -382,6 +413,8 @@ jobs:
     # Fourteen parts since CI-WINDOWS-UNITTEST-SHARD-HEADROOM-3 r2: seven light shards and twelve parts sat
     # on the limit with no headroom, so eight light classes moved into the heavy set and parts went 12 -> 14.
     name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/14
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
     runs-on: windows-latest
     # The shard job's cap and budget: each part is expected at about 16-18 min including setup.
     timeout-minutes: 50
@@ -1158,6 +1191,8 @@ jobs:
 
   batch-compile:
     name: Batch Compile
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
     runs-on: windows-latest
     timeout-minutes: 30
 
