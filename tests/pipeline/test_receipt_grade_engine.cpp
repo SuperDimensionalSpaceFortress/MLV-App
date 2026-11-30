@@ -746,20 +746,32 @@ bool hasTokenPrefix(const ReceiptGradeResult &r, const QString &prefix)
 
 } // namespace
 
-/* The json's input, verbatim: a version-4 receipt with gamut 12 (valid 0..11). */
+/* The json's input: a version-4 receipt with gamut 12 (valid 0..11).
+ * INAPP-BATCH-SPLIT-A-ENGINE-1 r2: the elements are on lines of their own, as in every saved receipt. The loader
+ * (like MainWindow's import) reads the token after an element's end before it looks for the next element, so an
+ * element written right after another one with nothing between them is skipped; r1's one-line literal never
+ * carried gamut 12 at all. The gamut the engine ends with is the one the rest of the chain gives (the receipt's
+ * default profile 2 sets its row's gamut), i.e. the same receipt with the gamut kept (-1): never 12, never a clamp. */
 TEST(ReceiptIndexRange, LiteralGamut12IsRefused)
 {
     ReceiptSettings literal;
     ASSERT_TRUE(loadLiteralReceipt(
-        "<receipt version=\"4\"><lookAssistEnabled>0</lookAssistEnabled><gamut>12</gamut></receipt>", &literal));
+        "<receipt version=\"4\">\n<lookAssistEnabled>0</lookAssistEnabled>\n<gamut>12</gamut>\n</receipt>\n", &literal));
     ASSERT_EQ(12, (int)literal.gamut());
+
+    ReceiptSettings kept = literal;
+    kept.setGamut(-1);
+    MlvPipelineFixture reference;
+    ASSERT_TRUE(openGraded(&reference));
+    ASSERT_TRUE(!hasTokenPrefix(ReceiptGradeApplier::applyGrade(&kept, reference.video(), reference.processing()),
+                                QStringLiteral("gamut-out-of-range:")));
 
     MlvPipelineFixture f;
     ASSERT_TRUE(openGraded(&f));
-    const int gamutBefore = processingGetGamut(f.processing());
     const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&literal, f.video(), f.processing());
     ASSERT_TRUE(hasToken(r, QStringLiteral("gamut-out-of-range:12")));
-    ASSERT_EQ(gamutBefore, processingGetGamut(f.processing())); /* never stored, never clamped */
+    ASSERT_EQ(processingGetGamut(reference.processing()), processingGetGamut(f.processing()));
+    ASSERT_TRUE(processingGetGamut(f.processing()) != 12);
 }
 
 /* The json's sibling input, verbatim: a version-2 receipt with profile 13, which the loader turns into receipt
@@ -828,7 +840,11 @@ TEST(ReceiptIndexRange, EveryReceiptTableIndexIsCheckedOverGeneratedValues)
 
     MlvPipelineFixture f;
     ASSERT_TRUE(openGraded(&f));
-    const ReceiptSettings base = f.receipt();
+    /* r2: the base keeps the engine's profile (0). A profile row sets its own gamut (processingSetImageProfile), so
+     * with the fixture's profile every grade would move the gamut and "the engine keeps what it had" could not be
+     * observed for gamut; the profile field itself is still swept below. */
+    ReceiptSettings base = f.receipt();
+    base.setProfile(0);
 
     uint32_t lcg = 0x9e3779b9u;
     std::string wrong;
