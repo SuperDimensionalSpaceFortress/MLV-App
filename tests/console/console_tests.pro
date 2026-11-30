@@ -23,6 +23,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.cpp \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
+    $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
+    $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
@@ -132,7 +134,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_viewer_idle_wiring.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_policy.cpp \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_policy.cpp \
-    $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp
+    $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_batch_job_progress.cpp
 
 HEADERS += \
     $$REPO_ROOT/platform/qt/FpmNameValidator.h \

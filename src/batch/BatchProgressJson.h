@@ -1,0 +1,61 @@
+#ifndef BATCHPROGRESSJSON_H
+#define BATCHPROGRESSJSON_H
+
+/* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: `--progress-json`.
+ *
+ * Under the flag, stdout carries ONLY newline-delimited JSON events and the human `[BATCH] ...` text moves
+ * to stderr (and the --log file, unchanged). The events are TRANSLATED from the runner's own text lines in
+ * one place (BatchLogger), so the export loops stay as they are and the JSON can never say something the
+ * text did not. Every event has "event", "seq" (from 1) and "ms" (since the run started):
+ *
+ *   start        {input, output, ...}                     the run's settings
+ *   file         {clip, frames}                           a clip was opened
+ *   resume       {clip, state, ...}                       --resume decision for a clip
+ *   fingerprint  {kind: "raw"|"grade", ...}               settings that reached the pipeline
+ *   frame        {clip, frame, total}                     one frame done (frame is the count done so far)
+ *   done         {clip, exported, skipped, elapsed}       a clip succeeded
+ *   fail         {clip, error, exported, skipped, elapsed} a clip failed
+ *   complete     {files, succeeded, failed, total_elapsed} the run ended (the exit code follows)
+ *   error / warning {message}                            a typed problem
+ *   render       {stage, clip, ...}                       rendered-video start / verified / cancelled
+ *   log          {text}                                   any other line
+ *
+ * Numeric fields are numbers; everything else is a string. Widget-free and testable.
+ */
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QString>
+
+class BatchProgressJson
+{
+public:
+    static void setEnabled( bool enabled );
+    static bool enabled();
+
+    /* The JSON object for ONE text line (without the trailing newline). Never fails: an unknown line is
+     * a "log" event. seq and ms are NOT set here (emitLine adds them). */
+    static QJsonObject translate( const QString &line );
+
+    /* Translate every line of `text` and write each event to stdout as one compact JSON line. */
+    static void emitText( const QString &text );
+
+    /* sol A8: the clip the runner is exporting now. A "<TAG> <clip> k=v" line whose text starts with this
+     * name takes it whole as the clip, so a name holding " event=done" or " frames=1/2" is never read as
+     * keys. Keys parsed from a line also never replace the event's own fields (event, clip, state, stage,
+     * kind). Empty (the default) falls back to "the text before the first key". */
+    static void setCurrentClip( const QString &clipName );
+
+    /* sol r4b A9: the input, output and ffmpeg paths of the START line the runner prints next. A START line
+     * that carries exactly these takes them whole, as strings, so "input=" inside an output path or a path
+     * that looks like a number never changes a field. Empty values fall back to parsing. */
+    static void setStartPaths( const QString &input, const QString &output, const QString &ffmpeg );
+
+    /* Reset the sequence counter and clock (tests). */
+    static void resetForTests();
+
+private:
+    BatchProgressJson() = delete;
+};
+
+#endif // BATCHPROGRESSJSON_H
