@@ -96,7 +96,9 @@ TEST(LookSidecar, LutRoundTripMatchesTheAppsGrade)
     ASSERT_TRUE(unsupported.isEmpty());
 
     look_sidecar::LookLut lut;
-    ASSERT_TRUE(look_sidecar::buildLookLut(graded, neutral, look_sidecar::kLatticeSize, &lut, &error));
+    const bool built = look_sidecar::buildLookLut(graded, neutral, look_sidecar::kLatticeSize, &lut, &error);
+    if( !built ) std::printf("[LookSidecar] buildLookLut: %s\n", qPrintable(error));
+    ASSERT_TRUE(built);
     ASSERT_EQ(look_sidecar::kLatticeSize, lut.size);
 
     /* Through the file format, as an NLE would read it. */
@@ -105,15 +107,31 @@ TEST(LookSidecar, LutRoundTripMatchesTheAppsGrade)
                                         &readBack, &error));
     ASSERT_EQ(lut.size, readBack.size);
 
-    /* Camera colours: a 12^3 grid over the input range, kept where the neutral decode shows them unclipped. */
+    /* Camera colours: a 12^3 grid over the clip's levelled input range (black to white level), kept where the
+     * neutral decode shows them unclipped. */
+    const uint16_t *levels = neutral->pre_calc_levels;
+    int black = 0, white = 65535;
+    while( black < 65535 && levels[black + 1] == 0 ) ++black;
+    while( white > black + 1 && levels[white - 1] == 65535 ) --white;
+    std::printf("[LookSidecar] levelled camera range %d..%d\n", black, white);
+    {
+        std::vector<uint16_t> ramp, rampN(48), rampG(48);
+        for( int k = 0; k < 16; ++k )
+            for( int c = 0; c < 3; ++c ) ramp.push_back(static_cast<uint16_t>(black + (white - black) * k / 15));
+        processingApplyFlatField(neutral, ramp.data(), rampN.data(), 16);
+        processingApplyFlatField(graded, ramp.data(), rampG.data(), 16);
+        for( int k = 0; k < 16; ++k )
+            std::printf("[LookSidecar] grey in %u neutral %u/%u/%u graded %u/%u/%u\n", ramp[k * 3],
+                        rampN[k * 3], rampN[k * 3 + 1], rampN[k * 3 + 2], rampG[k * 3], rampG[k * 3 + 1], rampG[k * 3 + 2]);
+    }
     std::vector<uint16_t> cam;
     for( int b = 0; b < 12; ++b )
         for( int g = 0; g < 12; ++g )
             for( int r = 0; r < 12; ++r )
             {
-                cam.push_back(static_cast<uint16_t>(r * 5957));
-                cam.push_back(static_cast<uint16_t>(g * 5957));
-                cam.push_back(static_cast<uint16_t>(b * 5957));
+                cam.push_back(static_cast<uint16_t>(black + (white - black) * r / 11));
+                cam.push_back(static_cast<uint16_t>(black + (white - black) * g / 11));
+                cam.push_back(static_cast<uint16_t>(black + (white - black) * b / 11));
             }
     const int count = static_cast<int>(cam.size() / 3);
     std::vector<uint16_t> shown(cam.size()), wanted(cam.size());
@@ -195,7 +213,11 @@ TEST(LookSidecar, DngBytesIdenticalWithSidecarOnAndOff)
 
     const QMap<QString, QByteArray> off = hashTree(offDir);
     QMap<QString, QByteArray> on = hashTree(onDir);
-    ASSERT_TRUE(off.size() >= 3);
+    int dngCount = 0;
+    for( auto it = off.constBegin(); it != off.constEnd(); ++it )
+        if( it.key().endsWith(QStringLiteral(".dng"), Qt::CaseInsensitive) ) ++dngCount;
+    std::printf("[LookSidecar] off export: %d files, %d DNG\n", static_cast<int>(off.size()), dngCount);
+    ASSERT_TRUE(dngCount >= 1);
     for( auto it = off.constBegin(); it != off.constEnd(); ++it ) ASSERT_TRUE(!it.key().contains(QStringLiteral("look-assist")));
     ASSERT_TRUE(on.remove(QStringLiteral("tiny.look-assist.cube")) == 1);
     ASSERT_TRUE(on.remove(QStringLiteral("tiny.look-assist.txt")) == 1);

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 
 namespace look_sidecar {
 
@@ -123,10 +124,29 @@ bool buildLookLut( processingObject_t *graded, processingObject_t *neutral, int 
         return false;
     }
 
-    /* 1. A mid-grey operating point: the grey camera input the neutral decode shows at 0.45. */
-    double lo = 0.0, hi = 65535.0;
-    if( neutralGrey( neutral, hi ) < 0.45 ) lo = hi = 65535.0 / 4.0;
-    for( int i = 0; i < 24 && hi - lo > 0.5; ++i )
+    /* 1. A mid-grey operating point: the grey camera input the neutral decode shows at 0.45 (or, when the decode
+     * never gets that bright, at half its peak). One ladder render, then bisection inside the bracketing step. */
+    constexpr int kLadder = 256;
+    std::vector<uint16_t> ladder( kLadder * 3 ), ladderOut;
+    for( int k = 0; k < kLadder; ++k )
+        for( int c = 0; c < 3; ++c ) ladder[k * 3 + c] = toCode( 65535.0 * k / ( kLadder - 1 ) );
+    if( !render( neutral, ladder, &ladderOut ) )
+    {
+        if( error ) *error = QStringLiteral("neutral render failed");
+        return false;
+    }
+    double peak = 0.0;
+    for( int k = 0; k < kLadder; ++k ) peak = std::max( peak, ladderOut[k * 3 + 1] / 65535.0 );
+    const double greyTarget = std::min( 0.45, 0.5 * peak );
+    int step = 1;
+    while( step < kLadder && ladderOut[step * 3 + 1] / 65535.0 < greyTarget ) ++step;
+    if( peak <= 0.0 || step >= kLadder )
+    {
+        if( error ) *error = QStringLiteral("neutral decode shows no grey ramp (peak %1)").arg( peak, 0, 'f', 4 );
+        return false;
+    }
+    double lo = 65535.0 * ( step - 1 ) / ( kLadder - 1 ), hi = 65535.0 * step / ( kLadder - 1 );
+    for( int i = 0; i < 16 && hi - lo > 0.5; ++i )
     {
         const double mid = 0.5 * ( lo + hi );
         const double g = neutralGrey( neutral, mid );
@@ -135,37 +155,53 @@ bool buildLookLut( processingObject_t *graded, processingObject_t *neutral, int 
             if( error ) *error = QStringLiteral("neutral render failed");
             return false;
         }
-        if( g < 0.45 ) lo = mid; else hi = mid;
+        if( g < greyTarget ) lo = mid; else hi = mid;
     }
     const double grey = 0.5 * ( lo + hi );
-    const double delta = std::max( 64.0, grey * 0.04 );
-    if( grey + delta > 65535.0 )
-    {
-        if( error ) *error = QStringLiteral("neutral decode never reaches mid grey");
-        return false;
-    }
 
-    /* 2. Linearise the neutral decode around it: linear Rec.709 = A (x - b). */
-    std::vector<uint16_t> probe( 12 ), probeOut;
-    for( int k = 0; k < 4; ++k )
-        for( int c = 0; c < 3; ++c )
-            probe[k * 3 + c] = toCode( grey + ( k > 0 && c == k - 1 ? delta : 0.0 ) );
-    if( !render( neutral, probe, &probeOut ) )
-    {
-        if( error ) *error = QStringLiteral("neutral render failed");
-        return false;
-    }
+    /* 2. Linearise the neutral decode around it: linear Rec.709 = A (x - b), by central differences, widening
+     * the step if the decode is flat over the narrow one (16-bit quantisation, a crushed channel). */
+    std::vector<uint16_t> probe( 21 ), probeOut;
     double base[3], a[9], aInv[9];
-    for( int c = 0; c < 3; ++c ) base[c] = bt709Inverse( probeOut[c] / 65535.0 );
-    for( int col = 0; col < 3; ++col )
-        for( int row = 0; row < 3; ++row )
-        {
-            const double moved = bt709Inverse( probeOut[( col + 1 ) * 3 + row] / 65535.0 );
-            a[row * 3 + col] = ( moved - base[row] ) / ( probe[( col + 1 ) * 3 + col] - probe[col] );
-        }
-    if( !invert3x3( a, aInv ) )
+    bool invertible = false;
+    double delta = std::max( 64.0, grey * 0.04 );
+    for( int attempt = 0; attempt < 4 && !invertible; ++attempt, delta *= 3.0 )
     {
-        if( error ) *error = QStringLiteral("neutral decode is not invertible at mid grey");
+        for( int c = 0; c < 3; ++c ) probe[c] = toCode( grey );
+        for( int col = 0; col < 3; ++col )
+            for( int c = 0; c < 3; ++c )
+            {
+                probe[( 1 + col ) * 3 + c] = toCode( grey + ( c == col ? delta : 0.0 ) );
+                probe[( 4 + col ) * 3 + c] = toCode( grey - ( c == col ? delta : 0.0 ) );
+            }
+        if( !render( neutral, probe, &probeOut ) )
+        {
+            if( error ) *error = QStringLiteral("neutral render failed");
+            return false;
+        }
+        for( int c = 0; c < 3; ++c ) base[c] = bt709Inverse( probeOut[c] / 65535.0 );
+        for( int col = 0; col < 3; ++col )
+        {
+            const double span = double( probe[( 1 + col ) * 3 + col] ) - double( probe[( 4 + col ) * 3 + col] );
+            for( int row = 0; row < 3; ++row )
+            {
+                const double up = bt709Inverse( probeOut[( 1 + col ) * 3 + row] / 65535.0 );
+                const double down = bt709Inverse( probeOut[( 4 + col ) * 3 + row] / 65535.0 );
+                a[row * 3 + col] = span > 0.0 ? ( up - down ) / span : 0.0;
+            }
+        }
+        invertible = invert3x3( a, aInv );
+    }
+    if( !invertible )
+    {
+        if( error )
+            *error = QStringLiteral("neutral decode is not invertible at mid grey (grey %1 shows %2/%3/%4;"
+                                    " d/dR %5/%6/%7 d/dG %8/%9/%10 d/dB %11/%12/%13)")
+                         .arg( grey, 0, 'f', 1 )
+                         .arg( probeOut[0] ).arg( probeOut[1] ).arg( probeOut[2] )
+                         .arg( a[0], 0, 'g', 3 ).arg( a[3], 0, 'g', 3 ).arg( a[6], 0, 'g', 3 )
+                         .arg( a[1], 0, 'g', 3 ).arg( a[4], 0, 'g', 3 ).arg( a[7], 0, 'g', 3 )
+                         .arg( a[2], 0, 'g', 3 ).arg( a[5], 0, 'g', 3 ).arg( a[8], 0, 'g', 3 );
         return false;
     }
 
@@ -192,35 +228,84 @@ bool buildLookLut( processingObject_t *graded, processingObject_t *neutral, int 
                 }
             }
 
-    std::vector<uint16_t> in( n * 3 ), out;
-    for( int iteration = 0; iteration < 16; ++iteration )
+    /* Damped Newton per point with a local Jacobian (forward differences, one batched render of the point and
+     * its three nudges per iteration): the neutral decode is far from linear across the lattice (levels clip,
+     * the transfer toe), so the mid-grey Jacobian alone stalls. The mid-grey inverse is the fallback whenever
+     * the local one is singular (a clipped channel). */
+    std::vector<uint16_t> in( n * 3 ), out, batch( n * 12 ), batchOut;
+    std::vector<double> damping( n, 1.0 );
+    const bool debug = qEnvironmentVariableIsSet( "MLVAPP_LOOK_SIDECAR_DEBUG" );
+    if( debug )
+        std::fprintf( stderr, "[LOOK_SIDECAR_DEBUG] grey=%.1f peak=%.4f target=%.4f base=%.4f/%.4f/%.4f\n",
+                      grey, peak, greyTarget, base[0], base[1], base[2] );
+    for( int iteration = 0; iteration < 24; ++iteration )
     {
-        for( int k = 0; k < n * 3; ++k ) in[k] = toCode( x[k] );
-        if( !render( neutral, in, &out ) )
+        for( int i = 0; i < n; ++i )
+        {
+            const double h = std::max( 16.0, 0.01 * ( x[i * 3] + x[i * 3 + 1] + x[i * 3 + 2] ) / 3.0 );
+            for( int v = 0; v < 4; ++v )
+                for( int c = 0; c < 3; ++c )
+                {
+                    double value = x[i * 3 + c];
+                    if( v > 0 && c == v - 1 ) value = value + h <= 65535.0 ? value + h : value - h;
+                    batch[( i * 4 + v ) * 3 + c] = toCode( value );
+                }
+        }
+        if( !render( neutral, batch, &batchOut ) )
         {
             if( error ) *error = QStringLiteral("neutral render failed");
             return false;
         }
         for( int i = 0; i < n; ++i )
         {
-            double err = 0.0, residual[3];
+            const uint16_t *at = &batchOut[( i * 4 ) * 3];
+            double err = 0.0, residual[3], shownLin[3];
             for( int c = 0; c < 3; ++c )
             {
-                const double shown = out[i * 3 + c] / 65535.0;
+                const double shown = at[c] / 65535.0;
                 err = std::max( err, std::fabs( shown - target[i * 3 + c] ) );
-                residual[c] = linTarget[i * 3 + c] - bt709Inverse( shown );
+                shownLin[c] = bt709Inverse( shown );
+                residual[c] = linTarget[i * 3 + c] - shownLin[c];
             }
-            if( err < bestErr[i] )
+            if( err > bestErr[i] )
             {
-                bestErr[i] = err;
-                for( int c = 0; c < 3; ++c ) bestX[i * 3 + c] = in[i * 3 + c];
+                /* The last step made it worse: back to the best point, half the step from there next time. */
+                for( int c = 0; c < 3; ++c ) x[i * 3 + c] = bestX[i * 3 + c];
+                damping[i] = std::max( 0.02, damping[i] * 0.5 );
+                continue;
             }
+            bestErr[i] = err;
+            for( int c = 0; c < 3; ++c ) bestX[i * 3 + c] = x[i * 3 + c];
+            damping[i] = std::min( 1.0, damping[i] * 1.5 );
+            if( debug && ( i == n / 2 || i == n - 1 || i == ( size * size + size + 1 ) * ( size / 4 ) ) )
+                std::fprintf( stderr, "[LOOK_SIDECAR_DEBUG] it=%d i=%d x=%.0f/%.0f/%.0f shown=%u/%u/%u target=%.3f/%.3f/%.3f\n",
+                              iteration, i, x[i * 3], x[i * 3 + 1], x[i * 3 + 2], at[0], at[1], at[2],
+                              target[i * 3], target[i * 3 + 1], target[i * 3 + 2] );
+
+            double local[9], localInv[9];
+            for( int col = 0; col < 3; ++col )
+            {
+                const double span = double( batch[( i * 4 + 1 + col ) * 3 + col] ) - double( batch[( i * 4 ) * 3 + col] );
+                for( int row = 0; row < 3; ++row )
+                {
+                    const double moved = bt709Inverse( batchOut[( i * 4 + 1 + col ) * 3 + row] / 65535.0 );
+                    local[row * 3 + col] = span != 0.0 ? ( moved - shownLin[row] ) / span : 0.0;
+                }
+            }
+            const double *useInv = invert3x3( local, localInv ) ? localInv : aInv;
             for( int c = 0; c < 3; ++c )
             {
                 double step = 0.0;
-                for( int k = 0; k < 3; ++k ) step += aInv[c * 3 + k] * residual[k];
-                x[i * 3 + c] = std::min( 65535.0, std::max( 0.0, x[i * 3 + c] + step ) );
+                for( int k = 0; k < 3; ++k ) step += useInv[c * 3 + k] * residual[k];
+                step = std::max( -16384.0, std::min( 16384.0, step ) );
+                x[i * 3 + c] = std::min( 65535.0, std::max( 0.0, x[i * 3 + c] + damping[i] * step ) );
             }
+        }
+        if( debug )
+        {
+            int reached = 0;
+            for( int i = 0; i < n; ++i ) reached += bestErr[i] <= 1.5 / 255.0;
+            std::fprintf( stderr, "[LOOK_SIDECAR_DEBUG] it=%d reachable=%d/%d\n", iteration, reached, n );
         }
     }
 

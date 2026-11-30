@@ -161,6 +161,9 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     processingSetGradientEnable( processing, receipt->isGradientEnabled() );
     processingSetGradientExposure( processing, exposureGradientStops( receipt->gradientExposure() ) );
     processingSetSimpleContrastGradient( processing, contrastGradient( receipt->gradientContrast() ) );
+    /* An analysis clone (processingCloneForAnalysis) has no frame-sized masks: it is never run on a frame, so
+     * there is nothing to draw (LookSidecar evaluates flat fields, where the masks do not apply). */
+    if( processing->gradient_mask )
     {
         double endX = 0.0, endY = 0.0;
         gradientEndPoint( receipt->gradientStartX(), receipt->gradientStartY(),
@@ -267,7 +270,7 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         CdngSequenceExport::effectiveStretchFactors( receipt->stretchFactorX(), receipt->stretchFactorY(),
                                                      getMlvAspectRatio( mlvObject ), &stretchX, &stretchY );
         processingSetVignetteStrength( processing, vignetteStrength( receipt->vignetteStrength() ) );
-        processingSetVignetteMask( processing,
+        if( processing->vignette_mask ) processingSetVignetteMask( processing,
                                    getMlvWidth( mlvObject ), getMlvHeight( mlvObject ),
                                    vignetteRadius( receipt->vignetteRadius() ),
                                    vignetteShape( receipt->vignetteShape() ),
