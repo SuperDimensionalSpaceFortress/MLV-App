@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -71,18 +72,26 @@ def _spawn_lines(source: str) -> list[int]:
             functions.update((alias.asname or alias.name) for alias in node.names if alias.name in SPAWN_APIS)
     lines = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in modules and func.attr in SPAWN_APIS:
+        # adversary 7a2ddc0d-A4: a spawn API is an offender wherever it is NAMED, not only where it is called, so `spawn = subprocess.run`,
+        # `getattr(subprocess, "run")` and `from subprocess import *` cannot hide the call from the guard.
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and node.attr in SPAWN_APIS:
             lines.append(node.lineno)
-        elif isinstance(func, ast.Name) and func.id in functions:
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess" and any(a.name == "*" or a.name in SPAWN_APIS for a in node.names):
             lines.append(node.lineno)
-    return sorted(lines)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in functions:
+                lines.append(node.lineno)
+            elif node.func.id in {"getattr", "__import__", "eval", "exec"} and node.args:
+                first = node.args[0]
+                if (isinstance(first, ast.Name) and first.id in modules) or (isinstance(first, ast.Constant) and first.value == "subprocess"):
+                    lines.append(node.lineno)
+    return sorted(set(lines))
 
 
 def _wrapper_strips_prefix(text: str, prefix: str) -> bool:
     """A LIVE (non-comment) line of the wrapper removes environment entries whose name is ``-like '<prefix>*'``."""
+    text = re.sub(r"<#.*?#>", "", text, flags=re.S)  # adversary 7a2ddc0d-A5: a block comment is not a rule. (A dead branch or a here-string is
+    # not seen by this textual guard; the behavioural wrapper tests below prove the LIVE strip, which is the real pin.)
     for line in text.splitlines():
         code = line.lstrip()
         if code.startswith("#"):
@@ -186,6 +195,9 @@ class SharedGitHelperTests(unittest.TestCase):
             "variable": "import subprocess\ncmd = ['git']\nsubprocess.check_output(cmd)\n",
             "from-import alias": "from subprocess import run as raw_git\nraw_git(['git'], stdout=-1)\n",
             "module alias": "import subprocess as sp\nsp.Popen(['git'])\n",
+            "bound to a name": "import subprocess\nspawn = subprocess.run\nspawn(['git', 'ls-files'], creationflags=0x08000000)\n",
+            "getattr": "import subprocess\nrun = getattr(subprocess, 'run')\nrun(['git'])\n",
+            "star import": "from subprocess import *\nrun(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertEqual(len(_spawn_lines(source)), 1, source)
@@ -202,6 +214,7 @@ class SharedGitHelperTests(unittest.TestCase):
         self.assertTrue(_wrapper_strips_prefix(live, "GIT_"))
         self.assertFalse(_wrapper_strips_prefix("# " + live, "GIT_"))
         self.assertFalse(_wrapper_strips_prefix("# disabled old rule: -like 'GIT_*' .Remove(\n", "GIT_"))
+        self.assertFalse(_wrapper_strips_prefix("<#\n" + live + "#>\n", "GIT_"))
         self.assertFalse(_wrapper_strips_prefix(live.replace("GIT_", "GITX_"), "GIT_"))
 
     # adversary 4703cce6-A1: stripping EVERY GIT_* also stripped GIT_CONFIG_* entries that carry `safe.directory`, so a checkout owned by
@@ -224,6 +237,25 @@ class SharedGitHelperTests(unittest.TestCase):
                 self.assertEqual(git_env.safe_directory_config_args({"GIT_CONFIG_COUNT": bad, "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "v"}),
                                  [] if bad in ("", "x", "-1", "1.5") else ["-c", "safe.directory=v"])
         self.assertEqual(git_env.safe_directory_config_args({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "safe.directory"}), [], "a key with no value is skipped")
+
+    def test_the_entry_count_is_never_a_cap_or_a_crash(self) -> None:
+        # adversary 7a2ddc0d-A1 / A2: an entry past index 255 was silently dropped, and a count of 5000 zeros then 1 made int() raise
+        # ValueError out of the extractor. The entries that EXIST are read, whatever the count's spelling or size.
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        env = {"GIT_CONFIG_COUNT": "257"}
+        for index in range(257):
+            env[f"GIT_CONFIG_KEY_{index}"] = "safe.directory"
+            env[f"GIT_CONFIG_VALUE_{index}"] = f"C:/r{index}"
+        args = git_env.safe_directory_config_args(env)
+        self.assertEqual(len(args), 2 * 257)
+        self.assertEqual(args[-1], "safe.directory=C:/r256", "the last entry survives")
+        padded = {"GIT_CONFIG_COUNT": "0" * 5000 + "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "v"}
+        self.assertEqual(git_env.safe_directory_config_args(padded), ["-c", "safe.directory=v"])
+        huge = {"GIT_CONFIG_COUNT": "9" * 5000, "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "v"}
+        self.assertEqual(git_env.safe_directory_config_args(huge), ["-c", "safe.directory=v"])
+        self.assertEqual(git_env.safe_directory_config_args({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": "v"}), [],
+                         "an index at or past the count is not an entry")
 
     def test_run_git_passes_the_safe_directory_entries_and_no_git_variable(self) -> None:
         from unittest import mock  # noqa: PLC0415
@@ -330,12 +362,25 @@ class OldExtractorRefusalTests(unittest.TestCase):
         # safe.directory over. GIT_CONFIG_COUNT/KEY_n/VALUE_n now reach the CLI (which keeps only safe.directory); nothing else does.
         self.extractor.write_text(
             "import os, sys\n"
-            "sys.stderr.write('SEEN=' + ','.join(sorted(k for k in os.environ if k.upper().startswith('GIT_'))) + ';\\n')\n"
+            "sys.stderr.write('SEEN=' + ','.join(f'{k}={os.environ[k]}' for k in sorted(os.environ) if k.upper().startswith('GIT_')) + ';\\n')\n"
             "sys.exit(3)\n", encoding="utf-8")
-        result = self._install(env_extra={"GIT_INDEX_FILE": "x", "GIT_DIR": "y", "GIT_TRACE": "z", "GIT_CONFIG_COUNT": "1",
-                                          "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/r", "GIT_CONFIG_GLOBAL": "g"})
-        seen = result["reason"].split("SEEN=", 1)[1].split(";", 1)[0]
-        self.assertEqual(seen, "GIT_CONFIG_COUNT,GIT_CONFIG_KEY_0,GIT_CONFIG_VALUE_0")
+
+        def seen(env_extra: dict) -> str:
+            result = self._install(env_extra=env_extra)
+            return result["reason"].split("SEEN=", 1)[1].split(";", 1)[0]
+
+        base = {"GIT_INDEX_FILE": "x", "GIT_DIR": "y", "GIT_TRACE": "z", "GIT_CONFIG_GLOBAL": "g"}
+        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r")),
+                         "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
+        # adversary 7a2ddc0d-A3: an inherited NON-safe.directory entry (core.bare=not-a-bool makes git exit 128; core.worktree re-aims it) is
+        # not restored; the safe.directory entry is renumbered to index 0 so the pair stays contiguous.
+        self.assertEqual(
+            seen(dict(base, GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool", GIT_CONFIG_KEY_1="Safe.Directory",
+                      GIT_CONFIG_VALUE_1="C:/r", GIT_CONFIG_KEY_2="core.worktree", GIT_CONFIG_VALUE_2="C:/elsewhere")),
+            "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
+        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool")), "")
+        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="0" * 5000 + "1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r")),
+                         "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
 
 
 if __name__ == "__main__":
