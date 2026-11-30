@@ -1781,7 +1781,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         mono = [ln for ln in wvq.replace("\r\n", "\n").splitlines() if not ln.strip().startswith("#") and "(Get-WaitNowUtc) - $t0).TotalSeconds" in ln]
         tags = []
         for ln in mono:
-            m = re.search(r'Write-Gate "(\$verdict|[A-Z_]+)', ln)
+            # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): a refusal report is written by Write-GateRefusal (stdout only under a hard cutoff), a verdict by Write-Gate
+            m = re.search(r'Write-Gate(?:Refusal)? "(\$verdict|[A-Z_]+)', ln)
             self.assertIsNotNone(m, ln)
             tag = m.group(1)
             if tag == "GATE_CUTOFF":
@@ -1789,6 +1790,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             tags.append(tag)
         self.assertEqual(sorted(tags), sorted([
             "GATE_CUTOFF:before-write", "GATE_CUTOFF:before-submit", "GATE_CUTOFF:after-probe",
+            "GATE_CUTOFF:before-verdict",   # r8 (adversary-0058c874.json A1): Stop-AtHardCutoffBeforeVerdict, one report spelling shared by both verdict asks
+            "GATE_CUTOFF:um-run-waits",     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): too little left before the hard cutoff for um-run's cut waits
+            "GATE_CUTOFF:gate-read",        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (sol S1, adversary-6b6d0739.json A1): the queue gate's share reads reached the hard cutoff
+            "GATE_CUTOFF:startup",          # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r1 (adversary-23f9e1d1.json A2): an expired hard cutoff creates nothing (the work dir's creation is behind the ask)
+            "GATE_CUTOFF:before-job-write", # LEGS-2 r1 (adversary-915c99c5.json A1): the cutoff passed while the job file was being prepared, nothing written
             "VENUE_QUIET_UNKNOWN", "FOREIGN_FLOOR", "$verdict",
         ]), mono)
         # every other waitedSec report (GATE_BUSY) subtracts $t0 from $now, which is itself Get-WaitNowUtc (asserted above): no third spelling
