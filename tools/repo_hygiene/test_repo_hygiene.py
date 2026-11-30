@@ -200,6 +200,8 @@ def merge_group_trigger_problem(trigger_section: str) -> str | None:
 # condition would look at the whole upstream chain, so a failed route would skip them all; this one looks at
 # the dispatch job alone and still stops on a cancelled run.
 DISPATCH_ORDER_IF = "    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"
+# These six may be skipped when the gate fails: the Windows hygiene aggregate (a required context that
+# runs under `always()`) fails on any result but success.
 DISPATCH_ORDER_JOBS = [
     "repo-hygiene-python-windows-shard",
     "repo-hygiene-python-windows-containment",
@@ -207,8 +209,75 @@ DISPATCH_ORDER_JOBS = [
     "repo-hygiene-python-windows-guardrails-heavy",
     "repo-hygiene-python-windows-slot-heavy",
     "repo-hygiene-python-windows-unittest-heavy",
-    "batch-compile",
 ]
+# CI-TESTS-WALL-TIME-1 r4 (B1): a required context with no aggregate must never be skipped, because GitHub
+# accepts a skipped required check. Batch Compile runs under `always()` and its first step fails unless
+# the gate succeeded, so a failed or cancelled gate leaves the context red, not skipped.
+DISPATCH_ORDER_ALWAYS_IF = "    if: ${{ always() }}"
+DISPATCH_ORDER_REQUIRED_JOBS = ["batch-compile"]
+REQUIRED_CONTEXT_NAMES = (
+    "Repo Hygiene Python (ubuntu-latest)",
+    "Repo Hygiene Python (windows-latest)",
+    "Batch Compile",
+    "Windows Product Oracles",
+    "Windows GUI Pilot",
+)
+# Windows GUI Pilot predates this card: `always() && !cancelled()` skips it only when the whole run is
+# cancelled, and the two aggregates (`always()`) still fail that run. Pinned at "gui_job" in
+# test_workflow_protected_check_routes_are_exact; moving it to `always()` is a separate change.
+CANCEL_ONLY_SKIP_REQUIRED_JOBS = {"windows-gui-pilot"}
+
+
+def required_context_skip_problems(
+    workflow_text: str, required_names: tuple[str, ...] = REQUIRED_CONTEXT_NAMES
+) -> list[str]:
+    """Why a required check context could read as passing without its work having passed.
+
+    GitHub counts a skipped required check as satisfied, so every required context must either carry no
+    job-level `if:`, or run under `always()` with a first step that fails unless every job it needs
+    succeeded. `always() && !cancelled()` is accepted only for the jobs named in
+    CANCEL_ONLY_SKIP_REQUIRED_JOBS; any other condition can be false with nothing to turn that into a failure.
+    """
+    workflow = workflow_text.replace("\r\n", "\n")
+    jobs_text = workflow[workflow.index("\njobs:") :]
+    matches = list(re.finditer(r"(?m)^  ([a-z0-9-]+):$", jobs_text))
+    found: dict[str, tuple[str, str, str]] = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(jobs_text)
+        header, _, steps = jobs_text[match.start() : end].partition("\n    steps:\n")
+        header = re.sub(r"(?m)^\s*#.*$", "", header)
+        name = re.search(r"(?m)^    name: (.+)$", header)
+        if name and name.group(1).strip() in required_names:
+            found[name.group(1).strip()] = (match.group(1), header, steps)
+    problems: list[str] = []
+    for required in required_names:
+        if required not in found:
+            problems.append(f"{required}: no job carries this name")
+            continue
+        job_id, header, steps = found[required]
+        conditions = [c.strip() for c in re.findall(r"(?m)^    if:[ \t]*(.*)$", header)]
+        if not conditions:
+            continue
+        if conditions == ["${{ always() && !cancelled() }}"] and job_id in CANCEL_ONLY_SKIP_REQUIRED_JOBS:
+            continue
+        if conditions != ["${{ always() }}"]:
+            problems.append(f"{required} ({job_id}): `if: {conditions}` can skip the required check")
+            continue
+        needed: list[str] = []
+        for needs in re.findall(r"(?m)^    needs:[ \t]*(.*)$", header):
+            needed += [n.strip() for n in needs.strip("[]").split(",") if n.strip()]
+        first_step = re.split(r"\n      - ", "\n" + steps, maxsplit=2)[1] if steps.strip() else ""
+        for need in needed:
+            if f"needs.{need}.result" not in steps:
+                problems.append(f"{required} ({job_id}): never reads needs.{need}.result")
+        if needed and not (
+            "needs." in first_step
+            and ".result" in first_step
+            and "success" in first_step
+            and re.search(r"\bthrow\b|\bexit 1\b|\btest \"", first_step)
+        ):
+            problems.append(f"{required} ({job_id}): first step does not fail unless its needs succeeded")
+    return problems
 SLOT_HEAVY_PATHS = [
     "tests\\coordination\\test_heavy_slot_ab.py",
     "tests\\coordination\\test_heavy_slot_order_proof.py",
@@ -1516,11 +1585,90 @@ class RepoHygieneTests(unittest.TestCase):
                 gated.append(job_id)
                 with self.subTest(job=job_id):
                     self.assertRegex(header, r"(?m)^    needs: windows-dispatch-order$")
-                    self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_IF])
-        self.assertEqual(sorted(gated), sorted(DISPATCH_ORDER_JOBS))
+                    if job_id in DISPATCH_ORDER_REQUIRED_JOBS:
+                        # A required context must never be skipped: it runs under `always()` and its
+                        # first step fails unless the gate succeeded (the cancelled-run and gate-failure
+                        # inputs both end red, never condition-skipped).
+                        self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_ALWAYS_IF])
+                        steps = self._workflow_job(workflow, job_id).split("\n    steps:\n", 1)[1]
+                        first_step = re.sub(r"(?m)^\s*#.*$", "", ("\n" + steps).split("\n      - ")[1])
+                        self.assertIn("DISPATCH_RESULT: ${{ needs.windows-dispatch-order.result }}", first_step)
+                        self.assertIn("if ($env:DISPATCH_RESULT -ne 'success') { throw", first_step)
+                    else:
+                        self.assertEqual(re.findall(r"(?m)^    if:.*$", header), [DISPATCH_ORDER_IF])
+        self.assertEqual(sorted(gated), sorted(DISPATCH_ORDER_JOBS + DISPATCH_ORDER_REQUIRED_JOBS))
         gate = self._workflow_job(workflow, "windows-dispatch-order")
         self.assertIn("    needs: protected-check-route\n    if: ${{ always() }}\n", gate)
-        self.assertNotIn("\n      - uses:", gate, "the gate checks out and installs nothing, so it cannot fail on its own")
+        self.assertNotIn(
+            "\n      - uses:",
+            gate,
+            "the gate checks out and installs nothing, so only an infrastructure failure can fail it",
+        )
+
+    def test_no_required_context_can_be_condition_skipped(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r4 B1 and its sibling sweep: GitHub counts a skipped required check as
+        # passing, so each of the five required contexts needs no `if:`, or `always()` plus a first step
+        # that throws when its upstream did not succeed.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(required_context_skip_problems(workflow), [])
+
+        # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
+        skippable = workflow.replace(
+            "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30",
+            "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"
+            "    runs-on: windows-latest\n    timeout-minutes: 30",
+        )
+        self.assertNotEqual(skippable, workflow)
+        problems = required_context_skip_problems(skippable)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("Batch Compile (batch-compile)", problems[0])
+
+        # `always()` without the first-step throw is the same hole.
+        no_first_step = workflow.replace(
+            "if ($env:DISPATCH_RESULT -ne 'success') { throw", "if ($env:DISPATCH_RESULT -eq 'never') { Write-Output"
+        )
+        self.assertNotEqual(no_first_step, workflow)
+        problems = required_context_skip_problems(no_first_step)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("Batch Compile (batch-compile)", problems[0])
+
+        # The same hole on the other required contexts is found too, not only on Batch Compile.
+        for job_id, name in (
+            ("repo-hygiene-python", "Repo Hygiene Python (ubuntu-latest)"),
+            ("repo-hygiene-python-windows", "Repo Hygiene Python (windows-latest)"),
+            ("windows-product-oracles", "Windows Product Oracles"),
+        ):
+            with self.subTest(job=job_id):
+                job = self._workflow_job(workflow, job_id)
+                self.assertIn("\n    if: ${{ always() }}\n", job)
+                mutated = workflow.replace(job, job.replace("\n    if: ${{ always() }}\n", "\n    if: ${{ !cancelled() }}\n"))
+                self.assertNotEqual(mutated, workflow)
+                found = required_context_skip_problems(mutated)
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(name, found[0])
+        gui = self._workflow_job(workflow, "windows-gui-pilot")
+        self.assertIn("\n    if: ${{ always() && !cancelled() }}\n", gui)
+        self.assertEqual(
+            len(required_context_skip_problems(workflow.replace(gui, gui.replace("always() && !cancelled()", "!cancelled()")))), 1
+        )
+        # A renamed or removed required job is a problem, not a silent pass.
+        self.assertEqual(
+            required_context_skip_problems(workflow.replace("    name: Batch Compile\n", "    name: Batch Build\n")),
+            ["Batch Compile: no job carries this name"],
+        )
+
+    def test_route_validators_name_only_the_provider_only_reason(self) -> None:
+        # CI-TESTS-WALL-TIME-1 r4 N1: the tooling-only N/A route is gone, so the validators' error text
+        # must describe the one reason they accept.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertNotIn("non-product reason", workflow)
+        for label in ("product", "GUI"):
+            with self.subTest(route=label):
+                self.assertIn(
+                    f"if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {{\n"
+                    f'            throw "{label} N/A lacks the exact provider-only reason"\n',
+                    workflow,
+                )
 
     def test_heavy_slot_files_run_in_exactly_one_windows_job(self) -> None:
         # CI-TESTS-WALL-TIME-1: the three slowest files of shard 8's guardrails step.
