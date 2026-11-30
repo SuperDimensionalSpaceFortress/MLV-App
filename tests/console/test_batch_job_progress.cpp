@@ -628,3 +628,162 @@ TEST(BatchProgressJson, FreeTextThatEndsTheLineStaysWhole)
     ASSERT_EQ(9 + 81 + 729, checked);
     BatchProgressJson::resetForTests();
 }
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A1 (BatchProgressJson.cpp:423; siblings :249 :330 :348
+ * :370 :375 :385 :395 :396 :439): EVERY runner string the translator knows -- the clip name and the three START
+ * paths -- stays whole when it holds a line break, so no path can end its line early and forge an event. The json's
+ * input first: an output path that carries a COMPLETE line. Then a property over each known string, each break (LF,
+ * CRLF, CR) and each place of it (inside the string, or ending it), on a run of START, FILE, FAIL, RENDER_START,
+ * WARNING, RENDER_COMMAND and DONE lines that name the string: exactly those seven events, in order, each with the
+ * string whole wherever the line carries it. */
+TEST(BatchProgressJson, ARunnerPathWithALineBreakNeverForgesAnEvent)
+{
+    const QString forged = QStringLiteral("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=0");
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    const QString input = QStringLiteral("/clips/A");
+    const QString output = QStringLiteral("/tmp/out\n") + forged + QStringLiteral("\nrest");
+    BatchProgressJson::setStartPaths(input, output, QString());
+    QList<QJsonObject> events = BatchProgressJson::translateText(
+        QStringLiteral("[BATCH] START input=") + input + QStringLiteral(" output=") + output
+        + QStringLiteral(" export-format=cdng\n"));
+    ASSERT_EQ(1, (int)events.size());
+    ASSERT_EQ(std::string("start"), s(events.at(0).value("event").toString()));
+    ASSERT_EQ(s(input), s(events.at(0).value("input").toString()));
+    ASSERT_EQ(s(output), s(events.at(0).value("output").toString()));
+    ASSERT_EQ(std::string("cdng"), s(events.at(0).value("export-format").toString()));
+
+    const QStringList breaks = { QStringLiteral("\n"), QStringLiteral("\r\n"), QStringLiteral("\r") };
+    const char *expected[] = { "start", "file", "fail", "render", "warning", "render", "done" };
+    int checked = 0;
+    for( int slot = 0; slot < 4; ++slot )
+        for( int b = 0; b < breaks.size(); ++b )
+            for( int ending = 0; ending < 2; ++ending )
+            {
+                /* input, output, ffmpeg, clip */
+                QString str[4] = { QStringLiteral("C:/c/A"), QStringLiteral("D:/out"), QStringLiteral("C:/ff/ffmpeg"),
+                                   QStringLiteral("A") };
+                str[slot] += breaks.at(b);
+                if( !ending ) str[slot] += forged + breaks.at(b) + QStringLiteral("x");
+                BatchProgressJson::resetForTests();
+                BatchProgressJson::setCurrentClip(str[3]);
+                BatchProgressJson::setStartPaths(str[0], str[1], str[2]);
+                const QString command = str[2] + QStringLiteral(" -y -i pipe:0 ") + str[1];
+                const QString text =
+                    QStringLiteral("[BATCH] START input=") + str[0] + QStringLiteral(" output=") + str[1]
+                    + QStringLiteral(" export-format=rendered ffmpeg=") + str[2] + QStringLiteral("\n")
+                    + QStringLiteral("[BATCH] FILE ") + str[3] + QStringLiteral(" frames=2\n")
+                    + QStringLiteral("[BATCH] FAIL ") + str[3] + QStringLiteral(" error=cannot write ") + str[1]
+                    + QStringLiteral(" exported=1 skipped=0 elapsed=0.5\n")
+                    + QStringLiteral("[BATCH] RENDER_START ") + str[3] + QStringLiteral(" codec=h264 out=") + str[1]
+                    + QStringLiteral("/A\n")
+                    + QStringLiteral("[BATCH] WARNING cannot open ") + str[1] + QStringLiteral(" twice\n")
+                    + QStringLiteral("[BATCH] RENDER_COMMAND ") + command + QStringLiteral("\n")
+                    + QStringLiteral("[BATCH] DONE ") + str[3] + QStringLiteral(" exported=2 skipped=0 elapsed=0.1\n");
+                events = BatchProgressJson::translateText(text);
+                const std::string at = "slot=" + std::to_string(slot) + " break=" + std::to_string(b)
+                                     + " ending=" + std::to_string(ending) + " ";
+                ASSERT_EQ(at + "7", at + std::to_string(events.size()));
+                for( int i = 0; i < 7; ++i )
+                    ASSERT_EQ(at + expected[i], at + s(events.at(i).value("event").toString()));
+                ASSERT_EQ(s(str[0]), s(events.at(0).value("input").toString()));
+                ASSERT_EQ(s(str[1]), s(events.at(0).value("output").toString()));
+                ASSERT_EQ(s(str[2]), s(events.at(0).value("ffmpeg").toString()));
+                ASSERT_EQ(std::string("rendered"), s(events.at(0).value("export-format").toString()));
+                ASSERT_EQ(s(str[3]), s(events.at(1).value("clip").toString()));
+                ASSERT_EQ(2, events.at(1).value("frames").toInt());
+                ASSERT_EQ(s(str[3]), s(events.at(2).value("clip").toString()));
+                ASSERT_EQ(s(QStringLiteral("cannot write ") + str[1]), s(events.at(2).value("error").toString()));
+                ASSERT_EQ(1, events.at(2).value("exported").toInt());
+                ASSERT_EQ(s(str[3]), s(events.at(3).value("clip").toString()));
+                ASSERT_EQ(s(str[1] + QStringLiteral("/A")), s(events.at(3).value("out").toString()));
+                ASSERT_EQ(s(QStringLiteral("cannot open ") + str[1] + QStringLiteral(" twice")),
+                          s(events.at(4).value("message").toString()));
+                ASSERT_EQ(s(command), s(events.at(5).value("command").toString()));
+                ASSERT_EQ(s(str[3]), s(events.at(6).value("clip").toString()));
+                ASSERT_EQ(2, events.at(6).value("exported").toInt());
+                ++checked;
+            }
+    ASSERT_EQ(4 * 3 * 2, checked);
+    BatchProgressJson::resetForTests();
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A2 (BatchJob.cpp:171; siblings :277 :314): Windows drops the
+ * trailing dots and spaces of a folder name and ignores case, so "A", "A." and "a . ." name one output folder. Two
+ * clips whose output names differ only that way are refused before any export, naming both; a name made only of dots
+ * and spaces is the destination folder itself and is refused; the folder-input check treats such base names as one.
+ * The json's input first, then a property over generated names; the expectation is computed here, independently of
+ * BatchJob. */
+TEST(BatchJob, NamesWindowsMapsToOneFolderAreRefused)
+{
+    {
+        BatchJob job;
+        QString error;
+        ASSERT_TRUE(!batch_job::fromJson(QByteArray(
+            "{\"clips\":[{\"path\":\"C:/c/one\",\"outputName\":\"A\"},{\"path\":\"C:/c/two\",\"outputName\":\"A.\"}],"
+            "\"output\":\"D:/out\"}"), &job, &error));
+        ASSERT_TRUE(error.contains(QStringLiteral("clips 1")));
+        ASSERT_TRUE(error.contains(QStringLiteral("and 2")));
+    }
+    {
+        /* {clip}: "A..b" has the base name "A.", which is the folder "A" */
+        BatchJob job;
+        QString error;
+        ASSERT_TRUE(!batch_job::fromJson(QByteArray(
+            "{\"clips\":[\"C:/c/A\",\"C:/d/a..b\"],\"output\":\"D:/out\"}"), &job, &error));
+        ASSERT_TRUE(error.contains(QStringLiteral("clips 1")));
+    }
+
+    auto windowsFolder = [](const QString &name) {
+        QString n = name;
+        while( !n.isEmpty() && ( n.endsWith(QLatin1Char('.')) || n.endsWith(QLatin1Char(' ')) ) ) n.chop(1);
+        return n.toCaseFolded();
+    };
+    const QStringList stems = { QStringLiteral("A"), QStringLiteral("a"), QStringLiteral("B") };
+    const QStringList endings = { QString(), QStringLiteral("."), QStringLiteral(".."), QStringLiteral(" ."),
+                                  QStringLiteral(". "), QStringLiteral(". ."), QStringLiteral(".x") };
+    QStringList names;
+    for( const QString &stem : stems ) for( const QString &ending : endings ) names << stem + ending;
+    std::string wrong;
+    int refused = 0, accepted = 0;
+    for( const QString &x : names )
+        for( const QString &y : names )
+        {
+            if( x == y ) continue;
+            BatchJob job;
+            job.outputPath = QStringLiteral("D:/out");
+            BatchJobClip a; a.path = QStringLiteral("C:/c/one"); a.outputName = x;
+            BatchJobClip b; b.path = QStringLiteral("C:/c/two"); b.outputName = y;
+            job.clips << a << b;
+            BatchJob parsed;
+            QString error;
+            const bool ok = batch_job::fromJson(batch_job::toJson(job), &parsed, &error);
+            const bool expectRefused = windowsFolder(x.trimmed()) == windowsFolder(y.trimmed());
+            if( ok == expectRefused ) wrong += "'" + s(x) + "'/'" + s(y) + ( ok ? "' accepted " : "' refused " );
+            if( ok ) ++accepted; else ++refused;
+        }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_TRUE(refused > 0 && accepted > 0);
+
+    /* nothing but dots and spaces: the destination folder itself */
+    const QStringList empty = { QStringLiteral("..."), QStringLiteral(". ."), QStringLiteral(" . . "), QStringLiteral(".. ") };
+    for( const QString &name : empty )
+    {
+        BatchJob job;
+        job.outputPath = QStringLiteral("D:/out");
+        BatchJobClip a; a.path = QStringLiteral("C:/c/one"); a.outputName = name;
+        job.clips << a;
+        QString error;
+        ASSERT_EQ(std::string(), s(batch_job::outputNameFor(job, 0, &error)));
+        ASSERT_TRUE(error.contains(QStringLiteral("leaves the destination folder")));
+    }
+
+    /* folder input: base names "A" and "A." are one output folder; "A" and "A.b" are not */
+    const QString ext = QStringLiteral("ml") + QLatin1Char('v');
+    ASSERT_TRUE(!batch_job::folderOutputClash({ QStringLiteral("/clips/A.") + ext,
+                                                QStringLiteral("/clips/a..") + ext }).isEmpty());
+    ASSERT_TRUE(!batch_job::folderOutputClash({ QStringLiteral("/clips/A.") + ext,
+                                                QStringLiteral("/clips/A . .") + ext }).isEmpty());
+    ASSERT_TRUE(batch_job::folderOutputClash({ QStringLiteral("/clips/A.") + ext,
+                                               QStringLiteral("/clips/A.b.") + ext }).isEmpty());
+}

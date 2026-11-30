@@ -1010,3 +1010,94 @@ TEST(ReceiptIndexRange, RefusalsNameEveryOutOfRangeField)
     ASSERT_TRUE(refusals.contains(QStringLiteral("debayer-out-of-range:9")));
     ASSERT_TRUE(refusals.contains(QStringLiteral("cam-matrix-out-of-range:3")));
 }
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A3 (ReceiptGradeApplier.cpp:357; sibling cube_lut.c:191):
+ * a LUT file the reader comes back from without a table apply_lut can use (the json's input: an existing zero-byte
+ * file; also a header-less file, a size-0 and a size-1 table, which apply_lut skips) is the typed refusal
+ * lut-unloadable, never an enabled stage that is silently skipped. A processing object that had a LUT loaded before
+ * does not keep it (the reader used to leave the earlier table in place when the new file has no size line). */
+TEST(ReceiptGradeEngine, ALutWithoutAUsableTableIsRefused)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto writeLut = [&dir](const QString &name, const QByteArray &body) {
+        const QString path = QDir(dir.path()).filePath(name);
+        QFile lut(path);
+        if( !lut.open(QIODevice::WriteOnly) ) return QString();
+        lut.write(body);
+        return path;
+    };
+    const QString swap = writeLut(QStringLiteral("swap.cube"),
+                                  "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
+    ASSERT_TRUE(!swap.isEmpty());
+    const QByteArray bodies[] = { QByteArray(), QByteArray("TITLE \"x\"\n"), QByteArray("# only a comment\n"),
+                                  QByteArray("LUT_3D_SIZE 0\n"), QByteArray("LUT_3D_SIZE 1\n0 0 0\n"),
+                                  QByteArray("LUT_1D_SIZE 1\n0 0 0\n") };
+    std::string wrong;
+    int index = 0;
+    for( const QByteArray &body : bodies )
+    {
+        const QString path = writeLut(QStringLiteral("t%1.cube").arg(index++), body);
+        ASSERT_TRUE(!path.isEmpty());
+        MlvPipelineFixture f;
+        ASSERT_TRUE(openGraded(&f));
+        /* first a real LUT, so the processing object holds a table */
+        f.receipt().setLutEnabled(true);
+        f.receipt().setLutStrength(100);
+        f.receipt().setLutName(swap);
+        const ReceiptGradeResult loaded = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        ASSERT_TRUE(!hasTokenPrefix(loaded, QStringLiteral("lut-")));
+        ASSERT_EQ(2, (int)f.processing()->lut->dimension);
+
+        f.receipt().setLutName(path);
+        const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+        const std::string at = "body " + std::to_string(index - 1) + ": ";
+        if( !hasToken(r, QStringLiteral("lut-unloadable:") + path) ) wrong += at + "not refused ";
+        if( f.processing()->lut->dimension >= 2 ) wrong += at + "earlier table kept ";
+    }
+    ASSERT_EQ(std::string(), wrong);
+
+    /* the same files with the LUT stage off are no refusal (nothing would be applied) */
+    MlvPipelineFixture off;
+    ASSERT_TRUE(openGraded(&off));
+    off.receipt().setLutEnabled(false);
+    off.receipt().setLutName(QDir(dir.path()).filePath(QStringLiteral("t0.cube")));
+    ASSERT_TRUE(!hasTokenPrefix(ReceiptGradeApplier::applyGrade(&off.receipt(), off.video(), off.processing()),
+                                QStringLiteral("lut-")));
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2, adversary pass a423ff7f A4 (ReceiptGradeApplier.cpp:96, minor; siblings :109 :253
+ * :260): a curve channel with no points resets through the native setter, as the widgets do (Curves and HueVsDiagram
+ * clear the line and paint it, and the engine resets a line of fewer than two points), so a processing object that
+ * is graded again never keeps an earlier curve. The json's input: a white curve 0;0;1;0.5; then "????"; the hue
+ * sibling: a hue-vs-saturation curve, then "?". */
+TEST(ReceiptGradeEngine, AnEmptyCurveChannelResetsTheEarlierCurve)
+{
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setGradationCurve(QStringLiteral("0;0;1;0.5;?0;0;1;0.5;?0;0;1;0.5;?0;0;1;0.5;?"));
+    f.receipt().setHueVsSaturation(QStringLiteral("0;0;0.5;0.3;1;0;"));
+    ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_TRUE(!hasTokenPrefix(r, QStringLiteral("gradation-curve")));
+    ASSERT_TRUE(f.processing()->gcurve_y[60000] < 40000);
+    ASSERT_TRUE(f.processing()->gcurve_b[60000] < 40000);
+    ASSERT_TRUE(f.processing()->hue_vs_saturation_used != 0);
+
+    f.receipt().setGradationCurve(QStringLiteral("????"));
+    f.receipt().setHueVsSaturation(QStringLiteral("?"));
+    r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_TRUE(!hasTokenPrefix(r, QStringLiteral("gradation-curve")));
+    ASSERT_TRUE(!hasToken(r, QStringLiteral("hue-curve-empty:1")));
+    ASSERT_EQ(60000, (int)f.processing()->gcurve_y[60000]);
+    ASSERT_EQ(60000, (int)f.processing()->gcurve_r[60000]);
+    ASSERT_EQ(60000, (int)f.processing()->gcurve_g[60000]);
+    ASSERT_EQ(60000, (int)f.processing()->gcurve_b[60000]);
+    ASSERT_EQ(0, (int)f.processing()->hue_vs_saturation_used);
+
+    /* one point is fewer than two too: the engine resets that channel */
+    f.receipt().setGradationCurve(QStringLiteral("0;0;1;0.5;?0;0;1;0.5;?0;0;1;0.5;?0;0;1;0.5;?"));
+    ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    f.receipt().setGradationCurve(QStringLiteral("0.5;0.5;?0.5;0.5;?0.5;0.5;?0.5;0.5;?"));
+    ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_EQ(60000, (int)f.processing()->gcurve_y[60000]);
+}
