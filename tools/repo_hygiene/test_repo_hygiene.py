@@ -226,6 +226,10 @@ REQUIRED_CONTEXT_NAMES = (
 # cancelled, and the two aggregates (`always()`) still fail that run. Pinned at "gui_job" in
 # test_workflow_protected_check_routes_are_exact; moving it to `always()` is a separate change.
 CANCEL_ONLY_SKIP_REQUIRED_JOBS = {"windows-gui-pilot"}
+# The shell and job-level env a required job's guard steps may run under: Batch Compile's own defaults
+# and Qt variables. The aggregates set neither.
+ALLOWED_GUARD_JOB_SHELL = "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". '{0}'\""
+ALLOWED_GUARD_JOB_ENV = {"QT_VERSION", "QT_OUTPUT_DIR"}
 
 
 def required_context_skip_problems(
@@ -270,6 +274,31 @@ def required_context_skip_problems(
         if conditions != ["${{ always() }}"]:
             problems.append(f"{required} ({job_id}): `if: {conditions}` can skip the required check")
             continue
+        # What the guard steps run under must be the repo's own, not just the steps themselves (adversary
+        # r4 pass 7 A1): a job-level `defaults.run.shell` such as `pwsh -Command "exit 0; # {0}"` runs
+        # every step through a wrapper that exits before the guard's script, and a top-level `defaults:`
+        # or `env:` reaches every job. `needs` in block style is not parsed here, so it is refused.
+        top_level = workflow[: workflow.index("\njobs:")]
+        if re.search(r"(?m)^[\"']?(?:defaults|env)[\"']?[ \t]*:", top_level):
+            problems.append(f"{required} ({job_id}): the workflow sets top-level defaults or env")
+        if re.search(r"(?m)^    [\"']?needs[\"']?[ \t]*:[ \t]*(?:#.*)?$", header):
+            problems.append(f"{required} ({job_id}): block-style `needs:` is not parsed by this check")
+        shells = [s.strip() for s in re.findall(r"(?m)^        [\"']?shell[\"']?[ \t]*:[ \t]*(.*)$", header)]
+        defaults_present = re.search(r"(?m)^    [\"']?defaults[\"']?[ \t]*:", header) is not None
+        if defaults_present and (
+            shells != [ALLOWED_GUARD_JOB_SHELL]
+            or re.search(r"(?m)^        [\"']?working-directory[\"']?[ \t]*:", header)
+        ):
+            problems.append(f"{required} ({job_id}): job defaults {shells} are not the repo's pinned shell")
+        if not defaults_present and shells:
+            problems.append(f"{required} ({job_id}): a shell is set outside a job `defaults:` block")
+        job_env = re.search(r"(?ms)^    [\"']?env[\"']?[ \t]*:[ \t]*\n((?:      [^\n]*\n?)*)", header + "\n")
+        if re.search(r"(?m)^    [\"']?env[\"']?[ \t]*:[ \t]*\S", header):
+            problems.append(f"{required} ({job_id}): job env is not a plain block")
+        if job_env:
+            env_keys = set(re.findall(r"(?m)^      ([A-Za-z_][A-Za-z0-9_]*)[ \t]*:", job_env.group(1)))
+            if env_keys - ALLOWED_GUARD_JOB_ENV:
+                problems.append(f"{required} ({job_id}): job env sets {sorted(env_keys - ALLOWED_GUARD_JOB_ENV)}")
         parts = [p for p in re.split(r"(?m)^      - ", re.sub(r"(?m)^\s*#.*$", "", steps)) if p.strip()]
         guarded: set[str] = set()
         for part in parts:
@@ -308,12 +337,17 @@ def required_guard_step_problem(step: str) -> tuple[str | None, str | None]:
         return None, "does not bind exactly one variable to needs.<job>.result"
     var, need = binding.groups()
     run_lines = [line.strip() for line in shape.group(2).split("\n") if line.strip()]
+    if not run_lines:
+        return None, "has an empty run body"
     assertion = re.fullmatch(rf'test "\${var}" = "success"|if \(\$env:{var} -ne \'success\'\) {{ throw "[^"`;|&<>()]*" }}', run_lines[-1])
     if not assertion:
         return None, f"does not end with an assertion that {var} is success"
     for line in run_lines[:-1]:
-        if not re.fullmatch(r'(?:echo|Write-Output) "[^"`;|&<>()]*"', line):
-            return None, f"runs `{line}`, which is not a print line"
+        # Literal text plus the bound variable only: a `${{ }}` expression or any other `$` could carry
+        # a quote and `; exit 0` into the rendered command (adversary r4 pass 7 A2).
+        text = re.fullmatch(r'(?:echo|Write-Output) "([^"`;|&<>(){}]*)"', line)
+        if not text or re.search(r"\$", re.sub(rf"\$(?:env:)?{var}\b", "", text.group(1))):
+            return None, f"runs `{line}`, which is not a print line of literal text"
     return need, None
 
 
@@ -1712,6 +1746,43 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(old, workflow)
                 found = required_context_skip_problems(workflow.replace(old, new, 1))
                 self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+        # adversary r4 pass 7 A1 and A2: what the guard runs under, and expression text in a print line.
+        compile_job = self._workflow_job(workflow, "batch-compile")
+        shell_line = "        shell: " + ALLOWED_GUARD_JOB_SHELL + "\n"
+        self.assertIn(shell_line, compile_job)
+        for label, mutated_job in (
+            (
+                "defaults shell exits first",
+                compile_job.replace(shell_line, "        shell: pwsh -NoLogo -NoProfile -NonInteractive -Command \"exit 0; # {0}\"\n"),
+            ),
+            ("defaults working-directory", compile_job.replace(shell_line, shell_line + "        working-directory: x\n")),
+            ("job env BASH_ENV", compile_job.replace("      QT_VERSION: 6.10.2\n", "      QT_VERSION: 6.10.2\n      BASH_ENV: x\n", 1)),
+            (
+                "print line carries an expression",
+                compile_job.replace(write_line, '          Write-Output "${{ github.event_name }}"\n' + write_line),
+            ),
+            (
+                "print line carries another variable",
+                compile_job.replace(write_line, '          Write-Output "$env:OTHER"\n' + write_line),
+            ),
+            (
+                "block-style needs",
+                compile_job.replace("    needs: windows-dispatch-order\n", "    needs:\n      - windows-dispatch-order\n", 1),
+            ),
+        ):
+            with self.subTest(mutant=label):
+                self.assertNotEqual(mutated_job, compile_job)
+                found = required_context_skip_problems(workflow.replace(compile_job, mutated_job))
+                self.assertTrue(found and all("Batch Compile (batch-compile)" in f for f in found), found)
+        with self.subTest(mutant="top-level env"):
+            self.assertIn("\njobs:\n", workflow)
+            found = required_context_skip_problems(workflow.replace("\njobs:\n", "\nenv:\n  BASH_ENV: x\n\njobs:\n", 1))
+            self.assertTrue(found and all("top-level" in f for f in found), found)
+        with self.subTest(mutant="top-level defaults"):
+            found = required_context_skip_problems(
+                workflow.replace("\njobs:\n", '\ndefaults:\n  run:\n    shell: bash -c "exit 0" {0}\n\njobs:\n', 1)
+            )
+            self.assertTrue(found and all("top-level" in f for f in found), found)
         # A print line ahead of the assertion is harmless and stays accepted.
         harmless = workflow.replace(throw_line, '          Write-Output "extra"\n' + throw_line, 1)
         self.assertNotEqual(harmless, workflow)
