@@ -991,6 +991,70 @@ def ps_float_validaterange_params(text: str) -> list[tuple[int, str, bool]]:
     return found
 
 
+def offline_switch_args(extra: tuple, omit: list) -> list[str]:
+    """VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r2: the committed-spec preflight is on in every mode and a stand-in leg lives in no repo, so every offline case turns it off with the
+    explicit switch -- unless the case passes the switch itself, names a repo for the preflight (-CommittedSpecRepoRoot), or asks for the default (OMIT_DEFAULTS=-SkipCommittedSpecPreflight).
+    PREFLIGHT-2 r3 (fable/opus r22 INV-M): a module-level function, not a method, so batch_cmd / plan_cmd read nothing a borrowing class has to bind: master's
+    UnpacedCpuStartHeatRunnerTests (test_venue_thermal_gate_unpaced_cpu.py) binds batch_cmd alone, and the method form raised AttributeError in every one of its run_batch cases."""
+    if "-SkipCommittedSpecPreflight" in omit or "-SkipCommittedSpecPreflight" in extra or "-CommittedSpecRepoRoot" in extra:
+        return []
+    return ["-SkipCommittedSpecPreflight"]
+
+
+# PREFLIGHT-2 r3 (INV-M): the classes whose helpers other TestCase classes borrow by attribute binding (batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd), not by inheritance.
+BORROWED_HELPER_SOURCE_CLASSES = ("VenueLeaseBatchRunnerTests", "VenueLeaseBatchLegPlanTests")
+
+
+def borrowed_helper_binding_gaps(source_file: Path, borrower_files: tuple[Path, ...]) -> tuple[int, list[str]]:
+    """(borrowed helpers checked, one line per gap). A gap is a helper a class borrows from BORROWED_HELPER_SOURCE_CLASSES by attribute binding whose body calls a method of those
+    classes on self (self.<method>(...)) that the borrowing class neither binds nor defines: on that class the call raises AttributeError. A borrower that subclasses a source class
+    inherits every method and is skipped; a borrower's in-file bases contribute their bindings."""
+    src_tree = ast.parse(source_file.read_text(encoding="utf-8"))
+    methods: dict[str, ast.FunctionDef] = {}
+    for node in src_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in BORROWED_HELPER_SOURCE_CLASSES:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    methods.setdefault(item.name, item)
+
+    def self_method_calls(func: ast.FunctionDef) -> set[str]:
+        return {sub.func.attr for sub in ast.walk(func) if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "self" and sub.func.attr in methods}
+
+    checked, gaps = 0, []
+    for path in borrower_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+
+        def bound(cls: ast.ClassDef, seen: frozenset = frozenset()) -> set[str]:
+            names: set[str] = set()
+            for item in cls.body:
+                if isinstance(item, ast.Assign):
+                    names |= {t.id for t in item.targets if isinstance(t, ast.Name)}
+                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names.add(item.name)
+            for base in cls.bases:
+                if isinstance(base, ast.Name) and base.id in classes and base.id not in seen:
+                    names |= bound(classes[base.id], seen | {cls.name})
+            return names
+
+        for cls in classes.values():
+            if any((isinstance(b, ast.Name) and b.id in BORROWED_HELPER_SOURCE_CLASSES) or (isinstance(b, ast.Attribute) and b.attr in BORROWED_HELPER_SOURCE_CLASSES) for b in cls.bases):
+                continue
+            have = bound(cls)
+            for item in cls.body:
+                if not (isinstance(item, ast.Assign) and isinstance(item.value, ast.Attribute) and item.value.attr in methods):
+                    continue
+                owner = item.value.value
+                owner_name = owner.attr if isinstance(owner, ast.Attribute) else owner.id if isinstance(owner, ast.Name) else None
+                if owner_name not in BORROWED_HELPER_SOURCE_CLASSES:
+                    continue
+                checked += 1
+                for need in sorted(self_method_calls(methods[item.value.attr]) - have):
+                    gaps.append(f"{path.name}:{item.lineno} {cls.name} borrows {item.value.attr}, which calls self.{need}(), and the class neither binds nor defines {need}")
+    return checked, gaps
+
+
 @requires_windows_pwsh
 class VenueLeaseBatchRunnerTests(unittest.TestCase):
     @classmethod
@@ -1048,7 +1112,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(self.runner), "-LegSpec", ",".join(str(s) for s in (specs or self.specs[:2])),
                 "-RunDir", str(self.run_dir), "-SourceCommit", SHA, "-BuildManifestSha256", MANIFEST, "-ClaimDir", str(self.claims),
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
-                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *self.offline_switch_args(extra, omit), *extra]
+                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *offline_switch_args(extra, omit), *extra]   # r3 INV-M: module-level
         if inject_listing:
             # r18 (sol/fable r17 B1): a kill is confirmed only when the process tree was recorded and seen gone, and the real host census cannot promise that on a loaded host (the chain-runner row read
             # killConfirmed=False there). The wrapper defines the same injected Get-CimInstance listing the chain-runner and export-leg rows use (test_dual_venue_export_leg.PROCESS_LISTING_FIXTURE) in the SAME
@@ -1061,12 +1125,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             args = [*args[:at], str(wrapper), *args[at + 1:]]
         return args, e
 
-    def offline_switch_args(self, extra: tuple, omit: list) -> list[str]:
-        """VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r2: the committed-spec preflight is on in every mode and a stand-in leg lives in no repo, so every offline case turns it off with the
-        explicit switch -- unless the case passes the switch itself, names a repo for the preflight (-CommittedSpecRepoRoot), or asks for the default (OMIT_DEFAULTS=-SkipCommittedSpecPreflight)."""
-        if "-SkipCommittedSpecPreflight" in omit or "-SkipCommittedSpecPreflight" in extra or "-CommittedSpecRepoRoot" in extra:
-            return []
-        return ["-SkipCommittedSpecPreflight"]
+    # PREFLIGHT-2 r3 (fable/opus r22 INV-M): offline_switch_args was a method here until r3. It is now the module-level offline_switch_args above, so batch_cmd and plan_cmd
+    # call it without self and a class that borrows either helper by attribute binding (test_venue_thermal_gate.py, test_venue_thermal_gate_unpaced_cpu.py, the receipt-root class
+    # below) binds nothing extra. SourcePinLiteralSweepTests' borrowed-helper row fails the day a borrowed helper calls a self method its borrower does not bind.
 
     def kinds(self) -> list[str]:
         """The event order: OPEN / CLOSE (um-run), QUIET:<mode>, LEG:<leaf>:<leaseBatch>."""
@@ -3864,7 +3925,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(getattr(self, "plan_runner", RUNNER)), "-LegPlan", str(plan),
                 "-RunDir", str(self.run_dir), "-ClaimDir", str(self.claims),
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg-args.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
-                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *self.offline_switch_args(extra, omit), *extra]
+                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *offline_switch_args(extra, omit), *extra]   # r3 INV-M: module-level
         return args, e
 
     def run_plan(self, plan: Path, *extra: str, **env: str) -> subprocess.CompletedProcess:
@@ -7163,8 +7224,16 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # r19 (hosted run 46251780162 heavy 10/14): three cases. "1": the listing shows the child gone, so the kill is confirmed (the batch's own listing, so the 1500 ms preflight cleanup is not
         # spent on a host-wide census). "ghost": the SAME run on the same hold and room, but the listing keeps showing the child it saw: the kill reads UNCONFIRMED, so the listing, not host speed,
         # decides the outcome. "" with -BoundedChildKillFails: the kill is not made, unconfirmed whatever the census (kept from r6).
+        # PREFLIGHT-2 r3 (sol r22 B1, catalogue F-03): a late-start child has no early record, so its tree is recorded at the kill under the preflight's ONE cleanup budget
+        # ($script:ExportBudgetPreflightCleanupMs, 1500 ms), and VenueChain.psm1 grants that scan floor((1500 - elapsed - 100) / 1000) whole seconds: a parent descheduled 400 ms or more after
+        # the cleanup starts gets a 0 s grant, no tree, killConfirmed False, and the correct "kill UNCONFIRMED" failed the confirmed row on a loaded runner. The confirmed row and its ghost
+        # twin (the two differ only in the listing) run a copy of the runner whose preflight cleanup is 8000 ms, the confirm floor plus the margin r2 gave the chain-runner rows (a 7 s grant
+        # after a 450 ms pause). The product's 1500 ms is unchanged: under it a late-start confirmation is load-dependent BY DESIGN and reads UNCONFIRMED when the grant is lost (honest, typed).
+        # The kill-fails row keeps the real runner: it is unconfirmed whatever the grant, and its 16 s room cannot spare 8 s of cleanup. The kill is still made at the start bound (KILLED_AT_START).
+        wide = self._patched_runner("$script:ExportBudgetPreflightCleanupMs = 1500", "$script:ExportBudgetPreflightCleanupMs = 8000")
         for fails, listing in ((False, "1"), (False, "ghost"), (True, "")):
             tail = "kill confirmed" if listing == "1" else "kill UNCONFIRMED"
+            self.runner = RUNNER if fails else wide
             for label, args, code in (("committed-spec", ([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), *self._hermetic_receipt_root()), "COMMITTED_SPEC_PREFLIGHT_TIMEOUT"),
                                       ("export budget", ([spec], "-ExportBudgetScript", str(fake)), "EXPORT_BUDGET_PREFLIGHT_TIMEOUT")):
                 with self.subTest(preflight=label, killFails=fails, listing=listing):
@@ -11687,6 +11756,32 @@ class SourcePinLiteralSweepTests(unittest.TestCase):
             self.assertEqual(len(stale), 1, stale)
             self.assertIn("$censusBudgetMs = 1", stale[0])
 
+    def test_no_class_borrows_a_batch_helper_that_calls_a_self_method_it_does_not_bind(self) -> None:
+        """PREFLIGHT-2 r3 (fable/opus r22 INV-M, catalogue DC-05): master's UnpacedCpuStartHeatRunnerTests bound batch_cmd alone while this PR's batch_cmd called
+        self.offline_switch_args, so every run_batch case in the merged tree raised AttributeError. Every borrower in tools/repo_hygiene is checked, including a class master adds later."""
+        here = Path(__file__).resolve().parent
+        borrowers = tuple(p for p in sorted(here.glob("test_*.py")) if "VenueLeaseBatchRunnerTests." in p.read_text(encoding="utf-8") or "VenueLeaseBatchLegPlanTests." in p.read_text(encoding="utf-8"))
+        self.assertIn(here / "test_venue_thermal_gate_unpaced_cpu.py", borrowers)
+        checked, gaps = borrowed_helper_binding_gaps(Path(__file__).resolve(), borrowers)
+        self.assertGreater(checked, 20, "the sweep found no borrowed helpers: the tracing broke, not the bindings")
+        self.assertEqual(gaps, [], "a borrowed helper calls a self method its borrowing class does not bind (bind it, or make the helper call a module-level function):\n" + "\n".join(gaps))
+
+    def test_the_borrower_sweep_reports_the_r22_inv_m_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "test_src.py"
+            src.write_text("import unittest\nclass VenueLeaseBatchRunnerTests(unittest.TestCase):\n    def batch_cmd(self):\n        return [*self.offline_switch_args()]\n"
+                           "    def offline_switch_args(self):\n        return []\n    def kinds(self):\n        return self.assertTrue(1)\n", encoding="utf-8")
+            borrower = Path(d) / "test_borrower.py"
+            borrower.write_text("import unittest\nimport test_src as tvlb\nclass Bound(unittest.TestCase):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n"
+                                "    offline_switch_args = tvlb.VenueLeaseBatchRunnerTests.offline_switch_args\n"
+                                "class Unbound(unittest.TestCase):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n    kinds = tvlb.VenueLeaseBatchRunnerTests.kinds\n"
+                                "class Base(unittest.TestCase):\n    offline_switch_args = tvlb.VenueLeaseBatchRunnerTests.offline_switch_args\n"
+                                "class ViaBase(Base):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n"
+                                "class Sub(tvlb.VenueLeaseBatchRunnerTests):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n", encoding="utf-8")
+            checked, gaps = borrowed_helper_binding_gaps(src, (borrower,))
+            self.assertEqual(checked, 6)   # Bound 2 + Unbound 2 + Base 1 + ViaBase 1; Sub subclasses the source class, so it inherits every method and is not a borrower (ViaBase reads Base's binding)
+            self.assertEqual(gaps, ["test_borrower.py:7 Unbound borrows batch_cmd, which calls self.offline_switch_args(), and the class neither binds nor defines offline_switch_args"])
+
 
 # 2026-10-25 LEASE-BATCH-LEASE-END-TZ-1: the agent's result reaches the runner through ConvertFrom-Json, which on PowerShell 7 turns "endedUtc": "...Z" into a
 # [DateTime] of Kind Utc. Get-LeaseEndUtc used to run it through [string] + DateTimeOffset.Parse, which drops the Kind and assumes the HOST's local offset, so on a
@@ -11703,7 +11798,7 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
     _init_case = VenueLeaseBatchRunnerTests._init_case
     run_batch = VenueLeaseBatchRunnerTests.run_batch
     batch_cmd = VenueLeaseBatchRunnerTests.batch_cmd
-    offline_switch_args = VenueLeaseBatchRunnerTests.offline_switch_args   # r2: batch_cmd adds -SkipCommittedSpecPreflight through it
+    # (r3 INV-M: no offline_switch_args binding; batch_cmd calls the module-level offline_switch_args, so this borrower needs nothing extra for it)
     kinds = VenueLeaseBatchRunnerTests.kinds
     batches = VenueLeaseBatchRunnerTests.batches
 

@@ -4859,7 +4859,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "& $m { " + fake.replace("function Get-", "function script:Get-").replace("function Wait-", "function script:Wait-") + " }\n"
             "& $m { function script:Get-VenueProcessTreeHelperSource { Start-Sleep -Milliseconds $global:srcDelay; throw 'no call reads the source' } }\n"
             "$exe = (Get-Process -Id $PID).Path; $out = [ordered]@{}\n"
-            "foreach ($case in @(@('spent', 1600, 1500), @('left', 1200, 5000))) {\n"
+            # PREFLIGHT-2 r3 (sol r22 B1 sibling sweep, catalogue F-03): 'spent' asserts a CONFIRMED kill, and with -TimeoutSec 1 there is no early record, so the record is made at the kill under
+            # the cleanup budget, granted floor((budget - elapsed - 100) / 1000) s BEFORE the fake snapshot is called: under 1500 ms a parent paused 400 ms read snapCalls 0, unconfirmed. It takes
+            # 8000 ms (the floor plus r2's margin) and a load slower than it (8600 ms), so the row still proves a load longer than the allowance costs it nothing (the load is never run now).
+            "foreach ($case in @(@('spent', 8600, 8000), @('left', 1200, 5000))) {\n"
             "    $global:snapCalls = 0; $global:snapTimeout = $null; $global:srcDelay = $case[1]\n"
             "    $r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 1 -CleanupWaitMs $case[2]\n"
             "    $out[$case[0]] = [ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; snapCalls = $global:snapCalls; snapTimeout = $global:snapTimeout }\n"
@@ -4946,16 +4949,19 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$loadedAtImport = & $m { $script:VenueProcessTreeHelpersLoaded }\n"
             "& $m { " + fake.replace("function Get-", "function script:Get-").split("\n")[0] + " }\n"
             "& $m { " + late_wait + " }\n"
-            "& $m { function script:Get-VenueProcessTreeHelperSource { Start-Sleep -Milliseconds 3000; throw 'no call reads the source' } }\n"
+            "& $m { function script:Get-VenueProcessTreeHelperSource { Start-Sleep -Milliseconds 9000; throw 'no call reads the source' } }\n"   # PREFLIGHT-2 r3: slower than the 'slow' row's 8000 ms allowance (below)
             "$exe = (Get-Process -Id $PID).Path; $out = [ordered]@{ loadedAtImport = $loadedAtImport }\n"
             "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
             "$q = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 30 -CleanupWaitMs 1500\n"
             "$out['quick'] = [ordered]@{ timedOut = $q.timedOut; exit = $q.exit; ms = $sw.ElapsedMilliseconds }\n"
-            "foreach ($case in @(@('slow', $true, $false), @('late', $true, $true), @('broken', $false, $false))) {\n"
+            # PREFLIGHT-2 r3 (sol r22 B1 sibling sweep, catalogue F-03): 'slow' asserts a CONFIRMED kill whose record is made at the kill (-TimeoutSec 2: no early record), granted
+            # floor((budget - elapsed - 100) / 1000) s before the fake snapshot is called, so under 1500 ms a parent paused 400 ms read snapCalls 0, unconfirmed. It takes 8000 ms (the floor
+            # plus r2's margin). 'late' and 'broken' assert an UNCONFIRMED kill, which a lost grant cannot flip, and keep 1500 ms and the 'broken' elapsed bound.
+            "foreach ($case in @(@('slow', $true, $false, 8000), @('late', $true, $true, 1500), @('broken', $false, $false, 1500))) {\n"
             "    $global:snapCalls = 0; $global:snapTimeout = $null; $global:lateWait = $case[2]; $flag = $case[1]\n"
             "    & $m { param($f) $script:VenueProcessTreeHelpersLoaded = $f } $flag\n"
             "    $sw = [Diagnostics.Stopwatch]::StartNew()\n"
-            "    $r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs 1500\n"
+            "    $r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs $case[3]\n"
             "    $out[$case[0]] = [ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; snapCalls = $global:snapCalls; snapTimeout = $global:snapTimeout; ms = $sw.ElapsedMilliseconds }\n"
             "}\n"
             "$out | ConvertTo-Json -Compress -Depth 4"], timeout=300).stdout.strip().splitlines()[-1])
@@ -4964,7 +4970,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertLess(got["quick"]["ms"], 2500, f"no call reads the helper source before its child starts: {got}")
         self.assertTrue(got["slow"]["timedOut"], got)
         self.assertEqual(got["slow"]["snapCalls"], 1, f"a slow helper-source read never spends the cleanup allowance: {got}")
-        self.assertEqual(got["slow"]["snapTimeout"], 1, got)
+        self.assertIn(got["slow"]["snapTimeout"], range(1, 8), f"the scan gets the whole seconds left of the 8000 ms allowance less 100 ms (7 unpaused), at least the 1 s floor: {got}")   # (r3: was == 1 under 1500 ms)
         self.assertTrue(got["slow"]["killConfirmed"], got)
         self.assertTrue(got["late"]["timedOut"], got)
         self.assertFalse(got["late"]["killConfirmed"], f"a confirmation returned past the cleanup allowance confirms nothing: {got}")

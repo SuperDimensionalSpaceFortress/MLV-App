@@ -1853,7 +1853,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         # clean-kill control read `True False`. Same route as r15's real-tree control: the real root runs, but the process LISTING is injected (the listing before the root, plus what descends
         # from this harness); the module's proof is not widened.
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
-        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + f"$r =Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
+        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + f"$r =Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 8 -CleanupWaitMs 8000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs); PREFLIGHT-2 r3 (fable/opus r22 sibling sweep): 8 s / 8000 ms, the floor plus the margin r2 gave its sibling rows
                            "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
         parts = killed.split()
         self.assertEqual(parts[:2], ["True", "True"], killed)
