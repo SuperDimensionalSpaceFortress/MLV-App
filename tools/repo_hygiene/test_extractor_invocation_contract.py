@@ -101,6 +101,61 @@ def _wrapper_strips_prefix(text: str, prefix: str) -> bool:
     return False
 
 
+# ONE table of vectors for the safe.directory carry-over (r2, adversary ae420fb4-A2). The Python helper (tools.repo_hygiene.git_env) and the
+# PowerShell wrapper (Get-PinnedPayloadGitConfigEnvironment) are both driven by it, so the two parsers cannot drift, and the COUNT rows are
+# also run through real git (``LiveGitCountTests``) so the table itself cannot drift from git.
+#
+# The rule, read from git's own behaviour (strtoul base 10, the whole string must be consumed, more than INT_MAX is refused, and every
+# GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i below the count must exist): a count git accepts keeps its ``safe.directory`` entries (renumbered
+# from 0, nothing else); a count git refuses is handed on UNCHANGED, alone, so the git child dies exactly as git itself does and the
+# ownership exception is never silently dropped (and nothing is admitted that git would not admit).
+_SAFE0 = {"GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/r"}
+_CARRIED_ONE = {"GIT_CONFIG_COUNT": "1", **_SAFE0}
+
+# (GIT_CONFIG_COUNT text, outcome with ONE safe.directory entry at index 0): "one" = git reads 1 entry, "zero" = git reads 0 entries,
+# "fatal" = git refuses (``bogus count``, ``too many entries``, or ``missing config key`` for a count the entries do not fill).
+COUNT_VECTORS = (
+    ("1", "one"), ("+1", "one"), (" 1", "one"), ("\t1", "one"), ("01", "one"), ("0" * 5000 + "1", "one"),
+    ("0", "zero"), ("+0", "zero"), ("-0", "zero"), ("", "zero"),
+    ("-1", "fatal"), ("+-1", "fatal"), ("1x", "fatal"), ("1 ", "fatal"), (" ", "fatal"), ("+", "fatal"), ("-", "fatal"), ("x", "fatal"),
+    ("1.5", "fatal"), ("0x1", "fatal"), ("1k", "fatal"), ("\u0663", "fatal"), ("\uff11", "fatal"),
+    ("2", "fatal"), ("2147483647", "fatal"), ("2147483648", "fatal"), ("4294967296", "fatal"), ("9" * 5000, "fatal"),
+)
+
+
+def _expected_child_env(count: str, outcome: str) -> dict:
+    if outcome == "one":
+        return dict(_CARRIED_ONE)
+    if outcome == "fatal":
+        return {"GIT_CONFIG_COUNT": count}
+    return {}
+
+
+def _case_table() -> list[tuple[str, dict, dict]]:
+    """(label, inherited environment, the GIT_CONFIG_* set the git child must receive)."""
+    cases = [(f"count {count[:12]!r}.. ({len(count)} chars)", dict(GIT_CONFIG_COUNT=count, **_SAFE0), _expected_child_env(count, outcome))
+             for count, outcome in COUNT_VECTORS]
+    cases += [
+        ("only safe.directory is carried, renumbered",
+         {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "core.bare", "GIT_CONFIG_VALUE_0": "not-a-bool", "GIT_CONFIG_KEY_1": "Safe.Directory",
+          "GIT_CONFIG_VALUE_1": "C:/r", "GIT_CONFIG_KEY_2": "core.worktree", "GIT_CONFIG_VALUE_2": "C:/elsewhere"}, _CARRIED_ONE),
+        ("a config with no safe.directory carries nothing",
+         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare", "GIT_CONFIG_VALUE_0": "not-a-bool"}, {}),
+        ("two entries keep their order",
+         {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/a", "GIT_CONFIG_KEY_1": "Safe.Directory",
+          "GIT_CONFIG_VALUE_1": "C:/b/*"},
+         {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/a", "GIT_CONFIG_KEY_1": "safe.directory",
+          "GIT_CONFIG_VALUE_1": "C:/b/*"}),
+        ("an entry at or past the count is not an entry",
+         {"GIT_CONFIG_COUNT": "1", **_SAFE0, "GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": "C:/past"}, _CARRIED_ONE),
+        ("a missing value is git's fatal error",
+         {"GIT_CONFIG_COUNT": "2", **_SAFE0, "GIT_CONFIG_KEY_1": "safe.directory"}, {"GIT_CONFIG_COUNT": "2"}),
+        ("a missing key is git's fatal error", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_VALUE_0": "C:/r"}, {"GIT_CONFIG_COUNT": "1"}),
+        ("entries without a count are not read", dict(_SAFE0), {}),
+    ]
+    return cases
+
+
 class ForeignGitStateTests(unittest.TestCase):
     """71de8ab6-A4: admission judges the -RepoRoot checkout, never a checkout an inherited GIT_* variable names."""
 
@@ -198,6 +253,14 @@ class SharedGitHelperTests(unittest.TestCase):
             "bound to a name": "import subprocess\nspawn = subprocess.run\nspawn(['git', 'ls-files'], creationflags=0x08000000)\n",
             "getattr": "import subprocess\nrun = getattr(subprocess, 'run')\nrun(['git'])\n",
             "star import": "from subprocess import *\nrun(['git'])\n",
+            # r2, adversary ae420fb4-A3: the module reached through an assignment (the class: any use of the module that is not `<module>.<attr>`)
+            "assigned module alias": "import subprocess\nsp = subprocess\nsp.run(['git', '--version'], creationflags=0x08000000)\n",
+            "alias of an alias": "import subprocess as s\nt = s\nu = t\nu.Popen(['git'])\n",
+            "annotated alias": "import subprocess\nsp: object = subprocess\nsp.check_output(['git'])\n",
+            "chained assignment": "import subprocess\na = b = subprocess\nb.call(['git'])\n",
+            "walrus alias": "import subprocess\n(sp := subprocess).run(['git'])\n",
+            "module passed to a function": "import subprocess\ndef go(m):\n    return m.run(['git'])\ngo(subprocess)\n",
+            "module held in a container": "import subprocess\nbox = [subprocess]\nbox[0].run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -221,43 +284,58 @@ class SharedGitHelperTests(unittest.TestCase):
     # another account (a sandbox user) read as "dubious ownership" (git exit 128) and an honest tracked archive was refused. Only
     # `safe.directory` triples are carried over, as -c arguments; every other inherited config key stays out.
     def test_only_safe_directory_config_entries_are_carried_over(self) -> None:
+        # r2: the entries travel in the child ENVIRONMENT (a renumbered GIT_CONFIG_COUNT / KEY_n / VALUE_n set), never as -c arguments.
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        env = {
-            "GIT_CONFIG_COUNT": "4",
-            "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/a",
-            "GIT_CONFIG_KEY_1": "core.worktree", "GIT_CONFIG_VALUE_1": "C:/elsewhere",
-            "GIT_CONFIG_KEY_2": "Safe.Directory", "GIT_CONFIG_VALUE_2": "C:/b/*",
-            "GIT_CONFIG_KEY_3": "include.path", "GIT_CONFIG_VALUE_3": "C:/evil.cfg",
-        }
-        self.assertEqual(git_env.safe_directory_config_args(env), ["-c", "safe.directory=C:/a", "-c", "safe.directory=C:/b/*"])
-        self.assertEqual(git_env.safe_directory_config_args({}), [])
-        for bad in ("", "x", "-1", "99999999", "1.5"):
-            with self.subTest(count=bad):
-                self.assertEqual(git_env.safe_directory_config_args({"GIT_CONFIG_COUNT": bad, "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "v"}),
-                                 [] if bad in ("", "x", "-1", "1.5") else ["-c", "safe.directory=v"])
-        self.assertEqual(git_env.safe_directory_config_args({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "safe.directory"}), [], "a key with no value is skipped")
+        for label, env, expected in _case_table():
+            with self.subTest(label):
+                self.assertEqual(git_env.git_config_environment(env), expected)
+        self.assertEqual(git_env.git_config_environment({}), {})
+        self.assertFalse(hasattr(git_env, "safe_directory_config_args"), "the argv spelling is gone: no argument length depends on the entry count")
 
-    def test_the_entry_count_is_never_a_cap_or_a_crash(self) -> None:
-        # adversary 7a2ddc0d-A1 / A2: an entry past index 255 was silently dropped, and a count of 5000 zeros then 1 made int() raise
-        # ValueError out of the extractor. The entries that EXIST are read, whatever the count's spelling or size.
+    def test_the_entry_count_is_never_a_cap_or_a_crash_and_never_a_command_line(self) -> None:
+        # adversary ae420fb4-A1: 1600 entries as `-c` pairs made a 42297-character command line (WinError 206) and a tracked archive was
+        # refused. The entries now travel in the environment, so the command line does not grow with the count, and real git reads them all.
+        from unittest import mock  # noqa: PLC0415
+
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        env = {"GIT_CONFIG_COUNT": "257"}
-        for index in range(257):
+        env = {"GIT_CONFIG_COUNT": "1600"}
+        for index in range(1600):
             env[f"GIT_CONFIG_KEY_{index}"] = "safe.directory"
             env[f"GIT_CONFIG_VALUE_{index}"] = f"C:/r{index}"
-        args = git_env.safe_directory_config_args(env)
-        self.assertEqual(len(args), 2 * 257)
-        self.assertEqual(args[-1], "safe.directory=C:/r256", "the last entry survives")
-        padded = {"GIT_CONFIG_COUNT": "0" * 5000 + "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "v"}
-        self.assertEqual(git_env.safe_directory_config_args(padded), ["-c", "safe.directory=v"])
-        huge = {"GIT_CONFIG_COUNT": "9" * 5000, "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "v"}
-        self.assertEqual(git_env.safe_directory_config_args(huge), ["-c", "safe.directory=v"])
-        self.assertEqual(git_env.safe_directory_config_args({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": "v"}), [],
-                         "an index at or past the count is not an entry")
+        seen = {}
+        real_run = subprocess.run
 
-    def test_run_git_passes_the_safe_directory_entries_and_no_git_variable(self) -> None:
+        def spy(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return real_run(argv, **kwargs)
+
+        base = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        with mock.patch.dict(os.environ, dict(base, **env), clear=True), mock.patch.object(git_env.subprocess, "run", spy):
+            done = git_env.run_git(ROOT, "config", "--get-all", "safe.directory", text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), [f"C:/r{index}" for index in range(1600)], "real git read every entry, in order")
+        self.assertLess(len(subprocess.list2cmdline(seen["argv"])), 300, "the command line does not depend on the entry count")
+        self.assertNotIn("-c", seen["argv"])
+
+    def test_run_git_gives_git_a_refused_count_unchanged_so_git_itself_refuses(self) -> None:
+        # adversary ae420fb4-A2: a count git refuses was silently dropped (the child then ran as if nothing was wrong) or, for a spelling git
+        # accepts, the ownership exception was dropped. Now git decides: accepted spellings keep their entries, refused ones die as in git.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        base = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        with mock.patch.dict(os.environ, dict(base, GIT_CONFIG_COUNT="1x", **_SAFE0), clear=True):
+            refused = git_env.run_git(ROOT, "config", "--get-all", "safe.directory", text=True)
+        self.assertEqual(refused.returncode, 128, refused.stdout + refused.stderr)
+        self.assertIn("bogus count", refused.stderr)
+        with mock.patch.dict(os.environ, dict(base, GIT_CONFIG_COUNT="+1", **_SAFE0), clear=True):
+            accepted = git_env.run_git(ROOT, "config", "--get-all", "safe.directory", text=True)
+        self.assertEqual((accepted.returncode, accepted.stdout.strip()), (0, "C:/r"), accepted.stderr)
+
+    def test_run_git_passes_the_safe_directory_entries_and_no_other_git_variable(self) -> None:
         from unittest import mock  # noqa: PLC0415
 
         from tools.repo_hygiene import git_env  # noqa: PLC0415
@@ -272,10 +350,35 @@ class SharedGitHelperTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(git_env.subprocess, "run", fake_run):
             git_env.run_git(Path("C:/repo"), "ls-files")
-        argv = seen["argv"]
-        self.assertEqual(argv[:5], ["git", "-c", "safe.directory=C:/repo", "-C", str(Path("C:/repo"))])
-        self.assertEqual(argv[5:], ["ls-files"])
-        self.assertEqual([k for k in seen["env"] if k.upper().startswith("GIT_")], [])
+        self.assertEqual(seen["argv"], ["git", "-C", str(Path("C:/repo")), "ls-files"])
+        self.assertEqual({k: v for k, v in seen["env"].items() if k.upper().startswith("GIT_")},
+                         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "C:/repo"})
+
+
+class LiveGitCountTests(unittest.TestCase):
+    """The COUNT_VECTORS rows are what real git does, not what this file believes (r2, adversary ae420fb4-A2)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("git") is None:
+            raise unittest.SkipTest("git is not on PATH")
+
+    @staticmethod
+    def _classify(env_extra: dict) -> str:
+        done = _git(ROOT, "config", "--get-all", "safe.directory", env=env_extra)
+        if done.returncode == 128:
+            return "fatal"
+        return "one" if done.stdout.strip() == "C:/r" else "zero"
+
+    def test_every_count_vector_is_what_git_does_and_the_carried_set_behaves_the_same(self) -> None:
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        for count, outcome in COUNT_VECTORS:
+            with self.subTest(count=count[:12], chars=len(count)):
+                env = dict(GIT_CONFIG_COUNT=count, **_SAFE0)
+                self.assertEqual(self._classify(env), outcome, "the table drifted from git")
+                self.assertEqual(self._classify(git_env.git_config_environment(env)), outcome,
+                                 "the carried set must behave as git behaves on the original")
 
 
 @unittest.skipUnless(PWSH and os.name == "nt", "the wrapper needs pwsh on Windows")
@@ -381,6 +484,40 @@ class OldExtractorRefusalTests(unittest.TestCase):
         self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.bare", GIT_CONFIG_VALUE_0="not-a-bool")), "")
         self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="0" * 5000 + "1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="C:/r")),
                          "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r")
+        # r2 (adversary ae420fb4-A2): git accepts a count spelled `+1`, ` 1` or tab-1, so the exception survives; a count git refuses reaches the
+        # CLI UNCHANGED (and alone), so its git child dies as git does instead of running without the exception.
+        for count in ("+1", " 1", "\t1"):
+            self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT=count, **_SAFE0)), "GIT_CONFIG_COUNT=1,GIT_CONFIG_KEY_0=safe.directory,GIT_CONFIG_VALUE_0=C:/r", repr(count))
+        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="1x", **_SAFE0)), "GIT_CONFIG_COUNT=1x")
+        self.assertEqual(seen(dict(base, GIT_CONFIG_COUNT="-1", **_SAFE0)), "GIT_CONFIG_COUNT=-1")
+
+    def test_the_wrapper_parses_the_config_count_by_the_same_table_as_the_python_helper(self) -> None:
+        # r2: ONE table (_case_table) drives this and the Python helper test, so the two parsers cannot drift. One pwsh launch for all rows.
+        module = str(MODULE).replace("'", "''")
+        script = (
+            f"Import-Module '{module}' -Force\n"
+            "$cases = $env:PEC_CASES | ConvertFrom-Json\n"
+            "$out = foreach ($case in $cases) {\n"
+            "  $table = @{}\n"
+            "  foreach ($p in $case.env.PSObject.Properties) { $table[[string]$p.Name] = [string]$p.Value }\n"
+            "  $got = & (Get-Module release-runtime-admission) { param($t) Get-PinnedPayloadGitConfigEnvironment -Environment $t } $table\n"
+            "  $flat = [ordered]@{}\n"
+            "  foreach ($k in @($got.Keys | Sort-Object)) { $flat[[string]$k] = [string]$got[$k] }\n"
+            "  [pscustomobject]@{ label = $case.label; got = $flat }\n"
+            "}\n"
+            "ConvertTo-Json -InputObject @($out) -Depth 5 -Compress\n"
+        )
+        cases = _case_table()
+        payload = json.dumps([{"label": label, "env": env} for label, env, _ in cases])
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
+                              timeout=600, env=dict(os.environ, PEC_CASES=payload), encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        results = json.loads(proc.stdout)
+        self.assertEqual(len(results), len(cases))
+        for (label, _env, expected), result in zip(cases, results):
+            with self.subTest(label):
+                self.assertEqual(result["label"], label)
+                self.assertEqual(dict(result["got"]), expected)
 
 
 if __name__ == "__main__":
