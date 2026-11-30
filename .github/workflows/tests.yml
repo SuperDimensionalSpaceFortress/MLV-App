@@ -683,6 +683,8 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "QT_ROOT_DIR=$qtRoot"
           Add-Content -Path $env:GITHUB_ENV -Value "MINGW_ROOT=$mingwRoot"
 
+      # CI-TESTS-WALL-TIME-1: hosted windows-latest runners have 4 vCPUs, so every build here runs make -j4 (was -j2; the
+      # pipeline_tests build took 3.0-3.4 min of each oracle part).
       - name: Build console_tests
         if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 1
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -691,7 +693,7 @@ jobs:
           New-Item -ItemType Directory -Force tests\build-ci-console | Out-Null
           Push-Location tests\build-ci-console
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\console\console_tests.pro"
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
       - name: Run console_tests --check-golden
@@ -708,7 +710,7 @@ jobs:
           New-Item -ItemType Directory -Force tests\build-ci-pipeline | Out-Null
           Push-Location tests\build-ci-pipeline
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\pipeline\pipeline_tests.pro"
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
       - name: Run pipeline_tests --check-golden (bounded shards)
@@ -1220,7 +1222,7 @@ jobs:
           New-Item -ItemType Directory -Force tests\build-ci-gui | Out-Null
           Push-Location tests\build-ci-gui
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\gui\gui_tests.pro"
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
       - name: Run gui_tests (offscreen)
@@ -1319,5 +1321,5 @@ jobs:
           Push-Location platform\qt\build-ci-batch
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\MLVApp.pro"
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qmake failed for MLVApp.pro (exit=$LASTEXITCODE)" }
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
