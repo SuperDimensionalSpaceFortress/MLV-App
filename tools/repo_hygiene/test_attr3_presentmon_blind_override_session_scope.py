@@ -363,7 +363,7 @@ class OverrideReadsOnlyTheMeasuredSessionTests(unittest.TestCase):
         foreign = SWAP_RECORD.replace("session=2", "session=3").replace("new_frame_swaps=120", "new_frame_swaps=998")
         foreign_foreground = FOREGROUND_RECORD.replace("session=2", "session=3")
         bad_foreground = FOREGROUND_RECORD.replace("foreground_lost_count=0", "foreground_lost_count=2")
-        for separator in ("\r", "\v", "\f", "\u0085", " ", " ", "\r\n"):
+        for separator in ("\r", "\v", "\f", "\x85", chr(0x2028), chr(0x2029), "\r\n"):
             with self.subTest(separator=separator.encode("unicode_escape")):
                 got = self.run_one(measured + separator + foreign + "\n" + bad_foreground + separator + foreign_foreground)
                 self.assertIs(got["overridden"], False)
@@ -594,7 +594,7 @@ class ModuleReadersTests(unittest.TestCase):
             if drop_counts:
                 body = body.replace(f" foreground_lost_count={lost}", "").replace(" fullscreen_lost_count=0", "")
             lead = rng.choice(["", PREFIX, "[foreground_lost_count=0 fullscreen_lost_count=0 ] "])
-            separator = rng.choice(["\n", "\r", "\v", "\f", "\u0085", " ", " ", "\r\n"])
+            separator = rng.choice(["\n", "\r", "\v", "\f", "\x85", chr(0x2028), chr(0x2029), "\r\n"])
             foreign = FOREGROUND_RECORD.replace("session=2", f"session={int(measured) + 1}")
             cases.append({"log": lead + body + separator + foreign, "session": measured, "foreground": True})
             truths.append({"verified": (lost == 0) and not drop_counts})

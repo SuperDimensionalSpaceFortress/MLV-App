@@ -7797,8 +7797,9 @@ function Get-AttrCudaMeasuredSessionRecordText {
     with one of the record names (after at most three [..] prefix fields, so a record name quoted inside another record is not a record) and whose
     own FIRST field is session=<the whole id>. A record of another session, a record with no session= field and a longer record name (a name
     followed by anything but a space) are never kept. An unknown id (empty, not one plain decimal) keeps nothing. Returns the kept lines joined
-    by LF ('' when none), for the unchanged readers to parse. Each kept line is cut at its first ' (' -- the Qt " (<source path>:<line>)" location suffix, never
-    a field (a field value holds no space) -- so a path token shaped like key=value can never overwrite a real field of the record (adversary A1).
+    by LF ('' when none), for the unchanged readers to parse. r2: each kept line is the record BODY only -- the log line's own [..] prefix is dropped, and the body is
+    cut after its leading run of ' key=value' tokens of plain characters, so a quoted value (any quote), a bracket, the Qt " (<source path>:<line>)" location suffix or a
+    key that is the tail of a longer token can never supply or overwrite a field of the record; a line break of any kind ends a record.
     Self-contained (embedded verbatim into the job).
     #>
     [CmdletBinding()]
@@ -7816,13 +7817,16 @@ function Get-AttrCudaMeasuredSessionRecordText {
     if ($MeasuredSessionId -cnotmatch '^[0-9]+\z') { return '' }
     $kept = @()
     # r2 (adversary A2): a line break of ANY kind (CRLF, CR, LF, VT, FF, NEL, U+2028, U+2029) ends a record, not only LF -- one record's text never runs on into the next.
-    foreach ($line in ([regex]::Split($LogText, '\r\n|[\r\n\v\f\u0085  ]'))) {
+    foreach ($line in ([regex]::Split($LogText, '\r\n|[\r\n\v\f\x85\p{Zl}\p{Zp}]'))) {
         foreach ($name in $RecordName) {
             $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$).*)')))
             if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {
-                # r2: a quoted value is blanked; one that never closes (an escape such as a trailing backslash included) runs to the end of its line, fail closed (adversary A1)
-                $recordBody = [regex]::Replace($sessionMatch[0].Groups['body'].Value, '"(?:[^"\\]|\\.?)*(?:"|\z)', '""')
-                $kept += [regex]::Replace($recordBody, ' \(.*$', '')
+                # r2 (adversary pass 2): the record's fields are the LEADING run of ' key=value' tokens whose key is a whole plain identifier and whose value is plain characters
+                # (letters, digits, _ . : + -), each token ending at a space or the end of the line. The first token that is anything else -- a quote of ANY kind, a bracket, the
+                # Qt ' (<path>:<line>)' location suffix, a key that is the tail of a longer token such as 'diagnostic.new_frame_swap_fps=144', a value with '=' in it -- ends the
+                # record, and nothing after it is a field (fail closed). An allow-list, not a mask: no quoting shape has to be foreseen.
+                $recordFields = [regex]::Match($sessionMatch[0].Groups['body'].Value, ('^' + [regex]::Escape($name) + '(?: [A-Za-z0-9_]+=[A-Za-z0-9_.:+\-]*(?=[ ]|\z))*'))
+                $kept += $recordFields.Value
                 break
             }
         }
