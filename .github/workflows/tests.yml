@@ -253,15 +253,18 @@ jobs:
           python -m tools.repo_hygiene.k9_witness tree HEAD
 
       # CI-HYGIENE-PYTEST-RUN-PIN-1: each required pytest step writes a junit report (its own env's
-      # PYTEST_ADDOPTS, which overrides a job-level one), and the step after it fails the job unless
-      # the report exists and pytest reported and ran at least the step's committed floor
-      # (tools/repo_hygiene/ci_pytest_count_floor.json). A narrowed, collect-only or replaced run
-      # reports fewer tests, or nothing, whatever the workflow text says.
+      # PYTEST_ADDOPTS, which overrides a job-level one) with the call-phase mark of
+      # tools/repo_hygiene/ci_pytest_floor_plugin.py (PYTHONPATH keeps it importable for a nested
+      # pytest), and the step after it fails the job unless the report exists and pytest reported
+      # and ran at least the step's committed floor of distinct tests
+      # (tools/repo_hygiene/ci_pytest_count_floor.json). A narrowed, collect-only, setup-only or
+      # replaced run reports fewer tests, or nothing, whatever the workflow text says.
       - name: Run coordination and self-healing guardrails
         if: matrix.shard == 8
         shell: pwsh
         env:
-          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-shard8-guardrails.xml'
+          PYTHONPATH: ${{ github.workspace }}
+          PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-shard8-guardrails.xml'
         run: |
           python -m pytest `
             tools\coordination\stuck_queue_checks\test_stuck_queue_checks.py `
@@ -287,7 +290,8 @@ jobs:
         if: matrix.shard == 8
         shell: pwsh
         env:
-          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-shard8-demote-factory-bridge.xml'
+          PYTHONPATH: ${{ github.workspace }}
+          PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-shard8-demote-factory-bridge.xml'
         run: |
           python -m pytest `
             tools\coordination\test_demote_factory_bridge.py `
@@ -340,7 +344,8 @@ jobs:
       - name: Run lane containment tests
         shell: pwsh
         env:
-          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-lane-containment.xml'
+          PYTHONPATH: ${{ github.workspace }}
+          PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-lane-containment.xml'
         run: python -m pytest tests\coordination\test_lane_containment.py -q
 
       - name: Check the test-count floor of lane-containment
@@ -384,7 +389,8 @@ jobs:
       - name: Run heavy coordination tests
         shell: pwsh
         env:
-          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-coordination-heavy.xml'
+          PYTHONPATH: ${{ github.workspace }}
+          PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-coordination-heavy.xml'
         run: |
           python -m pytest `
             tests\coordination\test_doctrine_outbox.py `
@@ -434,7 +440,8 @@ jobs:
       - name: Run heavy slot and dirty-save tests
         shell: pwsh
         env:
-          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-slot-heavy.xml'
+          PYTHONPATH: ${{ github.workspace }}
+          PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-slot-heavy.xml'
         run: |
           python -m pytest `
             tests\coordination\test_heavy_slot_ab.py `
@@ -484,7 +491,8 @@ jobs:
       - name: Run heavy guardrail tests
         shell: pwsh
         env:
-          PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-guardrails-heavy.xml'
+          PYTHONPATH: ${{ github.workspace }}
+          PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-guardrails-heavy.xml'
         run: |
           python -m pytest `
             tools\coordination\test_coordination_guardrails.py `

@@ -1,9 +1,11 @@
 """Runtime test-count floor for the required pytest steps of .github/workflows/tests.yml.
 
-CI-HYGIENE-PYTEST-RUN-PIN-1. Each required pytest step writes a junit xml report through its own
-step env (``PYTEST_ADDOPTS: --junitxml='${{ runner.temp }}/pytest-floor-<step>.xml'``; a step env
-overrides a job-level PYTEST_ADDOPTS, and the quotes keep a Windows path's backslashes through
-pytest's shlex split) and the step after it runs
+CI-HYGIENE-PYTEST-RUN-PIN-1. Each required pytest step loads ci_pytest_floor_plugin.py and writes a
+junit xml report through its own step env (``PYTHONPATH: ${{ github.workspace }}`` and
+``PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml='${{ runner.temp }}/pytest-floor-<step>.xml'``;
+a step env overrides a job-level PYTEST_ADDOPTS, the quotes keep a Windows path's backslashes
+through pytest's shlex split, and PYTHONPATH keeps the plugin importable for a nested pytest that
+inherits the env from another directory) and the step after it runs
 
     python tools/repo_hygiene/ci_pytest_count_floor.py --step <step> --report <that report>
 
@@ -11,8 +13,9 @@ pytest's shlex split) and the step after it runs
 ``pytest``; the script imports only the standard library)
 
 which fails the job when the report is missing or unreadable, or when pytest REPORTED (collected and
-not deselected) or RAN (reported and not skipped or xfailed) fewer tests than the step's committed
-floor in ci_pytest_count_floor.json, when the report records a failed or errored test (the
+not deselected) or RAN (reported, called and not skipped or xfailed) fewer distinct tests than the
+step's committed floor in ci_pytest_count_floor.json (a test counts as ran only when the plugin
+marked its call phase), when the report records a failed or errored test (the
 pytest step's exit code was swallowed), or when it holds a test outside the step's committed
 ``modules`` (another step's report copied over this one). A step owns a junit classname when one of
 its modules or packages is the most specific match for it across all steps. A text pin on the workflow can be dodged by a spelling it does
@@ -40,7 +43,10 @@ from pathlib import Path
 
 SCHEMA = "ci-pytest-count-floor.v1"
 DEFAULT_BASELINE = Path(__file__).resolve().with_name("ci_pytest_count_floor.json")
-_HEAD = re.compile(r"^[0-9a-f]{40}$")
+_HEAD = re.compile(r"[0-9a-f]{40}")
+# The user property ci_pytest_floor_plugin.py puts on a test whose call phase ran (that module is
+# loaded into pytest; this script runs by path and stays standard-library only, so it is repeated).
+CALL_PROPERTY = "ci-pytest-floor-call"
 
 
 def margin(measured: int) -> int:
@@ -74,7 +80,7 @@ def baseline_problems(data: object) -> list[str]:
             continue
         if not (isinstance(measured.get("run"), int) and not isinstance(measured.get("run"), bool)):
             problems.append(f"baseline: step {step!r} measurement names no run id")
-        if not isinstance(measured.get("head"), str) or not _HEAD.match(measured["head"]):
+        if not isinstance(measured.get("head"), str) or not _HEAD.fullmatch(measured["head"]):
             problems.append(f"baseline: step {step!r} measurement names no 40-hex head")
         for kind in ("reported", "ran"):
             floor, count = entry.get(f"min_{kind}"), measured.get(kind)
@@ -88,7 +94,7 @@ def baseline_problems(data: object) -> list[str]:
         if _count(measured.get("ran")) and _count(measured.get("reported")) and measured["ran"] > measured["reported"]:
             problems.append(f"baseline: step {step!r} measured more ran than reported tests")
         modules = entry.get("modules")
-        if not (isinstance(modules, list) and modules and all(isinstance(m, str) and _MODULE.match(m) for m in modules)):
+        if not (isinstance(modules, list) and modules and all(isinstance(m, str) and _MODULE.fullmatch(m) for m in modules)):
             problems.append(f"baseline: step {step!r} names no dotted test modules or packages")
     owners: dict[str, str] = {}
     for step, entry in steps.items():
@@ -98,7 +104,7 @@ def baseline_problems(data: object) -> list[str]:
     return problems
 
 
-_MODULE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 
 def owning_step(classname: str, steps: dict) -> str | None:
@@ -112,24 +118,37 @@ def owning_step(classname: str, steps: dict) -> str | None:
     return best
 
 
+def _identity(case: ET.Element) -> tuple[str, str]:
+    return case.get("classname") or "", case.get("name") or ""
+
+
+def _called(case: ET.Element) -> bool:
+    return any(
+        prop.get("name") == CALL_PROPERTY and prop.get("value") == "1" for prop in case.iterfind("properties/property")
+    )
+
+
 def report_counts(report_text: str) -> tuple[int, int]:
     """(reported, ran) from a pytest junit xml report; raises ValueError when it is not one.
 
-    ``ran`` is the smaller of two counts pytest writes independently: the <testcase> elements with
-    no <skipped> child, and the suites' ``tests`` minus ``skipped`` totals. pytest writes an element
-    for every test whose setup ran but adds to ``tests`` only from the call phase (one more per
-    subtest), so ``--setup-only`` / ``--setup-plan`` leave empty elements that look passed and a
-    total of 0 (adversary r1 A1), while subtests only raise the total above the elements."""
+    Both count distinct tests, by (classname, name): one test collected many times under its own
+    name is one test (adversary r2 A2). ``ran`` is the smaller of two counts pytest writes
+    independently: the tests whose <testcase> carries the call-phase mark of
+    ci_pytest_floor_plugin.py and no <skipped> child, and the suites' ``tests`` minus ``skipped``
+    totals. pytest writes an element for every test whose setup ran, but only a test whose call
+    phase ran is marked, so ``--setup-only`` / ``--setup-plan`` leave unmarked elements (adversary
+    r1 A1) even when fixture subtests raise the totals to match them (adversary r2 A1)."""
     suites = _suites(report_text)
     cases = [case for suite in suites for case in suite.iter("testcase")]
-    by_elements = sum(1 for case in cases if case.find("skipped") is None)
+    reported = {_identity(case) for case in cases}
+    called = {_identity(case) for case in cases if _called(case) and case.find("skipped") is None}
     by_totals = 0
     for suite in suites:
         try:
             by_totals += int(suite.attrib["tests"]) - int(suite.attrib["skipped"])
         except (KeyError, ValueError):
             raise ValueError("a <testsuite> has no integer 'tests' and 'skipped' totals") from None
-    return len(cases), max(0, min(by_elements, by_totals))
+    return len(reported), max(0, min(len(called), by_totals))
 
 
 def _failed(report_text: str) -> int:

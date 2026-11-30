@@ -140,6 +140,11 @@ class CountFloorCheckerTests(unittest.TestCase):
         problems = self.check(junit(["pass", "uncalled", "uncalled", "uncalled"]), baseline(3, 3))
         self.assertTrue(any("ran 1" in p for p in problems), problems)
 
+    def test_the_checker_reads_the_mark_the_plugin_writes(self) -> None:
+        plugin = importlib.import_module(PLUGIN)
+        self.assertEqual(plugin.CALL_PROPERTY, floor_module().CALL_PROPERTY)
+        self.assertIn(f'name="{plugin.CALL_PROPERTY}" value="1"', CALLED)
+
     def test_a_repeated_test_identity_counts_once(self) -> None:
         # Adversary r2 A2: one test collected 43 times under its own name cleared a floor of 43.
         one = '<testcase classname="tests.test_a" name="test_0" time="0.01">' + CALLED + "</testcase>"
