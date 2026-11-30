@@ -596,7 +596,7 @@ jobs:
           if ($head -ne $env:EXPECTED_ROUTE_HEAD) { throw "protected-check head mismatch" }
           if ($tree -notmatch '^[0-9a-f]{40}$') { throw "protected-check tree malformed" }
           if ($diff -notmatch '^[0-9a-f]{64}$') { throw "protected-check diff digest malformed" }
-          if ($route -eq 'false' -and $reason -notin @('EXPLICIT_NA_PROVIDER_CONTROL_ONLY', 'EXPLICIT_NA_TOOLING_ONLY')) {
+          if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {
             throw "product N/A lacks an exact non-product reason"
           }
           if ($route -eq 'true' -and $reason -notin @('ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES', 'UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES', 'MANUAL_DISPATCH_RUN_REAL_ORACLES', 'MERGE_GROUP_RUN_REAL_ORACLES')) {
@@ -1137,7 +1137,7 @@ jobs:
           if ($head -ne $env:EXPECTED_ROUTE_HEAD) { throw "protected-check head mismatch" }
           if ($tree -notmatch '^[0-9a-f]{40}$') { throw "protected-check tree malformed" }
           if ($diff -notmatch '^[0-9a-f]{64}$') { throw "protected-check diff digest malformed" }
-          if ($route -eq 'false' -and $reason -notin @('EXPLICIT_NA_PROVIDER_CONTROL_ONLY', 'EXPLICIT_NA_TOOLING_ONLY')) {
+          if ($route -eq 'false' -and $reason -ne 'EXPLICIT_NA_PROVIDER_CONTROL_ONLY') {
             throw "GUI N/A lacks an exact non-product reason"
           }
           if ($route -eq 'true' -and $reason -notin @('ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES', 'UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES', 'MANUAL_DISPATCH_RUN_REAL_ORACLES', 'MERGE_GROUP_RUN_REAL_ORACLES')) {

@@ -32,26 +32,10 @@ NON_PRODUCT_PREFIXES = (
     "tools/provider_control/",
 )
 
-# CI-TESTS-WALL-TIME-1: Python and PowerShell tooling that no product build or product test reads.
-# 32 of 120 recent PRs touched nothing a C++ binary compiles or opens, yet paid about 110 Windows
-# runner-minutes of product oracles each. No C, C++, CUDA or qmake file names these trees outside a
-# comment, and neither does any script the oracle or GUI jobs run; test_protected_check_router_inputs.py
-# fails if that stops being true. merge_group still forces the real jobs, so this route only moves a
-# miss from the PR run to the merge queue; it never lets one reach master. docs/ stays on the real route.
-TOOLING_ONLY_PREFIXES = (
-    "doctrine-outbox/",
-    "tests/coordination/",
-    "tools/coordination/",
-    "tools/hooks/",
-    "tools/repo_hygiene/",
-    "tools/workstation/",
-)
-
 # The protected-check implementation itself must exercise every real lane.
 ROUTER_CONTROL_PATHS = {
     ".github/workflows/tests.yml",
     "tools/repo_hygiene/protected_check_router.py",
-    "tools/repo_hygiene/test_protected_check_router_inputs.py",
     "tools/repo_hygiene/test_repo_hygiene.py",
 }
 
@@ -100,8 +84,6 @@ def classify_paths(paths: Iterable[str]) -> Route:
         return Route(True, True, "ROUTER_CONTROL_CHANGED_RUN_REAL_ORACLES")
     if all(path.startswith(NON_PRODUCT_PREFIXES) for path in canonical):
         return Route(False, False, "EXPLICIT_NA_PROVIDER_CONTROL_ONLY")
-    if all(path.startswith(NON_PRODUCT_PREFIXES + TOOLING_ONLY_PREFIXES) for path in canonical):
-        return Route(False, False, "EXPLICIT_NA_TOOLING_ONLY")
     return Route(True, True, "UNKNOWN_OR_PRODUCT_PATH_RUN_REAL_ORACLES")
 
 
