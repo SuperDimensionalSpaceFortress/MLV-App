@@ -45,8 +45,15 @@ def floor_module():
     return importlib.import_module("tools.repo_hygiene.ci_pytest_count_floor")
 
 
+# The plugin each required step loads through its PYTEST_ADDOPTS; it marks a <testcase> whose call
+# phase ran (adversary r2 A1: a setup-only run padded with fixture subtests read as 43 passed).
+PLUGIN = "tools.repo_hygiene.ci_pytest_floor_plugin"
+CALLED = '<properties><property name="ci-pytest-floor-call" value="1" /></properties>'
+
+
 def junit(cases: list[str], tests: int | None = None) -> str:
-    """A pytest-shaped junit report; each case is 'pass', 'skip', 'xfail', 'fail' or 'error'.
+    """A pytest-shaped junit report; each case is 'pass', 'skip', 'xfail', 'fail', 'error' or
+    'uncalled' (an element pytest wrote although the test's call phase never ran: `--setup-only`).
 
     ``tests`` overrides the suite's ``tests`` total, which pytest counts from the call phase (plus
     one per subtest), so a run that never calls a test (`--setup-only`) totals only its skips."""
@@ -55,10 +62,11 @@ def junit(cases: list[str], tests: int | None = None) -> str:
     body = []
     for i, kind in enumerate(cases):
         inner = {
-            "pass": "",
+            "pass": CALLED,
+            "uncalled": "",
             "skip": '<skipped type="pytest.skip" message="s">s</skipped>',
-            "xfail": '<skipped type="pytest.xfail" message="x" />',
-            "fail": '<failure message="f">f</failure>',
+            "xfail": CALLED + '<skipped type="pytest.xfail" message="x" />',
+            "fail": CALLED + '<failure message="f">f</failure>',
             "error": '<error message="e">e</error>',
         }[kind]
         body.append(f'<testcase classname="tests.test_a" name="test_{i}" time="0.01">{inner}</testcase>')
@@ -124,6 +132,28 @@ class CountFloorCheckerTests(unittest.TestCase):
         # Subtests raise the suite total above the elements; the elements still bound ran.
         self.assertEqual(self.check(junit(["pass"] * 3, tests=9), baseline(3, 3)), [])
 
+    def test_a_testcase_whose_call_phase_never_ran_does_not_count_as_ran(self) -> None:
+        # Adversary r2 A1: a conftest forced setup-only and an autouse fixture ran one subtest per
+        # test, so the suite total matched the empty elements; only the call-phase mark is ran.
+        problems = self.check(junit(["uncalled"] * 4, tests=4), baseline(3, 3))
+        self.assertTrue(any("ran 0" in p for p in problems), problems)
+        problems = self.check(junit(["pass", "uncalled", "uncalled", "uncalled"]), baseline(3, 3))
+        self.assertTrue(any("ran 1" in p for p in problems), problems)
+
+    def test_a_repeated_test_identity_counts_once(self) -> None:
+        # Adversary r2 A2: one test collected 43 times under its own name cleared a floor of 43.
+        one = '<testcase classname="tests.test_a" name="test_0" time="0.01">' + CALLED + "</testcase>"
+        report = (
+            '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
+            'errors="0" failures="0" skipped="0" tests="5" time="1">' + one * 5 + "</testsuite></testsuites>"
+        )
+        problems = self.check(report, baseline(3, 3))
+        self.assertTrue(any("reported 1" in p for p in problems), problems)
+        self.assertTrue(any("ran 1" in p for p in problems), problems)
+        # The same name in another class is another test.
+        two = report.replace(one * 5, one + one.replace("tests.test_a", "tests.test_a.TestB"))
+        self.assertEqual(floor_module().report_counts(two), (2, 2))
+
     def test_a_suite_without_readable_totals_fails(self) -> None:
         report = junit(["pass"] * 3).replace(' tests="3"', "")
         self.assertTrue(self.check(report, baseline(0, 0)))
@@ -179,10 +209,19 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         """
     )
 
+    @staticmethod
+    def step_env(temp: Path, addopts: str = "") -> dict[str, str]:
+        """The environment a required step gives pytest: PYTHONPATH is the workspace (so a nested
+        pytest that inherits PYTEST_ADDOPTS from another cwd still imports the plugin), and the
+        step's own PYTEST_ADDOPTS loads the plugin and names the report (single-quoted so pytest's
+        shlex split keeps a Windows temp path's backslashes); ``addopts`` is appended to it."""
+        run_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+        run_env["PYTHONPATH"] = str(ROOT)
+        run_env["PYTEST_ADDOPTS"] = (f"-p {PLUGIN} --junitxml='{temp}/pytest-floor-s.xml' " + addopts).strip()
+        return run_env
+
     def run_pytest(self, *extra: str, addopts: str = "", conftest: str | None = None, suite: str | None = None) -> list[str]:
-        """Run pytest the way a required step does: the report path comes from the step's own
-        PYTEST_ADDOPTS (`--junitxml='${{ runner.temp }}/pytest-floor-<step>.xml'`, single-quoted so
-        pytest's shlex split keeps a Windows temp path's backslashes); ``addopts`` is appended to it."""
+        """Run pytest the way a required step does (see ``step_env``) and check its report."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp, "work")
             temp = Path(tmp, "runner temp")
@@ -193,8 +232,7 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
             if conftest is not None:
                 Path(work, "conftest.py").write_text(conftest, encoding="utf-8")
             report = temp / "pytest-floor-s.xml"
-            run_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
-            run_env["PYTEST_ADDOPTS"] = (f"--junitxml='{temp}/pytest-floor-s.xml' " + addopts).strip()
+            run_env = self.step_env(temp, addopts)
             subprocess.run(
                 [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *extra, "test_suite.py", "-q"],
                 cwd=work, env=run_env, capture_output=True, text=True, timeout=300,
@@ -257,11 +295,9 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
             Path(work, "test_skipped_module.py").write_text(
                 "import pytest\npytest.skip('absent tool', allow_module_level=True)\n", encoding="utf-8"
             )
-            run_env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
-            run_env["PYTEST_ADDOPTS"] = f"--junitxml='{temp}/r.xml'"
             subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q"],
-                           cwd=work, env=run_env, capture_output=True, text=True, timeout=300)
-            text = (temp / "r.xml").read_text(encoding="utf-8")
+                           cwd=work, env=self.step_env(temp), capture_output=True, text=True, timeout=300)
+            text = (temp / "pytest-floor-s.xml").read_text(encoding="utf-8")
         self.assertIn('classname=""', text)
         base = baseline(6, 4)
         base["steps"]["s"]["modules"] = ["test_suite", "test_skipped_module"]
@@ -309,6 +345,58 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         )
         self.assertTrue(self.run_pytest(conftest=conftest))
 
+    def test_setup_only_forced_by_a_conftest_with_fixture_subtests_is_below_the_floor(self) -> None:
+        # Adversary r2 A1 (literal input): the conftest turns on setup-only and an autouse fixture
+        # runs one passing subtest per test, so the suite total equals the (empty) elements.
+        conftest = textwrap.dedent(
+            """
+            import pytest
+
+            def pytest_configure(config):
+                config.option.setuponly = True
+
+            @pytest.fixture(autouse=True)
+            def _pad(subtests):
+                with subtests.test():
+                    assert True
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("ran 0" in p for p in problems), problems)
+
+    def test_a_conftest_that_repeats_one_test_is_below_the_floor(self) -> None:
+        # Adversary r2 A2 (literal input): every collected item replaced by fresh copies of the first.
+        conftest = textwrap.dedent(
+            """
+            import pytest
+
+            def pytest_collection_modifyitems(config, items):
+                first = items[0]
+                config.hook.pytest_deselected(items=list(items))
+                items[:] = [pytest.Function.from_parent(first.parent, name=first.name, callobj=first.obj)
+                            for _ in range(len(items))]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("reported 1" in p for p in problems), problems)
+
+    def test_the_plugin_blocked_reads_as_nothing_ran(self) -> None:
+        # Unloading the plugin is no way around the mark: nothing is marked, so nothing ran.
+        problems = self.run_pytest("-p", f"no:{PLUGIN}")
+        self.assertTrue(any("ran 0" in p for p in problems), problems)
+
+    def test_a_nested_pytest_in_another_directory_still_loads_the_plugin(self) -> None:
+        # tests/coordination/test_doctrine_outbox.py runs pytest from a temp cwd, inheriting the
+        # step's PYTEST_ADDOPTS; the step's PYTHONPATH keeps the plugin importable there.
+        with tempfile.TemporaryDirectory() as tmp:
+            elsewhere, temp = Path(tmp, "elsewhere"), Path(tmp, "runner temp")
+            elsewhere.mkdir()
+            temp.mkdir()
+            Path(elsewhere, "test_n.py").write_text("def test_n(): pass\n", encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "test_n.py", "-q"],
+                                  cwd=elsewhere, env=self.step_env(temp), capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 def margin(measured: int) -> int:
     return max(2, math.ceil(measured * 0.02))
@@ -330,7 +418,7 @@ class CommittedBaselineTests(unittest.TestCase):
         for step, entry in self.load()["steps"].items():
             with self.subTest(step=step):
                 measured = entry["measured"]
-                self.assertRegex(measured["head"], r"^[0-9a-f]{40}$")
+                self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{40}", measured["head"]), measured["head"])
                 self.assertIsInstance(measured["run"], int)
                 self.assertTrue(entry["reason"].strip())
                 self.assertEqual(entry["min_ran"], measured["ran"] - margin(measured["ran"]))
@@ -344,7 +432,8 @@ class CommittedBaselineTests(unittest.TestCase):
         guardrails = ["tests.coordination.test_defect_ledger", "tests.docs.test_rule_coverage_census",
                       "tools.coordination.stuck_queue_checks.test_stuck_queue_checks.TestX"]
         cases = "".join(
-            f'<testcase classname="{guardrails[i % 3]}" name="test_{i}" time="0.01" />' for i in range(1900)
+            f'<testcase classname="{guardrails[i % 3]}" name="test_{i}" time="0.01">{CALLED}</testcase>'
+            for i in range(1900)
         )
         copied = (
             '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
@@ -371,7 +460,7 @@ class CommittedBaselineTests(unittest.TestCase):
         # <testcase classname="" name="<dotted module>">; its module is in `name`.
         data = self.load()
         cases = "".join(
-            f'<testcase classname="tests.coordination.test_defect_ledger" name="test_{i}" time="0.01" />'
+            f'<testcase classname="tests.coordination.test_defect_ledger" name="test_{i}" time="0.01">{CALLED}</testcase>'
             for i in range(1898)
         )
         report = (
@@ -396,6 +485,15 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertTrue(floor_module().baseline_problems(data))
         data = self.load()
         data["steps"][step]["reason"] = " "
+        self.assertTrue(floor_module().baseline_problems(data))
+
+    def test_baseline_problems_refuses_a_trailing_newline_in_a_head_or_module(self) -> None:
+        # Adversary r2 A3: `re.match(... $)` accepts a final "\n" before the end.
+        data = self.load()
+        data["steps"]["shard8-demote-factory-bridge"]["measured"]["head"] += "\n"
+        self.assertTrue(floor_module().baseline_problems(data))
+        data = self.load()
+        data["steps"]["shard8-demote-factory-bridge"]["modules"] = ["tools.coordination.test_demote_factory_bridge\n"]
         self.assertTrue(floor_module().baseline_problems(data))
 
     def test_the_checker_never_writes_the_baseline(self) -> None:
@@ -492,11 +590,14 @@ def wiring_problems(workflow_text: str) -> list[str]:
             if not re.search(r"\bpytest\b", re.sub(r"pytest-floor-[a-z0-9-]+\.xml", "", code)):
                 continue
             where = f"{job_id}: {step.splitlines()[0].strip()}"
-            # The report option lives in the step's own env (a step env overrides a job-level
-            # PYTEST_ADDOPTS), and it is that env's only key.
+            # The plugin and report options live in the step's own env (a step env overrides a
+            # job-level PYTEST_ADDOPTS), next to the PYTHONPATH that keeps the plugin importable,
+            # and those are that env's only keys.
             env = re.search(r"(?m)^        env:\n((?:          .*\n)+)", code + "\n")
             report = env and re.fullmatch(
-                r"          PYTEST_ADDOPTS: --junitxml='\$\{\{ runner\.temp \}\}/pytest-floor-([a-z0-9-]+)\.xml'\n",
+                r"          PYTHONPATH: \$\{\{ github\.workspace \}\}\n"
+                rf"          PYTEST_ADDOPTS: -p {re.escape(PLUGIN)} "
+                r"--junitxml='\$\{\{ runner\.temp \}\}/pytest-floor-([a-z0-9-]+)\.xml'\n",
                 env.group(1),
             )
             if not report:
@@ -514,7 +615,8 @@ def wiring_problems(workflow_text: str) -> list[str]:
                     f"      - name: {title}\n"
                     + "".join(line + "\n" for line in if_lines)
                     + "        shell: pwsh\n        env:\n"
-                    + f"          PYTEST_ADDOPTS: --junitxml='${{{{ runner.temp }}}}/pytest-floor-{name}.xml'\n"
+                    + "          PYTHONPATH: ${{ github.workspace }}\n"
+                    + f"          PYTEST_ADDOPTS: -p {PLUGIN} --junitxml='${{{{ runner.temp }}}}/pytest-floor-{name}.xml'\n"
                     + "        run: " + body
                 )
                 if code.rstrip("\n") + "\n" != whole:
@@ -596,6 +698,13 @@ class WorkflowWiringTests(unittest.TestCase):
             "      - name: Run heavy guardrail tests\n        shell: pwsh\n",
             "      - name: Run heavy guardrail tests\n        shell: bash\n",
         )))
+
+    def test_a_step_env_without_the_plugin_or_its_path_is_refused(self) -> None:
+        # Adversary r2 A1: without the plugin nothing is marked as called (the floor fails), and
+        # the wiring refuses the env too, so the failure names its cause.
+        report = "--junitxml='${{ runner.temp }}/pytest-floor-lane-containment.xml'"
+        self.assertTrue(wiring_problems(self.mutate(f"-p {PLUGIN} {report}", report)))
+        self.assertTrue(wiring_problems(self.mutate("          PYTHONPATH: ${{ github.workspace }}\n", "", count=6)))
 
     def test_a_removed_or_loosened_floor_check_is_refused(self) -> None:
         check = (
