@@ -94,47 +94,44 @@ static MLV_STAGE_THREAD_LOCAL double g_mlv_last_llrawproc_ms = 0.0;
  * export profile's name (dng.c export_profile_note_llrawproc_breakdown reads the same getter; llrawproc.c resets
  * the thread-local value at the start of each run, so it is 0.000 for a frame no dual-ISO ran on). Called right
  * after every "llrawproc" note, so the rendered export's stage-timing log can read the clip's dual-ISO class.
- * Off: no getter call and no snapshot write (mlv_stage_timing_note_elapsed writes the snapshot before its check).
+ * Off: no getter call and no snapshot write for these names (only the llrawproc snapshot, as its note always wrote).
  * EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: then one 0.000 marker record naming whether that run applied dual-ISO
  * (llrpGetLastDualIsoOutcome); an UNKNOWN outcome (no run recorded on this thread) writes no marker.
  * r5 (adversary 22d1a0a7 A1): then, only while the render's getMlvProcessedFrame16 entry is on this thread
  * (g_mlv_render_decode_depth), one 0.000 render-decode mark record (StageTiming.h). Cache prefetch
- * threads never enter that entry, so their runs carry none, and the reader no longer tells them apart by position. */
+ * threads never enter that entry, so their runs carry none, and the reader no longer tells them apart by position.
+ * r12 (adversary b6751c6b A1): every llrawproc site notes its run through mlv_note_llrawproc_stage_group, which writes
+ * the run's records (llrawproc, llrawproc_dual_iso, the outcome marker, the render mark) in ONE write
+ * (StageTiming.h mlv_stage_timing_note_group). Written one by one, a run on another thread (the cache worker beside the
+ * render) could land between them: the reader (DualVenueRunner.psm1) reads a llrawproc_dual_iso record by the llrawproc
+ * record right before it, and rejected the log. The lines, their order and their text are unchanged. */
 static MLV_STAGE_THREAD_LOCAL int g_mlv_render_decode_depth = 0;
-static inline void mlv_note_llrawproc_dual_iso(uint64_t frameIndex)
-{
-    if (!mlv_stage_timing_enabled()) return;
-    mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO, frameIndex, llrpGetLastDualIsoMilliseconds());
-    const int outcome = llrpGetLastDualIsoOutcome();
-    const char * const marker = (outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED
-                              : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED
-                              : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED
-                              : NULL;
-    if (marker) mlv_stage_timing_note_elapsed(marker, frameIndex, 0.0);
-    if (marker && g_mlv_render_decode_depth > 0)
-    {
-        mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, frameIndex, 0.0);
-    }
-}
-/* r12 RED seam (test only): called after each write the group makes to the stage-timing stream. */
+/* Test seam (video_mlv.h): runs on the writing thread after each write a group makes to the stream. NULL in the product. */
 static void (*g_mlv_llrawproc_stage_group_write_hook)(void *) = NULL;
 static void * g_mlv_llrawproc_stage_group_write_hook_context = NULL;
-static inline void mlv_llrawproc_stage_group_wrote(void)
-{
-    if (g_mlv_llrawproc_stage_group_write_hook) g_mlv_llrawproc_stage_group_write_hook(g_mlv_llrawproc_stage_group_write_hook_context);
-}
 static void mlv_emit_llrawproc_stage_group(uint64_t frameIndex, double llrawproc_ms, double dual_iso_ms, int outcome, int render)
 {
     const char * const marker = (outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED
                               : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED
                               : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED
                               : NULL;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_llrawproc_stage_group_wrote();
-    mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO, frameIndex, dual_iso_ms);
-    mlv_llrawproc_stage_group_wrote();
-    if (marker) { mlv_stage_timing_note_elapsed(marker, frameIndex, 0.0); mlv_llrawproc_stage_group_wrote(); }
-    if (marker && render) { mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, frameIndex, 0.0); mlv_llrawproc_stage_group_wrote(); }
+    const mlv_stage_timing_record_t group[MLV_STAGE_TIMING_GROUP_CAPACITY] = {
+        { "llrawproc", llrawproc_ms },
+        { MLV_STAGE_LLRAWPROC_DUAL_ISO, dual_iso_ms },
+        { marker, 0.0 },
+        { MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, 0.0 },
+    };
+    /* no marker for an UNKNOWN outcome, and the render mark only after a marker, only on the render's own run */
+    const int count = !marker ? 2 : (render ? 4 : 3);
+    mlv_stage_timing_note_group(frameIndex, group, count);
+    if (g_mlv_llrawproc_stage_group_write_hook) g_mlv_llrawproc_stage_group_write_hook(g_mlv_llrawproc_stage_group_write_hook_context);
+}
+static inline void mlv_note_llrawproc_stage_group(uint64_t frameIndex, double llrawproc_ms)
+{
+    mlv_stage_timing_note_snapshot("llrawproc", frameIndex, llrawproc_ms);
+    if (!mlv_stage_timing_enabled()) return;
+    mlv_emit_llrawproc_stage_group(frameIndex, llrawproc_ms, llrpGetLastDualIsoMilliseconds(), llrpGetLastDualIsoOutcome(),
+                                   g_mlv_render_decode_depth > 0);
 }
 void mlvSetLlrawprocStageGroupWriteHookForTest(void (*hook)(void *), void * context)
 {
@@ -4759,8 +4756,7 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     }
     llrpFreeWorkerState(&analysis_worker);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     if (bit_shift)
@@ -4916,8 +4912,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
     mlv_pipeline_capture_set_current_frame(frameIndex);
     applyLLRawProcObject(video, outputFrame, output_frame_size);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     if (bit_shift)
@@ -5558,8 +5553,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     /* Step 4: debayer narrowed bayer → RGB16 at (mid_w, mid_h) directly
@@ -5680,8 +5674,7 @@ static int mlv_render_scaled_rgb16_x2_full_xy_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -5855,8 +5848,7 @@ static int mlv_render_scaled_rgb16_x2_quarter_preview_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6020,8 +6012,7 @@ static int mlv_render_scaled_rgb16_x1_half_preview_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6401,8 +6392,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     /* Step 4: debayer narrowed bayer → RGB16 at (mid_w, mid_h). */
@@ -6479,8 +6469,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6593,8 +6582,7 @@ static int mlv_render_scaled_rgb16_v4_x8_full_xy_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6868,8 +6856,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                         if (llraw_ok)
                         {
                             const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-                            mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
-                            mlv_note_llrawproc_dual_iso(frameIndex);
+                            mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
                             g_mlv_last_llrawproc_ms = llrawproc_ms;
                             const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
                             const double debayer_start = mlv_stage_timing_now();
@@ -6939,8 +6926,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
     mlv_pipeline_capture_set_current_frame(frameIndex);
     applyLLRawProcObject(video, unpacked, (size_t)in_pixels * sizeof(uint16_t));
     g_mlv_last_llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, g_mlv_last_llrawproc_ms);
-    mlv_note_llrawproc_dual_iso(frameIndex);
+    mlv_note_llrawproc_stage_group(frameIndex, g_mlv_last_llrawproc_ms);
 
     const double debayer_start = mlv_stage_timing_now();
     if (scaleFactor == 4)

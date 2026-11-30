@@ -518,11 +518,14 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     **The producer's applied signal (`EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1`, writer only).** The stage log now records whether each `llrawproc` run applied dual-ISO.
     `llrawproc.c` keeps the outcome of the thread's last run (`llrpGetLastDualIsoOutcome`, `llrawproc.h`). Each run starts at `not_attempted`. A run that enters the
     dual-ISO block (only `dual_iso` 1, full, or 2, preview) is `not_applied` until its reconstruction or preview rowscale succeeds, and then `applied`.
-    `llrpResetLastRunTimingForCurrentThread` sets it to unknown. `video_mlv.c` (`mlv_note_llrawproc_dual_iso`) writes one marker record right after each
+    `llrpResetLastRunTimingForCurrentThread` sets it to unknown. `video_mlv.c` (`mlv_note_llrawproc_stage_group`) writes one marker record right after each
     `llrawproc_dual_iso` record: `llrawproc_dual_iso_applied`, `llrawproc_dual_iso_not_applied` or `llrawproc_dual_iso_not_attempted`, always `ms=0.000`. It writes
     none when the outcome is unknown. For a run made while the render's `getMlvProcessedFrame16` entry is on the thread (a thread-local depth), it then writes one
     render-decode mark, `llrawproc_dual_iso_render ms=0.000`. A cache prefetch thread never enters that entry, so its runs carry no mark. The stage names are the
     `StageTiming.h` macros `MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED` / `_NOT_APPLIED` / `_NOT_ATTEMPTED` and `MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER`.
+    One run's records (`llrawproc`, `llrawproc_dual_iso`, the outcome marker and the render-decode mark) reach the stream in one write
+    (`StageTiming.h` `mlv_stage_timing_note_group`, r12, adversary b6751c6b A1), so a run on another thread, such as the cache worker beside the render, lands before
+    or after them and never between them. The lines and their order are as above.
     On the producer side, `llrpSetDualIsoMode`, the playback runtime setter and `ReceiptApplier.cpp` treat any `dual_iso` value other than 1 or 2 as 0. In
     `dualiso.c`, a preview with no regression sample (weight 0, so `a` and `b` are NaN) returns 0 before the rowscale: the run is `not_applied` and no rowscale
     is written. The refusal writes nothing, so the frame stays as it reached the preview, after the run's earlier raw corrections (dark frame, stripes,

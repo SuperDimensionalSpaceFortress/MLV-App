@@ -6,7 +6,7 @@
  *        generator source of tests/fixtures/golden/pipeline_hashes.provenance.json and these tests add no golden.
  *        (2) DualIsoAppliedStageLog: the rendered export's stage-timing log carries, right after every
  *        llrawproc_dual_iso record, one 0.000 marker record naming whether that llrawproc run applied dual-ISO
- *        (src/mlv/video_mlv.c mlv_note_llrawproc_dual_iso, src/debug/StageTiming.h MLV_STAGE_LLRAWPROC_DUAL_ISO_*).
+ *        (src/mlv/video_mlv.c mlv_note_llrawproc_stage_group, src/debug/StageTiming.h MLV_STAGE_LLRAWPROC_DUAL_ISO_*).
  *        A child renders one processed16 frame of the tiny dual-ISO fixture; mlv_stage_timing_enabled() caches the
  *        flag for the life of the process, so each setting runs in a re-exec of this binary (the pattern of
  *        test_batch_render_stage_timing.cpp) with its own environment.
