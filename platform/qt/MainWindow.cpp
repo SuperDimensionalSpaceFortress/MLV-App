@@ -33969,6 +33969,29 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                    .arg( swapSnapshot.summary.swapCallAvgMs, 0, 'f', 3 )
                    .arg( swapSnapshot.summary.swapCallP95Ms, 0, 'f', 3 )
                    .arg( swapSnapshot.summary.swapCallMaxMs, 0, 'f', 3 );
+        // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: a line of its own, so no parsed format string
+        // changes. Every frame the window was given and its one typed fate; balanced=1 when
+        // accepted + carried_in_open == painted + superseded + refused_at_paint + cleared + pending.
+        qInfo().noquote()
+            << QStringLiteral(
+                   "playback_smoke.gpu_window_present_fates session=%1 window_active=%2 "
+                   "accepted=%3 carried_in_open=%4 painted=%5 superseded_before_paint=%6 "
+                   "refused_at_submit=%7 refused_at_paint=%8 cleared_before_paint=%9 "
+                   "pending_at_gate=%10 last_refused_at_submit_serial=%11 "
+                   "last_refused_at_paint_serial=%12 balanced=%13" )
+                   .arg( static_cast<qulonglong>( swapSnapshot.sessionId ) )
+                   .arg( bool01( swapSnapshot.windowActive ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.fateAcceptedCount ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.fateCarriedInOpen ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.paintedCount ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.supersededCount ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.refusedAtSubmitCount ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.refusedAtPaintCount ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.clearedBeforePaintCount ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.pendingAtGate ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.lastRefusedAtSubmitSerial ) )
+                   .arg( static_cast<qulonglong>( swapSnapshot.summary.lastRefusedAtPaintSerial ) )
+                   .arg( bool01( swapSnapshot.summary.fateBalanced ) );
     }
 
     // CUDA-PLAYBACK-CONTACT-SHEET-1 r1d (sol HARDENING): cleared LAST, after every summary
