@@ -80,9 +80,12 @@ def _spawn_lines(source: str) -> list[int]:
             lines.append(node.lineno)
         # adversary 7a2ddc0d-A4: a spawn API is an offender wherever it is NAMED, not only where it is called, so `spawn = subprocess.run`,
         # `getattr(subprocess, "run")` and `from subprocess import *` cannot hide the call from the guard.
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and node.attr in SPAWN_APIS:
+        # 4636af7f-A4: and so is the module's namespace (`subprocess.__dict__['run']`, `.__getattribute__('run')`, `from subprocess import __dict__`).
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and (
+                node.attr in SPAWN_APIS or node.attr.startswith("__")):
             lines.append(node.lineno)
-        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess" and any(a.name == "*" or a.name in SPAWN_APIS for a in node.names):
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess" and any(
+                a.name == "*" or a.name in SPAWN_APIS or a.name.startswith("__") for a in node.names):
             lines.append(node.lineno)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in functions:

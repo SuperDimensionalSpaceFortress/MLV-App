@@ -8,10 +8,13 @@ but a CLI run directly, with such a variable inherited, asked about another chec
 ``--repo-root`` did not track.
 
 What: ``clean_git_environment`` returns the environment with every ``GIT_*`` variable removed (any letter case, since Windows variable
-names are case-insensitive), and ``run_git`` starts ``git -C <repo_root> ...`` with that environment plus the inherited ``safe.directory``
-config entries (``git_config_environment``: an ownership exception is not a repository choice). The wrapper strips by the same prefix
-(``GIT_ENV_PREFIX``) and carries the same entries by the same rule; ``test_extractor_invocation_contract.py`` pins both ends, so they
-cannot drift.
+names are case-insensitive), and ``run_git`` starts ``git -C <repo_root> ...`` with exactly that environment. The wrapper strips by the
+same prefix (``GIT_ENV_PREFIX``); ``test_extractor_invocation_contract.py`` pins both ends, so they cannot drift.
+
+A checkout owned by another account is git's "dubious ownership" refusal (exit 128). ``run_git`` turns it into ``GitOwnershipRefusal``,
+whose message starts with ``git-ownership-refused:`` and names ``git config --global safe.directory "<path>"`` as the remedy. Nothing from
+the inherited ``GIT_CONFIG_*`` variables is carried to make that refusal go away (r1 did, and four adversary passes found four disagreements
+with git's own parsing of them; the hub's STOP RULE removed the carry-over).
 
 What it does NOT do: choose the repository (``-C`` still does), change stdout/stderr capture, or hide anything git needs to run
 (``PATH``, ``HOME``, ``SystemRoot`` and the rest stay).
@@ -20,7 +23,6 @@ What it does NOT do: choose the repository (``-C`` still does), change stdout/st
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 from pathlib import Path
 from typing import Mapping
@@ -36,85 +38,53 @@ def clean_git_environment(env: Mapping[str, str] | None = None) -> dict[str, str
     return {name: value for name, value in source.items() if not name.upper().startswith(GIT_ENV_PREFIX)}
 
 
-_INT_MAX = 2**31 - 1
-# git reads GIT_CONFIG_COUNT with strtoul(base 10): leading C whitespace, an optional sign, decimal digits, and the WHOLE string must be
-# consumed (``1 `` is "bogus count"); the empty string is a count of 0. A negative number wraps to a huge unsigned value, and anything over
-# INT_MAX is "too many entries". Both end git with exit 128. (Probed against git 2.56, see the r2 run dir's git-count-probe.txt.)
-_COUNT_TEXT = re.compile(r"[ \t\n\v\f\r]*([+-]?)([0-9]+)", re.ASCII)
-_INDEXED = re.compile(r"^GIT_CONFIG_(KEY|VALUE)_(0|[1-9][0-9]{0,17})$")
+OWNERSHIP_TOKEN = "git-ownership-refused"
 
 
-def parse_git_config_count(text: str) -> int | None:
-    """The number git reads from ``GIT_CONFIG_COUNT=<text>``, or ``None`` when git refuses it (a fatal config error). Never raises."""
-    if text == "":
-        return 0
-    match = _COUNT_TEXT.fullmatch(text)
-    if match is None:
-        return None
-    sign, digits = match.groups()
-    significant = digits.lstrip("0")
-    if not significant:
-        return 0
-    if sign == "-" or len(significant) > 10:  # -n wraps to more than INT_MAX; the length test keeps int() away from a 5000-digit string
-        return None
-    value = int(significant)
-    return value if value <= _INT_MAX else None
+class GitOwnershipRefusal(OSError):
+    """git refused ``repo_root`` as "dubious ownership": the checkout belongs to another account (a sandbox user, an administrator).
 
-
-def git_config_environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The ``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` / ``GIT_CONFIG_VALUE_n`` set a git child receives: the inherited ``safe.directory``
-    entries, renumbered from 0, and nothing else (adversary 4703cce6-A1, ae420fb4-A1/A2).
-
-    Why: a checkout owned by another account (a sandbox user) is "dubious ownership" to git (exit 128) unless ``safe.directory`` names it,
-    and an environment may carry that through these variables. Every other inherited config key (``core.worktree``, ``include.path``,
-    ``core.fsmonitor``, ...) could re-aim or run something, so it stays out; ``GIT_CONFIG_GLOBAL`` / ``GIT_CONFIG_SYSTEM`` /
-    ``GIT_CONFIG_PARAMETERS`` are dropped with the rest of ``GIT_*``. The entries travel in the ENVIRONMENT, never as ``-c`` arguments, so no
-    command-line length depends on how many there are (ae420fb4-A1: 1600 entries made a 42297-character command line, WinError 206).
-
-    One rule, git's own (ae420fb4-A2; the PowerShell wrapper has the same one): when git would accept the whole inherited set (the count
-    parses as above and every key and value below it exists) the safe.directory entries are carried; when git would refuse it, the count is
-    handed on UNCHANGED and alone, so the child's git dies exactly as it would have, and nothing is admitted that git would not admit.
+    An ``OSError`` so every caller that already turns a git that cannot run into its own refusal (and the CLI's ``except OSError``) reports
+    it with this text; the message starts with the stable token the PowerShell wrapper keys on and names the remedy.
     """
-    # Plain ASCII names only: str.upper() folds a dotless i into I, and such a look-alike is not a variable git reads.
-    source = {name.upper(): value for name, value in (os.environ if env is None else env).items() if name.isascii()}
-    raw = source.get("GIT_CONFIG_COUNT")
-    if raw is None:
-        return {}
-    count = parse_git_config_count(raw)
-    if count is None:
-        return {"GIT_CONFIG_COUNT": raw}
-    if count == 0:
-        return {}
-    keys: dict[int, str] = {}
-    values: dict[int, str] = {}
-    for name, value in source.items():
-        match = _INDEXED.match(name)
-        if match is not None:
-            (keys if match.group(1) == "KEY" else values)[int(match.group(2))] = value
-    # git reads every index below the count and dies on a missing key or value; count the ones present before touching range(count).
-    if sum(1 for index in keys if index < count) != count or sum(1 for index in values if index < count) != count:
-        return {"GIT_CONFIG_COUNT": raw}
-    carried = [values[index] for index in range(count) if keys[index].isascii() and keys[index].lower() == "safe.directory"]
-    if not carried:
-        return {}
-    child = {"GIT_CONFIG_COUNT": str(len(carried))}
-    for slot, value in enumerate(carried):
-        child[f"GIT_CONFIG_KEY_{slot}"] = "safe.directory"
-        child[f"GIT_CONFIG_VALUE_{slot}"] = value
-    return child
+
+
+def _stderr_text(done: subprocess.CompletedProcess) -> str:
+    stderr = done.stderr
+    return stderr.decode("utf-8", "replace") if isinstance(stderr, (bytes, bytearray)) else (stderr or "")
+
+
+def _ownership_refusal(repo_root: Path, done: subprocess.CompletedProcess) -> GitOwnershipRefusal | None:
+    """The typed refusal when ``done`` is git's ownership failure (exit 128 and ``dubious ownership`` in stderr), else ``None``."""
+    if done.returncode != 128 or "dubious ownership" not in _stderr_text(done).lower():
+        return None
+    path = repo_root.as_posix()
+    return GitOwnershipRefusal(
+        f'{OWNERSHIP_TOKEN}: git will not read {path} because it is owned by another account ("dubious ownership"); nothing was admitted. '
+        f'Remedy: run `git config --global safe.directory "{path}"` as the account that runs this tool, then retry.'
+    )
 
 
 def run_git(repo_root: Path, *args: str, check: bool = False, text: bool = False) -> subprocess.CompletedProcess:
-    """``git -C <repo_root> <args...>`` with stdout and stderr captured, no inherited ``GIT_*`` variable, and only ``safe.directory`` config
-    (carried in the child's environment, see ``git_config_environment``)."""
-    child_env = clean_git_environment()
-    child_env.update(git_config_environment())
-    return subprocess.run(
+    """``git -C <repo_root> <args...>`` with stdout and stderr captured and no inherited ``GIT_*`` variable.
+
+    r2 STOP RULE: NO git config reaches the child (r1 carried inherited ``safe.directory`` entries across the strip and four adversary passes
+    found four ways for that parsing to disagree with git). A checkout owned by another account makes git exit 128 with "dubious
+    ownership"; that raises ``GitOwnershipRefusal`` naming ``git config --global safe.directory <path>``. Every other failure keeps its
+    return code (or, with ``check=True``, raises ``CalledProcessError``).
+    """
+    done = subprocess.run(
         ["git", "-C", str(repo_root), *args],
-        check=check,
+        check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=text,
-        env=child_env,
+        env=clean_git_environment(),
         creationflags=no_window_flags(),
     )
+    refusal = _ownership_refusal(repo_root, done)
+    if refusal is not None:
+        raise refusal
+    if check:
+        done.check_returncode()
+    return done
