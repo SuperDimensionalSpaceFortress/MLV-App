@@ -38,6 +38,7 @@ struct QueuedJob
     QMap<QString, qint64> clipDone;
     QMap<QString, qint64> clipTotal;
     int clipOccurrence = 0; /* sol r4b A7: FILE events seen in this run; keys clipDone/clipTotal */
+    QMap<QString, qint64> clipCredit; /* sol r5 A3: frames a resumed clip already had on disk */
     qint64 estimateTotal = 0;
     qint64 rateStartMs = -1;
     qint64 rateStartFrames = 0;
@@ -99,6 +100,7 @@ public:
     static QString stateName( QueuedJobState state );
     static QueuedJobState stateFromName( const QString &name );
     static bool isFinished( QueuedJobState state );
+    static bool isSafeJobId( const QString &id ); /* sol r5 A2: letters, digits, '-', '_' */
 
 private:
     QString m_directory;

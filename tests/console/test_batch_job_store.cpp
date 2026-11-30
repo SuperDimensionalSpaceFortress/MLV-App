@@ -245,3 +245,50 @@ TEST(BatchJobStore, OneClipExportedTwiceCountsBothExports)
     BatchJobStore::resetRun(q);
     ASSERT_EQ(0, q->clipOccurrence);
 }
+
+/* sol r5 A2: a job id names jobs/<id>, which removal deletes recursively; ".", ".." and separators are refused
+ * when added and dropped when read back. */
+TEST(BatchJobStore, JobIdsAreLettersDigitsDashAndUnderscore)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    for( const char *bad : { ".", "..", "a/b", "a\\b", "a b", "" } )
+        ASSERT_TRUE(!store.add(makeJob(QString::fromLatin1(bad), QStringLiteral("C:/c/A")), 0, &error));
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("20261130T053000-ab12CD34_x"), QStringLiteral("C:/c/A")), 0, &error));
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchJobStore disk(dir.path());
+    QFile file(disk.queueFilePath());
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write("{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+               "{\"job\":{\"id\":\".\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/out\"}},"
+               "{\"job\":{\"id\":\"ok\",\"clips\":[\"C:/c/B\"],\"output\":\"D:/out\"}}]}");
+    file.close();
+    ASSERT_TRUE(disk.load(&error));
+    ASSERT_TRUE(disk.indexOf(QStringLiteral(".")) < 0);
+    ASSERT_TRUE(disk.indexOf(QStringLiteral("ok")) >= 0);
+}
+
+/* sol r5 A3: a resumed clip's RESUME event credits the frames already on disk, so one frame into a resume of
+ * frame 91 of 200 shows 91/200, not 1/110. */
+TEST(BatchJobStore, AResumedClipKeepsTheFramesAlreadyOnDisk)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("a"), QStringLiteral("C:/c/A")), 200, &error));
+    QueuedJob *q = store.find(QStringLiteral("a"));
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    file.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    QJsonObject resume;
+    resume.insert(QStringLiteral("event"), QStringLiteral("resume"));
+    resume.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    resume.insert(QStringLiteral("state"), QStringLiteral("advancing"));
+    resume.insert(QStringLiteral("credit"), 90.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, resume));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 110, 1000)));
+    ASSERT_EQ(91, (int)q->framesDone);
+    ASSERT_EQ(200, (int)q->framesTotal);
+}

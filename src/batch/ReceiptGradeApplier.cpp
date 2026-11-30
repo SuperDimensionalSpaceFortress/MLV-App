@@ -173,10 +173,19 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         result.unsupported << QStringLiteral("gradation-curve-incomplete");
     else
         applyGradationCurve( processing, receipt->gradationCurve() );
-    applyHueVsCurve( processing, receipt->hueVsHue(), 0 );
-    applyHueVsCurve( processing, receipt->hueVsSaturation(), 1 );
-    applyHueVsCurve( processing, receipt->hueVsLuminance(), 2 );
-    applyHueVsCurve( processing, receipt->lumaVsSaturation(), 3 );
+    /* sol r5 A4: HueVsDiagram::setConfiguration returns at once on an empty string, so the GUI keeps the curve
+     * it had, which the receipt does not carry; report it rather than leave the default in place. */
+    {
+        const QString hueCurves[4] = { receipt->hueVsHue(), receipt->hueVsSaturation(),
+                                       receipt->hueVsLuminance(), receipt->lumaVsSaturation() };
+        for( int channel = 0; channel < 4; channel++ )
+        {
+            if( hueCurves[channel].isEmpty() )
+                result.unsupported << QStringLiteral("hue-curve-empty:%1").arg( channel );
+            else
+                applyHueVsCurve( processing, hueCurves[channel], static_cast<uint8_t>( channel ) );
+        }
+    }
 
     /* ---- Linear gradient (enable, exposure, contrast, then the mask from start/angle/length) ---- */
     processingSetGradientEnable( processing, receipt->isGradientEnabled() );

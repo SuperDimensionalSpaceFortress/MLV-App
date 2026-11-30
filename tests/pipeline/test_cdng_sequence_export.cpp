@@ -164,3 +164,16 @@ TEST(CdngSequenceExport, EveryWriterGetsItsOwnPartialFile)
     }
     ASSERT_EQ(0, QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
 }
+
+/* sol r5 A1: a rendered partial name is new on every call and never the plain marker name, which a clip called
+ * "take.mlvapp-partial" would export to. */
+TEST(CdngSequenceExport, RenderedPartialNamesNeverMatchAnOutputName)
+{
+    const QString a = BatchRunner::renderedPartialPathFor(QStringLiteral("D:/out/take.mp4"));
+    const QString b = BatchRunner::renderedPartialPathFor(QStringLiteral("D:/out/take.mp4"));
+    ASSERT_TRUE(a != b);
+    ASSERT_TRUE(a != QStringLiteral("D:/out/take.mlvapp-partial.mp4"));
+    ASSERT_TRUE(a.startsWith(QStringLiteral("D:/out/take.mlvapp-partial-")));
+    ASSERT_TRUE(a.endsWith(QStringLiteral(".mp4")));
+    ASSERT_TRUE(BatchRunner::renderedPartialPathFor(QString()).isEmpty());
+}

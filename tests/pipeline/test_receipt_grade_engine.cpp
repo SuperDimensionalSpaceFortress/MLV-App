@@ -589,3 +589,15 @@ TEST(ReceiptGradeEngine, RejectedExternalDarkFrameIsUnsupported)
         ReceiptGradeApplier::applyGrade(&internal.receipt(), internal.video(), internal.processing());
     ASSERT_EQ(!hasInternal, reported(r3, "dark-frame-internal-missing"));
 }
+
+/* sol r5 A4: HueVsDiagram::setConfiguration ignores an empty string and keeps its earlier curve, so an empty
+ * hue curve is reported, never graded as the default. */
+TEST(ReceiptGradeEngine, EmptyHueCurveIsUnsupported)
+{
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setHueVsHue(QString());
+    const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_TRUE(r.unsupported.contains(QStringLiteral("hue-curve-empty:0")));
+    ASSERT_FALSE(r.unsupported.contains(QStringLiteral("hue-curve-empty:1")));
+}

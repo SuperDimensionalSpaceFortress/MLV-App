@@ -374,3 +374,16 @@ TEST(BatchProgressJson, StartPathsStayWholeStrings)
     o = BatchProgressJson::translate( QStringLiteral("[BATCH] START input=C:/clips/A output=123 export-format=cdng") );
     ASSERT_TRUE(o.value("output").isString());
 }
+
+/* sol r5 A3: the RESUME line's credit reaches the progress JSON as a number */
+TEST(BatchProgressJson, ResumeCarriesItsCredit)
+{
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip( QStringLiteral("A") );
+    const QJsonObject o = BatchProgressJson::translate( QStringLiteral(
+        "[BATCH] RESUME A advancing cutIn=91 (was 1) complete=90 firstMissing=91 partialsRemoved=0 credit=90") );
+    ASSERT_EQ(std::string("resume"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("advancing"), s(o.value("state").toString()));
+    ASSERT_EQ(90, o.value("credit").toInt());
+    BatchProgressJson::resetForTests();
+}

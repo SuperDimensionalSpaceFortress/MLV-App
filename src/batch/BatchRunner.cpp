@@ -11,6 +11,8 @@
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
 
+#include <QAtomicInt>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -316,6 +318,19 @@ QString resolveOptionalMediaProbe(
 
 } /* anonymous namespace */
 
+QString BatchRunner::renderedPartialPathFor( const QString &finalPath )
+{
+    static QAtomicInt s_partialCounter;
+    QString partialPath = batchRenderedVideoPartialOutputPath( finalPath );
+    if( partialPath.isEmpty() ) return partialPath;
+    const QString token = QStringLiteral("-%1-%2").arg( QCoreApplication::applicationPid() )
+                                                  .arg( s_partialCounter.fetchAndAddRelaxed( 1 ) + 1 );
+    const QString suffix = QFileInfo( finalPath.trimmed() ).suffix();
+    if( suffix.isEmpty() ) partialPath += token;
+    else partialPath.insert( partialPath.length() - suffix.length() - 1, token );
+    return partialPath;
+}
+
 int BatchRunner::exportRenderedVideoFile(
     const QString &mlvPath,
     ReceiptSettings *receipt,
@@ -458,7 +473,10 @@ int BatchRunner::exportRenderedVideoFile(
 
     /* ---- Atomic write target -------------------------------------------- */
     const QString finalPath = plan.outputPlan.outputPath;
-    const QString partialPath = batchRenderedVideoPartialOutputPath( finalPath );
+    /* sol r5 A1: the partial name carries this process's id and a counter, so it can never be another clip's
+     * output (a clip named "take.mlvapp-partial" exports to the plain marker name) and the removal of a stale
+     * partial below never deletes a file this run published. */
+    const QString partialPath = BatchRunner::renderedPartialPathFor( finalPath );
     const QString arguments =
         batchRenderedVideoFfmpegArgumentsWithOutputPath( plan.ffmpegCommandPlan,
                                                          partialPath );
@@ -1438,9 +1456,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             if( newCutIn > cutIn )
             {
                 effectiveCutIn = newCutIn;
-                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6\n")
+                /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6 credit=%7\n")
                            .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
-                           .arg( complete ).arg( firstMissing ).arg( partials.size() ));
+                           .arg( complete ).arg( firstMissing ).arg( partials.size() )
+                           .arg( effectiveCutIn - cutIn ));
             }
             else
             {

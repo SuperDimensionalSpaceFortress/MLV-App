@@ -56,6 +56,21 @@ QueuedJobState BatchJobStore::stateFromName( const QString &name )
     return QueuedJobState::Queued;
 }
 
+bool BatchJobStore::isSafeJobId( const QString &id )
+{
+    /* sol r5 A2: the id names jobs/<id> and jobs/<id>.json, which removal deletes recursively; ".", ".." or a
+     * separator would reach outside the job's own folder */
+    if( id.isEmpty() || id.size() > 64 ) return false;
+    for( const QChar c : id )
+    {
+        const ushort u = c.unicode();
+        const bool ok = ( u >= 'a' && u <= 'z' ) || ( u >= 'A' && u <= 'Z' ) || ( u >= '0' && u <= '9' )
+                     || u == '-' || u == '_';
+        if( !ok ) return false;
+    }
+    return true;
+}
+
 bool BatchJobStore::isFinished( QueuedJobState state )
 {
     return state == QueuedJobState::Done || state == QueuedJobState::Failed || state == QueuedJobState::Cancelled;
@@ -97,7 +112,7 @@ bool BatchJobStore::load( QString *error )
         QString jobError;
         if( !batch_job::fromJson( QJsonDocument( o.value( QStringLiteral("job") ).toObject() ).toJson(), &q.job, &jobError ) )
             continue; /* a damaged entry is dropped, the rest of the queue survives */
-        if( q.job.id.isEmpty() || indexOf( q.job.id ) >= 0 ) continue;
+        if( !isSafeJobId( q.job.id ) || indexOf( q.job.id ) >= 0 ) continue;
         q.state = stateFromName( o.value( QStringLiteral("state") ).toString() );
         if( q.state == QueuedJobState::Running ) q.state = QueuedJobState::Paused;
         q.framesDone = static_cast<qint64>( o.value( QStringLiteral("framesDone") ).toDouble() );
@@ -175,9 +190,9 @@ QueuedJob *BatchJobStore::find( const QString &id )
 
 bool BatchJobStore::add( const BatchJob &job, qint64 estimatedFrames, QString *error )
 {
-    if( job.id.isEmpty() || indexOf( job.id ) >= 0 )
+    if( !isSafeJobId( job.id ) || indexOf( job.id ) >= 0 )
     {
-        if( error ) *error = QStringLiteral("job id is empty or already queued");
+        if( error ) *error = QStringLiteral("job id is empty, not letters, digits, '-' and '_', or already queued");
         return false;
     }
     if( job.clips.isEmpty() )
@@ -227,6 +242,7 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->clipDone.clear();
     job->clipTotal.clear();
     job->clipOccurrence = 0;
+    job->clipCredit.clear();
     job->framesDone = 0;
     job->framesTotal = job->estimateTotal;
     job->fps = 0.0;
@@ -251,12 +267,20 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     }
     const QString clip = job->clipOccurrence > 0 ? QString::number( job->clipOccurrence )
                                                  : event.value( QStringLiteral("clip") ).toString();
-    if( kind == QLatin1String("frame") )
+    /* sol r5 A3: a resumed clip starts past the frames already on disk; its RESUME event says how many, and
+     * they count as done, so a resume shows 91/200 rather than 1/110. */
+    if( kind == QLatin1String("resume") )
+    {
+        const qint64 credit = static_cast<qint64>( event.value( QStringLiteral("credit") ).toDouble( 0 ) );
+        if( credit > 0 ) job->clipCredit.insert( clip, credit );
+        return true;
+    }
+    const qint64 credit = job->clipCredit.value( clip, 0 );    if( kind == QLatin1String("frame") )
     {
         const qint64 done = static_cast<qint64>( event.value( QStringLiteral("frame") ).toDouble() );
         const qint64 total = static_cast<qint64>( event.value( QStringLiteral("total") ).toDouble() );
-        job->clipDone.insert( clip, done );
-        if( total > 0 ) job->clipTotal.insert( clip, total );
+        job->clipDone.insert( clip, credit + done );
+        if( total > 0 ) job->clipTotal.insert( clip, credit + total );
 
         qint64 sumDone = 0;
         for( qint64 v : job->clipDone ) sumDone += v;
@@ -292,8 +316,8 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         const qint64 skipped = static_cast<qint64>( event.value( QStringLiteral("skipped") ).toDouble() );
         if( exported + skipped > 0 )
         {
-            job->clipDone.insert( clip, exported + skipped );
-            job->clipTotal.insert( clip, exported + skipped );
+            job->clipDone.insert( clip, credit + exported + skipped );
+            job->clipTotal.insert( clip, credit + exported + skipped );
         }
         return true;
     }

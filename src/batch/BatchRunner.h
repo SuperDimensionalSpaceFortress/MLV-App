@@ -57,6 +57,10 @@ private:
      *
      * Returns a process exit code from the CLAUDE.md table: 0 success, 2 usage/plan
      * refusal, 3 input unreadable, 4 export failure. */
+    /* sol r5 A1: the rendered partial file for finalPath, <name>.mlvapp-partial-<pid>-<n>.<ext>, new on every
+     * call, so no partial name is ever another clip's output. Empty when finalPath is. */
+    static QString renderedPartialPathFor( const QString &finalPath );
+
     static int exportRenderedVideoFile(
         const QString &mlvPath,
         ReceiptSettings *receipt,
