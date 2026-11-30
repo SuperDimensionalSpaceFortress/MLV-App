@@ -540,14 +540,38 @@ function Invoke-PinnedPayloadInstall {
     # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary 4703cce6-A1): GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n are the one
     # exception, so a `safe.directory` entry (a checkout owned by another account) still reaches the extractor; its git helper
     # (tools.repo_hygiene.git_env) keeps ONLY safe.directory from them and drops every other key. Same prefix, same rule, in both places.
-    $gitConfigCarry = [ordered]@{}
-    foreach ($name in @($psi.Environment.Keys)) {
-        if ([string]$name -match '^GIT_CONFIG_(COUNT|KEY_[0-9]+|VALUE_[0-9]+)$') { $gitConfigCarry[[string]$name] = [string]$psi.Environment[[string]$name] }
+    # Adversary 7a2ddc0d-A3: ONLY safe.directory entries are carried (re-numbered 0..n-1), never the other keys of the same triples
+    # (core.bare=x makes git exit 128; core.worktree re-aims it). The count may be any size or spelling and the entries read are the keys
+    # that exist (adversary 7a2ddc0d-A1/A2), the same rule as tools.repo_hygiene.git_env.safe_directory_config_args.
+    $safeDirectories = [System.Collections.Generic.List[string]]::new()
+    $configCount = if ($psi.Environment.ContainsKey('GIT_CONFIG_COUNT')) { [string]$psi.Environment['GIT_CONFIG_COUNT'] } else { '' }
+    if ($configCount -match '^[0-9]+$') {
+        $significant = $configCount.TrimStart('0')
+        if ($significant.Length -eq 0) { $significant = '0' }
+        $limit = if ($significant.Length -le 18) { [long]$significant } else { [long]::MaxValue }
+        $indexes = [System.Collections.Generic.SortedSet[long]]::new()
+        foreach ($name in @($psi.Environment.Keys)) {
+            if ([string]$name -match '^GIT_CONFIG_KEY_([0-9]{1,18})$') { [void]$indexes.Add([long]$Matches[1]) }
+        }
+        foreach ($index in $indexes) {
+            $keyName = "GIT_CONFIG_KEY_$index"
+            $valueName = "GIT_CONFIG_VALUE_$index"
+            if ($index -lt $limit -and $psi.Environment.ContainsKey($keyName) -and $psi.Environment.ContainsKey($valueName) -and
+                ([string]$psi.Environment[$keyName]).Trim() -ieq 'safe.directory') {
+                $safeDirectories.Add([string]$psi.Environment[$valueName])
+            }
+        }
     }
     foreach ($name in @($psi.Environment.Keys)) {
         if ([string]$name -like 'GIT_*') { [void]$psi.Environment.Remove([string]$name) }
     }
-    foreach ($entry in $gitConfigCarry.GetEnumerator()) { $psi.Environment[[string]$entry.Key] = [string]$entry.Value }
+    if ($safeDirectories.Count -gt 0) {
+        $psi.Environment['GIT_CONFIG_COUNT'] = [string]$safeDirectories.Count
+        for ($slot = 0; $slot -lt $safeDirectories.Count; $slot++) {
+            $psi.Environment["GIT_CONFIG_KEY_$slot"] = 'safe.directory'
+            $psi.Environment["GIT_CONFIG_VALUE_$slot"] = $safeDirectories[$slot]
+        }
+    }
 
     # Adversary 500e2892-A1: the listing taken before the child exists is what places a process outside its tree on a timeout.
     $baseline = Get-PinnedPayloadBaseline

@@ -18,6 +18,7 @@ What it does NOT do: choose the repository (``-C`` still does), change stdout/st
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Mapping
@@ -33,7 +34,8 @@ def clean_git_environment(env: Mapping[str, str] | None = None) -> dict[str, str
     return {name: value for name, value in source.items() if not name.upper().startswith(GIT_ENV_PREFIX)}
 
 
-_MAX_CONFIG_ENTRIES = 256
+_MAX_COUNT_DIGITS = 18
+_KEY_NAME = re.compile(r"^GIT_CONFIG_KEY_([0-9]{1,%d})$" % _MAX_COUNT_DIGITS)
 
 
 def safe_directory_config_args(env: Mapping[str, str] | None = None) -> list[str]:
@@ -49,11 +51,16 @@ def safe_directory_config_args(env: Mapping[str, str] | None = None) -> list[str
     count = source.get("GIT_CONFIG_COUNT", "")
     if not count.isascii() or not count.isdigit():
         return []
+    # The count may be any size or spelling (adversary 7a2ddc0d-A2: 5000 leading zeros made int() raise). Past 18 significant digits it is
+    # "larger than any index"; below that it is exact. Entries are read from the keys that EXIST, never from range(count) (A1).
+    significant = count.lstrip("0") or "0"
+    limit = int(significant) if len(significant) <= _MAX_COUNT_DIGITS else 10 ** _MAX_COUNT_DIGITS
+    indexes = sorted({int(match.group(1)) for name in source if (match := _KEY_NAME.match(name))})
     args: list[str] = []
-    for index in range(min(int(count), _MAX_CONFIG_ENTRIES)):
+    for index in indexes:
         key = source.get(f"GIT_CONFIG_KEY_{index}")
         value = source.get(f"GIT_CONFIG_VALUE_{index}")
-        if key is not None and value is not None and key.strip().lower() == "safe.directory":
+        if index < limit and key is not None and value is not None and key.strip().lower() == "safe.directory":
             args += ["-c", f"safe.directory={value}"]
     return args
 

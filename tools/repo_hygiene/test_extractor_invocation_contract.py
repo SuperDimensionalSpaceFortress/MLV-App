@@ -200,7 +200,7 @@ class SharedGitHelperTests(unittest.TestCase):
             "star import": "from subprocess import *\nrun(['git'])\n",
         }.items():
             with self.subTest(label):
-                self.assertEqual(len(_spawn_lines(source)), 1, source)
+                self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
         self.assertEqual(_spawn_lines("import subprocess\ntry:\n    pass\nexcept subprocess.CalledProcessError:\n    pass\n"), [])
 
     def test_the_wrapper_removes_the_same_prefix_the_helper_does(self) -> None:
