@@ -449,8 +449,11 @@ class PipelinePartBudgetTests(unittest.TestCase):
         seeds = self.weights["partSeedMillis"]
         self.assertEqual(len(seeds), self.part_count)
         # Part 1 builds console_tests and runs its --check-golden (about 11 min on a hosted runner)
-        # on top of what every part does; the old seeds were 200 / 140 / 0 s.
-        self.assertGreaterEqual(seeds[0] - seeds[2], 500_000)
+        # on top of what every part does; the old seeds were 200 / 140 / 0 s. CI-TESTS-WALL-TIME-1
+        # re-measured the seeds as (job run time - shard time) over 42 green part jobs: part 1 minus
+        # part 3 is 469 s at the median (console build about 150 s, --check-golden about 250 s), so the
+        # floor is 400 s; the 1010 s seed it replaced priced part 1 about 340 s too heavy.
+        self.assertGreaterEqual(seeds[0] - seeds[2], 400_000)
         self.assertGreater(seeds[1], seeds[2])
 
     def test_an_unlisted_test_costs_the_default_and_a_listed_one_its_row(self) -> None:
