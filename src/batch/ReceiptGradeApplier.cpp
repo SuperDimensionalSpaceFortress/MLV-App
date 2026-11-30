@@ -384,9 +384,12 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         else
         {
             unload_lut( processing->lut );
-            if( receipt->lutEnabled() && !lutName.isEmpty() )
+            /* r2 (adversary f832fae2 A1): an enabled stage with NO file name is refused too. The GUI unloads and draws
+             * without a table (MainWindow's LUT name handler), but the receipt asks for a LUT stage nobody can
+             * honour, so the export refuses it like a missing file instead of silently skipping the stage. */
+            if( receipt->lutEnabled() )
             {
-                result.warnings << QStringLiteral("LUT file not found: %1").arg( lutName );
+                result.warnings << QStringLiteral("LUT file not found: %1").arg( lutName.isEmpty() ? QStringLiteral("(no file name)") : lutName );
                 result.unsupported << QStringLiteral("lut-missing:%1").arg( lutName );
             }
         }
