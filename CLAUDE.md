@@ -8,6 +8,7 @@ gates. Follow [agents/error-remediation.md](agents/error-remediation.md).
 Standing September 8 tiering: Fable reviews, Opus hubs and adjudicates, Sonnet
 implements, Haiku reports, Sol/Luna review and recon. Follow
 [agents/orchestration-tiering.md](agents/orchestration-tiering.md).
+Standing November 29 owner rule: never hand work back to the owner; name an agent route, swarm and act, send merges and keys to the hub. Follow [agents/never-hand-back.md](agents/never-hand-back.md).
 
 Standing September 9 owner ruling: Agent Bridge product SoT is
 [`layibabalola/agent-bridge`](https://github.com/layibabalola/agent-bridge); suspend in-tree `tools/agent-bridge/` feature/bugfix/refactor/CI churn.
