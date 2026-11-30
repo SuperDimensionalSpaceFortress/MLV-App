@@ -435,8 +435,10 @@ void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)
     // still open there was accepted and never seen by a paint, so this submission supersedes
     // it. (The old test, the texture-presentation flag paintGL sets, is also dropped by refusals,
     // clears, staged-slot adoption and texture loss, so a painted frame read as superseded.) The slot
-    // moves even outside a session, so a frame accepted after one gate cannot be counted as
-    // superseded in the next; only the counting is session-gated (counters == nullptr).
+    // moves even outside a session, so a frame accepted and painted (or cleared) between sessions
+    // is closed and cannot be counted as superseded in the next one; a frame still open at the next
+    // session begin is carried in (fateCarriedInOpen) and its fate counts there. Only the counting
+    // is session-gated (counters == nullptr).
     GpuWindowSwapTelemetryCounters *counters =
         g_swapTelemetrySessionActive ? &m_swapTelemetryCounters : nullptr;
     const quint64 supersededSerial = m_presentFateSlot.serial;

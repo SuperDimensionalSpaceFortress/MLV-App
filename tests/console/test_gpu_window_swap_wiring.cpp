@@ -329,6 +329,17 @@ QString acceptFateHookBody(const QString & source)
     return source.mid(at, next - at);
 }
 
+// Drops // line comments and /* */ block comments (string literals in this file never hold
+// either marker next to the slot's name), so a census counts code, not prose.
+QString stripCommentsInFateTest(const QString & source)
+{
+    QString code = source;
+    code.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/"),
+                                   QRegularExpression::DotMatchesEverythingOption));
+    code.remove(QRegularExpression(QStringLiteral("//[^\\n]*")));
+    return code;
+}
+
 int countMatchesInFateTest(const QString & haystack, const QString & pattern)
 {
     QRegularExpressionMatchIterator it = QRegularExpression(pattern).globalMatch(haystack);
@@ -345,9 +356,10 @@ int countMatchesInFateTest(const QString & haystack, const QString & pattern)
 // "if ( !m_pendingPresentationSerialValid || m_texturePresentationActive ) return;"). New
 // shape: the telemetry-enabled gate is still first, so telemetry off does no work; the
 // SESSION gate now selects whether anything is counted (counters or nullptr) instead of
-// returning early, so the fate slot moves outside a session too and a frame accepted after
-// one gate can never be counted as superseded in the next; and the decision reads only the
-// fate slot, never m_texturePresentationActive or the pending serial.
+// returning early, so the fate slot moves outside a session too: a frame accepted and painted
+// or cleared between sessions is closed and can never be counted as superseded in the next one
+// (a frame still open at the next session begin is carried in, and its fate counts there); and
+// the decision reads only the fate slot, never m_texturePresentationActive or the pending serial.
 TEST(GpuWindowSwapWiring, FateTelemetryGatesOnBothTelemetryEnabledAndSessionActive)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
@@ -431,9 +443,42 @@ TEST(GpuWindowPresentFateWiring, EveryFateHookChecksTelemetryEnabledFirstAndCoun
     ASSERT_TRUE(clear.contains(QStringLiteral(
         "\"gpu_window.present_fate session=%1 fate=cleared_before_paint serial=%2\"")));
 
-    // The slot is only ever moved by the pure policy: no direct assignment anywhere.
-    ASSERT_EQ(0, countMatchesInFateTest(source, QStringLiteral("\\bm_presentFateSlot\\s*=[^=]")));
-    ASSERT_EQ(0, countMatchesInFateTest(source, QStringLiteral("\\bm_presentFateSlot\\.(open|serial)\\s*=[^=]")));
+    // The slot is only ever moved by the pure policy: no direct write of any form anywhere
+    // (plain or compound assignment, increment or decrement; adversary r1 A1: "|=" slipped past
+    // a plain-"=" census).
+    const QString code = stripCommentsInFateTest(source);
+    ASSERT_EQ(0, countMatchesInFateTest(code, QStringLiteral(
+        "\\bm_presentFateSlot\\b(\\s*\\.\\s*\\w+)?\\s*(=(?!=)|[-+*/%|&^]=|<<=|>>=|\\+\\+|--)")));
+    ASSERT_EQ(0, countMatchesInFateTest(code, QStringLiteral("(\\+\\+|--)\\s*(\\w+\\s*->\\s*)?m_presentFateSlot\\b")));
+    // ...and every code mention of the slot is one of these eight, each in its own hook, so an
+    // alias (a reference or pointer taken elsewhere) or a new writer cannot appear unpinned.
+    struct SlotUse { const char *begin; const char *end; const char *use; };
+    const SlotUse uses[] = {
+        { "void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)",
+          "void GpuDisplayWindow::noteRefusedAtSubmit(", "const quint64 supersededSerial = m_presentFateSlot.serial;" },
+        { "void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)",
+          "void GpuDisplayWindow::noteRefusedAtSubmit(",
+          "GpuWindowSwapTelemetryPolicy::noteSubmitAccepted( m_presentFateSlot, counters, supersedingSerial );" },
+        { "void GpuDisplayWindow::notePaintFate(bool drew)", "void GpuDisplayWindow::noteClearFate()",
+          "const quint64 serial = m_presentFateSlot.serial;" },
+        { "void GpuDisplayWindow::notePaintFate(bool drew)", "void GpuDisplayWindow::noteClearFate()",
+          "GpuWindowSwapTelemetryPolicy::notePaint( m_presentFateSlot, counters, drew );" },
+        { "void GpuDisplayWindow::noteClearFate()", "bool GpuDisplayWindow::installInPreview(",
+          "const quint64 serial = m_presentFateSlot.serial;" },
+        { "void GpuDisplayWindow::noteClearFate()", "bool GpuDisplayWindow::installInPreview(",
+          "GpuWindowSwapTelemetryPolicy::noteClear( m_presentFateSlot, counters );" },
+        { "void GpuDisplayWindow::resetSwapTelemetry(quint64 sessionId)",
+          "GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()",
+          "win->m_swapTelemetryCounters.fateCarriedInOpen = win->m_presentFateSlot.open ? 1 : 0;" },
+        { "GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()",
+          "void GpuDisplayWindow::noteRealSwap()", "gateQpcMs, &win->m_presentFateSlot );" },
+    };
+    for (const SlotUse & u : uses) {
+        const QString hook = functionBody(code, QString::fromLatin1(u.begin), QString::fromLatin1(u.end));
+        ASSERT_FALSE(hook.isEmpty());
+        ASSERT_EQ(1, countOccurrences(hook, QString::fromLatin1(u.use)));
+    }
+    ASSERT_EQ(8, countOccurrences(code, QStringLiteral("m_presentFateSlot")));
 }
 
 TEST(GpuWindowPresentFateWiring, ReconSubmitFailLambdaRecordsRefusedAtSubmit)

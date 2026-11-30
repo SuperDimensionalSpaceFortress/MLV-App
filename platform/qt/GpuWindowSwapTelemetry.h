@@ -94,8 +94,10 @@ struct GpuWindowSwapTelemetryCounters
 
 /*! \brief GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the window's one pending-frame fate slot.
  *  WINDOW state, not session state: it is not reset with the counters, so a frame accepted
- *  outside a session still closes (uncounted) before the next session can mistake it for a
- *  supersession. Open means "an accepted, serialed frame has no fate yet". */
+ *  outside a session and painted or cleared there closes (uncounted) and the next session
+ *  cannot mistake it for a supersession; one still open at session begin is carried in
+ *  (fateCarriedInOpen) and its fate counts in that session. Open means "an accepted,
+ *  serialed frame has no fate yet". */
 struct GpuWindowPresentFateSlot
 {
     bool open = false;

@@ -244,5 +244,7 @@ Balance rule, printed as `balanced=` on `playback_smoke.gpu_window_present_fates
 `carried_in_open` is 1 when a frame accepted before the session was still open at its start.
 `refused_at_submit` is outside the balance because the frame never entered the slot. Serial 0 never
 opens the slot. Outside a session the slot still moves and nothing is counted, so a frame accepted
-after one gate is not counted as superseded in the next session. With telemetry off no hook does any work.
+and then painted or cleared between sessions is closed and is not counted as superseded in the next
+session. A frame still open when the next session begins is carried in (`carried_in_open=1`) and its
+fate, superseded or otherwise, counts in that session. With telemetry off no hook does any work.
 The `playback_smoke.gpu_window_swaps` line is unchanged.
