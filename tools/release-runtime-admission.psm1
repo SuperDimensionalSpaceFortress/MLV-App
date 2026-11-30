@@ -540,9 +540,14 @@ function Invoke-PinnedPayloadInstall {
     # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary 4703cce6-A1): GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n are the one
     # exception, so a `safe.directory` entry (a checkout owned by another account) still reaches the extractor; its git helper
     # (tools.repo_hygiene.git_env) keeps ONLY safe.directory from them and drops every other key. Same prefix, same rule, in both places.
+    $gitConfigCarry = [ordered]@{}
     foreach ($name in @($psi.Environment.Keys)) {
-        if ([string]$name -like 'GIT_*' -and [string]$name -notmatch '^GIT_CONFIG_(COUNT|KEY_[0-9]+|VALUE_[0-9]+)$') { [void]$psi.Environment.Remove([string]$name) }
+        if ([string]$name -match '^GIT_CONFIG_(COUNT|KEY_[0-9]+|VALUE_[0-9]+)$') { $gitConfigCarry[[string]$name] = [string]$psi.Environment[[string]$name] }
     }
+    foreach ($name in @($psi.Environment.Keys)) {
+        if ([string]$name -like 'GIT_*') { [void]$psi.Environment.Remove([string]$name) }
+    }
+    foreach ($entry in $gitConfigCarry.GetEnumerator()) { $psi.Environment[[string]$entry.Key] = [string]$entry.Value }
 
     # Adversary 500e2892-A1: the listing taken before the child exists is what places a process outside its tree on a timeout.
     $baseline = Get-PinnedPayloadBaseline
