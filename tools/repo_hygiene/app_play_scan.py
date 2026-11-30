@@ -1106,12 +1106,49 @@ _REQ_ASSIGN_OK = re.compile(r"\s*=\s*verdict\.requiredFrames\s*;")
 # The windows that feed this regex are 90 characters (the longest spelling is `const playback_frame_range::Foo &captureAlias{ (`).
 _REFERENCE_TYPE_WORD = r"(?:\bauto|\bconst|\bint|\bunsigned|\blong|\bshort|\bchar|\bbool|\bdouble|\bfloat|\bq\w*int\w*|\b\w+_t|>)"
 _ESCAPE_BEFORE = re.compile(
-    r"(?:(?<!&)&\s*(?:\w+\s*[={(]\s*)?(?:\(\s*)*"
+    r"(?:(?<!&)&\s*(?:\w+\s*::\s*)*(?:\w+\s*[={(]\s*)?(?:\(\s*)*"
     r"|" + _REFERENCE_TYPE_WORD + r"\s*&&\s*\w+\s*[={(]\s*(?:\(\s*)*"
     r"|&\s*>\s*\(\s*(?:\(\s*)*"
     r"|\b(?:swap|exchange|move|ref|addressof|tie|forward|qSwap|qExchange)\s*\(\s*(?:\(\s*)*"
     r"|\+\+\s*(?:\(\s*)*|--\s*(?:\(\s*)*)$")
 _ESCAPE_WINDOW = 90
+
+
+def _collapsed_before(code: str, start: int, limit: int = _ESCAPE_WINDOW) -> str:
+    """The ``limit`` characters before ``start`` with every run of whitespace (comments are already blank) collapsed to ONE space, however
+    long the run. r3 (adversary A3): a fixed raw-character window lost the declarator to 91 padding spaces, so `uint64_t &v{ <91 spaces>
+    displayFrame }` read as a plain read; the window counts collapsed characters, not raw ones."""
+    out: list[str] = []
+    index, previous_space = start - 1, False
+    while index >= 0 and len(out) < limit:
+        char = code[index]
+        if char.isspace():
+            if not previous_space:
+                out.append(" ")
+            previous_space = True
+        else:
+            out.append(char)
+            previous_space = False
+        index -= 1
+    return "".join(reversed(out))
+
+
+def _collapsed_after(code: str, end: int, limit: int) -> str:
+    """The ``limit`` characters from ``end`` on, whitespace runs collapsed to one space (the same padding class as _collapsed_before: a write
+    operator pushed past a fixed window by blanks was read as no write)."""
+    out: list[str] = []
+    index, size, previous_space = end, len(code), False
+    while index < size and len(out) < limit:
+        char = code[index]
+        if char.isspace():
+            if not previous_space:
+                out.append(" ")
+            previous_space = True
+        else:
+            out.append(char)
+            previous_space = False
+        index += 1
+    return "".join(out)
 
 
 # GUI-SMOKE-PACED-STOP-STARVATION-1 r3 fix iteration 1 (adversary A1 on ab3873f1, and A2, its pre-existing sibling at the conform line): a macro
@@ -1217,8 +1254,8 @@ def _scan_counter_writes(blank: str, keep: str) -> list[str]:
 
     for match in _ADV_USE.finditer(blank):
         function = _enclosing(spans, match.start())
-        before = blank[max(0, match.start() - _ESCAPE_WINDOW):match.start()]
-        after = blank[match.end():match.end() + 80]
+        before = _collapsed_before(blank, match.start())
+        after = _collapsed_after(blank, match.end(), 80)
         line = _line_of(blank, match.start())
         if _ESCAPE_BEFORE.search(before):
             problems.append(f"platform/qt/MainWindow.cpp:{line}: m_sourceAdvance escapes by pointer / reference / swap / "
@@ -1238,8 +1275,8 @@ def _scan_counter_writes(blank: str, keep: str) -> list[str]:
                             f"{_normalise(blank[match.start():match.start() + 70])}")
     for match in _REQ_USE.finditer(blank):
         function = _enclosing(spans, match.start())
-        before = blank[max(0, match.start() - _ESCAPE_WINDOW):match.start()]
-        after = blank[match.end():match.end() + 60]
+        before = _collapsed_before(blank, match.start())
+        after = _collapsed_after(blank, match.end(), 60)
         line = _line_of(blank, match.start())
         if _ESCAPE_BEFORE.search(before):
             problems.append(f"platform/qt/MainWindow.cpp:{line}: m_playRequiredSourceFrames escapes by pointer / reference / "
@@ -1284,8 +1321,8 @@ def _scan_budget_writes(blank: str) -> list[str]:
         for match in re.finditer(rf"\b{member}\b", blank):
             function = _enclosing(spans, match.start())
             line = _line_of(blank, match.start())
-            before = blank[max(0, match.start() - _ESCAPE_WINDOW):match.start()]
-            after = blank[match.end():match.end() + 60]
+            before = _collapsed_before(blank, match.start())
+            after = _collapsed_after(blank, match.end(), 60)
             if _ESCAPE_BEFORE.search(before):
                 problems.append(f"platform/qt/MainWindow.cpp:{line}: {member} escapes by pointer / reference / swap / increment in {function}")
             elif _SCALAR_WRITE_AFTER.match(after):
@@ -1328,8 +1365,8 @@ def _scan_header_members(text: str) -> list[str]:
     for member, (allowed, expected) in PINNED_HEADER_USES.items():
         found = 0
         for match in re.finditer(rf"\b{member}\b", blank):
-            after = blank[match.end():match.end() + 40]
-            if allowed.match(after) and not _ESCAPE_BEFORE.search(blank[max(0, match.start() - _ESCAPE_WINDOW):match.start()]):
+            after = _collapsed_after(blank, match.end(), 40)
+            if allowed.match(after) and not _ESCAPE_BEFORE.search(_collapsed_before(blank, match.start())):
                 found += 1
             else:
                 problems.append(f"platform/qt/MainWindow.h:{_line_of(blank, match.start())}: {member} used in the header other than "
@@ -1575,17 +1612,29 @@ _CAPTURE_SHADOW_DECL = re.compile(r"(?:[\w>]\s*[*&]*\s+|[\w>]\s*[*&]+\s*)$")
 # r3 (fable B2): a pinned member read inside a call's argument list is a by-value read only when the callee takes it by value. The callees
 # the real tree passes them to (surveyed by RUN\survey_callees.py) are reviewed here; any other callee, and any callee that is not a plain
 # name (a lambda, a call result, a functor: `[]( int &v ){ v = 0; }( member )`), fails.
-PINNED_CAPTURE_BYVALUE_CALLEES = frozenset({
-    "if", "while", "for", "switch", "return", "sizeof", "static_cast", "arg", "insert", "qMax", "qMin", "qAbs", "bool01",
-    # the pinned header's helpers (PINNED_CAPTURE_HEADER_STATEMENTS pins their by-value parameters; PINNED_CAPTURE_HEADER_NAME_COUNTS their names)
-    "arm", "pinnedPresentStopCount", "pinnedWindowObservedFrames", "pinnedUnpacedHoldReached", "pacedMeasuredHoldReached",
-    "pacedMeasuredHoldApplies", "measuredPlayLoopShouldStop", "pacedMeasuredHoldLanding",
-    # reviewed by-value callees outside the pinned header (survey RUN\scan_real.py, 2026-11-30)
-    "playbackAcquiresOldestReadyFirst", "presentedTransitionInfersLoopWrap", "presentationLoopWraps", "fpsExcludingGrabCost",
-    "fpsAfterFirstPresent", "contactSheetInPassTargetsAreSourceFrames", "contactSheetInPassTargetSourceFrames", "guardPaceFps",
-    "hopPresentInterval", "setGuiTraceActive", "gpuPresentEventSetContext", "resetSwapTelemetry", "evaluatePlayStop",
-    "m_window",   # MainWindow.cpp:5705, a member initialiser `m_window( ( window->m_playbackSmokeActive && ... ) ? window : nullptr )` (a pointer)
-})
+# r3 fix iteration 1 (adversary A1 on 5fc9cb72): a callee is reviewed by NAME AND QUALIFICATION -- `x.arg( v )` is QString::arg, a bare `arg( v )` is
+# whatever a local named `arg` is (`auto arg = []( uint64_t &v ){ v = 0; };`). The qualifications the real tree uses: "member" (`.name` / `->name`),
+# "scope" (`ns::name`) and "bare" (`name`); a bare name must also not be declared as a local anywhere in MainWindow.cpp (_CALLEE_LOCAL_DECL).
+_BARE_OR_SCOPE = frozenset({"bare", "scope"})
+PINNED_CAPTURE_BYVALUE_CALLEES: dict[str, frozenset[str]] = {
+    **{name: frozenset({"bare"}) for name in ("if", "while", "for", "switch", "return", "sizeof", "static_cast")},
+    **{name: frozenset({"member"}) for name in ("arg", "insert", "arm", "setGuiTraceActive")},
+    **{name: _BARE_OR_SCOPE for name in (
+        "qMax", "qMin", "qAbs", "bool01",
+        # the pinned header's helpers (PINNED_CAPTURE_HEADER_STATEMENTS pins their by-value parameters; PINNED_CAPTURE_HEADER_NAME_COUNTS their names)
+        "pinnedPresentStopCount", "pinnedWindowObservedFrames", "pinnedUnpacedHoldReached", "pacedMeasuredHoldReached",
+        "pacedMeasuredHoldApplies", "measuredPlayLoopShouldStop", "pacedMeasuredHoldLanding",
+        # reviewed by-value callees outside the pinned header (survey RUN\scan_real.py, 2026-11-30)
+        "playbackAcquiresOldestReadyFirst", "presentedTransitionInfersLoopWrap", "presentationLoopWraps", "fpsExcludingGrabCost",
+        "fpsAfterFirstPresent", "contactSheetInPassTargetsAreSourceFrames", "contactSheetInPassTargetSourceFrames", "guardPaceFps",
+        "hopPresentInterval", "gpuPresentEventSetContext", "resetSwapTelemetry", "evaluatePlayStop",
+        "m_window")},   # m_window: MainWindow.cpp:5705, a member initialiser `m_window( ( window->m_playbackSmokeActive && ... ) ? window : nullptr )`
+}
+# A braced initialiser reviewed by its type: PlaybackGateCounters (platform/qt/PlaybackGatePolicy.h) is four `int` fields, so
+# `PlaybackGateCounters{ framesPresented, ..., framesExpected }` (finishPlaybackSmokeTelemetry) copies. The header is not a scanned source:
+# a reference member added there is the open successor APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-2.
+PINNED_CAPTURE_BYVALUE_CALLEES["PlaybackGateCounters"] = frozenset({"initialiser"})
+_CALLEE_LOCAL_DECL = re.compile(r"\bauto\s*(?:&&?|\*)?\s*(\w+)\b|\b(\w+)\s*=\s*(?:\[|std::function\b)")
 _NOT_A_TYPE = frozenset({"return", "case", "else", "do", "throw", "sizeof", "new", "delete", "co_return", "typeid"})
 _CALLEE_TEXT = re.compile(r"([A-Za-z_]\w*)\s*(?:<[^;(){}]*>)?\s*$")
 # the longest argument list worth walking back through; a use deeper than this in one statement is treated as a plain read (listed non-promise)
@@ -1742,9 +1791,13 @@ def _unconditional_exits(blank: str, span_start: int, offset: int, snapshots: di
     return found
 
 
-def _enclosing_callee(blank: str, offset: int, floor: int) -> str | None:
-    """The callee whose argument list holds ``offset``: None when it is not inside parentheses (or the walk gives up), '' when the callee
-    is not a plain name (a lambda, a call result, a functor), else its last name component."""
+_TRAILING_RETURN = re.compile(r"->\s*[\w:<>*&\s]+$")
+
+
+def _enclosing_callee(blank: str, offset: int, floor: int) -> tuple[str, str] | None:
+    """(name, qualification) of the callee whose argument list holds ``offset``; None when it is not inside parentheses (or the walk gives up).
+    qualification is "member" (`.name`, `->name`), "scope" (`ns::name`) or "bare"; the callee of a lambda, a call result or a functor is
+    ("", "functor"), and a use inside a braced initialiser `Type name{ use }` / `= { use }` is ("{", "initialiser")."""
     depth, index, limit = 0, offset - 1, max(floor, offset - _CALLEE_WALK)
     while index >= limit:
         char = blank[index]
@@ -1755,13 +1808,24 @@ def _enclosing_callee(blank: str, offset: int, floor: int) -> str | None:
                 before_paren = blank[max(floor, index - 80):index].rstrip()
                 found = _CALLEE_TEXT.search(before_paren)
                 if found:
-                    return found.group(1)
+                    qualifier = before_paren[:found.start(1)].rstrip()
+                    kind = "member" if qualifier.endswith((".", "->")) else "scope" if qualifier.endswith("::") else "bare"
+                    return found.group(1), kind
                 if before_paren[-1:] in ("]", "}", ")"):
-                    return ""        # a lambda, a call result, a functor
-                index -= 1           # a grouping parenthesis `( a || b )`: the argument list that holds it is further out
+                    return "", "functor"        # a lambda, a call result, a functor
+                index -= 1                      # a grouping parenthesis `( a || b )`: the argument list that holds it is further out
                 continue
             depth -= 1
-        elif depth == 0 and char in ";{}":
+        elif char == "{" and depth == 0:
+            before_brace = blank[max(floor, index - 80):index].rstrip()
+            # a block (control or bare) and a lambda body (`)`, `]`, `-> T`) hold statements; anything else (`name{`, `= {`, `, {`, `( {`) is an
+            # initialiser, whose members are bound by whatever the aggregate declares (`struct A { uint64_t &v; }; A a{ displayFrame };`)
+            if (_brace_is_control(blank, index, floor) or _brace_is_plain(blank, index, floor) or before_brace[-1:] in (")", "]")
+                    or _TRAILING_RETURN.search(before_brace)):
+                return None
+            named = re.search(r"([A-Za-z_]\w*)\s*$", before_brace)
+            return (named.group(1) if named else "{"), "initialiser"
+        elif depth == 0 and char in ";}":
             return None
         index -= 1
     return None
@@ -1771,6 +1835,16 @@ def _enclosing_callee(blank: str, offset: int, floor: int) -> str | None:
 # directives inside a pinned function are counted (the reviewed count by function, default 0) and none may be open where the function starts.
 _CONDITIONAL_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b", re.M)
 PINNED_CAPTURE_DIRECTIVES = {"MainWindow::beginPlaybackSmokeTelemetry": 3}
+# r3 fix iteration 1 (adversary A4): the `return` / `throw` / `break` / `continue` / `goto` tokens before the LAST pinned site of each function
+# (measured on the real tree, reviewed; a function not listed has none). Filled from the first real-tree scan below.
+PINNED_CAPTURE_EXITS: dict[str, int] = {
+    "MainWindow::drawFrameReady": 1,
+    "MainWindow::finishPlaybackSmokeTelemetry": 8,
+    "MainWindow::notePlaybackSmokePresentedFrame": 13,
+    "MainWindow::playbackHandling": 1,
+    "MainWindow::programmaticPlay": 2,
+    "MainWindow::runGuiPlaybackSmoke": 50,
+}
 # a line splice (backslash-newline, or the trigraph ??/) joins lines before the scanner's tokenizer looks, so it can spell a pinned member
 # across a break (`m_playbackSmokeTargetPresent\<nl>edFrames = 0;`) or extend a `//` comment over the next line; MainWindow.cpp has none.
 _CAPTURE_LINE_SPLICE = re.compile(r"\\[ \t\f\v]*\r?\n|\?\?/")
@@ -1827,8 +1901,8 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
                     continue   # another variable of that name, or another object's field
                 line = _line_of(blank, match.start())
                 before = blank[max(0, match.start() - 24):match.start()]
-                after = blank[match.end():match.end() + 160]
-                before_wide = blank[max(0, match.start() - _ESCAPE_WINDOW):match.start()]
+                after = _collapsed_after(blank, match.end(), 160)
+                before_wide = _collapsed_before(blank, match.start())
                 kind = ""
                 for name, before_re, after_re in kinds:
                     if (before_re is None or before_re.search(before_wide)) and (after_re is None or after_re.match(after)):
@@ -1854,9 +1928,9 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
                                         f"shadowing local rebinds the pinned operand): {_normalise(blank[max(0, match.start() - 20):match.start() + 70])}")
                         continue
                     callee = _enclosing_callee(blank, match.start(), by_name[function][0] if function in by_name else 0)
-                    if callee is not None and callee not in PINNED_CAPTURE_BYVALUE_CALLEES:
+                    if callee is not None and callee[1] not in PINNED_CAPTURE_BYVALUE_CALLEES.get(callee[0], frozenset()):
                         problems.append(f"platform/qt/MainWindow.cpp:{line}: pinned-capture: {member} is passed to "
-                                        f"{'a callee that is not a plain name (a lambda, a call result or a functor)' if not callee else '`' + callee + '`'} in "
+                                        f"{'a callee that is not a plain name (a lambda, a call result or a functor)' if callee[1] == 'functor' else 'a braced initialiser (an aggregate can hold a reference)' if callee[1] == 'initialiser' else '`' + callee[0] + '` (' + callee[1] + ')'} in "
                                         f"{function}, which is not reviewed as taking it by value (a by-reference parameter writes it): "
                                         f"{_normalise(blank[max(0, match.start() - 30):match.start() + 40])}")
                 found[(function, kind)] = found.get((function, kind), 0) + 1
@@ -1886,6 +1960,12 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
             offsets = [site[3] for site in function_sites]
             exits = [m.start() for m in _FLOW_EXIT.finditer(blank, span_start, max(offsets))]
             snapshots = _walk_contexts(blank, span_start, offsets + exits)
+            # r3 fix iteration 1 (adversary A4): `if( true ) return 0;` is guarded by a head, so the unconditional-exit check below lets it
+            # through. The exits before the last pinned site are COUNTED instead -- any added one is reviewed here, whatever its condition.
+            if len(exits) != PINNED_CAPTURE_EXITS.get(function, 0):
+                problems.append(f"pinned-capture: {function} holds {len(exits)} return/throw/break/continue/goto before its last pinned site, "
+                                f"pinned {PINNED_CAPTURE_EXITS.get(function, 0)} (an exit with a constant-true condition makes the pinned code "
+                                "unreachable while every text, count and depth stays as reviewed)")
             for _, role, label, offset in function_sites:
                 depth, opaque, remainder = _classify_context(blank, span_start, offset, snapshots[offset])
                 if role == "statement":
@@ -1917,6 +1997,11 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
             if tuple(sorted(depth_list)) != tuple(sorted(expected_depths)):
                 problems.append(f"pinned-capture: {member} {kind} in {function} is governed by control depth(s) {sorted(depth_list)}, "
                                 f"pinned {sorted(expected_depths)} (a dead guard over a write keeps its count)")
+        for declared in _CALLEE_LOCAL_DECL.finditer(blank):
+            declared_name = declared.group(1) or declared.group(2)
+            if "bare" in PINNED_CAPTURE_BYVALUE_CALLEES.get(declared_name, frozenset()):
+                problems.append(f"platform/qt/MainWindow.cpp:{_line_of(blank, declared.start())}: pinned-capture: `{declared_name}` is declared as a "
+                                "local, so a bare call of it is not the reviewed by-value callee (a lambda can take its argument by reference)")
         # ---- conditional compilation and goto inside the pinned functions (r3 B1) ----
         for function in sorted({site[0] for site in sites} | set(PINNED_CAPTURE_STATEMENTS)):
             if function not in by_name:
@@ -1985,8 +2070,8 @@ def _scan_verdict_latch(blank: str) -> list[str]:
     for match in _LATCH_USE.finditer(blank):
         function = _enclosing(spans, match.start())
         line = _line_of(blank, match.start())
-        before = blank[max(0, match.start() - _ESCAPE_WINDOW):match.start()]
-        after = blank[match.end():match.end() + 60]
+        before = _collapsed_before(blank, match.start())
+        after = _collapsed_after(blank, match.end(), 60)
         if _ESCAPE_BEFORE.search(before):
             problems.append(f"platform/qt/MainWindow.cpp:{line}: m_automationVerdict escapes by pointer / reference / swap in {function}")
         elif _LATCH_READ.match(after):

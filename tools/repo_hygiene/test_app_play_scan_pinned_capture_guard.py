@@ -453,6 +453,73 @@ class PinnedCaptureAdversaryR3B3Tests(_AdversaryR3Case):
         })
 
 
+class PinnedCaptureAdversaryR3FixTests(_AdversaryR3Case):
+    """Adversary pass on 5fc9cb72 (A1-A4, all introduced by the r3 scan fix), the literal inputs. The class: a callee is reviewed by name AND
+    qualification, a braced initialiser or a pointer to member is a binding, the look-behind window counts collapsed characters, and an exit
+    before a pinned site is counted, whatever its condition."""
+
+    def _before_time(self, addition: str) -> dict[str, str]:
+        return self._sub(LAST_PRESENTED_TIME, lambda m: addition + "\n    " + m.group(0))
+
+    def test_a1_a_local_lambda_named_like_a_reviewed_callee_is_caught(self) -> None:
+        self._assert_all_caught({
+            "a local lambda named arg takes displayFrame by reference": self._before_time(
+                "auto arg = []( uint64_t &v ){ v = 0; }; arg( displayFrame );"),
+            "a local lambda named qMax takes the target by reference": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    auto qMax = []( int &v, int ){ v = 0; return 0; }; "
+                                                              "qMax( m_playbackSmokeTargetPresentedFrames, 0 );"),
+            "a std::function named bool01": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    std::function<void( int & )> bool01 = []( int &v ){ v = 0; }; "
+                                                              "bool01( m_playbackSmokeTargetPresentedFrames );"),
+            "a bare call of a member-only callee": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    insert( m_playbackSmokeTargetPresentedFrames );"),
+        })
+
+    def test_a2_an_aggregate_initialiser_or_a_pointer_to_member_is_caught(self) -> None:
+        self._assert_all_caught({
+            "an aggregate with a reference member holds displayFrame": self._before_time(
+                "struct CaptureAlias { uint64_t &value; }; CaptureAlias alias{ displayFrame }; alias.value = 0;"),
+            "an aggregate with a reference member holds the target": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    struct CaptureAlias { int &value; }; "
+                                                              "CaptureAlias alias{ m_playbackSmokeTargetPresentedFrames }; alias.value = 0;"),
+            "a copy-list-initialised aggregate": self._before_time(
+                "struct CaptureAlias { uint64_t &value; }; CaptureAlias alias = { displayFrame }; alias.value = 0;"),
+            "a pointer to member written through this": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    int MainWindow::*p = &MainWindow::m_playbackSmokeTargetPresentedFrames; "
+                                                              "this->*p = 0;"),
+            "a pointer to member of the session id": self._sub(
+                FINISH_TELEMETRY_OPEN, lambda m: m.group(0) + "\n    uint64_t MainWindow::*p = &MainWindow::m_playbackSmokeSessionId; "
+                                                              "this->*p = 0;"),
+        })
+
+    def test_a3_whitespace_never_pushes_a_binding_or_a_write_out_of_the_window(self) -> None:
+        pad = " " * 91
+        self._assert_all_caught({
+            "91 blanks between the declarator and displayFrame": self._before_time("uint64_t &v{" + pad + "displayFrame }; v = 0;"),
+            "a block comment of 200 characters between the declarator and displayFrame": self._before_time(
+                "uint64_t &v{ /* " + "x" * 200 + " */ displayFrame }; v = 0;"),
+            "5000 blanks before the member": self._before_time("uint64_t &v{" + " " * 5000 + "displayFrame }; v = 0;"),
+            "300 blanks between the target and its assignment": self._after(
+                TARGET_ASSIGN, "m_playbackSmokeTargetPresentedFrames" + " " * 300 + "= 0;"),
+            "300 blanks between the requirement and its write": self._after(
+                TARGET_ASSIGN, "m_playRequiredSourceFrames" + " " * 300 + "= 0;"),
+            "300 blanks between the budget and its write": self._after(
+                TARGET_ASSIGN, "m_playRequestedSeconds" + " " * 300 + "= 3600.0;"),
+            "300 blanks between the counter and a reset": self._after(
+                TARGET_ASSIGN, "m_sourceAdvance" + " " * 300 + "= playback_frame_range::SourceFrameAdvanceCounter();"),
+        })
+
+    def test_a4_an_exit_with_a_constant_true_condition_before_a_pinned_site_is_caught(self) -> None:
+        self._assert_all_caught({
+            "if (true) return 0; before the target assignment": self._sub(TARGET_ASSIGN, lambda m: "if (true) return 0; " + m.group(0)),
+            "if( 1 ) throw 0; before the window reset": self._sub(RESET_WINDOW, lambda m: "if( 1 ) throw 0; " + m.group(0)),
+            "if( true ) return; before the present-path note": self._before_time("if( true ) return;"),
+            "for(;;) break; before the arm guard": self._sub(ARM_GUARD, lambda m: "for( ;; ) break; " + m.group(0)),
+            "while( true ) continue; before the exit-11 comparison": self._sub(
+                r"const\s+int64_t\s+pinnedObservedFrames", lambda m: "while( true ) continue; " + m.group(0)),
+        })
+
+
 class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
     """Fable H4: a #define of an unrelated generic word that only the pinned-capture statements happen to contain fails with a message that
     names the pinned capture, not the source-frame counter."""
