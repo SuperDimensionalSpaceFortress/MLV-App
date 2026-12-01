@@ -41,6 +41,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <random>
+#include <string>
 #include <vector>
 
 using namespace lookassist;
@@ -642,42 +644,367 @@ TEST(LookAssistFlavorDistinctness, ReportTheMatrixBeforeTheFlavorsWereSeparated)
         }
 }
 
-// A tuning aid, off unless MLVAPP_FLAVOR_DISTINCT_SWEEP names a candidate file. One candidate per line:
+// ---- the sweep's candidate reader (MLVAPP_FLAVOR_DISTINCT_SWEEP), a pure function so its refusals are pinned ----
+// One candidate per line:
 //   <label> <curve> <c,p,s,h,v>;<c,p,s,h,v>;<c,p,s,h,v>;<c,p,s,h,v>
 // the four delta rows in LookAssistScene order (Night, ArtificialLights, Shade, BrightSun) over Classic's preset, and
-// <curve> one of: none | film | vision50d | alexa | raw:<gradation curve string, no spaces>. It prints the same matrix for
-// the candidates (the "before" matrix of LOOK-ASSIST-FLAVOR-DISTINCT-1 is this run over the pre-card tables).
+// <curve> one of: none | film | vision50d | alexa | raw:<gradation curve string, no spaces>.
+// Each delta feeds one tone slider, which the sweep clamps exactly as lookAssistApplyFlavorDeltas does (contrast, shadows,
+// highlights and vibrance to [-100, 100], pivot to [0, 100]). A delta outside +-(its slider's span) can only saturate that
+// clamp, whatever the preset holds, so the part beyond the span is never rendered: such a line is refused, as is a value
+// that is not a plain ASCII decimal integer. QString::toInt answers 0 for "abc" and for 2147483648, and that 0 once
+// rendered the zero row under the candidate's label (sol r7 B1). A refused line is reported with its reason and never
+// becomes a candidate, so nothing is rendered or measured under its label.
+struct SweepField { const char *name; int lo, hi; };
+const SweepField kSweepFields[5] = {
+    { "contrast", -200, 200 }, { "pivot", -100, 100 }, { "shadows", -200, 200 }, { "highlights", -200, 200 },
+    { "vibrance", -200, 200 } };
+
+struct SweepCandidate { QString label, curve; LookAssistFlavorDeltas rows[4]; };
+
+bool parseSweepDelta( const QString &text, const SweepField &field, int *value, QString *reason )
+{
+    // ASCII sign and digits only, then a checked conversion, then the field's bounds -- all before any value is used.
+    static const QRegularExpression kDecimal( QStringLiteral("\\A[+-]?[0-9]+\\z") );
+    bool ok = false;
+    const int v = kDecimal.match( text ).hasMatch() ? text.toInt( &ok, 10 ) : 0;
+    if( !ok )
+    {
+        *reason = QStringLiteral("field=%1 value='%2' is not a decimal int").arg( QString::fromLatin1( field.name ), text );
+        return false;
+    }
+    if( v < field.lo || v > field.hi )
+    {
+        *reason = QStringLiteral("field=%1 value=%2 outside [%3, %4]").arg( QString::fromLatin1( field.name ) ).arg( v )
+                      .arg( field.lo ).arg( field.hi );
+        return false;
+    }
+    *value = v;
+    return true;
+}
+
+// f40f176f's conversion, kept ONLY as the RED control of the tests below: it never refuses and answers 0 for anything
+// QString::toInt cannot read. The tests prove their checks catch it, so a check that passes the live reader is not vacuous.
+bool parseSweepDeltaAsF40f176f( const QString &text, const SweepField &, int *value, QString * )
+{
+    *value = text.toInt();
+    return true;
+}
+
+using SweepDeltaReader = bool ( * )( const QString &, const SweepField &, int *, QString * );
+
+bool parseSweepLineWith( const QString &line, SweepCandidate *out, QString *reason, SweepDeltaReader readDelta,
+                         bool checkCurve )
+{
+    const QStringList parts = line.split( QRegularExpression( QStringLiteral("\\s+") ) );
+    if( parts.size() != 3 )
+    {
+        *reason = QStringLiteral("fields=%1, want 3: <label> <curve> <rows>").arg( parts.size() );
+        return false;
+    }
+    SweepCandidate c;
+    c.label = parts[0];
+    c.curve = parts[1];
+    const bool rawCurve = c.curve.startsWith( QLatin1String( "raw:" ) );
+    const bool namedCurve = c.curve == QLatin1String( "none" ) || c.curve == QLatin1String( "film" )
+                            || c.curve == QLatin1String( "vision50d" ) || c.curve == QLatin1String( "alexa" );
+    if( checkCurve && !( namedCurve || ( rawCurve && c.curve.size() > 4 ) ) )
+    {
+        *reason = QStringLiteral("curve='%1' is not none, film, vision50d, alexa or raw:<curve>").arg( c.curve );
+        return false;
+    }
+    const QStringList rows = parts[2].split( QLatin1Char(';') );
+    if( rows.size() != 4 )
+    {
+        *reason = QStringLiteral("rows=%1, want 4 (Night;ArtificialLights;Shade;BrightSun)").arg( rows.size() );
+        return false;
+    }
+    for( int r = 0; r < 4; ++r )
+    {
+        const QStringList v = rows[r].split( QLatin1Char(',') );
+        if( v.size() != 5 )
+        {
+            *reason = QStringLiteral("row=%1 values=%2, want 5 (c,p,s,h,v)").arg( r ).arg( v.size() );
+            return false;
+        }
+        int d[5] = { 0, 0, 0, 0, 0 };
+        for( int k = 0; k < 5; ++k )
+        {
+            QString why;
+            if( !readDelta( v[k], kSweepFields[k], &d[k], &why ) )
+            {
+                *reason = QStringLiteral("row=%1 ").arg( r ) + why;
+                return false;
+            }
+        }
+        c.rows[r].contrast = d[0];
+        c.rows[r].pivot = d[1];
+        c.rows[r].shadows = d[2];
+        c.rows[r].highlights = d[3];
+        c.rows[r].vibrance = d[4];
+    }
+    *out = c;
+    return true;
+}
+
+// The live reader, and the f40f176f reader (RED control: its conversion and no curve check).
+bool parseSweepLine( const QString &line, SweepCandidate *out, QString *reason )
+{
+    return parseSweepLineWith( line, out, reason, &parseSweepDelta, true );
+}
+
+bool parseSweepLineAsF40f176f( const QString &line, SweepCandidate *out, QString *reason )
+{
+    return parseSweepLineWith( line, out, reason, &parseSweepDeltaAsF40f176f, false );
+}
+
+using SweepLineReader = bool ( * )( const QString &, SweepCandidate *, QString * );
+
+// A whole candidate file: every line that parses is a candidate; every other non-blank, non-comment line is refused as
+// "line=<1-based number> <reason>: <line>" and contributes nothing.
+void readSweepCandidates( const QString &text, std::vector<SweepCandidate> *candidates, QStringList *refusals,
+                          SweepLineReader parseLine = &parseSweepLine )
+{
+    const QStringList lines = text.split( QLatin1Char('\n') );
+    for( int n = 0; n < lines.size(); ++n )
+    {
+        const QString line = lines[n].trimmed();
+        if( line.isEmpty() || line.startsWith( QLatin1Char('#') ) ) continue;
+        SweepCandidate c;
+        QString reason;
+        if( parseLine( line, &c, &reason ) ) candidates->push_back( c );
+        else refusals->push_back( QStringLiteral("line=%1 ").arg( n + 1 ) + reason + QStringLiteral(": ") + line );
+    }
+}
+
+// The oracle the reader must agree with: a plain decimal integer (optional sign, ASCII digits only) whose exact value
+// lies in [lo, hi]. Computed digit by digit with no library conversion, so it shares nothing with QString::toInt.
+bool oracleAcceptsSweepDelta( const std::string &s, int lo, int hi, long long *value )
+{
+    size_t i = 0;
+    bool negative = false;
+    if( i < s.size() && ( s[i] == '+' || s[i] == '-' ) )
+    {
+        negative = s[i] == '-';
+        ++i;
+    }
+    if( i == s.size() ) return false;
+    long long magnitude = 0;
+    bool huge = false;
+    for( ; i < s.size(); ++i )
+    {
+        if( s[i] < '0' || s[i] > '9' ) return false;
+        if( !huge )
+        {
+            magnitude = magnitude * 10 + ( s[i] - '0' );
+            if( magnitude > 1000000 ) huge = true;
+        }
+    }
+    if( huge ) return false;
+    const long long v = negative ? -magnitude : magnitude;
+    if( v < lo || v > hi ) return false;
+    *value = v;
+    return true;
+}
+
+// The line of all-zero rows with one value replaced: row r, field k.
+QString sweepLineWith( const QString &curve, int r, int k, const QString &value )
+{
+    QStringList rows;
+    for( int rr = 0; rr < 4; ++rr )
+    {
+        QStringList v = { QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"), QStringLiteral("0"),
+                          QStringLiteral("0") };
+        if( rr == r ) v[k] = value;
+        rows << v.join( QLatin1Char(',') );
+    }
+    return QStringLiteral("cand ") + curve + QLatin1Char(' ') + rows.join( QLatin1Char(';') );
+}
+
+int sweepRowValue( const LookAssistFlavorDeltas &d, int k )
+{
+    const int values[5] = { d.contrast, d.pivot, d.shadows, d.highlights, d.vibrance };
+    return values[k];
+}
+
+// The B1 contract (sol r7 B1, opus r7 H4, adversary A1), as the list of every way a reader breaks it (empty: it holds).
+// A sweep line whose delta overflows int, is not a decimal integer, or lies outside its slider's span is refused with a
+// reason naming the row and field, and never becomes a candidate -- for every one of the five fields in every row. The
+// bounds themselves are accepted and carried exactly. Sibling: an unknown <curve> token is refused, never rendered as
+// "none" under the candidate's label.
+QStringList sweepReaderContractViolations( SweepLineReader parseLine )
+{
+    QStringList violations;
+    {
+        // sol's exact repro: the overflowing line is refused; only the control is a candidate.
+        std::vector<SweepCandidate> candidates;
+        QStringList refusals;
+        readSweepCandidates( QStringLiteral("bad none 2147483648,0,0,0,0;0,0,0,0,0;0,0,0,0,0;0,0,0,0,0\n"
+                                            "control none 0,0,0,0,0;0,0,0,0,0;0,0,0,0,0;0,0,0,0,0\n"),
+                             &candidates, &refusals, parseLine );
+        if( candidates.size() != 1 || candidates[0].label != QLatin1String( "control" ) || refusals.size() != 1
+            || !refusals[0].startsWith( QLatin1String( "line=1 row=0 field=contrast " ) ) )
+            violations << QStringLiteral("sol repro: candidates=%1 refusals=[%2]").arg( candidates.size() )
+                              .arg( refusals.join( QStringLiteral(" | ") ) );
+    }
+    const QStringList unparsable = { QStringLiteral("2147483648"), QStringLiteral("-2147483649"),
+                                     QStringLiteral("99999999999"), QStringLiteral("abc"), QString(),
+                                     QStringLiteral("1.5"), QStringLiteral("0x10"), QStringLiteral("1e2"),
+                                     QStringLiteral("--3"), QStringLiteral("+"), QStringLiteral("12a"),
+                                     QString::fromUtf8( "\xef\xbc\x95" ) /* FULLWIDTH DIGIT FIVE */ };
+    for( int k = 0; k < 5; ++k )
+    {
+        const SweepField &f = kSweepFields[k];
+        QStringList refused = unparsable;
+        refused << QString::number( f.hi + 1 ) << QString::number( f.lo - 1 ) << QString::number( 100000 )
+                << QString::number( -100000 );
+        for( int r = 0; r < 4; ++r )
+        {
+            const QString where = QStringLiteral("row=%1 field=%2 ").arg( r ).arg( QString::fromLatin1( f.name ) );
+            for( const QString &value : refused )
+            {
+                SweepCandidate c;
+                QString reason;
+                const QString line = sweepLineWith( QStringLiteral("none"), r, k, value );
+                if( parseLine( line, &c, &reason ) || !reason.startsWith( where ) )
+                    violations << line + QStringLiteral(" -> accepted or refused without '") + where
+                                      + QStringLiteral("': ") + reason;
+            }
+            for( int value : { f.lo, f.hi, 0 } )
+            {
+                SweepCandidate c;
+                QString reason;
+                const QString line = sweepLineWith( QStringLiteral("none"), r, k, QString::number( value ) );
+                if( !parseLine( line, &c, &reason ) || sweepRowValue( c.rows[r], k ) != value )
+                    violations << line + QStringLiteral(" -> bound not carried exactly: ") + reason;
+            }
+        }
+    }
+    // The curve token: the named curves and a non-empty raw curve are accepted; anything else is refused.
+    for( const char *curve : { "none", "film", "vision50d", "alexa", "raw:0;0;1;1" } )
+    {
+        SweepCandidate c;
+        QString reason;
+        if( !parseLine( sweepLineWith( QString::fromLatin1( curve ), 0, 0, QStringLiteral("0") ), &c, &reason ) )
+            violations << QStringLiteral("curve %1 refused: %2").arg( QString::fromLatin1( curve ), reason );
+    }
+    for( const char *curve : { "flim", "Film", "raw:", "alexa-v1", "classic" } )
+    {
+        SweepCandidate c;
+        QString reason;
+        if( parseLine( sweepLineWith( QString::fromLatin1( curve ), 0, 0, QStringLiteral("0") ), &c, &reason )
+            || !reason.startsWith( QLatin1String( "curve=" ) ) )
+            violations << QStringLiteral("curve %1 accepted or refused without 'curve=': %2")
+                              .arg( QString::fromLatin1( curve ), reason );
+    }
+    return violations;
+}
+
+TEST(LookAssistFlavorDistinctness, SweepReaderRefusesAnUnparsableOrOutOfBoundsDelta)
+{
+    const QStringList live = sweepReaderContractViolations( &parseSweepLine );
+    for( const QString &v : live ) std::fprintf( stderr, "SWEEP-CONTRACT live violation: %s\n", qPrintable( v ) );
+    ASSERT_EQ( 0, static_cast<int>( live.size() ) );
+    // RED control: f40f176f's reader breaks the same contract, starting with sol's repro and the overflow, non-numeric
+    // and out-of-bounds value of every field in every row (5 fields x 4 rows x 16 values), plus the five bad curves.
+    const QStringList red = sweepReaderContractViolations( &parseSweepLineAsF40f176f );
+    std::fprintf( stderr, "SWEEP-CONTRACT f40f176f reader violations=%d first=%s\n", static_cast<int>( red.size() ),
+                  red.isEmpty() ? "none" : qPrintable( red.first() ) );
+    ASSERT_TRUE( !red.isEmpty() && red.first().startsWith( QLatin1String( "sol repro:" ) ) );
+    ASSERT_EQ( 1 + 5 * 4 * 16 + 5, static_cast<int>( red.size() ) );
+}
+
+// Property test against the exact oracle above (FIX-ROUND-CLASS-SWEEP-1 item 4): generated delta tokens -- in-range and
+// just-out-of-range values, random 64-bit values, long digit strings with signs and leading zeros, and values carrying a
+// stray character -- are fed through a real sweep line, in a random row and field; a reader must accept exactly the
+// tokens the oracle accepts, with the oracle's value, and name the row and field of every refusal. Returns the number
+// of disagreements; the first one is described in *first.
+int sweepOracleDisagreements( SweepLineReader parseLine, int *accepted, int *refused, QString *first )
+{
+    std::mt19937_64 rng( 0x944B1ull );
+    const char stray[] = { 'a', 'x', 'e', '.', '+', '-', '#', '_', '/', ':' };
+    int disagreements = 0;
+    *accepted = 0;
+    *refused = 0;
+    for( int n = 0; n < 20000; ++n )
+    {
+        const int k = static_cast<int>( rng() % 5 ), r = static_cast<int>( rng() % 4 );
+        const SweepField &f = kSweepFields[k];
+        std::string token;
+        switch( rng() % 4 )
+        {
+        case 0:
+            token = std::to_string( static_cast<long long>( f.lo ) - 5
+                                    + static_cast<long long>( rng() % static_cast<unsigned long long>( f.hi - f.lo + 11 ) ) );
+            break;
+        case 1:
+            token = std::to_string( static_cast<long long>( rng() ) );
+            break;
+        case 2:
+        {
+            const int sign = static_cast<int>( rng() % 3 );
+            if( sign == 1 ) token += '+';
+            if( sign == 2 ) token += '-';
+            const int zeros = static_cast<int>( rng() % 4 ), digits = 1 + static_cast<int>( rng() % 30 );
+            token += std::string( static_cast<size_t>( zeros ), '0' );
+            for( int d = 0; d < digits; ++d ) token += static_cast<char>( '0' + rng() % 10 );
+            break;
+        }
+        default:
+        {
+            token = std::to_string( static_cast<long long>( rng() % 401 ) - 200 );
+            const size_t at = static_cast<size_t>( rng() % ( token.size() + 1 ) );
+            token.insert( at, 1, stray[rng() % sizeof( stray )] );
+            break;
+        }
+        }
+        long long expected = 0;
+        const bool oracleOk = oracleAcceptsSweepDelta( token, f.lo, f.hi, &expected );
+        SweepCandidate c;
+        QString reason;
+        const QString line = sweepLineWith( QStringLiteral("none"), r, k, QString::fromStdString( token ) );
+        const bool readerOk = parseLine( line, &c, &reason );
+        const QString where = QStringLiteral("row=%1 field=%2 ").arg( r ).arg( QString::fromLatin1( f.name ) );
+        const bool agree = readerOk == oracleOk
+                           && ( readerOk ? sweepRowValue( c.rows[r], k ) == expected : reason.startsWith( where ) );
+        if( !agree && disagreements++ == 0 )
+            *first = line + QStringLiteral(" oracle=") + ( oracleOk ? QString::number( expected ) : QStringLiteral("refuse") )
+                     + QStringLiteral(" reader=") + ( readerOk ? QString::number( sweepRowValue( c.rows[r], k ) ) : reason );
+        ( oracleOk ? *accepted : *refused ) += 1;
+    }
+    return disagreements;
+}
+
+TEST(LookAssistFlavorDistinctness, SweepReaderAgreesWithTheExactDecimalOracle)
+{
+    int accepted = 0, refused = 0;
+    QString first;
+    const int live = sweepOracleDisagreements( &parseSweepLine, &accepted, &refused, &first );
+    std::fprintf( stderr, "SWEEP-ORACLE cases=20000 oracle-accepted=%d oracle-refused=%d live-disagreements=%d first=%s\n",
+                  accepted, refused, live, live ? qPrintable( first ) : "none" );
+    ASSERT_EQ( 0, live );
+    ASSERT_TRUE( accepted > 1000 && refused > 1000 );
+    // RED control: f40f176f's reader accepts every token the oracle refuses (and reads most of them as something else).
+    QString redFirst;
+    const int red = sweepOracleDisagreements( &parseSweepLineAsF40f176f, &accepted, &refused, &redFirst );
+    std::fprintf( stderr, "SWEEP-ORACLE f40f176f reader disagreements=%d first=%s\n", red, qPrintable( redFirst ) );
+    ASSERT_EQ( refused, red );
+}
+
+// A tuning aid, off unless MLVAPP_FLAVOR_DISTINCT_SWEEP names a candidate file (format above). It prints the same matrix
+// for the candidates (the "before" matrix of LOOK-ASSIST-FLAVOR-DISTINCT-1 is this run over the pre-card tables). A
+// refused line is printed as "SWEEP REFUSED line=<n> <reason>: <line>" and rendered nowhere; the candidates that parsed
+// are still measured, and the test then fails, so a typo can never pass as a measured candidate.
 TEST(LookAssistFlavorDistinctness, SweepCandidatesWhenAsked)
 {
     const QString path = qEnvironmentVariable( "MLVAPP_FLAVOR_DISTINCT_SWEEP" );
     if( path.isEmpty() ) return;
     QFile file( path );
     ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
-    struct Candidate { QString label, curve; LookAssistFlavorDeltas rows[4]; };
-    std::vector<Candidate> candidates;
-    for( const QString &raw : QString::fromUtf8( file.readAll() ).split( QLatin1Char('\n') ) )
-    {
-        const QString line = raw.trimmed();
-        if( line.isEmpty() || line.startsWith( QLatin1Char('#') ) ) continue;
-        const QStringList parts = line.split( QRegularExpression( QStringLiteral("\\s+") ) );
-        ASSERT_TRUE( parts.size() == 3 );
-        Candidate c;
-        c.label = parts[0];
-        c.curve = parts[1];
-        const QStringList rows = parts[2].split( QLatin1Char(';') );
-        ASSERT_TRUE( rows.size() == 4 );
-        for( int r = 0; r < 4; ++r )
-        {
-            const QStringList v = rows[r].split( QLatin1Char(',') );
-            ASSERT_TRUE( v.size() == 5 );
-            c.rows[r].contrast = v[0].toInt();
-            c.rows[r].pivot = v[1].toInt();
-            c.rows[r].shadows = v[2].toInt();
-            c.rows[r].highlights = v[3].toInt();
-            c.rows[r].vibrance = v[4].toInt();
-        }
-        candidates.push_back( c );
-    }
+    std::vector<SweepCandidate> candidates;
+    QStringList refusals;
+    readSweepCandidates( QString::fromUtf8( file.readAll() ), &candidates, &refusals );
+    for( const QString &refusal : refusals ) std::fprintf( stderr, "SWEEP REFUSED %s\n", qPrintable( refusal ) );
     ASSERT_TRUE( candidates.size() >= 2 );
 
     Engine engine;
@@ -689,7 +1016,7 @@ TEST(LookAssistFlavorDistinctness, SweepCandidatesWhenAsked)
     {
         const Scene &s = all[si];
         const int row = static_cast<int>( s.preset );
-        for( const Candidate &c : candidates )
+        for( const SweepCandidate &c : candidates )
         {
             LookAssistPreset p = presetFor( s.preset, LookAssistFlavor::Classic );
             p.contrast = std::clamp( p.contrast + c.rows[row].contrast, -100, 100 );
@@ -727,6 +1054,7 @@ TEST(LookAssistFlavorDistinctness, SweepCandidatesWhenAsked)
                                        ( pairMin < kMinMeanDeltaE00 || subjectMin < kMinSubjectDeltaE00 ) ? " TOO-CLOSE" : "" );
             std::fprintf( stderr, "%s\n", qPrintable( line ) );
         }
+    ASSERT_TRUE( refusals.isEmpty() );
 }
 
 TEST(LookAssistFlavorDistinctness, DeltaE2000MatchesTheSharmaReferencePairs)

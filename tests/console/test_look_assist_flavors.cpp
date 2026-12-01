@@ -107,6 +107,20 @@ int presetCallsWithout( const QString &source, const QString &needle )
     return missing;
 }
 
+// A documented table's integer, read with a checked conversion. QString::toInt answers 0 for a value it cannot hold
+// (2147483648), and every exposure column is 0, so an unchecked read would let an overflowing doc value pass the pin
+// (the class of sol r7 B1, LOOK-ASSIST-FLAVOR-DISTINCT-1 r8).
+int checkedCapturedInt( const QRegularExpressionMatch &m, int group )
+{
+    bool ok = false;
+    const int value = m.captured( group ).toInt( &ok, 10 );
+    if( !ok )
+        ::minitest::fail( __FILE__, __LINE__, "documented integer fits an int",
+                          ( QStringLiteral("group ") + QString::number( group ) + QStringLiteral(" = '")
+                            + m.captured( group ) + QLatin1Char('\'') ).toStdString() );
+    return value;
+}
+
 } // namespace
 
 TEST(LookAssistFlavors, ClassicIsMastersPresetOnTheWholeGrid)
@@ -274,12 +288,12 @@ TEST(LookAssistFlavors, TheDocumentedTableIsTheCodeTable)
         const QRegularExpressionMatch m = row.match( block );
         ASSERT_TRUE( m.hasMatch() );
         const LookAssistFlavorDeltas d = lookAssistCinematicDeltasForScene( s.scene );
-        ASSERT_EQ( d.exposure, m.captured( 1 ).toInt() );
-        ASSERT_EQ( d.contrast, m.captured( 2 ).toInt() );
-        ASSERT_EQ( d.pivot, m.captured( 3 ).toInt() );
-        ASSERT_EQ( d.shadows, m.captured( 4 ).toInt() );
-        ASSERT_EQ( d.highlights, m.captured( 5 ).toInt() );
-        ASSERT_EQ( d.vibrance, m.captured( 6 ).toInt() );
+        ASSERT_EQ( d.exposure, checkedCapturedInt( m, 1 ) );
+        ASSERT_EQ( d.contrast, checkedCapturedInt( m, 2 ) );
+        ASSERT_EQ( d.pivot, checkedCapturedInt( m, 3 ) );
+        ASSERT_EQ( d.shadows, checkedCapturedInt( m, 4 ) );
+        ASSERT_EQ( d.highlights, checkedCapturedInt( m, 5 ) );
+        ASSERT_EQ( d.vibrance, checkedCapturedInt( m, 6 ) );
         ++rows;
     }
     ASSERT_EQ( 4, rows );
@@ -751,12 +765,12 @@ TEST(LookAssistFlavors, TheDocumentedFlavorToneTablesAreTheCodeTables)
             const QRegularExpressionMatch m = row.match( block );
             ASSERT_TRUE( m.hasMatch() );
             const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( sc.scene, t.flavor );
-            ASSERT_EQ( d.exposure, m.captured( 1 ).toInt() );
-            ASSERT_EQ( d.contrast, m.captured( 2 ).toInt() );
-            ASSERT_EQ( d.pivot, m.captured( 3 ).toInt() );
-            ASSERT_EQ( d.shadows, m.captured( 4 ).toInt() );
-            ASSERT_EQ( d.highlights, m.captured( 5 ).toInt() );
-            ASSERT_EQ( d.vibrance, m.captured( 6 ).toInt() );
+            ASSERT_EQ( d.exposure, checkedCapturedInt( m, 1 ) );
+            ASSERT_EQ( d.contrast, checkedCapturedInt( m, 2 ) );
+            ASSERT_EQ( d.pivot, checkedCapturedInt( m, 3 ) );
+            ASSERT_EQ( d.shadows, checkedCapturedInt( m, 4 ) );
+            ASSERT_EQ( d.highlights, checkedCapturedInt( m, 5 ) );
+            ASSERT_EQ( d.vibrance, checkedCapturedInt( m, 6 ) );
             ++rows;
         }
         ASSERT_EQ( 4, rows );
@@ -1501,7 +1515,7 @@ TEST(LookAssistFlavors, TheDocumentedVision50dTableIsTheCodeTable)
         const QRegularExpressionMatch m = row.match( block );
         ASSERT_TRUE( m.hasMatch() );
         ASSERT_TRUE( std::fabs( lookAssistVision50dGradeForScene( s.scene ).strength - m.captured( 1 ).toDouble() ) < 1e-12 );
-        ASSERT_EQ( lookAssistVision50dVibranceDelta(), m.captured( 2 ).toInt() );
+        ASSERT_EQ( lookAssistVision50dVibranceDelta(), checkedCapturedInt( m, 2 ) );
         ++rows;
     }
     ASSERT_EQ( 4, rows );
