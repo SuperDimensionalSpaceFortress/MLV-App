@@ -96,6 +96,17 @@ public:
      * and a later direct element still counts (EXPORT-PRORES-LOOK-ASSIST-1 r6, sol r5 B1 on feabee0a). */
     bool atDirectChild() const { return !m_steppedPast; }
 
+    /* In the lookAssistEnabled handler, right after it reads the text, at any depth: what base's handler set there (base
+     * matches the local name at every depth the walk reaches and sets the flag from the text readElementText returned,
+     * up to a child element when it met one). Only a walk that ends on an XML error answers this (lastDirectValue):
+     * that load failed and its receipt keeps base's flag exactly (EXPORT-PRORES-LOOK-ASSIST-1 r14, adversary A1 on
+     * 92184b32: a nested 0<child/> after the compact walk stepped past its parent left the flag on where base set it off). */
+    void baseRead( const QString &text )
+    {
+        m_baseValue = lookAssistEnabledBaseValue( text );
+        m_baseRead = true;
+    }
+
     /* After the walk. With no element stepped past, no extension met and the walk on an end element,
      * the walk handled every direct child, so it read every plain lookAssistEnabled, last one winning,
      * exactly as the scan would: nothing to correct, nothing read again. Every receipt and session MLV
@@ -108,11 +119,17 @@ public:
 
         /* A walk that ended on an XML error (readElementText met a child element: ErrorOnUnexpectedElement) is a failed
          * load, and base read nothing after the error. The caller still goes on with this receipt object (the batch
-         * auto-default route "using defaults", the GUI default receipt and Import Receipt), so the scan answers nothing
-         * and the walk's own value stands, as base left it: no element after the error switches Look Assist either way
-         * (EXPORT-PRORES-LOOK-ASSIST-1 r14, adversary A1 on 4f7e7de7; it supersedes r12's integer-after-error rule). The
-         * element the walk stopped in was read by its handler, text before the child, as base read it (r12). */
-        if( reader->hasError() ) return false;
+         * auto-default route "using defaults", the GUI default receipt and Import Receipt), so the scan never runs and
+         * the flag is base's exactly: the last value base's handler set at any depth (baseRead), or, with none, the
+         * value the receipt already had. No element after the error switches Look Assist either way
+         * (EXPORT-PRORES-LOOK-ASSIST-1 r14, adversary A1 on 4f7e7de7 and on 92184b32; it supersedes r12's
+         * integer-after-error rule). The element the walk stopped in counts with the text before its child (r12). */
+        if( reader->hasError() )
+        {
+            if( !m_baseRead ) return false;
+            *value = m_baseValue;
+            return true;
+        }
 
         QBuffer *buffer = qobject_cast<QBuffer *>( reader->device() );
         if( !buffer ) return false;
@@ -212,6 +229,8 @@ private:
     qint64 m_steppedPastOffset = -1;
     bool m_steppedPast = false;
     bool m_extensionSeen = false;
+    bool m_baseRead = false;   // base's handler set the flag at least once (baseRead)
+    bool m_baseValue = true;   // the last value it set
 };
 
 } // namespace ReceiptXmlWalk

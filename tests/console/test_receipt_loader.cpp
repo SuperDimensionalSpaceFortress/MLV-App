@@ -506,6 +506,12 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
             QByteArrayLiteral("<receipt version=\"4\">\n  <lookAssistEnabled>") + extension
                 + QByteArrayLiteral("</lookAssistEnabled>\n  <lookAssistEnabled>") + text
                 + QByteArrayLiteral("<v/></lookAssistEnabled>\n  <lookAssistEnabled>false</lookAssistEnabled>\n</receipt>\n"),
+            // r14 (adversary A1 on 92184b32): a nested flag the compact walk reads after stepping past its parent, ended
+            // by the error: base set it from the text before the child, over an earlier direct flag.
+            QByteArrayLiteral("<receipt version=\"4\"><lookAssistEnabled>") + extension
+                + QByteArrayLiteral("</lookAssistEnabled><unknownFutureTag><lookAssistEnabled>") + text
+                + QByteArrayLiteral("<v/></lookAssistEnabled></unknownFutureTag><lookAssistEnabled>1</lookAssistEnabled>"
+                                    "</receipt>"),
         };
         for (const QByteArray & receiptText : beforeError)
         {
@@ -646,6 +652,10 @@ TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
         "  <lookAssistEnabled>0</lookAssistEnabled>\n</receipt>\n",
         "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
         "  <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>\n",
+        // r14 (adversary A1 on 92184b32): a nested flag the compact walk read before the error is base's value too, here
+        // on over an earlier direct 0.
+        "<receipt version=\"4\"><lookAssistEnabled>0</lookAssistEnabled><unknownFutureTag><lookAssistEnabled>1<c/>"
+        "</lookAssistEnabled></unknownFutureTag></receipt>",
         // The element the walk stopped in keeps base's value, the text before its child, over an earlier walked 0.
         "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n"
         "  <lookAssistEnabled>1<v/></lookAssistEnabled>\n</receipt>\n",
@@ -661,6 +671,10 @@ TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
         // after it included, r14).
         "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n  <unknownFutureTag><a/></unknownFutureTag>\n"
         "  <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>\n",
+        // r14 (adversary A1 on 92184b32, its literal input): the compact walk steps past unknownFutureTag, base's handler
+        // reads the nested flag's 0 before the child and sets it off, then the error ends the load.
+        "<receipt version=\"4\"><cutIn>1</cutIn><unknownFutureTag><lookAssistEnabled>0<child/></lookAssistEnabled>"
+        "</unknownFutureTag></receipt>",
         "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n  <unknownFutureTag><a/></unknownFutureTag>\n"
         "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
         "<receipt version=\"4\">\n  <lookAssistEnabled>false</lookAssistEnabled>\n  <cutIn>1<x/></cutIn>\n"
@@ -719,6 +733,7 @@ static const QString kOptOutApply = QStringLiteral(
 static const QString kOptOutHandler = QStringLiteral(
     "            optOutWatch.sawLookAssistEnabled( Rxml );\n"
     "            const QString lookAssistText = Rxml->readElementText();\n"
+    "            optOutWatch.baseRead( lookAssistText );\n"
     "            if( optOutWatch.atDirectChild() )\n"
     "                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );");
 
@@ -754,8 +769,10 @@ TEST(ReceiptLoader, TheOptOutScanReadsTheWalksOwnBytes)
         "else if( lookAssistEnabledValue( text, &on ) ) lastValue = on ? 1 : 0;")) >= 0);
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("text.toInt() != 0")));
     // r14 (adversary A1 on 4f7e7de7, superseding r12's integer-after-error rule): after an XML error the scan answers
-    // nothing, before it touches the bytes, so the walk's value stands as base left it.
-    const int errorReturn = helper.indexOf(QStringLiteral("        if( reader->hasError() ) return false;\n"));
+    // nothing, before it touches the bytes, so the flag is what base's handler last set at any depth (A1 on 92184b32).
+    const int errorReturn = helper.indexOf(QStringLiteral(
+        "        if( reader->hasError() )\n        {\n            if( !m_baseRead ) return false;\n"
+        "            *value = m_baseValue;\n            return true;\n        }\n"));
     ASSERT_TRUE(errorReturn >= 0);
     ASSERT_TRUE(errorReturn < helper.indexOf(QStringLiteral("qobject_cast<QBuffer *>( reader->device() )")));
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("walkStopOffset = reader->characterOffset();")));
