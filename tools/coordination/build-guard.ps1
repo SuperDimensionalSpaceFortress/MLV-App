@@ -510,10 +510,44 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         Write-BuildGuardLog 'memory probe unreadable (Win32_OperatingSystem returned nothing): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
     }
+    return ConvertTo-BuildGuardMemory -FreePhysicalKiB $os.FreePhysicalMemory -FreeVirtualKiB $os.FreeVirtualMemory
+}
+
+function ConvertTo-BuildGuardMemory {
+    # PhysGB / CommitGB are rounded to 2 decimals: they are the floor check and the display, as before. RawPhysGB is the same figure
+    # unrounded, which the job count scales to: 19.999999 GiB rounds to 20 and bought one job more than 2.5 GB each allows
+    # (adversary 34f0c9c4-A1). The floor check keeps its rounded compare (a base behaviour, advisory A3, out of this card).
+    param([double]$FreePhysicalKiB, [double]$FreeVirtualKiB)
     return @{
-        PhysGB   = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
-        CommitGB = [math]::Round($os.FreeVirtualMemory / 1MB, 2)
+        PhysGB    = [math]::Round($FreePhysicalKiB / 1MB, 2)
+        CommitGB  = [math]::Round($FreeVirtualKiB / 1MB, 2)
+        RawPhysGB = [double]($FreePhysicalKiB / 1MB)
     }
+}
+
+function Get-BuildGuardJobsFreeGB($Mem) {
+    # The free physical GB the job count scales to: the unrounded sample when the probe gave one (the live path), else PhysGB (a seam file).
+    if ($Mem -is [hashtable] -and $Mem.ContainsKey('RawPhysGB') -and $null -ne $Mem['RawPhysGB']) { return [double]$Mem['RawPhysGB'] }
+    return [double]$Mem.PhysGB
+}
+
+function Resolve-BuildGuardJobInputs {
+    # A2 (adversary 34f0c9c4): -HostLogicalProcessors and -PerJobPeakGB are test seams. Beside a test seam (a memory probe file or a process
+    # table file) they are taken as given. In production (neither seam) they can only TIGHTEN: processors never above the host's own count,
+    # the per-job budget never below the measured 2.5 GB. A zero or negative value is "not given".
+    param([hashtable]$Options, [int]$ActualProcessors)
+    $seam = [bool]([string]$Options['MemoryProbeFile'] -or [string]$Options['ProcessTableFile'])
+    $procs = $ActualProcessors
+    if ($Options.ContainsKey('HostLogicalProcessors') -and $null -ne $Options['HostLogicalProcessors']) {
+        $given = [int]$Options['HostLogicalProcessors']
+        if ($given -gt 0) { $procs = if ($seam) { $given } else { [math]::Min($given, $ActualProcessors) } }
+    }
+    $perJob = [double]$script:BuildGuardPerJobGB
+    if ($Options.ContainsKey('PerJobPeakGB') -and $null -ne $Options['PerJobPeakGB']) {
+        $given = [double]$Options['PerJobPeakGB']
+        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, $script:BuildGuardPerJobGB) } }
+    }
+    return @{ Procs = [int]$procs; PerJobGB = [double]$perJob }
 }
 
 # BUILD-GUARD-JOBS-SCALE-TO-HOST-1: the make job count scales to the host instead of a fixed 4 (2 beside another compiler).
@@ -597,12 +631,9 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
         } | ForEach-Object { '{0}@{1}' -f [int]$_.ProcessId, (ConvertTo-BuildGuardUtc $_.CreationDate) })
     # The inputs: the seam (a positive -HostLogicalProcessors / -PerJobPeakGB) or the live host. [Environment]::ProcessorCount is a plain
     # property read (no cmdlet, so no error record can reach stderr while both slots are held).
-    $procs = 0
-    if ($Options.ContainsKey('HostLogicalProcessors') -and $null -ne $Options['HostLogicalProcessors']) { $procs = [int]$Options['HostLogicalProcessors'] }
-    if ($procs -le 0) { $procs = [Environment]::ProcessorCount }
-    $perJob = 0.0
-    if ($Options.ContainsKey('PerJobPeakGB') -and $null -ne $Options['PerJobPeakGB']) { $perJob = [double]$Options['PerJobPeakGB'] }
-    if (-not ($perJob -gt 0)) { $perJob = $script:BuildGuardPerJobGB }
+    $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors ([Environment]::ProcessorCount)
+    $procs = $inputs.Procs
+    $perJob = $inputs.PerJobGB
     # Free memory is the admission sample Invoke-BuildGuard just took; a caller that gave none leaves it unknown.
     $free = $null
     if ($Options.ContainsKey('JobsFreePhysGB') -and $null -ne $Options['JobsFreePhysGB']) { $free = [double]$Options['JobsFreePhysGB'] }
@@ -1714,7 +1745,7 @@ function Invoke-BuildGuard {
         }
         try {
             # The admission sample is the memory the job count scales to (BUILD-GUARD-JOBS-SCALE-TO-HOST-1).
-            $o['JobsFreePhysGB'] = [double]$mem.PhysGB
+            $o['JobsFreePhysGB'] = Get-BuildGuardJobsFreeGB $mem
             $choice = Get-BuildGuardJobs -Options $o -SelfPid $PID
             $jobs = $choice.Jobs
             if ($RequestedJobs -gt 0) { $jobs = [math]::Min($jobs, $RequestedJobs) }

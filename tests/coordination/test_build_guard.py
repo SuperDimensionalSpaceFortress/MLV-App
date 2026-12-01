@@ -397,6 +397,62 @@ def test_the_live_path_reads_the_host_and_stays_within_the_clamp(box) -> None:
     assert f"hostProcs={os.cpu_count()} " in done.stderr, done.stderr
 
 
+# adversary pass 1 (sol) on 34f0c9c4: A1 the live memory probe rounds to 2 decimals, so the job count must scale to the unrounded
+# figure; A2 the -HostLogicalProcessors / -PerJobPeakGB overrides must only tighten outside a test seam.
+
+
+@pytest.mark.parametrize(
+    "free_kib, expected",
+    [(20971519, 7), (20971520, 8), (10485759, 3), (41943039, 15), (41943040, 16), (62914559, 16)],
+)
+def test_a1_the_live_probe_figure_is_floored_not_rounded_before_it_scales_the_jobs(box, free_kib, expected) -> None:
+    # 20971519 KiB is 19.999999 GiB: rounded to 2 decimals it reads 20 and scaled to 8 jobs, one more than 2.5 GB each allows.
+    done = _library_driver(
+        box,
+        f"$m = ConvertTo-BuildGuardMemory -FreePhysicalKiB {free_kib} -FreeVirtualKiB 41943040\n"
+        "Write-Output \"shown=$($m.PhysGB)\"\n"
+        "$c = Get-BuildGuardJobChoice -LogicalProcessors 32 -FreePhysGB (Get-BuildGuardJobsFreeGB $m) -PeersLive $false -PerJobGB 2.5\n"
+        "Write-Output \"choice jobs=$($c.Jobs)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"choice jobs={expected}" in done.stdout, done.stdout + done.stderr
+
+
+def test_a1_invoke_buildguard_scales_to_the_unrounded_figure_of_the_admission_sample(box) -> None:
+    # The probe reports the rounded 20 for the floor and display, and the unrounded 19.999999 beside it; the guard scales to the latter.
+    done = _library_driver(
+        box,
+        "$opts.HostLogicalProcessors = 32\n"
+        "function Get-BuildGuardMemory([hashtable]$Options) { @{ PhysGB = 20.0; CommitGB = 40.0; RawPhysGB = 19.999999 } }\n"
+        "Invoke-BuildGuard -Label 'a1' -NoSlot -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "jobs=7" in done.stdout, done.stdout + done.stderr
+
+
+def test_a2_overrides_only_tighten_outside_a_test_seam(box) -> None:
+    done = _library_driver(
+        box,
+        "function Show($what, $o, $actual) { $r = Resolve-BuildGuardJobInputs -Options $o -ActualProcessors $actual\n"
+        "    Write-Output \"$what procs=$($r.Procs) perJobGB=$($r.PerJobGB)\" }\n"
+        "Show 'prod-loosen' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
+        "Show 'prod-tighten' @{ HostLogicalProcessors = 2; PerJobPeakGB = 5 } 4\n"
+        "Show 'prod-none' @{ HostLogicalProcessors = 0; PerJobPeakGB = 0 } 4\n"
+        "Show 'seam-mem' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json' } 4\n"
+        "Show 'seam-table' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; ProcessTableFile = 'x.json' } 4\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    out = done.stdout
+    assert "prod-loosen procs=4 perJobGB=2.5" in out, out
+    assert "prod-tighten procs=2 perJobGB=5" in out, out
+    assert "prod-none procs=4 perJobGB=2.5" in out, out
+    assert "seam-mem procs=32 perJobGB=0.1" in out, out
+    assert "seam-table procs=32 perJobGB=0.1" in out, out
+
+
 # --- quoting -----------------------------------------------------------------------------------
 
 
