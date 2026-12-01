@@ -211,8 +211,14 @@ void guiHandlerTranscription(ReceiptSettings &r, mlvObject_t *video, processingO
     }
     processingSetGamma( p, r.gamma() / 100.0 );
     {
+        /* on_horizontalSliderGamma_valueChanged: lineEditTransferFunction->setText(<engine's function>). QLineEdit emits
+         * textChanged only when its text CHANGES, and only then does on_lineEditTransferFunction_textChanged set the
+         * function again (which resets gamma to 1). The line edit holds the receipt's text when it has one (setSliders
+         * sets it just before the gamma slider), else the engine's function. r6 (adversary r6 05079e0a A1): this
+         * transcription used to make the call unconditionally. */
         QByteArray tf = QByteArray( processingGetTransferFunction( p ) );
-        processingSetTransferFunction( p, tf.data() );
+        const QString lineEdit = r.transferFunction().isEmpty() ? QString::fromUtf8( tf ) : r.transferFunction();
+        if( QString::fromUtf8( tf ) != lineEdit ) processingSetTransferFunction( p, tf.data() );
     }
     if( r.allowCreativeAdjustments() ) processingAllowCreativeAdjustments( p );
     else processingDontAllowCreativeAdjustments( p );
@@ -1315,4 +1321,58 @@ TEST(ReceiptGradeEngine, TheTransferFunctionStepGuardsItsInputs)
         ASSERT_TRUE(hasToken(lf, QStringLiteral("transfer-function-invalid:") + broken));
         ASSERT_EQ(before.toStdString(), std::string(processingGetTransferFunction(f.processing())));
     }
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r6, adversary pass r6 05079e0a A1 (ReceiptGradeApplier.cpp:388; sibling: this file's GUI
+ * transcription): the GUI's gamma handler writes the engine's transfer function into the line edit, and QLineEdit emits
+ * textChanged only when the text CHANGES; only then does the line edit's handler set the function again, which resets
+ * gamma to 1 (raw_processing.c processingSetTransferFunction). applyGrade made that call unconditionally, so a receipt
+ * with transfer "x" and gamma 200 graded with gamma 1 and no refusal. The json's input first, then a grid against an
+ * explicit oracle (not the transcription): with no transfer text or an accepted one, gamma is the slider's value/100
+ * exactly; with a refused one (the line edit then differs from the engine) the GUI's round trip resets it to 1 and the
+ * receipt is refused. The transcription must agree on every cell. */
+TEST(ReceiptGradeEngine, TheGammaSurvivesAnUnchangedTransferText)
+{
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setProfile(0);
+    f.receipt().setTonemap(-1);
+    f.receipt().setGamut(-1);
+    f.receipt().setTransferFunction(QStringLiteral("x"));
+    f.receipt().setGamma(200);
+    ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+    ASSERT_TRUE(r.unsupported.isEmpty());
+    ASSERT_TRUE(processingGetGamma(f.processing()) == 2.0);
+    ASSERT_TRUE(ReceiptGradeApplier::gradeFingerprint(f.processing()).contains(QStringLiteral(" gamma=2.0000 ")));
+
+    MlvPipelineFixture gui;
+    ASSERT_TRUE(openGraded(&gui));
+    std::string wrong;
+    int cells = 0;
+    /* the refused text is one te_compile refuses (not a ternary-sentinel text, which the GUI transcription would hand
+     * to the native parser as the GUI does) */
+    const QString refused = QStringLiteral("nosuchfn(x)");
+    for( const QString &text : { QString(), QStringLiteral("x"), QStringLiteral("pow(x, 1/2.2)"), refused } )
+        for( int g : { 60, 200, 315 } )
+        {
+            for( MlvPipelineFixture *fx : { &f, &gui } )
+            {
+                fx->receipt().setProfile(0);
+                fx->receipt().setTonemap(-1);
+                fx->receipt().setGamut(-1);
+                fx->receipt().setTransferFunction(text);
+                fx->receipt().setGamma(g);
+            }
+            r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+            guiHandlerTranscription(gui.receipt(), gui.video(), gui.processing());
+            const bool refusedText = text == refused;
+            const double expected = refusedText ? 1.0 : g / 100.0;
+            const std::string at = "[" + text.toStdString() + "|" + std::to_string(g) + "] ";
+            if( processingGetGamma(f.processing()) != expected ) wrong += at + "engine=" + std::to_string(processingGetGamma(f.processing())) + " ";
+            if( processingGetGamma(gui.processing()) != expected ) wrong += at + "gui=" + std::to_string(processingGetGamma(gui.processing())) + " ";
+            if( refusedText != hasToken(r, QStringLiteral("transfer-function-invalid:") + text) ) wrong += at + "refusal ";
+            ++cells;
+        }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(12, cells);
 }
