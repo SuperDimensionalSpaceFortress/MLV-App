@@ -34,11 +34,19 @@ struct QueuedJob
     qint64 etaMs = -1;
     int exitCode = -1;
     QString message;
+    /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A3): the job has written, or may have written, into its output (it was
+     * started, or it was read back with frames done). Persisted, and kept through resume, retry and reorder, so
+     * the job stays the owner of that output name until it is removed. */
+    bool outputClaimed = false;
 
     /* Run-local (not persisted): per-clip counts and the rate window of the current child. */
     QMap<QString, qint64> clipDone;
     QMap<QString, qint64> clipTotal;
     int clipOccurrence = 0; /* sol r4b A7: FILE events seen in this run; keys clipDone/clipTotal */
+    /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A1): the current occurrence has had its FILE and no DONE or FAIL yet. A
+     * DONE or FAIL that arrives with no clip open (the clip failed in its setup, before FILE) is a clip of its
+     * own, so it never settles the clip before it. */
+    bool clipOpen = false;
     QMap<QString, qint64> clipCredit; /* sol r5 A3: frames a resumed clip already had on disk */
     qint64 estimateTotal = 0;
     qint64 rateStartMs = -1;

@@ -141,6 +141,8 @@ bool BatchJobStore::load( QString *error )
         q.estimateTotal = static_cast<qint64>( o.value( QStringLiteral("estimateTotal") ).toDouble( q.framesTotal ) );
         q.exitCode = o.value( QStringLiteral("exitCode") ).toInt( -1 );
         q.message = o.value( QStringLiteral("message") ).toString();
+        /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
+        q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0;
         m_jobs.append( q );
     }
     return true;
@@ -159,6 +161,7 @@ bool BatchJobStore::save( QString *error ) const
         o.insert( QStringLiteral("estimateTotal"), static_cast<double>( q.estimateTotal ) );
         o.insert( QStringLiteral("exitCode"), q.exitCode );
         o.insert( QStringLiteral("message"), q.message );
+        o.insert( QStringLiteral("outputClaimed"), q.outputClaimed ); /* sol r8b A3 */
         jobs.append( o );
     }
     for( const QJsonValue &kept : m_unreadable ) jobs.append( kept ); /* sol r6 A4 */
@@ -264,6 +267,7 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->clipDone.clear();
     job->clipTotal.clear();
     job->clipOccurrence = 0;
+    job->clipOpen = false;
     job->clipCredit.clear();
     job->framesDone = 0;
     job->framesTotal = job->estimateTotal;
@@ -285,8 +289,15 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     if( kind == QLatin1String("file") )
     {
         job->clipOccurrence++;
+        job->clipOpen = true;
         return true;
     }
+    /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A1): a clip that fails in its setup (a missing receipt, an unreadable clip,
+     * a naming refusal) ends with FAIL and never had a FILE. Once FILE events key the counts, that FAIL (or DONE)
+     * opens its own occurrence, so it settles that clip at its own count and the clip before it keeps its credit. */
+    const bool settles = kind == QLatin1String("done") || kind == QLatin1String("fail");
+    if( settles && job->clipOccurrence > 0 && !job->clipOpen ) job->clipOccurrence++;
+    if( settles ) job->clipOpen = false;
     const QString clip = job->clipOccurrence > 0 ? QString::number( job->clipOccurrence )
                                                  : event.value( QStringLiteral("clip") ).toString();
     /* sol r5 A3: a resumed clip starts past the frames already on disk; its RESUME event says how many, and

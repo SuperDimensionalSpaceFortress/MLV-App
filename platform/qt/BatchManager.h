@@ -92,7 +92,8 @@ private:
      * job that has already claimed its output (sol r6 A2: queue order is not proof of who wrote first). */
     QString outputCollision( const BatchJob &job, QString *otherJobName, bool atLaunch = false ) const;
     /* sol r6 A2: true when q has started writing its output or will resume into it: Running, Paused or Done, or
-     * Failed/Cancelled with exported frames. */
+     * Failed/Cancelled with exported frames. sol r8b A3: or q.outputClaimed, which keeps that claim through
+     * resume, retry and reorder. */
     static bool hasClaimedOutput( const QueuedJob &q );
     /* The absolute destination the child writes into (relative paths resolve against its working directory). */
     QString resolvedDestination( const QString &outputPath ) const;

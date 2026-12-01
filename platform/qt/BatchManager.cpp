@@ -101,6 +101,9 @@ QString BatchManager::resolvedDestination( const QString &outputPath ) const
 
 bool BatchManager::hasClaimedOutput( const QueuedJob &q )
 {
+    /* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A3): a job that has started keeps its claim when it is resumed (Queued
+     * again) or retried (its run progress cleared): its frames are still on disk. */
+    if( q.outputClaimed ) return true;
     switch( q.state )
     {
     case QueuedJobState::Running:
@@ -279,6 +282,7 @@ void BatchManager::resumeJob( const QString &id )
         QString error;
         m_store.writeJobFile( *q, &error );
     }
+    if( hasClaimedOutput( *q ) ) q->outputClaimed = true; /* sol r8b A3: Queued again, still the owner */
     q->state = QueuedJobState::Queued;
     persist();
     emit jobChanged( id );
@@ -306,6 +310,7 @@ void BatchManager::retryJob( const QString &id )
     if( m_readOnly ) return;
     QueuedJob *q = m_store.find( id );
     if( !q || !( q->state == QueuedJobState::Failed || q->state == QueuedJobState::Cancelled ) ) return;
+    if( hasClaimedOutput( *q ) ) q->outputClaimed = true; /* sol r8b A3: resetRun clears framesDone, not the claim */
     BatchJobStore::resetRun( q );
     q->state = QueuedJobState::Queued;
     persist();
@@ -368,6 +373,7 @@ void BatchManager::schedule()
 
 bool BatchManager::launch( QueuedJob *job )
 {
+    if( hasClaimedOutput( *job ) ) job->outputClaimed = true; /* sol r8b A3 */
     BatchJobStore::resetRun( job );
     QString error;
     /* sol A10: addJob is not the only way in; a queue.json written by hand or by an older build can hold a
@@ -402,8 +408,14 @@ bool BatchManager::launch( QueuedJob *job )
         emit jobChanged( job->job.id );
         return false;
     }
+    /* sol r8b A3: the child started, so it may have written into its output; from here on it owns that name. */
+    job->outputClaimed = true;
     /* fable key3 B3: never record Running for a child the pool no longer holds (it already finished). */
-    if( !m_pool.isRunning( job->job.id ) ) return false;
+    if( !m_pool.isRunning( job->job.id ) )
+    {
+        persist();
+        return false;
+    }
     job->state = QueuedJobState::Running;
     persist();
     emit jobChanged( job->job.id );
