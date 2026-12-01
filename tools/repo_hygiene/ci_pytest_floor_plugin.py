@@ -11,24 +11,42 @@ pytest's own item objects rather than from junit attributes (a conftest can rewr
   floor binds the test to its step's modules; it is read from the item's path, its node id, its
   collecting ``pytest.Module`` node and the imported module's ``__file__``, and a ``!`` marker no
   step owns when they disagree (pass 6 A1: a conftest rewrote ``item.path``);
+- ``code``: the dotted module of the file the test's own code object was compiled from
+  (``co_filename`` of the collected function, through its decorators' ``__wrapped__``), so another
+  file's functions re-parented under this step's module (``Function.from_parent(callobj=...)``) or
+  exported through its globals (``runpy.run_path`` + ``globals().update``) name the file they came
+  from, which the floor binds to the step's modules too (r4: adversary pass 8 A3, pass 9 A2);
 - ``key``: the test's identity (file, class, the function object, parametrize id), so one test
   collected many times, under its own name or another, is one test (pass 4 A2, pass 5 A2);
-- ``called``: pytest called ``pytest_runtest_call`` for it, which it does only when the call phase
-  runs: never under ``--setup-only`` / ``--setup-plan`` / ``--collect-only``, never for a test
-  skipped at setup, never for a subtest (pass 4 A1, pass 5 A1);
+- ``reached``: pytest ran the item's runtest protocol, so a test deselected after the record was
+  read (a ``pytest_collection_finish`` hookwrapper) is not reported (r4: pass 8 A2);
+- ``called``: the test's collected code object started executing inside its own call phase,
+  observed by ``sys.monitoring`` (``PY_START`` on that one code object), so a callable swapped in
+  by a ``pytest_runtest_call`` / ``pytest_pyfunc_call`` hook, or a hook that returns without
+  calling, never reads as called (r4: pass 8 A1, pass 9 A1, opus key3 r3); never under
+  ``--setup-only`` / ``--setup-plan`` / ``--collect-only``, never for a test skipped at setup;
 - ``skipped`` / ``failed``: from the test's own setup, call and teardown reports (a subtest's skip
   does not skip its test; a subtest's failure fails it).
 
-Unloading the plugin writes no record, so the floor fails.
+Unloading the plugin writes no record, so the floor fails. What this in-process record does NOT
+stop: committed code in the same process that rewrites the record or the junit report after they
+are written (a conftest ``pytest_unconfigure``), or that runs the original code object and then
+forges the outcome. Attesting the run from outside the pytest process is a separate card.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import sys
 from pathlib import Path
 
-RECORD_SCHEMA = "ci-pytest-floor-record.v1"
+import pytest
+
+RECORD_SCHEMA = "ci-pytest-floor-record.v2"
+# sys.monitoring tool ids this recorder may claim (0-2 are the debugger, coverage and profiler ids).
+_TOOL_IDS = (3, 4)
 
 
 def record_path(report: Path) -> Path:
@@ -77,6 +95,20 @@ def _module(item, base: Path, root: Path) -> str:  # noqa: ANN001 (pytest.Item)
     return "!" + ",".join(f"{name}={value}" for name, value in sources.items())
 
 
+def _code(item):  # noqa: ANN001, ANN202 (pytest.Item -> CodeType | None)
+    """The code object the test's body runs: the collected function (a bound method's function),
+    through every ``__wrapped__`` its decorators left (``mock.patch``, ``functools.wraps``), or None
+    when the item has no Python function (a doctest, a custom item)."""
+    func = getattr(item, "obj", None)
+    func = getattr(func, "__func__", func)
+    try:
+        func = inspect.unwrap(func) if func is not None else None
+    except ValueError:  # a __wrapped__ cycle
+        return None
+    code = getattr(func, "__code__", None)
+    return code if code is not None and hasattr(code, "co_filename") else None
+
+
 def _key(item, module: str) -> str:  # noqa: ANN001
     obj = getattr(item, "obj", None)
     obj = getattr(obj, "__func__", obj)
@@ -91,24 +123,80 @@ class _Recorder:
         self.config = config
         self.rows: dict[str, dict] = {}
         self.items: dict[str, object] = {}  # node id -> the very item object the row was read from
+        self.codes: dict[str, object] = {}  # node id -> the code object its body runs
         self.base = Path(str(config.invocation_params.dir)).resolve()
         self.root = Path(str(config.rootpath)).resolve()
+        self.tool = self._claim_tool()
+        self._expect: object = None  # the code object whose start marks the running test called
+        self._started = False
+
+    @staticmethod
+    def _claim_tool() -> int | None:
+        """A free sys.monitoring tool id, or None (then no test reads as called: fail closed)."""
+        monitoring = getattr(sys, "monitoring", None)
+        for tool in _TOOL_IDS if monitoring is not None else ():
+            try:
+                monitoring.use_tool_id(tool, "ci-pytest-floor-recorder")
+            except ValueError:  # in use (an in-process nested pytest's recorder, a profiler)
+                continue
+            return tool
+        return None
+
+    def _on_start(self, code, offset):  # noqa: ANN001, ANN202 (sys.monitoring PY_START callback)
+        if code is self._expect:
+            self._started = True
 
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
         for item in session.items:
             module = _module(item, self.base, self.root)
+            code = _code(item)
             self.items[item.nodeid] = item
-            self.rows[item.nodeid] = {"module": module, "key": _key(item, module),
-                                      "called": False, "skipped": False, "failed": False}
+            self.codes[item.nodeid] = code
+            self.rows[item.nodeid] = {"module": module,
+                                      "code": _dotted(code.co_filename, self.base) if code is not None else "",
+                                      "key": _key(item, module),
+                                      "reached": False, "called": False, "skipped": False, "failed": False}
 
-    def pytest_runtest_call(self, item) -> None:  # noqa: ANN001
-        # A row is called only by the item object it was read from, still reading as the same test:
-        # an item swapped in after the record keeps its node id but is another object (adversary r3
-        # pass 7 A1), and an item whose function or file was swapped since reads as another key.
-        row = self.rows.get(item.nodeid)
-        if row is not None and self.items.get(item.nodeid) is item \
-                and _key(item, _module(item, self.base, self.root)) == row["key"]:
-            row["called"] = True
+    def _row(self, item):  # noqa: ANN001, ANN202
+        """The row of this very item object, or None: an item swapped in after the record keeps its
+        node id but is another object (adversary r3 pass 7 A1)."""
+        return self.rows.get(item.nodeid) if self.items.get(item.nodeid) is item else None
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item, nextitem):  # noqa: ANN001, ANN201
+        # Only an item that reaches the run loop is reported: one deselected after the record was
+        # read never gets here (r4: adversary pass 8 A2, sol r3 A2, opus key3 r3 blocker 1).
+        row = self._row(item)
+        if row is not None:
+            row["reached"] = True
+        yield
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_call(self, item):  # noqa: ANN001, ANN201
+        # The outermost wrapper of the call phase: the row is called only when the test's own
+        # collected code object starts executing between here and the end of the phase, whatever the
+        # hooks inside do (r4: a swapped item.obj, a pytest_pyfunc_call that returns True).
+        row, code = self._row(item), self.codes.get(item.nodeid)
+        watch = row is not None and code is not None and self.tool is not None
+        if watch:
+            monitoring = sys.monitoring
+            self._expect, self._started = code, False
+            monitoring.register_callback(self.tool, monitoring.events.PY_START, self._on_start)
+            monitoring.set_local_events(self.tool, code, monitoring.events.PY_START)
+        try:
+            yield
+        finally:
+            if watch:
+                sys.monitoring.set_local_events(self.tool, code, 0)
+                sys.monitoring.register_callback(self.tool, sys.monitoring.events.PY_START, None)
+                if self._started:
+                    row["called"] = True
+                self._expect, self._started = None, False
+
+    def pytest_unconfigure(self, config) -> None:  # noqa: ANN001
+        if self.tool is not None:
+            sys.monitoring.free_tool_id(self.tool)
+            self.tool = None
 
     def pytest_runtest_logreport(self, report) -> None:  # noqa: ANN001
         row = self.rows.get(report.nodeid)

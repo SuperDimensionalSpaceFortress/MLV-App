@@ -70,12 +70,14 @@ def record_from_junit(report: str) -> str | None:
         module = case.get("classname") or ""
         rows.append({
             "module": module,
+            "code": module,
             "key": f"{module}|{case.get('name')}",
+            "reached": True,
             "called": case.find("properties/property[@name='synthetic-called']") is not None,
             "skipped": case.find("skipped") is not None,
             "failed": case.find("failure") is not None or case.find("error") is not None,
         })
-    return json.dumps({"schema": "ci-pytest-floor-record.v1", "tests": rows})
+    return json.dumps({"schema": "ci-pytest-floor-record.v2", "tests": rows})
 
 
 def check(step: str, report: str | None, base: dict) -> list[str]:
@@ -809,9 +811,10 @@ class CommittedBaselineTests(unittest.TestCase):
         # 43 passing demote testcases plus a collection skip of the lane-containment module.
         data = self.load()
         demote = "tools.coordination.test_demote_factory_bridge"
-        rows = [{"module": demote, "key": f"{demote}||fn{i}|", "called": True, "skipped": False, "failed": False}
+        rows = [{"module": demote, "code": demote, "key": f"{demote}||fn{i}|", "reached": True, "called": True,
+                 "skipped": False, "failed": False}
                 for i in range(43)]
-        record = json.dumps({"schema": "ci-pytest-floor-record.v1", "tests": rows})
+        record = json.dumps({"schema": "ci-pytest-floor-record.v2", "tests": rows})
         cases = "".join(f'<testcase classname="{demote}" name="test_{i}" time="0.01" />' for i in range(43))
         skip = '<testcase classname="" name="tests.coordination.test_lane_containment"><skipped /></testcase>'
         report = (

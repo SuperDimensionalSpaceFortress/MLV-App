@@ -13,16 +13,20 @@ inherits the env from another directory) and the step after it runs
 ``pytest``; the script imports only the standard library)
 
 which fails the job when the report is missing or unreadable, or when pytest REPORTED (collected and
-not deselected) or RAN (reported, called and not skipped or xfailed) fewer distinct tests than the
-step's committed floor in ci_pytest_count_floor.json (both counted from the plugin's record
-``<report>.floor.json``, which reads pytest's item objects; a test counts as ran only when pytest
-called it), when the report records a failed or errored test (the
+reached the run loop, so not deselected at any point) or RAN (reported, its own code ran, not skipped
+or xfailed) fewer distinct tests than the step's committed floor in ci_pytest_count_floor.json (both
+counted from the plugin's record ``<report>.floor.json``, which reads pytest's item objects; a test
+counts as ran only when its collected code object started in its call phase), when the report
+records a failed or errored test (the
 pytest step's exit code was swallowed), or when it holds a test outside the step's committed
 ``modules`` (another step's report copied over this one). A step owns a junit classname when one of
 its modules or packages is the most specific match for it across all steps. A text pin on the workflow can be dodged by a spelling it does
 not read (``function python { }``, ``PYTEST_ADDOPTS: --collect-only``, an attached ``-ktest_x``, a
 conftest that deselects or skips); every one of those changes the counts pytest itself reports, so
-this check catches the whole class at run time, whatever the YAML says.
+this check catches them at run time, whatever the YAML says. Its limit: the record is written inside
+the pytest process, so committed code in that process that rewrites the record or the report after
+they are written is not caught here (see ci_pytest_floor_plugin.py; out-of-process attestation is
+a separate card).
 
 The floor of a step is its measured count minus a margin, ``max(2, ceil(2 % of the count))``, so
 normal test additions (which only raise the counts) never fail and a few environment-dependent skips
@@ -47,7 +51,7 @@ DEFAULT_BASELINE = Path(__file__).resolve().with_name("ci_pytest_count_floor.jso
 _HEAD = re.compile(r"[0-9a-f]{40}")
 # The record ci_pytest_floor_plugin.py writes beside the junit report (that module is loaded into
 # pytest; this script runs by path and stays standard-library only, so both names are repeated).
-RECORD_SCHEMA = "ci-pytest-floor-record.v1"
+RECORD_SCHEMA = "ci-pytest-floor-record.v2"
 
 
 def record_path(report: Path) -> Path:
@@ -134,8 +138,9 @@ def record_rows(record_text: str) -> list[dict]:
     if not isinstance(rows, list) or not all(
         isinstance(row, dict)
         and isinstance(row.get("module"), str)
+        and isinstance(row.get("code"), str)
         and isinstance(row.get("key"), str)
-        and all(isinstance(row.get(flag), bool) for flag in ("called", "skipped", "failed"))
+        and all(isinstance(row.get(flag), bool) for flag in ("reached", "called", "skipped", "failed"))
         for row in rows
     ):
         raise ValueError(f"the floor record is not a {RECORD_SCHEMA} document")
@@ -143,17 +148,22 @@ def record_rows(record_text: str) -> list[dict]:
 
 
 def report_counts(report_text: str, record_text: str) -> tuple[int, int]:
-    """(reported, ran): distinct tests the plugin's record holds, and those of them pytest called and
-    did not skip or xfail; raises ValueError when either document is not what it should be.
+    """(reported, ran): distinct tests of the plugin's record that reached pytest's run loop, and
+    those of them whose own code ran and that were not skipped or xfailed; raises ValueError when
+    either document is not what it should be.
 
     The record is read from pytest's item objects, not from junit attributes a conftest can rewrite
     (adversary r2 pass 5 A1-A3), and a test's ``key`` is its identity, so one test collected many
-    times is one test (pass 4 A2, pass 5 A2). ``called`` is set only by ``pytest_runtest_call``, so
-    ``--setup-only`` / ``--setup-plan`` call nothing (r1 A1) whatever fixture subtests add (pass 4
-    A1). ``ran`` is further capped by the junit suites' ``tests`` minus ``skipped`` totals."""
+    times is one test (pass 4 A2, pass 5 A2). ``reached`` is set only when pytest runs the item's
+    protocol, so a test deselected after the record was read is not reported (r4: pass 8 A2), and
+    ``reported`` is further capped by the junit test elements written. ``called`` is set only when
+    the test's collected code object starts inside its call phase, so ``--setup-only`` /
+    ``--setup-plan`` call nothing (r1 A1) whatever fixture subtests add (pass 4 A1), and a swapped
+    or bypassed callable calls nothing either (r4: pass 8 A1, pass 9 A1). ``ran`` is further capped
+    by the junit suites' ``tests`` minus ``skipped`` totals."""
     rows = record_rows(record_text)
-    reported = {row["key"] for row in rows}
-    called = {row["key"] for row in rows if row["called"] and not row["skipped"]}
+    reported = {row["key"] for row in rows if row["reached"]}
+    called = {row["key"] for row in rows if row["reached"] and row["called"] and not row["skipped"]}
     suites = _suites(report_text)
     by_totals = 0
     for suite in suites:
@@ -161,7 +171,9 @@ def report_counts(report_text: str, record_text: str) -> tuple[int, int]:
             by_totals += int(suite.attrib["tests"]) - int(suite.attrib["skipped"])
         except (KeyError, ValueError):
             raise ValueError("a <testsuite> has no integer 'tests' and 'skipped' totals") from None
-    return len(reported), max(0, min(len(called), by_totals))
+    # A collection report (classname "") is no test; every other element is one test pytest wrote.
+    written = sum(1 for suite in suites for case in suite.iter("testcase") if case.get("classname"))
+    return min(len(reported), written), max(0, min(len(called), by_totals))
 
 
 def _failed(report_text: str) -> int:
@@ -214,9 +226,12 @@ def floor_problems(step: str, report_text: str | None, baseline: object, record_
     # file as pytest collected and imported it (adversary r1 pass 2 A1: a shadowed `python` copied
     # shard 8's guardrails report over the demote step's; r2 pass 5 A3: a conftest relabelled another
     # step's tests with this step's junit classname; pass 6 A1: a conftest rewrote item.path), and
-    # every junit element by its classname, or its name for a collection report (pass 6 A2).
+    # every junit element by its classname, or its name for a collection report (pass 6 A2); and
+    # every record row by the file its test's own code was compiled from (r4: pass 8 A3, pass 9 A2:
+    # another file's functions re-parented under, or exported through, this step's module).
     steps = baseline["steps"]  # type: ignore[index]
     foreign = [row["module"] for row in rows if owning_step(row["module"], steps) != step]
+    foreign += [f"code:{row['code']}" for row in rows if owning_step(row["code"], steps) != step]
     foreign += [address for address in addresses if owning_step(address, steps) != step]
     if foreign:
         problems.append(
