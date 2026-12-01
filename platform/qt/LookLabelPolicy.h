@@ -13,6 +13,7 @@
 #define LOOKLABELPOLICY_H
 
 #include "AutomationSettings.h"
+#include "FullscreenControlBarPolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 
 #include <QRect>
@@ -20,6 +21,9 @@
 #include <QString>
 #include <QVariant>
 #include <QtGlobal>
+#include <QtMath>
+
+#include <cmath>
 
 namespace look_label
 {
@@ -373,17 +377,65 @@ inline int marginPixels( int fontPx )
     return qMax( 8, fontPx );
 }
 
+/*! PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the device rows the shown fullscreen control bar covers at the bottom of a
+ *  surface this many device pixels high (fullscreen_bar::layoutFor's bar height); 0 while the bar is hidden. For any int it is
+ *  within [0, max(0, surfaceHeightPx)] and at most 120, with no addition or subtraction to overflow (r2 class sweep). */
+inline int barInsetPixels( bool barShown, int surfaceHeightPx )
+{
+    if( !barShown || surfaceHeightPx <= 0 ) return 0;
+    return qMin( fullscreen_bar::barHeightPixels( surfaceHeightPx ), surfaceHeightPx );
+}
+
+/*! r2 (adversary r2 A1 on 1d21359a): the device rows at the bottom of the CPU viewport that the shown bar WIDGET covers.
+ *  FullscreenControlBarWidget::followView sizes that widget in whole logical pixels at the bottom of the VIEW (its parent):
+ *  qMin( view height, qCeil( device bar height / dpr ) ), the device bar being layoutFor's for the view's device size. At a
+ *  dpr above 1 it covers up to one dpr more device rows than the device bar (QT_SCALE_FACTOR=100 on an 11-row view: 100
+ *  rows for a 61-row bar), so the lift reserves the rows it really covers: from the floor of its device top in viewport
+ *  coordinates to the viewport's bottom. viewportInView is the viewport's geometry in the view (the frame), logical pixels.
+ *  Never less than barInsetPixels for the viewport (the GPU window's lift), never more than the viewport; 0 while hidden or
+ *  for an empty view, viewport or dpr. */
+inline int barWidgetInsetPixels( bool barShown, int viewHeightLogical, const QRect &viewportInView, qreal dpr,
+                                 int viewportDeviceHeight )
+{
+    if( !barShown || viewportDeviceHeight <= 0 ) return 0;
+    const int floorRows = barInsetPixels( true, viewportDeviceHeight );
+    if( viewHeightLogical <= 0 || viewportInView.isEmpty() || !( dpr > 0.0 ) ) return floorRows;
+    const int viewDeviceHeight = qRound( viewHeightLogical * dpr );
+    const int barDevice = barInsetPixels( true, viewDeviceHeight );
+    const int widgetLogical = qMin( viewHeightLogical, qCeil( barDevice / dpr ) );
+    const qint64 widgetTopInViewport = qint64( viewHeightLogical ) - widgetLogical - viewportInView.y();
+    const qint64 widgetTopDevice = qint64( std::floor( widgetTopInViewport * dpr ) );
+    const qint64 rows = qint64( viewportDeviceHeight ) - widgetTopDevice;
+    return static_cast<int>( qMin<qint64>( qMax<qint64>( rows, floorRows ), viewportDeviceHeight ) );
+}
+
+/*! The label lifted by bottomInsetPx: bottom-right, margin in from the right edge and margin above the inset. Empty when the
+ *  surface or the label is empty. Inset 0 is overlayRect exactly.
+ *  Guaranteed for EVERY QSize and every int margin and inset (r2, sol r1 B1): a negative margin or inset counts as 0, an inset
+ *  past the surface's height as that height, a label larger than the surface as the surface; the rect then lies wholly on the
+ *  surface (0 <= x, x + w <= width, 0 <= y, y + h <= height). No step overflows: x and y are computed in 64 bits, where each
+ *  operand is within [0, 2^31) and so every intermediate within (-2^33, 2^31); the clamped result lies in [0, side - label side],
+ *  which fits an int, and is only then narrowed. */
+inline QRect overlayRectAbove( const QSize &surface, const QSize &label, int margin, int bottomInsetPx )
+{
+    if( surface.isEmpty() || label.isEmpty() ) return QRect();
+    const qint64 sw = surface.width();
+    const qint64 sh = surface.height();
+    const qint64 inset = qMin( qMax<qint64>( 0, bottomInsetPx ), sh );
+    const qint64 gap = qMax<qint64>( 0, margin );
+    const int w = qMin( label.width(), surface.width() );
+    const int h = qMin( label.height(), surface.height() );
+    const int x = static_cast<int>( qMax<qint64>( 0, sw - gap - w ) );
+    const int y = static_cast<int>( qMax<qint64>( 0, sh - inset - gap - h ) );
+    return QRect( x, y, w, h );
+}
+
 /*! \brief Where a label of size `label` sits on a surface of size `surface` (both device pixels,
  *  top-left origin): the bottom-right corner, `margin` in from both edges. Clamped so it never
  *  leaves the surface; empty when the surface or the label is empty. */
 inline QRect overlayRect( const QSize &surface, const QSize &label, int margin )
 {
-    if( surface.isEmpty() || label.isEmpty() ) return QRect();
-    const int w = qMin( label.width(), surface.width() );
-    const int h = qMin( label.height(), surface.height() );
-    const int x = qMax( 0, surface.width() - margin - w );
-    const int y = qMax( 0, surface.height() - margin - h );
-    return QRect( x, y, w, h );
+    return overlayRectAbove( surface, label, margin, 0 );
 }
 
 inline bool showInFullscreenFromSettings()

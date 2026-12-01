@@ -2503,8 +2503,10 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
         m_lookLabelTextureDirty = false;
     }
 
-    const QRect rect = look_label::overlayRect(QSize(fbw, fbh), m_lookLabelImage.size(),
-                                               look_label::marginPixels(fontPx));
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: lifted above the shown bar, keyed on the same bool the bar's draw tests.
+    const QRect rect = look_label::overlayRectAbove(QSize(fbw, fbh), m_lookLabelImage.size(),
+                                                    look_label::marginPixels(fontPx),
+                                                    look_label::barInsetPixels(m_controlBar.shown(), fbh));
     if ( rect.isEmpty() ) return;
     const float left = 2.0f * rect.x() / fbw - 1.0f;
     const float right = 2.0f * (rect.x() + rect.width()) / fbw - 1.0f;
