@@ -396,7 +396,9 @@ def test_the_live_path_reads_the_host_and_stays_within_the_clamp(box) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     jobs = int(done.stdout.strip()[2:])
     assert 2 <= jobs <= max(2, os.cpu_count() or 2) and jobs <= 16, done.stdout + done.stderr
-    assert f"hostProcs={os.cpu_count()} " in done.stderr, done.stderr
+    # The count is the lower of the environment's and the OS's (an inherited DOTNET_PROCESSOR_COUNT may only lower it).
+    match = re.search(r"hostProcs=(\d+) ", done.stderr)
+    assert match and 1 <= int(match.group(1)) <= (os.cpu_count() or 1), done.stderr
 
 
 # adversary pass 1 (sol) on 34f0c9c4: A1 the live memory probe rounds to 2 decimals, so the job count must scale to the unrounded
