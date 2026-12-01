@@ -618,6 +618,20 @@ TEST(CdngSequenceExport, ResumeKeepsALiveWritersPartial)
     ASSERT_EQ(1, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
 }
 
+/* adversary b8c1326a A1, the liveness rule itself: this process is alive, a pid that is no process is not, and a
+ * partial without a .<pid>-<n> token (an older writer's) has no owner to keep it. */
+TEST(CdngSequenceExport, APartialsWriterIsAliveOnlyWhileItsProcessRuns)
+{
+    const unsigned long self = (unsigned long)QCoreApplication::applicationPid();
+    ASSERT_EQ(1, dngPartialWriterIsAlive(self));
+    ASSERT_EQ(0, dngPartialWriterIsAlive(999999999ul));
+    ASSERT_EQ(0, dngPartialWriterIsAlive(0ul));
+    ASSERT_TRUE(BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.%1-3.partial").arg(self)));
+    ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.999999999-3.partial")));
+    ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.partial")));
+    ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.99999999999-3.partial")));
+}
+
 /* adversary b8c1326a A3: a clip name may hold a line feed (a legal POSIX file-name byte). The partial of its long frame
  * name, shortened to 255 by dngPartialFilenameFor, is still found by the resume sweep. */
 TEST(CdngSequenceExport, ResumeFindsAShortenedPartialOfAClipNameWithALineFeed)

@@ -206,7 +206,7 @@ TEST(BatchRunnerCli, APlainCdngRunKeepsItsExitCodesAndLeavesNoPartial)
     ASSERT_TRUE(dir.isValid());
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     {
-        BatchCliScope scope(QString());
+        BatchCliScope scope{QString()};
         BatchContext::setMaxFrames(2);
         BatchContext::setReceiptPath(tinyReceipt());
         ASSERT_EQ(0, BatchRunner::run(tinyClip(), out));
@@ -240,7 +240,7 @@ TEST(BatchRunnerCli, TwoRunsWriteIdenticalDngBytes)
     const QString a = QDir(dir.path()).filePath(QStringLiteral("a"));
     const QString b = QDir(dir.path()).filePath(QStringLiteral("b"));
     {
-        BatchCliScope scope(QString());
+        BatchCliScope scope{QString()};
         BatchContext::setMaxFrames(3);
         BatchContext::setReceiptPath(tinyReceipt());
         ASSERT_EQ(0, BatchRunner::run(tinyClip(), a));
@@ -308,7 +308,7 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
                                  QStringLiteral("No file selected") + forgery));
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     {
-        BatchCliScope scope(QString());
+        BatchCliScope scope{QString()};
         BatchLogger::setProgressSink(&captureEvents);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(receiptPath);
@@ -332,7 +332,7 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
     ASSERT_TRUE(QFile::copy(tinyReceipt(), clipReceipt));
     const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
     {
-        BatchCliScope scope(QString());
+        BatchCliScope scope{QString()};
         BatchLogger::setProgressSink(&captureEvents);
         BatchContext::setMaxFrames(1);
         BatchJob job;

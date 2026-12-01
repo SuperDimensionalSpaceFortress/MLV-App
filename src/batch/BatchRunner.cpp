@@ -1,5 +1,6 @@
 #include "BatchRunner.h"
 #include "CdngSequenceExport.h"
+#include "../dng/dng.h"
 #include "BatchContext.h"
 #include "BatchLogger.h"
 #include "BatchJob.h"
@@ -403,8 +404,10 @@ bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseNam
         return true;
     /* sol r6 A3: the same name shortened to 255 before its .<pid>-<n>.partial token: what is left of the frame
      * name is a non-empty prefix of "<clip>_" */
+    /* adversary b8c1326a A3: a clip name may hold a line feed (it is a legal POSIX name byte), so '.' matches it */
     static const QRegularExpression token( QStringLiteral("^(.+)\\.[0-9]+-[0-9]+\\.partial$"),
-                                           QRegularExpression::CaseInsensitiveOption );
+                                           QRegularExpression::CaseInsensitiveOption
+                                         | QRegularExpression::DotMatchesEverythingOption );
     const QRegularExpressionMatch m = token.match( leaf );
     if( !m.hasMatch() ) return false;
     const QString kept = m.captured( 1 );
@@ -429,6 +432,22 @@ bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseNam
     int keep = limit;
     while( keep > 0 && ( static_cast<unsigned char>( headBytes.at( keep ) ) & 0xC0 ) == 0x80 ) keep--;
     return keptBytes.size() == keep;
+}
+
+bool BatchRunner::resumePartialWriterIsAlive( const QString &leaf )
+{
+    /* adversary b8c1326a A1: dngOpenPartial names a partial <name>.<pid>-<n>.partial. A resume run of the same clip
+     * (a second process, or a run started while another still writes) must not delete a partial whose writer is
+     * still running: that writer's rename would fail and its frame would be lost. A partial without the token
+     * (an older writer's) has no owner to ask and is swept as before. */
+    static const QRegularExpression token( QStringLiteral("\\.([0-9]{1,10})-[0-9]+\\.partial$"),
+                                           QRegularExpression::CaseInsensitiveOption );
+    const QRegularExpressionMatch m = token.match( leaf );
+    if( !m.hasMatch() ) return false;
+    bool ok = false;
+    const qulonglong pid = m.captured( 1 ).toULongLong( &ok );
+    if( !ok || pid > 0xFFFFFFFFull ) return false;
+    return dngPartialWriterIsAlive( static_cast<unsigned long>( pid ) ) != 0;
 }
 
 QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter )
@@ -652,6 +671,7 @@ int BatchRunner::exportRenderedVideoFile(
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
             .arg(baseName, plan.ffmpegCommandPlan.executable,
                  pipeline.diagnostics().trimmed()));
+        QFile::remove( partialPath ); /* adversary b8c1326a A4: this writer's own reserved (empty) partial */
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return 4;
@@ -1240,6 +1260,15 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     QFileInfo inputInfo(inputPath);
     const bool jobMode = BatchContext::hasJob();
     const BatchJob job = BatchContext::job();
+    /* adversary b8c1326a A2: a job clip that is not a readable MLV file fails ALONE, in its place in the clip order,
+     * with its own FAIL record; --skip-errors decides whether the rest export (exit 3 as before when it does not). */
+    QList<bool> jobClipUnreadable;
+    auto refuseUnreadableJobClip = [&]( int clipIndex ) {
+        if( clipIndex < 0 || clipIndex >= jobClipUnreadable.size() || !jobClipUnreadable.at( clipIndex ) ) return false;
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: Job clip is not a readable MLV file: %1\n")
+                         .arg( job.clips.at( clipIndex ).path ));
+        return true;
+    };
 
     if( jobMode )
     {
@@ -1247,11 +1276,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         for( const BatchJobClip &clip : job.clips )
         {
             const QFileInfo clipInfo( clip.path );
-            if( !clipInfo.isFile() || clipInfo.suffix().compare( QStringLiteral("mlv"), Qt::CaseInsensitive ) != 0 )
-            {
-                BatchLogger::err(QStringLiteral("[BATCH] ERROR: Job clip is not a readable MLV file: %1\n").arg( clip.path ));
-                return 3;
-            }
+            jobClipUnreadable << ( !clipInfo.isFile()
+                                   || clipInfo.suffix().compare( QStringLiteral("mlv"), Qt::CaseInsensitive ) != 0 );
             mlvFiles << clipInfo.absoluteFilePath();
         }
     }
@@ -1322,7 +1348,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             int clipExit = 0;
             BatchProgressJson::setCurrentClip( baseName ); /* fable H2: before any line about this clip */
 
-            if( jobMode )
+            if( jobMode && refuseUnreadableJobClip( clipIndex ) ) clipExit = 3; /* adversary b8c1326a A2 */
+            else if( jobMode )
             {
                 QString outputName;
                 clipExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
@@ -1472,7 +1499,12 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         QString baseName = QFileInfo(mlvPath).completeBaseName();
         ProcessResult res;
         int prepExit = 0;
-        if( jobMode )
+        if( jobMode && refuseUnreadableJobClip( clipIndex ) ) /* adversary b8c1326a A2 */
+        {
+            prepExit = 3;
+            res.errorMessage = QStringLiteral("job clip is not a readable MLV file");
+        }
+        else if( jobMode )
         {
             QString outputName;
             prepExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
@@ -1638,7 +1670,9 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             int partialsRemoved = 0;
             const QStringList candidates = subDir.entryList( QStringList() << QStringLiteral("*.partial"), QDir::Files );
             for( const QString &partial : candidates )
-                if( BatchRunner::isResumePartialOf( partial, baseName ) && subDir.remove( partial ) ) partialsRemoved++;
+                if( BatchRunner::isResumePartialOf( partial, baseName )
+                    && !BatchRunner::resumePartialWriterIsAlive( partial ) /* adversary b8c1326a A1 */
+                    && subDir.remove( partial ) ) partialsRemoved++;
 
             uint32_t complete = 0;
             uint32_t firstMissing = 0; /* 1-based; 0 = every frame of the range has its file */

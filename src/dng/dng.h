@@ -136,6 +136,9 @@ int dngPartialFilenameForRules(const char * dng_filename, unsigned long pid, uns
  * address the partial and the final on Windows ("\\?\" + a drive path, "\\?\UNC\server\share\..." for
  * "\\server\share\...", a \\?\ or \\.\ path unchanged). Returns 0, or 1 when out_chars is too small. */
 int dngLongPathFromFullPathW(const wchar_t * full_path, wchar_t * out, size_t out_chars);
+/* adversary b8c1326a A1: 1 when the process `pid` (a partial's .<pid>-<n>.partial token) may still be writing: this
+ * process, a running process, or one that cannot be queried. 0 only for a pid known not to be running. */
+int dngPartialWriterIsAlive(unsigned long pid);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);

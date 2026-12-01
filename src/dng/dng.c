@@ -3019,9 +3019,32 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <signal.h>
 #endif
 
 static volatile long dng_partial_counter = 0;
+
+/* adversary b8c1326a A1: whether the process whose id a partial's .<pid>-<n>.partial token names may still be
+ * writing it. A resume sweep must not delete a partial another running export owns. This process counts as alive, a
+ * process the caller may not query counts as alive, and only a pid known gone counts as dead. */
+int dngPartialWriterIsAlive(unsigned long pid)
+{
+    if(pid == 0) return 0;
+#if defined(_WIN32) || defined(__WIN32)
+    if(pid == (unsigned long)GetCurrentProcessId()) return 1;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if(!h) return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
+    const DWORD wait = WaitForSingleObject(h, 0);
+    CloseHandle(h);
+    return wait == WAIT_TIMEOUT ? 1 : 0;
+#else
+    if(pid == (unsigned long)getpid()) return 1;
+    const pid_t p = (pid_t)pid;
+    if(p <= 0 || (unsigned long)p != pid) return 0;
+    if(kill(p, 0) == 0) return 1;
+    return errno == EPERM ? 1 : 0;
+#endif
+}
 
 size_t dngPartialFilenameBytes(const char * dng_filename)
 {

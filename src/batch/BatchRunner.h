@@ -42,6 +42,9 @@ public:
     /* sol r6 A3: true when leaf (a file in clip baseName's CDNG folder) is a partial a stopped run of that clip
      * left: <clip>_*.partial, or that name shortened to 255 by dngPartialFilenameFor. */
     static bool isResumePartialOf( const QString &leaf, const QString &baseName );
+    /* adversary b8c1326a A1: true when leaf carries a .<pid>-<n>.partial token whose process may still be writing it
+     * (dngPartialWriterIsAlive); a resume sweep leaves such a partial alone. */
+    static bool resumePartialWriterIsAlive( const QString &leaf );
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)
