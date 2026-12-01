@@ -46,7 +46,7 @@ public:
     // LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A1): blits the cached label in the viewport's corner with `painter` (viewport
     // coordinates) and records what it drew. drawForeground() calls it; so does the GPU widget viewport's paintGL, which owns the
     // Paint event while a frame is pending, so QGraphicsView::paintEvent (and drawForeground) never run on that path.
-    // Q_INVOKABLE: the viewport calls it by name (GpuDisplayViewport.cpp is also built into gui_tests, which does not link this class).
+    // Q_INVOKABLE: the viewport calls it by name (GpuDisplayViewport.cpp never names this class; gui_tests also drives a plain QGraphicsView).
     Q_INVOKABLE void paintLookLabel(QPainter *painter);
     // Whether a label is set (the GPU widget viewport opens a QPainter only for one).
     Q_INVOKABLE bool hasLookLabel(void) const { return !m_lookLabelText.isEmpty(); }

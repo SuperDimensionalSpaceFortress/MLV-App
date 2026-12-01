@@ -729,6 +729,7 @@ private slots:
     void fullscreenControlBar_clickHitsWhatIsPaintedWhenTheGeometryLags();
     void fullscreenControlBar_wheelDuringAForeignGestureReachesTheView();
     void fullscreenControlBar_liftedLookLabelClearsTheShownBar();
+    void lookLabelLift_viewDrivesTheBarTransition();
     // PLAYER-DOUBLECLICK-FULLSCREEN-1
     void viewerDoubleClick_viewportTogglesOnceAndIsSwallowed();
     void viewerDoubleClick_glWindowTogglesOnce();
@@ -6662,6 +6663,14 @@ void GuiSmokeTest::fullscreenControlBar_liftedLookLabelClearsTheShownBar()
                                               look_label::barInsetPixels(f.bar->presenter().shown(), viewDevice.height())),
                  look_label::overlayRect(viewDevice, img.size(), margin));
     }
+}
+
+// r2: the real GraphicsZoomView driven through show, hide and show (tests/gui/look_label_lift_view_check.h).
+#include "look_label_lift_view_check.h"
+
+void GuiSmokeTest::lookLabelLift_viewDrivesTheBarTransition()
+{
+    look_label_lift_view_check::run();
 }
 
 int main(int argc, char ** argv)

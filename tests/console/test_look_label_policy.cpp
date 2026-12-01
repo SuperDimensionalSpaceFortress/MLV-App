@@ -1974,6 +1974,106 @@ TEST(LookLabelPolicy, LiftRaisesByExactlyTheInsetAndNeverLeavesTheSurface)
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(100, 100), QSize(10, 0), 4, 30).isEmpty());
 }
 
+namespace
+{
+
+// r2 (sol r1 B1, opus key3 H1, fable r1 F1, adversary r1b A1 on 1e0bf8ad): the placement as exact 64-bit arithmetic, with no
+// clamp but the ones the contract names (a negative margin or inset counts as 0, the inset never more than the surface, the
+// label never larger than the surface, the rect never above or left of the origin). No int subtraction, so it cannot overflow
+// for any QSize and any int margin and inset.
+QRect overlayRectAboveOracle64(const QSize &surface, const QSize &label, int margin, int bottomInsetPx)
+{
+    if ( surface.isEmpty() || label.isEmpty() ) return QRect();
+    const qint64 sw = surface.width();
+    const qint64 sh = surface.height();
+    const qint64 inset = qMin<qint64>(qMax<qint64>(0, bottomInsetPx), sh);
+    const qint64 gap = qMax<qint64>(0, margin);
+    const qint64 w = qMin<qint64>(label.width(), sw);
+    const qint64 h = qMin<qint64>(label.height(), sh);
+    const qint64 x = qMax<qint64>(0, sw - gap - w);
+    const qint64 y = qMax<qint64>(0, sh - inset - gap - h);
+    if ( x + w > sw || y + h > sh ) return QRect(-1, -1, 0, 0);   // never: the oracle's own bound
+    return QRect(int(x), int(y), int(w), int(h));
+}
+
+// The rect lies wholly on the surface, compared in 64 bits so the check itself cannot overflow either.
+bool insideSurface64(const QRect &r, const QSize &surface)
+{
+    return r.x() >= 0 && r.y() >= 0 && r.width() > 0 && r.height() > 0
+        && qint64(r.x()) + r.width() <= surface.width() && qint64(r.y()) + r.height() <= surface.height();
+}
+
+} // namespace
+
+TEST(LookLabelPolicy, LiftNeverOverflowsOnIntMaxSurfacesMarginsAndInsets)
+{
+    const int kMax = std::numeric_limits<int>::max();
+    const int kMin = std::numeric_limits<int>::min();
+    struct Literal { QSize surface; QSize label; int margin; int inset; };
+    // The reviewers' literal inputs on 1e0bf8ad, each overflowing the int y subtraction there.
+    const Literal literals[] = {
+        { QSize(kMax, 100), QSize(10, 100), kMax, 100 },     // sol r1 B1
+        { QSize(kMax, kMax), QSize(kMax, kMax), kMax, kMax }, // sol r1 B1, the all-INT_MAX case
+        { QSize(kMax, 100), QSize(10, 10), kMax, 100 },      // opus key3 r1 INV-5
+        { QSize(1, kMax), QSize(2, 2), kMax, kMax },         // opus key3 r1 INV-5
+        { QSize(kMax, 100), QSize(2, 2), kMax, 100 },        // fable r1 F1 and adversary r1b A1
+    };
+    for ( const Literal &c : literals )
+    {
+        const QRect r = look_label::overlayRectAbove(c.surface, c.label, c.margin, c.inset);
+        const QRect oracle = overlayRectAboveOracle64(c.surface, c.label, c.margin, c.inset);
+        ASSERT_TRUE(insideSurface64(oracle, c.surface));
+        ASSERT_TRUE(r == oracle);
+        ASSERT_TRUE(insideSurface64(r, c.surface));
+    }
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(kMax, 100), QSize(10, 100), kMax, 100) == QRect(0, 0, 10, 100));
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(kMax, kMax), QSize(kMax, kMax), kMax, kMax) == QRect(0, 0, kMax, kMax));
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(1, kMax), QSize(2, 2), kMax, kMax) == QRect(0, 0, 1, 2));
+    // A huge surface with a real margin and inset still places exactly: margin in from the right, above the inset.
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(kMax, kMax), QSize(300, 39), 20, 60)
+                == QRect(kMax - 20 - 300, kMax - 60 - 20 - 39, 300, 39));
+
+    // Differential sweep against the 64-bit oracle: every side, label side, margin and inset from INT_MIN to INT_MAX, through
+    // overlayRectAbove, overlayRect (inset 0) and the bar inset of the surface's height.
+    const int sides[] = { 1, 2, 100, 1080, 3840, kMax / 2, kMax / 2 + 1, kMax - 1, kMax };
+    const int labelSides[] = { 1, 2, 39, 300, kMax / 2, kMax };
+    const int extremes[] = { kMin, kMin + 1, -1, 0, 1, 8, 64, 1080, kMax / 2, kMax - 1, kMax };
+    int checked = 0;
+    for ( int sw : sides )
+        for ( int sh : sides )
+            for ( int lw : labelSides )
+                for ( int lh : labelSides )
+                {
+                    const QSize surface(sw, sh);
+                    const QSize label(lw, lh);
+                    for ( int margin : extremes )
+                    {
+                        const QRect flat = look_label::overlayRect(surface, label, margin);
+                        ASSERT_TRUE(flat == overlayRectAboveOracle64(surface, label, margin, 0));
+                        ASSERT_TRUE(insideSurface64(flat, surface));
+                        for ( bool barShown : { false, true } )
+                        {
+                            const int barInset = look_label::barInsetPixels(barShown, sh);
+                            ASSERT_TRUE(barInset >= 0 && barInset <= sh);
+                            ASSERT_TRUE(look_label::overlayRectAbove(surface, label, margin, barInset)
+                                        == overlayRectAboveOracle64(surface, label, margin, barInset));
+                        }
+                        for ( int inset : extremes )
+                        {
+                            const QRect r = look_label::overlayRectAbove(surface, label, margin, inset);
+                            ASSERT_TRUE(r == overlayRectAboveOracle64(surface, label, margin, inset));
+                            ASSERT_TRUE(insideSurface64(r, surface));
+                            ++checked;
+                        }
+                    }
+                }
+    ASSERT_EQ(9 * 9 * 6 * 6 * 11 * 11, checked);
+    // barInsetPixels has no subtraction: its extremes are the bar height clamp and the surface.
+    ASSERT_EQ(0, look_label::barInsetPixels(true, kMin));
+    ASSERT_EQ(120, look_label::barInsetPixels(true, kMax));
+    ASSERT_EQ(0, look_label::barInsetPixels(false, kMax));
+}
+
 TEST(LookLabelPolicy, LiftedLabelClearsTheShownBar)
 {
     const int linesAt1080[] = { 39, 66, 93 };   // one, two and three lines at 1080

@@ -1710,15 +1710,20 @@ TEST(PlaybackInfoLabel, R21A1TheGpuWidgetViewportPaintDrawsTheLookLabelAndThePla
     const QString paintGl = functionBody(viewport, QStringLiteral("void GpuDisplayViewport::paintGL()"));
     ASSERT_FALSE(paintGl.isEmpty());
     // the consumed Paint event runs paintGL (QOpenGLWidget::event), which draws the frame and then the label over it
-    // (called by name: GpuDisplayViewport.cpp is also built into gui_tests, which does not link GraphicsZoomView)
+    // (called by name: the viewport is kept from knowing the GraphicsZoomView type, pinned below)
     ASSERT_TRUE(paintGl.contains(QStringLiteral("QMetaObject::invokeMethod(m_view, \"paintLookLabel\", Qt::DirectConnection")));
     const int frameDrawAt = paintGl.indexOf(QStringLiteral("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);"));
     ASSERT_TRUE(frameDrawAt >= 0);
     ASSERT_TRUE(paintGl.indexOf(QStringLiteral("\"paintLookLabel\"")) > frameDrawAt);   // over the frame, never under it
     const QString zoomHeader = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h"));
     ASSERT_TRUE(zoomHeader.contains(QStringLiteral("Q_INVOKABLE void paintLookLabel(QPainter *painter);")));
-    const QString gui = readRepoFile(QStringLiteral("tests/gui/gui_tests.pro"));
-    ASSERT_FALSE(gui.contains(QStringLiteral("GraphicsZoomView.cpp")));   // so a direct call from the viewport would not link there
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1 r2: gui_tests now links GraphicsZoomView (a behavioural test drives the view's
+    // bar lift), so the link no longer refuses a direct call; the viewport is kept from knowing the type instead: it includes no
+    // GraphicsZoomView header and names no GraphicsZoomView member, so the by-name call above stays its one route to the view.
+    ASSERT_FALSE(viewport.contains(QStringLiteral("#include \"GraphicsZoomView.h\"")));
+    ASSERT_FALSE(viewport.contains(QStringLiteral("GraphicsZoomView::paintLookLabel(")));
+    ASSERT_FALSE(viewport.contains(QStringLiteral("GraphicsZoomView *")));
+    ASSERT_FALSE(viewport.contains(QStringLiteral("GraphicsZoomView>")));
     // the view's CPU paint (drawForeground) and the GPU viewport's paint draw through the same routine, so the receipt's drawn
     // text (lookLabelDrawnText) is whatever either surface last drew
     const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
