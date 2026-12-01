@@ -1527,6 +1527,117 @@ class CommittedBaselineTests(unittest.TestCase):
             key = plugin._key(item(cls, spec), module, body_)
             self.assertEqual(seen.setdefault(key, spelled), spelled, key)
 
+    PLAIN_42 = "".join(f"def test_{i}():\n    assert {i} == {i}\n\n" for i in range(42))
+
+    def test_a_partial_test_is_the_files_own_body(self) -> None:
+        # r8 B1 (sol r7 B2, fable r7 B1, opus key3 r7 blocker; adversary r7 pass 21 A2), literal inputs
+        # through the real recorder and checker against the committed demote floor of 43: pytest
+        # collects a functools.partial test through get_real_func and runs it, but _code followed only
+        # __func__ / __wrapped__, so its row had code '' (foreign, "a forged one"), no call watch, and
+        # 43 such tests counted (1, 0).
+        single = "import functools\n\n" + self.PLAIN_42 + "def _check(v):\n    assert v == 1\n\ntest_p = functools.partial(_check, 1)\n"
+        problems, counts = self.run_demote(single, "")
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+        many = "import functools\n" + "".join(
+            f"def _body_{i}(value):\n    assert value == {i}\ntest_{i} = functools.partial(_body_{i}, {i})\n" for i in range(43))
+        problems, counts = self.run_demote(many, "")
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+
+    def test_a_partialmethod_test_on_a_testcase_is_the_files_own_body(self) -> None:
+        # r8 B1 sibling (fable r7, traced): functools.partialmethod on a unittest.TestCase hands the
+        # instance a partial over the bound helper; unittest collects the name and runs it.
+        tests = "import functools\nimport unittest\n\n" + self.PLAIN_42 + textwrap.dedent(
+            """
+            class TestM(unittest.TestCase):
+                def _helper(self, v):
+                    self.assertEqual(v, 1)
+
+                test_m = functools.partialmethod(_helper, 1)
+            """
+        )
+        problems, counts = self.run_demote(tests, "")
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+
+    def test_a_partial_of_another_files_function_is_foreign(self) -> None:
+        # The other side of r8 B1: unwrapping a partial names the file its function was compiled from,
+        # so a partial over a function of another file (here the root conftest, which no step owns)
+        # still reads as foreign, never as this step's own test.
+        conftest = "def _foreign(v):\n    assert v == 1\n"
+        tests = "import functools\n\nfrom conftest import _foreign\n\n" + self.PLAIN_42 + "test_p = functools.partial(_foreign, 1)\n"
+        problems, _ = self.run_demote(tests, conftest)
+        self.assertTrue(any("outside this step's modules" in p and "code:conftest" in p for p in problems), problems)
+
+    def test_code_follows_any_chain_of_call_layers_to_the_real_function(self) -> None:
+        # r8 B1, property against an exact oracle (the base function's own code object, by identity):
+        # generated chains of the layers pytest and unittest call through -- functools.partial, a
+        # partialmethod read from a class or an instance, a bound method, a functools.wraps wrapper --
+        # in any order and depth, always resolve to the function at the bottom; a __wrapped__ cycle and
+        # an object with no function resolve to None.
+        import functools
+        import random
+        import types
+
+        plugin = importlib.import_module(PLUGIN)
+
+        def base_0(value=0):
+            return value
+
+        def base_1(self_or_value=None, value=1):
+            return value
+
+        def partial(f):
+            return functools.partial(f)
+
+        def wraps(f):
+            @functools.wraps(f)
+            def wrapper(*args, **kwargs):
+                return f(*args, **kwargs)
+            return wrapper
+
+        def bound(f):
+            return types.MethodType(f, object())
+
+        def partialmethod_on_class(f):
+            return type("C", (), {"m": functools.partialmethod(f)}).m
+
+        def partialmethod_on_instance(f):
+            return type("C", (), {"m": functools.partialmethod(f)})().m
+
+        layers = (partial, wraps, bound, partialmethod_on_class, partialmethod_on_instance)
+        rng = random.Random(20261201)
+        for trial in range(2000):
+            base = rng.choice((base_0, base_1))
+            func, chain = base, []
+            for _ in range(rng.randint(0, 6)):
+                layer = rng.choice(layers)
+                chain.append(layer.__name__)
+                func = layer(func)
+            self.assertIs(plugin._code(types.SimpleNamespace(obj=func)), base.__code__, (trial, chain))
+        looped = wraps(base_0)
+        looped.__wrapped__ = looped
+        self.assertIsNone(plugin._code(types.SimpleNamespace(obj=functools.partial(looped))))
+        self.assertIsNone(plugin._code(types.SimpleNamespace(obj=functools.partial(len))))
+        self.assertIsNone(plugin._code(types.SimpleNamespace(obj=None)))
+
+    def test_distinct_tests_sharing_one_node_id_are_still_distinct_rows(self) -> None:
+        # r8 B2 (sol r7 B1; fable/opus key3 r7 H1, card CI-PYTEST-FLOOR-ROW-BY-ITEM-IDENTITY-1; adversary
+        # r7 pass 21 A1), literal input: 43 distinct passing tests and a conftest that sets every item's
+        # node id to one value. Rows were keyed by node id, so the 43 collapsed to (1, 1).
+        conftest = textwrap.dedent(
+            """
+            def pytest_collection_modifyitems(items):
+                for item in items:
+                    item._nodeid = item.nodeid.split('::', 1)[0] + '::same'
+            """
+        )
+        tests = "".join(f"def test_{i}():\n    assert {i} == {i}\n\n" for i in range(43))
+        problems, counts = self.run_demote(tests, conftest)
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+
     def test_a_pyc_whose_class_name_is_one_object_with_its_qualname_constant_is_the_files_code(self) -> None:
         # The other side of the string walk (the r6 real-tree false red, collect-r6-iter3.txt: 18 rows of
         # tests/coordination/test_doctrine_outbox_routes.py): the first compile of a nested class in a
