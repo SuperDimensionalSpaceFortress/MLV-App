@@ -2639,11 +2639,10 @@ $r = Update-VenueTicket -Ticket $A -Phase 'waiting' -BudgetSec 0.3
                 asks = {int(s[1]): float(s[2]) for s in steps if s[0] == "ASK"}
                 starts = [int(s[1]) for s in steps if s[0] == "START"]
                 sleeps = [(int(s[1]), float(s[2]), int(s[3])) for s in steps if s[0] == "SLEEP"]
-                # attempts start in order from 1, at most five; none at all only when the first ask already read the budget spent (a runner held before it)
+                # attempts start in order from 1, at most five. None at all is a correct answer too: a runner held between the ASK sample and the product's own ask (which reads
+                # the clock later) leaves ASK 1 under the budget and the product's ask past it (adversary-55bbd069.json A2), so the ASK is never required to read it spent.
                 self.assertEqual(starts, list(range(1, len(starts) + 1)), r)
                 self.assertLessEqual(len(starts), 5, r)
-                if not starts:
-                    self.assertGreaterEqual(asks[1], budget, r)
                 for n in starts:
                     self.assertLess(asks[n], budget, f"attempt {n} started although the budget clock read {asks[n]} s before the update's own ask: {r}")
                 for n, at, ms in sleeps:
@@ -2651,13 +2650,14 @@ $r = Update-VenueTicket -Ticket $A -Phase 'waiting' -BudgetSec 0.3
                         self.assertLessEqual(at + ms / 1000.0, budget + 1e-9, f"the back-off before attempt {n} slept past the budget: {r}")
                 if hold_ms:
                     # adversary-e5bf01b9.json A1: a runner held inside attempt 1 BEFORE the rename spends the budget there, and the publish is refused before the held rename is
-                    # reached (no HOLD). Either way the budget is spent within attempt 1: at most that one attempt starts, its next ask reads the budget spent (the hold, when it ran),
-                    # and the one back-off before that ask sleeps nothing.
+                    # reached (no HOLD). Either way the budget is spent within attempt 1: at most that one attempt starts, a next ask (when attempt 1 did not end the loop itself, as
+                    # its ask after the path check does, adversary-55bbd069.json A1) reads the budget spent (the hold, when it ran), and a back-off before it sleeps nothing.
                     self.assertLessEqual(len(starts), 1, f"an attempt started after the first one had spent the budget: {r}")
-                    if starts:
+                    if 2 in asks:
                         held = ["HOLD"] in steps
-                        self.assertGreaterEqual(asks.get(2, 0.0), hold_ms / 1000.0 if held else budget, f"the ask after attempt 1 did not see the budget spent: {r}")
-                    self.assertEqual([ms for n, _, ms in sleeps], [0] * len(starts), f"a back-off slept after the budget was spent: {r}")
+                        self.assertGreaterEqual(asks[2], hold_ms / 1000.0 if held else budget, f"the ask after attempt 1 did not see the budget spent: {r}")
+                    self.assertLessEqual(len(sleeps), 1, r)
+                    self.assertTrue(all(ms == 0 for _, _, ms in sleeps), f"a back-off slept after the budget was spent: {r}")
                 else:
                     # an update with no budget sleeps 40+80+120+160 ms: with one, the back-offs fit inside it
                     self.assertLessEqual(sum(ms for _, _, ms in sleeps) / 1000.0, budget, r)
