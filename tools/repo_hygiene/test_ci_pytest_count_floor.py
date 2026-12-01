@@ -1370,6 +1370,90 @@ class CommittedBaselineTests(unittest.TestCase):
                 self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
                 self.assertFalse(any("failed or errored" in p for p in problems), problems)
 
+    def test_equal_string_constants_split_after_compile_are_not_the_files_code(self) -> None:
+        # Adversary r6 pass 18 A1 on efc13484 (literal input, through the real recorder and checker
+        # against the committed demote floor): the compile merges the two equal strings of
+        # ('one long noninterned string!', 'one long noninterned string!') into one object, so the file's
+        # test fails; a conftest gives the tuple two equal but separate strings, so the altered test
+        # passes. str identity was outside the sharing walk.
+        tests = "".join(f"def test_{i}():\n"
+                        f"    pair = ('one long noninterned string!', 'one long noninterned string!')\n"
+                        f"    if pair[0] is pair[1]:\n"
+                        f"        raise AssertionError('source fails')\n\n" for i in range(43))
+        conftest = textwrap.dedent(
+            """
+            def pytest_collection_modifyitems(config, items):
+                for item in items:
+                    code = item.obj.__code__
+                    pair = next(v for v in code.co_consts if type(v) is tuple)
+                    split = tuple(s.encode().decode() for s in pair)
+                    item.obj.__code__ = code.replace(
+                        co_consts=tuple(split if v is pair else v for v in code.co_consts)
+                    )
+            """
+        )
+        problems, _ = self.run_demote(tests, conftest)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        self.assertFalse(any("failed or errored" in p for p in problems), problems)  # the altered code passes
+        # The class at every depth: the same split one level down (inside a nested function), and in a
+        # tuple inside a tuple; every equivalent copy still matches.
+        import marshal
+        import types
+
+        plugin = importlib.import_module(PLUGIN)
+
+        def fresh(value):  # an equal value whose every str is a new, separate object
+            if type(value) is str:
+                return value.encode().decode()
+            if type(value) is tuple:
+                return tuple(fresh(part) for part in value)
+            return value
+
+        def split(code):  # every tuple constant, at every depth, gets separate strings
+            consts = [split(c) if type(c) is types.CodeType else fresh(c) if type(c) is tuple else c
+                      for c in code.co_consts]
+            return code.replace(co_consts=tuple(consts))
+
+        text = "'one long noninterned string!'"
+        for source in (f"def test_x():\n    pair = ({text}, {text})\n",
+                       f"def test_x():\n    def inner():\n        return ({text}, {text})\n    return inner\n",
+                       f"def test_x():\n    pair = (({text}, 1), ({text}, 2))\n"):
+            with self.subTest(source=source):
+                original = next(c for c in compile(source, "test_x.py", "exec").co_consts if type(c) is types.CodeType)
+                target = split(original)
+                self.assertTrue(plugin._same_code(original.replace(), original))
+                self.assertTrue(plugin._same_code(marshal.loads(marshal.dumps(original)), original))
+                self.assertFalse(plugin._same_code(target, original))
+                self.assertNotEqual(plugin._digest(target), plugin._digest(original))
+
+    def test_a_pyc_whose_class_name_is_one_object_with_its_qualname_constant_is_the_files_code(self) -> None:
+        # The other side of the string walk (the r6 real-tree false red, collect-r6-iter3.txt: 18 rows of
+        # tests/coordination/test_doctrine_outbox_routes.py): the first compile of a nested class in a
+        # process interns its co_qualname in place, so it stays one object with the class body's
+        # __qualname__ constant, and a pyc keeps that; a later compile of the same text finds the name
+        # interned already and keeps two objects. Which name is one object with an equal constant is
+        # interning history, never the file's text, so the pyc-loaded test is still the file's own.
+        import marshal
+        import types
+        import uuid
+
+        plugin = importlib.import_module(PLUGIN)
+        name = "test_" + uuid.uuid4().hex  # a qualname this process has never interned
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "test_qualname.py")
+            path.write_text(f"def {name}():\n    class Job:\n        pass\n    return Job\n", encoding="utf-8")
+            first = compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
+            loaded = marshal.loads(marshal.dumps(next(c for c in first.co_consts if type(c) is types.CodeType)))
+            body = next(c for c in loaded.co_consts if type(c) is types.CodeType)
+            self.assertIs(body.co_qualname, body.co_consts[0])  # one object in the pyc
+            bodies = plugin._Bodies(Path(tmp).resolve(), None)
+            field, key = bodies.identify(loaded)
+            later = next(c for c in bodies._sources[str(path)][0].co_consts if type(c) is types.CodeType)
+            later_body = next(c for c in later.co_consts if type(c) is types.CodeType)
+            self.assertIsNot(later_body.co_qualname, later_body.co_consts[0])  # two objects in the later compile
+        self.assertEqual(field, "test_qualname")
+        self.assertTrue(key.startswith(f"body:test_qualname:{name}:1:0:"), key)
+
     BIG = "0x" + "f" * 4000  # about 4817 decimal digits: past the 4300-digit int<->str limit
 
     def test_a_test_with_an_int_past_the_str_digit_limit_is_recorded(self) -> None:
