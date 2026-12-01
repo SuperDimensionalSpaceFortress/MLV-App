@@ -13,6 +13,7 @@
 #define LOOKLABELPOLICY_H
 
 #include "AutomationSettings.h"
+#include "FullscreenControlBarPolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 
 #include <QRect>
@@ -297,17 +298,33 @@ inline int marginPixels( int fontPx )
     return qMax( 8, fontPx );
 }
 
+/*! PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the device rows the shown fullscreen control bar covers at the bottom of a
+ *  surface this many device pixels high (fullscreen_bar::layoutFor's bar height); 0 while the bar is hidden. */
+inline int barInsetPixels( bool barShown, int surfaceHeightPx )
+{
+    if( !barShown || surfaceHeightPx <= 0 ) return 0;
+    return qMin( fullscreen_bar::barHeightPixels( surfaceHeightPx ), surfaceHeightPx );
+}
+
+/*! The label lifted by bottomInsetPx (negative = 0): bottom-right, margin in from the right edge and margin above the inset.
+ *  Clamped so it never leaves the surface; empty when the surface or the label is empty. Inset 0 is overlayRect exactly. */
+inline QRect overlayRectAbove( const QSize &surface, const QSize &label, int margin, int bottomInsetPx )
+{
+    if( surface.isEmpty() || label.isEmpty() ) return QRect();
+    const int inset = qBound( 0, bottomInsetPx, surface.height() );
+    const int w = qMin( label.width(), surface.width() );
+    const int h = qMin( label.height(), surface.height() );
+    const int x = qMax( 0, surface.width() - margin - w );
+    const int y = qMax( 0, surface.height() - inset - margin - h );
+    return QRect( x, y, w, h );
+}
+
 /*! \brief Where a label of size `label` sits on a surface of size `surface` (both device pixels,
  *  top-left origin): the bottom-right corner, `margin` in from both edges. Clamped so it never
  *  leaves the surface; empty when the surface or the label is empty. */
 inline QRect overlayRect( const QSize &surface, const QSize &label, int margin )
 {
-    if( surface.isEmpty() || label.isEmpty() ) return QRect();
-    const int w = qMin( label.width(), surface.width() );
-    const int h = qMin( label.height(), surface.height() );
-    const int x = qMax( 0, surface.width() - margin - w );
-    const int y = qMax( 0, surface.height() - margin - h );
-    return QRect( x, y, w, h );
+    return overlayRectAbove( surface, label, margin, 0 );
 }
 
 inline bool showInFullscreenFromSettings()

@@ -4049,6 +4049,7 @@ void MainWindow::fullscreenBarSetShown( bool shown )
     if( shown )
     {
         m_fullscreenBarWidget->setBarShown( true, now );
+        ui->graphicsView->setLookLabelBarShown( true );
         m_fullscreenBarSliderFeed = connect( ui->horizontalSliderPosition, &QSlider::valueChanged, this, [this]( int ) { fullscreenBarFeed(); } );
         m_fullscreenBarFrameFeed = true;   // drawFrameNumberLabel: each presented frame
         fullscreenBarFeed();
@@ -4058,6 +4059,7 @@ void MainWindow::fullscreenBarSetShown( bool shown )
         disconnect( m_fullscreenBarSliderFeed );
         m_fullscreenBarFrameFeed = false;
         m_fullscreenBarWidget->setBarShown( false, now );
+        ui->graphicsView->setLookLabelBarShown( false );
         fullscreen_bar::Feed feed = m_fullscreenBarWidget->presenter().feed();
         feed.playing = ui->actionPlay->isChecked();
         GpuDisplayWindow::setControlBarStateIfActive( false, feed, now );

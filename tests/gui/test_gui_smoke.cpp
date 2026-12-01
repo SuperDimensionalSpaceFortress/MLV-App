@@ -727,6 +727,7 @@ private slots:
     void fullscreenControlBar_exitClickLeavesFullscreen();
     void fullscreenControlBar_clickHitsWhatIsPaintedWhenTheGeometryLags();
     void fullscreenControlBar_wheelDuringAForeignGestureReachesTheView();
+    void fullscreenControlBar_liftedLookLabelClearsTheShownBar();
     // PLAYER-DOUBLECLICK-FULLSCREEN-1
     void viewerDoubleClick_viewportTogglesOnceAndIsSwallowed();
     void viewerDoubleClick_glWindowTogglesOnce();
@@ -6584,6 +6585,56 @@ void GuiSmokeTest::fullscreenControlBar_wheelDuringAForeignGestureReachesTheView
     QVERIFY(!f.input.seekDrag);
     sendBarWheel(f.bar, f.onPart(l.timecode), Qt::LeftButton);
     QCOMPARE(f.view->wheels, 2);
+}
+
+// PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the corner label, rasterised as the surfaces rasterise it and placed as
+// GraphicsZoomView places it, lies wholly above the shown bar widget (the opaque widget that covered it), and back in its
+// old corner once the bar hides.
+#include "../../platform/qt/LookLabelPolicy.h"
+
+void GuiSmokeTest::fullscreenControlBar_liftedLookLabelClearsTheShownBar()
+{
+    FullscreenBarFixture f;
+    f.enterFullscreen();
+    QCursor::setPos(f.entryPos + QPoint(40, 0));
+    sendBarMouse(f.viewport, QEvent::MouseMove, f.viewport->mapFromGlobal(f.entryPos) + QPoint(40, 0));
+    QVERIFY(f.bar->isVisible());
+    QVERIFY(f.bar->presenter().shown());
+
+    const qreal dpr = f.view->devicePixelRatioF();
+    const QSize viewDevice(qRound(f.view->width() * dpr), qRound(f.view->height() * dpr));
+    const int fontPx = look_label::fontPixels(viewDevice.height());
+    const int margin = look_label::marginPixels(fontPx);
+    // The widget's device rect, rounded outward.
+    const QRect g = f.bar->geometry();
+    const QRect barDevice = QRectF(g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr).toAlignedRect();
+    QVERIFY(!barDevice.isEmpty());
+
+    const QString texts[] = { QStringLiteral("Look: Cinematic"),
+                              QStringLiteral("Look: Cinematic\nGPU display GPU Tex NR"),
+                              QStringLiteral("Look: Cinematic\nGPU display GPU Tex NR\n24.0/24 fps DF on 1920x1080") };
+    for (const QString &text : texts) {
+        const QImage img = renderLookLabelOverlayImage(text, fontPx);
+        QVERIFY(!img.isNull());
+        const QRect lifted = look_label::overlayRectAbove(viewDevice, img.size(), margin,
+                                                          look_label::barInsetPixels(f.bar->presenter().shown(), viewDevice.height()));
+        QVERIFY(!lifted.isEmpty());
+        QVERIFY2(!lifted.intersects(barDevice),
+                 qPrintable(QStringLiteral("label %1,%2 %3x%4 under the bar at y=%5")
+                     .arg(lifted.x()).arg(lifted.y()).arg(lifted.width()).arg(lifted.height()).arg(barDevice.y())));
+        // Unlifted, the label lay inside the shown bar: the defect this card fixes.
+        QVERIFY(look_label::overlayRect(viewDevice, img.size(), margin).intersects(barDevice));
+    }
+
+    // Hidden: the label is placed exactly as before.
+    f.bar->setBarShown(false, f.clock.elapsed());
+    QVERIFY(!f.bar->isVisible());
+    for (const QString &text : texts) {
+        const QImage img = renderLookLabelOverlayImage(text, fontPx);
+        QCOMPARE(look_label::overlayRectAbove(viewDevice, img.size(), margin,
+                                              look_label::barInsetPixels(f.bar->presenter().shown(), viewDevice.height())),
+                 look_label::overlayRect(viewDevice, img.size(), margin));
+    }
 }
 
 int main(int argc, char ** argv)

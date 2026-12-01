@@ -6,6 +6,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/ClipOpenAbortPolicy.h"
+#include "../../platform/qt/FullscreenControlBarPolicy.h"
 #include "../../platform/qt/LookLabelPolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 
@@ -1869,6 +1870,208 @@ TEST(LookLabelPolicy, PlacementNeverLeavesTheSurface)
     ASSERT_TRUE(QRect(0, 0, 100, 40).contains(r));
     ASSERT_TRUE(look_label::overlayRect(QSize(), QSize(10, 10), 4).isEmpty());
     ASSERT_TRUE(look_label::overlayRect(QSize(100, 100), QSize(), 4).isEmpty());
+}
+
+// PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the shown fullscreen control bar (fullscreen_bar::layoutFor, the bottom
+// barHeightPixels rows) covered the corner label (60 bar rows at H=1080, label bottom at 1060), and both surfaces paint the
+// bar opaque over it. The label is lifted by the bar's height while the bar is shown, and placed exactly as before while it
+// is hidden.
+namespace
+{
+
+// look_label::overlayRect as it was on f1c82485 (before the lift), the reference the inset-0 placement must equal.
+QRect overlayRectOnBase(const QSize &surface, const QSize &label, int margin)
+{
+    if ( surface.isEmpty() || label.isEmpty() ) return QRect();
+    const int w = qMin(label.width(), surface.width());
+    const int h = qMin(label.height(), surface.height());
+    const int x = qMax(0, surface.width() - margin - w);
+    const int y = qMax(0, surface.height() - margin - h);
+    return QRect(x, y, w, h);
+}
+
+// A label height at 1080 (39, 66, 93: one to three lines), scaled to a surface H device pixels high.
+int labelLinesHeight(int lineHeightAt1080, int surfaceHeightPx)
+{
+    return qMax(1, qRound(lineHeightAt1080 * surfaceHeightPx / 1080.0));
+}
+
+} // namespace
+
+TEST(LookLabelPolicy, LiftZeroInsetIsTodaysPlacementBitForBit)
+{
+    const int widths[] = { 320, 1280, 1920, 3840 };
+    const int heights[] = { 200, 480, 720, 1080, 1440, 2160, 4320 };
+    const QSize labels[] = { QSize(1, 1), QSize(300, 60), QSize(600, 130), QSize(5000, 5000) };
+    const int margins[] = { 0, 8, 20, 64 };
+    for ( int w : widths )
+        for ( int h : heights )
+            for ( const QSize &label : labels )
+                for ( int margin : margins )
+                {
+                    const QSize surface(w, h);
+                    const QRect base = overlayRectOnBase(surface, label, margin);
+                    ASSERT_TRUE(base == look_label::overlayRect(surface, label, margin));
+                    ASSERT_TRUE(base == look_label::overlayRectAbove(surface, label, margin, 0));
+                    ASSERT_TRUE(base == look_label::overlayRectAbove(surface, label, margin, -1));
+                    ASSERT_TRUE(base == look_label::overlayRectAbove(surface, label, margin, -100000));
+                }
+}
+
+TEST(LookLabelPolicy, LiftRaisesByExactlyTheInsetAndNeverLeavesTheSurface)
+{
+    const int widths[] = { 320, 1920, 3840 };
+    const int heights[] = { 1, 40, 200, 1080, 2160 };
+    const QSize labels[] = { QSize(1, 1), QSize(300, 60), QSize(600, 130), QSize(5000, 5000) };
+    const int margins[] = { 0, 8, 20, 64 };
+    const int insets[] = { 0, 1, 28, 60, 120, 199, 200, 1080, 5000 };
+    for ( int w : widths )
+        for ( int h : heights )
+            for ( const QSize &label : labels )
+                for ( int margin : margins )
+                    for ( int inset : insets )
+                    {
+                        const QSize surface(w, h);
+                        const QRect flat = look_label::overlayRectAbove(surface, label, margin, 0);
+                        const QRect r = look_label::overlayRectAbove(surface, label, margin, inset);
+                        ASSERT_TRUE(QRect(QPoint(), surface).contains(r));
+                        ASSERT_EQ(flat.x(), r.x());
+                        ASSERT_EQ(flat.width(), r.width());
+                        ASSERT_EQ(flat.height(), r.height());
+                        const int clampedY = qMax(0, h - qMin(inset, h) - margin - r.height());
+                        if ( inset + margin + r.height() <= h ) ASSERT_TRUE(r == flat.translated(0, -inset));
+                        else ASSERT_EQ(clampedY, r.y());
+                        if ( inset >= h ) ASSERT_EQ(0, r.y());
+                    }
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(), QSize(10, 10), 4, 30).isEmpty());
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(0, 100), QSize(10, 10), 4, 30).isEmpty());
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(100, 100), QSize(), 4, 30).isEmpty());
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(100, 100), QSize(10, 0), 4, 30).isEmpty());
+}
+
+TEST(LookLabelPolicy, LiftedLabelClearsTheShownBar)
+{
+    const int linesAt1080[] = { 39, 66, 93 };   // one, two and three lines at 1080
+    int checked = 0;
+    for ( int H = 200; H <= 4320; ++H )
+    {
+        const QSize surface(1920, H);
+        const fullscreen_bar::Layout l = fullscreen_bar::layoutFor(surface);
+        ASSERT_EQ(l.bar.height(), look_label::barInsetPixels(true, H));
+        ASSERT_EQ(0, look_label::barInsetPixels(false, H));
+        const int margin = look_label::marginPixels(look_label::fontPixels(H));
+        for ( int lines : linesAt1080 )
+            for ( int labelH : { lines, labelLinesHeight(lines, H) } )
+            {
+                const QSize label(300, labelH);
+                const int inset = look_label::barInsetPixels(true, H);
+                const QRect r = look_label::overlayRectAbove(surface, label, margin, inset);
+                if ( labelH + margin + inset > H ) continue;
+                ASSERT_EQ(l.bar.top(), r.bottom() + 1 + margin);
+                ASSERT_FALSE(r.intersects(l.bar));
+                // Hidden: today's placement, which at 1080 lay inside the bar.
+                ASSERT_TRUE(look_label::overlayRectAbove(surface, label, margin, look_label::barInsetPixels(false, H))
+                            == look_label::overlayRect(surface, label, margin));
+                ++checked;
+            }
+    }
+    ASSERT_TRUE(checked > 6 * 4000);
+    // The defect at 1080: the unlifted one-line label lies inside the bar.
+    const fullscreen_bar::Layout l1080 = fullscreen_bar::layoutFor(QSize(1920, 1080));
+    ASSERT_EQ(1020, l1080.bar.top());
+    ASSERT_TRUE(look_label::overlayRect(QSize(1920, 1080), QSize(300, 39), 20).intersects(l1080.bar));
+    ASSERT_EQ(0, look_label::barInsetPixels(true, 0));
+    ASSERT_EQ(0, look_label::barInsetPixels(true, -5));
+    ASSERT_EQ(10, look_label::barInsetPixels(true, 10));   // never more than the surface
+}
+
+// The CPU bar is a widget: FullscreenControlBarWidget::followView sizes it in logical pixels (qCeil of the device bar height
+// over the dpr) at the bottom of the view, so at a fractional dpr its device top can sit up to one dpr above the device bar top.
+// The label's margin (>= 8 device px) absorbs that, so the lifted label always clears the widget.
+TEST(LookLabelPolicy, LiftClearsTheCpuBarWidgetAtFractionalDpr)
+{
+    const qreal dprs[] = { 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0 };
+    const int linesAt1080[] = { 39, 66, 93 };
+    const int logicalW = 1280;
+    for ( qreal dpr : dprs )
+        for ( int hL = 300; hL <= 2400; ++hL )
+        {
+            const QSize device(qRound(logicalW * dpr), qRound(hL * dpr));
+            const fullscreen_bar::Layout l = fullscreen_bar::layoutFor(device);
+            ASSERT_FALSE(l.bar.isEmpty());
+            const int widgetLogicalH = qMin(hL, qCeil(l.bar.height() / dpr));
+            const qreal widgetDeviceTop = (hL - widgetLogicalH) * dpr;
+            const int margin = look_label::marginPixels(look_label::fontPixels(device.height()));
+            for ( int lines : linesAt1080 )
+            {
+                const QSize label(300, labelLinesHeight(lines, device.height()));
+                const QRect r = look_label::overlayRectAbove(device, label, margin,
+                                                             look_label::barInsetPixels(true, device.height()));
+                ASSERT_TRUE(label.height() + margin + look_label::barInsetPixels(true, device.height()) <= device.height());
+                ASSERT_TRUE(qreal(r.bottom() + 1) <= widgetDeviceTop);
+            }
+        }
+    // followView's arithmetic, pinned so a change there fails here.
+    const QString bar = readRepoFile(QStringLiteral("platform/qt/FullscreenControlBar.cpp"));
+    const QString follow = functionBody(bar, QStringLiteral("void FullscreenControlBarWidget::followView( void )"));
+    ASSERT_TRUE(follow.contains(QStringLiteral("const int h = qMin( m_view->height(), qCeil( l.bar.height() / dpr ) );")));
+    ASSERT_TRUE(follow.contains(QStringLiteral("setGeometry( 0, m_view->height() - h, m_view->width(), h );")));
+    const QString layout = functionBody(bar, QStringLiteral("fullscreen_bar::Layout FullscreenControlBarWidget::viewLayout( void ) const"));
+    ASSERT_TRUE(layout.contains(QStringLiteral(
+        "return fullscreen_bar::layoutFor( QSize( qRound( m_view->width() * dpr ), qRound( m_view->height() * dpr ) ) );")));
+}
+
+TEST(LookLabelWiring, BothSurfacesPlaceTheLabelAboveTheShownBar)
+{
+    // GPU window: the inset keys on the bool drawControlBar tests, so the lift and the bar never disagree within a paint.
+    const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString draw = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"));
+    ASSERT_TRUE(draw.contains(QStringLiteral("look_label::overlayRectAbove(")));
+    ASSERT_TRUE(draw.contains(QStringLiteral("look_label::barInsetPixels(m_controlBar.shown(), fbh)")));
+    ASSERT_FALSE(draw.contains(QStringLiteral("look_label::overlayRect(")));
+    const QString drawBar = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::drawControlBar(int fbw, int fbh)"));
+    ASSERT_TRUE(drawBar.contains(QStringLiteral("if ( !m_controlBar.shown() ) return;")));
+
+    // CPU viewport (and the GL widget viewport, which paints through paintLookLabel): both placements go through the one
+    // helper, which lifts by the shown bar.
+    const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
+    const QString place = functionBody(zoom, QStringLiteral("QRect GraphicsZoomView::lookLabelDeviceRect( const QSize &deviceSize, int fontPx ) const"));
+    ASSERT_TRUE(place.contains(QStringLiteral("look_label::overlayRectAbove(")));
+    ASSERT_TRUE(place.contains(QStringLiteral("look_label::barInsetPixels( m_lookLabelBarShown")));
+    const char *placers[] = { "QRect GraphicsZoomView::refreshLookLabelPixmap()", "void GraphicsZoomView::paintLookLabel(QPainter *painter)" };
+    for ( const char *signature : placers )
+    {
+        const QString body = functionBody(zoom, QString::fromLatin1(signature));
+        ASSERT_TRUE(body.contains(QStringLiteral("lookLabelDeviceRect( deviceSize, fontPx )")));
+        ASSERT_FALSE(body.contains(QStringLiteral("look_label::overlayRect")));
+    }
+    ASSERT_EQ(1, int(zoom.count(QStringLiteral("look_label::overlayRectAbove("))));
+    ASSERT_FALSE(zoom.contains(QStringLiteral("look_label::overlayRect(")));
+
+    // A show or hide repaints once even while playing, and widens to the whole viewport while a frame paint is pending.
+    const QString lift = functionBody(zoom, QStringLiteral("void GraphicsZoomView::setLookLabelBarShown(bool shown)"));
+    ASSERT_TRUE(lift.contains(QStringLiteral("if( m_lookLabelBarShown == shown ) return;")));
+    ASSERT_TRUE(lift.contains(QStringLiteral("playback_info_label::cpuLabelPaint( true,")));
+    ASSERT_TRUE(lift.contains(QStringLiteral("m_pixmapPendingSerial != m_pixmapPaintedSerial")));
+    const int oldRectAt = lift.indexOf(QStringLiteral("QRect dirty = m_lookLabelOwedRect.united( refreshLookLabelPixmap() );"));
+    const int flipAt = lift.indexOf(QStringLiteral("m_lookLabelBarShown = shown;"));
+    const int newRectAt = lift.indexOf(QStringLiteral("dirty = dirty.united( refreshLookLabelPixmap() );"));
+    ASSERT_TRUE(oldRectAt >= 0 && flipAt > oldRectAt && newRectAt > flipAt);
+    const QString header = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("void setLookLabelBarShown(bool shown);")));
+    ASSERT_TRUE(header.contains(QStringLiteral("bool m_lookLabelBarShown = false;")));
+
+    // MainWindow: the one function that shows or hides the bar tells the view, each right after its setBarShown.
+    const QString main = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString setShown = functionBody(main, QStringLiteral("void MainWindow::fullscreenBarSetShown( bool shown )"));
+    const int showAt = setShown.indexOf(QStringLiteral("m_fullscreenBarWidget->setBarShown( true, now );\n"
+                                                       "        ui->graphicsView->setLookLabelBarShown( true );"));
+    const int hideAt = setShown.indexOf(QStringLiteral("m_fullscreenBarWidget->setBarShown( false, now );\n"
+                                                       "        ui->graphicsView->setLookLabelBarShown( false );"));
+    ASSERT_TRUE(showAt > 0);
+    ASSERT_TRUE(hideAt > showAt);
+    ASSERT_EQ(2, int(main.count(QStringLiteral("ui->graphicsView->setLookLabelBarShown("))));
+    ASSERT_EQ(2, int(main.count(QStringLiteral("m_fullscreenBarWidget->setBarShown("))));
 }
 
 TEST(LookLabelPolicy, HideSettingDefaultsToShownAndPersists)
