@@ -109,18 +109,33 @@ def _code(item):  # noqa: ANN001, ANN202 (pytest.Item -> CodeType | None)
     return code if code is not None and hasattr(code, "co_filename") else None
 
 
-def _same_code(a, b) -> bool:  # noqa: ANN001
-    """Two code objects compiled from the same source text: same bytecode, names and constants."""
-    if (a.co_code, a.co_names, a.co_varnames, a.co_name, a.co_firstlineno) != \
-            (b.co_code, b.co_names, b.co_varnames, b.co_name, b.co_firstlineno) or len(a.co_consts) != len(b.co_consts):
+_CODE_FIELDS = ("co_code", "co_names", "co_varnames", "co_freevars", "co_cellvars", "co_name", "co_firstlineno",
+                "co_flags", "co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_exceptiontable")
+
+
+def _same_const(x, y) -> bool:  # noqa: ANN001
+    """Two code constants are the same value, exactly: same type, and floats and complexes by their
+    repr, so NaN is not 1.0 and -0.0 is not 0.0 (adversary r4 pass 11 A1); tuples and frozensets
+    element by element; code objects by ``_same_code``."""
+    if type(x) is not type(y):
         return False
-    for x, y in zip(a.co_consts, b.co_consts):
-        if hasattr(x, "co_code") or hasattr(y, "co_code"):
-            if not (hasattr(x, "co_code") and hasattr(y, "co_code") and _same_code(x, y)):
-                return False
-        elif type(x) is not type(y) or (x != y and x == x):  # NaN equals nothing, itself included
-            return False
-    return True
+    if hasattr(x, "co_code"):
+        return _same_code(x, y)
+    if isinstance(x, tuple):
+        return len(x) == len(y) and all(_same_const(p, q) for p, q in zip(x, y))
+    if isinstance(x, frozenset):
+        return sorted(map(repr, x)) == sorted(map(repr, y))
+    if isinstance(x, (float, complex)):
+        return repr(x) == repr(y)
+    return x == y
+
+
+def _same_code(a, b) -> bool:  # noqa: ANN001
+    """Two code objects compiled from the same source text: same bytecode, names, signature shape
+    and constants (exactly, recursively)."""
+    if any(getattr(a, field, None) != getattr(b, field, None) for field in _CODE_FIELDS):
+        return False
+    return len(a.co_consts) == len(b.co_consts) and all(_same_const(x, y) for x, y in zip(a.co_consts, b.co_consts))
 
 
 def _codes_in(code):  # noqa: ANN001, ANN202
@@ -152,11 +167,14 @@ def _source_codes(filename: str, config) -> list:  # noqa: ANN001
 
 
 def _key(item, module: str) -> str:  # noqa: ANN001
+    # The identity is the code object the body runs (through every wrapper), so distinct
+    # functools.wraps wrappers of one test are one test (adversary r4 pass 11 A2).
+    code = _code(item)
     obj = getattr(item, "obj", None)
     obj = getattr(obj, "__func__", obj)
     cls = getattr(item, "cls", None)
     spec = getattr(item, "callspec", None)
-    ident = f"fn{id(obj)}" if obj is not None else item.nodeid
+    ident = f"code{id(code)}" if code is not None else f"fn{id(obj)}" if obj is not None else item.nodeid
     return "|".join((module, getattr(cls, "__qualname__", ""), ident, spec.id if spec is not None else ""))
 
 

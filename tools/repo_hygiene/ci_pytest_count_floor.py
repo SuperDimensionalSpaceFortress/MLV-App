@@ -128,19 +128,23 @@ def owning_step(classname: str, steps: dict) -> str | None:
     return best
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+def is_test_file_pin(pinned: str) -> bool:
+    """A pinned name whose last part has pytest's test file shape (``test_*`` / ``*_test``) names a
+    test FILE; any other pinned name is a package. Read from the committed name alone, never from
+    the checkout (adversary r4 pass 11 A3: with the pinned file absent, a filesystem test turned it
+    back into a package)."""
+    last = pinned.rsplit(".", 1)[-1]
+    return last.startswith("test_") or last.endswith("_test")
 
 
-def owning_file_step(module: str, steps: dict, root: Path = REPO_ROOT) -> str | None:
-    """``owning_step`` for a record row, whose name is a test FILE's dotted module: a pinned name
-    that is itself a ``.py`` file under ``root`` owns that file only, never a directory beside it
-    with the same name (adversary r4 pass 10 A1: test_demote_factory_bridge/foreign_tests.py)."""
+def owning_file_step(module: str, steps: dict) -> str | None:
+    """``owning_step`` for a record row, whose name is a test FILE's dotted module: a test file pin
+    owns that file only, never a directory beside it with the same name (adversary r4 pass 10 A1:
+    test_demote_factory_bridge/foreign_tests.py); a package pin owns its subtree."""
     best, best_len = None, -1
     for step, entry in steps.items():
         for pinned in entry["modules"]:
-            if module == pinned or (
-                module.startswith(pinned + ".") and not root.joinpath(*pinned.split(".")).with_suffix(".py").is_file()
-            ):
+            if module == pinned or (module.startswith(pinned + ".") and not is_test_file_pin(pinned)):
                 if len(pinned) > best_len:
                     best, best_len = step, len(pinned)
     return best
