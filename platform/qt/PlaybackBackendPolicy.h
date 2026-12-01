@@ -98,12 +98,14 @@ inline Backend readSetting( bool *stale )
     return parseSettingValue( set.contains( key ) ? set.value( key ) : QVariant(), stale );
 }
 
-/*! \brief Persists ONLY this key (as its token). */
-inline void writeSetting( Backend id )
+/*! \brief Persists ONLY this key (as its token). False when the store refused the write (adversary pass-2 A4 on 10a55068:
+ *  the menu must not report a choice the next start will not see). */
+inline bool writeSetting( Backend id )
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( QString::fromLatin1( kSettingsKey ), QString::fromLatin1( token( id ) ) );
     set.sync();
+    return set.status() == QSettings::NoError;
 }
 
 /*! \brief What the start-time CUDA probe (llrpGpuPlaybackReconPreloadBackend) found. */
@@ -139,7 +141,6 @@ struct Decision
     bool applyProfilingPreset = false;   // CrashForensics::applyCudaPlaybackProfilingEnvironment(true) (the base behaviour)
     bool fellBack = false;               // CUDA was chosen and is not usable: CPU in use
     bool clearManagedBackendEnv = false; // managed and nothing applied: remove GUI-marked backend values a parent left
-    bool cudaSuppressedAtStart = false;  // set by applyAtStartup: a GPU safe start was already in force at launch
     QString label;                       // the info label's backend ("" = nothing shown)
     QString reason;                      // the log's reason
 };
@@ -220,11 +221,13 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
     return d;
 }
 
-/*! \brief The label for now: a CUDA decision whose CUDA was suppressed during this session (device loss) reads CPU. */
-inline QString sessionLabel( const Decision &decision, bool cudaSuppressedNow )
+/*! \brief The label for now: a CUDA decision whose CUDA is suppressed now reads CPU. lostThisSession is the breaker's own
+ *  record (GpuDeviceLossBreaker::sessionLost); without one the suppression is a GPU safe start (adversary A5 on e901c6bf and
+ *  pass-2 A2 on 10a55068: a launch-time copy went stale once the safe start was lifted mid-session). */
+inline QString sessionLabel( const Decision &decision, bool cudaSuppressedNow, bool lostThisSession = true )
 {
     if( decision.managed && decision.effective == Backend::Cuda && cudaSuppressedNow )
-        return decision.cudaSuppressedAtStart ? QStringLiteral( "CPU (GPU safe start)" ) : QStringLiteral( "CPU (CUDA lost this session)" );
+        return lostThisSession ? QStringLiteral( "CPU (CUDA lost this session)" ) : QStringLiteral( "CPU (GPU safe start)" );
     return decision.label;
 }
 
@@ -286,13 +289,22 @@ inline QByteArray guiManagedMarker( const char *name )
     return QByteArray( name ) + QByteArrayLiteral( "_GUI_MANAGED" );
 }
 
+/*! \brief A *_GUI_MANAGED marker counts exactly as CrashForensics' unsetManagedEnv counts it (envFlagEnabled: non-empty after
+ *  trimming and not 0 / false / off / no), so "managed" here and "removed" there never disagree (pass-2 A1 on 10a55068). */
+inline bool guiManagedMarkerSet( const QByteArray &raw )
+{
+    const QByteArray value = raw.trimmed().toLower();
+    return !value.isEmpty() && value != QByteArrayLiteral( "0" ) && value != QByteArrayLiteral( "false" )
+        && value != QByteArrayLiteral( "off" ) && value != QByteArrayLiteral( "no" );
+}
+
 /*! \brief Any GPU request set to a non-empty value WITHOUT its *_GUI_MANAGED marker is the user's explicit request. */
 inline bool externalGpuEnvPresent( const std::function<QByteArray( const char * )> &get )
 {
     for( const char *name : kExternalGpuRequestEnvNames )
     {
         if( get( name ).isEmpty() ) continue;
-        if( get( guiManagedMarker( name ).constData() ).isEmpty() ) return true;
+        if( !guiManagedMarkerSet( get( guiManagedMarker( name ).constData() ) ) ) return true;
     }
     return false;
 }
@@ -302,8 +314,8 @@ inline bool externalGpuEnvPresent( const std::function<QByteArray( const char * 
 inline bool managedGpuEnvPresent( const std::function<QByteArray( const char * )> &get )
 {
     for( const char *name : kBackendEnvNames )
-        if( !get( guiManagedMarker( name ).constData() ).isEmpty() ) return true;
-    return !get( "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED" ).isEmpty();
+        if( guiManagedMarkerSet( get( guiManagedMarker( name ).constData() ) ) ) return true;
+    return guiManagedMarkerSet( get( "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED" ) );
 }
 
 } // namespace playback_backend

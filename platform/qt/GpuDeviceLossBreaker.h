@@ -70,6 +70,8 @@ QString currentNotice();
 
 /*! This launch started on the CPU route because of the persisted flag. */
 bool startedSafe();
+/* PLAYBACK-BACKEND-SETTING-UI-1: this process recorded a device loss (onFault). A suppression without one is a safe start. */
+bool sessionLost();
 
 /*! MLVAPP_GPU_FAULT_INJECT, read once (function-local static). */
 bool faultInjectArmed();

@@ -13801,6 +13801,13 @@ void MainWindow::playbackHandling(int timeDiff)
     }
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1: the backend the session runs now, for the info label, its relabel key and the menu. A CUDA
+// suppression reads as lost only when the breaker recorded a loss in this process (pass-2 A2); otherwise it is a safe start.
+static QString playbackBackendSessionLabel()
+{
+    return playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, GpuDeviceLossBreaker::sessionLost() );
+}
+
 void MainWindow::showPerformanceProfilingDialog( void )
 {
     QDialog dialog( this );
@@ -14163,7 +14170,7 @@ void MainWindow::initGui( void )
                 action->setEnabled( playback_backend::rowEnabled( row, stored, probe ) );
                 action->setChecked( row.id == stored );
             }
-            const QString label = playback_backend::sessionLabel( decision, llrpGpuCudaSuppressed() != 0 );
+            const QString label = playbackBackendSessionLabel();
             activeNow->setText( tr( "Active now: %1" ).arg( label.isEmpty() ? tr( "automation run" ) : label ) );
         };
         refreshBackendMenu();
@@ -14172,7 +14179,14 @@ void MainWindow::initGui( void )
         {
             const int i = action->data().toInt();
             if( i < 0 || i >= playback_backend::kRowCount ) return;
-            playback_backend::writeSetting( playback_backend::kRows[i].id );
+            if( !playback_backend::writeSetting( playback_backend::kRows[i].id ) )
+            {
+                // pass-2 A4: the store refused the write; the menu shows the stored choice again and says so
+                refreshBackendMenu();
+                statusBar()->showMessage( tr( "Playback backend could not be saved; the next start keeps %1" )
+                                              .arg( QString::fromLatin1( playback_backend::token( playback_backend::readSetting( nullptr ) ) ) ), 8000 );
+                return;
+            }
             refreshBackendMenu();
             statusBar()->showMessage( tr( "Playback backend set to %1; takes effect at next start" ).arg( action->text() ), 5000 );
         } );
@@ -25877,6 +25891,7 @@ void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus sta
     inputs.debayer = playbackInfoDebayerName();   // INFO-2 r1 (pass 21 A1): the shown name, so a debayer change relabels
     inputs.dualIsoOn = playbackInfoDualIsoOn();   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state, so the replacement frame relabels
     inputs.playbackRate = m_pMlvObject ? getPlaybackFramerate() : 0.0;   // INFO-2 r2 (pass 1 A8): the conform rate the fps field shows
+    inputs.backend = playbackBackendSessionLabel();   // PLAYBACK-BACKEND-SETTING-UI-1 (pass-2 A3): a CUDA loss relabels a CPU frame too
     if( inputs == m_playbackInfoInputs ) return;
     m_playbackInfoInputs = inputs;
     // r1 pass-3 A2: while playing, flushPlaybackInfoIfDue's 250 ms gate relabels, so a per-frame flip stays at most 4 Hz.
@@ -35352,7 +35367,7 @@ playback_info_label::Facts MainWindow::playbackInfoFacts( void )
     if( !m_fileLoaded || !m_pMlvObject ) return facts;   // no clip: callers show no info
     facts.gpuDisplay = gpuPreviewSurfaceActive();
     // PLAYBACK-BACKEND-SETTING-UI-1: the backend decided at this start ("" when none was: smoke, profile), CPU once CUDA was lost.
-    facts.backend = playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0 );
+    facts.backend = playbackBackendSessionLabel();
     if( m_lastPresentedRequestContextValid )
     {
         GpuPlaybackPipelineStatus status = GpuPlaybackPipelineStatus::Cpu;

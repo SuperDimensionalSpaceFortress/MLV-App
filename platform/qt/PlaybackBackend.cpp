@@ -79,7 +79,6 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
     }
 
     Decision decision = resolve( setting, probe, overrides );
-    decision.cudaSuppressedAtStart = llrpGpuCudaSuppressed() != 0;
     const char *applied = "none";
     if( decision.applyProfilingPreset )
     {
@@ -129,7 +128,6 @@ void profilingPresetChanged( bool presetOn )
         d.effective = Backend::Cuda;
         d.managed = true;
         d.applyProfilingPreset = true;
-        d.cudaSuppressedAtStart = s.start.cudaSuppressedAtStart;
         d.label = QStringLiteral( "CUDA (profiling preset)" );
         d.reason = QStringLiteral( "profiling preset turned on" );
         s.decision = d;

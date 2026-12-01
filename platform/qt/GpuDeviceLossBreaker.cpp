@@ -201,6 +201,11 @@ void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed)
         clearSafeStart(*settings, "cleared_driver_change");
 }
 
+bool sessionLost()
+{
+    return g_sessionLoss.load();
+}
+
 void userReenableGpu()
 {
     if (!g_installed) return;
