@@ -631,5 +631,89 @@ class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
                             for problem in problems), problems)
 
 
+# r6 (sol r5 B1, DC-01): a binding of a pinned input spelled THROUGH THE OBJECT or with a parenthesised declarator. The five spellings of the review
+# (`int *p = &this->m;`, `int ( &a ) = m;`, `int &a = this->m;`, and the same for the sibling members) returned [] from the full scan.
+_BINDING_MEMBERS = {   # member -> its declared type (MainWindow.h)
+    "m_playbackSmokeTargetPresentedFrames": "int", "m_playbackSmokeActive": "bool", "m_playRequiredSourceFrames": "int64_t",
+    "m_playRequestedSeconds": "double", "m_playPaceFps": "double", "m_playbackSmokeSessionId": "uint64_t",
+}
+# (name, the text before the member, using {T} for its type). Each one binds the member to a name or an address a later write can go through.
+_BINDING_QUALIFIERS = ("", "this->", "this ->", "( this )->", "( *this ).", "( this->", "(*this).")
+_BINDING_HEADS = {
+    "pointer": "{T} *p = &",
+    "pointer paren": "{T} *p = &( ",
+    "reference": "{T} &a = ",
+    "reference paren declarator": "{T} ( &a ) = ",
+    "reference brace init": "{T} &a{ ",
+    "reference call init": "{T} &a( ",
+    "paren declarator brace init": "{T} ( &a ){ ",
+    "paren declarator call init": "{T} ( &a )( ",
+    "forwarding reference": "auto &&a = ",
+    "paren forwarding reference": "{T} ( &&a ) = ",
+    "cast to reference": "static_cast<{T} &>( ",
+    "addressof": "std::addressof( ",
+    "ref wrapper": "std::ref( ",
+    "swap": "std::swap( ",
+    "pre-increment": "++",
+    "pre-decrement": "--",
+}
+
+
+class PinnedCaptureBindingQualifierTests(_PinnedCaptureCase):
+    @staticmethod
+    def _escapes(before: str, member: str) -> bool:
+        code = before + member
+        return aps._ESCAPE_BEFORE.search(aps._collapsed_before(code, len(before))) is not None
+
+    def test_r6_generated_bindings_through_the_object_are_escapes(self) -> None:
+        """Property: every binding head x every qualifier x every pinned member, checked against its construction (each one IS a binding, so the
+        oracle says escape). The bare member was the only operand the pre-r6 pattern knew."""
+        missed = []
+        checked = 0
+        for member, type_name in _BINDING_MEMBERS.items():
+            for head_name, head in _BINDING_HEADS.items():
+                for qualifier in _BINDING_QUALIFIERS:
+                    before = "x = 1; " + head.replace("{T}", type_name) + qualifier
+                    checked += 1
+                    if not self._escapes(before, member):
+                        missed.append(f"{head_name} / {qualifier!r} / {member}")
+        self.assertGreater(checked, 600)
+        self.assertEqual(missed, [])
+
+    def test_r6_generated_by_value_reads_through_the_object_are_not_escapes(self) -> None:
+        """Property, the other side: a read through the object that binds nothing stays a read (the oracle is the by-value spelling)."""
+        for member in _BINDING_MEMBERS:
+            for qualifier in ("", "this->", "( *this ).", "( this )->"):
+                for read in ("int v = ", "return ", "if( ", "foo( 1, ", "x == ", "y + ", "qMax( 0, ", "s << ", "z ? 1 : "):
+                    with self.subTest(member=member, qualifier=qualifier, read=read):
+                        self.assertFalse(self._escapes(read + qualifier, member), read + qualifier + member)
+
+    def test_r6_review_repro_qualified_pointer_to_the_target_is_caught(self) -> None:
+        mutated = self._insert_before(ARM_GUARD, "int *captureTargetPtr = &this->m_playbackSmokeTargetPresentedFrames; *captureTargetPtr = 0;")
+        problems = scan_app_play_sources(mutated)
+        self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
+
+    def test_r6_review_repro_parenthesised_reference_declarator_is_caught(self) -> None:
+        mutated = self._insert_before(ARM_GUARD, "int ( &captureTargetAlias ) = m_playbackSmokeTargetPresentedFrames; captureTargetAlias = 0;")
+        problems = scan_app_play_sources(mutated)
+        self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
+
+    def test_r6_review_repro_qualified_reference_initialiser_is_caught(self) -> None:
+        mutated = self._insert_before(ARM_GUARD, "int &captureTargetAlias = this->m_playbackSmokeTargetPresentedFrames; captureTargetAlias = 0;")
+        problems = scan_app_play_sources(mutated)
+        self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
+
+    def test_r6_sibling_members_with_a_qualified_binding_are_caught_by_the_full_scan(self) -> None:
+        """The sweep: the same qualified binding over each sibling input, through the full scan (the scanners are separate: the counter, the
+        requirement, the budget and the pace each have their own use loop)."""
+        for member, type_name in _BINDING_MEMBERS.items():
+            if member == "m_playbackSmokeTargetPresentedFrames":
+                continue
+            with self.subTest(member):
+                mutated = self._insert_before(ARM_GUARD, f"{type_name} *siblingPtr = &this->{member}; *siblingPtr = 0;")
+                problems = scan_app_play_sources(mutated)
+                self.assertTrue(any(f"{member} escapes" in problem for problem in problems), problems)
+
+
 if __name__ == "__main__":
     unittest.main()
