@@ -549,6 +549,65 @@ def test_c1_every_cim_probe_site_takes_its_timeout_from_the_deadline() -> None:
     assert "-OperationTimeoutSec $script:BuildGuardCimTimeoutSec" not in text
 
 
+# adversary pass 5 (sol) on 95501547: A1 an expired deadline still got a 1 s timeout, so the probe that runs after a slow earlier probe
+# (the process census, then the processor count) started a fresh blocking call after the deadline had passed. No CIM probe starts once
+# a positive deadline has passed: it reads as unreadable (memory 0, no peers, the old default of 4 processors) and the gate refuses.
+_STAND_IN_CIM = (
+    "$global:cimSeen = @()\n"
+    "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+    "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
+    "    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreePhysicalMemory = 62914560; FreeVirtualMemory = 41943040 } }\n"
+    "    if ($ClassName -eq 'Win32_Process') { return @() }\n"
+    "    [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }\n"
+)
+
+
+def test_c4_no_cim_probe_starts_after_the_deadline_has_passed(box) -> None:
+    done = _library_driver(
+        box,
+        _STAND_IN_CIM
+        + "$late = @{ DeadlineUtc = [DateTime]::UtcNow.AddSeconds(-1); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+        # (not $mem: the driver's own [string]$Mem parameter is the same variable, and would turn the result into a string)
+        "$memory = Get-BuildGuardMemory $late\n"
+        "$n = Get-BuildGuardActualProcessors $late\n"
+        "$null = Get-BuildGuardJobs $late $PID\n"
+        "Write-Output \"late seen=$($global:cimSeen.Count) mem=$($memory.PhysGB) procs=$n\"\n"
+        "$global:cimSeen = @()\n"
+        "$early = @{ DeadlineUtc = [DateTime]::UtcNow.AddSeconds(60); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+        "$memory = Get-BuildGuardMemory $early\n"
+        "$n = Get-BuildGuardActualProcessors $early\n"
+        "$null = Get-BuildGuardJobs $early $PID\n"
+        "Write-Output \"early seen=$($global:cimSeen.Count) mem=$($memory.PhysGB)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    # Past the deadline: none of the three probes is called; each reads as unreadable (fail closed).
+    assert "late seen=0 mem=0 procs=4\n" in done.stdout, done.stdout + done.stderr
+    # Control, a deadline still ahead: memory, processors, then the census and its own processor count are all asked.
+    assert "early seen=4 mem=60\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_c4_a_slow_process_census_does_not_start_the_processor_probe_after_the_deadline(box) -> None:
+    # The adversary's input: -DeadlineMinutes 0.01 (0.6 s), no seams, memory answers at once, the process census takes 0.8 s.
+    log = box["dir"] / "cim-c4.log"
+    done = _library_driver(
+        box,
+        "$opts.Remove('HostLogicalProcessors'); $opts.Remove('MemoryProbeFile'); $opts.Remove('ProcessTableFile')\n"
+        "$opts.DeadlineMinutes = 0.01\n"
+        "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+        f"    [IO.File]::AppendAllText('{log}', $ClassName + [Environment]::NewLine)\n"
+        "    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreePhysicalMemory = 62914560; FreeVirtualMemory = 41943040 } }\n"
+        "    if ($ClassName -eq 'Win32_Process') { Start-Sleep -Milliseconds 800; return @([pscustomobject]@{ ProcessId = 4242; ParentProcessId = 1; Name = 'notepad.exe'; CreationDate = [DateTime]::UtcNow }) }\n"
+        "    [pscustomobject]@{ NumberOfLogicalProcessors = 32 } }\n"
+        "Invoke-BuildGuard -Label 'c4' -NoSlot -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
+        str(box["lock"]),
+    )
+    seen = log.read_text(encoding="ascii").split() if log.exists() else []
+    assert "Win32_ComputerSystem" not in seen, (seen, done.stdout, done.stderr)
+    assert done.returncode == 3, (seen, done.stdout, done.stderr)
+    assert "BUILD_SLOT_BUSY" in done.stdout + done.stderr or "BUILD_MEM_REFUSED" in done.stdout + done.stderr, (seen, done.stdout, done.stderr)
+
+
 def test_a2_overrides_only_tighten_outside_a_test_seam(box) -> None:
     done = _library_driver(
         box,

@@ -505,6 +505,10 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         # A sample without a field reads 0 (fail closed), in a strict-mode host too (r6 sol B2 sweep).
         return @{ PhysGB = [double](Get-BuildGuardJsonField $samples[$i] 'freePhysGB'); CommitGB = [double](Get-BuildGuardJsonField $samples[$i] 'freeCommitGB') }
     }
+    if (Test-BuildGuardCimDeadlinePassed $Options) {
+        Write-BuildGuardLog 'memory probe skipped (the admission deadline has passed): reads 0 (fail closed)'
+        return @{ PhysGB = 0.0; CommitGB = 0.0 }
+    }
     $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
     if (-not $os) {
         Write-BuildGuardLog 'memory probe unreadable (Win32_OperatingSystem returned nothing): reads 0 (fail closed)'
@@ -553,6 +557,14 @@ function Get-BuildGuardCimTimeoutSec($Options) {
     return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)
 }
 
+function Test-BuildGuardCimDeadlinePassed($Options) {
+    # True once a positive admission deadline has passed: no CIM probe starts then (adversary 95501547-A1: an expired deadline still got the
+    # 1 s minimum, so the probe after a slow one began a fresh blocking call past it). The probe reads as unreadable, which fails closed,
+    # and the gate at the deadline refuses. No deadline (0 or less, or a standalone call) is never "passed".
+    if (-not ($Options -is [hashtable]) -or -not $Options.ContainsKey('DeadlineUtc') -or $null -eq $Options['DeadlineUtc']) { return $false }
+    return ([DateTime]::UtcNow -ge [DateTime]$Options['DeadlineUtc'])
+}
+
 function Resolve-BuildGuardActualProcessors {
     # Pure. [Environment]::ProcessorCount honours DOTNET_PROCESSOR_COUNT, so an inherited variable can read 64 on a 4 processor host
     # (adversary ff409d9f-A1). The host count is the LOWER of it and the OS's own figure; $OsCount = $null means the OS figure could
@@ -568,8 +580,10 @@ function Get-BuildGuardActualProcessors([hashtable]$Options) {
     $ErrorActionPreference = 'Stop'
     $os = $null
     try {
-        $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
-        if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
+        if (-not (Test-BuildGuardCimDeadlinePassed $Options)) {
+            $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
+            if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
+        }
     } catch { $os = $null }
     return Resolve-BuildGuardActualProcessors -EnvironmentCount ([Environment]::ProcessorCount) -OsCount $os
 }
@@ -654,6 +668,9 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
                 [pscustomobject]@{ ProcessId = Get-BuildGuardJsonField $r 'ProcessId'; ParentProcessId = Get-BuildGuardJsonField $r 'ParentProcessId'
                     Name = Get-BuildGuardJsonField $r 'Name'; CreationDate = Get-BuildGuardJsonField $r 'CreationDate' }
             })
+    } elseif (Test-BuildGuardCimDeadlinePassed $Options) {
+        $table = @()
+        Write-BuildGuardLog 'process table skipped (the admission deadline has passed): no peers counted'
     } else {
         $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue |
             Select-Object ProcessId, ParentProcessId, Name, CreationDate)
