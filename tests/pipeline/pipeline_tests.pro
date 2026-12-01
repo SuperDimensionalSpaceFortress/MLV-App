@@ -176,6 +176,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_visual_capture_source_hash.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_split_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_configure_cache.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dualiso_static_ev_lut.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_masks.cpp
