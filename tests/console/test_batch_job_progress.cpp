@@ -1129,6 +1129,49 @@ TEST(BatchProgressJson, AStartThatFitsBothGrammarsIsMarked)
     BatchProgressJson::resetForTests();
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r6, adversary pass r5 b77ee82b A1 (BatchProgressJson.cpp:708; siblings: the GRADE transfer
+ * text, RENDER_VERIFIED's container_probe, the RECEIPT path, the dark-frame name; fable r1 H1): a runner string with a line
+ * break that the translator is not told about was split at that break, into a cut event and a log line holding its tail.
+ * setKnownStrings tells the translator about such strings, so the coverage and framing check that keeps the clip and the
+ * START paths whole keeps them whole too. The json's input (the GRADE fingerprint of a transfer text "x\n*0.5", with the
+ * clip and the START paths set), the probe path sibling, then the setter's own contract: it replaces the earlier set, and
+ * resetForTests clears it. */
+TEST(BatchProgressJson, AKnownRunnerStringWithALineBreakStaysInItsRecord)
+{
+    const QString transfer = QStringLiteral("x\n*0.5");
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+    BatchProgressJson::setStartPaths(QStringLiteral("/c/A"), QStringLiteral("/out"), QStringLiteral("/tools/ffmpeg"));
+    BatchProgressJson::setKnownStrings(QStringList{ transfer });
+    const QString grade = QStringLiteral("[BATCH] GRADE exposure=0.0000 contrast=0.0000 transfer=") + transfer;
+    QList<QJsonObject> events = BatchProgressJson::translateText(grade + QStringLiteral("\n"));
+    ASSERT_EQ(1, (int)events.size());
+    ASSERT_EQ(std::string("fingerprint"), s(events.at(0).value("event").toString()));
+    ASSERT_EQ(std::string("grade"), s(events.at(0).value("kind").toString()));
+    ASSERT_EQ(s(transfer), s(events.at(0).value("transfer").toString()));
+
+    /* sibling: the probe executable's path, in the middle of RENDER_VERIFIED */
+    const QString probe = QStringLiteral("C:/tools/ff\nprobe");
+    BatchProgressJson::setKnownStrings(QStringList{ probe });
+    events = BatchProgressJson::translateText(QStringLiteral("[BATCH] RENDER_VERIFIED A decoded_frames=4 decoded_duration=0.2 "
+        "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=") + probe
+        + QStringLiteral(" probe_source=ffprobe codec=h264 container=mp4 sar=1:1 dar=1:1\n"));
+    ASSERT_EQ(1, (int)events.size());
+    ASSERT_EQ(std::string("render"), s(events.at(0).value("event").toString()));
+    ASSERT_EQ(s(probe), s(events.at(0).value("container_probe").toString()));
+    ASSERT_EQ(std::string("1:1"), s(events.at(0).value("dar").toString()));
+
+    /* the set replaces the earlier one: the transfer text is no longer known */
+    events = BatchProgressJson::translateText(grade + QStringLiteral("\n"));
+    ASSERT_EQ(2, (int)events.size());
+    /* and resetForTests clears it */
+    BatchProgressJson::setKnownStrings(QStringList{ transfer });
+    BatchProgressJson::resetForTests();
+    events = BatchProgressJson::translateText(grade + QStringLiteral("\n"));
+    ASSERT_EQ(2, (int)events.size());
+    BatchProgressJson::resetForTests();
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, adversary pass 07b6b322 A1 and A2 (BatchProgressJson.cpp:131, :517; siblings :152
  * :233 :252 :291 :303 :310 :354 :598): a free-text field in the MIDDLE of a runner record (RENDER_VERIFIED's
  * container_probe, the probe executable's path; START's input and output when the start paths are not known) used to be

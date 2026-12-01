@@ -1306,4 +1306,13 @@ TEST(ReceiptGradeEngine, TheTransferFunctionStepGuardsItsInputs)
     ReceiptGradeApplier::applyTransferFunction(f.processing(), QString(), &empty);
     ASSERT_TRUE(empty.unsupported.isEmpty());
     ASSERT_EQ(before.toStdString(), std::string(processingGetTransferFunction(f.processing())));
+    /* r5 (adversary r5 b77ee82b A1): a line break in the text is refused (the GUI field is one line; the GRADE record
+     * that would carry it is one line), though the native parser would take it as white space */
+    for( const QString &broken : { QStringLiteral("x\n*0.5"), QStringLiteral("x\r*0.5") } )
+    {
+        ReceiptGradeResult lf;
+        ReceiptGradeApplier::applyTransferFunction(f.processing(), broken, &lf);
+        ASSERT_TRUE(hasToken(lf, QStringLiteral("transfer-function-invalid:") + broken));
+        ASSERT_EQ(before.toStdString(), std::string(processingGetTransferFunction(f.processing())));
+    }
 }
