@@ -65,10 +65,12 @@ def _spawn_lines(source: str) -> list[int]:
     """Line numbers of every call to a subprocess spawn API, reached as ``subprocess.fn``, through a module alias, or by from-import."""
     tree = ast.parse(source)
     modules: set[str] = set()
+    table_owners: set[str] = set()  # the names `import sys [as x]` binds
     functions: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules.update((alias.asname or alias.name) for alias in node.names if alias.name == "subprocess")
+            table_owners.update((alias.asname or alias.name) for alias in node.names if alias.name in TABLE_OWNERS)
         elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             functions.update((alias.asname or alias.name) for alias in node.names if alias.name in SPAWN_APIS)
     lines = []
@@ -114,16 +116,18 @@ def _spawn_lines(source: str) -> list[int]:
                 lines.append(node.lineno)
             elif node.func.id in {"getattr", "eval", "exec", "vars"} and node.args:
                 first = node.args[0]
-                if (isinstance(first, ast.Name) and (first.id in modules or first.id in TABLE_OWNERS)) or (
-                        isinstance(first, ast.Constant) and first.value == "subprocess"):
+                if (isinstance(first, ast.Name) and first.id in modules) or (isinstance(first, ast.Constant) and first.value == "subprocess"):
                     lines.append(node.lineno)
         # r6 (adversary sol-r5 hardening, line 90): a subscript or call that names the module as a STRING is only the spelled-out case. The
         # class is the interpreter's module TABLE, which hands out any module under a key this scan cannot compute (`sys.modules['sub' + 'process']`,
         # a name held in a variable, `table = sys.modules`, `from sys import modules`, `vars(sys)`, `sys.__dict__`). Naming the table is the offender,
         # as naming `__import__` is. This is a lint over two files that have no use for the table, not a proof about arbitrary code.
+        # d3892cc2-A1: the owner of the table is held to the same rule as the subprocess module above: used only as `sys.<attribute>`, under any
+        # import alias; a bare use (`vars(system)`, `s = sys`, `go(sys)`) hands it on under a name this scan does not follow.
         if (isinstance(node, ast.Attribute) and (node.attr == "modules" or (node.attr == "__dict__" and isinstance(node.value, ast.Name)
-                                                                              and node.value.id in TABLE_OWNERS))) or (
-                isinstance(node, ast.ImportFrom) and node.module in TABLE_OWNERS and any(a.name in {"modules", "__dict__", "*"} for a in node.names)):
+                                                                              and node.value.id in table_owners))) or (
+                isinstance(node, ast.ImportFrom) and node.module in TABLE_OWNERS and any(a.name in {"modules", "__dict__", "*"} for a in node.names)) or (
+                isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in table_owners and id(node) not in attribute_bases):
             lines.append(node.lineno)
     return sorted(set(lines))
 
@@ -403,6 +407,12 @@ class SharedGitHelperTests(unittest.TestCase):
             "vars(sys)": "import sys\nvars(sys)['modules']['sub' + 'process'].run(['git'])\n",
             "getattr(sys, computed)": "import sys\ngetattr(sys, 'mod' + 'ules')['sub' + 'process'].run(['git'])\n",
             "sys.__dict__": "import sys\nsys.__dict__['modules']['sub' + 'process'].run(['git'])\n",
+            # adversary d3892cc2-A1 (minor, introduced, same scanner): the table's owner reached under another NAME is the same class as the
+            # module alias rows above: any bare use of `sys` (not `sys.<attr>`) hands it on under a name this scan does not follow
+            "sys under an alias": "import sys as system\nvars(system)['modules']['sub' + 'process'].run(['git', '--version'])\n",
+            "sys assigned to a name": "import sys\ns = sys\nvars(s)['modules']['sub' + 'process'].run(['git'])\n",
+            "sys alias __dict__": "import sys as system\nsystem.__dict__['modules']['sub' + 'process'].run(['git'])\n",
+            "sys passed to a function": "import sys\ndef go(m):\n    return m.modules['sub' + 'process']\ngo(sys).run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
