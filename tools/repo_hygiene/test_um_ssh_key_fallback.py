@@ -21,7 +21,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 UM_SSH = REPO / "tools" / "profiling" / "um-ssh.ps1"
-RUN_DEADLINE = 120  # seconds for one cold pwsh start plus the resolution; it never touches the network
+RUN_DEADLINE = 120  # seconds for one cold pwsh start plus the resolution (only the TEST-NET UNC cases touch the network)
+UNC_KEY = "\\\\192.0.2.1\\um-ssh-test\\id"  # TEST-NET-1 (RFC 5737): no host answers, so the SMB stat stalls or fails
 
 
 @unittest.skipUnless(sys.platform == "win32", "um-ssh.ps1 is Windows-only")
@@ -49,12 +50,14 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         path.write_text("placeholder, not a key\n", encoding="ascii")
         return path
 
-    def _resolve(self, env_key=None, key_path=None, profile=None, extra=(), eap_stop=False):
+    def _resolve(self, env_key=None, key_path=None, profile=None, extra=(), eap_stop=False, shell=None,
+                 resolve_only=True, ssh_path=None):
         env = dict(os.environ, USERPROFILE=str(profile if profile is not None else self.profile))
         env.pop("MLV_UM_SSH_KEY", None)
         if env_key is not None:
             env["MLV_UM_SSH_KEY"] = str(env_key)
-        script_args = ["-Command", "x", "-ResolveKeyOnly", "-SshPath", str(self.tmp / "no-such-ssh.exe")] + list(extra)
+        script_args = ["-Command", "x"] + (["-ResolveKeyOnly"] if resolve_only else [])
+        script_args += ["-SshPath", str(ssh_path or (self.tmp / "no-such-ssh.exe"))] + list(extra)
         if key_path is not None:
             script_args += ["-KeyPath", str(key_path)]
         if eap_stop:
@@ -64,7 +67,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             inner = "$ErrorActionPreference = 'Stop'; & '%s' %s; exit $LASTEXITCODE" % (str(self.script).replace("'", "''"), quoted)
             args = [self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner]
         else:
-            args = [self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script)] + script_args
+            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script)] + script_args
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
         return result.returncode, result.stdout.strip(), result.stdout + result.stderr
@@ -195,26 +198,102 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             self._assert_chosen(self.fleet_key, env_key="~/.ssh/id_ed25519_fleet")
 
     def test_P2A2_a_stalled_receipt_path_cannot_hold_the_call_past_the_bound(self):
-        """P2 A2: after a resolution timeout the receipt write to an unreachable UNC ran unbounded."""
+        """P2 A2: after a resolution timeout the receipt write to an unreachable UNC ran unbounded.
+
+        r2 A5: a fleet key is placed, so a host that fails the TEST-NET stat fast resolves it (exit 0) instead of
+        failing with exit 1 for want of any key.
+        """
+        self._place(self.fleet_key)
         bound = 3
         started = time.monotonic()
-        rc, out, text = self._resolve(env_key="\\\\192.0.2.1\\um-ssh-test\\id",
+        rc, out, text = self._resolve(env_key=UNC_KEY,
                                       extra=["-TimeoutSeconds", str(bound), "-ReceiptPath", "\\\\192.0.2.1\\um-ssh-test\\receipt.json"])
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, bound + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
-        if rc != 0:
+        if rc == 0:
+            self.assertEqual(out, str(self.fleet_key), text)
+        else:
             self.assertEqual(rc, 124, text)
             self.assertIn("um-ssh TIMEOUT: wall-clock bound of %d s" % bound, text)
 
-    def test_P2A2_a_local_receipt_is_still_written_at_a_resolution_timeout(self):
+    # ---- adversary r1 pass 3 (sol), fixed in r2 -------------------------------------------------------
+
+    def test_R2A1_windows_powershell_51_resolves_every_candidate_kind(self):
+        """r2 A1: the two-argument GetFullPath is .NET Core only, so Windows PowerShell 5.1 read every key as missing."""
+        winps = shutil.which("powershell")
+        if not winps:
+            self.skipTest("Windows PowerShell 5.1 (powershell.exe) not installed")
+        self._place(self.fleet_key)
+        self._place(self.env_key)
+        self._place(self.explicit_key)
+        self._place(self.tmp / "rel" / "id_rel")
+        cases = [
+            ("explicit absolute -KeyPath", dict(key_path=self.explicit_key), self.explicit_key),
+            ("relative -KeyPath", dict(key_path=Path("rel") / "id_rel"), self.tmp / "rel" / "id_rel"),
+            ("~ -KeyPath", dict(key_path="~\\.ssh\\id_ed25519_fleet"), self.fleet_key),
+            ("MLV_UM_SSH_KEY", dict(env_key=self.env_key), self.env_key),
+            ("fleet key fallback", dict(), self.fleet_key),
+            ("provider path is not a key", dict(env_key="Env:COMSPEC"), self.fleet_key),
+        ]
+        for name, kwargs, expected in cases:
+            with self.subTest(case=name):
+                self._assert_chosen(expected, shell=winps, **kwargs)
+        self._place(self.vm_key)
+        with self.subTest(case="VM key wins"):
+            self._assert_chosen(self.vm_key, shell=winps, env_key=self.env_key)
+
+    def test_R2A2_every_step_after_a_bounded_wait_rechecks_the_deadline(self):
+        """r2 A2: the remaining budget went stale between a Wait and the next step, so expired work could still
+        print a key (exit 0) or start ssh. The deadline is re-read after each bounded existence check, before the
+        -ResolveKeyOnly print and immediately before ssh starts.
+
+        A source pin: no local file operation is slow enough to land a check across the bound deterministically.
+        """
+        lines = UM_SSH.read_text(encoding="utf-8").splitlines()
+        code = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+
+        def previous_code_line(predicate):
+            idx = next(i for i, l in enumerate(code) if predicate(l))
+            return code[idx - 1]
+
+        wait_lines = [l for l in code if ".Wait(" in l and "$check" in l]
+        self.assertEqual(len(wait_lines), 1, wait_lines)
+        self.assertIn("Test-UmSshExpired", wait_lines[0], "the existence check must re-read the clock after its Wait")
+        self.assertIn("Test-UmSshExpired", previous_code_line(lambda l: l.startswith("if ($ResolveKeyOnly)")))
+        self.assertIn("Test-UmSshExpired", previous_code_line(lambda l: "[System.Diagnostics.Process]::Start(" in l))
+
+    def test_R2A3_a_resolution_timeout_writes_no_receipt_and_ends_by_the_bound(self):
+        """r2 A3/A4: the resolution-timeout receipt (an r1 addition) brought unbounded UNC I/O and a literal ~ with
+        it. r2 drops it: a resolution timeout started no ssh process, so it reports on stderr only and exits 124."""
+        self._place(self.fleet_key)
         receipt = self.tmp / "receipt.json"
-        rc, out, text = self._resolve(env_key="\\\\192.0.2.1\\um-ssh-test\\id",
-                                      extra=["-TimeoutSeconds", "2", "-ReceiptPath", str(receipt)])
+        bound = 2
+        started = time.monotonic()
+        rc, out, text = self._resolve(env_key=UNC_KEY, extra=["-TimeoutSeconds", str(bound), "-ReceiptPath", str(receipt)])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, bound + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
         if rc == 0:
-            self.skipTest("this host failed the TEST-NET UNC stat fast; no timeout to receipt")
+            self.assertEqual(out, str(self.fleet_key), text)
+            self.skipTest("this host failed the TEST-NET UNC stat fast; no resolution timeout happened")
         self.assertEqual(rc, 124, text)
-        self.assertTrue(receipt.is_file(), text)
-        self.assertIn("resolving the private key", receipt.read_text(encoding="ascii"))
+        self.assertIn("resolving the private key", text)
+        self.assertFalse(receipt.exists(), "a resolution timeout must not write a receipt\n" + text)
+
+    def test_R2A4_an_ssh_timeout_receipt_still_expands_tilde(self):
+        """r2 A4: r1's receipt writer used GetFullPath, which treats ~ literally; the base Set-Content expanded it."""
+        self._place(self.fleet_key)
+        fake_ssh = self.tmp / "hung-ssh.cmd"
+        fake_ssh.write_text("@ping -n 120 127.0.0.1 >nul\r\n", encoding="ascii")
+        started = time.monotonic()
+        rc, out, text = self._resolve(resolve_only=False, ssh_path=fake_ssh,
+                                      extra=["-TimeoutSeconds", "2", "-ReceiptPath", "~\\um-timeout.json"])
+        elapsed = time.monotonic() - started
+        self.assertEqual(rc, 124, text)
+        self.assertLess(elapsed, 60, text)
+        receipt = self.profile / "um-timeout.json"
+        self.assertTrue(receipt.is_file(), "no receipt under the home folder\n" + text)
+        self.assertFalse((self.tmp / "~").exists(), "~ was taken as a literal folder name")
+        self.assertIn("ssh still running", receipt.read_text(encoding="ascii"))
 
     def test_P2A3_unicode_line_separators_keep_the_error_one_line(self):
         for sep in (" ", " ", "\u0085"):
