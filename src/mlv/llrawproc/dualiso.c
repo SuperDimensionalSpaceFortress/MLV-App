@@ -2942,10 +2942,13 @@ static dualiso_static_ev_lut_t g_dualiso_amaze_ev_lut = { -1, -1, { 0 }, { 0 } }
 static pthread_mutex_t g_dualiso_mean23_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
 static dualiso_static_ev_lut_t g_dualiso_mean23_ev_lut = { -1, -1, { 0 }, { 0 } };
 
-/* Caller holds the site's mutex. Returns ev2raw (ev2raw_0 + 10*EV_RESOLUTION). */
+/* Caller holds the site's mutex. Returns ev2raw (ev2raw_0 + 10*EV_RESOLUTION).
+ * Keyed on every input of build_ev2raw_lut: black, and white (ev2raw clamps to
+ * white from raw2ev[white] up), so a clip with the same black and a different
+ * white never reads the previous clip's table. */
 static int * dualiso_static_ev_lut_ensure_locked(dualiso_static_ev_lut_t * lut, int black, int white)
 {
-    if (black != lut->black)
+    if (black != lut->black || white != lut->white)
     {
         build_ev2raw_lut(lut->raw2ev, lut->ev2raw_0, black, white);
         lut->black = black;
