@@ -96,7 +96,8 @@ void GraphicsZoomView::setLookLabelBarShown(bool shown)
     QRect dirty = m_lookLabelOwedRect.united( refreshLookLabelPixmap() );
     m_lookLabelBarShown = shown;
     dirty = dirty.united( refreshLookLabelPixmap() );
-    if( m_lookLabelText.isEmpty() ) return;
+    // Adversary r1 A2: no label and nothing owed paints nothing; a cleared label stored without a paint still owes its old rect.
+    if( m_lookLabelText.isEmpty() && !m_lookLabelPaintOwed ) return;
     switch( playback_info_label::cpuLabelPaint( true, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )
     {
     case playback_info_label::CpuLabelPaint::LabelRects: viewport()->update( dirty ); break;

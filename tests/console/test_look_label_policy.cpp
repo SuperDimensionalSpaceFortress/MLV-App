@@ -2057,6 +2057,10 @@ TEST(LookLabelWiring, BothSurfacesPlaceTheLabelAboveTheShownBar)
     const int flipAt = lift.indexOf(QStringLiteral("m_lookLabelBarShown = shown;"));
     const int newRectAt = lift.indexOf(QStringLiteral("dirty = dirty.united( refreshLookLabelPixmap() );"));
     ASSERT_TRUE(oldRectAt >= 0 && flipAt > oldRectAt && newRectAt > flipAt);
+    // Adversary r1 A2 (dc06eaa1): a cleared label stored without a paint leaves its old rect owed; the transition pays it rather
+    // than returning on the empty text. With no label and nothing owed it paints nothing.
+    ASSERT_TRUE(lift.contains(QStringLiteral("if( m_lookLabelText.isEmpty() && !m_lookLabelPaintOwed ) return;")));
+    ASSERT_FALSE(lift.contains(QStringLiteral("if( m_lookLabelText.isEmpty() ) return;")));
     const QString header = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("void setLookLabelBarShown(bool shown);")));
     ASSERT_TRUE(header.contains(QStringLiteral("bool m_lookLabelBarShown = false;")));
