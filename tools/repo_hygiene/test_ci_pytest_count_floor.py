@@ -1271,6 +1271,64 @@ class CommittedBaselineTests(unittest.TestCase):
                 self.assertFalse(plugin._same_code(target, original))
                 self.assertNotEqual(plugin._digest(target), plugin._digest(original))
 
+    def test_code_fields_outside_the_compared_set_are_part_of_the_body(self) -> None:
+        # Adversary r6 pass 16 A1 on 9c4b6849 (literal input): 43 tests that fail unless their own
+        # code's co_stacksize is 1000, given co_stacksize=1000 after collection; and the sibling, tests
+        # that fail while f_lineno is set, given co_linetable=b"". Neither field was walked.
+        for check, field, value in (("sys._getframe().f_code.co_stacksize != 1000", "co_stacksize", "1000"),
+                                    ("sys._getframe().f_lineno is not None", "co_linetable", "b''")):
+            with self.subTest(field=field):
+                tests = "import sys\n\n" + "".join(f"def test_{i}():\n    if {check}:\n"
+                                                    f"        raise AssertionError('source fails')\n\n" for i in range(43))
+                conftest = ("def pytest_collection_modifyitems(config, items):\n    for item in items:\n"
+                            f"        item.obj.__code__ = item.obj.__code__.replace({field}={value})\n")
+                problems, _ = self.run_demote(tests, conftest)
+                self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+                self.assertFalse(any("failed or errored" in p for p in problems), problems)
+        # The class: every data field of a code object on this Python is walked (methods such as
+        # co_lines / co_positions, and co_lnotab, are views of co_linetable).
+        import types
+
+        plugin = importlib.import_module(PLUGIN)
+        sample = compile("def f():\n    pass\n", "x.py", "exec")
+        fields = {name for name in dir(sample) if name.startswith("co_") and name not in ("co_consts", "co_lnotab")
+                  and not callable(getattr(sample, name))}
+        self.assertLessEqual(fields, set(plugin._CODE_FIELDS))
+        self.assertIs(type(sample), types.CodeType)
+
+    def test_a_frozenset_constant_iterating_in_another_order_is_not_the_files_code(self) -> None:
+        # Adversary r6 pass 16 A2 on 9c4b6849 (literal input): 43 tests that iterate {0, 8, 16} and
+        # fail on 0 first, given frozenset([8, 0, 16]) (same members, iterates 8 first) after
+        # collection; frozensets were walked in sorted order, so the altered code read as the file's.
+        tests = "".join(f"def test_{i}():\n    for x in {{0, 8, 16}}:\n        if x == 0:\n"
+                        f"            raise AssertionError('source fails')\n        return\n\n" for i in range(43))
+        conftest = ("def pytest_collection_modifyitems(config, items):\n    for item in items:\n"
+                    "        code = item.obj.__code__\n"
+                    "        item.obj.__code__ = code.replace(co_consts=tuple(frozenset([8, 0, 16]) if type(c) is frozenset\n"
+                    "                                                         else c for c in code.co_consts))\n")
+        problems, _ = self.run_demote(tests, conftest)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        self.assertFalse(any("failed or errored" in p for p in problems), problems)
+        # The other side: the file's code loaded from a pyc (marshal sorts a frozenset's members, so
+        # {16, 8, 0} iterates 16, 8, 0 fresh and 0, 8, 16 after the round trip) is still the file's own.
+        import marshal
+
+        plugin = importlib.import_module(PLUGIN)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "test_order.py")
+            path.write_text("def test_order():\n    for x in {16, 8, 0}:\n        return x\n", encoding="utf-8")
+            module = compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
+            fresh = next(c for c in module.co_consts if type(c) is type(module))
+            loaded = marshal.loads(marshal.dumps(fresh))
+            orders = [list(next(c for c in code.co_consts if type(c) is frozenset)) for code in (fresh, loaded)]
+            bodies = plugin._Bodies(Path(tmp).resolve(), None)
+            (field_fresh, key_fresh), (field_loaded, key_loaded) = bodies.identify(fresh), bodies.identify(loaded)
+        self.assertNotEqual(orders[0], orders[1])
+        self.assertEqual((field_fresh, field_loaded), ("test_order", "test_order"))
+        self.assertEqual(key_fresh, key_loaded)
+        self.assertFalse(plugin._same_const(frozenset([8, 0, 16]), frozenset([0, 8, 16])))
+        self.assertTrue(plugin._same_const(frozenset([0, 8, 16]), frozenset([0, 8, 16])))
+
     BIG = "0x" + "f" * 4000  # about 4817 decimal digits: past the 4300-digit int<->str limit
 
     def test_a_test_with_an_int_past_the_str_digit_limit_is_recorded(self) -> None:
