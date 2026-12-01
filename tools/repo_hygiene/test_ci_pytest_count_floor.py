@@ -1553,7 +1553,7 @@ class CommittedBaselineTests(unittest.TestCase):
             later_body = next(c for c in later.co_consts if type(c) is types.CodeType)
             self.assertIsNot(later_body.co_qualname, later_body.co_consts[0])  # two objects in the later compile
         self.assertEqual(field, "test_qualname")
-        self.assertTrue(key.startswith(f"body:test_qualname:{name}:1:0:"), key)
+        self.assertTrue(key.startswith(f"body:test_qualname:{name}:1:"), key)
 
     BIG = "0x" + "f" * 4000  # about 4817 decimal digits: past the 4300-digit int<->str limit
 

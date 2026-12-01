@@ -364,23 +364,36 @@ class _Bodies:
                     if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
             for own in here:
                 if type(own) is types.CodeType and self._own_walk(own) == (mine, True):
-                    # The plain counterpart is the plain compile's function defined by the SAME source
-                    # node: same name, first line and source span (adversary r7 pass 19 A1: pytest's
-                    # rewrite keeps a lambda inside `assert True or ...` that the plain compile folds
-                    # away, so an ordinal at a line paired it with the lambda beside it). The ordinal
-                    # only orders functions that share a span; a function with no plain counterpart
-                    # is its own body.
-                    span = spans.get(id(own))
-                    ordinal = next(n for n, same in enumerate(c for c in here if spans.get(id(c)) == span)
-                                   if same is own)
-                    plain_spans = self._spans(compiles[0])
-                    plain = [p for p in _codes_in(compiles[0]) if p.co_name == code.co_name
-                             and p.co_firstlineno == code.co_firstlineno and plain_spans.get(id(p)) == span]
-                    body = plain[ordinal] if ordinal < len(plain) else own
+                    body = self._plain_body(own, here, spans, compiles[0])
                     qualname = getattr(body, "co_qualname", body.co_name)
                     return dotted, (f"body:{os.path.normcase(dotted)}:{qualname}:{body.co_firstlineno}:"
-                                    f"{ordinal}:{span}:{_digest_of(self._own_walk(body)[0])}")
+                                    f"{_digest_of(self._own_walk(body)[0])}")
         return f"!source-mismatch={dotted}", f"foreign:{_digest_of(mine)}"
+
+    def _plain_body(self, own, here: list, spans: dict[int, str], plain_module):  # noqa: ANN001, ANN202
+        """The function whose plain compile names the body of ``own`` (a function of one of the file's
+        compiles, ``here`` its compile's functions of the same name and first line). The body is the
+        digest of a walk, so two functions are one body exactly when they walk the same; pairing only
+        maps an assert-rewritten function to its plain compile:
+
+        - ``own`` itself when the plain compile has a function of that name and line that walks the
+          same (every function the rewrite leaves alone: lambdas, nested functions without asserts);
+        - otherwise the plain compile's function defined by the same source node, when exactly one
+          function of ``own``'s compile and exactly one of the plain compile have that name, line and
+          source span (``_spans``): a def the rewrite changed;
+        - otherwise ``own``: a function only the rewrite keeps (a lambda inside ``assert True or ...``,
+          adversary r7 pass 19 A1), or one whose span is not unique, as without column positions
+          (``-X no_debug_ranges``, r7 pass 20 A1), is its own body, never its neighbour's."""
+        mine = self._own_walk(own)
+        plain_spans = self._spans(plain_module)
+        plain = [p for p in _codes_in(plain_module)
+                 if p.co_name == own.co_name and p.co_firstlineno == own.co_firstlineno]
+        if any(self._own_walk(p) == mine for p in plain):
+            return own
+        span = spans.get(id(own))
+        mates = [c for c in here if spans.get(id(c)) == span]
+        twins = [p for p in plain if plain_spans.get(id(p)) == span]
+        return twins[0] if span is not None and len(mates) == 1 and len(twins) == 1 else own
 
     def _spans(self, module_code) -> dict[int, str]:  # noqa: ANN001
         """id(function of a file's own compile) -> the source span of the node that defines it: the
@@ -412,9 +425,13 @@ def _key(item, module: str, body: str) -> str:  # noqa: ANN001
     # The identity is the test body ``_Bodies.identify`` read from the file's own text (through every
     # wrapper), never an object: distinct functools.wraps wrappers of one test (adversary r4 pass 11
     # A2) and equivalent copies of its code object (r5: sol r4 A1) are one test.
+    # The parts are encoded one to one (a JSON array, an absent class or callspec as null): a "|"
+    # join let a class qualname and a parametrize id trade text, and an absent id equal an empty one
+    # (adversary r7 pass 20 A2/A3).
     cls = getattr(item, "cls", None)
     spec = getattr(item, "callspec", None)
-    return "|".join((module, getattr(cls, "__qualname__", ""), body, spec.id if spec is not None else ""))
+    return json.dumps([module, None if cls is None else str(getattr(cls, "__qualname__", "")), body,
+                       None if spec is None else str(spec.id)])
 
 
 class _Recorder:
