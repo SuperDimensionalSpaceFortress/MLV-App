@@ -13,9 +13,11 @@
  * partition must give the bytes threads=1 gives. The workers now share the tiles of one
  * full-frame grid (amazeinfo_t tile_first / tile_stride).
  *
- * Scope: the AMaZE partition (the `threads` argument). The OpenMP team is a separate
- * axis: DualIsoPipeline.Full20OutputIsByteIdenticalAcrossPartitionTeams pins it on the
- * fixture clips.
+ * Scope: the AMaZE partition (the `threads` argument) and, from r2, the OpenMP team:
+ * the squeeze copy before AMaZE raced on the squeezed rows the last dark rows and the
+ * first bright rows share (hosted CI: 1299 px at team 16), so it now writes each of
+ * them from the last row in row order only. DualIsoPipeline.
+ * Full20OutputIsByteIdenticalAcrossPartitionTeams pins the team on the fixture clips.
  */
 
 #include "../common/minitest.h"
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <omp.h>
 
@@ -196,6 +199,8 @@ TEST(DualIsoAmazePartition, SyntheticFrameIsPartitionIndependentUnderWideOmpTeam
     const struct raw_info raw = amaze_partition_synthetic_raw_info(512, 512);
     const std::vector<uint16_t> source = amaze_partition_synthetic_frame(raw);
     AmazePartitionOmpScope omp_scope(16);
+    std::fprintf(stderr, "[amaze-partition] omp16 entry omp_get_max_threads=%d omp_get_num_procs=%d OMP_NUM_THREADS=%s\n",
+                 omp_get_max_threads(), omp_get_num_procs(), qgetenv("OMP_NUM_THREADS").constData());
     std::vector<uint16_t> one;
     std::vector<uint16_t> sixteen;
     ASSERT_TRUE(amaze_partition_run(raw, source, 1, 800, &one));
@@ -203,6 +208,66 @@ TEST(DualIsoAmazePartition, SyntheticFrameIsPartitionIndependentUnderWideOmpTeam
     const size_t differing = amaze_partition_count_differing(one, sixteen);
     std::fprintf(stderr, "[amaze-partition] omp16: threads16 differing_vs_threads1=%zu\n", differing);
     ASSERT_EQ(static_cast<size_t>(0), differing);
+}
+
+// r2 (hosted CI run 46717099963: the wide-team test above saw 1299 px): the squeeze
+// copy in amaze_interpolate wrote the squeezed rows the last dark rows and the first
+// bright rows share from both rows at once, so under an OpenMP team of 8 or more the
+// output flipped from run to run. Every team size, at threads 1 and 16, repeated, must
+// give the team-1 threads=1 bytes. The rows that differ are printed so a failure names
+// the squeezed seam it came from.
+TEST(DualIsoAmazePartition, SyntheticFrameIsOmpTeamIndependent)
+{
+    const struct raw_info raw = amaze_partition_synthetic_raw_info(512, 512);
+    const std::vector<uint16_t> source = amaze_partition_synthetic_frame(raw);
+    std::fprintf(stderr, "[amaze-omp-team] entry omp_get_max_threads=%d omp_get_num_procs=%d omp_get_dynamic=%d "
+                         "omp_get_thread_limit=%d OMP_NUM_THREADS=%s OMP_DYNAMIC=%s OMP_WAIT_POLICY=%s\n",
+                 omp_get_max_threads(), omp_get_num_procs(), omp_get_dynamic(), omp_get_thread_limit(),
+                 qgetenv("OMP_NUM_THREADS").constData(), qgetenv("OMP_DYNAMIC").constData(),
+                 qgetenv("OMP_WAIT_POLICY").constData());
+    std::vector<uint16_t> reference;
+    {
+        AmazePartitionOmpScope omp_scope(1);
+        ASSERT_TRUE(amaze_partition_run(raw, source, 1, 800, &reference));
+    }
+    const int teams[] = { 2, 3, 4, 8, 16, std::max(1, omp_get_num_procs()) };
+    // MLVAPP_AMAZE_OMP_SWEEP=1 widens the partitions to every threads 1..16 (evidence).
+    std::vector<int> partitions = { 1, 3, 7, 16 };
+    if (!qgetenv("MLVAPP_AMAZE_OMP_SWEEP").isEmpty())
+    {
+        partitions.clear();
+        for (int t = 1; t <= 16; t++) partitions.push_back(t);
+    }
+    static const int kRepeats = 4;
+    size_t total_differing = 0;
+    for (int team : teams)
+    {
+        AmazePartitionOmpScope omp_scope(team);
+        for (int threads : partitions)
+        {
+            for (int r = 0; r < kRepeats; r++)
+            {
+                std::vector<uint16_t> out;
+                ASSERT_TRUE(amaze_partition_run(raw, source, threads, 800, &out));
+                ASSERT_EQ(reference.size(), out.size());
+                size_t differing = 0;
+                std::string rows;
+                int last_row = -1;
+                for (size_t i = 0; i < out.size(); i++)
+                {
+                    if (out[i] == reference[i]) continue;
+                    differing++;
+                    const int row = static_cast<int>(i / static_cast<size_t>(raw.width));
+                    if (row != last_row && rows.size() < 200) { rows += std::to_string(row) + ","; last_row = row; }
+                }
+                if (differing != 0 || r == 0)
+                    std::fprintf(stderr, "[amaze-omp-team] team=%d threads=%d repeat=%d differing_vs_team1_threads1=%zu rows=%s\n",
+                                 team, threads, r, differing, rows.c_str());
+                total_differing += differing;
+            }
+        }
+    }
+    ASSERT_EQ(static_cast<size_t>(0), total_differing);
 }
 
 // Evidence for the PR, opt-in: MLVAPP_AMAZE_PARTITION_CLIP=<clip path> runs frame 0 of a

@@ -3271,10 +3271,28 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         dualiso_debug_elapsed_ms(amaze_stage_start);
 
     amaze_stage_start = mlv_stage_timing_now();
+    /* The dark rows pack from their first row's index and the bright rows from h/4*2,
+     * so the last dark rows and the first bright rows share squeezed rows (h/2 and
+     * h/2+1 for h=512 and is_bright {1,1,0,0}). In row order the later row writes
+     * last; under an OpenMP team the two writes raced, so the output depended on the
+     * team and changed from run to run (DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 r2:
+     * 1299 px at team 16). Only the last row that maps to a squeezed row writes it,
+     * which is the row-order (team 1) result. */
+    unsigned char squeezed_claimed[h];
+    unsigned char row_writes_squeezed[h];
+    memset(squeezed_claimed, 0, (size_t)h);
+    for (int y = h - 1; y >= 0; y--)
+    {
+        row_writes_squeezed[y] = 0;
+        if (squeezed[y] < 0 || squeezed_claimed[squeezed[y]])
+            continue;
+        squeezed_claimed[squeezed[y]] = 1;
+        row_writes_squeezed[y] = 1;
+    }
     #pragma omp parallel for
     for (int y = 0; y < h; y ++)
     {
-        if (squeezed[y] < 0)
+        if (!row_writes_squeezed[y])
             continue;
 
         const uint32_t * src_row = raw_buffer_32 + (size_t)y * (size_t)w;
