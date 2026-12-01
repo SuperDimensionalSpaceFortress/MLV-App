@@ -58,7 +58,8 @@ public:
      * processingSetTransferFunction only when raw_processing.c's ternary rewrite takes it; otherwise, and when the
      * native parser refuses it, it appends "transfer-function-invalid:<text>" to result->unsupported and the engine
      * keeps the function it had. r4: exposed so a test can check many expressions without a whole grade each (one
-     * applyGrade re-runs the 65536-entry gamma table dozens of times). */
+     * applyGrade re-runs the 65536-entry gamma table dozens of times). r6: a text holding a line break (\n or \r) is
+     * refused the same way before the native parser, which would read the break as white space. */
     static void applyTransferFunction(processingObject_t *processingObject, const QString &text,
                                       ReceiptGradeResult *result);
 

@@ -177,6 +177,13 @@ void ReceiptGradeApplier::applyTransferFunction( processingObject_t *processing,
         return;
     }
     if( text.isEmpty() ) return;
+    /* r6 (adversary r5 b77ee82b pass-2 A1b): the GUI's transfer field is one line, and the GRADE record that reports the
+     * applied text is one line; the native parser would take a line break as white space, so the text is refused */
+    if( text.contains( QLatin1Char('\n') ) || text.contains( QLatin1Char('\r') ) )
+    {
+        result->unsupported << QStringLiteral("transfer-function-invalid:%1").arg( text );
+        return;
+    }
     QByteArray tf = localPathBytes( text );
     if( !nativeTernaryTakes( tf ) || processingSetTransferFunction( processing, tf.data() ) != 0 )
         result->unsupported << QStringLiteral("transfer-function-invalid:%1").arg( text );

@@ -1172,6 +1172,86 @@ TEST(BatchProgressJson, AKnownRunnerStringWithALineBreakStaysInItsRecord)
     BatchProgressJson::resetForTests();
 }
 
+/* r6 adversary r5 b77ee82b A1, the class, against an exact oracle: every known string of 1..3 pieces (a word, a newline,
+ * a carriage return, an expression tail, the runner's line prefix, a path with a space) given to setKnownStrings and
+ * printed where the runner prints such strings (the GRADE transfer tail, RENDER_VERIFIED's container_probe in the
+ * middle of its record, a RECEIPT path, the dark-frame WARNING), each record followed by a genuine COMPLETE record. Walking
+ * the events against the two records: each event is translate() of exactly the next record, carrying the string whole
+ * in its field (transfer, container_probe, the log text, the warning message), or framing-ambiguous whose text is
+ * exactly the next record(s) joined by their newline. A string without a newline is never ambiguous. */
+TEST(BatchProgressJson, EveryKnownRunnerStringStaysWholeInItsRecord)
+{
+    const QString complete = QStringLiteral("[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=1");
+    const QStringList pieces = { QStringLiteral("x"), QStringLiteral("\n"), QStringLiteral("\r"), QStringLiteral("*0.5"),
+                                 QStringLiteral("[BATCH] "), QStringLiteral("C:/Program Files/ff") };
+    const QString warningText = QStringLiteral("dark frame file not found, subtraction off: ");
+    std::string wrong;
+    int checked = 0, ambiguous = 0;
+    for( const QString &known : piecesUpTo(pieces, 3) )
+    {
+        const QStringList records = {
+            QStringLiteral("[BATCH] GRADE exposure=0.0000 contrast=0.0000 transfer=") + known,
+            QStringLiteral("[BATCH] RENDER_VERIFIED A decoded_frames=4 decoded_duration=0.2 decoded_frame_bytes=12 "
+                           "dimensions=2x2 bytes=99 container_probe=") + known
+                + QStringLiteral(" probe_source=ffprobe codec=h264 container=mp4 sar=1:1 dar=1:1"),
+            QStringLiteral("[BATCH] RECEIPT source=explicit path=") + known,
+            QStringLiteral("[BATCH] WARNING ") + warningText + known };
+        for( int t = 0; t < records.size(); ++t )
+        {
+            BatchProgressJson::resetForTests();
+            BatchProgressJson::setCurrentClip(QStringLiteral("A"));
+            BatchProgressJson::setStartPaths(QStringLiteral("/c/A"), QStringLiteral("/out"), QStringLiteral("/tools/ffmpeg"));
+            BatchProgressJson::setKnownStrings(QStringList{ known });
+            const QStringList pair = { records.at(t), complete };
+            const QList<QJsonObject> events = BatchProgressJson::translateText(pair.at(0) + QStringLiteral("\n") + pair.at(1)
+                                                                               + QStringLiteral("\n"));
+            int j = 0;
+            bool ok = true;
+            for( const QJsonObject &e : events )
+            {
+                if( j >= pair.size() ) { ok = false; break; }
+                if( e.value("event").toString() == QStringLiteral("framing-ambiguous") )
+                {
+                    ++ambiguous;
+                    if( !known.contains(QLatin1Char('\n')) ) { ok = false; break; }
+                    const QString text = e.value("text").toString();
+                    QString joined = pair.at(j);
+                    int k = j;
+                    while( joined != text && k + 1 < pair.size() ) joined += QStringLiteral("\n") + pair.at(++k);
+                    if( joined != text ) { ok = false; break; }
+                    j = k + 1;
+                    continue;
+                }
+                if( e != BatchProgressJson::translate(pair.at(j)) ) { ok = false; break; }
+                if( j == 0 )
+                {
+                    /* the oracle for the field: the string itself, byte for byte */
+                    QString field;
+                    if( t == 0 ) field = e.value("transfer").toString();
+                    else if( t == 1 ) field = e.value("container_probe").toString();
+                    else if( t == 2 ) field = e.value("text").toString().mid(records.at(t).size() - known.size());
+                    else field = e.value("message").toString().mid(warningText.size());
+                    if( field != known ) ok = false;
+                    if( t == 1 && e.value("dar").toString() != QStringLiteral("1:1") ) ok = false;
+                }
+                ++j;
+            }
+            if( j != pair.size() ) ok = false;
+            if( !ok && wrong.size() < 600 )
+            {
+                std::string k = s(known);
+                for( char &c : k ) if( c == '\n' ) c = '|'; else if( c == '\r' ) c = '~';
+                wrong += "[" + k + "] record=" + std::to_string(t) + " events=" + std::to_string(events.size()) + "; ";
+            }
+            ++checked;
+        }
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ((6 + 36 + 216) * 4, checked);
+    ASSERT_TRUE(ambiguous > 0);
+    BatchProgressJson::resetForTests();
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, adversary pass 07b6b322 A1 and A2 (BatchProgressJson.cpp:131, :517; siblings :152
  * :233 :252 :291 :303 :310 :354 :598): a free-text field in the MIDDLE of a runner record (RENDER_VERIFIED's
  * container_probe, the probe executable's path; START's input and output when the start paths are not known) used to be

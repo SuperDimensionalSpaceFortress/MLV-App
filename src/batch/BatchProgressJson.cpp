@@ -33,6 +33,7 @@ static QString s_currentClip;
 static QString s_startInput;
 static QString s_startOutput;
 static QString s_startFfmpeg;
+static QStringList s_knownStrings; /* r6 (adversary r5 b77ee82b A1): setKnownStrings */
 static FILE *s_jsonOut = nullptr;
 static QElapsedTimer &progressClock()
 {
@@ -86,12 +87,22 @@ void BatchProgressJson::setStartPaths( const QString &input, const QString &outp
     s_startFfmpeg = ffmpeg;
 }
 
-/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A1): every runner string the translator is told about. */
+void BatchProgressJson::setKnownStrings( const QStringList &strings )
+{
+    s_knownStrings.clear();
+    for( const QString &k : strings )
+        if( !k.isEmpty() ) s_knownStrings << k;
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A1): every runner string the translator is told about.
+ * r6 (adversary r5 b77ee82b A1): including every string given to setKnownStrings, so the coverage and the framing
+ * check below apply to them exactly as to the clip and the START paths. */
 static QStringList knownRunnerStrings()
 {
     QStringList known;
     for( const QString *k : { &s_currentClip, &s_startInput, &s_startOutput, &s_startFfmpeg } )
         if( !k->isEmpty() ) known << *k;
+    known << s_knownStrings;
     return known;
 }
 
@@ -165,6 +176,7 @@ void BatchProgressJson::resetForTests()
     s_startInput.clear();
     s_startOutput.clear();
     s_startFfmpeg.clear();
+    s_knownStrings.clear();
     progressClock().restart();
 }
 

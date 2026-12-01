@@ -38,6 +38,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 class BatchProgressJson
 {
@@ -55,7 +56,8 @@ public:
 
     /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A3), r2 (adversary a423ff7f A1): the events for every
      * non-blank line of `text`, without seq and ms. A line break inside any known runner string (the current clip
-     * name, setCurrentClip, and the three START paths, setStartPaths) does not split a line, wherever the line
+     * name, setCurrentClip, the three START paths, setStartPaths, and r6 every string given to setKnownStrings) does
+     * not split a line, wherever the line
      * carries the string, so none of them can ever start an event of its own.
      * r3 (sol r1 B1): such a string can also match genuine runner text across the newline between two records. Where
      * the text could be either (every other reading's pieces start with "[BATCH] " and fit the runner's record
@@ -80,7 +82,14 @@ public:
      * that looks like a number never changes a field. Empty values fall back to parsing. */
     static void setStartPaths( const QString &input, const QString &output, const QString &ffmpeg );
 
-    /* Reset the sequence counter and clock (tests). */
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r6 (adversary r5 b77ee82b A1, fable r1 H1): every OTHER runner string the runner
+     * prints into a record and may hold a line break (the GRADE transfer text, RENDER_VERIFIED's container_probe path, a
+     * RECEIPT path, the dark-frame file name). translateText treats each exactly as it treats the clip and the START
+     * paths: a line break inside an occurrence never splits a line, and the framing check refuses a line that could also
+     * be genuine records. The call replaces the earlier set; empty strings are ignored. */
+    static void setKnownStrings( const QStringList &strings );
+
+    /* Reset the sequence counter and clock, the current clip, the START paths and the known strings (tests). */
     static void resetForTests();
 
 private:
