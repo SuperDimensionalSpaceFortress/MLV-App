@@ -505,7 +505,7 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         # A sample without a field reads 0 (fail closed), in a strict-mode host too (r6 sol B2 sweep).
         return @{ PhysGB = [double](Get-BuildGuardJsonField $samples[$i] 'freePhysGB'); CommitGB = [double](Get-BuildGuardJsonField $samples[$i] 'freeCommitGB') }
     }
-    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue
+    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
     if (-not $os) {
         Write-BuildGuardLog 'memory probe unreadable (Win32_OperatingSystem returned nothing): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
@@ -531,6 +531,28 @@ function Get-BuildGuardJobsFreeGB($Mem) {
     return [double]$Mem.PhysGB
 }
 
+function Resolve-BuildGuardCimTimeoutSec {
+    # Pure. A CIM probe's timeout is what is left of the admission deadline, whole seconds rounded up: the probe cmdlet takes whole
+    # seconds, and 0 would mean the default. At least 1, at most the fixed 30 s ($script:BuildGuardCimTimeoutSec, the bound a
+    # call with no positive deadline keeps). adversary e4fa3319-A1: a fixed 30 s let one slow probe outlast a 0.6 s deadline.
+    # (The cmdlet's own timeout is in whole seconds, so a sub-second deadline still gives it 1 s: the gate at the deadline refuses after.)
+    param($DeadlineUtc, [DateTime]$NowUtc)
+    $max = [int]$script:BuildGuardCimTimeoutSec
+    if ($null -eq $DeadlineUtc) { return $max }
+    $leftMs = ([DateTime]$DeadlineUtc - $NowUtc).TotalMilliseconds
+    if ([double]::IsNaN($leftMs)) { return $max }
+    $sec = [math]::Ceiling($leftMs / 1000.0)
+    if ($sec -lt 1) { return 1 }
+    if ($sec -gt $max) { return $max }
+    return [int]$sec
+}
+
+function Get-BuildGuardCimTimeoutSec($Options) {
+    $deadline = $null
+    if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { $deadline = $Options['DeadlineUtc'] }
+    return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)
+}
+
 function Resolve-BuildGuardActualProcessors {
     # Pure. [Environment]::ProcessorCount honours DOTNET_PROCESSOR_COUNT, so an inherited variable can read 64 on a 4 processor host
     # (adversary ff409d9f-A1). The host count is the LOWER of it and the OS's own figure; $OsCount = $null means the OS figure could
@@ -541,12 +563,12 @@ function Resolve-BuildGuardActualProcessors {
     return [int][math]::Min($n, [int]$OsCount)
 }
 
-function Get-BuildGuardActualProcessors {
+function Get-BuildGuardActualProcessors([hashtable]$Options) {
     # Stop-scoped like the other probes that run under both slots: a figure that cannot be read is $null, never an error record.
     $ErrorActionPreference = 'Stop'
     $os = $null
     try {
-        $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue
+        $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
         if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
     } catch { $os = $null }
     return Resolve-BuildGuardActualProcessors -EnvironmentCount ([Environment]::ProcessorCount) -OsCount $os
@@ -633,7 +655,7 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
                     Name = Get-BuildGuardJsonField $r 'Name'; CreationDate = Get-BuildGuardJsonField $r 'CreationDate' }
             })
     } else {
-        $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue |
+        $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue |
             Select-Object ProcessId, ParentProcessId, Name, CreationDate)
         if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
     }
@@ -654,7 +676,7 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
     # property read (no cmdlet, so no error record can reach stderr while both slots are held).
     # The OS is asked for its processor count only when the answer can matter: a test seam that also gives the count is taken as given.
     $seamGiven = [bool]([string]$Options['MemoryProbeFile'] -or [string]$Options['ProcessTableFile']) -and [int]$Options['HostLogicalProcessors'] -gt 0
-    $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors }
+    $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors $Options }
     $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors $actual
     $procs = $inputs.Procs
     $perJob = $inputs.PerJobGB
@@ -1726,6 +1748,8 @@ function Invoke-BuildGuard {
         # r12 (sol r11 B2): a positive deadline bounds the whole admission, the last look included. A deadline of 0 or less
         # is one look, admitted or refused, as before.
         $bounded = [double]$o.DeadlineMinutes -gt 0
+        # The CIM probes (memory, processes, the OS processor count) take their timeout from what is left of it (adversary e4fa3319-A1).
+        $o['DeadlineUtc'] = if ($bounded) { $deadline } else { $null }
         $ticket = $null
         $mem = @{ PhysGB = 0.0; CommitGB = 0.0 }
         while ($true) {

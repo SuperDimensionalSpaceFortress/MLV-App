@@ -8,6 +8,7 @@ needed. The last class is the hygiene pin: CLAUDE.md and the routed launchers mu
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -97,12 +98,19 @@ def _write_argv_echo(tmp_path: Path) -> Path:
     return script
 
 
+def _default_host_procs(*caller_args) -> list:
+    # PowerShell parameter names are case-insensitive: a caller's own -hostlogicalprocessors replaces the default and is never doubled
+    # (adversary pass 4 A3, which named the case-sensitive check and its sibling helpers).
+    given = any(str(a).lower() == "-hostlogicalprocessors" for args in caller_args for a in args)
+    return [] if given else ["-HostLogicalProcessors", "32"]
+
+
 def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -> subprocess.CompletedProcess:
     memory_file = _write_json(box["dir"] / "memory.json", memory)
     table_file = _write_json(box["dir"] / "table.json", table)
     # The job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): a fixed processor count keeps every case here independent
     # of the machine that runs the suite. A case that tests the scaling passes its own -HostLogicalProcessors.
-    procs = [] if "-HostLogicalProcessors" in extra else ["-HostLogicalProcessors", "32"]
+    procs = _default_host_procs(extra)
     return _ps(
         [
             "-File", str(GUARD),
@@ -183,7 +191,8 @@ def test_real_probes_are_bounded_and_still_answer(box) -> None:
     # Three probes: Win32_OperatingSystem (memory), Win32_Process (peers) and Win32_ComputerSystem (the OS's own processor count,
     # which DOTNET_PROCESSOR_COUNT cannot raise); every one is bounded.
     assert text.count("Get-CimInstance") == text.count("Get-CimInstance Win32_") == 3
-    assert text.count("-OperationTimeoutSec $script:BuildGuardCimTimeoutSec") == 3
+    # Each one takes its timeout from what is left of the admission deadline (at most the fixed 30 s): adversary pass 4 A1.
+    assert text.count("-OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options)") == 3
     # The real probes (no injected files); exempt so the host's live memory cannot refuse the run.
     done = _ps(
         [
@@ -462,6 +471,82 @@ def test_b1_the_live_path_ignores_a_dotnet_processor_count_override(box) -> None
     assert done.returncode == 0, done.stdout + done.stderr
     match = re.search(r"hostProcs=(\d+) ", done.stderr)
     assert match and int(match.group(1)) <= (os.cpu_count() or 1), done.stderr
+
+
+# adversary pass 4 (sol) on e4fa3319: A1 the new processor probe (and the two older CIM probes) got a fixed 30 s timeout, so a positive
+# -DeadlineMinutes did not bound the admission while WMI answered slowly. The timeout is now what is left of the deadline, in whole
+# seconds rounded up, at least 1 (OperationTimeoutSec takes whole seconds; 0 means the default) and at most 30.
+def _expected_cim_timeout(remaining_ms: int, cap: int = 30) -> int:
+    from fractions import Fraction
+
+    return min(cap, max(1, math.ceil(Fraction(remaining_ms, 1000))))
+
+
+@pytest.mark.parametrize("remaining_ms", [-60000, -1, 0, 1, 600, 999, 1000, 1001, 5000, 5001, 29000, 29001, 30000, 30001, 100000, 10**9])
+def test_c1_the_cim_timeout_is_what_is_left_of_the_deadline(box, remaining_ms) -> None:
+    done = _library_driver(
+        box,
+        "$now = [DateTime]::UtcNow\n"
+        f"Write-Output \"t=$(Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $now.AddMilliseconds({remaining_ms}) -NowUtc $now)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"t={_expected_cim_timeout(remaining_ms)}\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_c1_a_call_with_no_deadline_keeps_the_fixed_timeout(box) -> None:
+    done = _library_driver(
+        box,
+        "Write-Output \"t=$(Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $null -NowUtc ([DateTime]::UtcNow))\"\n"
+        "Write-Output \"o=$(Get-BuildGuardCimTimeoutSec @{})\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "t=30\n" in done.stdout and "o=30\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_c1_invoke_buildguard_gives_every_cim_probe_the_time_left_of_a_short_deadline(box) -> None:
+    # The adversary's input: a 0.6 s deadline, the file seams for memory and processes, no -HostLogicalProcessors, so the OS processor
+    # probe runs. A stand-in Get-CimInstance records the timeout each probe was given (a function wins over the cmdlet).
+    done = _library_driver(
+        box,
+        "$opts.Remove('HostLogicalProcessors')\n"
+        "$opts.DeadlineMinutes = 0.01\n"
+        "$global:cimSeen = @()\n"
+        # [Parameter] makes it an advanced function, which already has -ErrorAction: declaring it again fails the call.
+        "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+        "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
+        "    [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }\n"
+        # Printed from inside the action: Invoke-BuildGuard ends the driver with an exit, so nothing after it would run.
+        "Invoke-BuildGuard -Label 'c1' -NoSlot -Options $opts -Action { param($Jobs); Write-Output \"jobs=$Jobs\";"
+        " foreach ($s in $global:cimSeen) { Write-Output \"cim-seen:$s\" } }\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "cim-seen:" in done.stdout, ("the stand-in probe was never called", done.stdout, done.stderr)
+    seen = dict(line[len("cim-seen:"):].split("=") for line in done.stdout.split() if line.startswith("cim-seen:"))
+    assert seen.get("Win32_ComputerSystem") == "1", (seen, done.stdout, done.stderr)
+    assert "cim-seen:Win32_ComputerSystem=1" in done.stdout, (done.stdout, done.stderr)
+
+
+def test_c3_a_caller_s_own_host_processors_option_is_not_doubled_in_any_case(box) -> None:
+    # adversary pass 4 A3: PowerShell parameter names are case-insensitive, so the helper's check for a caller's own option must be too,
+    # in every helper that prepends the default (a duplicate binding is a parameter error, not a result).
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-hostlogicalprocessors", "4"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "-j4", done.stdout + done.stderr
+    done = _heavy(box, "run", ["-hostlogicalprocessors", "8", "-PrintJobs"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    # The _heavy fixture's 10 GB of free memory caps the count at -j4, so the 8 the caller asked for shows in the admission log.
+    assert "hostProcs=8" in done.stderr, done.stdout + done.stderr
+
+
+def test_c1_every_cim_probe_site_takes_its_timeout_from_the_deadline() -> None:
+    # Sweep guard: a probe written with the fixed constant again would read as the same defect.
+    text = GUARD.read_text(encoding="ascii")
+    assert text.count("Get-CimInstance Win32_") == 3
+    assert text.count("-OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options)") == 3
+    assert "-OperationTimeoutSec $script:BuildGuardCimTimeoutSec" not in text
 
 
 def test_a2_overrides_only_tighten_outside_a_test_seam(box) -> None:
@@ -1006,7 +1091,7 @@ def _heavy(box: dict, mode: str, mode_args: list, sha: str = None, shim: Path = 
     })
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GUARD),
-         "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
+         *_default_host_procs(mode_args), "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
          "-ExemptLogPath", str(box["exempt_log"]), "-HeavySlotSha256", _stub_sha() if sha is None else sha, *mode_args],
         capture_output=True, text=True, timeout=120, env=env, check=False,
     )
@@ -3444,7 +3529,7 @@ def _heavy_popen(box: dict, mode_args: list, memory: list = None, sha: str = Non
                                              **(env_extra or {})})
     return subprocess.Popen(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GUARD),
-         "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
+         *_default_host_procs(mode_args), "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
          "-ExemptLogPath", str(box["exempt_log"]), "-HeavySlotSha256", _stub_sha() if sha is None else sha, *mode_args],
         stdout=streams.get("stdout", subprocess.DEVNULL), stderr=streams.get("stderr", subprocess.DEVNULL), env=env,
     )
