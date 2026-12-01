@@ -317,24 +317,384 @@ TEST(GpuWindowSwapWiring, BothPresentRoutesCallTheFateTelemetryBeforeMutatingPen
     ASSERT_TRUE(setTexPendingWriteAt > setTexNoteAt);
 }
 
+namespace
+{
+// GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the accept hook's body ends where the next fate hook starts.
+QString acceptFateHookBody(const QString & source)
+{
+    const int at = source.indexOf(
+        QStringLiteral("void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)"));
+    const int next = source.indexOf(QStringLiteral("void GpuDisplayWindow::noteRefusedAtSubmit("), at);
+    if (at < 0 || next <= at) return QString();
+    return source.mid(at, next - at);
+}
+
+// Drops // line comments and /* */ block comments OUTSIDE string and character literals, so a
+// census counts code, not prose, and a "//" inside a literal (a URL in a log line) can never
+// hide the live code after it on the same line (adversary r1 pass 2 A1). A literal keeps its
+// quotes and loses its contents (escapes included), so text spelled inside a log string is not
+// code either; a newline is kept for every line comment dropped.
+QString stripCommentsInFateTest(const QString & source)
+{
+    QString code;
+    code.reserve(source.size());
+    enum class State { Code, String, Char, LineComment, BlockComment };
+    State state = State::Code;
+    const int n = static_cast<int>(source.size());
+    for (int i = 0; i < n; ++i) {
+        const QChar c = source.at(i);
+        const QChar next = i + 1 < n ? source.at(i + 1) : QChar();
+        switch (state) {
+        case State::Code:
+            if (c == QLatin1Char('/') && next == QLatin1Char('/')) { state = State::LineComment; ++i; }
+            else if (c == QLatin1Char('/') && next == QLatin1Char('*')) { state = State::BlockComment; ++i; code += QLatin1Char(' '); }
+            else {
+                if (c == QLatin1Char('"')) state = State::String;
+                else if (c == QLatin1Char('\'')) state = State::Char;
+                code += c;
+            }
+            break;
+        case State::String:
+        case State::Char:
+            if (c == QLatin1Char('\\') && i + 1 < n) { ++i; }
+            else if ((state == State::String && c == QLatin1Char('"'))
+                  || (state == State::Char && c == QLatin1Char('\''))) { code += c; state = State::Code; }
+            break;
+        case State::LineComment:
+            if (c == QLatin1Char('\n')) { code += c; state = State::Code; }
+            break;
+        case State::BlockComment:
+            if (c == QLatin1Char('*') && next == QLatin1Char('/')) { state = State::Code; ++i; }
+            break;
+        }
+    }
+    return code;
+}
+
+int countMatchesInFateTest(const QString & haystack, const QString & pattern)
+{
+    QRegularExpressionMatchIterator it = QRegularExpression(pattern).globalMatch(haystack);
+    int count = 0;
+    while (it.hasNext()) {
+        it.next();
+        ++count;
+    }
+    return count;
+}
+
+// Every direct write to the fate slot or its fields, in code (comments dropped): plain or
+// compound assignment, prefix or postfix increment/decrement.
+int fateSlotWriteCount(const QString & source)
+{
+    const QString code = stripCommentsInFateTest(source);
+    return countMatchesInFateTest(code, QStringLiteral(
+               "\\bm_presentFateSlot\\b(\\s*\\.\\s*\\w+)?\\s*(=(?!=)|[-+*/%|&^]=|<<=|>>=|\\+\\+|--)"))
+         + countMatchesInFateTest(code, QStringLiteral("(\\+\\+|--)\\s*(\\w+\\s*->\\s*)?m_presentFateSlot\\b"));
+}
+} // namespace
+
+TEST(GpuWindowPresentFateWiring, SlotWriteCensusSeesWritesBehindLiteralsAndCompoundOperators)
+{
+    // The census must not be blinded: a "//" inside a string literal is not a comment
+    // (adversary r1 pass 2 A1), and compound operators are writes (pass 1 A1).
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    ASSERT_EQ(0, fateSlotWriteCount(source));
+    const QString anchor = QStringLiteral("m_tailClock.start();");
+    ASSERT_EQ(1, countOccurrences(source, anchor));
+    const auto injected = [&](const QString & line) {
+        QString mutated = source;
+        mutated.replace(anchor, anchor + QStringLiteral("\n    ") + line);
+        return fateSlotWriteCount(mutated);
+    };
+    ASSERT_EQ(1, injected(QStringLiteral("qInfo() << \"https://example.invalid\"; m_presentFateSlot.open = true;")));
+    ASSERT_EQ(1, injected(QStringLiteral("qInfo() << \"a /* b\"; m_presentFateSlot.serial = 3; // */")));
+    ASSERT_EQ(1, injected(QStringLiteral("const char q = '\"'; m_presentFateSlot.open |= true;")));
+    ASSERT_EQ(1, injected(QStringLiteral("++m_presentFateSlot.serial;")));
+    ASSERT_EQ(1, injected(QStringLiteral("m_presentFateSlot = GpuWindowPresentFateSlot();")));
+    // ...while a write that only appears inside a comment or a literal is not one.
+    ASSERT_EQ(0, injected(QStringLiteral("// m_presentFateSlot.open = true;")));
+    ASSERT_EQ(0, injected(QStringLiteral("/* m_presentFateSlot.open = true; */")));
+    ASSERT_EQ(0, injected(QStringLiteral("qInfo() << \"m_presentFateSlot.open = true\";")));
+}
+
+// Rewritten by GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1 (the old shape pinned the defect itself,
+// "if ( !m_pendingPresentationSerialValid || m_texturePresentationActive ) return;"). New
+// shape: the telemetry-enabled gate is still first, so telemetry off does no work; the
+// SESSION gate now selects whether anything is counted (counters or nullptr) instead of
+// returning early, so the fate slot moves outside a session too: a frame accepted and painted
+// or cleared between sessions is closed and can never be counted as superseded in the next one
+// (a frame still open at the next session begin is carried in, and its fate counts there); and
+// the decision reads only the fate slot, never m_texturePresentationActive or the pending serial.
 TEST(GpuWindowSwapWiring, FateTelemetryGatesOnBothTelemetryEnabledAndSessionActive)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
-    const int functionAt = source.indexOf(
-        QStringLiteral("void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)"));
-    ASSERT_TRUE(functionAt >= 0);
-    const int nextFunctionAt = source.indexOf(
-        QStringLiteral("bool GpuDisplayWindow::installInPreview("), functionAt);
-    ASSERT_TRUE(nextFunctionAt > functionAt);
-    const QString body = source.mid(functionAt, nextFunctionAt - functionAt);
+    const QString body = acceptFateHookBody(source);
+    ASSERT_FALSE(body.isEmpty());
 
     const int enabledGateAt = body.indexOf(QStringLiteral("if ( !swapTelemetryEnabled() ) return;"));
-    const int activeGateAt = body.indexOf(QStringLiteral("if ( !g_swapTelemetrySessionActive ) return;"));
-    const int pendingValidGateAt = body.indexOf(
-        QStringLiteral("if ( !m_pendingPresentationSerialValid || m_texturePresentationActive ) return;"));
+    const int sessionSelectAt = body.indexOf(
+        QStringLiteral("g_swapTelemetrySessionActive ? &m_swapTelemetryCounters : nullptr;"));
+    const int acceptAt = body.indexOf(QStringLiteral(
+        "GpuWindowSwapTelemetryPolicy::noteSubmitAccepted( m_presentFateSlot, counters, supersedingSerial );"));
     ASSERT_TRUE(enabledGateAt >= 0);
-    ASSERT_TRUE(activeGateAt > enabledGateAt);
-    ASSERT_TRUE(pendingValidGateAt > activeGateAt);
+    ASSERT_TRUE(sessionSelectAt > enabledGateAt);
+    ASSERT_TRUE(acceptAt > sessionSelectAt);
+    // Counting only through the session-selected pointer: the counters are named once, in the selector.
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("m_swapTelemetryCounters")));
+    // The logged superseded line is session-gated as well as per-event-gated.
+    const int logGateAt = body.indexOf(QStringLiteral(
+        "if ( counters && closed == GpuWindowPresentFate::SupersededBeforePaint && swapTelemetryPerEventLogEnabled() )"));
+    ASSERT_TRUE(logGateAt > acceptAt);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("fate=superseded_before_paint")) > logGateAt);
+}
+
+TEST(GpuWindowPresentFateWiring, AcceptHookNoLongerReadsTheTexturePresentationFlagOrThePendingSerial)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString body = acceptFateHookBody(source);
+    ASSERT_FALSE(body.isEmpty());
+    ASSERT_FALSE(body.contains(QStringLiteral("m_texturePresentationActive")));
+    ASSERT_FALSE(body.contains(QStringLiteral("m_pendingPresentationSerial")));
+}
+
+TEST(GpuWindowPresentFateWiring, EveryFateHookChecksTelemetryEnabledFirstAndCountsOnlyInASession)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString refused = functionBody(source,
+        QStringLiteral("void GpuDisplayWindow::noteRefusedAtSubmit(quint64 serial)"),
+        QStringLiteral("void GpuDisplayWindow::notePaintFate(bool drew)"));
+    const QString paint = functionBody(source,
+        QStringLiteral("void GpuDisplayWindow::notePaintFate(bool drew)"),
+        QStringLiteral("void GpuDisplayWindow::noteClearFate()"));
+    const QString clear = functionBody(source,
+        QStringLiteral("void GpuDisplayWindow::noteClearFate()"),
+        QStringLiteral("bool GpuDisplayWindow::installInPreview("));
+    ASSERT_FALSE(refused.isEmpty());
+    ASSERT_FALSE(paint.isEmpty());
+    ASSERT_FALSE(clear.isEmpty());
+
+    // The refused submit never touches the slot, so it simply returns outside a session.
+    const int refusedEnabledAt = refused.indexOf(QStringLiteral("if ( !swapTelemetryEnabled() ) return;"));
+    const int refusedSessionAt = refused.indexOf(QStringLiteral("if ( !g_swapTelemetrySessionActive ) return;"));
+    const int refusedCountAt = refused.indexOf(QStringLiteral(
+        "GpuWindowSwapTelemetryPolicy::noteSubmitRefused( &m_swapTelemetryCounters, serial );"));
+    ASSERT_TRUE(refusedEnabledAt >= 0);
+    ASSERT_TRUE(refusedSessionAt > refusedEnabledAt);
+    ASSERT_TRUE(refusedCountAt > refusedSessionAt);
+    ASSERT_FALSE(refused.contains(QStringLiteral("m_presentFateSlot")));
+    ASSERT_TRUE(refused.contains(QStringLiteral(
+        "\"gpu_window.present_fate session=%1 fate=refused_at_submit serial=%2\"")));
+    ASSERT_TRUE(refused.indexOf(QStringLiteral("if ( swapTelemetryPerEventLogEnabled() )")) > refusedCountAt);
+
+    // Paint and clear move the slot in or out of a session; only the counting is session-gated.
+    const QString selector = QStringLiteral("g_swapTelemetrySessionActive ? &m_swapTelemetryCounters : nullptr;");
+    const int paintEnabledAt = paint.indexOf(QStringLiteral("if ( !swapTelemetryEnabled() ) return;"));
+    ASSERT_TRUE(paintEnabledAt >= 0);
+    ASSERT_TRUE(paint.indexOf(selector) > paintEnabledAt);
+    ASSERT_TRUE(paint.indexOf(QStringLiteral(
+        "GpuWindowSwapTelemetryPolicy::notePaint( m_presentFateSlot, counters, drew );")) > paint.indexOf(selector));
+    ASSERT_TRUE(paint.contains(QStringLiteral(
+        "if ( counters && closed == GpuWindowPresentFate::RefusedAtPaint && swapTelemetryPerEventLogEnabled() )")));
+    ASSERT_TRUE(paint.contains(QStringLiteral(
+        "\"gpu_window.present_fate session=%1 fate=refused_at_paint serial=%2\"")));
+
+    const int clearEnabledAt = clear.indexOf(QStringLiteral("if ( !swapTelemetryEnabled() ) return;"));
+    ASSERT_TRUE(clearEnabledAt >= 0);
+    ASSERT_TRUE(clear.indexOf(selector) > clearEnabledAt);
+    ASSERT_TRUE(clear.indexOf(QStringLiteral(
+        "GpuWindowSwapTelemetryPolicy::noteClear( m_presentFateSlot, counters );")) > clear.indexOf(selector));
+    ASSERT_TRUE(clear.contains(QStringLiteral(
+        "if ( counters && closed == GpuWindowPresentFate::ClearedBeforePaint && swapTelemetryPerEventLogEnabled() )")));
+    ASSERT_TRUE(clear.contains(QStringLiteral(
+        "\"gpu_window.present_fate session=%1 fate=cleared_before_paint serial=%2\"")));
+
+    // The slot is only ever moved by the pure policy: no direct write of any form anywhere
+    // (plain or compound assignment, increment or decrement; adversary r1 A1: "|=" slipped past
+    // a plain-"=" census).
+    const QString code = stripCommentsInFateTest(source);
+    ASSERT_EQ(0, fateSlotWriteCount(source));
+    // ...and every code mention of the slot is one of these eight, each in its own hook, so an
+    // alias (a reference or pointer taken elsewhere) or a new writer cannot appear unpinned.
+    struct SlotUse { const char *begin; const char *end; const char *use; };
+    const SlotUse uses[] = {
+        { "void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)",
+          "void GpuDisplayWindow::noteRefusedAtSubmit(", "const quint64 supersededSerial = m_presentFateSlot.serial;" },
+        { "void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)",
+          "void GpuDisplayWindow::noteRefusedAtSubmit(",
+          "GpuWindowSwapTelemetryPolicy::noteSubmitAccepted( m_presentFateSlot, counters, supersedingSerial );" },
+        { "void GpuDisplayWindow::notePaintFate(bool drew)", "void GpuDisplayWindow::noteClearFate()",
+          "const quint64 serial = m_presentFateSlot.serial;" },
+        { "void GpuDisplayWindow::notePaintFate(bool drew)", "void GpuDisplayWindow::noteClearFate()",
+          "GpuWindowSwapTelemetryPolicy::notePaint( m_presentFateSlot, counters, drew );" },
+        { "void GpuDisplayWindow::noteClearFate()", "bool GpuDisplayWindow::installInPreview(",
+          "const quint64 serial = m_presentFateSlot.serial;" },
+        { "void GpuDisplayWindow::noteClearFate()", "bool GpuDisplayWindow::installInPreview(",
+          "GpuWindowSwapTelemetryPolicy::noteClear( m_presentFateSlot, counters );" },
+        { "void GpuDisplayWindow::resetSwapTelemetry(quint64 sessionId)",
+          "GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()",
+          "win->m_swapTelemetryCounters.fateCarriedInOpen = win->m_presentFateSlot.open ? 1 : 0;" },
+        { "GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()",
+          "void GpuDisplayWindow::noteRealSwap()", "gateQpcMs, &win->m_presentFateSlot );" },
+    };
+    for (const SlotUse & u : uses) {
+        const QString hook = functionBody(code, QString::fromLatin1(u.begin), QString::fromLatin1(u.end));
+        ASSERT_FALSE(hook.isEmpty());
+        ASSERT_EQ(1, countOccurrences(hook, QString::fromLatin1(u.use)));
+    }
+    ASSERT_EQ(8, countOccurrences(code, QStringLiteral("m_presentFateSlot")));
+}
+
+TEST(GpuWindowPresentFateWiring, ReconSubmitFailLambdaRecordsRefusedAtSubmit)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString body = functionBody(source,
+        QStringLiteral("bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture("),
+        QStringLiteral("bool GpuDisplayWindow::readGpuReconSourceBayer16Texture("));
+    ASSERT_FALSE(body.isEmpty());
+    const int lambdaAt = body.indexOf(QStringLiteral("auto fail = [&](const QString &why) -> bool"));
+    ASSERT_TRUE(lambdaAt >= 0);
+    const int lambdaEndAt = body.indexOf(QStringLiteral("\n    };"), lambdaAt);
+    ASSERT_TRUE(lambdaEndAt > lambdaAt);
+    const QString lambda = body.mid(lambdaAt, lambdaEndAt - lambdaAt);
+    const int noteAt = lambda.indexOf(
+        QStringLiteral("if ( swapTelemetryEnabled() ) noteRefusedAtSubmit(presentationSerial);"));
+    ASSERT_TRUE(noteAt >= 0);
+    ASSERT_TRUE(lambda.indexOf(QStringLiteral("return false;")) > noteAt);
+    // The reason string never reaches the fate hook.
+    ASSERT_FALSE(lambda.contains(QStringLiteral("noteRefusedAtSubmit(why")));
+    // The one call site in the file.
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("noteRefusedAtSubmit(presentationSerial)")));
+}
+
+TEST(GpuWindowPresentFateWiring, PaintGlTypesTheOpenFrameInBothTheDrawnAndTheRefusedBranch)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const int paintAt = source.indexOf(QStringLiteral("void GpuDisplayWindow::paintGL()"));
+    ASSERT_TRUE(paintAt >= 0);
+    const QString body = source.mid(paintAt);
+
+    const QString refusedNote = QStringLiteral("if ( swapTelemetryEnabled() ) notePaintFate(false);");
+    const QString drawnNote = QStringLiteral("if ( swapTelemetryEnabled() ) notePaintFate(true);");
+    ASSERT_EQ(1, countOccurrences(source, refusedNote));
+    ASSERT_EQ(1, countOccurrences(source, drawnNote));
+
+    // Refused branch: after its pinned first statement, before drawControlBar and its return.
+    const QString pinnedOpen = QStringLiteral(
+        "|| reconRefused )\n    {\n        m_texturePresentationActive = false;\n");
+    const int branchAt = body.indexOf(pinnedOpen);
+    ASSERT_TRUE(branchAt >= 0);
+    const int branchReturnAt = body.indexOf(QStringLiteral("return;"), branchAt);
+    const QString branch = body.mid(branchAt, branchReturnAt - branchAt);
+    const int refusedNoteAt = branch.indexOf(refusedNote);
+    ASSERT_TRUE(refusedNoteAt > pinnedOpen.size());
+    ASSERT_TRUE(branch.indexOf(QStringLiteral("drawControlBar(fbw, fbh);")) > refusedNoteAt);
+
+    // Drawn path: after the draw and after the composed-paint note.
+    const int drawAt = body.indexOf(QStringLiteral("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);"));
+    const int composedAt = body.indexOf(QStringLiteral("m_composedPaint.notePaint( "), drawAt);
+    ASSERT_TRUE(drawAt > branchReturnAt);
+    ASSERT_TRUE(composedAt > drawAt);
+    ASSERT_TRUE(body.indexOf(drawnNote) > composedAt);
+}
+
+TEST(GpuWindowPresentFateWiring, ClearPresentedTypesTheOpenFrameBeforeThePendingReset)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString body = functionBody(source,
+        QStringLiteral("void GpuDisplayWindow::clearPresented()"),
+        QStringLiteral("bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture("));
+    ASSERT_FALSE(body.isEmpty());
+    const int noteAt = body.indexOf(QStringLiteral("if ( swapTelemetryEnabled() ) noteClearFate();"));
+    ASSERT_TRUE(noteAt >= 0);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("m_pendingImage = QImage();")) > noteAt);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("m_pendingPresentationSerial = 0;")) > noteAt);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("m_pendingPresentationSerialValid = false;")) > noteAt);
+}
+
+TEST(GpuWindowPresentFateWiring, SessionBeginCarriesAnOpenSlotAndTheSnapshotPassesTheSlot)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString reset = functionBody(source,
+        QStringLiteral("void GpuDisplayWindow::resetSwapTelemetry(quint64 sessionId)"),
+        QStringLiteral("GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()"));
+    ASSERT_FALSE(reset.isEmpty());
+    const int resetAt = reset.indexOf(QStringLiteral("win->m_swapTelemetryCounters = GpuWindowSwapTelemetryCounters();"));
+    const int carryAt = reset.indexOf(QStringLiteral(
+        "win->m_swapTelemetryCounters.fateCarriedInOpen = win->m_presentFateSlot.open ? 1 : 0;"));
+    ASSERT_TRUE(resetAt >= 0);
+    ASSERT_TRUE(carryAt > resetAt);
+
+    const QString snapshot = functionBody(source,
+        QStringLiteral("GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()"),
+        QStringLiteral("void GpuDisplayWindow::noteRealSwap()"));
+    ASSERT_FALSE(snapshot.isEmpty());
+    ASSERT_TRUE(snapshot.contains(QStringLiteral(
+        "win->m_swapTelemetryCounters, g_swapTelemetrySessionBeginQpcMs, gateQpcMs, &win->m_presentFateSlot );")));
+}
+
+TEST(GpuWindowPresentFateWiring, HeaderDeclaresTheFateHooksAndTheSlotMember)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("void noteRefusedAtSubmit(quint64 serial);")));
+    ASSERT_TRUE(header.contains(QStringLiteral("void notePaintFate(bool drew);")));
+    ASSERT_TRUE(header.contains(QStringLiteral("void noteClearFate(void);")));
+    ASSERT_TRUE(header.contains(QStringLiteral("GpuWindowPresentFateSlot m_presentFateSlot;")));
+}
+
+TEST(GpuWindowPresentFateWiring, PlaybackSmokeCarriesThePresentFatesLineWithEveryField)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int gateAt = source.indexOf(QStringLiteral("if ( swapSnapshot.telemetryEnabled )"));
+    const int swapsAt = source.indexOf(QStringLiteral("playback_smoke.gpu_window_swaps"));
+    const int lineAt = source.indexOf(QStringLiteral("\"playback_smoke.gpu_window_present_fates session=%1 window_active=%2 \""));
+    ASSERT_TRUE(gateAt >= 0);
+    ASSERT_TRUE(swapsAt > gateAt);
+    ASSERT_TRUE(lineAt > swapsAt);
+    // Inside the same telemetry-enabled block: the block's closing brace comes after the line.
+    const int blockEndAt = source.indexOf(QStringLiteral("\n    }\n"), gateAt);
+    ASSERT_TRUE(blockEndAt > lineAt);
+    const QString region = source.mid(lineAt, blockEndAt - lineAt);
+    ASSERT_TRUE(region.contains(QStringLiteral(
+        "\"accepted=%3 carried_in_open=%4 painted=%5 superseded_before_paint=%6 \"\n"
+        "                   \"refused_at_submit=%7 refused_at_paint=%8 cleared_before_paint=%9 \"\n"
+        "                   \"pending_at_gate=%10 last_refused_at_submit_serial=%11 \"\n"
+        "                   \"last_refused_at_paint_serial=%12 balanced=%13\" )")));
+    const char *const args[] = {
+        ".arg( static_cast<qulonglong>( swapSnapshot.sessionId ) )",
+        ".arg( bool01( swapSnapshot.windowActive ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.fateAcceptedCount ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.fateCarriedInOpen ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.paintedCount ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.supersededCount ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.refusedAtSubmitCount ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.refusedAtPaintCount ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.clearedBeforePaintCount ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.pendingAtGate ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.lastRefusedAtSubmitSerial ) )",
+        ".arg( static_cast<qulonglong>( swapSnapshot.summary.lastRefusedAtPaintSerial ) )",
+        ".arg( bool01( swapSnapshot.summary.fateBalanced ) );",
+    };
+    int from = 0;
+    for (const char *arg : args) {
+        const int at = region.indexOf(QString::fromLatin1(arg), from);
+        ASSERT_TRUE(at > from);   // every field, in %n order
+        from = at;
+    }
+}
+
+TEST(GpuWindowPresentFateWiring, GpuWindowSwapsFormatStringIsByteIdentical)
+{
+    // Tools parse this line: the fate fields went on a line of their own.
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral(
+        "                   \"playback_smoke.gpu_window_swaps session=%1 window_active=%2 \"\n"
+        "                   \"telemetry_enabled=%3 swaps=%4 swap_fps=%5 max_gap_ms=%6 \"\n"
+        "                   \"max_gap_before_serial=%7 max_gap_after_serial=%8 frames_presented=%9 \"\n"
+        "                   \"swaps_minus_frames_presented=%10 head_gap_ms=%11 tail_gap_ms=%12 \"\n"
+        "                   \"first_swap_utc=%13 last_swap_utc=%14 superseded_before_paint=%15 \"\n"
+        "                   \"last_superseded_serial=%16 last_superseded_by_serial=%17 \"\n"
+        "                   \"new_frame_swaps=%18 new_frame_swap_fps=%19 new_frame_max_gap_ms=%20 \"\n"
+        "                   \"new_frame_p95_gap_ms=%21\" )")));
 }
 
 TEST(GpuWindowSwapWiring, FateTelemetryLogLineCarriesBothSerials)
@@ -405,17 +765,16 @@ TEST(GpuWindowSwapWiring, NoteRealSwapCountsBeforeAndOutsideThePerEventLogGate)
 
 TEST(GpuWindowSwapWiring, NoteSupersededBeforePaintCountsBeforeAndOutsideThePerEventLogGate)
 {
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the count moved into the pure policy call
+    // (GpuWindowSwapTelemetryPolicy::noteSubmitAccepted, unit-tested in
+    // test_gpu_window_swap_telemetry.cpp); the order it pins -- count, then the per-event gate,
+    // then the line -- is unchanged.
     const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
-    const int functionAt = source.indexOf(
-        QStringLiteral("void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)"));
-    ASSERT_TRUE(functionAt >= 0);
-    const int nextFunctionAt = source.indexOf(
-        QStringLiteral("bool GpuDisplayWindow::installInPreview("), functionAt);
-    ASSERT_TRUE(nextFunctionAt > functionAt);
-    const QString body = source.mid(functionAt, nextFunctionAt - functionAt);
+    const QString body = acceptFateHookBody(source);
+    ASSERT_FALSE(body.isEmpty());
 
-    const int countAt = body.indexOf(QStringLiteral("++m_swapTelemetryCounters.supersededCount;"));
-    const int gateAt = body.indexOf(QStringLiteral("if ( swapTelemetryPerEventLogEnabled() )"));
+    const int countAt = body.indexOf(QStringLiteral("GpuWindowSwapTelemetryPolicy::noteSubmitAccepted("));
+    const int gateAt = body.indexOf(QStringLiteral("&& swapTelemetryPerEventLogEnabled() )"));
     const int logAt = body.indexOf(QStringLiteral("gpu_window.present_fate session=%1"));
     ASSERT_TRUE(countAt >= 0);
     ASSERT_TRUE(gateAt > countAt);
@@ -792,8 +1151,16 @@ TEST(VisualCaptureBinding, EveryForcedStopAndPausedCaptureIsPairedWithAnUnforced
         ASSERT_TRUE(unforcedAt >= 0 && forcedAt > unforcedAt);
         ASSERT_FALSE(block.mid(unforcedAt, forcedAt - unforcedAt).contains(QStringLiteral("processEvents(")));
     }
-    // No forced kind exists without its twin: three forced grabs, three unforced, nothing else.
-    ASSERT_EQ(6, countOccurrences(block, QStringLiteral("grabVisual( QStringLiteral(")));
+    // No forced kind exists without its twin: three forced grabs, three unforced, plus (EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-R4-RESIDUE-1)
+    // the unforced play_first_unbound burst before the first forced paint, which has no forced twin by design (a forced twin would paint
+    // before the forced loop and spoil what the in-flight tail credit reads); nothing else.
+    ASSERT_EQ(7, countOccurrences(block, QStringLiteral("grabVisual( QStringLiteral(")));
+    const QString burst = QStringLiteral("grabVisual( QStringLiteral(\"play_first_unbound\"), visualBurstCount, false, visualFirstForcedMs, visualBurstLongestMs );");
+    ASSERT_EQ(1, countOccurrences(block, burst));
+    const int burstAt = block.indexOf(burst);
+    const int forcedPlayAt = block.indexOf(QStringLiteral("grabVisual( QStringLiteral(\"play\"), k, false );"));
+    ASSERT_TRUE(burstAt >= 0 && forcedPlayAt > burstAt);
+    ASSERT_EQ(1, countOccurrences(block.mid(0, forcedPlayAt), QStringLiteral("grabVisual( QStringLiteral(")));
 }
 
 // PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r3 (Dot 7dc103f1 B2): r2 took unforced play k and then forced play k in each
@@ -849,13 +1216,126 @@ TEST(VisualCaptureBinding, EveryCaptureNamesWhereItsPaintedSerialCameFrom)
     ASSERT_TRUE(source.contains(QStringLiteral("frameJson.insert( QStringLiteral(\"label_bound_basis\"), grab.labelBoundBasis );")));
     const int helperAt = source.indexOf(QStringLiteral("static bool paintPresentedFrameForCapture("));
     ASSERT_TRUE(helperAt >= 0);
-    const QString helper = source.mid(helperAt, 2200);
+    // R5-RESIDUE-1 (sol r1 B1): the window runs to the helper's own end (its closing `return valid;`), never past it
+    const int helperEnd = source.indexOf(QStringLiteral("return valid;"), helperAt);
+    ASSERT_TRUE(helperEnd > helperAt);
+    const QString helper = source.mid(helperAt, helperEnd - helperAt);
     const int windowAt = helper.indexOf(QStringLiteral("basis = QStringLiteral(\"gl_window_paint\");"));
     const int viewportAt = helper.indexOf(QStringLiteral("basis = QStringLiteral(\"gl_viewport_paint\");"));
     const int pixmapAt = helper.indexOf(QStringLiteral("basis = QStringLiteral(\"pixmap_item_by_construction\");"));
     ASSERT_TRUE(windowAt >= 0 && viewportAt > windowAt && pixmapAt > viewportAt);
     // the pixmap-route basis is set only beside the item's own serial, never for a GL route
     ASSERT_TRUE(helper.lastIndexOf(QStringLiteral("serial = pixmapItemSerial;"), pixmapAt) > viewportAt);
+    // R5-RESIDUE-1 (sol r1 B1): an UNFORCED pixmap capture names the view's own record of its last composed paint, in a branch taken only
+    // without the forced paint (`!paint`), and that branch never paints
+    const int composedAt = helper.indexOf(QStringLiteral("basis = QStringLiteral(\"pixmap_composed_paint\");"));
+    ASSERT_TRUE(composedAt > pixmapAt);
+    const int branchAt = helper.lastIndexOf(QStringLiteral("else if("), composedAt);
+    ASSERT_TRUE(branchAt > pixmapAt);
+    const int conditionEnd = helper.indexOf(QLatin1Char('\n'), branchAt);
+    ASSERT_TRUE(conditionEnd > branchAt);
+    ASSERT_TRUE(helper.mid(branchAt, conditionEnd - branchAt).contains(QStringLiteral("!paint")));
+    const QString unforcedBranch = helper.mid(branchAt, composedAt - branchAt);
+    ASSERT_EQ(0, countOccurrences(unforcedBranch, QStringLiteral("repaint(")));
+    ASSERT_TRUE(unforcedBranch.contains(QStringLiteral("composedPixmapPaintedSerial(")));
+}
+
+// R5-RESIDUE-1 (sol r1 B2): the burst pumps events and probes the painted serial, then re-reads the clock: no burst capture starts at or after
+// the first forced target, and a later one starts only while the longest burst capture so far would still end before it (a prediction, not a
+// bound: adversary A2). The longest capture is measured around the pinned burst grab, after it.
+TEST(VisualCaptureBinding, TheBurstNeverStartsACaptureThatCannotEndBeforeTheFirstForcedTarget)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int blockAt = source.indexOf(QStringLiteral("if( !options.visualCaptureDir.isEmpty() && ui->actionPlay->isChecked() )"));
+    const int blockEnd = source.indexOf(QStringLiteral("// (4) files:"), blockAt);
+    ASSERT_TRUE(blockAt >= 0 && blockEnd > blockAt);
+    const QString block = source.mid(blockAt, blockEnd - blockAt);
+    const QString probe = QStringLiteral("&visualBurstProbeSerial, nullptr );");
+    const QString burst = QStringLiteral("grabVisual( QStringLiteral(\"play_first_unbound\"), visualBurstCount, false, visualFirstForcedMs, visualBurstLongestMs );");
+    const QString recheck = QStringLiteral("visualTailClock.elapsed() + visualBurstLongestMs >= visualFirstForcedMs");
+    ASSERT_EQ(1, countOccurrences(block, probe));
+    ASSERT_EQ(1, countOccurrences(block, burst));
+    const int probeAt = block.indexOf(probe);
+    const int burstAt = block.indexOf(burst);
+    ASSERT_TRUE(probeAt >= 0 && burstAt > probeAt);
+    const QString probeToGrab = block.mid(probeAt, burstAt - probeAt);
+    const int recheckAt = probeToGrab.indexOf(recheck);
+    ASSERT_TRUE(recheckAt > 0);
+    ASSERT_TRUE(probeToGrab.indexOf(QStringLiteral("break;"), recheckAt) > recheckAt);
+    // visualBurstLongestMs is declared before the loop and updated only after the burst grab
+    const QString update = QStringLiteral("visualBurstLongestMs = qMax(");
+    ASSERT_EQ(1, countOccurrences(block, update));
+    ASSERT_TRUE(block.indexOf(update) > burstAt);
+    ASSERT_EQ(1, countOccurrences(block, QStringLiteral("qint64 visualBurstLongestMs = 0;")));
+    ASSERT_TRUE(block.indexOf(QStringLiteral("qint64 visualBurstLongestMs = 0;")) < probeAt);
+}
+
+// EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-R6-BURST-CUTOFF-RESIDUE-1 (sol r1 on d0dab270): the admission check above read 124 ms, the next clock read
+// 125 ms, and the burst still started a capture at the cutoff (a 150 ms delay inserted after that check passed every wiring test). grabVisual now
+// re-reads the tail clock immediately before the capture starts, and the burst passes it the cutoff and its reserve: nothing but the capture
+// timer's start sits between that read and the PrintWindow capture, a refused capture is never appended, and the burst stops on a refusal.
+TEST(VisualCaptureBinding, TheBurstRereadsTheClockImmediatelyBeforeEachCaptureStarts)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int blockAt = source.indexOf(QStringLiteral("if( !options.visualCaptureDir.isEmpty() && ui->actionPlay->isChecked() )"));
+    const int blockEnd = source.indexOf(QStringLiteral("// (4) files:"), blockAt);
+    ASSERT_TRUE(blockAt >= 0 && blockEnd > blockAt);
+    const QString block = source.mid(blockAt, blockEnd - blockAt);
+    const int lambdaAt = block.indexOf(QStringLiteral("auto grabVisual = [&]"));
+    const int lambdaEnd = block.indexOf(QStringLiteral("visualGrabs.append( grab );"), lambdaAt);
+    ASSERT_TRUE(lambdaAt >= 0 && lambdaEnd > lambdaAt);
+    const QString lambda = block.mid(lambdaAt, lambdaEnd - lambdaAt);
+    ASSERT_TRUE(lambda.startsWith(QStringLiteral(
+        "auto grabVisual = [&]( const QString &kind, int index, bool settled, qint64 startCutoffMs = -1, qint64 startReserveMs = 0 )")));
+    // r4 (sol A3 on 560c9642): the deciding read is a predicate the capture function calls AFTER its HWND / DC / DIB setup, immediately before
+    // the native PrintWindow call; a refused start appends nothing.
+    const QString gate = QStringLiteral(
+        "visual_capture_source_difference::captureStartGate( visualTailClock, startReserveMs, startCutoffMs ),");
+    ASSERT_EQ(1, countOccurrences(block, gate));
+    const int captureAt = lambda.indexOf(QStringLiteral("grab.image = captureTopLevelWindowByPrintWindow( this, visualViewportWidget, &grab.viewport, &grab.reason,"));
+    ASSERT_TRUE(captureAt > lambda.indexOf(QStringLiteral("grab.clip = ")));
+    const int gateAt = lambda.indexOf(gate);
+    ASSERT_TRUE(gateAt > captureAt);
+    ASSERT_TRUE(lambda.mid(gateAt + gate.size()).simplified().startsWith(QStringLiteral("&captureStartRefused ); if( !captureStartRefused ) {")));
+    ASSERT_TRUE(lambda.left(captureAt).simplified().endsWith(
+        QStringLiteral("QElapsedTimer captureClock; captureClock.start(); bool captureStartRefused = false;")));
+    ASSERT_EQ(1, countOccurrences(block, QStringLiteral("visualGrabs.append( grab );")));
+    // inside the capture function: the predicate is asked after the DIB is selected, and a true answer is followed by the PrintWindow call only
+    const int fnAt = source.indexOf(QStringLiteral("static QImage captureTopLevelWindowByPrintWindow("));
+    const int fnEnd = source.indexOf(QStringLiteral("SelectObject( memoryDc, previous );"), fnAt);
+    ASSERT_TRUE(fnAt >= 0 && fnEnd > fnAt);
+    const QString fn = source.mid(fnAt, fnEnd - fnAt);
+    const int selectAt = fn.indexOf(QStringLiteral("SelectObject( memoryDc, dib );"));
+    const int askAt = fn.indexOf(QStringLiteral("if( mayStartNow && !mayStartNow() )"));
+    const int printAt = fn.indexOf(QStringLiteral("PrintWindow( hwnd, memoryDc, PW_RENDERFULLCONTENT )"));
+    ASSERT_TRUE(selectAt > 0 && askAt > selectAt && printAt > askAt);
+    ASSERT_EQ(1, countOccurrences(fn, QStringLiteral("PrintWindow( hwnd,")));
+    const QString askToPrint = fn.mid(askAt, printAt - askAt).simplified();
+    ASSERT_EQ(std::string("if( mayStartNow && !mayStartNow() ) { if( startRefusedOut ) *startRefusedOut = true; "
+                          "if( reasonOut ) *reasonOut = QStringLiteral( \"start_refused_at_cutoff\" ); } else { const BOOL printed ="),
+              askToPrint.toStdString());
+    // r4 (sol A1 + A2): the burst ends with ONE burst_end record that is never trace-only (no `, true )` argument)
+    const int burstEndAt = block.indexOf(QStringLiteral("QStringLiteral(\"gui_smoke.visual_capture.burst_end\"),"));
+    ASSERT_TRUE(burstEndAt > block.indexOf(QStringLiteral("const qint64 visualFirstForcedMs")));
+    ASSERT_TRUE(burstEndAt < block.indexOf(QStringLiteral("// (2) K forced, bound play frames")));
+    ASSERT_EQ(1, countOccurrences(block, QStringLiteral("gui_smoke.visual_capture.burst_end")));
+    const QString burstEndCall = block.mid(burstEndAt, block.indexOf(QStringLiteral("- visualBurstReplacedAfter0 ) ) );"), burstEndAt) - burstEndAt);
+    ASSERT_FALSE(burstEndCall.contains(QStringLiteral(", true )")));
+
+    // the burst passes the cutoff and reserve, counts the captures before its call, and stops when the call appended none
+    const QString burst = QStringLiteral(
+        "grabVisual( QStringLiteral(\"play_first_unbound\"), visualBurstCount, false, visualFirstForcedMs, visualBurstLongestMs );");
+    const QString before = QStringLiteral("const int visualBurstGrabsBefore = visualGrabs.size();");
+    const QString refused = QStringLiteral("if( visualGrabs.size() == visualBurstGrabsBefore ) break;");
+    ASSERT_EQ(1, countOccurrences(block, burst));
+    ASSERT_EQ(1, countOccurrences(block, refused));
+    const int burstAt = block.indexOf(burst);
+    ASSERT_TRUE(block.indexOf(before) >= 0 && block.indexOf(before) < burstAt);
+    ASSERT_TRUE(block.indexOf(refused) > burstAt);
+    ASSERT_TRUE(block.indexOf(QStringLiteral("visualBurstLongestMs = qMax(")) > block.indexOf(refused));
+    // every other capture keeps its three-argument call, so it has no cutoff (-1)
+    ASSERT_EQ(6, countOccurrences(block, QStringLiteral("), k, false );")) + countOccurrences(block, QStringLiteral("), 0, false );"))
+                     + countOccurrences(block, QStringLiteral("), 0, visualSettled );")));
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1 (T9): the tail markers around the path-3 paint/swap and at the next setup start are

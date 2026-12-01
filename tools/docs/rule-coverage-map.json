@@ -562,6 +562,56 @@
       "check": "prose-only: enforced by the merge-enqueue.ps1 status gate (rule TIP_LEGS) in the board-local, untracked .claude-state/fleet-runs/hub-tools, not by a tracked check",
       "bullet": "agents/orchestration-tiering.md:95 a GitHub review whose `commit_id` equals the head.",
       "basis": "the only enforcement is the board-local merge-enqueue.ps1 TIP_LEGS gate, which is untracked and so cannot be cited as a tracked check; never counted as coverage"
+    },
+    "d0931de3f5357d54bf6ca9dd25400e726a1824fc0a85161bb3d89142b0ae65b4": {
+      "check": "prose-only: workflow guidance on which agent route to name; no tracked check can observe whether a session wrote 'you need to' after trying an SSH host (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:11 an SSH host from the SSH config (`ultra-magnus`, `bachelor`, the `pc-mini*` hosts);",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "89b6ee3d5652b4f798bbf20c040c2059bf34ece3c617ae836702be5b66c84d24": {
+      "check": "prose-only: workflow guidance on which agent route to name; no tracked check can observe whether a session routed work to the hub (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:12 the hub (orchestrator) session;",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "bb3425d7ff8af01e7c82d03dcc2222672d6236e08e1d7cd7048d253003639465": {
+      "check": "prose-only: workflow guidance on which agent route to name; no tracked check can observe whether a session started a lane through dispatch-lane.ps1 instead of asking the owner (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:13 a lane started through `dispatch-lane.ps1`;",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "0a8db3415947d32621b31ff32f3a6ad191c4f206b877bc91761ef6b366ed4904": {
+      "check": "prose-only: workflow guidance on which agent route to name; no tracked check can observe whether a session used a scheduled task instead of asking the owner (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:14 a scheduled task.",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "96ecc1cd68ab6ab4eebc10cffef2bd3052a36b3ea7431c08aeefccd312ec1585": {
+      "check": "prose-only: content of a hand-off message to the hub (PR numbers, heads, merge order); a message body is not a tracked artifact any check reads (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:26 the PR numbers, their heads and the merge order;",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "da7c6635c7ea39b5b4b97d5d4bdf1c571ff1a1814dc341d5d8e34d9ba8bf5de1": {
+      "check": "prose-only: content of a hand-off message to the hub (evidence per PR); a message body is not a tracked artifact any check reads (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:27 the evidence for each;",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "509f6bcc3a9af90e3347658380793acbd5217f77c3f1ed68b75567b148abd2fc": {
+      "check": "prose-only: content of a hand-off message to the hub (owner's verbatim words); a message body is not a tracked artifact any check reads (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:28 the owner's own words, verbatim, where they decide something.",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "d6ab7bfaa007ef73ec7292e74a6c4af1e73d43577c8e931bd1bef8f92aaade43": {
+      "check": "prose-only: operator-only item (credentials, claude auth, MFA, payments); the user-level continuity hook that blocks agents from them lives outside this repo and is not a tracked check (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:36 credentials, `claude auth`, MFA and payments;",
+      "basis": "the only enforcement is a user-scope hook under ~/.claude, untracked here, so it cannot be cited; never counted as coverage"
+    },
+    "d31b8faa6ca27bac88136453ef20238aef7c9be0eba6b685ae542ec6ad99f9b1": {
+      "check": "prose-only: operator-only item (physical presence); whether presence is truly needed is a judgement no tracked check can make (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:37 physical presence;",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
+    },
+    "1d2e642a648b463dfd6dae9e4917a2103eb0da684cf1689b503701dc7d152bd2": {
+      "check": "prose-only: operator-only item (reading a screen when no agent can); whether an in-app readback or remote screenshot was tried first is a judgement no tracked check can make (owner rule 2026-11-29)",
+      "bullet": "agents/never-hand-back.md:38 reading a screen when no agent can. Try an in-app readback or a remote screenshot taken by the app itself first.",
+      "basis": "behavioural guidance for agent sessions, not machine-checkable from the repo; never counted as coverage"
     }
   }
 }

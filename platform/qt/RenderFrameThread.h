@@ -94,9 +94,13 @@ public:
             bool useAliasMap = false;
             bool useFullres = false;
             int chromaSmoothMethod = 0;
-            std::array<int, 4> isBright{{0, 0, 0, 0}};
+            /* adversary r13 A1: no ISO pattern in this key. The snapshot copies tables that do not depend on it (the
+             * texture state below carries the pattern), and a per-pattern snapshot would give the backend new table
+             * addresses on every pattern-only change, so its LUT key would re-upload unchanged tables. */
             bool applyDither = false;
             uint64_t processingGeneration = 0;
+            /* adversary r7 A1: llrpGpuPlaybackReconState_t::lut_generation of the source tables. */
+            uint64_t lutGeneration = 0;
 
             bool operator==( const LutSnapshotKey &other ) const
             {
@@ -117,9 +121,9 @@ public:
                     && useAliasMap == other.useAliasMap
                     && useFullres == other.useFullres
                     && chromaSmoothMethod == other.chromaSmoothMethod
-                    && isBright == other.isBright
                     && applyDither == other.applyDither
-                    && processingGeneration == other.processingGeneration;
+                    && processingGeneration == other.processingGeneration
+                    && lutGeneration == other.lutGeneration;
             }
         };
 
@@ -151,6 +155,8 @@ public:
          * the async-H2D preupload gate has a value it can trust regardless
          * of which thread ends up presenting this frame. */
         uint64_t frameId = 0;
+        /* adversary r7 A1: the source tables' lut_generation, handed to the backend's LUT key (MainWindow.cpp). */
+        uint64_t lutGeneration = 0;
         std::shared_ptr<const LutSnapshot> luts;
     };
 
@@ -171,6 +177,16 @@ public:
             /* Requested playback scale factor (1, 2, 4, or 8). The renderer may
              * reject incompatible clip dimensions and report the active scale. */
             int playbackScaleFactor = 1;
+            /* LOOK-LABEL-PLAYBACK-INFO-1 r3: the scale the setting or Auto ASKED for (playbackScaleFactorPolicyDecision),
+             * before the GPU texture route's clamp; 0 = unknown. The labels match a presented frame on this one. */
+            int playbackScaleFactorPolicy = 0;
+            /* LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A2): the debayer menu text in force when this frame was REQUESTED.
+             * The debayer field of the playback info reads the presented frame's own, never the live selection. */
+            QString debayerName;
+            /* INFO-2 r2 (adversary pass 1 A5): whether Dual-ISO reconstruction was applied (Raw Corrections on and a Dual-ISO mode
+             * selected) when this frame was REQUESTED. The Dual-ISO field of the playback info describes the displayed image, so
+             * it reads the presented frame's own, never the live settings. */
+            bool dualIsoOn = false;
             MainWindowGpuPreviewPolicyState gpuPreviewPolicy;
             GpuDisplayViewport::PresentationOptions gpuPresentationOptions;
             GpuPreviewProcessingConfig gpuPreviewProcessingConfig;

@@ -13,6 +13,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QString>
+#include <QStringList>
 #include <QTextStream>
 #include <QVariant>
 
@@ -1804,10 +1805,12 @@ TEST(LookLabelWiring, EveryLabelDerivationGoesThroughTheOnePendingAwareHelper)
                     .contains(QStringLiteral("outcome.shown()")));
 }
 
-// The documented gap (PR #459 Known gap): MLVAPP_EXPERIMENTAL_GL_VIEWPORT installs GpuDisplayViewport, which owns the
+// The formerly documented gap (PR #459 Known gap): MLVAPP_EXPERIMENTAL_GL_VIEWPORT installs GpuDisplayViewport, which owns the
 // viewport's Paint while a GPU frame is pending, so GraphicsZoomView::drawForeground (the CPU corner label) is never
-// reached and nothing else draws the label there. Pinned so a change to that route fails here, not silently on screen.
-TEST(LookLabelWiring, GlViewportRouteIsExcludedFromTheCornerLabel)
+// reached. Pinned so a change to that route fails here, not silently on screen. LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20
+// A1) closed the gap: the viewport's paintGL hands the label to GraphicsZoomView::paintLookLabel (by name, so gui_tests, which
+// does not link GraphicsZoomView, still builds); the pin now holds that hand-off and that the viewport still draws no label itself.
+TEST(LookLabelWiring, GlViewportRouteHandsTheCornerLabelToTheView)
 {
     const QString vp = readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
     // The route: only the environment variable installs it, and only when the GL window is not the preview.
@@ -1821,8 +1824,12 @@ TEST(LookLabelWiring, GlViewportRouteIsExcludedFromTheCornerLabel)
     const QString filter = functionBody(vp, QStringLiteral("bool GpuDisplayViewport::eventFilter(QObject *watched, QEvent *event)"));
     ASSERT_TRUE(filter.contains(QStringLiteral("event->type() == QEvent::Paint && hasPendingFrame()")));
     ASSERT_TRUE(filter.contains(QStringLiteral("QOpenGLWidget::event(event);\n        return true;")));
-    // And it draws no label of its own; the corner label lives only in GraphicsZoomView and GpuDisplayWindow.
-    ASSERT_FALSE(vp.contains(QStringLiteral("looklabel"), Qt::CaseInsensitive));
+    // r21 (pass 20 A1): the paint it owns now draws the label, through the view's own routine (no label state or raster of its own);
+    // the corner label's rasterising still lives only in GraphicsZoomView and GpuDisplayWindow.
+    const QString paintGl = functionBody(vp, QStringLiteral("void GpuDisplayViewport::paintGL()"));
+    ASSERT_TRUE(paintGl.contains(QStringLiteral("QMetaObject::invokeMethod(m_view, \"paintLookLabel\", Qt::DirectConnection")));
+    ASSERT_FALSE(vp.contains(QStringLiteral("renderLookLabelOverlayImage")));
+    ASSERT_FALSE(vp.contains(QStringLiteral("m_lookLabel")));
     ASSERT_FALSE(readRepoFile(QStringLiteral("platform/qt/GpuDisplayViewport.h"))
                      .contains(QStringLiteral("looklabel"), Qt::CaseInsensitive));
     // updateLookLabel has no GL-viewport branch: the viewport gets the text and the status bar still shows it.
@@ -1889,6 +1896,175 @@ TEST(LookLabelPolicy, HideSettingDefaultsToShownAndPersists)
     store->sync();
 }
 
+// LOOK-LABEL-FONT-SETTINGS-1 (owner ask 2026-10-16): Small 0.75x / Medium 1x / Large 1.5x of the 1/54 surface height,
+// scaled first and then clamped to the same 14..64 px. Medium is today's formula bit for bit (h * 1.0 is exact).
+// Edge values, by hand (qRound rounds a positive .5 up):
+//   1080: Small 1080*0.75/54 = 810/54 = 15;  Medium 1080/54 = 20;  Large 1620/54 = 30.
+//   2160: Small 1620/54 = 30;  Medium 2160/54 = 40;  Large 3240/54 = 60.
+//   200:  Small 150/54 = 2.78 -> 3; Medium 3.70 -> 4; Large 300/54 = 5.56 -> 6; all clamp up to 14.
+//   Small 1043: 782.25/54 = 14.486 -> 14.   Small 1044: 783/54 = 14.5 exactly (783 = 14.5*54) -> 15.
+//   Large 2304: 3456/54 = 64 exactly -> 64 unclamped.   Large 2322: 3483/54 = 64.5 -> 65 -> clamped 64.
+//   Large 4320: 6480/54 = 120 -> 64.   Medium 4320: 80 -> 64.   Small 8000: 6000/54 = 111.1 -> 64.
+TEST(LookLabelPolicy, SizePresetScalesThenClamps)
+{
+    using look_label::SizePreset;
+    int mediumMismatches = 0, orderMismatches = 0, firstBad = 0;
+    for ( int h = -10; h <= 20000; ++h )
+    {
+        const int today = qBound(14, qRound(h / 54.0), 64);
+        const int smallPx = look_label::fontPixels(h, SizePreset::Small);
+        const int mediumPx = look_label::fontPixels(h, SizePreset::Medium);
+        const int largePx = look_label::fontPixels(h, SizePreset::Large);
+        if ( mediumPx != today || look_label::fontPixels(h) != today ) { if ( !mediumMismatches++ ) firstBad = h; }
+        if ( !( smallPx <= mediumPx && mediumPx <= largePx ) ) { if ( !orderMismatches++ ) firstBad = h; }
+    }
+    ASSERT_EQ(0, firstBad);   // names the first bad height (0 is also "none"; the counts below catch h = 0)
+    ASSERT_EQ(0, mediumMismatches);
+    ASSERT_EQ(0, orderMismatches);
+
+    ASSERT_NEAR(0.75, look_label::sizePresetScale(SizePreset::Small), 0.0);
+    ASSERT_NEAR(1.0, look_label::sizePresetScale(SizePreset::Medium), 0.0);
+    ASSERT_NEAR(1.5, look_label::sizePresetScale(SizePreset::Large), 0.0);
+
+    ASSERT_EQ(15, look_label::fontPixels(1080, SizePreset::Small));
+    ASSERT_EQ(20, look_label::fontPixels(1080, SizePreset::Medium));
+    ASSERT_EQ(30, look_label::fontPixels(1080, SizePreset::Large));
+    ASSERT_EQ(30, look_label::fontPixels(2160, SizePreset::Small));
+    ASSERT_EQ(40, look_label::fontPixels(2160, SizePreset::Medium));
+    ASSERT_EQ(60, look_label::fontPixels(2160, SizePreset::Large));
+
+    ASSERT_EQ(14, look_label::fontPixels(200, SizePreset::Small));
+    ASSERT_EQ(14, look_label::fontPixels(200, SizePreset::Medium));
+    ASSERT_EQ(14, look_label::fontPixels(200, SizePreset::Large));
+    ASSERT_EQ(14, look_label::fontPixels(1043, SizePreset::Small));
+    ASSERT_EQ(15, look_label::fontPixels(1044, SizePreset::Small));
+
+    ASSERT_EQ(64, look_label::fontPixels(2304, SizePreset::Large));
+    ASSERT_EQ(64, look_label::fontPixels(2322, SizePreset::Large));
+    ASSERT_EQ(64, look_label::fontPixels(4320, SizePreset::Large));
+    ASSERT_EQ(64, look_label::fontPixels(4320, SizePreset::Medium));
+    ASSERT_EQ(64, look_label::fontPixels(8000, SizePreset::Small));
+    // Just under the top: Large 2268 is 3402/54 = 63 exactly.
+    ASSERT_EQ(63, look_label::fontPixels(2268, SizePreset::Large));
+
+    // The process-wide preset the surfaces read starts at Medium (the default for existing users).
+    ASSERT_TRUE(look_label::activeSizePreset() == SizePreset::Medium);
+    look_label::setActiveSizePreset(SizePreset::Large);
+    ASSERT_TRUE(look_label::activeSizePreset() == SizePreset::Large);
+    look_label::setActiveSizePreset(SizePreset::Medium);
+    ASSERT_TRUE(look_label::activeSizePreset() == SizePreset::Medium);
+}
+
+TEST(LookLabelPolicy, LabelSizeSettingDefaultsToMediumAndPersists)
+{
+    using look_label::SizePreset;
+    ASSERT_EQ(std::string("Playback/LookLabelSize"), std::string(look_label::Settings::kKeyLabelSize()));
+    ASSERT_TRUE(look_label::Settings::kDefaultLabelSize() == SizePreset::Medium);
+
+    ASSERT_EQ(std::string("small"), std::string(look_label::sizePresetToken(SizePreset::Small)));
+    ASSERT_EQ(std::string("medium"), std::string(look_label::sizePresetToken(SizePreset::Medium)));
+    ASSERT_EQ(std::string("large"), std::string(look_label::sizePresetToken(SizePreset::Large)));
+    ASSERT_EQ(0, look_label::sizePresetFromToken(QStringLiteral(" SMALL ")));
+    ASSERT_EQ(1, look_label::sizePresetFromToken(QStringLiteral("Medium")));
+    ASSERT_EQ(2, look_label::sizePresetFromToken(QStringLiteral("large")));
+    ASSERT_EQ(-1, look_label::sizePresetFromToken(QStringLiteral("huge")));
+    ASSERT_EQ(-1, look_label::sizePresetFromToken(QString()));
+    ASSERT_TRUE(look_label::sizePresetResolve(-1) == SizePreset::Medium);
+    ASSERT_TRUE(look_label::sizePresetResolve(3) == SizePreset::Medium);
+    ASSERT_TRUE(look_label::sizePresetResolve(0) == SizePreset::Small);
+    ASSERT_TRUE(look_label::sizePresetResolve(2) == SizePreset::Large);
+
+    const QString key = QString::fromLatin1(look_label::Settings::kKeyLabelSize());
+    std::unique_ptr<QSettings> store = automation_settings::openAppSettings();
+    const QVariant saved = store->value(key);
+    store->remove(key);
+    store->sync();
+
+    ASSERT_TRUE(look_label::labelSizeFromSettings() == SizePreset::Medium);   // absent
+    look_label::labelSizeWriteToSettings(SizePreset::Large);
+    ASSERT_TRUE(look_label::labelSizeFromSettings() == SizePreset::Large);
+    ASSERT_EQ(std::string("large"), automation_settings::openAppSettings()->value(key).toString().toStdString());
+
+    auto readAfterWriting = [&key]( const QVariant &raw ) {
+        std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        s->setValue(key, raw);
+        s->sync();
+        return look_label::labelSizeFromSettings();
+    };
+    ASSERT_TRUE(readAfterWriting(QStringLiteral(" SMALL ")) == SizePreset::Small);
+    ASSERT_TRUE(readAfterWriting(QStringLiteral("huge")) == SizePreset::Medium);
+    ASSERT_TRUE(readAfterWriting(QVariant(2)) == SizePreset::Medium);
+    ASSERT_TRUE(readAfterWriting(QStringList{ QStringLiteral("large"), QStringLiteral("small") }) == SizePreset::Medium);
+
+    if ( saved.isValid() ) store->setValue(key, saved);
+    else store->remove(key);
+    store->sync();
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1 adversary r1 A1 (68b936d9): LookLabelPolicy.h is included by MainWindow, both surfaces and the
+// tests, and the Intel macOS release builds with Qt 5 (.github/workflows/macOS-Intel.yml QTDIR qt@5). QVariant::typeId() is
+// Qt 6 only, so the settings reader must use userType(), which both majors have (PlaybackConformPolicy.h does the same).
+TEST(LookLabelPolicy, A1LabelSizeReaderCompilesOnQt5)
+{
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/LookLabelPolicy.h"));
+    ASSERT_FALSE(policy.contains(QStringLiteral(".typeId()")));
+    const QString reader = functionBody(policy, QStringLiteral("inline SizePreset labelSizeFromSettings()"));
+    ASSERT_TRUE(reader.contains(QStringLiteral("value.userType() != QMetaType::QString")));
+}
+
+TEST(LookLabelWiring, SizePresetReachesBothSurfacesAndTheMenu)
+{
+    const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
+    const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QRegularExpression oneArg(QStringLiteral("look_label::fontPixels\\(\\s*[^,()]*(\\([^()]*\\))?[^,()]*\\)"));
+    for ( const QString *src : { &zoom, &gpu } )
+    {
+        ASSERT_TRUE(src->contains(QStringLiteral("look_label::activeSizePreset()")));
+        ASSERT_FALSE(oneArg.match(*src).hasMatch());   // no one-argument fontPixels call is left on a surface
+    }
+    ASSERT_EQ(2, zoom.count(QStringLiteral("look_label::fontPixels( deviceSize.height(), look_label::activeSizePreset() )")));
+    ASSERT_EQ(1, gpu.count(QStringLiteral("look_label::fontPixels(fbh, look_label::activeSizePreset())")));
+    // The GPU surface's on-demand repaint: only from the menu action, only with a label to draw.
+    const QString repaint = functionBody(gpu, QStringLiteral("void GpuDisplayWindow::requestLookLabelRepaintIfActive()"));
+    ASSERT_TRUE(repaint.contains(QStringLiteral("QThread::currentThread() != win->thread()")));
+    ASSERT_TRUE(repaint.contains(QStringLiteral("win->m_lookLabelText.isEmpty()")));
+
+    const QString overlay = readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.cpp"));
+    const QString font = functionBody(overlay, QStringLiteral("QFont lookLabelFont( int fontPx )"));
+    const int ifWin = font.indexOf(QStringLiteral("#ifdef Q_OS_WIN"));
+    const int segoe = font.indexOf(QStringLiteral("QStringLiteral( \"Segoe UI\" )"));
+    const int orElse = font.indexOf(QStringLiteral("#else"));
+    const int system = font.indexOf(QStringLiteral("QFontDatabase::systemFont( QFontDatabase::GeneralFont )"));
+    const int endIf = font.indexOf(QStringLiteral("#endif"));
+    ASSERT_TRUE(ifWin >= 0 && ifWin < segoe && segoe < orElse && orElse < system && system < endIf);
+    ASSERT_TRUE(font.contains(QStringLiteral("font.setWeight( QFont::DemiBold );")));
+    ASSERT_TRUE(functionBody(overlay, QStringLiteral("QImage renderLookLabelOverlayImage( const QString &text, int fontPx )"))
+                    .contains(QStringLiteral("const QFont font = lookLabelFont( fontPx );")));
+
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString settingsRead = mw.mid(mw.indexOf(QStringLiteral("m_lookLabelShowInFullscreen = look_label::showInFullscreenFromSettings();")), 3000);
+    ASSERT_TRUE(settingsRead.contains(QStringLiteral("look_label::setActiveSizePreset( look_label::labelSizeFromSettings() );")));
+    ASSERT_TRUE(settingsRead.contains(QStringLiteral("\"menuFullscreenLabelSize\"")));
+    // The menu: built after Fullscreen Info, its actions connected via triggered, so a settings-load setChecked never writes.
+    const int infoMenu = mw.indexOf(QStringLiteral("infoMenu->setObjectName( QStringLiteral( \"menuFullscreenInfo\" ) );"));
+    const int sizeMenu = mw.indexOf(QStringLiteral("sizeMenu->setObjectName( QStringLiteral( \"menuFullscreenLabelSize\" ) );"));
+    ASSERT_TRUE(infoMenu >= 0 && sizeMenu > infoMenu);
+    const int sizeMenuEnd = mw.indexOf(QStringLiteral("ui->menuPlayback->addMenu( sizeMenu );"), sizeMenu);
+    ASSERT_TRUE(sizeMenuEnd > sizeMenu);
+    const QString menuBlock = mw.mid(sizeMenu, sizeMenuEnd - sizeMenu);
+    ASSERT_TRUE(menuBlock.contains(QStringLiteral("connect( action, &QAction::triggered, this,")));
+    ASSERT_FALSE(menuBlock.contains(QStringLiteral("&QAction::toggled")));
+    ASSERT_TRUE(menuBlock.contains(QStringLiteral("setExclusive( true )")));
+    const QString handler = functionBody(mw, QStringLiteral("void MainWindow::setLookLabelSizePreset( look_label::SizePreset preset )"));
+    ASSERT_TRUE(handler.contains(QStringLiteral("look_label::setActiveSizePreset( preset );")));
+    ASSERT_TRUE(handler.contains(QStringLiteral("look_label::labelSizeWriteToSettings( preset );")));
+    ASSERT_TRUE(handler.contains(QStringLiteral("GpuDisplayWindow::requestLookLabelRepaintIfActive();")));
+    ASSERT_TRUE(handler.contains(QStringLiteral("ui->graphicsView->viewport()->update();")));
+    ASSERT_EQ(1, mw.count(QStringLiteral("GpuDisplayWindow::requestLookLabelRepaintIfActive()")));   // the menu action only
+
+    ASSERT_FALSE(readRepoFile(QStringLiteral("platform/qt/MainWindow.ui")).contains(QStringLiteral("LookLabelSize")));
+}
+
 TEST(LookLabelWiring, LabelReadsTheGradesStateAndUpdatesOnEveryChange)
 {
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
@@ -1900,8 +2076,12 @@ TEST(LookLabelWiring, LabelReadsTheGradesStateAndUpdatesOnEveryChange)
     // Once per change: nothing is pushed when neither the text nor the fullscreen state changed.
     ASSERT_TRUE(update.contains(QStringLiteral(
         "if( text == m_lookLabelText && fullscreenShown == m_lookLabelFullscreenShown ) return;")));
-    ASSERT_TRUE(update.contains(QStringLiteral("GpuDisplayWindow::setLookLabelIfActive( overlayText )")));
-    ASSERT_TRUE(update.contains(QStringLiteral("ui->graphicsView->setLookLabel(")));
+    // LOOK-LABEL-PLAYBACK-INFO-1: the corner push is factored into pushLookLabelOverlay (look line + info lines), which the
+    // change path calls once.
+    ASSERT_TRUE(update.contains(QStringLiteral("pushLookLabelOverlay();")));
+    const QString push = functionBody(mw, QStringLiteral("void MainWindow::pushLookLabelOverlay( void )"));
+    ASSERT_TRUE(push.contains(QStringLiteral("GpuDisplayWindow::setLookLabelIfActive( m_lookLabelOverlayText, repaintNow )")));
+    ASSERT_TRUE(push.contains(QStringLiteral("ui->graphicsView->setLookLabel(")));
     ASSERT_TRUE(update.contains(QStringLiteral("m_pLookLabelStatus->setText( text )")));
 
     // Every change path re-derives it: flavor, the switch (click and programmatic), fullscreen, the setting,

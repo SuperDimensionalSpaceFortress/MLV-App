@@ -406,3 +406,220 @@ TEST(GpuWindowSwapTelemetryPolicy, UngatedSummarizeCallIsUnaffectedByTheTailStal
     ASSERT_NEAR(40.0, summary.newFrameMaxGapMs, 1e-9);
     ASSERT_NEAR(25.0, summary.newFrameSwapFps, 0.01); // (241 - 1) * 1000 / 9600
 }
+
+// GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the typed present-fate state machine. Every serialed
+// frame the window accepts gets exactly one fate; a refused submit never touches the slot, so
+// a frame that was already painted can never read as superseded_before_paint.
+
+namespace
+{
+quint64 fateU(quint64 value) { return value; }
+
+bool fateIs(GpuWindowPresentFate actual, GpuWindowPresentFate expected) { return actual == expected; }
+
+GpuWindowSwapTelemetrySummary fateSummary(const GpuWindowSwapTelemetryCounters & counters,
+                                          const GpuWindowPresentFateSlot & slot)
+{
+    return GpuWindowSwapTelemetryPolicy::summarize(counters, 0.0, 0.0, &slot);
+}
+} // namespace
+
+TEST(GpuWindowPresentFatePolicy, PaintedThenRefusedSubmitThenAcceptedSupersedesNothing)
+{
+    // The design-review defect: painted N -> refused N+1 -> accepted N+2 counted N as superseded.
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 1),
+                       GpuWindowPresentFate::None));
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true),
+                       GpuWindowPresentFate::Painted));
+    GpuWindowSwapTelemetryPolicy::noteSubmitRefused(&counters, 2);
+    ASSERT_FALSE(slot.open);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 3),
+                       GpuWindowPresentFate::None));
+
+    ASSERT_EQ(fateU(0), counters.supersededCount);
+    ASSERT_EQ(fateU(1), counters.refusedAtSubmitCount);
+    ASSERT_EQ(fateU(2), counters.lastRefusedAtSubmitSerial);
+    ASSERT_EQ(fateU(1), counters.paintedCount);
+    ASSERT_EQ(fateU(2), counters.fateAcceptedCount);
+    ASSERT_TRUE(slot.open);
+    ASSERT_EQ(fateU(3), slot.serial);
+}
+
+TEST(GpuWindowPresentFatePolicy, RefusedSubmitLeavesAnOpenFrameOpen)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 4);
+    GpuWindowSwapTelemetryPolicy::noteSubmitRefused(&counters, 5);
+    ASSERT_TRUE(slot.open);
+    ASSERT_EQ(fateU(4), slot.serial);
+}
+
+TEST(GpuWindowPresentFatePolicy, AcceptThenAcceptSupersedesTheFirstByTheSecond)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 1);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 2),
+                       GpuWindowPresentFate::SupersededBeforePaint));
+    ASSERT_EQ(fateU(1), counters.supersededCount);
+    ASSERT_EQ(fateU(1), counters.lastSupersededSerial);
+    ASSERT_EQ(fateU(2), counters.lastSupersededBySerial);
+}
+
+TEST(GpuWindowPresentFatePolicy, RefusedPaintTypesTheFrameAndTheNextAcceptSupersedesNothing)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 7);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, false),
+                       GpuWindowPresentFate::RefusedAtPaint));
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 8);
+    ASSERT_EQ(fateU(1), counters.refusedAtPaintCount);
+    ASSERT_EQ(fateU(7), counters.lastRefusedAtPaintSerial);
+    ASSERT_EQ(fateU(0), counters.supersededCount);
+}
+
+TEST(GpuWindowPresentFatePolicy, ClearTypesTheOpenFrameAsClearedBeforePaint)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 3);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteClear(slot, &counters),
+                       GpuWindowPresentFate::ClearedBeforePaint));
+    ASSERT_EQ(fateU(1), counters.clearedBeforePaintCount);
+    ASSERT_FALSE(slot.open);
+    // A second clear, or a paint, of a closed slot types nothing.
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteClear(slot, &counters), GpuWindowPresentFate::None));
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true), GpuWindowPresentFate::None));
+    ASSERT_EQ(fateU(1), counters.clearedBeforePaintCount);
+    ASSERT_EQ(fateU(0), counters.paintedCount);
+}
+
+TEST(GpuWindowPresentFatePolicy, RepaintOfAnAlreadyPaintedFrameCountsOnce)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 1);
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true);
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true);
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, false);
+    ASSERT_EQ(fateU(1), counters.paintedCount);
+    ASSERT_EQ(fateU(0), counters.refusedAtPaintCount);
+}
+
+TEST(GpuWindowPresentFatePolicy, AFrameLeftOpenShowsAsPendingAtGate)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 9);
+    const GpuWindowSwapTelemetrySummary summary = fateSummary(counters, slot);
+    ASSERT_EQ(fateU(1), summary.pendingAtGate);
+    ASSERT_EQ(fateU(9), summary.pendingAtGateSerial);
+    ASSERT_TRUE(summary.fateBalanced);
+}
+
+TEST(GpuWindowPresentFatePolicy, NoSlotGivenReportsNothingPending)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 9);
+    const GpuWindowSwapTelemetrySummary summary = GpuWindowSwapTelemetryPolicy::summarize(counters);
+    ASSERT_EQ(fateU(0), summary.pendingAtGate);
+    ASSERT_FALSE(summary.fateBalanced);   // the open frame is unaccounted for without the slot
+}
+
+TEST(GpuWindowPresentFatePolicy, MixedSequenceEndsBalancedAndPassesEveryCounterThrough)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 1);   // superseded by 2
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 2);   // painted
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true);
+    GpuWindowSwapTelemetryPolicy::noteSubmitRefused(&counters, 3);
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 4);   // refused at paint
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, false);
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 5);   // cleared
+    GpuWindowSwapTelemetryPolicy::noteClear(slot, &counters);
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 0);   // no serial: never opens
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 6);   // painted
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true);
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 7);   // pending at gate
+
+    const GpuWindowSwapTelemetrySummary summary = fateSummary(counters, slot);
+    ASSERT_EQ(fateU(6), summary.fateAcceptedCount);
+    ASSERT_EQ(fateU(0), summary.fateCarriedInOpen);
+    ASSERT_EQ(fateU(2), summary.paintedCount);
+    ASSERT_EQ(fateU(1), summary.supersededCount);
+    ASSERT_EQ(fateU(1), summary.refusedAtSubmitCount);
+    ASSERT_EQ(fateU(3), summary.lastRefusedAtSubmitSerial);
+    ASSERT_EQ(fateU(1), summary.refusedAtPaintCount);
+    ASSERT_EQ(fateU(4), summary.lastRefusedAtPaintSerial);
+    ASSERT_EQ(fateU(1), summary.clearedBeforePaintCount);
+    ASSERT_EQ(fateU(1), summary.pendingAtGate);
+    ASSERT_EQ(fateU(7), summary.pendingAtGateSerial);
+    ASSERT_TRUE(summary.fateBalanced);
+}
+
+TEST(GpuWindowPresentFatePolicy, CarriedInOpenBalancesAFrameAcceptedBeforeTheSession)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, nullptr, 11);   // before the session
+    GpuWindowSwapTelemetryCounters counters;                                // session begin
+    counters.fateCarriedInOpen = slot.open ? 1 : 0;
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true);
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 12);
+    GpuWindowSwapTelemetryPolicy::notePaint(slot, &counters, true);
+
+    const GpuWindowSwapTelemetrySummary summary = fateSummary(counters, slot);
+    ASSERT_EQ(fateU(1), summary.fateCarriedInOpen);
+    ASSERT_EQ(fateU(1), summary.fateAcceptedCount);
+    ASSERT_EQ(fateU(2), summary.paintedCount);
+    ASSERT_TRUE(summary.fateBalanced);
+}
+
+TEST(GpuWindowPresentFatePolicy, NoSessionStillClosesTheSlotSoTheNextSessionSeesNoFalseSupersession)
+{
+    GpuWindowPresentFateSlot slot;
+    // Outside a session: accept and paint move the slot, count nothing.
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, nullptr, 20),
+                       GpuWindowPresentFate::None));
+    ASSERT_TRUE(slot.open);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::notePaint(slot, nullptr, true),
+                       GpuWindowPresentFate::Painted));
+    ASSERT_FALSE(slot.open);
+    GpuWindowSwapTelemetryPolicy::noteSubmitRefused(nullptr, 21);
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, nullptr, 22);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteClear(slot, nullptr),
+                       GpuWindowPresentFate::ClearedBeforePaint));
+
+    // The next session begins with a closed slot: its first accept supersedes nothing.
+    GpuWindowSwapTelemetryCounters counters;
+    counters.fateCarriedInOpen = slot.open ? 1 : 0;
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 23),
+                       GpuWindowPresentFate::None));
+    ASSERT_EQ(fateU(0), counters.supersededCount);
+    ASSERT_EQ(fateU(0), counters.fateCarriedInOpen);
+    ASSERT_EQ(fateU(0), counters.refusedAtSubmitCount);
+    ASSERT_EQ(fateU(0), counters.clearedBeforePaintCount);
+    ASSERT_TRUE(fateSummary(counters, slot).fateBalanced);
+}
+
+TEST(GpuWindowPresentFatePolicy, SerialZeroNeverOpensTheSlot)
+{
+    GpuWindowPresentFateSlot slot;
+    GpuWindowSwapTelemetryCounters counters;
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 0);
+    ASSERT_FALSE(slot.open);
+    ASSERT_EQ(fateU(0), counters.fateAcceptedCount);
+    // ...and a serial-0 submit still overwrites an open frame, which is superseded.
+    GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 5);
+    ASSERT_TRUE(fateIs(GpuWindowSwapTelemetryPolicy::noteSubmitAccepted(slot, &counters, 0),
+                       GpuWindowPresentFate::SupersededBeforePaint));
+    ASSERT_FALSE(slot.open);
+    ASSERT_EQ(fateU(1), counters.supersededCount);
+    ASSERT_EQ(fateU(0), counters.lastSupersededBySerial);
+    ASSERT_TRUE(fateSummary(counters, slot).fateBalanced);
+}

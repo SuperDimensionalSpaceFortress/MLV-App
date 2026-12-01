@@ -55,7 +55,7 @@ if ($heatSpec.Count -gt 0) {
         $hv = $(if ((Test-Path -LiteralPath $bl) -and (Select-String -LiteralPath $bl -SimpleMatch 'THERMAL_HOT_SKIPPED' -Quiet)) { '0' } else { '9' })
     }
     if ($hv -ceq 'NA') { '  tele heat source=unavailable age=n/a hottest=n/a max15=n/a mean=n/a throttled=n/a/n/a W=n/a' }
-    else { "  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=50.0C max15=64.0C mean=70.0C throttled=$hv/60 W=12.3" }
+    else { "  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=50.0C max15=64.0C mean=60.0C throttled=$hv/60 W=12.3" }
 }
 """
 FAKE_QUIET_HEAT = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB + "switch ($mode) {", 1)
@@ -356,11 +356,47 @@ class ThermalGateModuleTests(unittest.TestCase):
         in_memory = ("$qArgs += @('-WaitUntilUtc', [DateTime]::UtcNow.AddSeconds([Math]::Max(0.0, $wait - ([Diagnostics.Stopwatch]::GetTimestamp() - $dispatchTs) / [double][Diagnostics.Stopwatch]::Frequency)).ToString('o'))",
                      # r9b (adversary-74e14dda.json A1): and the same end on the monotonic counter (in memory)
                      "$qArgs += @('-WaitUntilTs', [string]($dispatchTs + [long]($wait * [double][Diagnostics.Stopwatch]::Frequency)))",
-                     "$startTs = [Diagnostics.Stopwatch]::GetTimestamp()")
+                     "$startTs = [Diagnostics.Stopwatch]::GetTimestamp()",
+                     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6/r7 (adversary-bc0614c0.json A1, adversary-8e715b8d.json A2): the run deadline as the child's hard cutoff, on the wall clock and on the
+                     # counter (in memory), and the deadline's own re-read as the last statement before the start (a clock read, no file or share)
+                     # r9 (hosted CI): $hasDeadline (a thermal probe with the batch's deadline), and the counter instant raised to 1 by a comparison (in memory)
+                     "if ($hasDeadline) {", "$qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
+                     "$hcEndTs = $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency); if ($hcEndTs -lt 1L) { $hcEndTs = 1L }",
+                     "$qArgs += @('-HardCutoffTs', ", "}",
+                     # LEGS-2 r2 (adversary-0ef116c9.json A3): the thermal admission's fresh re-ask (a clock read and the budget function, in memory)
+                     "if ($null -ne $ThermalState) { $el = Get-ThermalElapsedSec $ThermalState -Ceiling }",
+                     "if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el ",
+                     "if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
         while after and after[0].lstrip().startswith(in_memory):
             after.pop(0)
         self.assertTrue(after and after[0].lstrip().startswith("$captured = @(& $pwshExe @qArgs *>&1"), after[:1])
         self.assertIn("Set-Content -LiteralPath $out -Value $captured", fn)
+
+    def test_r13_adv_0ef116c9_a3_the_thermal_reprobe_admission_is_asked_again_on_a_fresh_clock_right_before_the_launch(self) -> None:
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r2 (adversary-0ef116c9.json A3, the dispatch-time sibling of sol r1 B1): the cap admission read the thermal clock once (elapsed 9 on
+        # cap 10), the argument building after it was held (elapsed 12), and the last check before the launch asked only the run deadline: the re-probe launched 2 s past the cap.
+        # The runner's own Invoke-QuietProbe (from its AST) with the thermal clock stubbed: 9 at the first read, 12 at every later one. The re-probe is NOT launched (the typed
+        # expiredBeforeDispatch skip); the control (5 at every read) launches it.
+        import tempfile
+        runner = str(DV / "Invoke-VenueLeaseBatch.ps1").replace("'", "''")
+        for name, later, want_launch in (("held-past-the-cap", 12, False), ("control", 5, True)):
+            with self.subTest(case=name):
+                run_dir = Path(tempfile.mkdtemp(prefix="thermal-a3-"))
+                first = 9 if not want_launch else 5
+                got = ps_json(
+                    "$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + runner + "', [ref]$null, [ref]$null); "
+                    ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-QuietProbe' }, $true).Extent.Text)); "
+                    "foreach ($a in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq '$ThermalDispatchGraceSec' }, $true))) { . ([scriptblock]::Create($a.Extent.Text)) }; "
+                    f"$script:elReads = 0; function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {{ $script:elReads++; if ($script:elReads -eq 1) {{ {first} }} else {{ {later} }} }}; "
+                    "function Test-RunDirWrite { $true }; function L { }; function Get-ProbeLaunchVerdict($m) { [pscustomobject]@{ verdict = $null; maxWait = 60 } }; "
+                    f"$RunDir = '{run_dir}'; $QuietScript = '{runner}'; $Venue = 'bachelor'; $ThresholdPercent = 15; $RecheckSec = 1; "
+                    "$ThermalWaitCapSec = 10; $ThermalPollSec = 1; $deadline = [DateTime]::UtcNow.AddHours(1); "
+                    "$script:launched = 0; $pwshExe = { $script:launched++; 'COOLDOWN_UNMET mean=50.0% threshold=15% waitedSec=0' }; "
+                    "$st = [pscustomobject]@{ slowProbeSec = 0 }; "
+                    "$r = Invoke-QuietProbe 'leg' 'thermal' 60 $st; "
+                    "[pscustomobject]@{ launched = $script:launched; expired = [bool]($r.PSObject.Properties['expiredBeforeDispatch'] -and $r.expiredBeforeDispatch); reads = $script:elReads }")
+                self.assertEqual(got["launched"], 1 if want_launch else 0, f"the re-probe {'was not launched' if want_launch else 'was launched past the cap on a stale admission'}: {got}")
+                self.assertEqual(got["expired"], not want_launch, got)
 
     def test_r6p1_a2_only_a_launched_row_is_a_heavy_predecessor_and_an_unknown_status_is_a_barrier(self) -> None:
         # adversary r6 A2 on 4dbd043e: a history row with status null (read as '') or NOT_RUN was taken as the launched predecessor, so the hot leg after it made its key heavy
@@ -963,7 +999,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(row["thermalWaitOvershootSec"], 0, "a wait that ends inside the cap records no overshoot")
         self.assertEqual((b["thermalWaits"], b["thermalSkips"]), (2, 0))
         self.assertEqual(self.log().count(" THERMAL_WAIT leg=01-fx-a-spec "), 2)
-        self.assertIn("heat=hot (throttled 9/60, mean 70.0 C)", self.log())
+        self.assertIn("heat=hot (throttled 9/60, mean 60.0 C)", self.log())
 
     def test_lease_batch_idle_end_r5_adv_p2_a2_the_thermal_poll_sleep_never_runs_past_the_idle_allowance(self) -> None:
         # LEASE-BATCH-IDLE-END-UNSEEN-1 r5 pass 2 (adversary-ff81d798.json A2): the in-lease poll sleep was -ThermalPollSec, bounded by the thermal cap and the room only, so
@@ -1127,21 +1163,35 @@ class ThermalGateRunnerTests(unittest.TestCase):
         # sol r8 B1 on fc0412d8 (its repro): one lease, fx-a runs (clear); fx-b's first probe reads unknown, it launches and returns VENUE_NOT_QUIESCENT (it never played), its
         # retry's probe reads hot, it waits, then runs clear. firstHeat was fixed at that unknown, so fx-b's RAN row said heatAtProbe=unknown, the history fell back to the clear
         # grant and fx-a was never measured heavy. The first KNOWN heat is kept across the retry; the RETRY row keeps the reading it was written with.
-        r = self.run_batch(self.specs[:2], "-ThermalWaitCapSec", "120", FAKE_HEAT="0,NA,9,0", FAKE_LEG_OUTCOMES="PASS,VENUE_NOT_QUIESCENT,PASS")
+        # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2: with the gate on, a leg whose reading is unknown is waited on and never launched on it (sol r1 B1), so the launch on an unknown
+        # first reading this case needs exists only with the gate off (-ThermalWaitCapSec 0): the first-KNOWN-heat bookkeeping it pins runs either way, and no thermal wait happens
+        r = self.run_batch(self.specs[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0,NA,9,0", FAKE_LEG_OUTCOMES="PASS,VENUE_NOT_QUIESCENT,PASS")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         got = [(l["status"], l.get("heatAtProbe")) for l in b["legs"]]
         self.assertEqual(got, [("RAN", "clear"), ("RETRY", "unknown"), ("RAN", "hot")], b["legs"])
-        self.assertEqual(b["thermalWaits"], 1, b)
+        self.assertEqual(b["thermalWaits"], 0, b)
         # the spread reads fx-a as heavy from these rows (the scalar rows carry no leg name, so they are keyed here by their place in the run)
         rows = ", ".join(f"[pscustomobject]@{{ batch = '1'; key = '{k}|cpu'; status = '{l['status']}'; heat = '{l['heatAtProbe']}' }}" for k, l in zip("abb", b["legs"]))
         self.assertEqual(ps_json(f"[pscustomobject](Get-VenueHeavyLegKeys -Rows @({rows}))"), {"a|cpu": 1})
 
-    def test_unknown_heat_is_not_gated(self) -> None:
-        r = self.run_batch([self.specs[0]], FAKE_HEAT="NA")
+    def test_unknown_heat_is_waited_on_and_never_counted(self) -> None:
+        # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2 (hub ruling on sol r1 B1): this test pinned item 10's "unknown heat runs" (RAN, no wait). While the gate is on, an unreadable
+        # reading has not established cooling: the leg waits and, at the cap, runs tagged CAP_HIT_UNKNOWN, uncounted (fx-a: a paced leg)
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", FAKE_HEAT="NA")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
-        self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtProbe"], b["legs"][0]["thermalWaitSec"], b["thermalWaits"]), ("RAN", "unknown", 0, 0))
+        row = b["legs"][0]
+        self.assertEqual((row["status"], row["heatAtProbe"], row["class"], row["counted"], row["startHeatGate"]), ("RAN", "unknown", "THERMAL_WARM_UNMET", False, "CAP_HIT_UNKNOWN"), row)
+        self.assertGreaterEqual(b["thermalWaits"], 1, b)
+        self.assertEqual(b["legsCounted"], 0, b)
+
+    def test_unknown_heat_with_the_gate_off_still_runs_counted(self) -> None:
+        # -ThermalWaitCapSec 0 is the off switch: the leg runs on the agent's rule alone, unknown heat included
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="NA")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtProbe"], b["legs"][0]["thermalWaitSec"], b["thermalWaits"], b["legs"][0]["counted"]), ("RAN", "unknown", 0, 0, True))
 
     def test_cap_zero_turns_the_gate_off(self) -> None:
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9")
@@ -1217,11 +1267,26 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
     def test_adversary_r4p2_a1_the_sleep_is_planned_on_the_floored_elapsed_time_and_only_the_admission_reads_the_ceiling(self) -> None:
         # a cap of 1 s: a first hot reading 0.1 s old is 1 s by the ceiling, which left no sleep at all (an immediate re-probe with no cooling); the sleep sites plan on the floor
         runner = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        self.assertNotIn("(Get-ThermalElapsedSec $th -Ceiling)", runner)
+        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r3: the rule is "no SLEEP is planned on the ceiling", not "the leg's $th clock is never read as a ceiling". The card's receipt field
+        # ("waited N s", adversary-9bed3018 A1 / adversary-b51c2634 A3) records the elapsed wait of the start-heat cap rest, rounded UP so a stall past the cap is never under-recorded;
+        # those two reads (and only those) are recorded-wait reads. Every Get-VenueThermalProbeBudget call but the loop-top admission ($thw) plans on the floor.
+        rl = runner.replace("\r\n", "\n").split("\n")
+        for line in rl:
+            if "Get-VenueThermalProbeBudget" in line and "$thw" not in line and "function " not in line:
+                self.assertNotIn("-Ceiling", line, "a sleep is planned on the floored elapsed time: " + line.strip())
+        ceil_th = [l.strip() for l in rl if "Get-ThermalElapsedSec $th -Ceiling" in l]
+        self.assertEqual(len(ceil_th), 2, ceil_th)
+        self.assertTrue(ceil_th[0].startswith("$elapsedAfterLog = ") and ceil_th[1].startswith("$waitedSec = "), "a ceiling read of the leg clock is a recorded wait, never a sleep plan: " + str(ceil_th))
+        for l in ceil_th:
+            self.assertNotIn("Start-Sleep", l)
+            self.assertNotIn("SleepSec", l)
         # the busy-retry sleep is re-planned after its log write, and slept only if something is left (its late wakeup is then caught by the admission, as the poll sleep's is)
-        self.assertIn("(Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }\n                        if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }", runner.replace("\r\n", "\n"))
+        # (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r5: the deadline cut sits between the re-plan and the sleep, AFTER the budget call, whose -WantSleepSec has a minimum of 1)
+        self.assertIn("(Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }\n", runner.replace("\r\n", "\n"))
+        self.assertRegex(runner.replace("\r\n", "\n"), r"\.sleepSec \}\n(?: *#[^\n]*\n)+ *if \(\$thermalActive\) \{ \$busySleep = \[int\]\[Math\]::Min\(\[double\]\$busySleep, [^\n]*\$deadline - \[DateTime\]::UtcNow[^\n]*\}\n {24}if \(\$busySleep -gt 0\) \{ Start-Sleep -Seconds \$busySleep \}")
         self.assertEqual(runner.count("Get-ThermalElapsedSec $thw -Ceiling"), 1, "the loop-top admission reads the ceiling")
-        self.assertEqual(runner.count("Get-ThermalElapsedSec $ThermalState -Ceiling"), 1, "so does the check inside the probe function")
+        # LEGS-2 r2 (adversary-0ef116c9.json A3): the probe function reads it twice, for the wait cut and again, fresh, for the admission right before the launch
+        self.assertEqual(runner.count("Get-ThermalElapsedSec $ThermalState -Ceiling"), 2, "so does the check inside the probe function, and its re-ask at the launch")
 
     def test_adversary_r4_a1_a5_a_leg_retry_after_a_finished_wait_starts_from_no_wait_and_the_receipt_keeps_the_wait(self) -> None:
         # hot twice (a wait of 1-2 s), then clear: the leg launches, which ends the thermal wait, and returns VENUE_NOT_QUIESCENT; the retry log stalls past the old deadline.

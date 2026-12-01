@@ -1238,7 +1238,10 @@ def test_the_assembler_takes_no_deadline_parameter_so_no_caller_default_can_supp
     assert [p for p in params if "deadline" in p.lower()] == [], params
     text = ATTR3_ASSEMBLE.read_text(encoding="utf-8")
     assert "HeavySlotDeadlineUtc" not in text and "caller-parameter-default" not in text
-    assert re.search(r"\$guardOptions = @\{\}\r?\nInvoke-BuildGuard -Label \"attr3-assemble:\$\(\$names\.shortSha\)\" -RequestedJobs \$MakeJobs "
+    # VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1: the table carries the heavy-slot class and its eta (exclusive-short, 12 min), and still no
+    # deadline key: the pin is on the table's exact two entries, so a deadline option added here is a red test, as before.
+    assert re.search(r"\$guardOptions = @\{ HeavySlotClass = 'exclusive-short'; HeavySlotEtaMinutes = 12 \}\r?\n"
+                     r"Invoke-BuildGuard -Label \"attr3-assemble:\$\(\$names\.shortSha\)\" -RequestedJobs \$MakeJobs "
                      r"-Options \$guardOptions -Action", text), "the build runs under the guard with no deadline option of its own"
 
 
@@ -2227,7 +2230,11 @@ def test_a_stop_file_that_cannot_be_written_still_ends_the_holder(box) -> None:
     )
     assert "holder-ended=True" in done.stdout, done.stdout + done.stderr
     assert "stop file not written" in done.stderr, done.stderr
-    assert "BUILD_HEAVY_SLOT_" not in done.stdout, "admitted and built, never refused"
+    # The informational BUILD_HEAVY_SLOT_CLASS and BUILD_HEAVY_SLOT_TICKET lines (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1) are printed
+    # on every admission; any OTHER BUILD_HEAVY_SLOT_ line is a refusal or a requeue.
+    typed = [l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_")
+             and not l.startswith(("BUILD_HEAVY_SLOT_CLASS ", "BUILD_HEAVY_SLOT_TICKET "))]
+    assert typed == [], "admitted and built, never refused: " + repr(typed)
 
 
 def test_a_heavy_slot_lost_while_waiting_for_memory_is_a_requeue_before_the_action(box) -> None:
@@ -2936,6 +2943,29 @@ def test_only_a_held_record_for_slot_0_of_one_counts_as_the_canonical_slot(tmp_p
         assert re.search(rf"^{re.escape(p)} -> \S", done.stdout, re.M), out
 
 
+def test_r15_pass16_a2_a_held_record_field_that_is_an_array_is_not_the_scalar_it_contains(tmp_path) -> None:
+    # Adversary a83b407f A2 siblings :711/:712: [string]@('Global\HeavySlot') is 'Global\HeavySlot' and [string]@(1) is '1', so a record whose
+    # slotName or slotCount was a one-element array passed as the canonical slot; a root ARRAY holding the record was unwrapped by ConvertFrom-Json.
+    canon = {"slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]}
+    records = {
+        "canon": canon,
+        "nameArr": {**canon, "slotName": ["Global\\HeavySlot"]},
+        "countArr": {**canon, "slotCount": [1]},
+        "rootArr": [canon],
+        "nameObj": {**canon, "slotName": {"n": "Global\\HeavySlot"}},
+    }
+    for ticket, rec in records.items():
+        _write_json(tmp_path / f"{ticket}.json", rec)
+    probes = list(records)
+    done = _ps(["-Command",
+                f". '{GUARD}' -Library\n$script:HeavySlotHeldDir = '{tmp_path}'\n"
+                + "".join(f"Write-Output ('{p}:1 -> ' + [string](Test-HeavySlotHeldCanonical '{p}:1'))\n" for p in probes)])
+    out = done.stdout + done.stderr
+    assert re.search(r"^canon:1 -> $", done.stdout, re.M), out
+    for p in probes[1:]:
+        assert re.search(rf"^{re.escape(p)}:1 -> \S", done.stdout, re.M), out
+
+
 def test_a_heavy_slot_wrapper_that_ends_before_admission_still_leaves_the_stop_file(box) -> None:
     # r7b adversary 01aa4e7b-A1: heavy-slot's cmd wrapper ends (exit 1, no marker, no ready file) while the heavy-slot child it
     # started may still be queued. That child could admit a holder later, which a persistent host would never stop; the stop
@@ -3060,6 +3090,11 @@ _MARKER_SHAPES = {
     "scalar": "'75'",
     "no-reason": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_.Remove('reason'); $_ } | ConvertTo-Json -Compress)",
     "one-element-array": "('[' + $text.Trim() + ']')",
+    # r15 pass 16 A2 (sibling :845): a field that holds a one-element ARRAY is not the scalar it contains.
+    "source-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['source'] = @($_['source']); $_ } | ConvertTo-Json -Compress)",
+    "ticket-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['ticket'] = @($_['ticket']); $_ } | ConvertTo-Json -Compress)",
+    "nonce-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['nonce'] = @($_['nonce']); $_ } | ConvertTo-Json -Compress)",
+    "code-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['code'] = @($_['code']); $_ } | ConvertTo-Json -Compress)",
 }
 
 
@@ -3079,6 +3114,10 @@ def _marker_shape_seam(shape: str) -> str:
     ("null", 75, "could-not-check"),
     ("scalar", 75, "could-not-check"),
     ("one-element-array", 75, "could-not-check"),
+    ("source-array", 75, "could-not-check"),
+    ("ticket-array", 75, "could-not-check"),
+    ("nonce-array", 75, "could-not-check"),
+    ("code-array", 75, "could-not-check"),
     ("no-reason", 75, "requeue"),
     ("as-written", 75, "requeue"),
     ("as-written", 76, "requeue"),
@@ -4494,3 +4533,453 @@ class TestLocalLaunchersRouteThroughTheGuard:
             ]
         )
         assert done.returncode == 0, done.stdout + done.stderr
+
+
+# --- VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1: Options.HeavySlotClass ---------------------------------------------
+# A venue stage assemble asks heavy-slot for --class exclusive-short (promoted at the next job boundary ahead of shared tickets younger
+# than 60 min; README.md:103-109). Everything else stays shared, byte for byte (the argv pin in
+# test_heavy_slot_is_outermost_and_the_build_exit_passes_through is untouched). The class is an explicit option only.
+
+CLASS_LANE_ENV = {"MLV_LANE_RUN_DIR": "lane-CARD-HS-1-r2-20261027T1420Z"}
+CLASS_LINE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS label=(\S+) class=(\S+) eta=(\S+) demoted=(?:true|false|unknown|na) utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+DEMOTED_STATE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS .* demoted=(true|false|unknown|na) utc=")
+DEMOTED_LINE = re.compile(r"^BUILD_HEAVY_SLOT_DEMOTED key=(\S+) label=(\S+) class=(\S+) record=names-key utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+NO_FILE = object()      # the state dir exists, heavy-slot has never demoted anything (no demoted.json yet)
+NO_STATE_DIR = object()  # not even heavy-slot's state dir exists
+ACL_DENIED = object()    # the file exists with a demoted key, but ACLs deny this user its data, its attributes and the listing of its dir (r4 adversary A1)
+
+
+def _deny_read(path: Path) -> str:
+    # Denying the file alone is not enough: Windows still answers File.Exists from the parent's listing. With the file's data/attributes AND the
+    # parent's listing denied, [IO.File]::Exists and [IO.Directory]::Exists both read false for a file that is there, and a read throws
+    # UnauthorizedAccessException (measured on this host); the parent itself still reads as a directory from the grandparent's listing.
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ['USERNAME']}".lstrip("\\")
+    subprocess.run(["icacls", str(path), "/deny", f"{user}:(RD,REA,RA)"], capture_output=True, check=True)
+    subprocess.run(["icacls", str(path.parent), "/deny", f"{user}:(RD)"], capture_output=True, check=True)
+    return user
+
+
+def _open_with_delete_access(path: Path):
+    # What heavy-slot's own atomic replace of demoted.json holds while it moves a new copy over the old one: a handle with DELETE access (and
+    # full sharing). A reader that does not share DELETE gets a sharing violation, and a replace that meets such a reader gives up (r4 adversary A1').
+    import ctypes
+    from ctypes import wintypes
+    create = ctypes.windll.kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    handle = create(str(path), 0x00010000, 0x7, None, 3, 0x80, None)   # DELETE; share read|write|delete; OPEN_EXISTING; FILE_ATTRIBUTE_NORMAL
+    assert handle not in (None, wintypes.HANDLE(-1).value), ctypes.GetLastError()
+    return handle
+
+
+def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=NO_FILE, hold_delete_handle: bool = False) -> subprocess.CompletedProcess:
+    # The demotion record the guard reads is a scratch one under the box (the seam $script:HeavySlotDemotedFile), never the machine's:
+    # a str is the file's exact text, a Path is a path that is no file (a directory), NO_FILE leaves the state dir without the file,
+    # NO_STATE_DIR points at a file under a dir that does not exist. Default: the state dir with no demotion recorded.
+    state = box["dir"] / "hs-state"
+    state.mkdir(exist_ok=True)
+    target = state / "demoted.json"
+    if demoted is NO_STATE_DIR:
+        target = box["dir"] / "no-such-state-dir" / "demoted.json"
+    elif isinstance(demoted, str):
+        target.write_bytes(demoted.encode("utf-8"))
+    elif isinstance(demoted, Path):
+        target.mkdir()
+    elif demoted is ACL_DENIED:
+        target.write_bytes(b'{"mlv:venue-stage":"2026-11-27T01:00:00Z"}')
+    seam = "$script:HeavySlotDemotedFile = '" + str(target).replace("'", "''") + "'\n"
+    user = _deny_read(target) if demoted is ACL_DENIED else None
+    held = _open_with_delete_access(target) if hold_delete_handle else None
+    try:
+        return _library_driver(
+            box,
+            f"{seam}{opts_line}"
+            f"Invoke-BuildGuard -Label 'build' -Options $opts -Action {{ param($Jobs) Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii }}\n",
+            str(box["lock"]),
+            extra={**CLASS_LANE_ENV, **(extra or {})},
+        )
+    finally:
+        if held is not None:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(held)
+        if user is not None:
+            subprocess.run(["icacls", str(target.parent), "/remove:d", user], capture_output=True, check=False)
+            subprocess.run(["icacls", str(target), "/remove:d", user], capture_output=True, check=False)
+
+
+def _class_line(done: subprocess.CompletedProcess) -> re.Match:
+    [line] = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_CLASS ")]
+    found = CLASS_LINE.match(line)
+    assert found, line
+    return found
+
+
+def _argv_head(call: dict) -> list:
+    return call["argv"][:call["argv"].index("--exit-file")]
+
+
+def test_the_default_class_is_shared_and_the_class_line_says_so(box) -> None:
+    done = _class_attempt(box)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists()
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "shared", "--label", "mlv:CARD-HS-1:build", "--eta", "20m", "--wait", "60m"]
+
+
+TICKET_LINE = re.compile(r"^BUILD_HEAVY_SLOT_TICKET ticket=(\S+) class=(shared|exclusive-short)$")
+
+
+@pytest.mark.parametrize("klass_opts, klass", [("", "shared"), ("$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n", "exclusive-short")])
+def test_the_admit_path_prints_the_ticket_id_the_order_proof_takes_as_ticketid(box, klass_opts, klass) -> None:
+    # G6 (Grok, r9): heavy-slot-order-proof.ps1 -TicketId needs the id, and the build's stdout is the one place cleanup never reaches (the
+    # lease .log / .ready / .stop / .exit.json files are deleted; stdout is not). One line, the id heavy-slot itself logged, the class asked.
+    done = _class_attempt(box, klass_opts)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists(), "the build ran after the line"
+    lines = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_TICKET ")]
+    assert len(lines) == 1, done.stdout
+    found = TICKET_LINE.match(lines[0])
+    assert found and found.group(2) == klass, lines[0]
+    assert f"HEAVY-SLOT TICKET {found.group(1)} " in done.stderr, "the id is the one on heavy-slot's own HEAVY-SLOT TICKET line"
+    assert found.group(1).startswith("stub-"), found.group(1)
+    leftovers = [p.name for p in box["dir"].rglob("*") if p.is_file() and p.name.endswith((".ready", ".stop", ".exit.json"))]
+    assert leftovers == [], f"cleanup removed the lease files, and the line is still on stdout: {leftovers}"
+
+
+def test_a_requeue_or_a_refusal_before_admission_prints_no_ticket_line(box) -> None:
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 16\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_TICKET" not in done.stdout
+
+
+def test_exclusive_short_with_a_12_minute_eta_is_the_venue_stage_key(box) -> None:
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists()
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "12m")
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "12m", "--wait", "60m"]
+    assert "heavy-slot: waiting label=mlv:venue-stage:CARD-HS-1 " in done.stderr, done.stderr
+
+
+def test_command_mode_takes_the_class_from_its_parameter_and_prints_the_class_line(box) -> None:
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "10", "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    argv = call["argv"]
+    sep = argv.index("--")
+    assert argv[:sep] == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "10m", "--wait", "60m",
+                          "--exit-file", argv[sep - 1]]
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "10m")
+
+
+def test_command_mode_defaults_to_shared_and_prints_the_class_line(box) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+
+
+# r2 (Grok CoS G1, #931): the class line reported only the class ASKED. A demoted key makes heavy-slot order the ticket as shared, so the
+# line also carries the state got, read-only from heavy-slot's demoted.json before the launch: demoted=true|false|unknown (na: shared).
+
+EXCLUSIVE = "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n"
+
+
+def _demotion_of(done: subprocess.CompletedProcess) -> tuple:
+    state = DEMOTED_STATE.match([l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_CLASS ")][0].strip()).group(1)
+    lines = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_DEMOTED ")]
+    return state, lines
+
+
+def test_a_demoted_stage_key_is_named_on_the_class_line_and_in_a_typed_demoted_line(box) -> None:
+    seeded = '{"mlv:EXPORT-KILL-1":"2026-11-26T02:53:03.7835213Z","mlv:venue-stage":"2026-11-27T01:00:00.0000000Z"}'
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "12m")
+    state, lines = _demotion_of(done)
+    assert state == "true"
+    [line] = lines
+    assert DEMOTED_LINE.match(line).groups() == ("mlv:venue-stage", "mlv:venue-stage:CARD-HS-1", "exclusive-short"), line
+    # The class is still the one asked for: the demotion is reported, never silently turned into a shared request.
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "12m", "--wait", "60m"]
+    # Read-only: the record is exactly what was seeded.
+    assert (box["dir"] / "hs-state" / "demoted.json").read_bytes() == seeded.encode("utf-8")
+
+
+@pytest.mark.parametrize("seeded", [
+    '{"mlv:EXPORT-KILL-1":"2026-11-26T02:53:03.7835213Z"}',          # another key
+    "{}",                                                            # an empty record
+    '{"mlv:hub":"2026-11-27T01:00:00Z"}',                            # a sibling lane's key
+    '{"mlv:venue-stage:CARD-HS-1":"2026-11-27T01:00:00Z"}',          # the key is two segments, never the whole label
+    NO_FILE,                                                         # heavy-slot has never demoted anything
+])
+def test_a_stage_key_that_is_not_demoted_reads_false(box, seeded) -> None:
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _demotion_of(done) == ("false", [])
+    assert not (box["dir"] / "hs-state" / "demoted.json").exists() or seeded is not NO_FILE
+
+
+@pytest.mark.parametrize("seeded", [
+    "{ this is not json",                  # unparsable
+    "",                                   # an empty file
+    "[]",                                 # JSON, but not one object
+    "null",
+    '"mlv:venue-stage"',
+    "[{}]",                               # ConvertFrom-Json unwraps a one-element array to its object (r3 adversary A2)
+    '[{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',   # the same, carrying the key: must not read true
+    '[{"mlv:hub":"2026-11-27T01:00:00Z"},{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',
+    Path("a-directory-where-the-file-should-be"),   # the path is no file
+    NO_STATE_DIR,                         # heavy-slot's state dir is not there at all
+    ACL_DENIED,                           # the file is there, but an ACL denies reading it AND its attributes (r4 adversary A1: Exists() reads false)
+])
+def test_a_state_the_guard_cannot_read_reads_unknown_never_false(box, seeded) -> None:
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr   # fail open as before: the build still goes
+    assert box["marker"].exists()
+    assert _demotion_of(done) == ("unknown", [])
+    assert "heavy-slot: demotion of key mlv:venue-stage unknown (" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("seeded, expected", [
+    ('{"mlv:venue-stage":"2026-11-27T01:00:00Z"}', "true"),
+    ('{"mlv:hub":"2026-11-27T01:00:00Z"}', "false"),
+])
+def test_the_demotion_record_is_read_sharing_delete_so_heavy_slots_replace_is_never_blocked(box, seeded, expected) -> None:
+    # r4 adversary A1': [IO.File]::ReadAllText opens with FileShare.Read, so while the guard held the record a venue unit's atomic replace of it
+    # (a DELETE-access handle) hit a sharing violation, gave up, and the demotion was never written. The read shares DELETE (as
+    # Read-BuildGuardText does): with such a handle held, the record still reads, and the read is not an "unknown".
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded, hold_delete_handle=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _demotion_of(done)[0] == expected, done.stdout + done.stderr
+
+
+def _json_demotion_oracle(text: str) -> str:
+    # The exact oracle (Python's json module): the key counts only when the ROOT is one JSON object; any other root is unknown.
+    try:
+        root = json.loads(text)
+    except ValueError:
+        return "unknown"
+    if not isinstance(root, dict):
+        return "unknown"
+    return "true" if "mlv:venue-stage" in root else "false"
+
+
+_ORACLE_BODIES = ['{}', '{"mlv:hub":"2026-11-27T01:00:00Z"}', '{"mlv:venue-stage":"2026-11-27T01:00:00Z","mlv:hub":"2026-11-27T01:00:00Z"}']
+_ORACLE_WRAPPERS = ["{b}", " {b}", "\n\t{b} \r\n", "[{b}]", "[{b},{b}]", "[ {b} ]", "[[{b}]]"]
+_ORACLE_ROOTS = [w.format(b=b) for b in _ORACLE_BODIES for w in _ORACLE_WRAPPERS]
+
+
+@pytest.mark.parametrize("seeded", _ORACLE_ROOTS)
+def test_the_demotion_state_matches_a_json_oracle_for_generated_roots(box, seeded) -> None:
+    # r3 adversary A2, the class: generated roots (an object bare or padded, and arrays of one, two or nested objects) against json.loads.
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    state, lines = _demotion_of(done)
+    assert state == _json_demotion_oracle(seeded), (seeded, state)
+    assert (len(lines) == 1) == (state == "true")
+
+
+def test_a_shared_ticket_reports_na_and_never_reads_the_demotion_record(box) -> None:
+    done = _class_attempt(box, "", demoted='{"mlv:CARD-HS-1":"2026-11-27T01:00:00Z","mlv:venue-stage":"2026-11-27T01:00:00Z"}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    assert _demotion_of(done) == ("na", [])
+
+
+def test_command_mode_prints_the_demotion_state_too(box) -> None:
+    # Command mode reads the machine record (no seam there): whatever it holds, the line is typed and the class is the one asked for.
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "10", "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    state, lines = _demotion_of(done)
+    assert state in ("true", "false", "unknown")
+    assert (len(lines) == 1) == (state == "true")
+
+
+@pytest.mark.parametrize("eta, arg", [("15", "15m"), ("0.5", "0.5m"), ("10", "10m")])
+def test_exclusive_short_accepts_every_eta_up_to_15_minutes(box, eta, arg) -> None:
+    done = _class_attempt(box, f"$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["argv"][call["argv"].index("--eta") + 1] == arg
+    assert call["argv"][call["argv"].index("--class") + 1] == "exclusive-short"
+
+
+@pytest.mark.parametrize("eta", ["0", "16", "45"])
+def test_a_shared_class_keeps_its_own_eta_range(box, eta) -> None:
+    # The 15 min cap is exclusive-short's (heavy-slot promotes no longer unit); a shared build keeps the 0..10080 range it always had.
+    done = _class_attempt(box, f"$opts.HeavySlotClass = 'shared'; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).group(2) == "shared"
+
+
+@pytest.mark.parametrize("klass, eta, shown", [
+    ("'bulk'", "20", "HeavySlotClass=bulk "),
+    ("'Exclusive-Short'", "10", "HeavySlotClass=Exclusive-Short "),
+    ("'SHARED'", "20", "HeavySlotClass=SHARED "),
+    ("' shared'", "20", "HeavySlotClass= shared "),
+    ("'exclusive-short '", "10", "HeavySlotClass=exclusive-short  "),
+    ("('shared' + [char]0x00AD)", "20", "HeavySlotClass=shared"),
+    ("('exclusive-short' + [char]0x00AD)", "10", "HeavySlotClass=exclusive-short"),
+    ("''", "20", "HeavySlotClass= "),
+    ("$null", "20", "HeavySlotClass= "),
+    ("'exclusive-short'", "16", "HeavySlotClass=exclusive-short "),
+    ("'exclusive-short'", "15.01", "HeavySlotClass=exclusive-short "),
+    ("'exclusive-short'", "0", "HeavySlotClass=exclusive-short "),
+    ("'exclusive-short'", "-1", "HeavySlotClass=exclusive-short "),
+])
+def test_a_class_or_class_eta_pair_heavy_slot_would_not_promote_is_refused_before_heavy_slot_starts(box, klass, eta, shown) -> None:
+    # Never clamped and never a silent fall-back to shared: a typed refusal, exit 2, heavy-slot never started, nothing built.
+    done = _class_attempt(box, f"$opts.HeavySlotClass = {klass}; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option HeavySlotWaitMinutes=60 HeavySlotEtaMinutes=" in done.stdout, done.stdout
+    assert shown in done.stdout, done.stdout
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("klass, eta", [
+    ("@('exclusive-short')", "12"),   # the adversary's literal input: a singleton array cast to the string it holds
+    ("@('shared')", "20"),
+    ("@('exclusive-short', 'shared')", "12"),
+    ("@(,@('shared'))", "20"),
+    ("@($null)", "20"),
+    ("@()", "20"),
+    ("5", "20"),
+    ("$true", "20"),
+    ("[pscustomobject]@{ a = 1 }", "20"),
+])
+def test_r15_pass16_a2_a_class_that_is_not_a_scalar_string_is_refused_never_cast(box, klass, eta) -> None:
+    done = _class_attempt(box, f"$opts.HeavySlotClass = {klass}; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert "is not a scalar string" in done.stdout, done.stdout
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("klass", ["@('exclusive-short')", "@('shared')", "@('exclusive-short','shared')"])
+def test_r15_pass17_a2_the_script_parameter_does_not_cast_an_array_class_to_its_text(box, klass) -> None:
+    # The adversary's literal input (pass 17 A2): `& build-guard.ps1 -HeavySlotClass @('exclusive-short') -HeavySlotEtaMinutes 12 -Command ...`.
+    # The [string] parameter bound the array to 'exclusive-short' before Invoke-BuildGuard could judge its type.
+    memory_file = _write_json(box["dir"] / "memory.json", OK_MEMORY)
+    table_file = _write_json(box["dir"] / "table.json", [])
+    env = _env(heavy_slot=HEAVY_STUB, extra={"STUB_HEAVY_SLOT_MODE": "run", "STUB_HEAVY_SLOT_LOG": str(box["dir"] / "stub.log")})
+    done = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+         f"& '{GUARD}' -MemoryProbeFile '{memory_file}' -ProcessTableFile '{table_file}' -LockPath '{box['lock']}' -ExemptLogPath '{box['exempt_log']}' "
+         f"-HeavySlotSha256 '{_stub_sha()}' -HeavySlotClass {klass} -HeavySlotEtaMinutes 12 -Command 'cmd /c exit 0'; exit $LASTEXITCODE"],
+        capture_output=True, text=True, timeout=120, env=env, check=False)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout and "is not a scalar string" in done.stdout, done.stdout
+    assert _stub_calls(box) == []
+
+
+@pytest.mark.parametrize("name", ["HEAVY_SLOT_CLASS", "MLV_HEAVY_SLOT_CLASS", "HeavySlotClass", "MLV_HEAVY_SLOT_ETA_MINUTES", "BUILD_GUARD_HEAVY_SLOT_CLASS"])
+def test_an_environment_variable_named_like_the_option_has_no_effect(box, name) -> None:
+    # The class comes ONLY from explicit Options: an env value would leak into every nested or sibling guard call.
+    done = _class_attempt(box, extra={name: "exclusive-short"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "shared", "--label", "mlv:CARD-HS-1:build", "--eta", "20m", "--wait", "60m"]
+
+
+def test_an_invalid_environment_value_is_not_judged_at_all(box) -> None:
+    done = _class_attempt(box, extra={"HEAVY_SLOT_CLASS": "bogus", "MLV_HEAVY_SLOT_CLASS": "bogus"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED" not in done.stdout
+
+
+# Adversary e6b3762c, A1 (a class judged after the fail-open returns) and A2/A3 (an [int] parameter rounds the eta before any check sees it).
+
+
+@pytest.mark.parametrize("klass, eta", [
+    ("bulk", "12"), ("Exclusive-Short", "12"), ("exclusive-short", "16"), ("exclusive-short", "15.49"), ("exclusive-short", "0"),
+])
+def test_a_refused_class_is_refused_on_a_host_without_heavy_slot_too(box, klass, eta) -> None:
+    # A1: with no heavy-slot shim the guard fails open and builds WITHOUT the slot. The class (and exclusive-short's eta cap) is judged before
+    # that, so the refusal does not depend on the host having heavy-slot installed. Also the siblings: a shim path with '%', a lease dir
+    # that cannot be made, are fail-open returns of the same function and come after the class check.
+    done = _heavy(box, "run", ["-HeavySlotClass", klass, "-HeavySlotEtaMinutes", eta, "-Command", _marker_command(box)], shim=NO_HEAVY_SLOT)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert f"HeavySlotClass={klass} " in done.stdout, done.stdout
+    assert not box["marker"].exists(), "the build action never ran"
+    assert _stub_calls(box) == []
+
+
+def test_a_refused_class_is_refused_when_the_shim_path_holds_a_percent_sign(box) -> None:
+    pct = box["dir"] / "100%" / "heavy-slot.cmd"
+    done = _heavy(box, "run", ["-HeavySlotClass", "bulk", "-Command", _marker_command(box)], shim=pct)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout
+    assert not box["marker"].exists()
+
+
+@pytest.mark.parametrize("eta", ["15.49", "15.5", "15.01"])
+def test_command_mode_never_rounds_an_exclusive_short_eta_into_promotion(box, eta) -> None:
+    # A2: [int]$HeavySlotEtaMinutes bound 15.49 as 15, so the stub saw --eta 15m. The parameter is a [double] now.
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", eta, "-Command", _marker_command(box)])
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert f"HeavySlotEtaMinutes={eta} " in done.stdout, done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("eta, arg", [("15", "15m"), ("14.99", "14.99m"), ("0.5", "0.5m")])
+def test_command_mode_passes_a_fractional_eta_through_unrounded(box, eta, arg) -> None:
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", eta, "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["argv"][call["argv"].index("--eta") + 1] == arg
+
+
+@pytest.mark.parametrize("option, value", [
+    ("HeavySlotEtaMinutes", "10080.49"), ("HeavySlotWaitMinutes", "10080.49"), ("HeavySlotWaitMinutes", "-0.49"), ("HeavySlotEtaMinutes", "-0.49"),
+])
+def test_command_mode_refuses_a_shared_minutes_value_that_integer_binding_used_to_round_into_range(box, option, value) -> None:
+    # A3 (pre-existing sibling, same binding): 10080.49 bound as 10080 and -0.49 as 0, skipping the 0..10080 refusal.
+    done = _heavy(box, "run", [f"-{option}", value, "-Command", _marker_command(box)])
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+def test_an_exclusive_short_eta_that_formats_as_zero_is_refused(box) -> None:
+    # Precision note of the same pass: 1e-12 is above 0 but goes to heavy-slot as '0m'; exclusive-short needs 0 < eta as SENT.
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 1e-12\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+# Adversary db7a9734, A1/A2: the durations were judged after the fail-open returns too, and a [double] parameter lets NaN and 1e100 reach them.
+
+
+@pytest.mark.parametrize("args", [
+    ["-HeavySlotEtaMinutes", "NaN"], ["-HeavySlotWaitMinutes", "NaN"],
+    ["-HeavySlotEtaMinutes", "1e100"], ["-HeavySlotWaitMinutes", "1e100"],
+    ["-HeavySlotEtaMinutes", "-1"], ["-HeavySlotWaitMinutes", "10081"],
+    ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "NaN"],
+    ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "1e-12"],
+], ids=lambda a: " ".join(a))
+def test_a_duration_heavy_slot_cannot_hold_is_refused_on_a_host_without_heavy_slot_too(box, args) -> None:
+    # The shim is absent, so every fail-open return of Enter-HeavySlot is reachable: the build would run WITHOUT the slot on a figure heavy-slot
+    # (or the guard's own range) would have refused. The durations are judged before the shim is looked for, like the deadline and the class.
+    done = _heavy(box, "run", [*args, "-Command", _marker_command(box)], shim=NO_HEAVY_SLOT)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert not box["marker"].exists(), "the build action never ran"
+    assert _stub_calls(box) == []
+
+
+def test_a_valid_exclusive_short_request_on_a_host_without_heavy_slot_still_fails_open(box) -> None:
+    # The refusal is for what is WRONG with the request; a good one on a host without heavy-slot keeps today's fail-open (one WARN, builds).
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "12", "-Command", _marker_command(box)], shim=NO_HEAVY_SLOT)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "HEAVY_SLOT_WARN" in done.stderr and "fail open" in done.stderr, done.stderr
+    assert box["marker"].exists()
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout, "no heavy-slot was started, so there is no class to name"

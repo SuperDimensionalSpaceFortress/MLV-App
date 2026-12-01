@@ -131,6 +131,9 @@ public:
                                                              uint64_t frame = 0,
                                                              uint64_t setClipCountAfter = 0,
                                                              uint64_t setLutsCountAfter = 0,
+                                                             uint64_t setPatternCountAfter = 0,
+                                                             // r22 adversary A1: a caller that names none never matches
+                                                             uint64_t configureGenerationAfter = UINT64_MAX,
                                                              QString *reuseCapture = nullptr,
                                                              const playback_warm_output_reuse::PreparedState *warmState = nullptr);
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1 R2 (PlaybackWarmOutputReusePolicy.h): after the warm's
@@ -205,8 +208,15 @@ public:
      * bottom-right corner (empty text = no label). The label is rasterised once per change
      * of text or framebuffer height and kept as a texture; every paint composites that one
      * cached quad over the frame, so captures (grabPresentedFramebufferIfActive) see exactly
-     * what the screen shows. GUI-thread only; false when no window is active. */
-    static bool setLookLabelIfActive(const QString &text);
+     * what the screen shows. GUI-thread only; false when no window is active.
+     * LOOK-LABEL-PLAYBACK-INFO-1: `repaintNow` false (MainWindow passes it while playing) only
+     * stores the text: the next frame's paintGL() draws it, so the label adds no paint (swap
+     * telemetry, playback_paint_credit and the composed-paint count are unaffected). */
+    static bool setLookLabelIfActive(const QString &text, bool repaintNow = true);
+    /* LOOK-LABEL-FONT-SETTINGS-1: one repaint after the user picks a Fullscreen Label Size (the
+     * menu action only, never per frame), and only while a label is set: paintGL() re-rasterises
+     * it at the new size (its cache keys on the font size). GUI-thread only. */
+    static void requestLookLabelRepaintIfActive(void);
     /* The label text the most recent paintGL() actually drew ("" when it drew none). */
     static QString lookLabelDrawnTextIfActive(void);
 
@@ -322,16 +332,25 @@ private:
     /* The ONE manual swap site (real swap path 2 of 3): swaps a frame painted outside Qt's paint-event cycle
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */
     static void swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOpenGLContext *glContext);
-    /* Fate telemetry (CUDA-PLAYBACK-PRESENT-CADENCE-1): called at the START of
-     * setPresentedImage()/setPresentedGpuPlaybackReconAmazePostWbTexture(), before either
-     * mutates any pending state, with the NEW submission's presentationSerial. If the
-     * window's current pending slot still holds an earlier, validly-serialed submission
-     * that paintGL() has not yet drawn (m_pendingPresentationSerialValid &&
-     * !m_texturePresentationActive), that earlier frame is about to be overwritten having
-     * never been painted -- counted and logged as superseded_before_paint. A no-op (no
-     * clock sample, no state change) when telemetry is disabled or no session is active,
-     * mirroring noteRealSwap()'s own gating. */
+    /* Fate telemetry (CUDA-PLAYBACK-PRESENT-CADENCE-1; GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1):
+     * the ACCEPT hook, called by setPresentedImage() at its top and by
+     * setPresentedGpuPlaybackReconAmazePostWbTexture() once it has accepted the frame, before
+     * either writes the new frame's pending serial, with the NEW submission's
+     * presentationSerial. (The recon route may already have run destroyTexture() to reallocate
+     * its texture, which resets pending dimensions and flags but neither the pending serial nor
+     * the fate slot, so the frame it replaces still gets its fate here.) It
+     * reads m_presentFateSlot, which only the fate hooks write, never
+     * m_texturePresentationActive, which refusals, clears, staged-slot adoption and texture
+     * loss also drop: a frame still open in the slot (accepted, never seen by a paint) is
+     * superseded_before_paint, and the new serial opens the slot. With telemetry disabled it
+     * does nothing; outside a session the slot still moves and nothing is counted. */
     void noteSupersededBeforePaint(quint64 supersedingSerial);
+    /* The other fate hooks, gated like noteSupersededBeforePaint: a submit refused before
+     * it reached the pending slot (the recon route's fail()); a paintGL() that drew the
+     * open frame or refused to; a clearPresented() that dropped it unpainted. */
+    void noteRefusedAtSubmit(quint64 serial);
+    void notePaintFate(bool drew);
+    void noteClearFate(void);
     /* PLAYBACK-VSYNC-DEFAULT-1: records one timed paint-per-submit swapBuffers() call (see
      * GpuWindowSwapTelemetryCounters::swapCallSamplesMs), gated like noteRealSwap(). Reads
      * wglGetSwapIntervalEXT once per session, at the first timed swap, context current. */
@@ -358,6 +377,8 @@ private:
                                               uint64_t frame,
                                               uint64_t setClipCountAfter,
                                               uint64_t setLutsCountAfter,
+                                              uint64_t setPatternCountAfter,
+                                              uint64_t configureGenerationAfter,
                                               QString *reuseCapture,
                                               const playback_warm_output_reuse::PreparedState *warmState);
     /* R2: clears the warm key and the backend's input capture (no CUDA call). */
@@ -485,6 +506,9 @@ private:
     // resetSwapTelemetry() doc comment above.
     std::array<SwapTelemetryRecord, kSwapTelemetryRingCapacity> m_swapTelemetryRing;
     GpuWindowSwapTelemetryCounters m_swapTelemetryCounters;
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the pending frame's fate slot. Window state,
+    // written only by the fate hooks above (see GpuWindowPresentFateSlot).
+    GpuWindowPresentFateSlot m_presentFateSlot;
 };
 
 #endif // GPUDISPLAYWINDOW_H

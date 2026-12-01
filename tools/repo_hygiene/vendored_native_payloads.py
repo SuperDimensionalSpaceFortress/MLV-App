@@ -27,7 +27,7 @@ from typing import Any, BinaryIO, Iterable
 
 from .core import is_reparse_point
 from .repository_identity import CANONICAL_REPOSITORY, alias_urls, is_repository_alias
-from .hidden_spawn import no_window_flags
+from .git_env import run_git
 
 
 DEFAULT_MANIFEST = Path("tools/gates/vendored-native-payloads.json")
@@ -745,34 +745,17 @@ def _validate_promotion_verifier_unchanged(repo_root: Path) -> None:
     """Require ready claims to run under verifier bytes already landed on target."""
 
     target_head = _canonical_promotion_target_head(repo_root)
-    ancestry = subprocess.run(
-        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", target_head, "HEAD"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, creationflags=no_window_flags(),
-    )
+    ancestry = run_git(repo_root, "merge-base", "--is-ancestor", target_head, "HEAD")
     _require(ancestry.returncode == 0,
              "payload promotion target head is not an ancestor of the candidate")
     for relative in PROMOTION_VERIFIER_SURFACES:
         current_path = repo_root / relative
         _require(current_path.is_file() and not current_path.is_symlink() and not is_reparse_point(current_path),
                  f"payload promotion verifier surface is unavailable or reparse-backed: {relative}")
-        target_blob = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", f"{target_head}:{relative}"],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True, creationflags=no_window_flags(),
-        )
+        target_blob = run_git(repo_root, "rev-parse", f"{target_head}:{relative}", text=True)
         _require(target_blob.returncode == 0,
                  f"payload promotion verifier surface is absent from the pinned target: {relative}")
-        current_blob = subprocess.run(
-            ["git", "-C", str(repo_root), "hash-object", f"--path={relative}", "--", relative],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True, creationflags=no_window_flags(),
-        )
+        current_blob = run_git(repo_root, "hash-object", f"--path={relative}", "--", relative, text=True)
         _require(current_blob.returncode == 0 and current_blob.stdout.strip() == target_blob.stdout.strip(),
                  f"payload promotion verifier surface differs from the pinned target: {relative}")
 
@@ -803,12 +786,7 @@ def _tracked_repo_file(
         cursor = cursor.parent
     if require_tracked:
         try:
-            tracked = subprocess.run(
-                ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--stage", "--", relative],
-                check=False,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, creationflags=no_window_flags(),
-            )
+            tracked = run_git(repo_root, "ls-files", "--error-unmatch", "--stage", "--", relative)
         except OSError as exc:
             raise PayloadIntegrityError(f"{label} cannot verify Git tracking: {exc}") from exc
         _require(tracked.returncode == 0, f"{label} must be Git-tracked: {relative}")
@@ -941,38 +919,18 @@ def _validate_registered_promotion_claim(
     _require(FULL_SHA.fullmatch(str(claim.get("reviewed_commit"))) is not None,
              f"{payload_id} registered promotion reviewed_commit is invalid")
     reviewed_commit = str(claim["reviewed_commit"])
-    commit_check = subprocess.run(
-        ["git", "-C", str(repo_root), "cat-file", "-e", f"{reviewed_commit}^{{commit}}"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, creationflags=no_window_flags(),
-    )
+    commit_check = run_git(repo_root, "cat-file", "-e", f"{reviewed_commit}^{{commit}}")
     _require(commit_check.returncode == 0,
              f"{payload_id} registered promotion reviewed_commit is not a local commit")
-    ancestry = subprocess.run(
-        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", reviewed_commit, "HEAD"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, creationflags=no_window_flags(),
-    )
+    ancestry = run_git(repo_root, "merge-base", "--is-ancestor", reviewed_commit, "HEAD")
     _require(ancestry.returncode == 0,
              f"{payload_id} registered promotion reviewed_commit is not an ancestor of HEAD")
-    receipt_at_review = subprocess.run(
-        ["git", "-C", str(repo_root), "show", f"{reviewed_commit}:{receipt_path}"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, creationflags=no_window_flags(),
-    )
+    receipt_at_review = run_git(repo_root, "show", f"{reviewed_commit}:{receipt_path}")
     _require(receipt_at_review.returncode == 0,
              f"{payload_id} promotion receipt is absent at reviewed_commit")
     _require(hashlib.sha256(receipt_at_review.stdout).hexdigest() == receipt_sha256,
              f"{payload_id} promotion receipt at reviewed_commit does not match the approved receipt")
-    manifest_at_review = subprocess.run(
-        ["git", "-C", str(repo_root), "show", f"{reviewed_commit}:{DEFAULT_MANIFEST.as_posix()}"],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, creationflags=no_window_flags(),
-    )
+    manifest_at_review = run_git(repo_root, "show", f"{reviewed_commit}:{DEFAULT_MANIFEST.as_posix()}")
     _require(manifest_at_review.returncode == 0,
              f"{payload_id} payload manifest is absent at reviewed_commit")
     reviewed_manifest = _parse_manifest_bytes(
@@ -1652,12 +1610,7 @@ def _validate_archive(
 
 def _git_tracked_artifacts(repo_root: Path, suffixes: list[str]) -> set[str]:
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "-z"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, creationflags=no_window_flags(),
-        )
+        completed = run_git(repo_root, "ls-files", "-z", check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise PayloadIntegrityError(f"cannot enumerate Git-tracked payload candidates: {exc}") from exc
     paths = [path.replace("\\", "/") for path in completed.stdout.decode("utf-8").split("\0") if path]
