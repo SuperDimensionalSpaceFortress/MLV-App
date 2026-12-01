@@ -25312,7 +25312,7 @@ class TeamPartitionLegSpecTests(unittest.TestCase):
 
     def test_no_other_leg_sets_the_keys(self) -> None:
         for path in sorted((DV / "legs").glob("*.json")):
-            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS:   # (the sweep and cap twins and the LA-off twin of t16 set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin..., test_la_onoff_ab_leg)
+            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS or "legs/" + path.name in LA_ON_PACE_TWIN_LEGS:   # (the sweep and cap twins and the LA-off and LA-on pace twins of t16 set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin..., test_la_onoff_ab_leg)
                 continue
             with self.subTest(leg=path.name):
                 ga = json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}
