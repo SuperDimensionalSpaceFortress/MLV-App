@@ -44,7 +44,8 @@ namespace Settings
 /*! \brief The flavor's name as the user reads it, from its machine spelling (lookAssistFlavorName:
  *  "classic" / "cinematic" / "film"). The Film item's GUI label is "Film grade"; "vision50d" is the
  *  Kodak Vision3 50D flavor (owner-ruled label, 2026-10-15), listed here so its label is right the
- *  day that flavor lands. A spelling this table does not know is shown as it is. */
+ *  day that flavor lands; "alexa" is the ARRI Alexa flavor (owner-ruled label, 2026-11-29,
+ *  LOOK-ASSIST-FLAVOR-DISTINCT-1). A spelling this table does not know is shown as it is. */
 inline QString flavorDisplayName( const QString &flavorName )
 {
     const QString name = flavorName.trimmed().toLower();
@@ -52,6 +53,7 @@ inline QString flavorDisplayName( const QString &flavorName )
     if( name == QLatin1String( "cinematic" ) ) return QStringLiteral( "Cinematic" );
     if( name == QLatin1String( "film" ) ) return QStringLiteral( "Film grade" );
     if( name == QLatin1String( "vision50d" ) ) return QStringLiteral( "Kodak Vision3 50D" );
+    if( name == QLatin1String( "alexa" ) ) return QStringLiteral( "ARRI Alexa" );
     return flavorName.trimmed();
 }
 
