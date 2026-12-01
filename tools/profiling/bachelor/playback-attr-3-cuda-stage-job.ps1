@@ -443,15 +443,19 @@ try {
 # and consumed them (test_two_stagers_of_one_sha_into_one_cache_never_lose_the_staged_build). The bytes this job is baked for are then the cached manifest's, and the
 # same call judges them there, pinned by the same sha256 (any other bytes are SHA_MISMATCH, no bytes at all are MISSING: exit 7, nothing written); a sound one goes on to
 # the guard below, which reuses it.
+# The probe that picks the judged path is INSIDE the try (adversary A1 on 34f21923): under $ErrorActionPreference = 'Stop' an inbox that cannot be probed throws, and outside the try
+# that would end the job untyped, with neither the unreadable line nor its exit 7. $judgeCalled keeps an ArgumentException from the probe from reading as a verdict on the manifest.
 $judgePath = $manifestSide
-if (-not (Test-Path -LiteralPath $manifestSide -PathType Leaf)) { $judgePath = $manifestCachePath }
+$judgeCalled = $false
 try {
+    if (-not (Test-Path -LiteralPath $manifestSide -PathType Leaf)) { $judgePath = $manifestCachePath }
+    $judgeCalled = $true
     [void](Assert-AttrCudaBuildManifest -Path $judgePath -ExpectedSha256 $ManifestSha256 -ExpectedSourceCommit $SourceCommit)
 } catch {
     $incomingMessage = [string]$_.Exception.Message
     # Only the leg job's own content refusals are a verdict on the incoming manifest (the same allowlist the guard below applies to the cached one).
     $incomingReason = if ($incomingMessage -match '^(ATTRCUDA_BUILD_MANIFEST_(UNPARSEABLE|COMMIT_MISMATCH|DLLPAIR_UNBOUND|SYMBOL_PRESENCE_INVALID)) ') { $Matches[1] }
-                      elseif ($_.Exception -is [ArgumentException]) { 'ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE' }
+                      elseif ($judgeCalled -and $_.Exception -is [ArgumentException]) { 'ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE' }
                       else { '' }
     if ($incomingReason) {
         Write-Output "STAGE_REFUSED_INCOMING_MANIFEST sha=$($SourceCommit.Substring(0, 12)) reason=$incomingReason"

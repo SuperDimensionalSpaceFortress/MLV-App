@@ -2164,6 +2164,13 @@ class StagedBuildNeverReplacedTests(_PwshCase):
         self.assertEqual(template.count("Complete-Failed 8 "), 1)
         self.assertIn("STAGE_REFUSED_INCOMING_MANIFEST sha=", region)
         self.assertIn("'incomingManifestJudge'", region)
+        # adversary A1 (34f21923): the inbox probe that picks the judged path is inside the try, so an access error there is the typed unreadable refusal (exit 7),
+        # not an untyped terminating error under $ErrorActionPreference = 'Stop'
+        probe = template.index("Test-Path -LiteralPath $manifestSide -PathType Leaf)) { $judgePath", rebind)
+        try_open = template.rindex("try {", rebind, judge)
+        self.assertLess(try_open, probe, "the inbox probe runs outside the judge's try")
+        self.assertLess(probe, judge)
+        self.assertNotIn("} catch", template[try_open:judge], "the try that holds the probe closes before the judge call")
         # nothing is written to the cache, the work tree or the outbox before the judge
         before = template[:judge]
         for writer in ("Publish-AttrCudaFileCopy -", "Publish-AttrCudaFileMove -", "New-AttrCudaDirectory -", "New-AttrCudaOwnedRoot -", "Remove-AttrCudaInputFileByContent -"):
