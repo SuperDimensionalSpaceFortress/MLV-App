@@ -557,7 +557,7 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovedByThisRunIsNamedOnEve
     const QString helper = batchRunnerFunction(QStringLiteral("QString removeRenderedPartial("));
     ASSERT_FALSE(helper.isEmpty());
     const QString collapsedHelper = collapseSpaces(helper);
-    ASSERT_TRUE(collapsedHelper.startsWith(QStringLiteral("QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved)")));
+    ASSERT_TRUE(collapsedHelper.startsWith(QStringLiteral("QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved=false)")));
     ASSERT_TRUE(collapsedHelper.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
     const QString body = renderedBody();
     const QString collapsed = collapseSpaces(body);

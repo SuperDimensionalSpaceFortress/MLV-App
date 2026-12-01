@@ -142,15 +142,20 @@ int renderedPreEncodeExit(int failureCode, const QString &failureLine, const QSt
 
 /* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
  * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that is
- * still there (held open elsewhere) is named in a WARNING line instead. */
-QString removeRenderedPartial(const QString &partialPath)
+ * still there (held open elsewhere) is named in a WARNING line instead. When nothing is left to remove and this run
+ * already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
+ * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). */
+QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
 {
     if( partialPath.isEmpty() ) return QString();
     if( QFile::remove( partialPath ) ) return partialPath;
     if( QFileInfo::exists( partialPath ) )
+    {
         BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
             .arg(partialPath));
-    return QString();
+        return QString();
+    }
+    return stalePartialRemoved ? partialPath : QString();
 }
 
 /* -------- Output verification --------------------------------------------
@@ -554,6 +559,14 @@ int BatchRunner::exportRenderedVideoFile(
         return renderedCancelledBeforeEncode( baseName, framesToExport, QString() );
     }
     QDir().mkpath( QFileInfo( finalPath ).absolutePath() );
+    /* The mkpath can block on a share: a cancel that landed while it waited removes nothing either (r8 adversary A1 on
+     * 9221e0ac; the check above only saw the cancels recorded before it). */
+    if( BatchRenderCancelScope::cancelled() )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, QString() );
+    }
     const bool stalePartialRemoved = QFile::remove( partialPath ); /* a previous cancelled run may have left one */
 
     const int srcWidth  = static_cast<int>(getMlvWidth( mlvObject ));
@@ -603,7 +616,7 @@ int BatchRunner::exportRenderedVideoFile(
             QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
                 .arg(baseName, plan.ffmpegCommandPlan.executable,
                      pipeline.diagnostics().trimmed()),
-            baseName, framesToExport, QString() );
+            baseName, framesToExport, stalePartialRemoved ? partialPath : QString() );
     }
 
     const size_t sourcePixels = static_cast<size_t>(srcWidth)
@@ -622,7 +635,7 @@ int BatchRunner::exportRenderedVideoFile(
         pipeline.cancel();
         free( frameBuffer );
         free( scaledBuffer );
-        const QString partialRemoved = removeRenderedPartial( partialPath );
+        const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return renderedPreEncodeExit( 4,
@@ -714,7 +727,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( cancelled )
     {
-        const QString partialRemoved = removeRenderedPartial( partialPath );
+        const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );
         BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
             .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                  partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
