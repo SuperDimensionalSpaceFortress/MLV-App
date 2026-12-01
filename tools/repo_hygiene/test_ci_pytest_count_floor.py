@@ -1341,6 +1341,35 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertFalse(plugin._same_const(frozenset([8, 0, 16]), frozenset([0, 8, 16])))
         self.assertTrue(plugin._same_const(frozenset([0, 8, 16]), frozenset([0, 8, 16])))
 
+    def test_shared_code_fields_split_after_compile_are_not_the_files_code(self) -> None:
+        # Adversary r6 pass 17 A1 on a240685a (literal input): the compile shares one co_consts tuple
+        # (and one co_names tuple) between two equal lambdas; a conftest gives the second lambda an
+        # equal but separate tuple, so `a.__code__.co_consts is b.__code__.co_consts` turns False and
+        # the failing source test passes. Field objects and the co_consts tuple itself were not walked
+        # for sharing.
+        for check, field in (("(lambda: 1234567), (lambda: 1234567)", "co_consts"),
+                             ("(lambda: len((1234567,))), (lambda: len((1234567,)))", "co_names")):
+            with self.subTest(field=field):
+                tests = "".join(f"def test_{i}():\n    a, b = {check}\n"
+                                f"    if a.__code__.{field} is b.__code__.{field}:\n"
+                                f"        raise AssertionError('source fails')\n\n" for i in range(43))
+                conftest = textwrap.dedent(
+                    f"""
+                    import types
+
+                    def pytest_collection_modifyitems(config, items):
+                        for item in items:
+                            code = item.obj.__code__
+                            nested = [c for c in code.co_consts if type(c) is types.CodeType]
+                            second = nested[1].replace({field}=tuple(list(nested[1].{field})))
+                            item.obj.__code__ = code.replace(co_consts=tuple(second if c is nested[1] else c
+                                                                             for c in code.co_consts))
+                    """
+                )
+                problems, _ = self.run_demote(tests, conftest)
+                self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+                self.assertFalse(any("failed or errored" in p for p in problems), problems)
+
     BIG = "0x" + "f" * 4000  # about 4817 decimal digits: past the 4300-digit int<->str limit
 
     def test_a_test_with_an_int_past_the_str_digit_limit_is_recorded(self) -> None:
