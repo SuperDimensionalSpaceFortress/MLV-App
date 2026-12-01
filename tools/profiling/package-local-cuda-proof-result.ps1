@@ -136,6 +136,107 @@ function Invoke-ProofSummarizer {
     }
 }
 
+# CUDA-PROOF-PACKAGER-PATH-ALIAS-1: the summary and the four outputs must be distinct PHYSICAL
+# files. A SUBST, mapped-drive, 8.3 or junction spelling of one directory is the same directory,
+# so identity comes from the volume serial and file index of the file (when it exists) and of its
+# nearest existing directory, never from the spelling. Whether two names that differ only in case
+# collide is asked of THAT directory itself; an unknown answer folds case (fails closed).
+function Initialize-PathIdentityType {
+    if ('MlvProofPathIdentity' -as [type]) {
+        return
+    }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class MlvProofPathIdentity {
+    [StructLayout(LayoutKind.Sequential)]
+    struct ByHandleInfo {
+        public uint Attributes, C1, C2, A1, A2, W1, W2, VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle h, out ByHandleInfo info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, out uint flags, uint size);
+    static SafeFileHandle Open(string path) {
+        // FILE_READ_ATTRIBUTES, share read|write|delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (directories)
+        return CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    }
+    public static string Identity(string path) {
+        using (SafeFileHandle h = Open(path)) {
+            ByHandleInfo i;
+            if (h.IsInvalid || !GetFileInformationByHandle(h, out i)) { return null; }
+            return i.VolumeSerial.ToString("X8") + ":" + i.IndexHigh.ToString("X8") + i.IndexLow.ToString("X8");
+        }
+    }
+    // 1 = case-sensitive directory, 0 = case-insensitive, -1 = unknown (FileCaseSensitiveInfo = 23)
+    public static int CaseSensitive(string dir) {
+        using (SafeFileHandle h = Open(dir)) {
+            uint flags;
+            if (h.IsInvalid || !GetFileInformationByHandleEx(h, 23, out flags, 4)) { return -1; }
+            return (flags & 1) != 0 ? 1 : 0;
+        }
+    }
+}
+'@
+}
+
+function Get-DirectoryCaseSensitivity {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    Initialize-PathIdentityType
+    switch ([MlvProofPathIdentity]::CaseSensitive($Path)) {
+        1 { return $true }
+        0 { return $false }
+        default { return $null }
+    }
+}
+
+function Get-OutputPathKeys {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    Initialize-PathIdentityType
+    $full = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+    $keys = @()
+    if (Test-Path -LiteralPath $full) {
+        $fileId = [MlvProofPathIdentity]::Identity($full)
+        if (-not $fileId) {
+            throw "Refusing to package: cannot read the physical identity of $full."
+        }
+        $keys += "file:$fileId"
+    }
+    $dir = Split-Path -Parent $full
+    $rest = @(Split-Path -Leaf $full)
+    while ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        $rest = @(Split-Path -Leaf $dir) + $rest
+        $dir = Split-Path -Parent $dir
+    }
+    $dirId = if ($dir) { [MlvProofPathIdentity]::Identity($dir) } else { $null }
+    if (-not $dirId) {
+        throw "Refusing to package: cannot read the physical identity of the directory holding $full."
+    }
+    $tail = $rest -join '\'
+    if ((Get-DirectoryCaseSensitivity -Path $dir) -ne $true) {
+        $tail = $tail.ToUpperInvariant()
+    }
+    $keys += "dir:${dirId}:$tail"
+    return $keys
+}
+
+function Assert-DistinctProofPaths {
+    param([Parameter(Mandatory = $true)][System.Collections.Specialized.OrderedDictionary]$Paths)
+    $seen = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    foreach ($name in $Paths.Keys) {
+        $label = "$name ($($Paths[$name]))"
+        foreach ($key in @(Get-OutputPathKeys -Path $Paths[$name])) {
+            if ($seen.ContainsKey($key)) {
+                throw "Refusing to package: $label and $($seen[$key]) are the same physical file."
+            }
+            $seen[$key] = $label
+        }
+    }
+}
+
 function Convert-ToInt64 {
     param([object]$Value)
     if ($null -eq $Value -or [string]::IsNullOrWhiteSpace([string]$Value)) {
@@ -181,12 +282,6 @@ else {
 $jsonReportPath = [System.IO.Path]::ChangeExtension($ReportPath, ".json")
 
 $summary = Get-Content -LiteralPath $summaryFullPath -Raw | ConvertFrom-Json -Depth 100
-$summarizerResult = Invoke-ProofSummarizer `
-    -Repo $root `
-    -Summary $summaryFullPath `
-    -MarkdownReport $ReportPath `
-    -JsonReport $jsonReportPath
-$proofReport = Get-Content -LiteralPath $jsonReportPath -Raw | ConvertFrom-Json -Depth 100
 
 $hostSafe = if ([string]::IsNullOrWhiteSpace([string]$summary.host.name)) {
     [Environment]::MachineName
@@ -206,6 +301,21 @@ else {
 $packetFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PacketPath)
 
 $manifestPath = Join-Path $runRootResolved "local-cuda-proof-packet-manifest.json"
+Assert-DistinctProofPaths -Paths ([ordered]@{
+        summary = $summaryFullPath
+        markdownReport = $ReportPath
+        jsonReport = $jsonReportPath
+        manifest = $manifestPath
+        packet = $packetFullPath
+    })
+
+$summarizerResult = Invoke-ProofSummarizer `
+    -Repo $root `
+    -Summary $summaryFullPath `
+    -MarkdownReport $ReportPath `
+    -JsonReport $jsonReportPath
+$proofReport = Get-Content -LiteralPath $jsonReportPath -Raw | ConvertFrom-Json -Depth 100
+
 if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     Remove-Item -LiteralPath $manifestPath -Force
 }

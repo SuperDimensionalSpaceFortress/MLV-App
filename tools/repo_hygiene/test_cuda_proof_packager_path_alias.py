@@ -1,0 +1,209 @@
+"""CUDA-PROOF-PACKAGER-PATH-ALIAS-1: tools/profiling/package-local-cuda-proof-result.ps1 must
+refuse to run when two of its destinations (summary input, markdown report, JSON report, packet
+manifest, packet) are the SAME physical file under different spellings.
+
+A2 (#871 adversary ef31edb1): a second spelling of the report directory (SUBST, mapped drive,
+8.3 short name, or a junction where SUBST is unavailable) that resolves to the same physical
+directory must not let the packet step erase the published JSON report.
+
+A3 (#871 adversary ef31edb1): whether two names that differ only in case collide is a property of
+the OUTPUT directory itself, never of the summary directory, and an unknown answer fails closed.
+This host cannot create a case-sensitive directory without the WSL feature, so the A3 rows drive
+the seam (Get-DirectoryCaseSensitivity) that answers that question, lifted out of the packager
+with the PowerShell parser; the end-to-end rows use real junctions, real 8.3 names and real case
+twins on ordinary NTFS.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PACKAGER = ROOT / "tools" / "profiling" / "package-local-cuda-proof-result.ps1"
+PWSH = shutil.which("pwsh")
+
+SUMMARY = {
+    "schema": "mlvapp-local-cuda-playback-dng-smoke.v1",
+    "status": "planned",
+    "dryRun": True,
+    "host": {"name": "H"},
+    "inputs": {},
+    "failures": [],
+    "warnings": [],
+    "proof": {},
+}
+
+SEAM_FUNCTIONS = (
+    "Initialize-PathIdentityType",
+    "Get-DirectoryCaseSensitivity",
+    "Get-OutputPathKeys",
+    "Assert-DistinctProofPaths",
+)
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _short_path(path: Path) -> str:
+    buf = ctypes.create_unicode_buffer(1024)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+    return buf.value if n else str(path)
+
+
+@unittest.skipIf(PWSH is None, "pwsh is not on PATH")
+@unittest.skipUnless(os.name == "nt", "the packager is a Windows host tool")
+class CudaProofPackagerPathAliasTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="cudaproofalias-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+
+    def make_run(self, name: str) -> Path:
+        run = self.tmp / name
+        run.mkdir()
+        (run / "summary.json").write_text(json.dumps(SUMMARY), encoding="utf-8")
+        return run
+
+    def make_junction(self, link: Path, target: Path) -> None:
+        made = subprocess.run(
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+             f"New-Item -ItemType Junction -Path {_ps_quote(str(link))} -Target {_ps_quote(str(target))} | Out-Null"],
+            capture_output=True, text=True,
+        )
+        if made.returncode != 0 or not link.exists():
+            self.skipTest(f"cannot create a junction here: {made.stderr}")
+        # os.rmdir drops the junction itself and never walks into its target.
+        self.addCleanup(lambda: os.path.isdir(link) and os.rmdir(link))
+
+    def package(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(PACKAGER),
+             "-RepoRoot", str(ROOT), *args],
+            capture_output=True, text=True, timeout=600,
+        )
+
+    def assert_refused_and_report_intact(self, proc: subprocess.CompletedProcess, report_json: Path) -> None:
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        if report_json.exists():
+            data = report_json.read_bytes()
+            self.assertFalse(data.startswith(b"PK"), "the packet zip was written over the JSON report")
+            json.loads(data.decode("utf-8-sig"))
+
+    # ---- A2: a second spelling of the same physical directory ------------------------------------
+
+    def test_a2_junction_spelling_of_the_run_dir_as_packet_path_is_refused(self) -> None:
+        run = self.make_run("proof-run")
+        alias = self.tmp / "proof-alias"
+        self.make_junction(alias, run)
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(alias / "proof-report.json"))
+        self.assert_refused_and_report_intact(proc, run / "proof-report.json")
+
+    def test_a2_short_name_spelling_of_the_run_dir_as_packet_path_is_refused(self) -> None:
+        run = self.make_run("proof-run-with-a-long-directory-name")
+        short = _short_path(run)
+        if short.lower() == str(run).lower():
+            self.skipTest("8.3 short names are disabled on this volume")
+        proc = self.package("-RunRoot", str(run), "-PacketPath", os.path.join(short, "proof-report.json"))
+        self.assert_refused_and_report_intact(proc, run / "proof-report.json")
+
+    def test_a2_junction_spelling_of_the_report_dir_as_report_path_is_refused(self) -> None:
+        run = self.make_run("proof-run")
+        out = self.tmp / "out"
+        out.mkdir()
+        alias = self.tmp / "out-alias"
+        self.make_junction(alias, out)
+        proc = self.package("-RunRoot", str(run), "-ReportPath", str(out / "report.md"),
+                            "-PacketPath", str(alias / "report.json"))
+        self.assert_refused_and_report_intact(proc, out / "report.json")
+
+    # ---- A3: case twins are judged by the output directory ---------------------------------------
+
+    def test_a3_case_twin_of_the_json_report_in_a_case_insensitive_output_dir_is_refused(self) -> None:
+        run = self.make_run("case-run")
+        out = self.tmp / "out"
+        out.mkdir()
+        proc = self.package("-RunRoot", str(run), "-ReportPath", str(out / "report.md"),
+                            "-PacketPath", str(out / "REPORT.JSON"))
+        self.assert_refused_and_report_intact(proc, out / "report.json")
+
+    def test_distinct_destinations_still_package(self) -> None:
+        run = self.make_run("proof-run")
+        packet = self.tmp / "packet.zip"
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(packet.read_bytes().startswith(b"PK"))
+        json.loads((run / "proof-report.json").read_text(encoding="utf-8-sig"))
+
+    # ---- A3 seam rows ----------------------------------------------------------------------------
+
+    def run_seam(self, body: str) -> subprocess.CompletedProcess:
+        names = ",".join(_ps_quote(n) for n in SEAM_FUNCTIONS)
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({_ps_quote(str(PACKAGER))}, [ref]$null, [ref]$null)\n"
+            f"$names = @({names})\n"
+            "$found = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |"
+            " Where-Object { $_.Name -in $names })\n"
+            "if ($found.Count -ne $names.Count) { Write-Output 'SEAM_MISSING'; exit 9 }\n"
+            "foreach ($f in $found) { . ([scriptblock]::Create($f.Extent.Text)) }\n"
+            + body
+        )
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, text=True, timeout=300)
+
+    def seam_verdict(self, out_mode: str, summary_mode: str) -> subprocess.CompletedProcess:
+        sdir = self.tmp / "summary"
+        odir = self.tmp / "out"
+        sdir.mkdir()
+        odir.mkdir()
+        body = (
+            "$global:csCalls = [System.Collections.Generic.List[string]]::new()\n"
+            "function Get-DirectoryCaseSensitivity { param([string]$Path)\n"
+            "  $global:csCalls.Add($Path)\n"
+            f"  if ((Split-Path -Leaf $Path) -eq 'out') {{ return {out_mode} }}\n"
+            f"  if ((Split-Path -Leaf $Path) -eq 'summary') {{ return {summary_mode} }}\n"
+            "  return $false }\n"
+            f"$s = {_ps_quote(str(sdir))}; $o = {_ps_quote(str(odir))}\n"
+            "try {\n"
+            "  Assert-DistinctProofPaths -Paths ([ordered]@{ summary = \"$s\\summary.json\"; markdownReport = \"$o\\report.md\";"
+            " jsonReport = \"$o\\report.json\"; manifest = \"$s\\local-cuda-proof-packet-manifest.json\"; packet = \"$o\\REPORT.JSON\" })\n"
+            "  Write-Output 'DISTINCT'\n"
+            "} catch { Write-Output \"REFUSED $($_.Exception.Message)\" }\n"
+            "Write-Output (\"ASKED=\" + (($global:csCalls | ForEach-Object { Split-Path -Leaf $_ }) -join ','))\n"
+        )
+        return self.run_seam(body)
+
+    def test_a3_seam_case_sensitive_output_dir_keeps_case_twins_distinct(self) -> None:
+        proc = self.seam_verdict(out_mode="$true", summary_mode="$false")
+        self.assertIn("DISTINCT", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("out", proc.stdout.split("ASKED=")[-1].split(","))
+
+    def test_a3_seam_case_sensitive_summary_dir_does_not_leak_onto_the_output_dir(self) -> None:
+        proc = self.seam_verdict(out_mode="$false", summary_mode="$true")
+        self.assertIn("REFUSED", proc.stdout, proc.stdout + proc.stderr)
+
+    def test_a3_seam_unknown_output_dir_sensitivity_fails_closed(self) -> None:
+        proc = self.seam_verdict(out_mode="$null", summary_mode="$true")
+        self.assertIn("REFUSED", proc.stdout, proc.stdout + proc.stderr)
+
+    def test_a3_seam_real_probe_answers_for_an_ordinary_ntfs_dir(self) -> None:
+        body = (
+            f"$v = Get-DirectoryCaseSensitivity -Path {_ps_quote(str(self.tmp))}\n"
+            "Write-Output (\"CS=\" + $(if ($null -eq $v) { 'unknown' } else { [string]$v }))\n"
+        )
+        proc = self.run_seam(body)
+        self.assertIn("CS=False", proc.stdout, proc.stdout + proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
