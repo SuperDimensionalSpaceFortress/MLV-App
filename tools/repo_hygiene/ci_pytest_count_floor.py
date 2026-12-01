@@ -52,6 +52,9 @@ _HEAD = re.compile(r"[0-9a-f]{40}")
 # The record ci_pytest_floor_plugin.py writes beside the junit report (that module is loaded into
 # pytest; this script runs by path and stays standard-library only, so both names are repeated).
 RECORD_SCHEMA = "ci-pytest-floor-record.v2"
+# ci_pytest_floor_plugin.UNREADABLE_BODY: the ``code`` field of a row whose body the recorder could not
+# read, ``<this><exception type>@<node id>`` (r6 B2 class: a typed problem naming the test).
+UNREADABLE_BODY = "!unreadable-body="
 
 
 def record_path(report: Path) -> Path:
@@ -252,8 +255,16 @@ def floor_problems(step: str, report_text: str | None, baseline: object, record_
     # every record row by the file its test's own code was compiled from (r4: pass 8 A3, pass 9 A2:
     # another file's functions re-parented under, or exported through, this step's module).
     steps = baseline["steps"]  # type: ignore[index]
+    # A test whose body the recorder could not read is named, with the reason, and owned by no step.
+    unreadable = sorted(row["code"][len(UNREADABLE_BODY):] for row in rows if row["code"].startswith(UNREADABLE_BODY))
+    if unreadable:
+        problems.append(
+            f"{step}: the recorder could not read the body of {len(unreadable)} tests, e.g. {unreadable[:3]} "
+            "(<exception>@<test>; the run is refused, not counted)"
+        )
     foreign = [row["module"] for row in rows if owning_file_step(row["module"], steps) != step]
-    foreign += [f"code:{row['code']}" for row in rows if owning_file_step(row["code"], steps) != step]
+    foreign += [f"code:{row['code']}" for row in rows
+                if owning_file_step(row["code"], steps) != step and not row["code"].startswith(UNREADABLE_BODY)]
     foreign += [address for address in addresses if owning_step(address, steps) != step]
     if foreign:
         problems.append(

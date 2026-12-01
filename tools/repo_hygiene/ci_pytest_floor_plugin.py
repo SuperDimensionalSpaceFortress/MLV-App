@@ -53,6 +53,8 @@ from pathlib import Path
 import pytest
 
 RECORD_SCHEMA = "ci-pytest-floor-record.v2"
+# The ``code`` field of a row whose body the recorder could not read: ``<this><exception type>@<node id>``.
+UNREADABLE_BODY = "!unreadable-body="
 # sys.monitoring tool ids this recorder may claim (0-2 are the debugger, coverage and profiler ids).
 _TOOL_IDS = (3, 4)
 
@@ -121,82 +123,115 @@ _CODE_FIELDS = ("co_code", "co_names", "co_varnames", "co_freevars", "co_cellvar
                 "co_flags", "co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_exceptiontable")
 
 
-# The only types a compile of source text puts in a code object's fields and constants and that are
-# compared with ==; each is matched by exact type, so no subclass's __eq__ / __ne__ is ever asked.
-_EXACT_TYPES = (type(None), type(Ellipsis), bool, int, str, bytes)
-
-
 def _float_bits(value) -> bytes:  # noqa: ANN001
     return struct.pack("<d", value)
 
 
+def _int_spelling(value: int) -> str:
+    """An exact int by its sign and hex digits. Never decimal: int -> str in base 10 raises ValueError
+    past Python's int_max_str_digits limit (4300 digits by default), and a valid test can hold such a
+    literal (r6 B2: ``0x`` + 4000 ``f``); a power-of-two base is outside that limit on every Python."""
+    return ("-" if value < 0 else "") + format(-value if value < 0 else value, "x")
+
+
+def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
+    """The ONE canonical walk of a code object or a constant, behind every comparison and digest of
+    this module (``_same_const``, ``_same_code``, ``_digest``, ``_Bodies.identify`` and the foreign
+    body digest; r6 hub ruling). It returns ``(tokens, exact)``:
+
+    - every value is spelled by its EXACT type, matched with ``is`` (never ``==`` / ``in``, so no
+      subclass and no metaclass is ever asked anything), and only the types a compile of source text
+      puts in a code object: None, Ellipsis, bool, int (sign and hex, ``_int_spelling``), str
+      (``repr``), bytes (hex), float and complex by their bits (NaN payloads, -0.0; adversary r4
+      pass 11 A1), tuple element by element, frozenset member by member in the canonical order of
+      their value spellings (r5 pass 13 A1), slice (3.14 folds ``x[1:-1]``), and code objects field
+      by field (``_CODE_FIELDS``) and constant by constant, recursively;
+    - any other value is spelled ``alien`` and makes ``exact`` False, so it is never the file's own;
+    - with ``shared``, every constant reached through ``co_consts`` -- code objects included, at
+      every depth -- also spells the index of its first occurrence in the walk. A compile merges
+      equal constants into one object (``pair = (10**6, 10**6); pair[0] is pair[1]``) and keeps two
+      equal code constants apart (``(lambda: 1), (lambda: 1)``), so equal constants split into
+      separate objects (r5 pass 14 A1) and separate code objects merged into one (r6 B1) both make
+      another body. Code fields are walked by value only. Equivalent copies (``code.replace()``, a
+      marshal round trip, which keeps shared references) walk the same.
+
+    No spelling here can raise on a value a compile produces (r6 B2: no decimal int -> str)."""
+    first: dict[int, int] = {}
+    tokens: list[str] = []
+    alien: list[bool] = []
+
+    def walk(value, share: bool) -> None:  # noqa: ANN001
+        kind = type(value)
+        if share:
+            tokens.append("@%d" % first.setdefault(id(value), len(first)))
+        if kind is types.CodeType:
+            tokens.append("code{")
+            for field in _CODE_FIELDS:
+                tokens.append(field)
+                walk(getattr(value, field, None), False)
+            tokens.append("co_consts%d" % len(value.co_consts))
+            for const in value.co_consts:
+                walk(const, share)
+            tokens.append("}")
+        elif kind is tuple:
+            tokens.append("tuple%d(" % len(value))
+            for part in value:
+                walk(part, share)
+            tokens.append(")")
+        elif kind is frozenset:
+            tokens.append("frozenset%d(" % len(value))
+            for part in sorted(value, key=_spelling):
+                walk(part, share)
+            tokens.append(")")
+        elif kind is slice:
+            tokens.append("slice(")
+            for part in (value.start, value.stop, value.step):
+                walk(part, share)
+            tokens.append(")")
+        elif kind is float:
+            tokens.append("float:" + _float_bits(value).hex())
+        elif kind is complex:
+            tokens.append("complex:" + (_float_bits(value.real) + _float_bits(value.imag)).hex())
+        elif kind is int:
+            tokens.append("int:" + _int_spelling(value))
+        elif kind is bool:
+            tokens.append("bool:" + ("1" if value is True else "0"))
+        elif kind is str:
+            tokens.append("str:" + repr(value))
+        elif kind is bytes:
+            tokens.append("bytes:" + value.hex())
+        elif value is None:
+            tokens.append("None")
+        elif value is Ellipsis:
+            tokens.append("Ellipsis")
+        else:
+            alien.append(True)
+            tokens.append("alien")
+
+    walk(root, shared)
+    return tokens, not alien
+
+
+def _spelling(value) -> list[str]:  # noqa: ANN001
+    """The value-only spelling of a constant (``_walk`` without sharing): the canonical order of a
+    frozenset's members, which must not depend on the positions it is used to assign."""
+    return _walk(value, False)[0]
+
+
 def _same_const(x, y) -> bool:  # noqa: ANN001
-    """Two code constants (or code fields) are the same value, exactly: the same exact type, of the
-    types a compile produces only; floats and complexes by their bits, so NaN is not 1.0, -0.0 is not
-    0.0 and one NaN payload is not another (adversary r4 pass 11 A1); tuples element by element;
-    frozensets member by member in their canonical order, each member exactly, so members that only
-    spell like the file's are not its members (r5 pass 13 A1); code objects by ``_same_code``. A
-    value of any other type (or a subclass: a bytes exception table that says it equals anything) is
-    never the file's own."""
-    kind = type(x)
-    if kind is not type(y):
-        return False
-    if kind is types.CodeType:
-        return _same_code(x, y)
-    if kind is tuple:
-        return len(x) == len(y) and all(_same_const(p, q) for p, q in zip(x, y))
-    if kind is frozenset:
-        if len(x) != len(y):
-            return False
-        return all(_same_const(p, q) for p, q in zip(sorted(x, key=_const_token), sorted(y, key=_const_token)))
-    if kind is slice:  # Python 3.14 folds a constant slice (x[1:-1]) into co_consts
-        return _same_const((x.start, x.stop, x.step), (y.start, y.stop, y.step))
-    if kind is float:
-        return _float_bits(x) == _float_bits(y)
-    if kind is complex:
-        return _float_bits(x.real) + _float_bits(x.imag) == _float_bits(y.real) + _float_bits(y.imag)
-    return kind in _EXACT_TYPES and x == y
+    """Two constants (or code fields) are the same value, exactly, by ``_walk``'s value spelling:
+    the same exact types and values, of the types a compile produces only."""
+    (left, left_exact), (right, right_exact) = _walk(x, False), _walk(y, False)
+    return left_exact and right_exact and left == right
 
 
 def _same_code(a, b) -> bool:  # noqa: ANN001
-    """Two code objects compiled from the same source text: same bytecode, names, signature shape,
-    exception table and constants, every field exactly (``_same_const``), recursively."""
+    """Two code objects compiled from the same source text: every field and constant exactly, and
+    which constants (code objects included, at every depth) are one object (``_walk``)."""
     if type(a) is not types.CodeType or type(b) is not types.CodeType:
         return False
-    if not all(_same_const(getattr(a, field, None), getattr(b, field, None)) for field in _CODE_FIELDS):
-        return False
-    return _same_const(tuple(a.co_consts), tuple(b.co_consts)) and _sharing(a) == _sharing(b)
-
-
-def _sharing(code) -> list[int]:  # noqa: ANN001
-    """Which of a code object's constants (through tuples, frozensets, slices and nested code) are one
-    object: for each constant in a canonical walk, the index of its first occurrence. A compile merges
-    equal constants into one object, so ``pair = (10**6, 10**6); pair[0] is pair[1]`` is true in the
-    file's code; equal but separate objects make another body (r5 pass 14 A1). The walk is compared
-    between two code objects only, never kept or used as a key."""
-    first: dict[int, int] = {}
-    pattern: list[int] = []
-
-    def walk(value) -> None:  # noqa: ANN001
-        kind = type(value)
-        if kind is types.CodeType:
-            for const in value.co_consts:
-                walk(const)
-            return
-        pattern.append(first.setdefault(id(value), len(first)))
-        if kind is tuple:
-            for part in value:
-                walk(part)
-        elif kind is frozenset:
-            for part in sorted(value, key=_const_token):
-                walk(part)
-        elif kind is slice:
-            walk(value.start)
-            walk(value.stop)
-            walk(value.step)
-
-    walk(code)
-    return pattern
+    (left, left_exact), (right, right_exact) = _walk(a), _walk(b)
+    return left_exact and right_exact and left == right
 
 
 def _codes_in(code):  # noqa: ANN001, ANN202
@@ -227,34 +262,19 @@ def _source_codes(filename: str, config) -> list:  # noqa: ANN001
     return codes
 
 
-def _const_token(const) -> str:  # noqa: ANN001
-    """A stable spelling of a code constant, exact in the sense of ``_same_const``: its exact type,
-    floats and complexes by their bits (NaN payloads, -0.0), tuples and frozensets element by element,
-    code by digest. It orders frozenset members for ``_same_const`` and spells the body digest."""
-    kind = type(const)
-    if kind is types.CodeType:
-        return "code:" + _digest(const)
-    if kind is tuple:
-        return "tuple(" + ",".join(_const_token(part) for part in const) + ")"
-    if kind is frozenset:
-        return "frozenset(" + ",".join(sorted(_const_token(part) for part in const)) + ")"
-    if kind is slice:
-        return "slice" + _const_token((const.start, const.stop, const.step))
-    if kind is float:
-        return "float:" + _float_bits(const).hex()
-    if kind is complex:
-        return "complex:" + (_float_bits(const.real) + _float_bits(const.imag)).hex()
-    return f"{kind.__module__}.{kind.__qualname__}:{const!r}"
+def _digest_of(tokens: list[str]) -> str:
+    """The digest of a ``_walk`` spelling (json with ASCII escapes, so any str constant encodes)."""
+    import hashlib
+
+    return hashlib.sha256(json.dumps(tokens).encode("ascii")).hexdigest()[:32]
 
 
 def _digest(code) -> str:  # noqa: ANN001
-    """The digest of a code object's body: its bytecode and its constants (recursively, exactly);
-    every equivalent copy (``code.replace()``, a marshal round trip) has the same digest."""
-    import hashlib
-
-    digest = hashlib.sha256(bytes(code.co_code))
-    digest.update(_const_token(tuple(code.co_consts)).encode("utf-8", "surrogatepass"))
-    return digest.hexdigest()[:32]
+    """The digest of a code object's body: its ``_walk`` with sharing (every field, every constant
+    exactly, and which constants are one object, code objects included, at every depth). Every
+    equivalent copy (``code.replace()``, a marshal round trip) has the same digest; a merge or a split
+    of its constants (r5 pass 14 A1, r6 B1) has another."""
+    return _digest_of(_walk(code)[0])
 
 
 class _Bodies:
@@ -271,31 +291,42 @@ class _Bodies:
         self.base = base
         self.config = config
         self._sources: dict[str, list] = {}  # file name -> code objects its own text compiles to
+        # id(code object of a file's own compile) -> its ``_walk``; those objects live in _sources for
+        # the recorder's life, so an id is never reused for another object while it is a key here.
+        self._walks: dict[int, tuple[list[str], bool]] = {}
+
+    def _own_walk(self, own) -> tuple[list[str], bool]:  # noqa: ANN001
+        walked = self._walks.get(id(own))
+        if walked is None:
+            walked = self._walks[id(own)] = _walk(own)
+        return walked
 
     def identify(self, code) -> tuple[str, str]:  # noqa: ANN001
         """(``code`` field, body identity) of a test's code object. The field is the dotted module of
-        the file ``code`` was compiled from once its bytecode matches a function that file's own text
-        compiles to at the same line, and a ``!`` marker no step owns otherwise (adversary r4 pass 10
-        A2: another file's text compiled under this file's name); a marker's identity is the code's
-        own digest, so equivalent copies of a foreign body are still one body."""
+        the file ``code`` was compiled from once it walks exactly as a function that file's own text
+        compiles to at the same line (``_walk``: every field and constant, and which constants are one
+        object, at every depth), and a ``!`` marker no step owns otherwise (adversary r4 pass 10 A2:
+        another file's text compiled under this file's name); a marker's identity is the code's own
+        digest of the same walk, so equivalent copies of a foreign body are still one body."""
         if code is None:
             return "", "nocode"
         dotted = _dotted(code.co_filename, self.base)
         if code.co_filename not in self._sources:
             self._sources[code.co_filename] = _source_codes(code.co_filename, self.config)
         compiles = self._sources[code.co_filename]
-        for module_code in compiles:
+        mine, exact = _walk(code)
+        for module_code in compiles if exact else ():
             here = [own for own in _codes_in(module_code)
                     if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
             for ordinal, own in enumerate(here):
-                if _same_code(code, own):
+                if type(own) is types.CodeType and self._own_walk(own) == (mine, True):
                     plain = [own for own in _codes_in(compiles[0])
                              if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
                     body = plain[ordinal] if ordinal < len(plain) else own
                     qualname = getattr(body, "co_qualname", body.co_name)
                     return dotted, (f"body:{os.path.normcase(dotted)}:{qualname}:{body.co_firstlineno}:"
-                                    f"{ordinal}:{_digest(body)}")
-        return f"!source-mismatch={dotted}", f"foreign:{_digest(code)}"
+                                    f"{ordinal}:{_digest_of(self._own_walk(body)[0])}")
+        return f"!source-mismatch={dotted}", f"foreign:{_digest_of(mine)}"
 
 
 def _key(item, module: str, body: str) -> str:  # noqa: ANN001
@@ -340,7 +371,12 @@ class _Recorder:
         for item in session.items:
             module = _module(item, self.base, self.root)
             code = _code(item)
-            code_module, body = self.bodies.identify(code)
+            try:
+                code_module, body = self.bodies.identify(code)
+            except Exception as exc:  # noqa: BLE001 (r6 B2 class: a typed row naming the test, never INTERNALERROR)
+                # The checker turns this marker into a floor problem that names the test; no step owns it.
+                code_module = f"{UNREADABLE_BODY}{type(exc).__name__}@{item.nodeid}"
+                body = f"unreadable:{item.nodeid}"
             self.items[item.nodeid] = item
             self.codes[item.nodeid] = code
             self.rows[item.nodeid] = {"module": module,

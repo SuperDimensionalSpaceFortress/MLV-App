@@ -886,9 +886,12 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
 
         nan = float("nan")
         other_nan = struct.unpack("<d", struct.pack("<Q", struct.unpack("<Q", struct.pack("<d", nan))[0] ^ 1))[0]
+        # r6 B2: ints past the 4300-digit int<->str limit (a power of two minus one, its neighbours and
+        # negation), which a valid test can hold as a hex literal; sameness must not raise on them.
+        big = (1 << 16000) - 1
         atoms = (0, 1, -1, 2**70, True, False, None, "a", "", "1", b"x", b"", 0.0, -0.0, 1.0, 1.5, nan, other_nan,
                  float("inf"), 1j, complex(0.0, -0.0), slice(1, -1), slice(None, 2, None), slice(True, -1),
-                 Spelled(1), Spelled("a"), Spelled(0.0))
+                 Spelled(1), Spelled("a"), Spelled(0.0), big, big - 1, -big, slice(big, None))
 
         def generate(rng, depth=0):
             roll = rng.random()
@@ -1308,6 +1311,7 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertEqual(len(typed), 1, problems)
         self.assertIn("test_demote_factory_bridge.py::test_0", typed[0])
         self.assertIn("ValueError", typed[0])
+        self.assertEqual(importlib.import_module(PLUGIN).UNREADABLE_BODY, floor_module().UNREADABLE_BODY)
 
     # The property test of the same identity (kept in this class, so no new shard weight row): generated
     # equivalent and non-equivalent copies of a file's test bodies against an exact oracle, the number
@@ -1335,10 +1339,17 @@ class CommittedBaselineTests(unittest.TestCase):
             value = ("abcd"[1:-1], 1.5, -0.0, 2j, b"x", ..., None, True, 2**70, 3 in {3, 4}, (1, (2.5,)))
             assert value[0] == "bc"
         """
-    )
+    ) + (
+        # r6 B2: ints past the 4300-digit int<->str limit, bare, negated in a folded tuple and in a
+        # frozenset constant; r6 B1: two equal nested code constants the compile keeps apart.
+        "\ndef test_big():\n    value = (BIG, -BIG)\n    assert value[0] in {BIG, 1}\n"
+        "\ndef test_pair():\n    pair = (lambda: 1), (lambda: 1)\n    return pair\n"
+    ).replace("BIG", BIG)
     # Source body -> its equivalence class: test_a and test_b share text but not a line, so they are
-    # two bodies; the two `lambda: 3` share file, line, name and code, so they are one body.
-    ORACLE = (0, 1, 2, 3, 4, 5, 5, 6)
+    # two bodies; the two `lambda: 3` share file, line, name and code, so they are one body (so are the
+    # two lambdas inside test_pair).
+    ORACLE = (0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9)
+    PAIR = 9  # the index of test_pair: merging its nested code constants after compile makes another body
 
     def test_generated_copies_count_exactly_the_distinct_bodies(self) -> None:
         import ast
@@ -1350,6 +1361,10 @@ class CommittedBaselineTests(unittest.TestCase):
 
         def bodies(module):
             return [c for c in plugin._codes_in(module) if c.co_name.startswith("test_") or c.co_name == "<lambda>"]
+
+        namespace: dict = {}
+        exec(self.MERGE_NESTED, namespace)
+        merge = namespace["_merge"]
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -1385,6 +1400,11 @@ class CommittedBaselineTests(unittest.TestCase):
                     idents.add(ident)
                     field, _ = bodies_.identify(rng.choice(different)(form[index]))
                     self.assertTrue(field.startswith("!"), (trial, index, field))
+                    if index == self.PAIR:  # r6 B1: its two code constants merged into one object
+                        merged = merge(rng.choice(equivalent)(form[index]))
+                        self.assertIs(*[c for c in merged.co_consts if type(c) is type(merged)])
+                        field, _ = bodies_.identify(merged)
+                        self.assertTrue(field.startswith("!"), (trial, index, field))
                 self.assertEqual(len(idents), len({self.ORACLE[i] for i in picks}), (trial, picks))
 
     def test_baseline_problems_refuses_a_floor_lowered_without_a_measurement(self) -> None:
