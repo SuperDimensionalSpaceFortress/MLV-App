@@ -483,8 +483,9 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
         ASSERT_EQ(integer ? nonZero : true, scanned.lookAssistEnabled());
 
         // r12 error-stop layouts (fable r11 / opus key3 r11): the walk stops on an XML error. An element after the
-        // error is reached only by the scan (integer-only, else the default on stands); one before it, and the one the
-        // walk stopped in (base's handler read its text up to the child), keep base's value.
+        // error is no value at all (r14, adversary A1 on 4f7e7de7: the load failed and base read nothing after it), so
+        // the default on stands for every generated text; one before it, and the one the walk stopped in (base's handler
+        // read its text up to the child), keep base's value.
         const QByteArray afterError[] = {
             QByteArrayLiteral("<receipt version=\"4\">\n  <unknownFutureTag><child/></unknownFutureTag>\n  ") + element
                 + QByteArrayLiteral("\n</receipt>\n"),
@@ -496,7 +497,7 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
         {
             ReceiptSettings receipt;
             ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &receipt));
-            ASSERT_EQ(integer ? nonZero : true, receipt.lookAssistEnabled());
+            ASSERT_TRUE(receipt.lookAssistEnabled());
         }
         const QByteArray beforeError[] = {
             QByteArrayLiteral("<receipt version=\"4\">\n  ") + element
@@ -607,8 +608,9 @@ TEST(ReceiptLoader, ANestedFlagIsNoValue)
 // Catalogue row: an indented receipt whose walk stops on an XML error (a direct element holding a child element), then a
 // direct lookAssistEnabled with no integer in it, leaves the flag as base left it (the default, on), never off. Base
 // 1a65d592 never read an element after the error; r10 read it with base's toInt rule because nothing was stepped past.
-// An element after the error is reached only by the scan (r4's integer-only rule); one before it was read by the walk
-// and keeps base's value, including the element the walk stopped in (base's handler read the text before its child).
+// r14 (adversary A1 on 4f7e7de7): an element after the error is no value at all, integer or not, because the load
+// failed and the caller goes on with this receipt; one before it was read by the walk and keeps base's value, including
+// the element the walk stopped in (base's handler read the text before its child).
 TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
 {
     const char *const on[] = {
@@ -631,7 +633,17 @@ TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
         "<receipt version=\"4\">\n  <cutIn>1<x/></cutIn>\n  <lookAssistEnabled>false</lookAssistEnabled>\n</receipt>\n",
         // Compact: the walk stops in its first element, before any pass ends on a start element.
         "<receipt version=\"4\"><cutIn>1<x/></cutIn><lookAssistEnabled>garbage</lookAssistEnabled></receipt>",
-        // An integer after the error still counts, as on 632aba7b.
+        // r14 (adversary A1 on 4f7e7de7): an integer after the error is no value either. The load failed and base read
+        // nothing after the error; the auto-default route goes on "using defaults" with this receipt, so an integer 0
+        // there switched Look Assist off where base left it on. The literal input of A1, then its siblings.
+        "<receipt version=\"4\">\n<unknownFutureTag><child/></unknownFutureTag>\n"
+        "<lookAssistEnabled>0</lookAssistEnabled>\n</receipt>",
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>0</lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <cutIn>1<x/></cutIn>\n  <lookAssistEnabled> 0 </lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\"><cutIn>1<x/></cutIn><lookAssistEnabled>0</lookAssistEnabled></receipt>",
+        "<receipt version=\"4\">\n  <lookAssistEnabled>1<v/></lookAssistEnabled>\n"
+        "  <lookAssistEnabled>0</lookAssistEnabled>\n</receipt>\n",
         "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
         "  <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>\n",
         // The element the walk stopped in keeps base's value, the text before its child, over an earlier walked 0.
@@ -645,10 +657,10 @@ TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
         ASSERT_TRUE(receipt.lookAssistEnabled());
     }
     const char *const off[] = {
-        // An integer 0 after the error still opts out, as on 632aba7b.
-        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
-        "  <lookAssistEnabled>0</lookAssistEnabled>\n</receipt>\n",
-        // A walked opt-out before the error stands: base read it, and nothing after the error is a value.
+        // A walked opt-out before the error stands: base read it, and nothing after the error is a value (an integer 1
+        // after it included, r14).
+        "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>\n",
         "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n  <unknownFutureTag><a/></unknownFutureTag>\n"
         "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
         "<receipt version=\"4\">\n  <lookAssistEnabled>false</lookAssistEnabled>\n  <cutIn>1<x/></cutIn>\n"
@@ -741,9 +753,12 @@ TEST(ReceiptLoader, TheOptOutScanReadsTheWalksOwnBytes)
     ASSERT_TRUE(helper.indexOf(QStringLiteral(
         "else if( lookAssistEnabledValue( text, &on ) ) lastValue = on ? 1 : 0;")) >= 0);
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("text.toInt() != 0")));
-    // r12 (fable r11 / opus key3 r11): "walked" means before the point the walk stopped, which an XML error sets too.
-    ASSERT_TRUE(helper.indexOf(QStringLiteral(
-        "else if( reader->hasError() ) walkStopOffset = reader->characterOffset();")) >= 0);
+    // r14 (adversary A1 on 4f7e7de7, superseding r12's integer-after-error rule): after an XML error the scan answers
+    // nothing, before it touches the bytes, so the walk's value stands as base left it.
+    const int errorReturn = helper.indexOf(QStringLiteral("        if( reader->hasError() ) return false;\n"));
+    ASSERT_TRUE(errorReturn >= 0);
+    ASSERT_TRUE(errorReturn < helper.indexOf(QStringLiteral("qobject_cast<QBuffer *>( reader->device() )")));
+    ASSERT_EQ(-1, helper.indexOf(QStringLiteral("walkStopOffset = reader->characterOffset();")));
     ASSERT_TRUE(helper.indexOf(QStringLiteral(
         "const bool walkedElement = walkStopOffset < 0 || scan.characterOffset() < walkStopOffset;")) >= 0);
 

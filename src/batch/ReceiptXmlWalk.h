@@ -21,8 +21,9 @@
  * earlier one (r2 B2), and answers the value of the last such child that has a value: a child the walk
  * read has base's value, toInt of its text (lookAssistEnabledBaseValue: r10, fable r5 B1); a child only the
  * scan reaches holding no integer is skipped (lookAssistEnabledValue: r4, sol r3 B1). A child is read by the walk only
- * when it starts before the point the walk stopped: the element it stepped past, or the XML error that ended it (r12,
- * fable r11 / opus key3 r11: after such an error base read nothing more). The caller sets Look Assist to
+ * when it starts before the element the walk stepped past. A walk that ended on an XML error read nothing after it
+ * (r12, fable r11 / opus key3 r11) and is a failed load: the scan answers nothing there, so the walk's own value
+ * stands, as on base (r14, adversary A1 on 4f7e7de7). The caller sets Look Assist to
  * that answer, on or off: the last plain direct element wins in every layout, as it does when the walk
  * reads an indented receipt (r6 adversary A1 on 624f97d7: a direct 0, a nested 1 the walk stopped in,
  * then a direct 1, stayed off). With no such element the walk's value stands (an extension-only
@@ -45,8 +46,8 @@ inline bool lookAssistEnabledBaseValue( const QString &text )
     return (bool)text.toInt();
 }
 
-/* The value of a lookAssistEnabled element only the scan reaches (one the base walk stepped past or never got to,
- * including every element after an XML error that stopped the walk: r12):
+/* The value of a lookAssistEnabled element only the scan reaches (one the base walk stepped past or never got to; after
+ * an XML error that stopped the walk the scan does not run: r14):
  * true, with the integer's truth in *on, when the text (surrounding whitespace aside) is an integer. An empty element, a
  * child element or garbage text is no value: the caller keeps what it had (the documented default is on), because base
  * never read that element, so a malformed one never switches Look Assist off (r4, sol r3 B1 on 875d5e40). */
@@ -105,18 +106,22 @@ public:
         if( !m_steppedPast && !m_extensionSeen && reader->isEndElement() && !reader->hasError() )
             return false;
 
+        /* A walk that ended on an XML error (readElementText met a child element: ErrorOnUnexpectedElement) is a failed
+         * load, and base read nothing after the error. The caller still goes on with this receipt object (the batch
+         * auto-default route "using defaults", the GUI default receipt and Import Receipt), so the scan answers nothing
+         * and the walk's own value stands, as base left it: no element after the error switches Look Assist either way
+         * (EXPORT-PRORES-LOOK-ASSIST-1 r14, adversary A1 on 4f7e7de7; it supersedes r12's integer-after-error rule). The
+         * element the walk stopped in was read by its handler, text before the child, as base read it (r12). */
+        if( reader->hasError() ) return false;
+
         QBuffer *buffer = qobject_cast<QBuffer *>( reader->device() );
         if( !buffer ) return false;
 
         /* Where the walk stopped reading direct children: an element whose start tag ends before this offset was read
-         * by the walk's handler; one at or after it only the scan reaches. The walk stops either by stepping past a
-         * start element (endOfPass) or on an XML error with nothing stepped past: readElementText meets a child element
-         * (ErrorOnUnexpectedElement) and the reader ends there, at the offset it still reports, so base never read an
-         * element after it (EXPORT-PRORES-LOOK-ASSIST-1 r12: fable r11 RECEIPT-LOOKASSIST-SCAN-WALKED-AFTER-ERROR-1 =
-         * opus key3 r11 RECEIPT-OPTOUT-SCAN-WALK-ERROR-ABORT-1). -1: the walk read every direct child. */
+         * by the walk's handler; one at or after it only the scan reaches. With no XML error (above), the walk stops
+         * early only by stepping past a start element (endOfPass). -1: the walk read every direct child. */
         qint64 walkStopOffset = -1;
         if( m_steppedPast ) walkStopOffset = m_steppedPastOffset;
-        else if( reader->hasError() ) walkStopOffset = reader->characterOffset();
 
         QXmlStreamReader scan( buffer->data() );
         bool found = false;
@@ -148,7 +153,7 @@ public:
                     // A2; r4 adversary A1 on 07462a6a). An element the walk's handler read (it starts before
                     // the point the walk stopped, walkStopOffset) keeps base's value, as the handler set it (r10,
                     // fable r5 B1); one only the scan reaches needs an integer, else it is no value and changes
-                    // nothing (r4, sol r3 B1), also after a walk that stopped on an XML error (r12).
+                    // nothing (r4, sol r3 B1). After an XML error the scan never runs (r14, above).
                     const bool walkedElement = walkStopOffset < 0 || scan.characterOffset() < walkStopOffset;
                     QString text;
                     QString textBeforeChild; // what base's readElementText returned when it met the child
@@ -175,9 +180,10 @@ public:
                     if( scan.hasError() ) break;
                     if( walkedElement && childElement )
                     {
-                        // The element the walk stopped in: base's handler read the text before the child (the
-                        // error ends readElementText there) and set the flag from it, so that is base's value, and
-                        // no later element was read by base (r12 sibling of the error-stop route).
+                        // A walked element holding a child: base's handler read the text before the child (the
+                        // error ends readElementText there) and set the flag from it, so that is base's value (r12).
+                        // Since r14 a walk that met such an element ended on an XML error and the scan returned above,
+                        // so this branch is a guard only: it can never give a walked element a value base did not.
                         lastValue = lookAssistEnabledBaseValue( textBeforeChild ) ? 1 : 0;
                     }
                     else if( !childElement )
