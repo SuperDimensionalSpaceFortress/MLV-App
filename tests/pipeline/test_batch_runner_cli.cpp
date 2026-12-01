@@ -349,3 +349,122 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
     ASSERT_EQ(1, completeEvents);
 #endif
 }
+
+namespace {
+BatchJob jobOf(const QStringList &clips, const QString &out, const QString &receipt)
+{
+    BatchJob job;
+    for( const QString &path : clips )
+    {
+        BatchJobClip clip;
+        clip.path = path;
+        job.clips << clip;
+    }
+    job.outputPath = out;
+    job.receiptPath = receipt;
+    job.loaded = true;
+    return job;
+}
+
+int partialMarkersUnder(const QString &root)
+{
+    int n = 0;
+    QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
+    while( it.hasNext() )
+    {
+        it.next();
+        if( it.fileName().contains(QStringLiteral("mlvapp-partial")) || it.fileName().endsWith(QStringLiteral(".partial")) ) ++n;
+    }
+    return n;
+}
+
+/* A job clip that is not a readable MLV file: it does not exist (run() refuses a missing clip and a clip without
+ * the MLV suffix through the same test). */
+QString absentJobClip(const QTemporaryDir &dir) { return QDir(dir.path()).filePath(QStringLiteral("missing.clip")); }
+}
+
+/* adversary b8c1326a A2 (CDNG job): a job clip that is missing fails ALONE, in its place, with its own FAIL record;
+ * with --skip-errors the other clips export and the run ends COMPLETE files=2 succeeded=1 failed=1, exit 1. Without
+ * --skip-errors the run stops at the missing clip with exit 3, as before. */
+TEST(BatchRunnerCli, AMissingCdngJobClipFailsAloneAndTheRestExport)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString missing = absentJobClip(dir);
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope(logPath);
+        BatchLogger::setProgressSink(&captureEvents);
+        BatchContext::setSkipErrors(true);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchContext::setJob(jobOf(QStringList() << tinyClip() << missing, out, tinyReceipt()));
+        exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(1, exitCode);
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] DONE tiny_dual_iso ")).size());
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] FAIL missing ")).size());
+    const QStringList complete = linesStartingWith(text, QStringLiteral("[BATCH] COMPLETE "));
+    ASSERT_EQ(1, complete.size());
+    ASSERT_TRUE(complete.first().startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=1 failed=1 ")));
+    int failEvents = 0;
+    for( const QJsonObject &o : s_events )
+        if( o.value(QStringLiteral("event")).toString() == QStringLiteral("fail")
+            && o.value(QStringLiteral("clip")).toString() == QStringLiteral("missing") ) ++failEvents;
+    ASSERT_EQ(1, failEvents);
+    ASSERT_TRUE(QDir(QDir(out).filePath(QStringLiteral("tiny_dual_iso"))).entryList(
+                    QStringList() << QStringLiteral("*.dng"), QDir::Files).size() >= 1);
+
+    const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
+    const QString log2 = QDir(dir.path()).filePath(QStringLiteral("run2.log"));
+    {
+        BatchCliScope scope(log2);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchContext::setJob(jobOf(QStringList() << missing << tinyClip(), out2, tinyReceipt()));
+        exitCode = BatchRunner::run(missing, out2);
+    }
+    ASSERT_EQ(3, exitCode);
+    const QString text2 = readText(log2);
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] FAIL missing ")).size());
+    ASSERT_EQ(0, linesStartingWith(text2, QStringLiteral("[BATCH] DONE ")).size());
+    ASSERT_TRUE(!QFileInfo(QDir(out2).filePath(QStringLiteral("tiny_dual_iso"))).exists());
+}
+
+/* adversary b8c1326a A2 (rendered job) and A4: the missing clip fails alone after the readable one was tried. The
+ * readable clip's ffmpeg is a file that is not a program, so it fails to start: that clip ends FAIL too, and the
+ * partial file it reserved before ffmpeg was started is removed. */
+TEST(BatchRunnerCli, AMissingRenderedJobClipFailsAlone)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString missing = absentJobClip(dir);
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope(logPath);
+        BatchLogger::setProgressSink(&captureEvents);
+        useRenderedH264(tinyReceipt());
+        BatchContext::setSkipErrors(true);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchJob job = jobOf(QStringList() << tinyClip() << missing, out, tinyReceipt());
+        job.exportFormat = QStringLiteral("h264");
+        BatchContext::setJob(job);
+        exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(1, exitCode);
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] FAIL tiny_dual_iso ")).size());
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] FAIL missing ")).size());
+    const QStringList complete = linesStartingWith(text, QStringLiteral("[BATCH] COMPLETE "));
+    ASSERT_EQ(1, complete.size());
+    ASSERT_TRUE(complete.first().startsWith(QStringLiteral("[BATCH] COMPLETE files=2 succeeded=0 failed=2 ")));
+    ASSERT_TRUE(text.contains(QStringLiteral("could not start ffmpeg."))); /* A4's branch ran */
+    ASSERT_EQ(0, partialMarkersUnder(out));
+}

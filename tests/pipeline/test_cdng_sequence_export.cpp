@@ -13,6 +13,7 @@
 #include "mlv_pipeline_fixture.h"
 #include "../../platform/qt/ExportCodecIds.h"
 
+#include <QCoreApplication>
 #include <QDate>
 #include <QDateTime>
 #include <QDir>
@@ -576,4 +577,58 @@ TEST(CdngSequenceExport, AGuiModeExportPublishesEveryFrameAndNoPartial)
         ASSERT_EQ(result.framesExported, files);
         ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
     }
+}
+
+/* adversary b8c1326a A1: a --resume run must not delete a partial whose writer is still running (a second export of
+ * the same clip): that writer's rename would fail and its frame be lost. A partial whose writer is gone is still
+ * swept. The live writer here is this very process (its pid in the .<pid>-<n>.partial token); 999999999 is no
+ * process on Windows (ids are multiples of 4 well below it) or POSIX (pid_max is at most 4194304). */
+TEST(CdngSequenceExport, ResumeKeepsALiveWritersPartial)
+{
+    RestoreBatchRunFlags restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchContext::setBatchMode(true);
+    BatchContext::setSkipErrors(false);
+    BatchContext::setMaxFrames(2);
+    BatchContext::setResumeEnabled(false);
+    BatchContext::setReceiptPath(repo_file_path(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml")));
+    const QString clip = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_EQ(0, BatchRunner::run(clip, dir.path()));
+
+    QDir out(QDir(dir.path()).filePath(QFileInfo(clip).completeBaseName()));
+    const QStringList dngs = out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(dngs.size() >= 1);
+    const QString first = out.filePath(dngs.first());
+    ASSERT_TRUE(QFile::remove(first));
+    const QString live = first + QStringLiteral(".%1-1.partial").arg(QCoreApplication::applicationPid());
+    const QString dead = first + QStringLiteral(".999999999-1.partial");
+    for( const QString &p : { live, dead } )
+    {
+        QFile partial(p);
+        ASSERT_TRUE(partial.open(QIODevice::WriteOnly));
+        partial.write("half a frame");
+    }
+
+    BatchContext::setResumeEnabled(true);
+    ASSERT_EQ(0, BatchRunner::run(clip, dir.path()));
+    ASSERT_TRUE(QFileInfo(first).isFile());
+    ASSERT_TRUE(QFileInfo(live).isFile());
+    ASSERT_TRUE(!QFileInfo(dead).exists());
+    ASSERT_EQ(1, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+}
+
+/* adversary b8c1326a A3: a clip name may hold a line feed (a legal POSIX file-name byte). The partial of its long frame
+ * name, shortened to 255 by dngPartialFilenameFor, is still found by the resume sweep. */
+TEST(CdngSequenceExport, ResumeFindsAShortenedPartialOfAClipNameWithALineFeed)
+{
+    const QString base = QString(100, QLatin1Char('a')) + QStringLiteral("\n") + QString(143, QLatin1Char('b'));
+    const QByteArray finalName = (base + QStringLiteral("_000001.dng")).toLatin1();
+    std::string partial(dngPartialFilenameBytes(finalName.constData()), '\0');
+    ASSERT_EQ(0, dngPartialFilenameForRules(finalName.constData(), 4242ul, 1ul, "/", &partial[0], partial.size()));
+    partial.resize(strlen(partial.c_str()));
+    ASSERT_EQ((size_t)255, partial.size());
+    const QString leaf = QString::fromLatin1(QByteArray::fromStdString(partial));
+    ASSERT_TRUE(leaf.contains(QLatin1Char('\n')));
+    ASSERT_TRUE(BatchRunner::isResumePartialOf(leaf, base));
 }
