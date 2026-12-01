@@ -149,6 +149,8 @@ def _same_const(x, y) -> bool:  # noqa: ANN001
         if len(x) != len(y):
             return False
         return all(_same_const(p, q) for p, q in zip(sorted(x, key=_const_token), sorted(y, key=_const_token)))
+    if kind is slice:  # Python 3.14 folds a constant slice (x[1:-1]) into co_consts
+        return _same_const((x.start, x.stop, x.step), (y.start, y.stop, y.step))
     if kind is float:
         return _float_bits(x) == _float_bits(y)
     if kind is complex:
@@ -205,6 +207,8 @@ def _const_token(const) -> str:  # noqa: ANN001
         return "tuple(" + ",".join(_const_token(part) for part in const) + ")"
     if kind is frozenset:
         return "frozenset(" + ",".join(sorted(_const_token(part) for part in const)) + ")"
+    if kind is slice:
+        return "slice" + _const_token((const.start, const.stop, const.step))
     if kind is float:
         return "float:" + _float_bits(const).hex()
     if kind is complex:

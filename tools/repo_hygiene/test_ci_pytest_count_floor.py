@@ -878,6 +878,8 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                 return ("tuple", tuple(canon(part) for part in value))
             if kind is frozenset:
                 return ("frozenset", tuple(sorted(canon(part) for part in value)))
+            if kind is slice:
+                return ("slice", canon((value.start, value.stop, value.step)))
             if kind in (int, bool, str, bytes, type(None)):
                 return (kind.__name__, value)
             return ("other", next(serial))  # never the same as anything, itself included
@@ -885,7 +887,8 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         nan = float("nan")
         other_nan = struct.unpack("<d", struct.pack("<Q", struct.unpack("<Q", struct.pack("<d", nan))[0] ^ 1))[0]
         atoms = (0, 1, -1, 2**70, True, False, None, "a", "", "1", b"x", b"", 0.0, -0.0, 1.0, 1.5, nan, other_nan,
-                 float("inf"), 1j, complex(0.0, -0.0), Spelled(1), Spelled("a"), Spelled(0.0))
+                 float("inf"), 1j, complex(0.0, -0.0), slice(1, -1), slice(None, 2, None), slice(True, -1),
+                 Spelled(1), Spelled("a"), Spelled(0.0))
 
         def generate(rng, depth=0):
             roll = rng.random()
@@ -1188,11 +1191,16 @@ class CommittedBaselineTests(unittest.TestCase):
 
         test_l1, test_l2 = (lambda: 1), (lambda: 2)
         test_l3, test_l4 = (lambda: 3), (lambda: 3)
+
+        def test_kinds():
+            # Every constant kind a compile makes (3.14 folds the slice), so none reads foreign.
+            value = ("abcd"[1:-1], 1.5, -0.0, 2j, b"x", ..., None, True, 2**70, 3 in {3, 4}, (1, (2.5,)))
+            assert value[0] == "bc"
         """
     )
     # Source body -> its equivalence class: test_a and test_b share text but not a line, so they are
     # two bodies; the two `lambda: 3` share file, line, name and code, so they are one body.
-    ORACLE = (0, 1, 2, 3, 4, 5, 5)
+    ORACLE = (0, 1, 2, 3, 4, 5, 5, 6)
 
     def test_generated_copies_count_exactly_the_distinct_bodies(self) -> None:
         import ast
