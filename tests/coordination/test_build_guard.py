@@ -105,13 +105,19 @@ def _write_argv_echo(tmp_path: Path) -> Path:
     return script
 
 
+# En dash, em dash, horizontal bar: built from code points so this file stays ASCII.
+_PS_UNICODE_DASHES = (chr(0x2013), chr(0x2014), chr(0x2015))
+
+
 def _default_host_procs(*caller_args) -> list:
     # PowerShell parameter names are case-insensitive: a caller's own -hostlogicalprocessors replaces the default and is never doubled
     # (adversary pass 4 A3, which named the case-sensitive check and its sibling helpers).
     # PowerShell also binds any unambiguous prefix of a parameter name, and -Name:value as one token (adversary pass 6 A3): "-ho" is the
     # shortest prefix that only this parameter has (-HeavySlot* share "-he", and nothing else starts with "-ho").
     def _is_host_procs(arg) -> bool:
+        # PowerShell also accepts an en dash, an em dash or a horizontal bar as the parameter's leading dash (adversary c8a3bc0d-A2).
         name = str(arg).lower().split(":", 1)[0]
+        name = "-" + name[1:] if name[:1] in _PS_UNICODE_DASHES else name
         return len(name) >= 3 and "-hostlogicalprocessors".startswith(name)
 
     given = any(_is_host_procs(a) for args in caller_args for a in args)
@@ -684,15 +690,16 @@ def test_a1_the_public_print_jobs_path_cannot_loosen_the_job_count_with_a_probe_
     assert seam.returncode == 0 and seam.stdout.strip() == "-j16", (seam.stdout, seam.stderr)
 
 
-# adversary pass 6 (r3b, sol) on 656d1dde: A2 the timeout and the go/no-go came from one clock read, but the probe started LATER, after
-# time had passed (a slow earlier probe, a stalled host), so a read that still saw 0.6 s left started a probe at 0.7 s. Each probe site now
-# looks at the clock again as the last thing before Get-CimInstance. The clock is injectable (Get-BuildGuardUtcNow), so the pause is exact.
+# adversary pass 6 (r3b, sol) on 656d1dde: A2 a probe must not start after the deadline has passed. adversary pass 8 (r5, sol) on c8a3bc0d: A1
+# a second look that only said go/no-go left the timeout from the EARLIER read (30 s given with 1 s left). Each probe site now reads the
+# clock ONCE, as the last thing before Get-CimInstance, and that one read gives both the timeout and the go/no-go. The clock is injectable
+# (Get-BuildGuardUtcNow), so the pause is exact: the stub clock stands wherever the test puts it when the site reads it.
 _PAUSED_CLOCK = (
     "$t0 = [DateTime]::UtcNow\n"
     "$global:clockReads = 0\n"
-    # The first read is the one that gave the timeout; every later read is 0.7 s on, as if the host had stalled right after it.
-    "function Get-BuildGuardUtcNow { $global:clockReads++; if ($global:clockReads -le 1) { return $t0 }; return $t0.AddMilliseconds(700) }\n"
-    "$o = @{ DeadlineUtc = $t0.AddMilliseconds(600); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+    "$global:now = $t0\n"
+    "function Get-BuildGuardUtcNow { $global:clockReads++; return $global:now }\n"
+    "$o = @{ DeadlineUtc = $t0.AddSeconds(30); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
     "$global:cimSeen = @()\n"
     "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
     "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
@@ -706,26 +713,34 @@ def test_a2_no_cim_probe_starts_after_the_clock_moved_past_the_deadline_between_
     done = _library_driver(
         box,
         _PAUSED_CLOCK
-        + "$global:clockReads = 0; $memory = Get-BuildGuardMemory $o\n"
-        "Write-Output \"memory seen=$($global:cimSeen.Count) mem=$($memory.PhysGB)\"\n"
-        "$global:clockReads = 0; $n = Get-BuildGuardActualProcessors $o\n"
-        "Write-Output \"procs seen=$($global:cimSeen.Count)\"\n"
-        "$global:clockReads = 0; $null = Get-BuildGuardJobs $o $PID\n"
-        "Write-Output \"jobs seen=$($global:cimSeen.Count)\"\n"
-        # A deadline that is still ahead on the second look: the same three calls reach their probe (control, so the stub is not inert).
-        "function Get-BuildGuardUtcNow { return $t0 }\n"
-        "$global:cimSeen = @()\n"
-        "$memory = Get-BuildGuardMemory $o\n"
-        "$n = Get-BuildGuardActualProcessors $o\n"
-        "$null = Get-BuildGuardJobs $o $PID\n"
-        "Write-Output \"control seen=$($global:cimSeen.Count) mem=$($memory.PhysGB)\"\n",
+        + "function Run($what, $block) { $global:clockReads = 0; $global:cimSeen = @(); $global:last = & $block\n"
+        "    Write-Output \"$what seen=$($global:cimSeen -join ',') reads=$($global:clockReads)\" }\n"
+        # The host stood still 29 s before the site read the clock: 1 s is left, so each probe gets 1 s, not the 30 s the deadline allowed at the start.
+        "$global:now = $t0.AddSeconds(29)\n"
+        "Run 'late-memory' { Get-BuildGuardMemory $o }\n"
+        "Run 'late-procs' { Get-BuildGuardActualProcessors $o }\n"
+        "Run 'late-jobs' { Get-BuildGuardJobs $o $PID }\n"
+        # 31 s in: the deadline has passed, no probe starts (a memory probe that did not start fails closed to 0).
+        "$global:now = $t0.AddSeconds(31)\n"
+        "Run 'expired-memory' { Get-BuildGuardMemory $o }\n"
+        "Write-Output \"expired-memory-phys=$($global:last.PhysGB)\"\n"
+        "Run 'expired-procs' { Get-BuildGuardActualProcessors $o }\n"
+        "Run 'expired-jobs' { Get-BuildGuardJobs $o $PID }\n"
+        # At the start the same three calls get the full 30 s (control, so the stub is not inert).
+        "$global:now = $t0\n"
+        "Run 'start-memory' { Get-BuildGuardMemory $o }\n"
+        "Write-Output \"start-memory-phys=$($global:last.PhysGB)\"\n",
         str(box["lock"]),
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "memory seen=0 mem=0\n" in done.stdout, done.stdout + done.stderr
-    assert "procs seen=0\n" in done.stdout, done.stdout + done.stderr
-    assert "jobs seen=0\n" in done.stdout, done.stdout + done.stderr
-    assert "control seen=4 mem=60\n" in done.stdout, done.stdout + done.stderr
+    # One clock read per site, and the timeout is what that read saw left (the jobs census also asks the OS for the processor count: 2 reads).
+    assert "late-memory seen=Win32_OperatingSystem=1 reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "late-procs seen=Win32_ComputerSystem=1 reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "late-jobs seen=Win32_Process=1,Win32_ComputerSystem=1 reads=2\n" in done.stdout, done.stdout + done.stderr
+    assert "expired-memory seen= reads=1\n" in done.stdout and "expired-memory-phys=0\n" in done.stdout, done.stdout + done.stderr
+    assert "expired-procs seen= reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "expired-jobs seen= reads=2\n" in done.stdout, done.stdout + done.stderr
+    assert "start-memory seen=Win32_OperatingSystem=30 reads=1\n" in done.stdout and "start-memory-phys=60\n" in done.stdout, done.stdout + done.stderr
 
 
 def test_a2_the_timeout_and_the_go_decision_come_from_one_clock_read(box) -> None:
@@ -739,37 +754,46 @@ def test_a2_the_timeout_and_the_go_decision_come_from_one_clock_read(box) -> Non
         "Write-Output \"one-read sec=$s reads=$script:reads\"\n"
         "$s = Get-BuildGuardCimTimeoutSec @{ DeadlineUtc = $now.AddMilliseconds(-1) }\n"
         "Write-Output \"expired sec=$s\"\n"
-        "Write-Output \"passed-ahead=$(Test-BuildGuardDeadlinePassed @{ DeadlineUtc = $now.AddMilliseconds(1) })\"\n"
-        "Write-Output \"passed-at=$(Test-BuildGuardDeadlinePassed @{ DeadlineUtc = $now })\"\n"
-        "Write-Output \"passed-none=$(Test-BuildGuardDeadlinePassed @{})\"\n",
+        # There is no second, separate go/no-go look (adversary c8a3bc0d-A1): a look that is not the timeout's own read can disagree with it.
+        "Write-Output \"separate-look=$([bool](Get-Command Test-BuildGuardDeadlinePassed -ErrorAction SilentlyContinue))\"\n"
+        "$s = Get-BuildGuardCimTimeoutSec @{}\n"
+        "Write-Output \"no-deadline sec=$s\"\n",
         str(box["lock"]),
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "one-read sec=1 reads=1\n" in done.stdout, done.stdout + done.stderr
     assert "expired sec=0\n" in done.stdout, done.stdout + done.stderr
-    assert "passed-ahead=False\n" in done.stdout and "passed-at=True\n" in done.stdout and "passed-none=False\n" in done.stdout, done.stdout
+    assert "separate-look=False\n" in done.stdout and "no-deadline sec=30\n" in done.stdout, done.stdout
 
 
-def test_a2_every_cim_probe_site_looks_at_the_clock_again_just_before_the_call() -> None:
-    # Sweep guard: a fourth probe, or one of the three without its second look, would read as the same defect.
+def test_a2_every_cim_probe_site_reads_the_clock_once_just_before_the_call() -> None:
+    # Sweep guard: a fourth probe, or one of the three with a separate look beside its timeout read, would read as the same defect.
     text = GUARD.read_text(encoding="ascii")
     assert text.count("Get-CimInstance Win32_") == 3
-    assert text.count("(Test-BuildGuardDeadlinePassed $Options)") == 3
-    # The three calls are guarded by the same pair of checks, in this order: timeout read first, then the fresh look.
-    assert len(re.findall(r"\$cimSec = Get-BuildGuardCimTimeoutSec \$Options\s*\n\s*(?:if \(\$cimSec -lt 1 -or|\$table = |if \(\$cimSec -ge 1 -and -not)", text)) >= 2
+    assert text.count("Test-BuildGuardDeadlinePassed") == 0
+    # The three calls are each guarded by the timeout read and nothing else: the one read gives the timeout and the go/no-go.
+    assert len(re.findall(r"\$cimSec = Get-BuildGuardCimTimeoutSec \$Options\n\s*if \(\$cimSec -(?:lt|ge) 1\) \{", text)) == 3
     assert "[DateTime]::UtcNow" not in text.split("function Get-BuildGuardUtcNow", 1)[1].split("function Get-BuildGuardCimDeadline", 1)[0].replace("return [DateTime]::UtcNow", "")
 
 
-def test_a2_each_cim_probe_is_preceded_by_the_fresh_look_and_takes_the_single_read_timeout() -> None:
-    # Sweep guard, a second angle on the same defect class: every probe line is bounded by the timeout from the ONE clock read, and the
-    # fresh look sits within the few lines before it (so a later edit cannot move a probe out from under its check).
+def test_a2_the_default_processor_helper_sees_a_caller_parameter_with_any_leading_dash() -> None:
+    # adversary c8a3bc0d-A2: PowerShell binds -HostLogicalProcessors with an en dash, an em dash or a horizontal bar as well as "-".
+    for dash in ("-",) + _PS_UNICODE_DASHES:
+        assert _default_host_procs([dash + "HostLogicalProcessors", "4"], []) == [], dash
+        assert _default_host_procs([dash + "ho:4"], []) == [], dash
+    assert _default_host_procs(["-PerJobPeakGB", "3"], []) == ["-HostLogicalProcessors", "32"]
+
+
+def test_a2_each_cim_probe_is_preceded_by_its_timeout_read_and_takes_that_timeout() -> None:
+    # Sweep guard, a second angle on the same defect class: every probe line is bounded by the timeout from the ONE clock read, and that
+    # read sits within the few lines before it (so a later edit cannot move a probe away from the read that gave its timeout).
     lines = GUARD.read_text(encoding="ascii").splitlines()
     probes = [i for i, line in enumerate(lines) if "Get-CimInstance Win32_" in line and not line.lstrip().startswith("#")]
     assert len(probes) == 3, probes
     assert all("-OperationTimeoutSec $cimSec" in lines[i] for i in probes)
-    assert all(any("Test-BuildGuardDeadlinePassed $Options" in lines[j] for j in range(max(0, i - 4), i)) for i in probes)
-    # The probe gate reads the clock through the one injectable function, and only its two helpers (timeout, fresh look) call it.
-    assert sum(1 for line in lines if "(Get-BuildGuardUtcNow)" in line and not line.lstrip().startswith("#")) == 2
+    assert all(any("$cimSec = Get-BuildGuardCimTimeoutSec $Options" in lines[j] for j in range(max(0, i - 7), i)) for i in probes)
+    # The probe gate reads the clock through the one injectable function, and only the timeout helper calls it.
+    assert sum(1 for line in lines if "(Get-BuildGuardUtcNow)" in line and not line.lstrip().startswith("#")) == 1
 
 
 def test_a1_the_job_ceiling_and_real_host_bound_hold_on_the_public_path(box) -> None:
