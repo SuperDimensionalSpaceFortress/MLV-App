@@ -2437,28 +2437,8 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return llrawproc_gpu_export_backend_available_named(prefer_playback_dll, NULL);
 }
 
-/* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
- * of this one body, not a second unlocking body, so the backend unlock stays in the body the device-loss guard lists
- * (GpuDeviceLossBreaker.EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing). */
-static void llrawproc_gpu_suppress_on_released_device_loss_locked(void);
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
-{
-    int available = 0;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
-    llrawproc_gpu_recon_drain_deferred_releases_locked();
-    /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
-     * call), so a suppressed session reads it as unavailable, under the lock. */
-    if(!llrpGpuCudaSuppressed())
-    {
-        available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
-        /* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1): a create that failed on a device loss left its codes in the
-         * released notes; scan them before the unlock, so no queued caller makes a CUDA call after the loss. */
-        llrawproc_gpu_suppress_on_released_device_loss_locked();
-        if(llrpGpuCudaSuppressed()) available = 0;
-    }
-    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
-    return available;
-}
+/* Defined after the stage-telemetry leftovers helpers (PLAYBACK-BACKEND-SETTING-UI-1 r3): it captures, scans and emits. */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name);
 
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row B: the playback runs pass prefer_playback_dll=1, so this loads
  * the same DLL/backend name and the first run's llrawproc_gpu_export_backend_available(1) is a hit. */
@@ -2662,19 +2642,6 @@ static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBacken
     }
 }
 
-/* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1): a refused availability check (create failed, or the DLL lacks a
- * symbol) has released the backend, so the codes its create noted (create:device_count, ...) sit in the released notes
- * until the next terminal drain emits them. Scan them in place for a device loss and set the flag now. A read-only view:
- * the notes stay where they are and are still emitted, once, by that drain. Caller holds the backend mutex. */
-static void llrawproc_gpu_suppress_on_released_device_loss_locked(void)
-{
-    llrawprocGpuStageTelemetryEvent_t view[2];
-    memset(view, 0, sizeof(view));
-    view[0].orphans = g_llrawproc_gpu_released_notes[0];
-    view[1].orphans = g_llrawproc_gpu_released_notes[1];
-    llrawproc_gpu_suppress_on_device_loss_locked(view, 2);
-}
-
 /* PLAYBACK-BACKEND-SETTING-UI-1 r3 test-only: notes `code` on a released-notes channel, as a create that failed on a
  * device would leave it. Called from a create-for-testing callback, which runs under the backend mutex. channel -1
  * frees and empties both channels. */
@@ -2818,6 +2785,60 @@ static int llrawproc_gpu_stage_telemetry_emit_leftovers(llrpGpuStageTelemetrySin
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[0], 0);
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[1], 0);
     return emitted;
+}
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1, both passes): a refused availability check (create failed, or the DLL
+ * lacks a symbol) has released the backend, so the codes its create noted (create:device_count, ...) sit in the released
+ * notes. Take them under the backend mutex; the caller scans them for a device loss as its last statement before the
+ * unlock, and hands them to the sink after it, so the breaker hears of the loss now, not at the next terminal drain. */
+static void llrawproc_gpu_stage_telemetry_take_refused(llrawprocGpuStageTelemetryEvent_t ev[2])
+{
+    int channel;
+    memset(ev, 0, 2 * sizeof(*ev));
+    for(channel = 0; channel < 2; ++channel)
+    {
+        if(g_llrawproc_gpu_released_notes[channel].count != 0
+         || g_llrawproc_gpu_released_notes[channel].dropped != 0)
+            llrawproc_gpu_stage_telemetry_take_released(channel, &ev[channel].orphans);
+    }
+}
+
+/* After the unlock: emitted as orphans, or freed when no sink is installed. */
+static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink_t sink,
+                                                       llrawprocGpuStageTelemetryEvent_t ev[2])
+{
+    if(sink)
+    {
+        llrawproc_gpu_stage_telemetry_emit_leftovers(sink, ev);
+        return;
+    }
+    free(ev[0].orphans.notes);
+    free(ev[1].orphans.notes);
+}
+
+/* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
+ * of this one body, not a second unlocking body. It captures (a refused check's released notes), scans them just before
+ * the unlock and emits after it, so the device-loss guard discovers it as a capturing section
+ * (GpuDeviceLossBreaker.EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing). */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
+{
+    int available = 0;
+    const llrpGpuStageTelemetrySink_t sink = g_llrawproc_gpu_stage_telemetry_sink;
+    llrawprocGpuStageTelemetryEvent_t refused[2];
+    memset(refused, 0, sizeof(refused));
+    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
+     * call), so a suppressed session reads it as unavailable, under the lock. */
+    if(!llrpGpuCudaSuppressed())
+    {
+        available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
+        if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused);
+    }
+    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
+    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_stage_telemetry_emit_refused(sink, refused);
+    return available;
 }
 
 int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms);
@@ -3134,10 +3155,15 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrawproc_gpu_export_backend_available(prefer_playback_dll))
     {
+        /* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1 sibling): the failed create's codes, taken, scanned just before
+         * the unlock and emitted after it (llrawproc_gpu_stage_telemetry_take_refused). */
+        const llrpGpuStageTelemetrySink_t refused_sink = g_llrawproc_gpu_stage_telemetry_sink;
+        llrawprocGpuStageTelemetryEvent_t refused[2];
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
-        /* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1 sibling): the failed create's codes, scanned before the unlock. */
-        llrawproc_gpu_suppress_on_released_device_loss_locked();
+        llrawproc_gpu_stage_telemetry_take_refused(refused);
+        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_stage_telemetry_emit_refused(refused_sink, refused);
         return 0;
     }
     if(out_kind == IGPU_OUT_DEVICE_BAYER16 && !g->last_device_output)

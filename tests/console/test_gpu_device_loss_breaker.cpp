@@ -446,7 +446,8 @@ const QStringList & nonEmittingUnlockBodies()
         QStringLiteral("llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting"),
         // DUALISO-CONFIGURE-CACHE-1: same shape as the notch-symbol body above: swaps one fake-backend function pointer under the lock, runs no backend call, captures no device loss, emits nothing.
         QStringLiteral("llrpSetFakeGpuBackendIsoPatternSymbolForTesting"),
-        QStringLiteral("llrawproc_gpu_recon_backend_available_guarded"),
+        // PLAYBACK-BACKEND-SETTING-UI-1 r3: llrawproc_gpu_recon_backend_available_guarded left this list. It now captures a
+        // refused check's released notes and emits them after the unlock, so the census below discovers it (scan first).
         QStringLiteral("llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture"),
         QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16"),
         QStringLiteral("llrpGpuPlaybackReconRetainedOutstandingCount"),
@@ -589,9 +590,11 @@ bool r4SlotPinHolds(const QString & source, const QString & name)
 TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing)
 {
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    // Discovered, not listed (CoS I2). Exactly these four sections capture under the backend mutex and emit after
+    // Discovered, not listed (CoS I2). Exactly these five sections capture under the backend mutex and emit after
     // it: a new one that scans first is added to this line on purpose; one that does not also fails the next line.
-    ASSERT_EQ(std::string("llrpGpuPlaybackReconDrainCudaErrorsAtTeardown, llrpGpuPlaybackReconPreuploadFrame, "
+    // (PLAYBACK-BACKEND-SETTING-UI-1 r3 added the guarded availability check: a failed create's device loss.)
+    ASSERT_EQ(std::string("llrawproc_gpu_recon_backend_available_guarded, "
+                          "llrpGpuPlaybackReconDrainCudaErrorsAtTeardown, llrpGpuPlaybackReconPreuploadFrame, "
                           "llrawproc_gpu_recon_run_backend, llrpGpuPlaybackReconResetGlTextureResources"),
               capturingUnlockCensus(llrawproc).sites.join(QStringLiteral(", ")).toStdString());
     ASSERT_EQ(std::string(), capturingUnlocksWithoutSuppression(llrawproc).join(QStringLiteral(", ")).toStdString());
@@ -610,11 +613,11 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     {
         const QString withFifth = llrawproc + QStringLiteral("\n") + replacedOnce(fifthSite, scanThenUnlock, fifthShape);
         const CapturingUnlockCensus census = capturingUnlockCensus(withFifth);
-        ASSERT_EQ(5, (int)census.sites.size());
+        ASSERT_EQ(6, (int)census.sites.size());   // (r3 of PLAYBACK-BACKEND-SETTING-UI-1: five real sections + the copy)
         ASSERT_EQ(std::string("llrpFifthCapturingSiteMutant"), census.missing.join(QStringLiteral(", ")).toStdString());
     }
     // ...and the same copy left in its scanning shape is discovered and passes.
-    ASSERT_EQ(5, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());
+    ASSERT_EQ(6, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(llrawproc + QStringLiteral("\n") + fifthSite).size());
     // r3 (CoS I3): the two guards hold on this tree, and every listed non-emitting body still holds an unlock.
     ASSERT_EQ(std::string(), columnZeroOneLineDefinitions(llrawproc).join(QStringLiteral(", ")).toStdString());
@@ -628,7 +631,7 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
         replacedOnce(fifthSite, scanThenUnlock, QStringLiteral("    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n")),
         QStringLiteral("int llrpFifthCapturingSiteMutant(int wait_ms)\n{"), QStringLiteral("int llrpFifthKR(int wait_ms) {"));
     const QString withOneLineFifth = llrawproc + QStringLiteral("\n") + oneLineFifth;
-    ASSERT_EQ(4, (int)capturingUnlockCensus(withOneLineFifth).sites.size());
+    ASSERT_EQ(5, (int)capturingUnlockCensus(withOneLineFifth).sites.size());   // the five real sections only
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(withOneLineFifth).size());
     ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.count(QLatin1Char('\n')) + 2).toStdString(),
               columnZeroOneLineDefinitions(withOneLineFifth).join(QStringLiteral(", ")).toStdString());
@@ -651,7 +654,9 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     for (const char * call : {"    llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
-                              "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n"})
+                              "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan (its first occurrence)
+                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n"})
     {
         const QString mutant = replacedOnce(llrawproc, QString::fromLatin1(call), QString());
         ASSERT_EQ(1, (int)capturingUnlocksWithoutSuppression(mutant).size());

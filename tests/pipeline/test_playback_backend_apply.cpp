@@ -444,13 +444,25 @@ void *createThatNotesACodeAndFails(const char *backendName)
     return nullptr;
 }
 
+// (adversary pass 2 on 037b5cba: the note must also reach the stage-telemetry sink before the probe returns, so the breaker
+// records a loss in this session; a scan alone left it for the next terminal drain and the label read "GPU safe start".)
+std::vector<int> g_sinkCodes;
+
+void recordingSink(const char *, int, double, int cudaCode, const char *, const char *, const char *, unsigned long long, double)
+{
+    g_sinkCodes.push_back(cudaCode);
+}
+
 TEST(PlaybackBackendApply, ADeviceLossInTheStartupProbesCreateSuppressesBeforeTheUnlock)
 {
     for (const int code : {702, 2})
     {
         Scope scope;
+        const llrpGpuStageTelemetrySink_t previousSink = llrpGetGpuStageTelemetrySinkForTesting();
         llrpNoteReleasedCudaErrorForTesting(-1, 0);
         llrpSetGpuDeviceLossClassifier(&GpuDeviceLossBreaker::classifyDeviceLossCodeForBackend);
+        g_sinkCodes.clear();
+        llrpSetGpuStageTelemetrySink(&recordingSink);
         g_createdNames.clear();
         g_createNotesCode = code;
         llrpSetGpuReconCreateForTesting(createThatNotesACodeAndFails);
@@ -458,13 +470,18 @@ TEST(PlaybackBackendApply, ADeviceLossInTheStartupProbesCreateSuppressesBeforeTh
         playback_backend::applyAtStartup(false, false);
         const std::string created = createdNames();
         const int suppressed = llrpGpuCudaSuppressed();
+        const std::vector<int> delivered = g_sinkCodes;
         llrpResetGpuExportBackendForTesting();
         llrpSetGpuReconCreateForTesting(nullptr);
+        llrpSetGpuStageTelemetrySink(previousSink);
         llrpSetGpuDeviceLossClassifier(nullptr);
         llrpNoteReleasedCudaErrorForTesting(-1, 0);
         g_createdNames.clear();
+        g_sinkCodes.clear();
         ASSERT_EQ(std::string("[cuda]"), created);
         ASSERT_EQ(code == 702 ? 1 : 0, suppressed);
+        ASSERT_EQ(1, (int)delivered.size());   // delivered once, before the probe returned
+        ASSERT_EQ(code, delivered.at(0));
     }
 }
 
