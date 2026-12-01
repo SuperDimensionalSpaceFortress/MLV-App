@@ -2,8 +2,9 @@
 
 Each required pytest step of .github/workflows/tests.yml loads it through its own env
 (``PYTEST_ADDOPTS: -p tools.repo_hygiene.ci_pytest_floor_plugin --junitxml=<report>.xml``) and it
-writes ``<report>.floor.json`` beside the junit report: one row per collected test, read from
-pytest's own item objects rather than from junit attributes (a conftest can rewrite a junit
+writes ``<report>.floor.json`` beside the junit report: one row per collected test ITEM (the item
+object itself, never its node id, which a conftest can set to one value for every item; r8 B2), read
+from pytest's own item objects rather than from junit attributes (a conftest can rewrite a junit
 ``name`` / ``classname`` or add a junit property through ``record_xml_attribute`` /
 ``record_property``; adversary r2 pass 5 A1-A3):
 
@@ -12,14 +13,15 @@ pytest's own item objects rather than from junit attributes (a conftest can rewr
   collecting ``pytest.Module`` node and the imported module's ``__file__``, and a ``!`` marker no
   step owns when they disagree (pass 6 A1: a conftest rewrote ``item.path``);
 - ``code``: the dotted module of the file the test's own code object was compiled from
-  (``co_filename`` of the collected function, through its decorators' ``__wrapped__``), so another
+  (``co_filename`` of the collected callable's real function, through a ``functools.partial`` /
+  ``partialmethod``, a bound method and its decorators' ``__wrapped__``; r8 B1), so another
   file's functions re-parented under this step's module (``Function.from_parent(callobj=...)``) or
   exported through its globals (``runpy.run_path`` + ``globals().update``) name the file they came
   from, which the floor binds to the step's modules too (r4: adversary pass 8 A3, pass 9 A2);
 - ``key``: the test's identity (file, class, test BODY, parametrize id), never an object identity:
   the body is the function of the file's own text that the collected code matches (its dotted
-  module, qualified name, first line, ordinal at that line and plain-compile digest, read by
-  ``_Bodies``), so one test body collected many times, under its own name or another, through a
+  module, qualified name, first line and the digest of its plain compile, read by ``_Bodies``; no
+  ordinal), so one test body collected many times, under its own name or another, through a
   wrapper, as an equivalent ``code.replace()`` / marshal copy, or as the plain rather than the
   assert-rewritten compile, is one test (pass 4 A2, pass 5 A2, pass 11 A2; r5: sol r4 A1). Tests a
   conftest ADDS as new classes or parametrize ids are new keys (pytest's own test identity);
@@ -42,7 +44,7 @@ forges the outcome. Attesting the run from outside the pytest process is a separ
 
 from __future__ import annotations
 
-import inspect
+import functools
 import json
 import os
 import struct
@@ -106,15 +108,31 @@ def _module(item, base: Path, root: Path) -> str:  # noqa: ANN001 (pytest.Item)
 
 
 def _code(item):  # noqa: ANN001, ANN202 (pytest.Item -> CodeType | None)
-    """The code object the test's body runs: the collected function (a bound method's function),
-    through every ``__wrapped__`` its decorators left (``mock.patch``, ``functools.wraps``), or None
-    when the item has no Python function (a doctest, a custom item)."""
+    """The code object the test's body runs: the collected callable followed to its real function
+    through every layer pytest and unittest call through -- a ``functools.partial``'s ``func`` (pytest's
+    ``get_real_func`` unwraps it and runs the test; r8 B1: adversary r7 pass 21 A2), a
+    ``functools.partialmethod`` (the descriptor itself, or the method it makes, which names it in
+    ``__partialmethod__``), a bound method's ``__func__``, and every ``__wrapped__`` a decorator left
+    (``mock.patch``, ``functools.wraps``) -- or None when the item has no Python function (a doctest,
+    a custom item) or the layers loop. The code names the file its function was compiled from, so a
+    partial over another file's function is still that file's (foreign) body."""
     func = getattr(item, "obj", None)
-    func = getattr(func, "__func__", func)
-    try:
-        func = inspect.unwrap(func) if func is not None else None
-    except ValueError:  # a __wrapped__ cycle
-        return None
+    seen: list[object] = []  # every layer visited, held so an identity check is never against a freed id
+    while func is not None:
+        if any(func is layer for layer in seen) or len(seen) > sys.getrecursionlimit():
+            return None  # a cycle (``__wrapped__`` pointing back), as inspect.unwrap refuses
+        seen.append(func)
+        partialmethod = getattr(func, "__partialmethod__", None)
+        if isinstance(func, (functools.partial, functools.partialmethod)):
+            func = func.func
+        elif isinstance(partialmethod, functools.partialmethod):
+            func = partialmethod.func
+        elif getattr(func, "__func__", None) is not None:
+            func = func.__func__
+        elif getattr(func, "__wrapped__", None) is not None:
+            func = func.__wrapped__
+        else:
+            break
     code = getattr(func, "__code__", None)
     return code if type(code) is types.CodeType else None
 
@@ -322,10 +340,11 @@ class _Bodies:
     adversary r4b A1: keyed by ``id(code)``, 43 equivalent ``code.replace()`` copies of one test were
     43 tests). A body is a function of the file's text, so its identity is read from the source code
     object it matches, never from the object itself: the file's dotted module (resolved against the
-    invocation directory), the matched function's qualified name and first line, the source span of
-    the node that defines it (``_spans``) and its ordinal among the file's functions of that name,
-    line and span, and the digest of its plain compile (of its own compile when the plain compile has
-    no function from that node, as for a lambda inside ``assert True or ...``). The plain
+    invocation directory), and the qualified name, first line and ``_walk`` digest of the function
+    that names the body (``_plain_body``: its plain compile, paired with a rewritten def by the
+    source span of the node that defines it, ``_spans``; its own compile when the plain compile has
+    no function from that node, as for a lambda inside ``assert True or ...``). There is no ordinal:
+    two functions are one body exactly when they walk the same. The plain
     compile and pytest's assert-rewritten compile of one function are one body, and so is every
     equivalent copy of either."""
 
@@ -437,9 +456,15 @@ def _key(item, module: str, body: str) -> str:  # noqa: ANN001
 class _Recorder:
     def __init__(self, config) -> None:  # noqa: ANN001
         self.config = config
-        self.rows: dict[str, dict] = {}
-        self.items: dict[str, object] = {}  # node id -> the very item object the row was read from
-        self.codes: dict[str, object] = {}  # node id -> the code object its body runs (watched, not keyed)
+        # A row is the collected ITEM, never its node id: a node id is a mutable label a conftest can
+        # set to one value for every item (r8 B2: adversary r7 pass 21 A1, 43 passing tests read as
+        # (1, 1)). Every map is keyed by id(item), and ``items`` holds each item for the session, so
+        # its id is never reused by another object while it is a key here.
+        self.rows: dict[int, dict] = {}
+        self.items: dict[int, object] = {}  # id(item) -> the very item object the row was read from
+        self.codes: dict[int, object] = {}  # id(item) -> the code object its body runs (watched, not keyed)
+        self.by_nodeid: dict[str, list[int]] = {}  # node id at collection -> id(item) of each item bearing it
+        self._current: object = None  # the item whose runtest protocol is running
         self.base = Path(str(config.invocation_params.dir)).resolve()
         self.root = Path(str(config.rootpath)).resolve()
         self.bodies = _Bodies(self.base, config)
@@ -465,6 +490,8 @@ class _Recorder:
 
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
         for item in session.items:
+            if id(item) in self.rows:  # the same item object listed twice is one row
+                continue
             module = _module(item, self.base, self.root)
             code = _code(item)
             try:
@@ -472,34 +499,41 @@ class _Recorder:
             except Exception as exc:  # noqa: BLE001 (r6 B2 class: a typed row naming the test, never INTERNALERROR)
                 # The checker turns this marker into a floor problem that names the test; no step owns it.
                 code_module = f"{UNREADABLE_BODY}{type(exc).__name__}@{item.nodeid}"
-                body = f"unreadable:{item.nodeid}"
-            self.items[item.nodeid] = item
-            self.codes[item.nodeid] = code
-            self.rows[item.nodeid] = {"module": module,
-                                      "code": code_module,
-                                      "key": _key(item, module, body),
-                                      "reached": False, "called": False, "skipped": False, "failed": False}
+                # The node id names the test in the message only; the row is the item (r8 B2 class).
+                body = f"unreadable:{len(self.rows)}:{item.nodeid}"
+            self.items[id(item)] = item
+            self.codes[id(item)] = code
+            self.by_nodeid.setdefault(item.nodeid, []).append(id(item))
+            self.rows[id(item)] = {"module": module,
+                                   "code": code_module,
+                                   "key": _key(item, module, body),
+                                   "reached": False, "called": False, "skipped": False, "failed": False}
 
     def _row(self, item):  # noqa: ANN001, ANN202
-        """The row of this very item object, or None: an item swapped in after the record keeps its
-        node id but is another object (adversary r3 pass 7 A1)."""
-        return self.rows.get(item.nodeid) if self.items.get(item.nodeid) is item else None
+        """The row of this very item object, or None: an item swapped in after the record is another
+        object, whatever node id it bears (adversary r3 pass 7 A1)."""
+        return self.rows.get(id(item)) if self.items.get(id(item)) is item else None
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item, nextitem):  # noqa: ANN001, ANN201
         # Only an item that reaches the run loop is reported: one deselected after the record was
-        # read never gets here (r4: adversary pass 8 A2, sol r3 A2, opus key3 r3 blocker 1).
+        # read never gets here (r4: adversary pass 8 A2, sol r3 A2, opus key3 r3 blocker 1). The
+        # reports logged inside this protocol are this item's (``pytest_runtest_logreport``).
         row = self._row(item)
         if row is not None:
             row["reached"] = True
-        yield
+        previous, self._current = self._current, item
+        try:
+            yield
+        finally:
+            self._current = previous
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_call(self, item):  # noqa: ANN001, ANN201
         # The outermost wrapper of the call phase: the row is called only when the test's own
         # collected code object starts executing between here and the end of the phase, whatever the
         # hooks inside do (r4: a swapped item.obj, a pytest_pyfunc_call that returns True).
-        row, code = self._row(item), self.codes.get(item.nodeid)
+        row, code = self._row(item), self.codes.get(id(item))
         watch = row is not None and code is not None and self.tool is not None
         if watch:
             monitoring = sys.monitoring
@@ -522,13 +556,18 @@ class _Recorder:
             self.tool = None
 
     def pytest_runtest_logreport(self, report) -> None:  # noqa: ANN001
-        row = self.rows.get(report.nodeid)
-        if row is None:
-            return
-        if report.failed:
-            row["failed"] = True
-        elif report.skipped and not hasattr(report, "context"):  # a subtest report carries `context`
-            row["skipped"] = True
+        # A report logged inside a recorded item's own protocol, under that item's node id, is that
+        # item's (its setup, call, teardown and subtest reports). Any other report is matched by the
+        # node id the items bore at collection and marks EVERY row bearing it (fail closed: a failure
+        # or skip that cannot be told apart is never dropped).
+        current = self._current
+        row = self._row(current) if current is not None and report.nodeid == current.nodeid else None
+        rows = [row] if row is not None else [self.rows[key] for key in self.by_nodeid.get(report.nodeid, ())]
+        for row in rows:
+            if report.failed:
+                row["failed"] = True
+            elif report.skipped and not hasattr(report, "context"):  # a subtest report carries `context`
+                row["skipped"] = True
 
     def pytest_sessionfinish(self, session) -> None:  # noqa: ANN001
         xml = getattr(self.config.option, "xmlpath", None)
