@@ -14151,6 +14151,35 @@ void MainWindow::initGui( void )
             ui->menuPlayback->insertMenu( playbackActions.at( lookAt + 1 ), infoMenu );
         else
             ui->menuPlayback->addMenu( infoMenu );
+
+        // LOOK-LABEL-FONT-SETTINGS-1: the fullscreen label's size preset, right after Fullscreen Info. Its actions
+        // are connected via triggered, so the settings read's setChecked never writes the setting back.
+        QMenu *sizeMenu = new QMenu( tr( "Fullscreen Label Size" ), ui->menuPlayback );
+        sizeMenu->setObjectName( QStringLiteral( "menuFullscreenLabelSize" ) );
+        QActionGroup *sizeGroup = new QActionGroup( sizeMenu );
+        sizeGroup->setExclusive( true );
+        struct SizeItem { const char *text; const char *objectName; look_label::SizePreset preset; };
+        const SizeItem sizeItems[] = {
+            { QT_TR_NOOP( "Small" ), "actionLookLabelSizeSmall", look_label::SizePreset::Small },
+            { QT_TR_NOOP( "Medium" ), "actionLookLabelSizeMedium", look_label::SizePreset::Medium },
+            { QT_TR_NOOP( "Large" ), "actionLookLabelSizeLarge", look_label::SizePreset::Large },
+        };
+        for( const SizeItem &item : sizeItems )
+        {
+            QAction *action = sizeMenu->addAction( tr( item.text ) );
+            action->setObjectName( QLatin1String( item.objectName ) );
+            action->setCheckable( true );
+            action->setChecked( item.preset == look_label::activeSizePreset() );
+            sizeGroup->addAction( action );
+            const look_label::SizePreset preset = item.preset;
+            connect( action, &QAction::triggered, this, [this, preset]() { setLookLabelSizePreset( preset ); } );
+        }
+        const QList<QAction *> afterInfo = ui->menuPlayback->actions();
+        const int infoAt = afterInfo.indexOf( infoMenu->menuAction() );
+        if( infoAt >= 0 && infoAt + 1 < afterInfo.size() )
+            ui->menuPlayback->insertMenu( afterInfo.at( infoAt + 1 ), sizeMenu );
+        else
+            ui->menuPlayback->addMenu( sizeMenu );
     }
     connect( ui->actionDropFrameMode,
              &QAction::toggled,
@@ -24900,6 +24929,14 @@ void MainWindow::initPlaybackQualityFromSettings( void )
         const QList<QAction *> infoActions = infoMenu->actions();
         for( int i = 0; i < infoActions.size() && i < 6; ++i ) infoActions.at( i )->setChecked( states[i] );
     }
+    // LOOK-LABEL-FONT-SETTINGS-1: the Fullscreen Label Size preset (its menu is built in the constructor: Small, Medium, Large).
+    look_label::setActiveSizePreset( look_label::labelSizeFromSettings() );
+    if( QMenu *sizeMenu = ui->menuPlayback->findChild<QMenu *>( QStringLiteral( "menuFullscreenLabelSize" ) ) )
+    {
+        const QList<QAction *> sizeActions = sizeMenu->actions();
+        const int index = static_cast<int>( look_label::activeSizePreset() );
+        if( index >= 0 && index < sizeActions.size() ) sizeActions.at( index )->setChecked( true );
+    }
     //PLAYER-DOUBLECLICK-FULLSCREEN-1: "Double-Click Viewer Toggles Fullscreen" (on by default)
     m_doubleClickViewerFullscreen = set.value( viewer_dblclick::kSettingsKey(), viewer_dblclick::kSettingsDefault() ).toBool();
     if ( ui->actionDoubleClickViewerFullscreen )
@@ -26108,6 +26145,18 @@ void MainWindow::on_actionShowLookLabelInFullscreen_triggered()
     m_lookLabelShowInFullscreen = ui->actionShowLookLabelInFullscreen->isChecked();
     look_label::showInFullscreenWriteToSettings( m_lookLabelShowInFullscreen );
     updateLookLabel();
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1: "Fullscreen Label Size" (Small / Medium / Large). Applies at once and persists. Both surfaces
+// key their cached label image on the font size, so one repaint re-rasterises it; nothing here runs per frame.
+void MainWindow::setLookLabelSizePreset( look_label::SizePreset preset )
+{
+    look_label::setActiveSizePreset( preset );
+    look_label::labelSizeWriteToSettings( preset );
+    ui->graphicsView->viewport()->update();
+    GpuDisplayWindow::requestLookLabelRepaintIfActive();
+    logInteractionEvent( QStringLiteral( "look_label.size" ),
+                         QStringLiteral( "preset=%1" ).arg( QLatin1String( look_label::sizePresetToken( preset ) ) ) );
 }
 
 //PLAYER-DOUBLECLICK-FULLSCREEN-1: "Double-Click Viewer Toggles Fullscreen". Applies at once and persists.

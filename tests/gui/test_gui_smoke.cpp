@@ -8,6 +8,7 @@
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../platform/qt/Histogram.h"
 #include "../../platform/qt/LookLabelOverlay.h"
+#include "../../platform/qt/LookLabelPolicy.h"
 #include "../../platform/qt/MainWindowGpuPreviewPolicy.h"
 #include "../../platform/qt/PlaybackScopesDuringPlayback.h"
 #include "../../platform/qt/PlayerShortcutBinding.h"
@@ -760,6 +761,8 @@ private slots:
     void scopesLabelDispatchesRawVectorScopeExactly();
     void lookLabelOverlaySingleLineIsUnchanged();
     void lookLabelOverlayGrowsWithLineCount();
+    void lookLabelFontIsSegoeDemiBoldOnWindows();
+    void lookLabelOverlayLargeIsTaller();
     void glWindowViewerInput_picksMapToSceneAndRespectArming();
     void glWindowViewerInput_contextMenuOnPlatformTriggerOnly();
     void glWindowViewerInput_dragAndDropReachTheHooks();
@@ -836,15 +839,39 @@ void GuiSmokeTest::lookLabelOverlayGrowsWithLineCount()
     const QImage three = renderLookLabelOverlayImage(
         QStringLiteral( "Look: Cinematic\nGPU display GPU Tex NR\n24.0/24 fps DF on 1920x1080" ), px );
     QVERIFY( !one.isNull() && !two.isNull() && !three.isNull() );
-    QFont font( QStringLiteral( "Segoe UI" ) );
-    font.setPixelSize( px );
-    font.setWeight( QFont::DemiBold );
+    const QFont font = lookLabelFont( px );
     const int step = QFontMetrics( font ).lineSpacing();
     QCOMPARE( two.height(), one.height() + step );
     QCOMPARE( three.height(), one.height() + 2 * step );
     // Width is the widest line's.
     QVERIFY( three.width() >= two.width() );
     QVERIFY( two.width() >= one.width() );
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1: Segoe UI DemiBold on Windows (the pixels lookLabelOverlaySingleLineIsUnchanged pins); the
+// system UI font elsewhere, still DemiBold at the asked pixel size.
+void GuiSmokeTest::lookLabelFontIsSegoeDemiBoldOnWindows()
+{
+    const QFont font = lookLabelFont( 20 );
+#ifdef Q_OS_WIN
+    QCOMPARE( font.family(), QStringLiteral( "Segoe UI" ) );
+#endif
+    QCOMPARE( font.weight(), QFont::DemiBold );
+    QCOMPARE( font.pixelSize(), 20 );
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1: on a 1080-line surface the Large preset's label is taller than Medium's, which is taller than Small's.
+void GuiSmokeTest::lookLabelOverlayLargeIsTaller()
+{
+    const QString text = QStringLiteral( "Look: Cinematic" );
+    const QImage smallImage = renderLookLabelOverlayImage( text, look_label::fontPixels( 1080, look_label::SizePreset::Small ) );
+    const QImage mediumImage = renderLookLabelOverlayImage( text, look_label::fontPixels( 1080, look_label::SizePreset::Medium ) );
+    const QImage largeImage = renderLookLabelOverlayImage( text, look_label::fontPixels( 1080, look_label::SizePreset::Large ) );
+    QVERIFY( !smallImage.isNull() && !mediumImage.isNull() && !largeImage.isNull() );
+    QVERIFY2( largeImage.height() > mediumImage.height(),
+              qPrintable( QStringLiteral( "large %1 medium %2" ).arg( largeImage.height() ).arg( mediumImage.height() ) ) );
+    QVERIFY2( mediumImage.height() > smallImage.height(),
+              qPrintable( QStringLiteral( "medium %1 small %2" ).arg( mediumImage.height() ).arg( smallImage.height() ) ) );
 }
 
 void GuiSmokeTest::checkedStateUpdatesPalette()
