@@ -329,9 +329,14 @@ static bool startByGrammar( QJsonObject *o, const QString &rest )
     static const QRegularExpression rendered( QStringLiteral("^input=(.*) output=(.*) (export-format=\\S+ rendered-codec=\\S+ "
         "rendered-container=\\S+) ffmpeg=(.*)$"), dot );
     static const QRegularExpression middle( QStringLiteral(" export-format=\\S+ rendered-codec=\\S+ rendered-container=\\S+ ffmpeg=") );
-    QRegularExpressionMatch m = cdng.match( rest );
-    const bool isCdng = m.hasMatch();
-    if( !isCdng ) m = rendered.match( rest );
+    /* r5 (adversary r5 004aec25 A1): the CDNG record's fixed fields, which a path (the rendered record's ffmpeg path
+     * last of all) can hold too */
+    static const QRegularExpression cdngFields( QStringLiteral(" skip-errors=\\S+ resume=\\S+ max-frames=\\S+ cdng-codec=\\S+ "
+        "export-format=\\S+ rendered-codec=\\S+ rendered-container=\\S+") );
+    const QRegularExpressionMatch cdngMatch = cdng.match( rest );
+    const QRegularExpressionMatch renderedMatch = rendered.match( rest );
+    const bool isCdng = cdngMatch.hasMatch();
+    const QRegularExpressionMatch m = isCdng ? cdngMatch : renderedMatch;
     if( !m.hasMatch() ) return false;
     o->insert( QStringLiteral("input"), m.captured( 1 ) );
     o->insert( QStringLiteral("output"), m.captured( 2 ) );
@@ -341,7 +346,12 @@ static bool startByGrammar( QJsonObject *o, const QString &rest )
     const QString outputKey = QStringLiteral(" output=");
     int middles = 0;
     for( QRegularExpressionMatchIterator it = middle.globalMatch( rest ); it.hasNext(); it.next() ) ++middles;
-    if( paths.indexOf( outputKey ) != paths.lastIndexOf( outputKey ) || middles > 1 )
+    int cdngBlocks = 0;
+    for( QRegularExpressionMatchIterator it = cdngFields.globalMatch( rest ); it.hasNext(); it.next() ) ++cdngBlocks;
+    /* r5 (adversary r5 004aec25 A1): a record that fits BOTH grammars (a rendered START whose ffmpeg path ends with the
+     * CDNG fixed fields, or a CDNG START whose output path holds the rendered middle) cannot be told apart either */
+    if( paths.indexOf( outputKey ) != paths.lastIndexOf( outputKey ) || middles > 1 || cdngBlocks > 1
+     || ( cdngMatch.hasMatch() && renderedMatch.hasMatch() ) )
         o->insert( QStringLiteral("pathsAmbiguous"), true );
     return true;
 }
