@@ -735,6 +735,8 @@ def _newline_offsets(code: str) -> tuple[int, ...]:
 def _line_of(code: str, offset: int) -> int:
     """The 1-based line of ``offset``. r6 (B2): a bisect over the cached newline offsets, not a count from the start of a 2 MB file for each of
     the ~340 uses of one scan (the offset may exceed the text: every newline before it counts, as ``code.count("\\n", 0, offset)`` did)."""
+    if offset < 0:   # fix iteration 1 (A7): a negative end counts from the end of the text, as str.count reads it
+        return code.count("\n", 0, offset) + 1
     return bisect.bisect_left(_newline_offsets(code), offset) + 1
 
 
@@ -1107,7 +1109,7 @@ PINNED_COUNTER_WRITES = {
 }
 # r31 (Dot M2 on aa598479, the class): ONE write-operator rule for every write check below -- `=` (not `==`), every compound assignment
 # including `<<=` / `>>=`, `++`, `--` -- and closing parentheses before the operator do not hide it (`(m_sourceAdvance.startFrame) <<= 1;`).
-_WRITE_OP = r"(?:\s*\))*\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
+_WRITE_OP = r"(?:\s*\))*\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--|\b(?:and|or|xor)_eq\b)"   # r6 (A4): `and_eq` / `or_eq` / `xor_eq` are `&=` `|=` `^=`
 _ADV_USE = re.compile(r"\bm_sourceAdvance\b")
 _ADV_READ = re.compile(r"\s*\.\s*(?:consumed\s*\(\s*\)|startFrame\b(?!" + _WRITE_OP + r"))")
 PINNED_COUNTER_READS = {"MainWindow::finishPlaybackSmokeTelemetry": 1,   # the conform line's engine_target
@@ -1136,14 +1138,22 @@ _REFERENCE_TYPE_WORD = r"(?:\bauto|\bconst|\bint|\bunsigned|\blong|\bshort|\bcha
 # r6 (sol r5 B1, the class: a binding spelled through the object): the operand may be QUALIFIED -- `this->m`, `( this )->m`, `( *this ).m`, `::m`,
 # `Class::m` -- and parenthesised (`( m )`), and a reference DECLARATOR may itself be parenthesised (`int ( &alias ) = m`, `int ( &&alias ){ m }`).
 # `_OPERAND_QUALIFIER` is everything that may sit between the binding token and the member name; every alternative below ends in it.
-_OPERAND_QUALIFIER = (r"(?:\(\s*)*(?:\*?\s*(?<!\w)this\s*(?:\)\s*)*(?:->|\.)\s*)?(?:\w+\s*::\s*)*(?:\(\s*)*")
+#
+# r6 fix iteration 1 (adversary A1, A2, A6): the qualifier is ANY object path (`self->m`, `this[0].m`, `other.m`: a pointer copy of `this` or
+# another MainWindow reaches the same member); a reference declarator bound to ANY expression that holds the member (`bool &a = cond ? m : m`,
+# `uint64_t &a = f( m )`) is an escape up to the end of its statement; a cast to a reference holds it through whatever call it wraps
+# (`const_cast<T &>( qMax( m, 0 ) ) = 0`). Long identifiers cannot push the declarator out of the window (_collapsed_before).
+_OPERAND_QUALIFIER = (r"(?:\(\s*)*(?:\*?\s*\w+\s*(?:\)\s*)*(?:\[[^\]]*\]\s*)?(?:->|\.)\s*)*(?:\w+\s*::\s*)*(?:\(\s*)*")
 _ESCAPE_BEFORE = re.compile(
     r"(?:(?<!&)&\s*(?:\w+\s*::\s*)*(?:(?:\(\s*)*\w+\s*(?:\)\s*)*[={(]\s*)?" + _OPERAND_QUALIFIER +
+    r"|(?<!&)&\s*\w+\s*(?:=(?!=)|\{|\()[^;{}]*"
+    r"|\(\s*&\s*\w+\s*\)\s*(?:=(?!=)|\{|\()[^;{}]*"
     r"|" + _REFERENCE_TYPE_WORD + r"\s*(?:\(\s*)*&&\s*\w+\s*(?:\)\s*)*[={(]\s*" + _OPERAND_QUALIFIER +
-    r"|&\s*>\s*\(\s*" + _OPERAND_QUALIFIER +
+    r"|&\s*>\s*\([^;{}]*"
     r"|\b(?:swap|exchange|move|ref|addressof|tie|forward|qSwap|qExchange)\s*\(\s*" + _OPERAND_QUALIFIER +
     r"|\+\+\s*" + _OPERAND_QUALIFIER + r"|--\s*" + _OPERAND_QUALIFIER + r")$")
 _ESCAPE_WINDOW = 90
+_WORD_RUN_CAP = 40
 
 
 def _collapsed_before(code: str, start: int, limit: int = _ESCAPE_WINDOW) -> str:
@@ -1151,15 +1161,20 @@ def _collapsed_before(code: str, start: int, limit: int = _ESCAPE_WINDOW) -> str
     long the run. r3 (adversary A3): a fixed raw-character window lost the declarator to 91 padding spaces, so `uint64_t &v{ <91 spaces>
     displayFrame }` read as a plain read; the window counts collapsed characters, not raw ones."""
     out: list[str] = []
-    index, previous_space = start - 1, False
+    index, previous_space, word_run = start - 1, False, 0
     while index >= 0 and len(out) < limit:
         char = code[index]
         if char.isspace():
             if not previous_space:
                 out.append(" ")
             previous_space = True
+            word_run = 0
         else:
-            out.append(char)
+            # r6 fix iteration 1 (adversary A1): the same padding class with an IDENTIFIER -- `uint64_t &<100 letters> = displayFrame;` pushed the
+            # `&` out of the window. A run of more than _WORD_RUN_CAP name characters keeps its nearest _WORD_RUN_CAP, whatever its length.
+            word_run = word_run + 1 if (char.isalnum() or char == "_") else 0
+            if word_run <= _WORD_RUN_CAP:
+                out.append(char)
             previous_space = False
         index -= 1
     return "".join(reversed(out))
@@ -1464,7 +1479,7 @@ PINNED_CAPTURE_STATEMENTS = {
 _ANY = "any"
 # A write of the member itself: `=` / a compound assignment (closing parentheses may precede it) or a post-increment ADJACENT to it. Unlike
 # _WRITE_OP, a `) ++other;` after a flag read (`if( m_flag ) ++counter;`) is not a write of the member.
-_CAPTURE_SELF_WRITE = re.compile(r"(?:\s*\))*\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=))|\s*(?:\+\+|--)")
+_CAPTURE_SELF_WRITE = re.compile(r"(?:\s*\))*\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\b(?:and|or|xor)_eq\b)|\s*(?:\+\+|--)")
 _CAPTURE_FIELD_WRITE = re.compile(r"\s*(?:\.|->)\s*\w+(?:\s*\[[^\]]*\])*" + _WRITE_OP)
 _CAPTURE_UNREVIEWED_CALL = re.compile(r"\s*(?:\.|->)\s*(?!arm\b|notePresent\b|armed\b)\w+\s*\(")
 # member -> (kinds, pins). A kind is (name, before regex or None, after regex or None); a use matching none is a `read` unless it is a write
@@ -1790,15 +1805,24 @@ def _brace_is_lambda_body(code: str, brace: int, floor: int) -> bool:
     `[..]( .. ) {`, with any of `mutable` / `constexpr` / `noexcept` / `-> T` between? Identified POSITIVELY: a GNU statement expression
     `({`, an initialiser `a[2]{` or a local class body is not one, so an exit inside those keeps counting."""
     cursor = brace - 1
-    while cursor >= floor and code[cursor].isspace():
-        cursor -= 1
-    tail = code[max(floor, cursor - 120):cursor + 1]
     while True:
+        while cursor >= floor and code[cursor].isspace():
+            cursor -= 1
+        if cursor < floor:
+            return False
+        window_start = max(floor, cursor - 120)
+        tail = code[window_start:cursor + 1]
         stripped = _LAMBDA_SPECIFIER_TAIL.search(tail)
-        if not stripped or stripped.start() == len(tail):
-            break
-        tail = tail[:stripped.start()].rstrip()
-    cursor = max(floor, cursor - 120) + len(tail) - 1
+        if stripped and stripped.start() != len(tail):
+            cursor = window_start + stripped.start() - 1
+            continue
+        # r6 fix iteration 1 (adversary A5): `noexcept( expr )` carries a parenthesised operand, so its `)` is not the parameter list's
+        opening = _matching_open_paren(code, cursor) if code[cursor] == ")" else -1
+        noexcept_word = re.search(r"\bnoexcept\s*$", code[max(floor, opening - 20):opening]) if opening > floor else None
+        if noexcept_word:
+            cursor = max(floor, opening - 20) + noexcept_word.start() - 1
+            continue
+        break
     if cursor < floor:
         return False
     if code[cursor] == "]":

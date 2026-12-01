@@ -715,6 +715,82 @@ class PinnedCaptureBindingQualifierTests(_PinnedCaptureCase):
                 self.assertTrue(any(f"{member} escapes" in problem for problem in problems), problems)
 
 
+class PinnedCaptureAdversaryR6Tests(_PinnedCaptureCase):
+    """r6 fix iteration 1 (adversary pass on ae89a8a2): A1 long identifiers, A2 pointer copies / conditionals / `this[0]`, A4 alternative
+    assignment tokens, A5 `noexcept( expr )` lambdas, A6 a reference cast over a helper call, A7 a negative offset."""
+
+    def _assert_each_line_flagged(self, statements: list[tuple[str, str, str]]) -> None:
+        """ONE scan for the whole group (a scan of the 2 MB source is the cost): each statement stands on its own line, and the scan must flag
+        THAT line with its member name and verb."""
+        block = "\n    ".join(statement for statement, _, _ in statements)
+        mutated = self._insert_before(ARM_GUARD, block)
+        text = mutated[MW]
+        problems = scan_app_play_sources(mutated)
+        for statement, name, verb in statements:
+            with self.subTest(statement=statement[:70]):
+                line = text.count("\n", 0, text.index(statement)) + 1
+                self.assertTrue(any(f"MainWindow.cpp:{line}:" in problem and f"{name} {verb}" in problem for problem in problems),
+                                (statement[:80], line, [p[:160] for p in problems if f":{line}:" in p]))
+
+    def test_a1_a_long_alias_name_does_not_push_the_binding_out_of_the_window(self) -> None:
+        self._assert_each_line_flagged([
+            (f"uint64_t &{'a' * 87} = displayFrame; {'a' * 87} = 0;", "displayFrame", "escapes"),
+            (f"uint64_t &{'c' * 100} = displayFrame; {'c' * 100} = 0;", "displayFrame", "escapes"),
+            (f"uint64_t &{'d' * 400} = displayFrame; {'d' * 400} = 0;", "displayFrame", "escapes"),
+            (f"double &{'b' * 150} = m_playRequestedSeconds; {'b' * 150} = 3600;", "m_playRequestedSeconds", "escapes"),
+        ])
+
+    def test_a2_pointer_copies_conditionals_and_subscripted_this_are_bindings(self) -> None:
+        self._assert_each_line_flagged([
+            ("auto *self1 = this; bool &alias1 = self1->m_playbackSmokeActive; alias1 = false;", "m_playbackSmokeActive", "escapes"),
+            ("bool &alias2 = this[0].m_playbackSmokeActive; alias2=false;", "m_playbackSmokeActive", "escapes"),
+            ("uint64_t &alias3 = true ? displayFrame : displayFrame; alias3 = 0;", "displayFrame", "escapes"),
+            ("auto *self4 = this; int64_t &alias4 = self4->m_playRequiredSourceFrames; alias4 = 0;", "m_playRequiredSourceFrames", "escapes"),
+            ("double &alias5 = true ? m_playPaceFps : m_playPaceFps; alias5 = 1.0;", "m_playPaceFps", "escapes"),
+            ("auto *self6 = this; int *p6 = &self6->m_playbackSmokeTargetPresentedFrames; *p6 = 0;", "m_playbackSmokeTargetPresentedFrames", "escapes"),
+        ])
+
+    def test_a4_and_eq_or_eq_xor_eq_are_writes(self) -> None:
+        self._assert_each_line_flagged([
+            ("displayFrame and_eq 0;", "displayFrame", "written"),
+            ("displayFrame xor_eq 1;", "displayFrame", "written"),
+            ("displayFrame or_eq 1;", "displayFrame", "written"),
+            ("m_playRequiredSourceFrames and_eq 0;", "m_playRequiredSourceFrames", "written"),
+            ("m_playRequestedSeconds or_eq 1;", "m_playRequestedSeconds", "written"),
+        ])
+        problems = scan_app_play_sources(self._insert_before(ARM_GUARD, "m_sourceAdvance.startFrame and_eq 0;"))
+        self.assertTrue(any("m_sourceAdvance" in problem for problem in problems), problems)
+
+    def test_a6_a_reference_cast_over_a_helper_call_is_an_escape(self) -> None:
+        self._assert_each_line_flagged([
+            ("const_cast<uint64_t &>( qMax( displayFrame, uint64_t( 0 ) ) ) = 0;", "displayFrame", "escapes"),
+            ("const_cast<bool &>( qMin( m_playbackSmokeActive, true ) ) = false;", "m_playbackSmokeActive", "escapes"),
+        ])
+
+    def test_a5_a_noexcept_expression_lambda_return_is_the_lambdas_own(self) -> None:
+        lambdas = []
+        for index, specifier in enumerate(("noexcept(true)", "noexcept(false)", "mutable noexcept( sizeof( int ) > 2 )", "noexcept(true) -> int",
+                                           "mutable noexcept(true)")):
+            for body_index, body in enumerate(("return 0;", "goto label; label: return 0;")):
+                lambdas.append(f"auto safe_{index}_{body_index} = []() {specifier} {{ {body.replace('label', f'lbl_{index}_{body_index}')} }};")
+        mutated = self._insert_before(TARGET_ASSIGN, "\n    ".join(lambdas))
+        self.assertEqual(scan_app_play_sources(mutated), [])
+
+    def test_a5_a_noexcept_lambda_is_still_not_a_free_pass_for_a_real_exit(self) -> None:
+        mutated = self._insert_before(TARGET_ASSIGN, "auto safe_noexcept = []() noexcept(true) { return 0; }; if( true ) return;")
+        self.assertTrue(any("return/throw/break/continue/goto" in problem for problem in scan_app_play_sources(mutated)))
+
+    def test_a7_a_negative_offset_reads_like_str_count(self) -> None:
+        for text in ("a\nb\nc", "", "\n\n", "abc"):
+            for offset in (-1, -2, -7):
+                self.assertEqual(aps._line_of(text, offset), text.count("\n", 0, offset) + 1, (text, offset))
+
+    def test_the_word_run_cap_keeps_the_nearest_characters(self) -> None:
+        code = "x &" + "q" * 500 + " = m_a"
+        collapsed = aps._collapsed_before(code, len(code) - len("m_a"))
+        self.assertTrue(collapsed.endswith("&" + "q" * aps._WORD_RUN_CAP + " = "), collapsed)
+
+
 class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
     """r6 (sol r5 B2): the scan was made faster so the regression file's weight leaves the merged Ubuntu shards their headroom. The faster
     paths are checked against the exact per-character / count-from-zero oracles they replaced."""
