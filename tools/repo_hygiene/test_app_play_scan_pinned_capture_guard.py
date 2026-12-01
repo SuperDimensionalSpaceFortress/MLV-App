@@ -825,6 +825,125 @@ class PinnedCaptureAdversaryR6Tests(_PinnedCaptureCase):
         self.assertTrue(collapsed.endswith("&" + "q" * aps._WORD_RUN_CAP + " = "), collapsed)
 
 
+class PinnedCaptureAdversaryR8Tests(_PinnedCaptureCase):
+    """r8 (adversary pass on a2e68825): A1 a declarator out of the window by a long initialiser, A2 a reference-type alias, A3 alternative tokens,
+    A4 a local callee that shadows a reviewed one, A5 a digraph / trigraph / form-feed directive, A6 a constant-true condition over an exit."""
+
+    def _lines_flagged(self, statements: list[tuple[str, str]], block_before: str = ARM_GUARD) -> None:
+        """ONE scan for the group: each statement stands on its own line and the scan must flag THAT line with the fragment."""
+        mutated = self._insert_before(block_before, "\n    ".join(statement for statement, _ in statements))
+        text = mutated[MW]
+        problems = scan_app_play_sources(mutated)
+        for statement, fragment in statements:
+            with self.subTest(statement=statement[:70]):
+                line = text.count("\n", 0, text.index(statement)) + 1
+                self.assertTrue(any(f"MainWindow.cpp:{line}:" in problem and fragment in problem for problem in problems),
+                                (statement[:80], line, [p[:160] for p in problems if f":{line}:" in p]))
+
+    def _in_function(self, function_signature: str, old: str, new: str) -> dict[str, str]:
+        """``old`` replaced by ``new`` at its first occurrence AFTER the named function's signature."""
+        text = self.sources[MW]
+        at = text.index(function_signature)
+        found = text.index(old, at)
+        mutated = dict(self.sources)
+        mutated[MW] = text[:found] + new + text[found + len(old):]
+        return mutated
+
+    def test_a1_a_declarator_is_found_in_the_whole_statement_not_a_window(self) -> None:
+        padding = "0, " * 32
+        self._lines_flagged([
+            (f"auto &&captureAlias = ({padding}displayFrame); captureAlias = 0;", "displayFrame escapes"),
+            (f"auto &&captureAlias2 = ({'0, ' * 250}displayFrame); captureAlias2 = 0;", "displayFrame escapes"),
+            (f"uint64_t &captureAlias3 = ({padding}displayFrame); captureAlias3 = 0;", "displayFrame escapes"),
+            (f"uint64_t &captureAlias4{{ ({padding}displayFrame) }}; captureAlias4 = 0;", "displayFrame escapes"),
+            (f"int64_t &&captureAlias5 = ({padding}m_playRequiredSourceFrames); captureAlias5 = 0;", "m_playRequiredSourceFrames escapes"),
+            (f"double &&captureAlias6 = ({padding}m_playPaceFps); captureAlias6 = 0;", "m_playPaceFps escapes"),
+        ])
+
+    def test_a1_oracle_the_escape_holds_for_every_padding_length_and_not_for_a_binary_and(self) -> None:
+        for terms in (0, 1, 5, 20, 31, 32, 33, 60, 100, 250, 600):
+            for head in ("auto &&a = (", "uint64_t &a = (", "uint64_t &a{ (", "int (&a) = (", "const auto &a( "):
+                code = f"x(); {head}{'0, ' * terms}displayFrame ); "
+                self.assertTrue(aps._escapes(code, code.index("displayFrame")), (head, terms))
+        for harmless in ("y = flags & mask; use( displayFrame );", "if( a && b ) { use( displayFrame ); }", "z = p & q == displayFrame;",
+                         "auto v = {0, displayFrame};", "f( a & g, displayFrame );"):
+            self.assertFalse(aps._escapes(harmless, harmless.index("displayFrame")), harmless)
+
+    def test_a2_a_reference_type_alias_is_refused(self) -> None:
+        self._lines_flagged([
+            ("using CaptureRef = uint64_t &; CaptureRef alias = displayFrame; alias = 0;", "reference TYPE spelling"),
+            ("typedef uint64_t &CaptureTypedef; CaptureTypedef alias2 = displayFrame; alias2 = 0;", "reference TYPE spelling"),
+            ("decltype(auto) alias3 = ( displayFrame ); alias3 = 0;", "reference TYPE spelling"),
+            ("std::reference_wrapper<uint64_t> wrapped( displayFrame ); wrapped.get() = 0;", "reference TYPE spelling"),
+            ("using SourceRef = int64_t &; SourceRef alias4 = m_playRequiredSourceFrames; alias4 = 0;", "reference TYPE spelling"),
+            ("using DeclRef = decltype( ( m_playPaceFps ) ); DeclRef alias5 = m_playPaceFps; alias5 = 1.0;", "reference TYPE spelling"),
+        ])
+
+    def test_a3_alternative_tokens_digraphs_and_trigraphs_are_refused(self) -> None:
+        self._lines_flagged([
+            ("auto *bitandAlias = (bitand displayFrame); *bitandAlias = 0;", "alternative spelling `bitand`"),
+            ("uint64_t bitand bitandRef = displayFrame; bitandRef = 0;", "alternative spelling `bitand`"),
+            ("auto and andRef = displayFrame; andRef = 0;", "alternative spelling `and`"),
+            ("uint64_t &digraphBrace <% displayFrame %>; digraphBrace = 0;", "alternative spelling `<%`"),
+            ("uint64_t digraphIndex<:1:>; digraphIndex<:0:> = displayFrame;", "alternative spelling `<:`"),
+            ("m_playPaceFps or_eq 1;", "alternative spelling `or_eq`"),
+            ("bool notFlag = not m_playbackSmokeActive;", "alternative spelling `not`"),
+        ])
+
+    def test_a4_a_local_callee_that_shadows_a_reviewed_one_is_refused(self) -> None:
+        for name, statement in (
+                ("arg", "struct CaptureHelper { void arg( uint64_t &v ) { v = 0; } }; CaptureHelper helper; helper.arg( displayFrame );"),
+                ("qMax", "struct CaptureQ { static void qMax( uint64_t &v ) { v = 0; } }; CaptureQ::qMax( displayFrame );"),
+                ("qMax", "struct CaptureF { void operator()( uint64_t &v ) { v = 0; } }; CaptureF qMax; qMax( displayFrame );"),
+                ("insert", "struct CaptureI { void insert( int64_t &v ) { v = 0; } }; CaptureI box; box.insert( m_playRequiredSourceFrames );")):
+            with self.subTest(statement[:60]):
+                problems = scan_app_play_sources(self._insert_before(ARM_GUARD, statement))
+                self.assertTrue(any(f"by-value callee `{name}` is declared" in problem for problem in problems), [p[:140] for p in problems])
+
+    def test_a4_oracle_the_declaration_counter_reads_declarations_and_not_calls(self) -> None:
+        blank = "void f() { x = qMax( 1, 2 ); return qMax( a, b ); if( c ) qMax( d, e ); obj.arg( v ); g( reason, qMax( 1, t ) ); }"
+        self.assertEqual(aps._callee_declaration_counts(blank), {})
+        for declared in ("void arg( int &v );", "uint64_t Foo::qMax( uint64_t &v ) { return v; }", "F qMax;", "F qMax{};", "struct qMax {};",
+                         "void g( F qMax )"):
+            name = "qMax" if "qMax" in declared else "arg"
+            self.assertEqual(aps._callee_declaration_counts(declared).get(name), 1, declared)
+
+    def test_a5_a_digraph_trigraph_or_form_feed_directive_is_a_directive(self) -> None:
+        for name, opener, closer in (("digraph", "%:if 0", "%:endif"), ("trigraph", "??=if 0", "??=endif"), ("form feed", "\f#if 0", "\f#endif"),
+                                     ("vertical tab", "\v#if 0", "\v#endif"), ("spaced digraph", "%: if 0", "%: endif")):
+            with self.subTest(name):
+                mutated = self._sub(TARGET_ASSIGN, lambda m, o=opener, c=closer: f"{o}\n;\n{m.group(0)}\n{c}\n;")
+                problems = scan_app_play_sources(mutated)
+                self.assertTrue(any("conditional-compilation directive" in problem for problem in problems), [p[:140] for p in problems])
+        self.assertTrue(scan_app_play_sources(self._prepend("%:define highWater 1")))
+
+    def test_a5_oracle_the_directive_pattern_reads_every_spelling_the_preprocessor_does(self) -> None:
+        for lead in ("#", "%:", "??=", " #", "\t%:", "\f#", "\v#", "# ", "%: "):
+            for word in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
+                self.assertIsNotNone(aps._CONDITIONAL_DIRECTIVE.search(f"x;\n{lead}{word} 0\n"), (lead, word))
+        for spelling in ("#define highWater 1", "%:define highWater 1", "??=define highWater 1", "\f%: define highWater 1"):
+            self.assertIsNotNone(aps._DEFINE.search(spelling), spelling)
+        for not_a_directive in ("x = 1 % :if;", "a ? b %: c", "y = \"#if\";"):
+            self.assertIsNone(aps._CONDITIONAL_DIRECTIVE.search(aps.strip_cpp(not_a_directive)[0]), not_a_directive)
+
+    def test_a6_a_constant_true_condition_over_an_exit_is_refused(self) -> None:
+        guard = "if( !m_playbackSmokeActive ) return;"
+        for function in ("void MainWindow::notePlaybackSmokePresentedFrame(", "void MainWindow::finishPlaybackSmokeTelemetry("):
+            for variant in ("if( true || !m_playbackSmokeActive ) return;", "if( !m_playbackSmokeActive || 1 ) return;", "if( 1 ) return;",
+                            "if( ( true ) || !m_playbackSmokeActive ) return;", "if( !m_playbackSmokeActive || !0 ) return;"):
+                with self.subTest(function=function[:40], variant=variant):
+                    problems = scan_app_play_sources(self._in_function(function, guard, variant))
+                    self.assertTrue(any("constant-true condition" in problem for problem in problems), [p[:140] for p in problems])
+
+    def test_a6_oracle_the_constant_guard_reads_a_constant_operand_and_not_a_comparison(self) -> None:
+        for red in ("if( true || x ) return;", "if( x || true ) return;", "if( x || 1 ) return;", "if( 1 || x ) return;", "if( ( 1 ) ) return;",
+                    "if( a && ( b || true ) ) return;", "if( !0 ) return;", "else if( true ) return;"):
+            self.assertIsNotNone(aps._CONSTANT_GUARD.search(red), red)
+        for clean in ("if( n == 1 || x ) return;", "if( x || n > 1 ) return;", "if( x < 1 || y ) return;", "if( !m_playbackSmokeActive ) return;",
+                      "if( frames >= 10 ) return;", "if( a && b ) return;"):
+            self.assertIsNone(aps._CONSTANT_GUARD.search(clean), clean)
+
+
 class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
     """r6 (sol r5 B2): the scan was made faster so the regression file's weight leaves the merged Ubuntu shards their headroom. The faster
     paths are checked against the exact per-character / count-from-zero oracles they replaced."""

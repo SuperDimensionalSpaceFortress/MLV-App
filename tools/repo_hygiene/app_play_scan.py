@@ -562,7 +562,7 @@ def _statement_pattern(statement: str) -> re.Pattern[str]:
 SPACE_BINDING_STATEMENT_IDENTIFIERS = frozenset(
     token for statement, _ in PINNED_KEY_SPACE_BINDINGS.values() for token in re.findall(r"[A-Za-z_]\w*", statement))
 # r3 (adversary pass on fce56625 A1): a form feed and a vertical tab are whitespace to the preprocessor too.
-_DEFINE = re.compile(r"^[ \t\f\v]*#[ \t\f\v]*define[ \t\f\v]+([A-Za-z_]\w*)", re.MULTILINE)
+_DEFINE = re.compile(r"^[ \t\f\v]*(?:#|%:|\?\?=)[ \t\f\v]*define[ \t\f\v]+([A-Za-z_]\w*)", re.MULTILINE)   # r8 (A5 sibling): `%:define` / `??=define`
 # r3 (adversary pass 3 A1, HUB RULING HUB-TICK 20261118T1142Z): a digraph `%:define` or a spliced `#de\<nl>fine` re-spelled
 # that macro. The scan guards against an accidental or refactor-made synthesized Play key, not deliberate obfuscation, so
 # the class is closed with one fail-closed rule instead of a preprocessor: in the ONE pinned key-table file a directive
@@ -1260,6 +1260,43 @@ def _collapsed_after(code: str, end: int, limit: int) -> str:
     return "".join(out)
 
 
+# r8 (adversary A1 on a2e68825, the class: a declarator whose initialiser outgrows the 90-character window): a reference declarator is bound
+# to ANY expression up to the end of its statement, so the declarator is looked for in the whole statement before the member, not in a window
+# that 32 padding terms (`auto &&a = ( 0, 0, ... displayFrame )`) push it out of. The statement starts after the last `;`, a `}`, or a `{`
+# that opens a block (after `)`, `;`, `{`, `}`, `:`, `else`, `do`, `try`); a braced initialiser's `{` is NOT a boundary (`uint64_t &a{ 0, ... m }`).
+_STATEMENT_DECLARATOR = re.compile(
+    r"(?<!&)&\s*\w+\s*(?:=(?!=)|\{|\()"
+    r"|\(\s*&\s*\w+\s*\)\s*(?:=(?!=)|\{|\()"
+    r"|" + _REFERENCE_TYPE_WORD + r"\s*(?:\(\s*)*&&\s*\w+\s*(?:\)\s*)*[={(]"
+    r"|&\s*>\s*\(")
+_STATEMENT_CAP = 3000
+_BLOCK_BRACE_BEFORE = re.compile(r"(?:[);{}:]|\belse|\bdo|\btry)\s*$")
+
+
+def _statement_start(code: str, start: int) -> int:
+    low = max(0, start - _STATEMENT_CAP)
+    boundary = max(code.rfind(";", low, start), code.rfind("}", low, start))
+    position = start
+    while True:
+        brace = code.rfind("{", max(low, boundary), position)
+        if brace < 0:
+            return boundary + 1 if boundary >= 0 else low
+        if _BLOCK_BRACE_BEFORE.search(code[max(0, brace - 8):brace]):
+            return brace + 1
+        position = brace
+
+
+def _escapes(code: str, start: int) -> bool:
+    """Is the pinned name at ``start`` the operand of a pointer / reference / swap / increment? The 90-character window of ``_ESCAPE_BEFORE``
+    plus (r8, A1) a reference declarator anywhere earlier in the same statement."""
+    if _ESCAPE_BEFORE.search(_collapsed_before(code, start)):
+        return True
+    first = _statement_start(code, start)
+    if first >= start:
+        return False
+    return _STATEMENT_DECLARATOR.search(_collapsed_before(code[first:start], start - first, _STATEMENT_CAP)) is not None
+
+
 # GUI-SMOKE-PACED-STOP-STARVATION-1 r3 fix iteration 1 (adversary A1 on ab3873f1, and A2, its pre-existing sibling at the conform line): a macro
 # over a token of a reviewed or free counter read turns the read into a write while the text still matches --
 # `#define pacedMeasuredHoldLanding(a,b,c,d,e) pacedMeasuredHoldLanding(a,b,(c)=0,d,e)` zeroed the high-water mark through the landing's
@@ -1363,10 +1400,9 @@ def _scan_counter_writes(blank: str, keep: str) -> list[str]:
 
     for match in _ADV_USE.finditer(blank):
         function = _enclosing(spans, match.start())
-        before = _collapsed_before(blank, match.start())
         after = _collapsed_after(blank, match.end(), 80)
         line = _line_of(blank, match.start())
-        if _ESCAPE_BEFORE.search(before):
+        if _escapes(blank, match.start()):
             problems.append(f"platform/qt/MainWindow.cpp:{line}: m_sourceAdvance escapes by pointer / reference / swap / "
                             f"increment in {function}; the counter may only be read or written at the pinned sites")
         elif match.start() in reviewed_reads:
@@ -1384,10 +1420,9 @@ def _scan_counter_writes(blank: str, keep: str) -> list[str]:
                             f"{_normalise(blank[match.start():match.start() + 70])}")
     for match in _REQ_USE.finditer(blank):
         function = _enclosing(spans, match.start())
-        before = _collapsed_before(blank, match.start())
         after = _collapsed_after(blank, match.end(), 60)
         line = _line_of(blank, match.start())
-        if _ESCAPE_BEFORE.search(before):
+        if _escapes(blank, match.start()):
             problems.append(f"platform/qt/MainWindow.cpp:{line}: m_playRequiredSourceFrames escapes by pointer / reference / "
                             f"swap / increment in {function}")
         elif _REQ_WRITE_AFTER.match(after):
@@ -1430,9 +1465,8 @@ def _scan_budget_writes(blank: str) -> list[str]:
         for match in _word_matches(blank, member):
             function = _enclosing(spans, match.start())
             line = _line_of(blank, match.start())
-            before = _collapsed_before(blank, match.start())
             after = _collapsed_after(blank, match.end(), 60)
-            if _ESCAPE_BEFORE.search(before):
+            if _escapes(blank, match.start()):
                 problems.append(f"platform/qt/MainWindow.cpp:{line}: {member} escapes by pointer / reference / swap / increment in {function}")
             elif _SCALAR_WRITE_AFTER.match(after):
                 if allowed.match(after):
@@ -1475,7 +1509,7 @@ def _scan_header_members(text: str) -> list[str]:
         found = 0
         for match in _word_matches(blank, member):
             after = _collapsed_after(blank, match.end(), 40)
-            if allowed.match(after) and not _ESCAPE_BEFORE.search(_collapsed_before(blank, match.start())):
+            if allowed.match(after) and not _escapes(blank, match.start()):
                 found += 1
             else:
                 problems.append(f"platform/qt/MainWindow.h:{_line_of(blank, match.start())}: {member} used in the header other than "
@@ -2016,7 +2050,9 @@ def _enclosing_callee(blank: str, offset: int, floor: int) -> tuple[str, str] | 
 
 # r3 (fable B1): conditional-compilation directives. `#if 0` around a pinned statement keeps its text while the compiler never sees it, so the
 # directives inside a pinned function are counted (the reviewed count by function, default 0) and none may be open where the function starts.
-_CONDITIONAL_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b", re.M)
+# r8 (adversary A5 on a2e68825): a directive may open with the digraph `%:` or the trigraph `??=`, and the blanks before it may be a form feed or a
+# vertical tab -- `%:if 0` hid the target assignment from the compiler while the scanner counted no directive.
+_CONDITIONAL_DIRECTIVE = re.compile(r"^[ \t\f\v]*(?:#|%:|\?\?=)[ \t\f\v]*(if|ifdef|ifndef|elif|else|endif)\b", re.M)
 PINNED_CAPTURE_DIRECTIVES = {"MainWindow::beginPlaybackSmokeTelemetry": 3}
 # r3 fix iteration 1 (adversary A4): the `return` / `throw` / `break` / `continue` / `goto` tokens before the LAST pinned site of each function
 # (measured on the real tree, reviewed; a function not listed has none). Filled from the first real-tree scan below.
@@ -2035,6 +2071,84 @@ PINNED_CAPTURE_EXITS: dict[str, int] = {
 _CAPTURE_LINE_SPLICE = re.compile(r"\\[ \t\f\v]*\r?\n|\?\?/")
 
 
+# r8 (adversary a2e68825 A3 and A5, the class: another SPELLING of a token the scan reads): `bitand` is `&`, `and` is `&&`, `%:` is `#`, `<%` is
+# `{`, `<:` is `[`, a trigraph is a punctuator -- each re-spells an escape or a directive in text the grammar above does not match. Like the key-table
+# file (KEY_TABLE_SOURCE, hub ruling HUB-TICK 20261118T1142Z) the class is closed with one fail-closed rule instead of a preprocessor: MainWindow.cpp
+# and MainWindow.h, with comments and literals blanked, hold none of these spellings (the real files have none).
+_ALTERNATIVE_SPELLING = re.compile(r"<%|%>|<:(?!:)|(?<!:):>|%:|\?\?[=/'()!<>-]|\b(?:and|or|not|xor|bitand|bitor|compl|and_eq|or_eq|xor_eq|not_eq)\b")
+# r8 (A2): a type that IS a reference -- `using R = uint64_t &;`, `typedef uint64_t &R;`, `decltype( ( m ) )`, `decltype( auto )`,
+# `std::reference_wrapper`, `add_lvalue_reference` -- makes `R alias = m;` a reference with no `&` at the declaration. None may be spelled in the
+# scanned sources (the real files have none), so no declaration can hide a reference from the declarator grammar.
+_REFERENCE_TYPE_SPELLING = re.compile(
+    r"\busing\s+\w+\s*=[^;{}]*&\s*;|\btypedef\b[^;{}]*&|\busing\s+\w+\s*=\s*decltype\b|\btypedef\s+decltype\b|\bdecltype\s*\(\s*(?:auto|\()"
+    r"|\b(?:reference_wrapper|add_lvalue_reference\w*|add_rvalue_reference\w*|forward_as_tuple)\b")
+# r8 (A4): a by-value callee is reviewed by NAME AND QUALIFICATION, but a declaration of that name in the scanned source (a local struct's
+# `void arg( uint64_t &v )`, a `CaptureHelper::qMax`, a typed functor variable `F qMax;`) is a different callee under the same text. The
+# declarations of each reviewed callee name are counted per source -- (MainWindow.cpp, MainWindow.h) -- and a new one is reviewed here.
+_NO_DECL_TYPE = r"(?!(?:return|case|else|do|throw|sizeof|new|delete|co_return|typeid|goto|emit|co_yield|co_await)\b)"
+# measured on the real tree (r8, RUN\scan_real2.py): `bool01` is the anonymous-namespace helper; `arm` is a member of a local wait helper whose
+# parameters are pointers (a call of it passes no pinned input); `hopPresentInterval` is a local `gui_hop_wait::IntervalScope` object; `m_window` is
+# three scope-guard members in MainWindow.h. A fourth declaration of any reviewed name changes the count and is reviewed here.
+PINNED_CAPTURE_CALLEE_DECLARATIONS: dict[str, tuple[int, int]] = {   # name -> (MainWindow.cpp, MainWindow.h)
+    "arm": (1, 0), "bool01": (1, 0), "hopPresentInterval": (1, 0), "m_window": (0, 3),
+}
+
+
+_DECL_BEFORE = re.compile(rf"(?<![.>\w]){_NO_DECL_TYPE}[A-Za-z_][\w:<>]*(?:\s*[*&]+\s*|\s+)(?:\w+\s*::\s*)*$")
+_DECL_TYPE_KEYWORD_BEFORE = re.compile(r"\b(?:struct|class|union|enum)\s+$")
+_DECL_AFTER = re.compile(r"\s*[(;={,)]")
+
+
+def _callee_declaration_counts(blank: str) -> dict[str, int]:
+    """Per reviewed by-value callee name, the declarations of it in ``blank``: `<type> [Scope::]name` followed by `(` `;` `=` `{` `,` `)`, or
+    `struct|class|union|enum name`. Found literal-first (each name's occurrences, then a short window before and after), because a regex that
+    starts at every identifier cost 2.5 s over the 2 MB source, in every one of the ~430 scans the regression file runs."""
+    counts: dict[str, int] = {}
+    for name in PINNED_CAPTURE_BYVALUE_CALLEES:
+        if name in ("if", "while", "for", "switch", "return", "sizeof", "static_cast"):
+            continue
+        found = 0
+        for match in _word_matches(blank, name):
+            before = blank[max(0, match.start() - 120):match.start()]
+            if _DECL_TYPE_KEYWORD_BEFORE.search(before) or (_DECL_BEFORE.search(before) and _DECL_AFTER.match(blank, match.end())):
+                found += 1
+        if found:
+            counts[name] = found
+    return counts
+
+
+# r8 (adversary a2e68825 A6, the class: the governing CONDITION of an exit): an exit whose condition is a constant true (`if( true || !m_x ) return;`,
+# `if( 1 ) return;`) makes everything after it unreachable while the exit count and every pinned text stay as reviewed. The text that governs an
+# exit -- its braceless heads and the heads of the control blocks around it -- may not carry a constant-true operand of `||` or be one.
+_CONST_TRUE = r"(?:true|[1-9]\d*|!\s*(?:0|false))"
+_CONSTANT_GUARD = re.compile(
+    r"(?<![\w.<>=!+*/%&|^-])(?<![\w.<>=!+*/%&|^-]\s)" + _CONST_TRUE + r"\b\s*(?:\)\s*)*\|\|"
+    r"|\|\|\s*(?:\(\s*)*" + _CONST_TRUE + r"\b(?!\s*[<>=!+*/%&|^.-])"
+    r"|\bif\s*\(\s*(?:\(\s*)*" + _CONST_TRUE + r"\s*(?:\)\s*)*\)")
+
+
+def _exit_governing_text(blank: str, span_start: int, exit_at: int, snapshot: tuple[tuple[int, ...], int]) -> str:
+    braces, stmt = snapshot
+    parts = [re.sub(r"\s+", " ", blank[stmt:exit_at])]
+    for brace in braces[1:]:
+        if _brace_is_control(blank, brace, span_start):
+            head_start = max(blank.rfind(";", span_start, brace), blank.rfind("}", span_start, brace), blank.rfind("{", span_start, brace)) + 1
+            parts.append(re.sub(r"\s+", " ", blank[max(head_start, brace - 600):brace]))
+    return " ".join(parts)
+
+
+def _scan_capture_spellings(blank: str, label: str) -> list[str]:
+    """r8: the whole-file fail-closed rules (alternative spellings, reference-type spellings) over one comment-stripped, literal-blanked source."""
+    problems: list[str] = []
+    for found in _ALTERNATIVE_SPELLING.finditer(blank):
+        problems.append(f"{label}:{_line_of(blank, found.start())}: pinned-capture: the alternative spelling `{found.group(0)}` (a digraph, a trigraph or an "
+                        "alternative operator token re-spells `&` / `&&` / `#` / `{` / `[` where the escape and directive scans do not read it)")
+    for found in _REFERENCE_TYPE_SPELLING.finditer(blank):
+        problems.append(f"{label}:{_line_of(blank, found.start())}: pinned-capture: a reference TYPE spelling `{_normalise(found.group(0))[:60]}` (an alias or "
+                        "a wrapper makes `Alias a = pinned;` a reference with no `&` at the declaration)")
+    return problems
+
+
 def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_text: str = "", raw: str = "") -> list[str]:
     """APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1: the pinned capture's inputs (the three layers above)."""
     problems: list[str] = []
@@ -2043,6 +2157,12 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
             problems.append(f"platform/qt/MainWindow.cpp:{_line_of(raw, splice.start())}: pinned-capture: a line splice (backslash-newline "
                             "or ??/) joins lines before the scan reads them: it can spell a pinned name across a break or extend a comment")
     if blank:
+        problems.extend(_scan_capture_spellings(blank, "platform/qt/MainWindow.cpp"))
+        source_declared = _callee_declaration_counts(blank)
+        for name in sorted(set(source_declared) | {n for n, (c, _) in PINNED_CAPTURE_CALLEE_DECLARATIONS.items() if c}):
+            if source_declared.get(name, 0) != PINNED_CAPTURE_CALLEE_DECLARATIONS.get(name, (0, 0))[0]:
+                problems.append(f"platform/qt/MainWindow.cpp: pinned-capture: the reviewed by-value callee `{name}` is declared {source_declared.get(name, 0)}x, "
+                                f"pinned {PINNED_CAPTURE_CALLEE_DECLARATIONS.get(name, (0, 0))[0]} (a local type or functor of that name is another callee)")
         spans = function_spans(blank)
         by_name = {name: (start, end) for start, end, name in spans}
         defined: dict[str, int] = {}
@@ -2095,7 +2215,7 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
                         break
                 if kind:
                     pass
-                elif _CAPTURE_ESCAPE_BEFORE.search(before_wide):
+                elif _CAPTURE_ESCAPE_BEFORE.search(before_wide) or _escapes(blank, match.start()):
                     problems.append(f"platform/qt/MainWindow.cpp:{line}: pinned-capture: {member} escapes by pointer / reference / swap / "
                                     f"increment in {function}")
                     continue
@@ -2149,6 +2269,10 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
             # through. The exits before the last pinned site are COUNTED instead -- any added one is reviewed here, whatever its condition.
             # r4: an exit that binds to a lambda body (not a throw) cannot leave this function, so it is not one of its exits.
             function_exits = [exit_at for exit_at in exits if not _exit_binds_to_a_lambda(blank, span_start, exit_at, snapshots[exit_at][0])]
+            for exit_at in function_exits:
+                if _CONSTANT_GUARD.search(_exit_governing_text(blank, span_start, exit_at, snapshots[exit_at])):
+                    problems.append(f"pinned-capture: {function}: the exit at line {_line_of(blank, exit_at)} is governed by a constant-true condition "
+                                    "(`if( true || x ) return;`): the code after it never runs while every text, count and depth stays as reviewed")
             if len(function_exits) != PINNED_CAPTURE_EXITS.get(function, 0):
                 problems.append(f"pinned-capture: {function} holds {len(function_exits)} return/throw/break/continue/goto before its last pinned site "
                                 f"(lines {', '.join(str(_line_of(blank, exit_at)) for exit_at in function_exits[-60:])}), "
@@ -2228,7 +2352,13 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
     if window_header_text:
         # adversary pass A6: the declaration's TYPE is pinned, not only its initializer (`bool m_playbackSmokeTargetPresentedFrames = 0;`
         # truncates 480 to 1 while every use stays as reviewed).
-        _, window_keep = strip_cpp(window_header_text)
+        window_blank, window_keep = strip_cpp(window_header_text)
+        problems.extend(_scan_capture_spellings(window_blank, "platform/qt/MainWindow.h"))
+        header_declared = _callee_declaration_counts(window_blank)
+        for name in sorted(set(header_declared) | {n for n, (_, h) in PINNED_CAPTURE_CALLEE_DECLARATIONS.items() if h}):
+            if header_declared.get(name, 0) != PINNED_CAPTURE_CALLEE_DECLARATIONS.get(name, (0, 0))[1]:
+                problems.append(f"platform/qt/MainWindow.h: pinned-capture: the reviewed by-value callee `{name}` is declared {header_declared.get(name, 0)}x, "
+                                f"pinned {PINNED_CAPTURE_CALLEE_DECLARATIONS.get(name, (0, 0))[1]} (a local type or functor of that name is another callee)")
         window_body = _normalise(window_keep)
         for declaration in PINNED_CAPTURE_DECLARATIONS:
             pattern = r"(?:^|(?<=[;{}:]))\s*" + r"\s+".join(re.escape(token) for token in declaration.split(" "))
@@ -2261,9 +2391,8 @@ def _scan_verdict_latch(blank: str) -> list[str]:
     for match in _LATCH_USE.finditer(blank):
         function = _enclosing(spans, match.start())
         line = _line_of(blank, match.start())
-        before = _collapsed_before(blank, match.start())
         after = _collapsed_after(blank, match.end(), 60)
-        if _ESCAPE_BEFORE.search(before):
+        if _escapes(blank, match.start()):
             problems.append(f"platform/qt/MainWindow.cpp:{line}: m_automationVerdict escapes by pointer / reference / swap in {function}")
         elif _LATCH_READ.match(after):
             continue
