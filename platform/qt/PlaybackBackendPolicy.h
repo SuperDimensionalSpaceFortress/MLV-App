@@ -102,10 +102,18 @@ inline Backend readSetting( bool *stale )
  *  the menu must not report a choice the next start will not see). */
 inline bool writeSetting( Backend id )
 {
+    const QString key = QString::fromLatin1( kSettingsKey );
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( QString::fromLatin1( kSettingsKey ), QString::fromLatin1( token( id ) ) );
+    const bool had = set.contains( key );
+    const QVariant previous = set.value( key );
+    set.setValue( key, QString::fromLatin1( token( id ) ) );
     set.sync();
-    return set.status() == QSettings::NoError;
+    if( set.status() == QSettings::NoError ) return true;
+    // Refused: Qt keeps an unsaved key in its per-file cache, so later reads in this process (the menu's check mark) would
+    // show a choice the file does not hold. Put the stored value back in memory.
+    if( had ) set.setValue( key, previous );
+    else set.remove( key );
+    return false;
 }
 
 /*! \brief What the start-time CUDA probe (llrpGpuPlaybackReconPreloadBackend) found. */
