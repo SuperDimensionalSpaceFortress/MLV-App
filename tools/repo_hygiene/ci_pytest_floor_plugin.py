@@ -165,7 +165,38 @@ def _same_code(a, b) -> bool:  # noqa: ANN001
         return False
     if not all(_same_const(getattr(a, field, None), getattr(b, field, None)) for field in _CODE_FIELDS):
         return False
-    return _same_const(tuple(a.co_consts), tuple(b.co_consts))
+    return _same_const(tuple(a.co_consts), tuple(b.co_consts)) and _sharing(a) == _sharing(b)
+
+
+def _sharing(code) -> list[int]:  # noqa: ANN001
+    """Which of a code object's constants (through tuples, frozensets, slices and nested code) are one
+    object: for each constant in a canonical walk, the index of its first occurrence. A compile merges
+    equal constants into one object, so ``pair = (10**6, 10**6); pair[0] is pair[1]`` is true in the
+    file's code; equal but separate objects make another body (r5 pass 14 A1). The walk is compared
+    between two code objects only, never kept or used as a key."""
+    first: dict[int, int] = {}
+    pattern: list[int] = []
+
+    def walk(value) -> None:  # noqa: ANN001
+        kind = type(value)
+        if kind is types.CodeType:
+            for const in value.co_consts:
+                walk(const)
+            return
+        pattern.append(first.setdefault(id(value), len(first)))
+        if kind is tuple:
+            for part in value:
+                walk(part)
+        elif kind is frozenset:
+            for part in sorted(value, key=_const_token):
+                walk(part)
+        elif kind is slice:
+            walk(value.start)
+            walk(value.stop)
+            walk(value.step)
+
+    walk(code)
+    return pattern
 
 
 def _codes_in(code):  # noqa: ANN001, ANN202
