@@ -13,6 +13,8 @@
 #include "BatchRenderStageTiming.h"
 
 #include <QAtomicInt>
+#include <QCommandLineOption>
+#include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -28,6 +30,11 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <climits>
+
+#ifdef Q_OS_UNIX
+#include <unistd.h> /* r4 B2: pathconf */
+#endif
 
 #include "../../platform/qt/ExportCodecIds.h"
 #include "../../platform/qt/StretchFactors.h"
@@ -375,10 +382,23 @@ int renderedLeafUnits( const QString &leaf )
 QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 pid, int n )
 {
 #ifdef Q_OS_UNIX
-    return renderedPartialCandidateWithin( finalPath, pid, n, 4095 );
+    /* r4 B2 (fable B2, opus B2, sol B4, adversary 60271cc7 A3): the folder's own limit (1024 on macOS, 4096 on Linux),
+     * never a hard-coded 4095. pathconf answers for the folder the partial is created in; PATH_MAX when it cannot. */
+    long limit = -1;
+    const QString folder = QFileInfo( finalPath.trimmed() ).absolutePath();
+    if( !folder.isEmpty() ) limit = pathconf( QFile::encodeName( folder ).constData(), _PC_PATH_MAX );
+    if( limit <= 0 ) limit = PATH_MAX;
+    return renderedPartialCandidateWithin( finalPath, pid, n, renderedPartialPathMaxBytes( limit ) );
 #else
     return renderedPartialCandidateWithin( finalPath, pid, n, 0 );
 #endif
+}
+
+int BatchRunner::renderedPartialPathMaxBytes( long platformPathMax )
+{
+    /* the platform limit counts the NUL; the cap is the path's bytes without it. A limit past int's range is no cap. */
+    if( platformPathMax <= 1 || platformPathMax > 0x7fffffffL ) return 0;
+    return (int)( platformPathMax - 1 );
 }
 
 QString BatchRunner::renderedPartialCandidateWithin( const QString &finalPath, qint64 pid, int n, int pathMaxBytes )
@@ -1076,64 +1096,126 @@ QString BatchRunner::renderedPlanningOutput(const QString &outputPath, bool jobM
     return outputPath;
 }
 
-namespace {
-/* adversary e542ecc0 A4: QCommandLineParser reads "-o=<path>", "-o<path>", "-hi" (compacted short options: -h needs no
- * value, so the next letter is read too) as --input / --output. True for a single-dash argument whose first letter
- * after any -h is i or o. */
-bool isShortInputOrOutputSpelling(const QString &a)
+/* r4 B1: the raw-string spelling guard (adversary e542ecc0 A4's isShortInputOrOutputSpelling) is retired: the gate asks
+ * the parser whether --input / --output is set, which covers "-o=<path>", "-o<path>", "-hi" and every other spelling. */
+void BatchRunner::addBatchOptionShapes(QCommandLineParser *parser)
 {
-    if( a.size() < 2 || a.at( 0 ) != QLatin1Char('-') || a.at( 1 ) == QLatin1Char('-') ) return false;
-    for( int i = 1; i < a.size(); ++i )
+    const QString v = QStringLiteral("value");
+    const QString none;
+    parser->addOption(QCommandLineOption(QStringList() << QStringLiteral("h") << QStringLiteral("help"), none));
+    parser->addOption(QCommandLineOption(QStringLiteral("batch"), none));
+    parser->addOption(QCommandLineOption(QStringList() << QStringLiteral("i") << QStringLiteral("input"), none, v));
+    parser->addOption(QCommandLineOption(QStringList() << QStringLiteral("o") << QStringLiteral("output"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("skip-errors"), none));
+    parser->addOption(QCommandLineOption(QStringLiteral("log"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("verbose"), none));
+    parser->addOption(QCommandLineOption(QStringList() << QStringLiteral("r") << QStringLiteral("receipt"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("default-receipt"), none));
+    parser->addOption(QCommandLineOption(QStringLiteral("resume"), none));
+    parser->addOption(QCommandLineOption(QStringLiteral("max-frames"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("export-format"), none, v, QStringLiteral("cdng")));
+    parser->addOption(QCommandLineOption(QStringLiteral("rendered-codec"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("rendered-container"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("rendered-resize-width"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("rendered-resize-height"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("rendered-resize-height-locked"), none));
+    parser->addOption(QCommandLineOption(QStringLiteral("rendered-ffmpeg"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("cdng-codec"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("job"), none, v));
+    parser->addOption(QCommandLineOption(QStringLiteral("progress-json"), none));
+}
+
+bool BatchRunner::progressJsonRequested(const QStringList &args)
+{
+    QCommandLineParser parser;
+    addBatchOptionShapes( &parser );
+    return progressJsonRequested( args, &parser );
+}
+
+bool BatchRunner::progressJsonRequested(const QStringList &args, QCommandLineParser *parser)
+{
+    /* r4 B1: the parser's reading, never a raw scan: "--log --progress-json" names a log file. A parse error (an
+     * unknown option, a missing value) still records every option it found, and parser.process() then refuses the
+     * whole command line, so the reading is the same as the run's. */
+    parser->parse( args );
+    return parser->isSet( QStringLiteral("progress-json") );
+}
+
+namespace {
+/* r4 B1: what a parse read, in order: every option as typed with its values, then the positional arguments. Two
+ * argument lists are the same command line to the parser iff their readings are equal. */
+QStringList batchParseReading(QCommandLineParser *parser, const QStringList &args, const QString &dropOneName)
+{
+    QStringList reading;
+    if( !parser->parse( args ) ) reading << QStringLiteral("\x01error");
+    QStringList names = parser->optionNames();
+    if( !dropOneName.isEmpty() ) names.removeOne( dropOneName );
+    for( const QString &name : names )
     {
-        const QChar c = a.at( i );
-        if( c == QLatin1Char('h') ) continue;
-        return c == QLatin1Char('i') || c == QLatin1Char('o');
+        reading << QStringLiteral("\x01option") << name;
+        reading << parser->values( name );
     }
-    return false;
+    reading << QStringLiteral("\x01positional") << parser->positionalArguments();
+    return reading;
 }
 }
 
 int BatchRunner::expandJobArguments(QStringList *args)
 {
+    QCommandLineParser parser;
+    addBatchOptionShapes( &parser );
+    return expandJobArguments( args, &parser );
+}
+
+int BatchRunner::expandJobArguments(QStringList *args, QCommandLineParser *parser)
+{
+    /* r4 B1 (fable B1, opus B1, sol B3, adversary 60271cc7 A1): the gate reads the parse the run's own parser makes,
+     * so an option's VALUE shaped like a flag ("--log -out.log", "--log --job=x.json", "--log --") is never read as a
+     * flag. A parse error still records the options it found; parser.process() refuses the line afterwards. */
+    const bool parsed = parser->parse( *args );
+    const QString jobName = QStringLiteral("job");
+    if( !parser->isSet( jobName ) ) return 0;
+    /* adversary 4c5834af A4: only one --job is loaded, so a second one (either spelling) would be accepted by the
+     * parser and never read or validated; it is refused as the usage error it is. */
+    if( parser->values( jobName ).size() > 1 )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job may be given only once.\n"));
+        return 2;
+    }
+    /* every spelling the parser takes as --input / --output (adversary e542ecc0 A4: -i, -o, -o=<path>, -o<path>, -hi) */
+    if( parser->isSet( QStringLiteral("input") ) || parser->isSet( QStringLiteral("output") ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
+        return 2;
+    }
+    if( !parsed || parser->values( jobName ).isEmpty() ) return 0; /* parser.process() reports the error */
+    const QString jobPath = parser->values( jobName ).first();
+    /* The job token is the one whose removal leaves the same reading less the job option: the candidate "--job <v>"
+     * or "--job=<v>" that the parser read as the option, not as another option's value or a positional argument. */
+    const QStringList expected = batchParseReading( parser, *args, jobName );
     int jobIndex = -1;
-    QString jobPath;
-    for( int i = 1; i < args->size(); ++i )
+    QStringList remaining;
+    for( int i = 1; i < args->size() && jobIndex < 0; ++i )
     {
         const QString &a = args->at( i );
-        if( a == QStringLiteral("--job") && i + 1 < args->size() )
+        const bool separate = a == QStringLiteral("--job");
+        if( !separate && !a.startsWith( QStringLiteral("--job=") ) ) continue;
+        QStringList candidate = *args;
+        if( separate )
         {
-            jobIndex = i;
-            jobPath = args->at( i + 1 );
-            args->removeAt( i + 1 );
-            args->removeAt( i );
-            break;
+            if( i + 1 >= candidate.size() ) continue;
+            candidate.removeAt( i + 1 );
         }
-        if( a.startsWith( QStringLiteral("--job=") ) )
-        {
-            jobIndex = i;
-            jobPath = a.mid( 6 );
-            args->removeAt( i );
-            break;
-        }
+        candidate.removeAt( i );
+        if( batchParseReading( parser, candidate, QString() ) != expected ) continue;
+        jobIndex = i;
+        remaining = candidate;
     }
-    if( jobIndex < 0 ) return 0;
-    for( const QString &a : *args )
+    if( jobIndex < 0 )
     {
-        /* adversary 4c5834af A4: only the first --job is loaded, so a second one (either spelling) would be accepted by
-         * the parser and never read or validated; it is refused as the usage error it is. */
-        if( a == QStringLiteral("--job") || a.startsWith( QStringLiteral("--job=") ) )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job may be given only once.\n"));
-            return 2;
-        }
-        if( a == QStringLiteral("--") ) break; /* the rest are positional arguments, never options */
-        if( a == QStringLiteral("--input") || a.startsWith( QStringLiteral("--input=") )
-         || a == QStringLiteral("--output") || a.startsWith( QStringLiteral("--output=") )
-         || isShortInputOrOutputSpelling( a ) /* adversary e542ecc0 A4: -i, -o, -o=<path>, -o<path>, -hi */ )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
-            return 2;
-        }
+        /* not reached: the parser reads --job only from "--job <v>" or "--job=<v>". Refused rather than run unexpanded. */
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job could not be located on the command line.\n"));
+        return 2;
     }
     BatchJob job;
     QString jobError;
@@ -1142,7 +1224,10 @@ int BatchRunner::expandJobArguments(QStringList *args)
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: invalid job file %1: %2\n").arg( jobPath, jobError ));
         return 2;
     }
-    *args << batch_job::toBatchArguments( job );
+    /* the job's flags go exactly where --job was typed: the typed-flag equivalent, always before any "--" */
+    const QStringList expansion = batch_job::toBatchArguments( job );
+    for( int k = 0; k < expansion.size(); ++k ) remaining.insert( jobIndex + k, expansion.at( k ) );
+    *args = remaining;
     BatchContext::setJob( job );
     return 0;
 }

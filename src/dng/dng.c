@@ -3022,6 +3022,7 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/stat.h> /* r4 (sol B1): stat / fchmod keep an existing final's mode */
 /* adversary e542ecc0 A5: glibc declares O_PATH only under _GNU_SOURCE, which this C file does not set before its first
  * include; the kernel's asm-generic value (every Linux architecture but alpha, parisc and sparc) is used then. */
 #if defined(__linux__) && !defined(O_PATH) && !defined(__alpha__) && !defined(__hppa__) && !defined(__sparc__)
@@ -3287,6 +3288,14 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
         FILE * dngf = _fdopen(fd, "wb");
         if(!dngf) _close(fd);
 #else
+        /* r4 (sol B1): a re-export replaces the final by rename, so the partial's mode becomes the final's. A partial is
+         * created 0666 under the umask; an existing final's rwx bits (a private 0600 frame) are copied to it.
+         * The descriptor is already open for writing, so even a read-only final's bits cannot fail the write. */
+        {
+            struct stat final_st;
+            if(stat(dng_filename, &final_st) == 0 && S_ISREG(final_st.st_mode))
+                (void)fchmod(fd, final_st.st_mode & 0777); /* the rwx bits only: never a set-id bit */
+        }
         FILE * dngf = fdopen(fd, "wb");
         if(!dngf) close(fd);
 #endif

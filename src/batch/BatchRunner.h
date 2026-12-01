@@ -11,6 +11,7 @@
 #include <cstdint>
 
 class ReceiptSettings;
+class QCommandLineParser;
 
 /* Orchestrates headless batch CDNG export.
  * Called from main.cpp after CLI args are parsed.
@@ -24,11 +25,21 @@ public:
      * Returns process exit code (see CLAUDE.md exit code table). */
     static int run(const QString &inputPath, const QString &outputPath);
 
-    /* --job <file>: remove the flag from args (QCommandLineParser form, program name first) and append the
-     * flags the job means (batch_job::toBatchArguments), so every existing check and exit code applies to a
-     * job exactly as to typed flags; the job is stored in BatchContext. Returns 0 (also when there is no --job),
-     * or 2 for a job file that cannot be read or a --job given with --input / --output. */
+    /* --job <file>: replace the flag in args (QCommandLineParser form, program name first) with the flags the job
+     * means (batch_job::toBatchArguments), put exactly where --job was typed (so always before any "--"), so every
+     * existing check and exit code applies to a job exactly as to typed flags; the job is stored in BatchContext.
+     * Returns 0 (also when there is no --job), or 2 for a job file that cannot be read, a second --job, or a --job
+     * given with any spelling the parser reads as --input / --output. The one-argument form parses with the batch
+     * option shapes (addBatchOptionShapes). */
     static int expandJobArguments(QStringList *args);
+    /* r4 B1: the same, deciding from a parse by the caller's parser (main.cpp passes the batch parser), so an option's
+     * VALUE shaped like a flag (--log -out.log, --log --job=x.json) is never read as a flag. */
+    static int expandJobArguments(QStringList *args, QCommandLineParser *parser);
+    /* r3 B1: true when args ask for --progress-json as an option (never as another option's value). */
+    static bool progressJsonRequested(const QStringList &args);
+    static bool progressJsonRequested(const QStringList &args, QCommandLineParser *parser);
+    /* r3 B1: the batch options main.cpp registers, by name and whether each takes a value (no help text). */
+    static void addBatchOptionShapes(QCommandLineParser *parser);
 
     /* adversary e542ecc0 A1: the output a rendered run is planned against. A job's output is a destination folder (the
      * job declares it so), and so is an existing directory: either is given a trailing separator, so a folder named
@@ -46,8 +57,11 @@ public:
     static QString renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter );
     static QString renderedPartialCandidate( const QString &finalPath, qint64 pid, int n );
     /* adversary e542ecc0 A2: the same with the whole-path limit given (UTF-8 bytes without the NUL; 0 = none).
-     * renderedPartialCandidate passes PATH_MAX - 1 (4095) on POSIX and 0 on Windows. */
+     * renderedPartialCandidate passes renderedPartialPathMaxBytes of the platform's limit on POSIX and 0 on Windows. */
     static QString renderedPartialCandidateWithin( const QString &finalPath, qint64 pid, int n, int pathMaxBytes );
+    /* r3 B2: the whole-path cap for a platform limit counted WITH its NUL (pathconf(dir, _PC_PATH_MAX), else PATH_MAX:
+     * 4096 on Linux, 1024 on macOS): that limit less one. */
+    static int renderedPartialPathMaxBytes( long platformPathMax );
     /* sol r6 A3: true when leaf (a file in clip baseName's CDNG folder) is a partial a stopped run of that clip
      * left: <clip>_*.partial, or that name shortened to 255 by dngPartialFilenameFor. */
     static bool isResumePartialOf( const QString &leaf, const QString &baseName );
