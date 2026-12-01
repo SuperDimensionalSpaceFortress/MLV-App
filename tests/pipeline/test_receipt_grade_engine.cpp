@@ -1283,3 +1283,27 @@ TEST(ReceiptGradeEngine, EveryTransferFunctionTheNativeParserCannotTakeIsRefused
     ASSERT_TRUE(sentinels > 100);
     ASSERT_TRUE(applied > 10);
 }
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r5, fable r4 hardening (RECEIPT-GRADE-APPLY-TRANSFER-FUNCTION-NULL-GUARD-1,
+ * ReceiptGradeApplier.cpp:168-173): the step r4 made public guards its own inputs, as applyGrade guards before it.
+ * No engine: the typed refusal, never a dereference. No result: nothing is applied (a refusal would have nowhere to
+ * go), never a dereference. An empty text: no function, so the engine keeps the one it had and nothing is refused. */
+TEST(ReceiptGradeEngine, TheTransferFunctionStepGuardsItsInputs)
+{
+    ReceiptGradeResult r;
+    ReceiptGradeApplier::applyTransferFunction(nullptr, QStringLiteral("x"), &r);
+    ASSERT_TRUE(hasToken(r, QStringLiteral("transfer-function-invalid:x")));
+    ReceiptGradeApplier::applyTransferFunction(nullptr, QStringLiteral("x"), nullptr);
+
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    const QString before = QString::fromLatin1(processingGetTransferFunction(f.processing()));
+    ASSERT_TRUE(before != QStringLiteral("x*0.5"));
+    ReceiptGradeApplier::applyTransferFunction(f.processing(), QStringLiteral("x > 0.5"), nullptr);
+    ReceiptGradeApplier::applyTransferFunction(f.processing(), QStringLiteral("x*0.5"), nullptr);
+    ASSERT_EQ(before.toStdString(), std::string(processingGetTransferFunction(f.processing())));
+    ReceiptGradeResult empty;
+    ReceiptGradeApplier::applyTransferFunction(f.processing(), QString(), &empty);
+    ASSERT_TRUE(empty.unsupported.isEmpty());
+    ASSERT_EQ(before.toStdString(), std::string(processingGetTransferFunction(f.processing())));
+}

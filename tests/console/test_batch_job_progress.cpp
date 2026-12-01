@@ -188,6 +188,58 @@ TEST(BatchJob, RefusesFieldsOfTheWrongTypeOrRange)
     ASSERT_TRUE(ok.skipErrors);
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r5, adversary pass r4b A1 (BatchJob.cpp:43; siblings :30 :59 and the 'rendered' check;
+ * fable r4 hardening BATCH-JOB-NULL-FIELD-REFUSE-1): a JSON null in a job field used to read as absent and take the
+ * default, so "skipErrors":null exported with skip-errors off and exit 0. A null is a value of the wrong type, refused
+ * naming the field like any other (toJson never writes one; a field left out still takes its default). */
+TEST(BatchJob, ANullFieldIsRefusedNotReadAsAbsent)
+{
+    const QByteArray head("{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\",");
+    const struct { const char *doc; const char *named; } bad[] = {
+        /* the adversary's literal input */
+        { "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\",\"skipErrors\":null}", "skipErrors" },
+        { "{\"schema\":null,\"clips\":[\"C:/c/A\"],\"output\":\"D:/o\"}", "schema" },
+        { "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[\"C:/c/A\"],\"output\":null}", "output" },
+        { "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[{\"path\":\"C:/c/A\",\"receipt\":null}],\"output\":\"D:/o\"}", "clips[].receipt" },
+        { "{\"schema\":\"mlvapp.batch-job/1\",\"clips\":[{\"path\":null}],\"output\":\"D:/o\"}", "clips[].path" },
+    };
+    for( const auto &b : bad )
+    {
+        BatchJob job;
+        QString error;
+        ASSERT_TRUE(!batch_job::fromJson(QByteArray(b.doc), &job, &error));
+        ASSERT_TRUE(error.contains(QLatin1String(b.named)));
+        ASSERT_TRUE(error.contains(QLatin1String("null")));
+    }
+    const char *fields[] = { "id", "name", "receipt", "format", "cdngCodec", "cutIn", "cutOut", "naming", "skipErrors",
+                             "resume", "maxFrames", "rendered" };
+    for( const char *field : fields )
+    {
+        BatchJob job;
+        QString error;
+        const QByteArray doc = head + "\"" + field + "\":null}";
+        ASSERT_TRUE(!batch_job::fromJson(doc, &job, &error));
+        ASSERT_TRUE(error.contains(QLatin1String(field)));
+        ASSERT_TRUE(error.contains(QLatin1String("null")));
+    }
+    const char *renderedFields[] = { "codec", "container", "resizeWidth", "resizeHeight", "resizeHeightLocked", "ffmpeg" };
+    for( const char *field : renderedFields )
+    {
+        BatchJob job;
+        QString error;
+        const QByteArray doc = head + "\"rendered\":{\"" + field + "\":null}}";
+        ASSERT_TRUE(!batch_job::fromJson(doc, &job, &error));
+        ASSERT_TRUE(error.contains(QLatin1String("rendered.") + QLatin1String(field)));
+        ASSERT_TRUE(error.contains(QLatin1String("null")));
+    }
+    /* a field left out still takes its default */
+    BatchJob ok;
+    QString error;
+    ASSERT_TRUE(batch_job::fromJson(head + QByteArray("\"rendered\":{}}"), &ok, &error));
+    ASSERT_TRUE(!ok.skipErrors);
+    ASSERT_EQ(std::string("cdng"), s(ok.exportFormat));
+}
+
 /* fable key3 B1: two clips that would export to the same name are refused before any export, naming both. */
 TEST(BatchJob, RefusesClipsThatExportToTheSameName)
 {
@@ -915,8 +967,12 @@ TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
         o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_PROGRESS ") + name + QStringLiteral(" frames=3/4 elapsed=0.1"));
         exact("RENDER_PROGRESS", o);
         if( o.value("frame").toInt() != 3 || o.value("total").toInt() != 4 ) wrong += at + "RENDER_PROGRESS-count ";
-        exact("RENDER_CANCELLED", BatchProgressJson::translate(
-            QStringLiteral("[BATCH] RENDER_CANCELLED ") + name + QStringLiteral(" frames=3/4 partial_removed=1")));
+        /* r5 (fable r4 B1): the runner's real record, whose partial path carries the clip name (BatchRunner.cpp:614) */
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_CANCELLED ") + name
+            + QStringLiteral(" frames=3/4 partial_removed=D:/o/") + name + QStringLiteral(".mlvapp-partial.mov"));
+        exact("RENDER_CANCELLED", o);
+        if( o.value("partial_removed").toString() != QStringLiteral("D:/o/") + name + QStringLiteral(".mlvapp-partial.mov") )
+            wrong += at + "RENDER_CANCELLED-path ";
         exact("RENDER_VERIFIED", BatchProgressJson::translate(
             QStringLiteral("[BATCH] RENDER_VERIFIED ") + name + QStringLiteral(" decoded_frames=4 decoded_duration=0.2 "
             "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=C:/Program Files/ffprobe probe_source=ffprobe "
@@ -938,6 +994,79 @@ TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
     }
     ASSERT_EQ(std::string(), wrong);
     ASSERT_EQ(10 + 100 + 1000, checked);
+    BatchProgressJson::resetForTests();
+}
+
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r5, fable r4 B1 (BatchProgressJson.cpp:128, :529-574, plausibleRecord; claim at
+ * BatchProgressJson.h:73): the runner prints "[BATCH] RENDER_CANCELLED <clip> frames=<n>/<m> partial_removed=<path>"
+ * (BatchRunner.cpp:614), and the path is <output dir>/<clip base name>.mlvapp-partial.<ext>
+ * (BatchRenderedVideoPlan.cpp:3173-3188), so it carries the clip name, spaces and key-like text included. The
+ * translator used to type it as one \S+ token with no tail key. Three faces from the runner's real record, then a
+ * property over clip names of 1..3 key-like pieces, with and without the current clip: the clip whole, the path whole,
+ * frame/total typed, no forged field; or, with no current clip and only where the name itself holds the record's fixed
+ * fields, the typed mark clipAmbiguous. */
+TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
+{
+    const QString record = QStringLiteral("[BATCH] RENDER_CANCELLED A frames=0 frames=3/4 partial_removed=D:/o/A frames=0.mlvapp-partial.mov");
+    const std::string path("D:/o/A frames=0.mlvapp-partial.mov");
+    /* face 1: no current clip */
+    BatchProgressJson::resetForTests();
+    QJsonObject o = BatchProgressJson::translate(record);
+    ASSERT_EQ(std::string("render"), s(o.value("event").toString()));
+    ASSERT_EQ(std::string("cancelled"), s(o.value("stage").toString()));
+    ASSERT_EQ(std::string("A frames=0"), s(o.value("clip").toString()));
+    ASSERT_TRUE(!o.contains("clipAmbiguous"));
+    ASSERT_EQ(path, s(o.value("partial_removed").toString()));
+    ASSERT_EQ(3, o.value("frame").toInt());
+    ASSERT_EQ(4, o.value("total").toInt());
+    ASSERT_TRUE(!o.contains("frames"));
+    /* face 2: the clip known */
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("A frames=0"));
+    o = BatchProgressJson::translate(record);
+    ASSERT_EQ(std::string("A frames=0"), s(o.value("clip").toString()));
+    ASSERT_EQ(path, s(o.value("partial_removed").toString()));
+    ASSERT_TRUE(!o.contains("frames"));
+    ASSERT_EQ(3, o.value("frame").toInt());
+    /* face 3: a known string spanning a genuine RENDER_CANCELLED record for a clip with a space is framing-ambiguous */
+    BatchProgressJson::resetForTests();
+    BatchProgressJson::setCurrentClip(QStringLiteral("My Clip"));
+    const QString genuine = QStringLiteral("[BATCH] RENDER_CANCELLED My Clip frames=1/2 partial_removed=/tmp/My Clip.mlvapp-partial.mov");
+    BatchProgressJson::setStartPaths(QStringLiteral("/c/A"), QStringLiteral("/tmp/x\n") + genuine, QString());
+    QList<QJsonObject> events = BatchProgressJson::translateText(QStringLiteral("[BATCH] WARNING cannot create /tmp/x\n") + genuine + QStringLiteral("\n"));
+    ASSERT_EQ(1, events.size());
+    ASSERT_EQ(std::string("framing-ambiguous"), s(events.at(0).value("event").toString()));
+    /* the genuine record alone reads whole */
+    events = BatchProgressJson::translateText(genuine + QStringLiteral("\n"));
+    ASSERT_EQ(1, events.size());
+    ASSERT_EQ(std::string("My Clip"), s(events.at(0).value("clip").toString()));
+    ASSERT_EQ(std::string("/tmp/My Clip.mlvapp-partial.mov"), s(events.at(0).value("partial_removed").toString()));
+
+    const QStringList pieces = { QStringLiteral("A"), QStringLiteral(" "), QStringLiteral(" frames=0"),
+                                 QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed=x"), QStringLiteral(" 3/4") };
+    std::string wrong;
+    int checked = 0;
+    for( const QString &name : piecesUpTo(pieces, 3) )
+    {
+        const QString partial = QStringLiteral("D:/o/") + name + QStringLiteral(".mlvapp-partial.mov");
+        const QString line = QStringLiteral("[BATCH] RENDER_CANCELLED ") + name + QStringLiteral(" frames=3/4 partial_removed=") + partial;
+        for( const QString &clip : { QString(), name } )
+        {
+            BatchProgressJson::resetForTests();
+            BatchProgressJson::setCurrentClip(clip);
+            o = BatchProgressJson::translate(line);
+            const std::string at = "[" + s(name) + "|" + s(clip) + "] ";
+            const bool marked = o.value("clipAmbiguous").toBool();
+            if( marked && ( !clip.isEmpty() || !name.contains(QStringLiteral(" partial_removed=")) ) ) wrong += at + "mark ";
+            if( !marked && ( o.value("clip").toString() != name || o.value("partial_removed").toString() != partial
+                             || o.value("frame").toInt() != 3 || o.value("total").toInt() != 4 || o.size() != 6 ) )
+                wrong += at + "clip=" + s(o.value("clip").toString()) + " path=" + s(o.value("partial_removed").toString()) + " ";
+            if( wrong.size() > 600 ) break;
+        }
+        ++checked;
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(6 + 36 + 216, checked);
     BatchProgressJson::resetForTests();
 }
 
