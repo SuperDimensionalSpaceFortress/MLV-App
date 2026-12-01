@@ -893,7 +893,8 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 0.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 0.1,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 0.1,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
+   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2
   },
   "ubuntu": {
    "tools.repo_hygiene.test_analyze_frame_telemetry_na.AllNaFieldTests": 0.2,
@@ -1787,7 +1788,8 @@
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR6Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardR7Tests": 2.0,
    "tools.repo_hygiene.test_wmi_create_hidden_guard.WmiCreateHiddenGuardTests": 2.0,
-   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0
+   "tools.repo_hygiene.test_workflow_pwsh_exit_guard.WorkflowPwshExitGuardTests": 0.0,
+   "tools.repo_hygiene.test_app_play_scan_main_pins.MainPinsRefuseADisagreeingMainCpp": 0.2
   }
  },
  "unit": "module.Class"

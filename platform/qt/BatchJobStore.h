@@ -1,0 +1,114 @@
+#ifndef BATCHJOBSTORE_H
+#define BATCHJOBSTORE_H
+
+/* IN-APP-BATCH-QUEUE-1: the persistent batch queue (Phase 1).
+ *
+ * The queue lives in one directory (the app data dir's "batch-queue"): queue.json is the ordered job list
+ * with each job's state and progress, written atomically on every change; jobs/<id>.json is the job file
+ * the child `MLVApp --batch --job ... --progress-json` runs (the same document the CLI reads, via
+ * batch_job); jobs/<id>/ holds the per-clip receipts the GUI wrote for it.
+ *
+ * Widget-free and QtCore-only, so the console suite tests the state machine and the progress arithmetic
+ * (per-job frames, fps, ETA; the cumulative bar weighted by frames) without a window. */
+
+#include "../../src/batch/BatchTypes.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QMap>
+#include <QString>
+
+enum class QueuedJobState { Queued, Running, Paused, Done, Failed, Cancelled };
+
+struct QueuedJob
+{
+    BatchJob job;
+    QueuedJobState state = QueuedJobState::Queued;
+
+    /* Progress across all the job's clips. framesTotal starts as the GUI's estimate (the receipt's cut
+     * range) and is replaced by the child's own totals as its frame events arrive. */
+    qint64 framesDone = 0;
+    qint64 framesTotal = 0;
+    double fps = 0.0;
+    qint64 etaMs = -1;
+    int exitCode = -1;
+    QString message;
+
+    /* Run-local (not persisted): per-clip counts and the rate window of the current child. */
+    QMap<QString, qint64> clipDone;
+    QMap<QString, qint64> clipTotal;
+    int clipOccurrence = 0; /* sol r4b A7: FILE events seen in this run; keys clipDone/clipTotal */
+    QMap<QString, qint64> clipCredit; /* sol r5 A3: frames a resumed clip already had on disk */
+    qint64 estimateTotal = 0;
+    qint64 rateStartMs = -1;
+    qint64 rateStartFrames = 0;
+};
+
+class BatchJobStore
+{
+public:
+    static constexpr const char *kSchema = "mlvapp.batch-queue/1";
+
+    explicit BatchJobStore( const QString &directory );
+
+    QString directory() const { return m_directory; }
+    QString queueFilePath() const;
+    QString jobFilePath( const QString &id ) const;
+    QString receiptPathFor( const QString &id, int clipIndex ) const;
+
+    /* Load queue.json. A job that was Running when the app stopped comes back Paused (it resumes with
+     * --resume). A missing file is an empty queue, not an error. */
+    bool load( QString *error );
+    /* Write queue.json atomically. */
+    bool save( QString *error ) const;
+    /* Write jobs/<id>.json for a job (atomically). */
+    bool writeJobFile( const QueuedJob &job, QString *error ) const;
+
+    QString newJobId();
+
+    int count() const { return m_jobs.size(); }
+    const QueuedJob &at( int index ) const { return m_jobs.at( index ); }
+    const QList<QueuedJob> &jobs() const { return m_jobs; }
+    int indexOf( const QString &id ) const;
+    QueuedJob *find( const QString &id );
+
+    /* Append a job (Queued, with framesTotal = estimatedFrames). The id must be set and unique. */
+    bool add( const BatchJob &job, qint64 estimatedFrames, QString *error );
+    bool remove( const QString &id );
+    /* Put a removed job back at index (clamped), for a removal whose save failed. */
+    void insert( int index, const QueuedJob &job );
+    /* Move a job by delta places; false at the ends. */
+    bool move( const QString &id, int delta );
+
+    /* The first Queued job in queue order, or empty. */
+    QString nextQueued() const;
+
+    /* Fold one --progress-json event of the job's child into its progress. True when something visible
+     * changed. */
+    static bool applyEvent( QueuedJob *job, const QJsonObject &event );
+    /* Reset run-local progress before a (re)start. */
+    static void resetRun( QueuedJob *job );
+
+    /* The cumulative bar: frames done over frames total across every job that is not Cancelled, so a long
+     * clip weighs more than a short one. Done jobs count as complete. 0..1. */
+    static double cumulativeFraction( const QList<QueuedJob> &jobs );
+    static qint64 cumulativeFramesDone( const QList<QueuedJob> &jobs );
+    static qint64 cumulativeFramesTotal( const QList<QueuedJob> &jobs );
+    /* Remaining time for the queue at the current rate of the running jobs, -1 when unknown. */
+    static qint64 cumulativeEtaMs( const QList<QueuedJob> &jobs );
+
+    static QString stateName( QueuedJobState state );
+    static QueuedJobState stateFromName( const QString &name );
+    static bool isFinished( QueuedJobState state );
+    static bool isSafeJobId( const QString &id ); /* sol r5 A2: letters, digits, '-', '_' */
+
+private:
+    QString m_directory;
+    QList<QueuedJob> m_jobs;
+    /* sol r6 A4: queue.json entries this build cannot read (not an object, a job fromJson refuses, an unsafe or
+     * repeated id). They are not listed, but save() writes them back verbatim, so a save never erases them. */
+    QJsonArray m_unreadable;
+};
+
+#endif // BATCHJOBSTORE_H

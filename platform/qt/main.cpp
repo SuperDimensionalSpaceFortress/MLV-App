@@ -71,6 +71,18 @@ static bool hasPlaybackProfileFlag(int argc, char *argv[])
     return false;
 }
 
+/* BATCH-RECEIPT-ENGINE-UNIFY-1: --receipt-parity renders one frame through the real GUI receipt path
+ * (MainWindow::setSliders) and through the headless engine (ReceiptApplier + ReceiptGradeApplier) and compares
+ * the pixels. It constructs a MainWindow, so it is an automation run and the hub-VM guard refuses it there. */
+static bool hasReceiptParityFlag(int argc, char *argv[])
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        if (std::strcmp(argv[i], "--receipt-parity") == 0) return true;
+    }
+    return false;
+}
+
 static bool hasGuiPlaybackSmokeFlag(int argc, char *argv[])
 {
     for (int i = 1; i < argc; ++i)
@@ -1212,6 +1224,51 @@ static int runPlaybackProfile(QApplication &app)
     return window.runHeadlessPlaybackProfile(options);
 }
 
+static int runReceiptParity(QApplication &app)
+{
+    if (hubHostPlaybackRefused()) return hub_host_playback_guard::kRefusalExitCode;
+    QCommandLineParser parser;
+    parser.setApplicationDescription(
+        QStringLiteral("MLVApp receipt parity - one frame through the GUI receipt path and through the headless batch engine, compared pixel by pixel."));
+    parser.addOption(QCommandLineOption(QStringLiteral("receipt-parity"), QStringLiteral("Run the receipt parity check.")));
+    const QCommandLineOption inputOpt(QStringList() << QStringLiteral("i") << QStringLiteral("input"),
+                                      QStringLiteral("Input clip."), QStringLiteral("path"));
+    const QCommandLineOption receiptOpt(QStringList() << QStringLiteral("r") << QStringLiteral("receipt"),
+                                        QStringLiteral("Receipt (.marxml) to apply on both paths."), QStringLiteral("file"));
+    const QCommandLineOption frameOpt(QStringLiteral("frame"), QStringLiteral("0-based frame index (default 0)."),
+                                      QStringLiteral("index"), QStringLiteral("0"));
+    const QCommandLineOption outputOpt(QStringList() << QStringLiteral("o") << QStringLiteral("output"),
+                                       QStringLiteral("JSON report path."), QStringLiteral("path"));
+    parser.addOption(inputOpt);
+    parser.addOption(receiptOpt);
+    parser.addOption(frameOpt);
+    parser.addOption(outputOpt);
+    parser.process(app);
+    if( !parser.isSet(inputOpt) || !parser.isSet(receiptOpt) || !parser.isSet(outputOpt) )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --input, --receipt and --output are required.\n";
+        return 2;
+    }
+
+    /* sol r3 A5: --frame abc, 1.5 or 4294967295 is refused (exit 2), never read as frame 0. */
+    bool frameOk = false;
+    const int frameIndex = parser.value(frameOpt).trimmed().toInt(&frameOk, 10);
+    if( !frameOk || frameIndex < 0 )
+    {
+        QTextStream(stderr) << "[PARITY] ERROR: --frame must be a 0-based frame number, got '"
+                            << parser.value(frameOpt) << "'.\n";
+        return 2;
+    }
+
+    QByteArray appName = QCoreApplication::applicationFilePath().toLocal8Bit();
+    char *parityArgv[] = { appName.data(), nullptr };
+    int parityArgc = 1;
+    MainWindow window(parityArgc, parityArgv);
+    window.hide();
+    return window.runReceiptParity(parser.value(inputOpt), parser.value(receiptOpt),
+                                   frameIndex, parser.value(outputOpt));
+}
+
 static int runGuiPlaybackSmoke(QApplication &app)
 {
     if (hubHostPlaybackRefused()) return hub_host_playback_guard::kRefusalExitCode;
@@ -1888,6 +1945,7 @@ int main(int argc, char *argv[])
     // saves reaches the owner's interactive settings. Done before the first QSettings anywhere (CrashForensics too).
     // Fail closed: an automation run that cannot get its own store does not start.
     const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)
+        || hasReceiptParityFlag(argc, argv)
         || qEnvironmentVariableIntValue("MLVAPP_AUTOPLAY_SECONDS") > 0;
     // HUB-VM-NO-LOCAL-PLAYBACK-1: refused before the run-scoped settings store, CrashForensics or any window exists.
     // r3: every start that constructs a MainWindow is guarded, the ordinary GUI launch included; only the headless
@@ -1931,7 +1989,7 @@ int main(int argc, char *argv[])
     bool profile_playback = hasPlaybackProfileFlag(argc, argv);
     bool gui_playback_smoke = hasGuiPlaybackSmokeFlag(argc, argv);
     const bool normal_gui =
-        !batch && !trim_mlv && !profile_playback && !gui_playback_smoke;
+        !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
 
     if (normal_gui && CrashForensics::cudaPlaybackProfilingSettingsEnabled())
     {
@@ -2067,6 +2125,12 @@ int main(int argc, char *argv[])
     {
         a.setQuitOnLastWindowClosed(false);
         return runGuiPlaybackSmoke(a);
+    }
+
+    if (hasReceiptParityFlag(argc, argv))
+    {
+        a.setQuitOnLastWindowClosed(false);
+        return runReceiptParity(a);
     }
 
     /* Normal GUI mode — unchanged */

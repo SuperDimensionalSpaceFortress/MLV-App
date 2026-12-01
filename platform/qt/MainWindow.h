@@ -95,6 +95,8 @@ class SourceWriteGuard;
 }
 
 class QAction;
+class BatchManager;
+class BatchPanel;
 class QElapsedTimer;
 class QScreen;
 class QWindow;
@@ -249,6 +251,9 @@ public:
     };
 
     int runHeadlessPlaybackProfile(const PlaybackProfileOptions & options);
+    /* BATCH-RECEIPT-ENGINE-UNIFY-1: one frame through setSliders and through the headless engine, compared
+     * pixel by pixel; writes a JSON report. 0 = identical, 1 = differs, 3 = clip, 5 = receipt. */
+    int runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath);
     int runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options);
 
 protected:
@@ -2510,6 +2515,13 @@ private:
     void focusPixelCheckAndInstallation( void );
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
+    //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).
+    void showBatchQueue( void );
+    void batchQueueAddClips( const QStringList &paths );
+    bool writeReceiptFile( const QString &fileName, ReceiptSettings *receipt );
+    BatchManager *m_pBatchManager = nullptr;
+    BatchPanel *m_pBatchPanel = nullptr;
+    QString m_batchPersistWarning;
     void listViewSessionUpdate( void );
     void checkDiskFull( QString path );
 
