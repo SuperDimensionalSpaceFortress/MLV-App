@@ -42,7 +42,7 @@ $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
 $clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
 $budgetMs = [long]$TimeoutSeconds * 1000
 $khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
-function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}  ]', '?' }
+function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}\u2028\u2029]', '?' }
 # Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
 # a budget computed earlier can never go stale (adversary r1 pass 3 A2).
 function Test-UmSshExpired { $clock.ElapsedMilliseconds -ge $budgetMs }
@@ -55,8 +55,9 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 
 # Key resolution. Only existence is tested, as a filesystem file (a provider path such as Env:X is
 # never a key), and each check is bounded by what is left of -TimeoutSeconds (a stalled UNC stat
-# cannot outlive it). Candidate paths are built with System.IO.Path, never a provider cmdlet, so a
-# malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
+# cannot outlive it). Candidate paths are built by string concatenation, never Path.Combine (which
+# throws on an illegal character under Windows PowerShell 5.1, adversary r2 A1) or a provider cmdlet,
+# so a malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
 # as the base Test-Path resolved it (against the PowerShell location, ~ = home) by the session's own
 # path API, which exists on Windows PowerShell 5.1 and PowerShell 7 alike and never touches the disk
 # (adversary r1 pass 3 A1). The key file is never read, copied or moved; only its full path reaches ssh -i.
@@ -78,9 +79,9 @@ $tried = [System.Collections.Generic.List[string]]::new()
 $key = $null
 $candidates = if ($KeyPath) { @($KeyPath) } else {
     @(
-        [System.IO.Path]::Combine($repo, '.claude-state', 'ssh', 'ultra-magnus_id'),
+        ($repo.TrimEnd('\', '/') + '\.claude-state\ssh\ultra-magnus_id'),
         $env:MLV_UM_SSH_KEY,
-        $(if ($env:USERPROFILE) { [System.IO.Path]::Combine($env:USERPROFILE, '.ssh', 'id_ed25519_fleet') })
+        $(if ($env:USERPROFILE) { $env:USERPROFILE.TrimEnd('\', '/') + '\.ssh\id_ed25519_fleet' })
     )
 }
 if (-not $KeyPath -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KEY (unset)') }
