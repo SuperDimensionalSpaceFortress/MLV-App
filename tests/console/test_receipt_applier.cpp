@@ -5,6 +5,7 @@
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchLogger.h"
@@ -17,6 +18,7 @@
 #include <QHash>
 #include <QProcess>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include <cmath>
@@ -6819,4 +6821,63 @@ TEST(BatchRunner, PerClipReceiptCopyDoesNotMutateSharedBaseReceipt)
     ASSERT_EQ(-1, base.rawBlack());
     ASSERT_EQ(-1, base.rawWhite());
     ASSERT_FALSE(base.lookAssistBaselineValid());
+}
+
+/* sol r3 A7: the ranges the headless engine clamps receipt values to are the MainWindow.ui slider ranges.
+ * A property missing from a widget's block takes Qt's default (minimum 0, maximum 99). */
+TEST(ReceiptApplier, GradeSliderRangesMatchMainWindowUi)
+{
+    QFile file( repo_file_path( QStringLiteral("platform/qt/MainWindow.ui") ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString ui = QString::fromUtf8( file.readAll() );
+    const QRegularExpression minimum( QStringLiteral("<property name=\"minimum\">\\s*<number>(-?\\d+)</number>") );
+    const QRegularExpression maximum( QStringLiteral("<property name=\"maximum\">\\s*<number>(-?\\d+)</number>") );
+    std::string wrong;
+    for( const receipt_grade::SliderRange &range : receipt_grade::kSliderRanges )
+    {
+        const int at = ui.indexOf( QStringLiteral("name=\"%1\"").arg( QLatin1String( range.widget ) ) );
+        if( at < 0 ) { wrong += std::string( range.widget ) + "(missing) "; continue; }
+        int end = ui.indexOf( QStringLiteral("<widget "), at );
+        if( end < 0 ) end = ui.size();
+        const QString block = ui.mid( at, end - at );
+        const QRegularExpressionMatch a = minimum.match( block );
+        const QRegularExpressionMatch b = maximum.match( block );
+        const int uiMin = a.hasMatch() ? a.captured( 1 ).toInt() : 0;
+        const int uiMax = b.hasMatch() ? b.captured( 1 ).toInt() : 99;
+        if( uiMin != range.minimum || uiMax != range.maximum )
+            wrong += std::string( range.widget ) + "(" + std::to_string( uiMin ) + ".." + std::to_string( uiMax ) + ") ";
+    }
+    ASSERT_EQ( std::string(), wrong );
+}
+
+TEST(ReceiptApplier, ClampsReceiptValuesToTheGuiSliders)
+{
+    ReceiptSettings r;
+    r.setSaturation( 200 );
+    r.setVibrance( -500 );
+    r.setExposure( 900 );
+    r.setCaRadius( 0 );
+    r.setLutStrength( 250 );
+    r.setContrast( 40 );
+    ASSERT_EQ( -1, r.temperature() );
+    ReceiptApplier::clampToGuiRanges( &r );
+    ASSERT_EQ( 100, r.saturation() );
+    ASSERT_EQ( -100, r.vibrance() );
+    ASSERT_EQ( 400, r.exposure() );
+    ASSERT_EQ( 0, r.caRadius() ); /* sol r4b A1: CA goes to its handler unclamped */
+    ASSERT_EQ( 100, (int)r.lutStrength() );
+    ASSERT_EQ( 40, r.contrast() );
+    ASSERT_EQ( -1, r.temperature() ); /* as shot is resolved later, from the clip */
+    /* sol r4b A1: setSliders calls these handlers with the receipt value, so the GUI processes it unclamped */
+    r.setTemperature( 50000 );
+    r.setTint( 150 );
+    r.setCaRed( 99 );
+    r.setVignetteRadius( 300 );
+    r.setDeflickerTarget( 99999 );
+    ReceiptApplier::clampToGuiRanges( &r );
+    ASSERT_EQ( 50000, r.temperature() );
+    ASSERT_EQ( 150, r.tint() );
+    ASSERT_EQ( 99, r.caRed() );
+    ASSERT_EQ( 300, r.vignetteRadius() );
+    ASSERT_EQ( 99999, r.deflickerTarget() );
 }
