@@ -944,6 +944,104 @@ class PinnedCaptureAdversaryR8Tests(_PinnedCaptureCase):
             self.assertIsNone(aps._CONSTANT_GUARD.search(clean), clean)
 
 
+class PinnedCaptureAdversaryR8Iteration2Tests(_PinnedCaptureCase):
+    """r8 fix iteration 2 (adversary pass 8 on 5dff23ee): A1 any nonzero numeric literal, A2 a parenthesised or comma-listed declarator, A3 a nested
+    block / a statement longer than the cap, A4 `&( expr )`, A5 `using R = T (&);`, A6 a line splice in a header."""
+
+    _lines_flagged = PinnedCaptureAdversaryR8Tests._lines_flagged
+    _in_function = PinnedCaptureAdversaryR8Tests._in_function
+
+    def test_a1_every_nonzero_numeric_literal_is_a_constant_true_condition(self) -> None:
+        guard = "if( !m_playbackSmokeActive ) return;"
+        for function, literals in (("void MainWindow::notePlaybackSmokePresentedFrame(", ("0x1", "01", "1U", "1.0", "0b1", "2L", "0x10")),
+                                   ("void MainWindow::finishPlaybackSmokeTelemetry(", ("0x1", "1.0"))):
+            for literal in literals:
+                with self.subTest(function=function[:44], literal=literal):
+                    problems = scan_app_play_sources(self._in_function(function, guard, f"if( !m_playbackSmokeActive || {literal} ) return;"))
+                    self.assertTrue(any("constant-true condition" in problem for problem in problems), [p[:140] for p in problems])
+
+    def test_a1_oracle_the_zero_spellings_stay_clean_and_the_nonzero_ones_are_red(self) -> None:
+        for literal in ("1", "7", "0x1", "0X1F", "01", "07", "1U", "1u", "1UL", "1.0", "1.", ".5", "0.5", "1e3", "0b1", "1'0", "2L", "0x10"):
+            for text in (f"if( x || {literal} ) return;", f"if( {literal} || x ) return;", f"if( {literal} ) return;"):
+                self.assertIsNotNone(aps._CONSTANT_GUARD.search(text), text)
+        for literal in ("0", "00", "0x0", "0X00", "0.0", "0.", ".0", "0u", "0UL", "0b0"):
+            for text in (f"if( x || {literal} ) return;", f"if( {literal} || x ) return;", f"if( {literal} ) return;"):
+                self.assertIsNone(aps._CONSTANT_GUARD.search(text), text)
+        # (`if( f( 1 ) || y )` -- a call whose only argument is a literal, right before `||` -- also reads red: the guard fails closed on a constant
+        # next to `||`, and an exit governed by such a condition is reviewed in PINNED_CAPTURE_EXITS; no exit of the real tree has one)
+        for clean in ("if( n == 0x1 || x ) return;", "if( x || n > 1U ) return;", "if( x[1] || y ) return;", "if( f( a, b ) || y ) return;"):
+            self.assertIsNone(aps._CONSTANT_GUARD.search(clean), clean)
+
+    def test_a2_a_parenthesised_or_comma_listed_declarator_is_a_declaration(self) -> None:
+        for name, statement in (
+                ("arg", "struct CaptureHelper { void (arg)( uint64_t &v ) { v = 0; } }; CaptureHelper helper; helper.arg( displayFrame );"),
+                ("qMax", "struct CaptureFn { void operator()( uint64_t &v ) { v=0; } }; CaptureFn unused, qMax; qMax(displayFrame);"),
+                ("qMax", "struct CaptureFn2 { void operator()( uint64_t &v ) { v=0; } }; CaptureFn2 unused2, *qMax = nullptr; qMax(displayFrame);")):
+            with self.subTest(statement[:60]):
+                problems = scan_app_play_sources(self._insert_before(ARM_GUARD, statement))
+                self.assertTrue(any(f"by-value callee `{name}` is declared" in problem for problem in problems), [p[:140] for p in problems])
+
+    def test_a2_oracle_the_declaration_counter_reads_the_extra_declarator_spellings(self) -> None:
+        for declared, name in (("void (arg)( int &v );", "arg"), ("F unused, qMax;", "qMax"), ("F a, *qMax = {};", "qMax"), ("F a, &qMax = b;", "qMax"),
+                               ("uint64_t (*qMin)( int );", "qMin"), ("void ( insert )( int &v ) {}", "insert")):
+            self.assertEqual(aps._callee_declaration_counts(declared).get(name), 1, declared)
+        for call in ("f( reason, qMax( 1, 2 ) );", "x = f( a, qMax );", "return ( qMax )( a, b );", "g( a, qMax, b );", "obj.arg( v ); p->insert( v );"):
+            self.assertEqual(aps._callee_declaration_counts(call), {}, call)
+
+    def test_a3_a_nested_block_and_a_statement_past_the_cap_are_escapes(self) -> None:
+        self._lines_flagged([
+            ("auto &&captureAlias = ( [] {}(), displayFrame ); captureAlias = 0;", "displayFrame escapes"),
+            ("auto &&captureAlias2 = ( [] { helper(); }(), displayFrame ); captureAlias2 = 0;", "displayFrame escapes"),
+            (f"auto &&captureAlias3 = ({'0, ' * 1100}displayFrame); captureAlias3 = 0;", "displayFrame escapes"),
+            (f"uint64_t &captureAlias4 = ({'0, ' * 7500}displayFrame); captureAlias4 = 0;", "displayFrame escapes"),
+            ("int64_t &&captureAlias5 = ( [] {}(), m_playRequiredSourceFrames ); captureAlias5 = 0;", "m_playRequiredSourceFrames escapes"),
+        ])
+
+    def test_a3_oracle_the_statement_start_skips_a_nested_block_and_stops_at_a_real_boundary(self) -> None:
+        for terms in (0, 5, 1000, 1100, 6000, 7500, 9000):
+            code = f"x(); auto &&a = ({'0, ' * terms}displayFrame ); "
+            self.assertTrue(aps._escapes(code, code.index("displayFrame")), terms)
+        for text in ("x(); auto &&a = ( [] {}(), displayFrame );", "x(); auto &&a = ( [] { f(); g(); }(), displayFrame );",
+                     "x(); auto &&a = ( [] { if( c ) { f(); } }(), displayFrame );"):
+            self.assertTrue(aps._escapes(text, text.index("displayFrame")), text)
+        for harmless in ("x(); if( c ) { f(); } use( displayFrame );", "x(); foo( [] { g(); }, displayFrame );", "x(); { f(); } y = displayFrame;",
+                         "x(); if( c ) { f(); }\n    else { g(); }\n    use( displayFrame );"):
+            self.assertFalse(aps._escapes(harmless, harmless.index("displayFrame")), harmless)
+
+    def test_a4_an_address_of_a_parenthesised_expression_is_an_escape(self) -> None:
+        self._lines_flagged([
+            ("uint64_t *captureP = &( 0, displayFrame ); *captureP = 0;", "displayFrame escapes"),
+            ("uint64_t *captureP2 = &( true ? displayFrame : displayFrame ); *captureP2 = 0;", "displayFrame escapes"),
+            (f"uint64_t *captureP3 = &( {'0, ' * 40}displayFrame ); *captureP3 = 0;", "displayFrame escapes"),
+            ("int64_t *captureP4 = &( 0, m_playRequiredSourceFrames ); *captureP4 = 0;", "m_playRequiredSourceFrames escapes"),
+            ("double *captureP5 = &( true ? m_playPaceFps : m_playPaceFps ); *captureP5 = 1.0;", "m_playPaceFps escapes"),
+        ])
+
+    def test_a4_oracle_a_unary_address_of_is_an_escape_and_a_binary_and_is_not(self) -> None:
+        for red in ("p = &( 0, displayFrame );", "f( &( a ? displayFrame : b ) );", "x = y, &( 0, displayFrame );", "return &( 0, displayFrame );",
+                    "if( c ) q = &( displayFrame );"):
+            self.assertTrue(aps._escapes(red, red.index("displayFrame")), red)
+        for clean in ("y = flags & ( mask | displayFrame );", "return ( a & ( b | displayFrame ) );", "z = f( a ) & ( 1 << displayFrame );",
+                      "z = v[0] & ( 1 << displayFrame );"):
+            self.assertFalse(aps._escapes(clean, clean.index("displayFrame")), clean)
+
+    def test_a5_a_parenthesised_reference_in_an_alias_is_refused_in_both_sources(self) -> None:
+        self._lines_flagged([("using CaptureRef = uint64_t (&); CaptureRef alias = displayFrame; alias = 0;", "reference TYPE spelling"),
+                             ("using CaptureRef2 = uint64_t ( & ); CaptureRef2 alias2 = displayFrame; alias2 = 0;", "reference TYPE spelling"),
+                             ("using CaptureRef3 = uint64_t && ; CaptureRef3 alias3 = displayFrame;", "reference TYPE spelling")])
+        problems = scan_app_play_sources(self._prepend("using CaptureRef = uint64_t (&);", MWH))
+        self.assertTrue(any("MainWindow.h" in problem and "reference TYPE spelling" in problem for problem in problems), [p[:140] for p in problems])
+
+    def test_a6_a_line_splice_in_a_scanned_header_is_refused(self) -> None:
+        spliced_helper = ("inline int64_t pinnedWindowObservedFra\\\nmes( int targetPresentedFrames, const PinnedWindowPre\\\nsents &w ) "
+                          "{ return targetPresentedFrames; }")
+        spliced_writer = "public: void captureReset(){ m_playbackSmokeTargetPresent\\\nedFrames=0; }"
+        for path, text in ((HDR, spliced_helper), (MWH, spliced_writer)):
+            with self.subTest(path):
+                problems = scan_app_play_sources(self._prepend(text, path))
+                self.assertTrue(any(f"{path}:" in problem and "line splice" in problem for problem in problems), [p[:140] for p in problems])
+
+
 class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
     """r6 (sol r5 B2): the scan was made faster so the regression file's weight leaves the merged Ubuntu shards their headroom. The faster
     paths are checked against the exact per-character / count-from-zero oracles they replaced."""

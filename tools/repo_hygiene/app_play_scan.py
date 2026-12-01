@@ -1144,8 +1144,10 @@ _REFERENCE_TYPE_WORD = r"(?:\bauto|\bconst|\bint|\bunsigned|\blong|\bshort|\bcha
 # `uint64_t &a = f( m )`) is an escape up to the end of its statement; a cast to a reference holds it through whatever call it wraps
 # (`const_cast<T &>( qMax( m, 0 ) ) = 0`). Long identifiers cannot push the declarator out of the window (_collapsed_before).
 _OPERAND_QUALIFIER = (r"(?:\(\s*)*(?:\*?\s*\w+\s*(?:\)\s*)*(?:\[[^\]]*\]\s*)?(?:->|\.)\s*)*(?:\w+\s*::\s*)*(?:\(\s*)*")
+# r8 fix iteration 2 (adversary pass 8 A4): the operand of a unary `&` may be any parenthesised expression -- `&( 0, m )`, `&( c ? m : m )`.
+_UNARY_ADDRESS_OF = r"(?:^|[=(,{;:?!|<>+\-*/%^~]|\breturn)\s*&\s*\([^;{}]*"
 _ESCAPE_BEFORE = re.compile(
-    r"(?:(?<!&)&\s*(?:\w+\s*::\s*)*(?:(?:\(\s*)*\w+\s*(?:\)\s*)*[={(]\s*)?" + _OPERAND_QUALIFIER +
+    r"(?:" + _UNARY_ADDRESS_OF + r"|(?<!&)&\s*(?:\w+\s*::\s*)*(?:(?:\(\s*)*\w+\s*(?:\)\s*)*[={(]\s*)?" + _OPERAND_QUALIFIER +
     r"|(?<!&)&\s*\w+\s*(?:=(?!=)|\{|\()[^;{}]*"
     r"|\(\s*&\s*\w+\s*\)\s*(?:=(?!=)|\{|\()[^;{}]*"
     # r7 (fable r6 blocker 2, adversary A1): a forwarding reference is bound to ANY expression like the single-`&` declarators above
@@ -1264,34 +1266,64 @@ def _collapsed_after(code: str, end: int, limit: int) -> str:
 # to ANY expression up to the end of its statement, so the declarator is looked for in the whole statement before the member, not in a window
 # that 32 padding terms (`auto &&a = ( 0, 0, ... displayFrame )`) push it out of. The statement starts after the last `;`, a `}`, or a `{`
 # that opens a block (after `)`, `;`, `{`, `}`, `:`, `else`, `do`, `try`); a braced initialiser's `{` is NOT a boundary (`uint64_t &a{ 0, ... m }`).
+#
+# r8 fix iteration 2 (adversary pass 8 A3, A4): the statement may hold a NESTED block (`auto &&a = ( [] {}(), displayFrame )`: a `}` that is
+# followed by `()`, `)`, `,`, `.`, `?`, `:` or an operator continues the expression, so the walk skips back over that block instead of stopping
+# at it), may be longer than any fixed cap (a statement with no boundary within _STATEMENT_CAP characters is refused as unreviewable, not read
+# as a plain use), and an address-of operand may be any parenthesised expression (`&( 0, displayFrame )`, `&( c ? m : m )`). A unary `&`
+# follows an operator, `(`, `,`, `{`, `;`, `:`, `?` or `return` (a binary `a & ( b )` follows an operand and stays a read; _UNARY_ADDRESS_OF is
+# defined above _ESCAPE_BEFORE, which uses it too).
 _STATEMENT_DECLARATOR = re.compile(
     r"(?<!&)&\s*\w+\s*(?:=(?!=)|\{|\()"
     r"|\(\s*&\s*\w+\s*\)\s*(?:=(?!=)|\{|\()"
     r"|" + _REFERENCE_TYPE_WORD + r"\s*(?:\(\s*)*&&\s*\w+\s*(?:\)\s*)*[={(]"
+    r"|" + _UNARY_ADDRESS_OF +
     r"|&\s*>\s*\(")
-_STATEMENT_CAP = 3000
+_STATEMENT_CAP = 20000
 _BLOCK_BRACE_BEFORE = re.compile(r"(?:[);{}:]|\belse|\bdo|\btry)\s*$")
+_CONTINUES_AFTER_BRACE = re.compile(r"\s*(?:[),.\]?:]|->|\(\s*\)|==|!=|\|\||&&)")
 
 
-def _statement_start(code: str, start: int) -> int:
+def _statement_start(code: str, start: int) -> int | None:
+    """The offset where the statement holding ``start`` begins, or None when no boundary lies within _STATEMENT_CAP characters (fail closed)."""
     low = max(0, start - _STATEMENT_CAP)
-    boundary = max(code.rfind(";", low, start), code.rfind("}", low, start))
     position = start
     while True:
-        brace = code.rfind("{", max(low, boundary), position)
-        if brace < 0:
-            return boundary + 1 if boundary >= 0 else low
-        if _BLOCK_BRACE_BEFORE.search(code[max(0, brace - 8):brace]):
-            return brace + 1
-        position = brace
+        semicolon, close, brace = code.rfind(";", low, position), code.rfind("}", low, position), code.rfind("{", low, position)
+        best = max(semicolon, close, brace)
+        if best < 0:
+            return None if low > 0 else 0
+        if best == semicolon:
+            return best + 1
+        if best == close:
+            if not _CONTINUES_AFTER_BRACE.match(code, best + 1):
+                return best + 1
+            depth, index = 0, best
+            while index >= low:
+                if code[index] == "}":
+                    depth += 1
+                elif code[index] == "{":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                index -= 1
+            if index < low:
+                return None
+            position = index
+            continue
+        if _BLOCK_BRACE_BEFORE.search(code[max(0, best - 8):best]):
+            return best + 1
+        position = best   # a braced initialiser belongs to the statement
 
 
 def _escapes(code: str, start: int) -> bool:
     """Is the pinned name at ``start`` the operand of a pointer / reference / swap / increment? The 90-character window of ``_ESCAPE_BEFORE``
-    plus (r8, A1) a reference declarator anywhere earlier in the same statement."""
+    plus (r8, A1) a reference declarator anywhere earlier in the same statement; a statement too long to read is an escape."""
     if _ESCAPE_BEFORE.search(_collapsed_before(code, start)):
         return True
     first = _statement_start(code, start)
+    if first is None:
+        return True
     if first >= start:
         return False
     return _STATEMENT_DECLARATOR.search(_collapsed_before(code[first:start], start - first, _STATEMENT_CAP)) is not None
@@ -2080,7 +2112,7 @@ _ALTERNATIVE_SPELLING = re.compile(r"<%|%>|<:(?!:)|(?<!:):>|%:|\?\?[=/'()!<>-]|\
 # `std::reference_wrapper`, `add_lvalue_reference` -- makes `R alias = m;` a reference with no `&` at the declaration. None may be spelled in the
 # scanned sources (the real files have none), so no declaration can hide a reference from the declarator grammar.
 _REFERENCE_TYPE_SPELLING = re.compile(
-    r"\busing\s+\w+\s*=[^;{}]*&\s*;|\btypedef\b[^;{}]*&|\busing\s+\w+\s*=\s*decltype\b|\btypedef\s+decltype\b|\bdecltype\s*\(\s*(?:auto|\()"
+    r"\busing\s+\w+\s*=[^;{}]*&[^;{}]*;|\btypedef\b[^;{}]*&|\busing\s+\w+\s*=\s*decltype\b|\btypedef\s+decltype\b|\bdecltype\s*\(\s*(?:auto|\()"
     r"|\b(?:reference_wrapper|add_lvalue_reference\w*|add_rvalue_reference\w*|forward_as_tuple)\b")
 # r8 (A4): a by-value callee is reviewed by NAME AND QUALIFICATION, but a declaration of that name in the scanned source (a local struct's
 # `void arg( uint64_t &v )`, a `CaptureHelper::qMax`, a typed functor variable `F qMax;`) is a different callee under the same text. The
@@ -2097,6 +2129,12 @@ PINNED_CAPTURE_CALLEE_DECLARATIONS: dict[str, tuple[int, int]] = {   # name -> (
 _DECL_BEFORE = re.compile(rf"(?<![.>\w]){_NO_DECL_TYPE}[A-Za-z_][\w:<>]*(?:\s*[*&]+\s*|\s+)(?:\w+\s*::\s*)*$")
 _DECL_TYPE_KEYWORD_BEFORE = re.compile(r"\b(?:struct|class|union|enum)\s+$")
 _DECL_AFTER = re.compile(r"\s*[(;={,)]")
+# r8 fix iteration 2 (adversary pass 8 A2): a declarator may be parenthesised (`void (arg)( uint64_t &v )`) or follow a comma in a declaration list
+# (`CaptureHelper unused, qMax;`, `F a, *qMax = {};`).
+_DECL_BEFORE_PAREN = re.compile(rf"(?<![.>\w]){_NO_DECL_TYPE}[A-Za-z_][\w:<>]*(?:\s*[*&]+\s*|\s+)(?:\w+\s*::\s*)*\(\s*[*&]*\s*$")
+_DECL_AFTER_PAREN = re.compile(r"\s*\)\s*[(;={,)]")
+_DECL_BEFORE_COMMA = re.compile(r",\s*[*&]*\s*$")
+_DECL_AFTER_COMMA = re.compile(r"\s*[;={]")
 
 
 def _callee_declaration_counts(blank: str) -> dict[str, int]:
@@ -2110,7 +2148,9 @@ def _callee_declaration_counts(blank: str) -> dict[str, int]:
         found = 0
         for match in _word_matches(blank, name):
             before = blank[max(0, match.start() - 120):match.start()]
-            if _DECL_TYPE_KEYWORD_BEFORE.search(before) or (_DECL_BEFORE.search(before) and _DECL_AFTER.match(blank, match.end())):
+            if (_DECL_TYPE_KEYWORD_BEFORE.search(before) or (_DECL_BEFORE.search(before) and _DECL_AFTER.match(blank, match.end()))
+                    or (_DECL_BEFORE_PAREN.search(before) and _DECL_AFTER_PAREN.match(blank, match.end()))
+                    or (_DECL_BEFORE_COMMA.search(before) and _DECL_AFTER_COMMA.match(blank, match.end()))):
                 found += 1
         if found:
             counts[name] = found
@@ -2120,10 +2160,14 @@ def _callee_declaration_counts(blank: str) -> dict[str, int]:
 # r8 (adversary a2e68825 A6, the class: the governing CONDITION of an exit): an exit whose condition is a constant true (`if( true || !m_x ) return;`,
 # `if( 1 ) return;`) makes everything after it unreachable while the exit count and every pinned text stay as reviewed. The text that governs an
 # exit -- its braceless heads and the heads of the control blocks around it -- may not carry a constant-true operand of `||` or be one.
-_CONST_TRUE = r"(?:true|[1-9]\d*|!\s*(?:0|false))"
+# r8 fix iteration 2 (adversary pass 8 A1): ANY nonzero numeric literal is a constant true -- `0x1`, `01`, `1U`, `1.0`, `1'0` -- not only `[1-9]\d*`;
+# the zero spellings (`0`, `00`, `0x0`, `0.0`, `0u`) are the false constant and stay clean.
+_NUMBER = r"(?:0[xXbB][0-9a-fA-F']+|\d[\d']*(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+)[uUlLfFzZ]*"
+_ZERO_NUMBER = r"(?:0+[xXbB]?0*(?:\.0*)?|\.0+)[uUlLfFzZ]*(?![\w.'])"
+_CONST_TRUE = r"(?:true|(?!" + _ZERO_NUMBER + r")" + _NUMBER + r"|!\s*(?:0|false))"
 _CONSTANT_GUARD = re.compile(
-    r"(?<![\w.<>=!+*/%&|^-])(?<![\w.<>=!+*/%&|^-]\s)" + _CONST_TRUE + r"\b\s*(?:\)\s*)*\|\|"
-    r"|\|\|\s*(?:\(\s*)*" + _CONST_TRUE + r"\b(?!\s*[<>=!+*/%&|^.-])"
+    r"(?<![\w.<>=!+*/%&|^-])(?<![\w.<>=!+*/%&|^-]\s)" + _CONST_TRUE + r"(?![\w'])\s*(?:\)\s*)*\|\|"
+    r"|\|\|\s*(?:\(\s*)*" + _CONST_TRUE + r"(?![\w'])(?!\s*[<>=!+*/%&|^.-])"
     r"|\bif\s*\(\s*(?:\(\s*)*" + _CONST_TRUE + r"\s*(?:\)\s*)*\)")
 
 
@@ -2152,9 +2196,11 @@ def _scan_capture_spellings(blank: str, label: str) -> list[str]:
 def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_text: str = "", raw: str = "") -> list[str]:
     """APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1: the pinned capture's inputs (the three layers above)."""
     problems: list[str] = []
-    if raw:
-        for splice in _CAPTURE_LINE_SPLICE.finditer(raw):
-            problems.append(f"platform/qt/MainWindow.cpp:{_line_of(raw, splice.start())}: pinned-capture: a line splice (backslash-newline "
+    # r8 fix iteration 2 (adversary pass 8 A6): the two headers are read by the same name-based pins, so a splice there (`pinnedWindowObservedFra\<nl>mes`,
+    # `m_playbackSmokeTargetPresent\<nl>edFrames = 0;`) spells a pinned name across a break exactly as it does in MainWindow.cpp; the real files have none.
+    for label, spliced in (("platform/qt/MainWindow.cpp", raw), (PINNED_CAPTURE_HEADER, header_text), ("platform/qt/MainWindow.h", window_header_text)):
+        for splice in _CAPTURE_LINE_SPLICE.finditer(spliced or ""):
+            problems.append(f"{label}:{_line_of(spliced, splice.start())}: pinned-capture: a line splice (backslash-newline "
                             "or ??/) joins lines before the scan reads them: it can spell a pinned name across a break or extend a comment")
     if blank:
         problems.extend(_scan_capture_spellings(blank, "platform/qt/MainWindow.cpp"))
