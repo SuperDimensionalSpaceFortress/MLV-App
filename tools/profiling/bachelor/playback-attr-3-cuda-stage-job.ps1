@@ -49,6 +49,10 @@
 # otherwise (STAGE_REFUSED_STAGED_OTHER_MANIFEST, exit 7), writing nothing into the cache either way.
 # Sound means what the leg job accepts (Assert-AttrCudaBuildManifest plus the three artifact hashes);
 # only a staged build the leg job would refuse is replaced.
+# STAGE-JOB-MANIFEST-DLLPAIR-SHA-1: the INCOMING manifest is judged first, by that same rule, once the stage lock is held and before the guard reads the cache. One the leg job
+# would refuse (no well-formed dllPairManifestSha256, another sourceCommit, a non-boolean pendingSymbolPresence, unparseable) prints
+# STAGE_REFUSED_INCOMING_MANIFEST sha=<12> reason=<ATTRCUDA_BUILD_MANIFEST_*> and exits 8 (step incomingManifestJudge), writing nothing and leaving the cache and the inbox as they were;
+# incoming bytes that are not the baked ones are STAGE_REFUSED_INCOMING_UNREADABLE (exit 7), never a pass.
 
 [CmdletBinding()]
 param(
@@ -327,7 +331,14 @@ $StepLog['sideFileHashes'] = 0
 
 # The manifest's own claims must still agree with the baked set: identical bytes cannot
 # disagree, so this fails only if the baking itself was wrong -- which is worth knowing.
-$arrivedManifest = Get-Content -Raw -LiteralPath $manifestSide | ConvertFrom-Json
+# STAGE-JOB-MANIFEST-DLLPAIR-SHA-1 r2 (r1 SIBLING_SWEEP OPEN): this parse was uncaught, so an inbox manifest that is not JSON (with its sha256 baked) died untyped, exit 1.
+# Typed now, as the other binding refusals are: exit 5, nothing written (the lock is not yet taken).
+try {
+    $arrivedManifest = Get-Content -Raw -LiteralPath $manifestSide | ConvertFrom-Json -ErrorAction Stop
+} catch {
+    Complete-Failed 5 'manifestBinding' "arrived manifest $ManifestName is not parseable JSON: $($_.Exception.Message -replace '\s+', ' ')"
+}
+if ($null -eq $arrivedManifest) { Complete-Failed 5 'manifestBinding' "arrived manifest $ManifestName parses to nothing" }
 $arrivedCommit = [string]$arrivedManifest.sourceCommit
 if ($arrivedCommit.Length -ne $SourceCommit.Length -or -not $arrivedCommit.StartsWith($SourceCommit, [StringComparison]::OrdinalIgnoreCase)) {
     Complete-Failed 5 'manifestBinding' "arrived manifest sourceCommit=$($arrivedManifest.sourceCommit) does not match $SourceCommit"
@@ -416,6 +427,39 @@ try {
 } catch {
     Complete-Failed 7 'stagedBuildGuard' "the job paths could not be rebuilt on the locked root $AgentRoot, so nothing is staged: $($_.Exception.Message)"
 }
+# --- STAGE-JOB-MANIFEST-DLLPAIR-SHA-1: the INCOMING manifest is judged by the leg job's own rule before the first cache write -----
+# The guard below judges only the manifest already in the cache. The manifest about to be published was judged by nothing but the hash and binding checks above, which
+# read its sourceCommit and pendingSymbolPresence and never its dllPairManifestSha256, so a build.json with no well-formed dll-pair binding was published and the leg job
+# (playback-attr-3-cuda-job.ps1) then refused it as ATTRCUDA_BUILD_MANIFEST_DLLPAIR_UNBOUND, after staging said OK and the leg was lost.
+# Here, and not earlier: the stage lock is held and the paths are rebuilt on the locked root, so the refusal is one step with the guard and the publication (no other
+# stager of the sha can slip between them); and not later: the guard reads, retires and reuses the cache, and a refused incoming manifest must leave the cache
+# (sound or not) exactly as it is, which no step after this point can promise. Nothing before this point has written the cache, the work tree or the outbox.
+# The rule is Assert-AttrCudaBuildManifest, embedded verbatim, called as the leg job calls it (this sha, the baked sha256): never a second parser of build.json.
+# The judged bytes are the published bytes: the function reads the inbox file ONCE, hashes those bytes against -ExpectedSha256 and parses those same bytes; the publish
+# copy below is verified against the same baked $ManifestSha256 (publishManifest). Bytes that are not those bytes surface here as ATTRCUDA_BUILD_MANIFEST_SHA_MISMATCH,
+# which is not a content verdict: it is the unreadable refusal (exit 7), never a pass.
+# One case reads the cache instead: two stagers of one sha and one set of bytes share the inbox names, and the one that waited on the lock finds the other has published
+# and consumed them (test_two_stagers_of_one_sha_into_one_cache_never_lose_the_staged_build). The bytes this job is baked for are then the cached manifest's, and the
+# same call judges them there, pinned by the same sha256 (any other bytes are SHA_MISMATCH, no bytes at all are MISSING: exit 7, nothing written); a sound one goes on to
+# the guard below, which reuses it.
+$judgePath = $manifestSide
+if (-not (Test-Path -LiteralPath $manifestSide -PathType Leaf)) { $judgePath = $manifestCachePath }
+try {
+    [void](Assert-AttrCudaBuildManifest -Path $judgePath -ExpectedSha256 $ManifestSha256 -ExpectedSourceCommit $SourceCommit)
+} catch {
+    $incomingMessage = [string]$_.Exception.Message
+    # Only the leg job's own content refusals are a verdict on the incoming manifest (the same allowlist the guard below applies to the cached one).
+    $incomingReason = if ($incomingMessage -match '^(ATTRCUDA_BUILD_MANIFEST_(UNPARSEABLE|COMMIT_MISMATCH|DLLPAIR_UNBOUND|SYMBOL_PRESENCE_INVALID)) ') { $Matches[1] }
+                      elseif ($_.Exception -is [ArgumentException]) { 'ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE' }
+                      else { '' }
+    if ($incomingReason) {
+        Write-Output "STAGE_REFUSED_INCOMING_MANIFEST sha=$($SourceCommit.Substring(0, 12)) reason=$incomingReason"
+        Complete-Failed 8 'incomingManifestJudge' "the incoming manifest $ManifestName would be refused by the leg job ($($incomingMessage -replace '\s+', ' ')), so nothing is staged"
+    }
+    Write-Output "STAGE_REFUSED_INCOMING_UNREADABLE sha=$($SourceCommit.Substring(0, 12)) $($incomingMessage -replace '\s+', ' ')"
+    Complete-Failed 7 'incomingManifestJudge' "the incoming manifest $ManifestName could not be read as the bytes the job was baked for, so nothing is staged: $($incomingMessage -replace '\s+', ' ')"
+}
+$StepLog['incomingManifestJudge'] = 0
 if (Test-Path -LiteralPath $manifestCachePath) {
     $stagedSha = ''
     $unsound = ''
