@@ -3,14 +3,19 @@
  * \brief DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1: the CPU Dual-ISO AMaZE
  *        reconstruction must not depend on how many row chunks (threads) it runs on.
  *
- * amaze_interpolate (src/mlv/llrawproc/dualiso.c) splits the squeezed frame into
- * `threads` horizontal chunks and runs one AMaZE worker per chunk. AMaZE fills the
+ * amaze_interpolate (src/mlv/llrawproc/dualiso.c) used to split the squeezed frame
+ * into `threads` horizontal chunks with one AMaZE worker per chunk. AMaZE fills the
  * 16-row tile border above and below its window by reflection
- * (src/debayer/amaze_demosaic.c, "fill borders"), so a chunk edge used to be treated
- * like an image edge and the rows near every seam came out partition dependent
- * (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 T5: 861 pixels between threads=1 and threads=4).
- * A bit-exact GPU port needs one CPU answer, so every partition must give the bytes
- * threads=1 gives.
+ * (src/debayer/amaze_demosaic.c, "fill borders") and its Nyquist smoothing updates in
+ * place, so a result depends on where its tile starts: the rows near every seam came
+ * out partition dependent (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 T5: 861 pixels between
+ * threads=1 and threads=4). A bit-exact GPU port needs one CPU answer, so every
+ * partition must give the bytes threads=1 gives. The workers now share the tiles of one
+ * full-frame grid (amazeinfo_t tile_first / tile_stride).
+ *
+ * Scope: the AMaZE partition (the `threads` argument). The OpenMP team is a separate
+ * axis: DualIsoPipeline.Full20OutputIsByteIdenticalAcrossPartitionTeams pins it on the
+ * fixture clips.
  */
 
 #include "../common/minitest.h"
@@ -184,24 +189,19 @@ TEST(DualIsoAmazePartition, SyntheticOddGeometryIsPartitionIndependent)
     amaze_partition_assert_independent(360, 404, kPartitions, static_cast<int>(sizeof(kPartitions) / sizeof(kPartitions[0])));
 }
 
-// The whole frame with the OpenMP team and the AMaZE partition both at 16 gives the
-// single-threaded bytes: the one CPU answer a GPU port is compared against.
-TEST(DualIsoAmazePartition, SyntheticFrameMatchesAcrossOmpTeamAndPartition)
+// Under a 16-wide OpenMP team (the export shape on this host) the AMaZE partition
+// still does not matter: threads=16 gives the threads=1 bytes.
+TEST(DualIsoAmazePartition, SyntheticFrameIsPartitionIndependentUnderWideOmpTeam)
 {
     const struct raw_info raw = amaze_partition_synthetic_raw_info(512, 512);
     const std::vector<uint16_t> source = amaze_partition_synthetic_frame(raw);
+    AmazePartitionOmpScope omp_scope(16);
     std::vector<uint16_t> one;
     std::vector<uint16_t> sixteen;
-    {
-        AmazePartitionOmpScope omp_scope(1);
-        ASSERT_TRUE(amaze_partition_run(raw, source, 1, 800, &one));
-    }
-    {
-        AmazePartitionOmpScope omp_scope(16);
-        ASSERT_TRUE(amaze_partition_run(raw, source, 16, 800, &sixteen));
-    }
+    ASSERT_TRUE(amaze_partition_run(raw, source, 1, 800, &one));
+    ASSERT_TRUE(amaze_partition_run(raw, source, 16, 800, &sixteen));
     const size_t differing = amaze_partition_count_differing(one, sixteen);
-    std::fprintf(stderr, "[amaze-partition] omp16+threads16 differing_vs_omp1+threads1=%zu\n", differing);
+    std::fprintf(stderr, "[amaze-partition] omp16: threads16 differing_vs_threads1=%zu\n", differing);
     ASSERT_EQ(static_cast<size_t>(0), differing);
 }
 

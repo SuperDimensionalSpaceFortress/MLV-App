@@ -308,8 +308,17 @@
     // Issue 1676
     // use collapse(2) to collapse the 2 loops to one large loop, so there is better scaling
     //~ #pragma omp for schedule(dynamic) collapse(2) nowait
+        // Tile share (debayer.h): with tile_stride > 1 this call runs only the tiles
+        // tile_first, tile_first + tile_stride, ... of the window's row-major tile grid,
+        // so the workers of one window compute exactly the tiles one call would.
+        const int tile_stride = inputdata->tile_stride > 1 ? inputdata->tile_stride : 1;
+        const int tile_first = tile_stride > 1 ? inputdata->tile_first : 0;
+        int tile_index = -1;
         for (top=winy-16; top < winy+height; top += TS-32)
             for (left=winx-16; left < winx+width; left += TS-32) {
+                tile_index++;
+                if (tile_index % tile_stride != tile_first)
+                    continue;
                 memset(nyquist, 0, sizeof(char)*TS*TSH);
                 memset(rbint, 0, sizeof(float)*TS*TSH);
                 //location of tile bottom edge

@@ -55,6 +55,12 @@ typedef struct {
     int winw; int winh;
     int cfa;
     int blacklevel;
+    /* Tile share: tile_stride > 1 runs only tiles tile_first, tile_first + tile_stride,
+     * ... of the window's row-major 160x160 tile grid (step 128), so tile_stride workers
+     * over one window give the bytes a single call gives; their writes are disjoint.
+     * tile_stride <= 1 (the default): every tile. */
+    int tile_first;
+    int tile_stride;
 } amazeinfo_t;
 
 /* Amaze demosaic */

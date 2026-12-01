@@ -3305,23 +3305,18 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     // Multithreaded debayer
     double demosaic_stage_start = mlv_stage_timing_now();
     amaze_stage_start = demosaic_stage_start;
-    int* startchunk_y = scratch->amaze_startchunk_y;
-    int* endchunk_y = scratch->amaze_endchunk_y;
-
-    int chunk_height = h / threads;
-    chunk_height -= chunk_height % 2;
-
-    while(chunk_height <= 32 && threads > 1) {
-        threads--;
-        chunk_height = h / threads;
-        chunk_height -= chunk_height % 2;
-    }
-
-    for (int thread = 0; thread < threads; ++thread) {
-        startchunk_y[thread] = chunk_height * thread;
-        endchunk_y[thread] = chunk_height * (thread + 1);
-    }
-    endchunk_y[threads-1] = h;
+    /* Every worker runs AMaZE over the whole frame and takes every threads-th tile of
+     * its 160x160 tile grid (step 128), so the workers compute exactly the tiles one
+     * call computes and the output is the threads=1 bytes for any thread count
+     * (DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1). Row chunks used to make each chunk
+     * edge an image edge: AMaZE reflects its tile border there and its in-place Nyquist
+     * smoothing (amaze_demosaic.c) depends on where a tile starts. No more workers than
+     * tiles. */
+    const int amaze_tile_count = ((h + 16 + 127) / 128) * ((w + 16 + 127) / 128);
+    if (threads > amaze_tile_count)
+        threads = amaze_tile_count;
+    if (threads < 1)
+        threads = 1;
 
     pthread_t* thread_id = (pthread_t*)scratch->amaze_thread_id;
     amazeinfo_t* amaze_arguments = (amazeinfo_t*)scratch->amaze_arguments;
@@ -3346,10 +3341,11 @@ static inline int amaze_interpolate(struct raw_info raw_info,
             red,
             green,
             blue,
-            0, startchunk_y[thread],
-            w, (endchunk_y[thread] - startchunk_y[thread]),
+            0, 0,
+            w, h,
             0,
-            0
+            0,
+            thread, threads   /* tile share */
         };
         demosaic_thread_args[thread] = (amaze_demosaic_thread_arg_t) {
             &amaze_arguments[thread],
