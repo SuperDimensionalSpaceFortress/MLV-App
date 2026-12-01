@@ -41,7 +41,9 @@ param(
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
 $clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
 $budgetMs = [long]$TimeoutSeconds * 1000
-$khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
+# String-joined: Join-Path looks the drive up, which auto-mounts a drive letter that is not yet a PSDrive
+# (a volume lookup a stalled share holds) before the bound below covers anything (r3 sibling of A1).
+$khDir = [System.IO.Path]::GetTempPath().TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
 function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}\u2028\u2029]', '?' }
 # Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
 # a budget computed earlier can never go stale (adversary r1 pass 3 A2).
@@ -58,17 +60,35 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # cannot outlive it). Candidate paths are built by string concatenation, never Path.Combine (which
 # throws on an illegal character under Windows PowerShell 5.1, adversary r2 A1) or a provider cmdlet,
 # so a malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
-# as the base Test-Path resolved it (against the PowerShell location, ~ = home) by the session's own
-# path API, which exists on Windows PowerShell 5.1 and PowerShell 7 alike and never touches the disk
-# (adversary r1 pass 3 A1). The key file is never read, copied or moved; only its full path reaches ssh -i.
+# as the base Test-Path resolved it (against the PowerShell location, ~ = home), on Windows PowerShell
+# 5.1 and PowerShell 7 alike (adversary r1 pass 3 A1), and resolution itself never touches the disk.
+# The session's path API is used only for a spelling that needs it: relative, ~, provider-qualified, or
+# on a drive already in the session's drive table. A UNC path, or a path on a drive letter that is not
+# yet a PSDrive, is resolved as a string by the one-argument GetFullPath: the session API would look that
+# drive up and auto-mount it (a volume lookup a stalled share holds) before the bounded wait below
+# (adversary r2 pass on 56023fc1 A1). A provider-qualified relative path is anchored to the PowerShell
+# location, never returned relative (advisory A2). The drive table is read once, with no volume I/O.
+# The key file is never read, copied or moved; only its full path reaches ssh -i.
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
+$fsDrives = @(try { $ExecutionContext.SessionState.Drive.GetAllForProvider('FileSystem') | ForEach-Object { $_.Name } } catch { })
+function Resolve-UmSshKeyPath([string]$Path) {
+    # A full filesystem path, or '' when the spelling is not a filesystem path. Throws on a malformed one.
+    if ($Path -match '^[\\/]{2}' -or ($Path -match '^([A-Za-z]):' -and $fsDrives -notcontains $Matches[1])) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    $provider = $null; $drive = $null
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or -not $full) { return '' }
+    if ($full -match '^([\\/]{2}|[A-Za-z]:)') { return [System.IO.Path]::GetFullPath($full) }
+    # Provider-direct and relative ('FileSystem::rel\id', advisory A2): anchor it to the PowerShell location.
+    $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    if ($full -match '^[\\/]') { return [System.IO.Path]::GetFullPath([System.IO.Path]::GetPathRoot($here).TrimEnd('\', '/') + $full) }
+    return [System.IO.Path]::GetFullPath($here.TrimEnd('\', '/') + '\' + $full)
+}
 function Test-UmSshKeyFile([string]$Path) {
     # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
-    try {
-        $provider = $null; $drive = $null
-        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
-    } catch { return '' }
-    if ($null -eq $provider -or $provider.Name -ne 'FileSystem') { return '' }
+    try { $full = Resolve-UmSshKeyPath $Path } catch { return '' }
+    if (-not $full) { return '' }
     $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
     $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[bool]], $full, $existsMethod))
     if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
