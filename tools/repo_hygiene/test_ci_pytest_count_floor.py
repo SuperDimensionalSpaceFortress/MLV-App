@@ -1622,6 +1622,63 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertIsNone(plugin._code(types.SimpleNamespace(obj=functools.partial(len))))
         self.assertIsNone(plugin._code(types.SimpleNamespace(obj=None)))
 
+    def test_a_body_run_by_a_hook_ordered_outside_the_recorder_still_counts_as_called(self) -> None:
+        # Adversary r8 pass 22 A1 on cbbcf01e (literal input): a conftest registers, at session start
+        # (after the recorder), a tryfirst pytest_runtest_call hookwrapper that runs the body through
+        # pytest's own pytest_pyfunc_call BEFORE it yields, and a tryfirst pytest_pyfunc_call that
+        # returns True so the body does not run twice. The later wrapper wraps the recorder's, so the
+        # body started before a call-phase watch was armed: 43 passing tests read (43, 0). Called is
+        # now read from pytest's own SetupState when the body starts, whatever the hook order.
+        early = textwrap.dedent(
+            """
+            import pytest
+            from _pytest import python as _py
+
+            class _Early:
+                @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+                def pytest_runtest_call(self, item):
+                    _py.pytest_pyfunc_call(item)
+                    yield
+
+                @pytest.hookimpl(tryfirst=True)
+                def pytest_pyfunc_call(self, pyfuncitem):
+                    return True
+
+            def pytest_sessionstart(session):
+                session.config.pluginmanager.register(_Early(), "early")
+            """
+        )
+        late = early.replace("_py.pytest_pyfunc_call(item)\n        yield", "yield\n        _py.pytest_pyfunc_call(item)")
+        self.assertNotEqual(late, early)
+        tests = "".join(f"def test_{i}():\n    assert {i} == {i}\n\n" for i in range(43))
+        for conftest in (early, late):
+            with self.subTest(after_yield=conftest is late):
+                problems, counts = self.run_demote(tests, conftest)
+                self.assertEqual(counts, (43, 43), problems)
+                self.assertEqual(problems, [])
+        # The boundary, stated: a body started while pytest does not have its item set up (here a
+        # protocol hookwrapper that calls it before pytest's setup) is not pytest's run of the test.
+        before_setup = textwrap.dedent(
+            """
+            import pytest
+
+            class _Before:
+                @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+                def pytest_runtest_protocol(self, item, nextitem):
+                    item.obj()
+                    yield
+
+                @pytest.hookimpl(tryfirst=True)
+                def pytest_pyfunc_call(self, pyfuncitem):
+                    return True
+
+            def pytest_sessionstart(session):
+                session.config.pluginmanager.register(_Before(), "before")
+            """
+        )
+        problems, counts = self.run_demote(tests, before_setup)
+        self.assertEqual(counts, (43, 0), problems)
+
     def test_distinct_tests_sharing_one_node_id_are_still_distinct_rows(self) -> None:
         # r8 B2 (sol r7 B1; fable/opus key3 r7 H1, card CI-PYTEST-FLOOR-ROW-BY-ITEM-IDENTITY-1; adversary
         # r7 pass 21 A1), literal input: 43 distinct passing tests and a conftest that sets every item's
