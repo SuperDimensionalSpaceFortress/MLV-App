@@ -182,6 +182,8 @@
 #   -MemoryProbeFile   JSON array of {"freePhysGB":n,"freeCommitGB":n}, one sample per poll, last repeats
 #   -ProcessTableFile  JSON array of {"ProcessId":n,"Name":"cc1plus.exe","CreationDate":"<iso>"}
 #   -LockPath / -MutexName / -PollSeconds / -DeadlineMinutes / -LockExpiryMinutes / -ExemptLogPath
+#   -HostLogicalProcessors / -PerJobPeakGB: they LOOSEN the job count only when env MLV_BUILD_GUARD_TEST_SEAM=1 (never inferred from a probe
+#   file); otherwise they can only tighten (processors never above the host's, per-job budget never below 2.5 GB). The 16-job cap always holds.
 #   -HeavySlotCmd / env MLV_HEAVY_SLOT_CMD (a stub heavy-slot.cmd) and -HeavySlotSha256 (that stub's sha)
 # Exit codes: 3 = refused (memory, slot, heavy-slot REQUEUE or pin mismatch), 2 = usage (BUILD_GUARD_PATH_REFUSED included), 1 = the
 # guard itself failed (BUILD_GUARD_ERROR) or the command fragment failed without a non-zero
@@ -506,7 +508,7 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         return @{ PhysGB = [double](Get-BuildGuardJsonField $samples[$i] 'freePhysGB'); CommitGB = [double](Get-BuildGuardJsonField $samples[$i] 'freeCommitGB') }
     }
     $cimSec = Get-BuildGuardCimTimeoutSec $Options
-    if ($cimSec -lt 1) {
+    if ($cimSec -lt 1 -or (Test-BuildGuardDeadlinePassed $Options)) {
         Write-BuildGuardLog 'memory probe skipped (the admission deadline has passed): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
     }
@@ -555,10 +557,28 @@ function Resolve-BuildGuardCimTimeoutSec {
     return [int]$sec
 }
 
+function Get-BuildGuardUtcNow {
+    # The one clock the CIM probe gate reads (a test seam: a test redefines it to pause or jump the clock between two reads).
+    return [DateTime]::UtcNow
+}
+
+function Get-BuildGuardCimDeadline($Options) {
+    if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { return $Options['DeadlineUtc'] }
+    return $null
+}
+
 function Get-BuildGuardCimTimeoutSec($Options) {
-    $deadline = $null
-    if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { $deadline = $Options['DeadlineUtc'] }
-    return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)
+    # ONE clock read decides both the timeout and whether the probe may start (0 = it may not): see Resolve-BuildGuardCimTimeoutSec.
+    return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc (Get-BuildGuardCimDeadline $Options) -NowUtc (Get-BuildGuardUtcNow)
+}
+
+function Test-BuildGuardDeadlinePassed($Options) {
+    # The second look, the last thing before each CIM probe call (adversary 656d1dde-A2): time can pass between the read that gave the
+    # timeout and the call itself (a slow earlier probe, a stalled host), so the call is made only when this fresh read still sees the
+    # deadline ahead. No positive deadline (nothing in Options.DeadlineUtc) never expires.
+    $deadline = Get-BuildGuardCimDeadline $Options
+    if ($null -eq $deadline) { return $false }
+    return ((Get-BuildGuardUtcNow) -ge [DateTime]$deadline)
 }
 
 function Resolve-BuildGuardActualProcessors {
@@ -577,20 +597,28 @@ function Get-BuildGuardActualProcessors([hashtable]$Options) {
     $os = $null
     try {
         $cimSec = Get-BuildGuardCimTimeoutSec $Options
-        if ($cimSec -ge 1) {
-            $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
+        if ($cimSec -ge 1 -and -not (Test-BuildGuardDeadlinePassed $Options)) {
+            $cs =Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
             if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
         }
     } catch { $os = $null }
     return Resolve-BuildGuardActualProcessors -EnvironmentCount ([Environment]::ProcessorCount) -OsCount $os
 }
 
+function Test-BuildGuardJobSeam {
+    # adversary 656d1dde-A1: the job-input seam is ONE explicit test-only switch, the environment variable MLV_BUILD_GUARD_TEST_SEAM=1
+    # (tests/coordination/test_build_guard.py sets it for every guard it starts). A command-line file parameter (-MemoryProbeFile,
+    # -ProcessTableFile) is NOT the switch: a caller on the public path could pass any non-empty file and so turn the tightening off.
+    return ([string][Environment]::GetEnvironmentVariable('MLV_BUILD_GUARD_TEST_SEAM') -eq '1')
+}
+
 function Resolve-BuildGuardJobInputs {
-    # A2 (adversary 34f0c9c4): -HostLogicalProcessors and -PerJobPeakGB are test seams. Beside a test seam (a memory probe file or a process
-    # table file) they are taken as given. In production (neither seam) they can only TIGHTEN: processors never above the host's own count,
-    # the per-job budget never below the measured 2.5 GB. A zero or negative value is "not given".
+    # A2 (adversary 34f0c9c4, 656d1dde-A1): -HostLogicalProcessors and -PerJobPeakGB are test seams. Beside the explicit test-only switch
+    # (Test-BuildGuardJobSeam) they are taken as given. Everywhere else, the public path included, whatever probe files it passes, they can
+    # only TIGHTEN: processors never above the host's own count, the per-job budget never below the measured 2.5 GB. A zero or negative
+    # value is "not given".
     param([hashtable]$Options, [int]$ActualProcessors)
-    $seam = [bool]([string]$Options['MemoryProbeFile'] -or [string]$Options['ProcessTableFile'])
+    $seam = Test-BuildGuardJobSeam
     $procs = $ActualProcessors
     if ($Options.ContainsKey('HostLogicalProcessors') -and $null -ne $Options['HostLogicalProcessors']) {
         $given = [int]$Options['HostLogicalProcessors']
@@ -667,7 +695,7 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
             })
     } else {
         $cimSec = Get-BuildGuardCimTimeoutSec $Options
-        if ($cimSec -lt 1) {
+        if ($cimSec -lt 1 -or (Test-BuildGuardDeadlinePassed $Options)) {
             $table = @()
             Write-BuildGuardLog 'process table skipped (the admission deadline has passed): no peers counted'
         } else {
@@ -692,7 +720,7 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
     # The inputs: the seam (a positive -HostLogicalProcessors / -PerJobPeakGB) or the live host. [Environment]::ProcessorCount is a plain
     # property read (no cmdlet, so no error record can reach stderr while both slots are held).
     # The OS is asked for its processor count only when the answer can matter: a test seam that also gives the count is taken as given.
-    $seamGiven = [bool]([string]$Options['MemoryProbeFile'] -or [string]$Options['ProcessTableFile']) -and [int]$Options['HostLogicalProcessors'] -gt 0
+    $seamGiven = (Test-BuildGuardJobSeam) -and [int]$Options['HostLogicalProcessors'] -gt 0
     $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors $Options }
     $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors $actual
     $procs = $inputs.Procs

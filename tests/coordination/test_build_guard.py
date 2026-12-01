@@ -59,19 +59,26 @@ def _env(exempt=None, heavy_slot: Path = NO_HEAVY_SLOT, extra: dict = None) -> d
     for name in [name for name in env if name.upper().startswith("STUB_HEAVY_SLOT_")]:
         del env[name]
     env["MLV_HEAVY_SLOT_CMD"] = str(heavy_slot)
+    # The one explicit test-only switch that lets -HostLogicalProcessors / -PerJobPeakGB LOOSEN the job count (adversary 656d1dde-A1):
+    # on for every guard these tests start, off only in the cases that prove the public path (extra value None removes a variable).
+    env["MLV_BUILD_GUARD_TEST_SEAM"] = "1"
     if exempt is not None:
         env["MLV_BUILD_GUARD_EXEMPT"] = exempt
-    env.update(extra or {})
+    for name, value in (extra or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
     return env
 
 
-def _ps(args: list, timeout: int = 90, exempt_env=None) -> subprocess.CompletedProcess:
+def _ps(args: list, timeout: int = 90, exempt_env=None, env_extra=None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=_env(exempt_env),
+        env=_env(exempt_env, extra=env_extra),
         check=False,
     )
 
@@ -111,7 +118,7 @@ def _default_host_procs(*caller_args) -> list:
     return [] if given else ["-HostLogicalProcessors", "32"]
 
 
-def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -> subprocess.CompletedProcess:
+def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None, env_extra=None) -> subprocess.CompletedProcess:
     memory_file = _write_json(box["dir"] / "memory.json", memory)
     table_file = _write_json(box["dir"] / "table.json", table)
     # The job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): a fixed processor count keeps every case here independent
@@ -129,11 +136,12 @@ def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -
             *mode,
         ],
         exempt_env=exempt_env,
+        env_extra=env_extra,
     )
 
 
-def _print_jobs(box: dict, memory, table, extra: list = ()) -> subprocess.CompletedProcess:
-    return _guard(box, memory, table, list(extra), ["-PrintJobs"])
+def _print_jobs(box: dict, memory, table, extra: list = (), env_extra=None) -> subprocess.CompletedProcess:
+    return _guard(box, memory, table, list(extra), ["-PrintJobs"], env_extra=env_extra)
 
 
 def _marker_command(box: dict) -> str:
@@ -625,16 +633,25 @@ def test_c4_a_slow_process_census_does_not_start_the_processor_probe_after_the_d
     assert "BUILD_SLOT_BUSY" in done.stdout + done.stderr or "BUILD_MEM_REFUSED" in done.stdout + done.stderr, (seen, done.stdout, done.stderr)
 
 
-def test_a2_overrides_only_tighten_outside_a_test_seam(box) -> None:
+def test_a2_overrides_only_tighten_outside_the_explicit_test_seam(box) -> None:
+    # adversary 656d1dde-A1: a non-empty -MemoryProbeFile / -ProcessTableFile used to switch the tightening off. The seam is now ONE explicit
+    # test-only switch (env MLV_BUILD_GUARD_TEST_SEAM=1); a probe file is never it.
     done = _library_driver(
         box,
         "function Show($what, $o, $actual) { $r = Resolve-BuildGuardJobInputs -Options $o -ActualProcessors $actual\n"
         "    Write-Output \"$what procs=$($r.Procs) perJobGB=$($r.PerJobGB)\" }\n"
+        "$env:MLV_BUILD_GUARD_TEST_SEAM = $null\n"
         "Show 'prod-loosen' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
         "Show 'prod-tighten' @{ HostLogicalProcessors = 2; PerJobPeakGB = 5 } 4\n"
         "Show 'prod-none' @{ HostLogicalProcessors = 0; PerJobPeakGB = 0 } 4\n"
-        "Show 'seam-mem' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json' } 4\n"
-        "Show 'seam-table' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; ProcessTableFile = 'x.json' } 4\n",
+        "Show 'file-mem' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json' } 4\n"
+        "Show 'file-table' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; ProcessTableFile = 'x.json' } 4\n"
+        "Show 'file-both' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json'; ProcessTableFile = 'y.json' } 4\n"
+        "$env:MLV_BUILD_GUARD_TEST_SEAM = '0'\n"
+        "Show 'switch-0' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
+        "$env:MLV_BUILD_GUARD_TEST_SEAM = '1'\n"
+        "Show 'seam-bare' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
+        "Show 'seam-mem' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json' } 4\n",
         str(box["lock"]),
     )
     assert done.returncode == 0, done.stdout + done.stderr
@@ -642,8 +659,124 @@ def test_a2_overrides_only_tighten_outside_a_test_seam(box) -> None:
     assert "prod-loosen procs=4 perJobGB=2.5" in out, out
     assert "prod-tighten procs=2 perJobGB=5" in out, out
     assert "prod-none procs=4 perJobGB=2.5" in out, out
+    for name in ("file-mem", "file-table", "file-both", "switch-0"):
+        assert f"{name} procs=4 perJobGB=2.5" in out, out
+    assert "seam-bare procs=32 perJobGB=0.1" in out, out
     assert "seam-mem procs=32 perJobGB=0.1" in out, out
-    assert "seam-table procs=32 perJobGB=0.1" in out, out
+
+
+def test_a1_the_public_print_jobs_path_cannot_loosen_the_job_count_with_a_probe_file(box) -> None:
+    # adversary 656d1dde-A1, the exact input: -PrintJobs with a non-empty memory file, an empty process table, -HostLogicalProcessors 32
+    # and -PerJobPeakGB 0.1 on a 4 processor host. DOTNET_PROCESSOR_COUNT=4 makes the host 4 (or fewer) on any machine that runs the suite;
+    # the test switch is removed, so this is the public path.
+    public = {"MLV_BUILD_GUARD_TEST_SEAM": None, "DOTNET_PROCESSOR_COUNT": "4"}
+    memory = [{"freePhysGB": 60, "freeCommitGB": 40}]
+    done = _print_jobs(box, memory, [], ["-HostLogicalProcessors", "32", "-PerJobPeakGB", "0.1"], env_extra=public)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert 2 <= int(done.stdout.strip()[2:]) <= 4, ("never above the host's own processors", done.stdout, done.stderr)
+    host = re.search(r"hostProcs=(\d+) perJobGB=([0-9.]+) ", done.stderr)
+    assert host and int(host.group(1)) <= 4 and host.group(2) == "2.5", done.stderr
+    # The per-job floor on its own: 6 GB free is floor(6 / 2.5) = 2 jobs; a loosened 0.1 GB each would read 60 and give 4.
+    low = _print_jobs(box, [{"freePhysGB": 6, "freeCommitGB": 40}], [], ["-HostLogicalProcessors", "32", "-PerJobPeakGB", "0.1"], env_extra=public)
+    assert low.returncode == 0 and low.stdout.strip() == "-j2", (low.stdout, low.stderr)
+    # Control: the explicit test switch still loosens, so the two answers above are the switch's absence, not a broken seam.
+    seam = _print_jobs(box, memory, [], ["-HostLogicalProcessors", "32", "-PerJobPeakGB", "0.1"], env_extra={"DOTNET_PROCESSOR_COUNT": "4"})
+    assert seam.returncode == 0 and seam.stdout.strip() == "-j16", (seam.stdout, seam.stderr)
+
+
+# adversary pass 6 (r3b, sol) on 656d1dde: A2 the timeout and the go/no-go came from one clock read, but the probe started LATER, after
+# time had passed (a slow earlier probe, a stalled host), so a read that still saw 0.6 s left started a probe at 0.7 s. Each probe site now
+# looks at the clock again as the last thing before Get-CimInstance. The clock is injectable (Get-BuildGuardUtcNow), so the pause is exact.
+_PAUSED_CLOCK = (
+    "$t0 = [DateTime]::UtcNow\n"
+    "$global:clockReads = 0\n"
+    # The first read is the one that gave the timeout; every later read is 0.7 s on, as if the host had stalled right after it.
+    "function Get-BuildGuardUtcNow { $global:clockReads++; if ($global:clockReads -le 1) { return $t0 }; return $t0.AddMilliseconds(700) }\n"
+    "$o = @{ DeadlineUtc = $t0.AddMilliseconds(600); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+    "$global:cimSeen = @()\n"
+    "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+    "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
+    "    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreePhysicalMemory = 62914560; FreeVirtualMemory = 41943040 } }\n"
+    "    if ($ClassName -eq 'Win32_Process') { return @() }\n"
+    "    [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }\n"
+)
+
+
+def test_a2_no_cim_probe_starts_after_the_clock_moved_past_the_deadline_between_the_read_and_the_call(box) -> None:
+    done = _library_driver(
+        box,
+        _PAUSED_CLOCK
+        + "$global:clockReads = 0; $memory = Get-BuildGuardMemory $o\n"
+        "Write-Output \"memory seen=$($global:cimSeen.Count) mem=$($memory.PhysGB)\"\n"
+        "$global:clockReads = 0; $n = Get-BuildGuardActualProcessors $o\n"
+        "Write-Output \"procs seen=$($global:cimSeen.Count)\"\n"
+        "$global:clockReads = 0; $null = Get-BuildGuardJobs $o $PID\n"
+        "Write-Output \"jobs seen=$($global:cimSeen.Count)\"\n"
+        # A deadline that is still ahead on the second look: the same three calls reach their probe (control, so the stub is not inert).
+        "function Get-BuildGuardUtcNow { return $t0 }\n"
+        "$global:cimSeen = @()\n"
+        "$memory = Get-BuildGuardMemory $o\n"
+        "$n = Get-BuildGuardActualProcessors $o\n"
+        "$null = Get-BuildGuardJobs $o $PID\n"
+        "Write-Output \"control seen=$($global:cimSeen.Count) mem=$($memory.PhysGB)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "memory seen=0 mem=0\n" in done.stdout, done.stdout + done.stderr
+    assert "procs seen=0\n" in done.stdout, done.stdout + done.stderr
+    assert "jobs seen=0\n" in done.stdout, done.stdout + done.stderr
+    assert "control seen=4 mem=60\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_a2_the_timeout_and_the_go_decision_come_from_one_clock_read(box) -> None:
+    # Resolve-BuildGuardCimTimeoutSec is pure: for any (deadline, now) the same read gives both 0 (do not start) and the whole-second timeout.
+    done = _library_driver(
+        box,
+        "$now = [DateTime]::UtcNow\n"
+        "$reads = 0\n"
+        "function Get-BuildGuardUtcNow { $script:reads++; return $now }\n"
+        "$s = Get-BuildGuardCimTimeoutSec @{ DeadlineUtc = $now.AddMilliseconds(600) }\n"
+        "Write-Output \"one-read sec=$s reads=$script:reads\"\n"
+        "$s = Get-BuildGuardCimTimeoutSec @{ DeadlineUtc = $now.AddMilliseconds(-1) }\n"
+        "Write-Output \"expired sec=$s\"\n"
+        "Write-Output \"passed-ahead=$(Test-BuildGuardDeadlinePassed @{ DeadlineUtc = $now.AddMilliseconds(1) })\"\n"
+        "Write-Output \"passed-at=$(Test-BuildGuardDeadlinePassed @{ DeadlineUtc = $now })\"\n"
+        "Write-Output \"passed-none=$(Test-BuildGuardDeadlinePassed @{})\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "one-read sec=1 reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "expired sec=0\n" in done.stdout, done.stdout + done.stderr
+    assert "passed-ahead=False\n" in done.stdout and "passed-at=True\n" in done.stdout and "passed-none=False\n" in done.stdout, done.stdout
+
+
+def test_a2_every_cim_probe_site_looks_at_the_clock_again_just_before_the_call() -> None:
+    # Sweep guard: a fourth probe, or one of the three without its second look, would read as the same defect.
+    text = GUARD.read_text(encoding="ascii")
+    assert text.count("Get-CimInstance Win32_") == 3
+    assert text.count("(Test-BuildGuardDeadlinePassed $Options)") == 3
+    # The three calls are guarded by the same pair of checks, in this order: timeout read first, then the fresh look.
+    assert len(re.findall(r"\$cimSec = Get-BuildGuardCimTimeoutSec \$Options\s*\n\s*(?:if \(\$cimSec -lt 1 -or|\$table = |if \(\$cimSec -ge 1 -and -not)", text)) >= 2
+    assert "[DateTime]::UtcNow" not in text.split("function Get-BuildGuardUtcNow", 1)[1].split("function Get-BuildGuardCimDeadline", 1)[0].replace("return [DateTime]::UtcNow", "")
+
+
+def test_a2_each_cim_probe_is_preceded_by_the_fresh_look_and_takes_the_single_read_timeout() -> None:
+    # Sweep guard, a second angle on the same defect class: every probe line is bounded by the timeout from the ONE clock read, and the
+    # fresh look sits within the few lines before it (so a later edit cannot move a probe out from under its check).
+    lines = GUARD.read_text(encoding="ascii").splitlines()
+    probes = [i for i, line in enumerate(lines) if "Get-CimInstance Win32_" in line and not line.lstrip().startswith("#")]
+    assert len(probes) == 3, probes
+    assert all("-OperationTimeoutSec $cimSec" in lines[i] for i in probes)
+    assert all(any("Test-BuildGuardDeadlinePassed $Options" in lines[j] for j in range(max(0, i - 4), i)) for i in probes)
+    # The probe gate reads the clock through the one injectable function, and only its two helpers (timeout, fresh look) call it.
+    assert sum(1 for line in lines if "(Get-BuildGuardUtcNow)" in line and not line.lstrip().startswith("#")) == 2
+
+
+def test_a1_the_job_ceiling_and_real_host_bound_hold_on_the_public_path(box) -> None:
+    # Tightening still works there: a caller may ask for fewer processors and a bigger per-job budget.
+    public = {"MLV_BUILD_GUARD_TEST_SEAM": None, "DOTNET_PROCESSOR_COUNT": "4"}
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-HostLogicalProcessors", "3", "-PerJobPeakGB", "20"], env_extra=public)
+    assert done.returncode == 0 and done.stdout.strip() == "-j3", (done.stdout, done.stderr)
 
 
 # --- quoting -----------------------------------------------------------------------------------
