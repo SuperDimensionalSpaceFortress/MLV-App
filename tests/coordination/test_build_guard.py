@@ -101,7 +101,13 @@ def _write_argv_echo(tmp_path: Path) -> Path:
 def _default_host_procs(*caller_args) -> list:
     # PowerShell parameter names are case-insensitive: a caller's own -hostlogicalprocessors replaces the default and is never doubled
     # (adversary pass 4 A3, which named the case-sensitive check and its sibling helpers).
-    given = any(str(a).lower() == "-hostlogicalprocessors" for args in caller_args for a in args)
+    # PowerShell also binds any unambiguous prefix of a parameter name, and -Name:value as one token (adversary pass 6 A3): "-ho" is the
+    # shortest prefix that only this parameter has (-HeavySlot* share "-he", and nothing else starts with "-ho").
+    def _is_host_procs(arg) -> bool:
+        name = str(arg).lower().split(":", 1)[0]
+        return len(name) >= 3 and "-hostlogicalprocessors".startswith(name)
+
+    given = any(_is_host_procs(a) for args in caller_args for a in args)
     return [] if given else ["-HostLogicalProcessors", "32"]
 
 
@@ -110,7 +116,7 @@ def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -
     table_file = _write_json(box["dir"] / "table.json", table)
     # The job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): a fixed processor count keeps every case here independent
     # of the machine that runs the suite. A case that tests the scaling passes its own -HostLogicalProcessors.
-    procs = _default_host_procs(extra)
+    procs = _default_host_procs(extra, mode)
     return _ps(
         [
             "-File", str(GUARD),
@@ -192,7 +198,8 @@ def test_real_probes_are_bounded_and_still_answer(box) -> None:
     # which DOTNET_PROCESSOR_COUNT cannot raise); every one is bounded.
     assert text.count("Get-CimInstance") == text.count("Get-CimInstance Win32_") == 3
     # Each one takes its timeout from what is left of the admission deadline (at most the fixed 30 s): adversary pass 4 A1.
-    assert text.count("-OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options)") == 3
+    assert text.count("-OperationTimeoutSec $cimSec") == 3
+    assert text.count("$cimSec = Get-BuildGuardCimTimeoutSec $Options") == 3
     # The real probes (no injected files); exempt so the host's live memory cannot refuse the run.
     done = _ps(
         [
@@ -479,7 +486,8 @@ def test_b1_the_live_path_ignores_a_dotnet_processor_count_override(box) -> None
 def _expected_cim_timeout(remaining_ms: int, cap: int = 30) -> int:
     from fractions import Fraction
 
-    return min(cap, max(1, math.ceil(Fraction(remaining_ms, 1000))))
+    # 0 = the deadline has passed: the probe is not started (one clock read decides both, adversary 5f29e404-A1).
+    return 0 if remaining_ms <= 0 else min(cap, max(1, math.ceil(Fraction(remaining_ms, 1000))))
 
 
 @pytest.mark.parametrize("remaining_ms", [-60000, -1, 0, 1, 600, 999, 1000, 1001, 5000, 5001, 29000, 29001, 30000, 30001, 100000, 10**9])
@@ -539,13 +547,19 @@ def test_c3_a_caller_s_own_host_processors_option_is_not_doubled_in_any_case(box
     assert done.returncode == 0, done.stdout + done.stderr
     # The _heavy fixture's 10 GB of free memory caps the count at -j4, so the 8 the caller asked for shows in the admission log.
     assert "hostProcs=8" in done.stderr, done.stdout + done.stderr
+    # adversary pass 6 A3: an unambiguous abbreviation and the -Name:value form bind to the same parameter, so neither is doubled either.
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-HostLog", "4"])
+    assert done.returncode == 0 and done.stdout.strip() == "-j4", done.stdout + done.stderr
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-HostLogicalProcessors:4"])
+    assert done.returncode == 0 and done.stdout.strip() == "-j4", done.stdout + done.stderr
 
 
 def test_c1_every_cim_probe_site_takes_its_timeout_from_the_deadline() -> None:
     # Sweep guard: a probe written with the fixed constant again would read as the same defect.
     text = GUARD.read_text(encoding="ascii")
     assert text.count("Get-CimInstance Win32_") == 3
-    assert text.count("-OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options)") == 3
+    assert text.count("-OperationTimeoutSec $cimSec") == 3
+    assert text.count("$cimSec = Get-BuildGuardCimTimeoutSec $Options") == 3
     assert "-OperationTimeoutSec $script:BuildGuardCimTimeoutSec" not in text
 
 
@@ -582,7 +596,10 @@ def test_c4_no_cim_probe_starts_after_the_deadline_has_passed(box) -> None:
     )
     assert done.returncode == 0, done.stdout + done.stderr
     # Past the deadline: none of the three probes is called; each reads as unreadable (fail closed).
-    assert "late seen=0 mem=0 procs=4\n" in done.stdout, done.stdout + done.stderr
+    assert "late seen=0 mem=0 procs=" in done.stdout, done.stdout + done.stderr
+    # The processor count then is the unreadable-OS fallback, min(the environment's count, 4): a lower DOTNET_PROCESSOR_COUNT is a supported input.
+    late = re.search(r"late seen=0 mem=0 procs=(\d+)\n", done.stdout)
+    assert late and 1 <= int(late.group(1)) <= 4, done.stdout + done.stderr
     # Control, a deadline still ahead: memory, processors, then the census and its own processor count are all asked.
     assert "early seen=4 mem=60\n" in done.stdout, done.stdout + done.stderr
 

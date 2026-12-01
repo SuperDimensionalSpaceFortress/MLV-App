@@ -505,11 +505,12 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         # A sample without a field reads 0 (fail closed), in a strict-mode host too (r6 sol B2 sweep).
         return @{ PhysGB = [double](Get-BuildGuardJsonField $samples[$i] 'freePhysGB'); CommitGB = [double](Get-BuildGuardJsonField $samples[$i] 'freeCommitGB') }
     }
-    if (Test-BuildGuardCimDeadlinePassed $Options) {
+    $cimSec = Get-BuildGuardCimTimeoutSec $Options
+    if ($cimSec -lt 1) {
         Write-BuildGuardLog 'memory probe skipped (the admission deadline has passed): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
     }
-    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
+    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
     if (-not $os) {
         Write-BuildGuardLog 'memory probe unreadable (Win32_OperatingSystem returned nothing): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
@@ -539,12 +540,15 @@ function Resolve-BuildGuardCimTimeoutSec {
     # Pure. A CIM probe's timeout is what is left of the admission deadline, whole seconds rounded up: the probe cmdlet takes whole
     # seconds, and 0 would mean the default. At least 1, at most the fixed 30 s ($script:BuildGuardCimTimeoutSec, the bound a
     # call with no positive deadline keeps). adversary e4fa3319-A1: a fixed 30 s let one slow probe outlast a 0.6 s deadline.
-    # (The cmdlet's own timeout is in whole seconds, so a sub-second deadline still gives it 1 s: the gate at the deadline refuses after.)
+    # (The cmdlet's own timeout is in whole seconds, so a deadline with less than a second left still gives it 1 s: the gate refuses after.)
+    # 0 means the deadline has PASSED and the probe must not start (adversary 95501547-A1, 5f29e404-A1): the check and the timeout come from
+    # this one clock read, so a probe never starts after a read that saw expiry. The caller reads the probe as unreadable (fails closed).
     param($DeadlineUtc, [DateTime]$NowUtc)
     $max = [int]$script:BuildGuardCimTimeoutSec
     if ($null -eq $DeadlineUtc) { return $max }
     $leftMs = ([DateTime]$DeadlineUtc - $NowUtc).TotalMilliseconds
     if ([double]::IsNaN($leftMs)) { return $max }
+    if ($leftMs -le 0) { return 0 }
     $sec = [math]::Ceiling($leftMs / 1000.0)
     if ($sec -lt 1) { return 1 }
     if ($sec -gt $max) { return $max }
@@ -555,14 +559,6 @@ function Get-BuildGuardCimTimeoutSec($Options) {
     $deadline = $null
     if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { $deadline = $Options['DeadlineUtc'] }
     return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)
-}
-
-function Test-BuildGuardCimDeadlinePassed($Options) {
-    # True once a positive admission deadline has passed: no CIM probe starts then (adversary 95501547-A1: an expired deadline still got the
-    # 1 s minimum, so the probe after a slow one began a fresh blocking call past it). The probe reads as unreadable, which fails closed,
-    # and the gate at the deadline refuses. No deadline (0 or less, or a standalone call) is never "passed".
-    if (-not ($Options -is [hashtable]) -or -not $Options.ContainsKey('DeadlineUtc') -or $null -eq $Options['DeadlineUtc']) { return $false }
-    return ([DateTime]::UtcNow -ge [DateTime]$Options['DeadlineUtc'])
 }
 
 function Resolve-BuildGuardActualProcessors {
@@ -580,8 +576,9 @@ function Get-BuildGuardActualProcessors([hashtable]$Options) {
     $ErrorActionPreference = 'Stop'
     $os = $null
     try {
-        if (-not (Test-BuildGuardCimDeadlinePassed $Options)) {
-            $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue
+        $cimSec = Get-BuildGuardCimTimeoutSec $Options
+        if ($cimSec -ge 1) {
+            $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
             if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
         }
     } catch { $os = $null }
@@ -668,13 +665,16 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
                 [pscustomobject]@{ ProcessId = Get-BuildGuardJsonField $r 'ProcessId'; ParentProcessId = Get-BuildGuardJsonField $r 'ParentProcessId'
                     Name = Get-BuildGuardJsonField $r 'Name'; CreationDate = Get-BuildGuardJsonField $r 'CreationDate' }
             })
-    } elseif (Test-BuildGuardCimDeadlinePassed $Options) {
-        $table = @()
-        Write-BuildGuardLog 'process table skipped (the admission deadline has passed): no peers counted'
     } else {
-        $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec (Get-BuildGuardCimTimeoutSec $Options) -ErrorAction SilentlyContinue |
-            Select-Object ProcessId, ParentProcessId, Name, CreationDate)
-        if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
+        $cimSec = Get-BuildGuardCimTimeoutSec $Options
+        if ($cimSec -lt 1) {
+            $table = @()
+            Write-BuildGuardLog 'process table skipped (the admission deadline has passed): no peers counted'
+        } else {
+            $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue |
+                Select-Object ProcessId, ParentProcessId, Name, CreationDate)
+            if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
+        }
     }
     # This process and its ancestors are not peers (a guard launched from make must not downgrade itself).
     $ancestors = New-Object 'System.Collections.Generic.HashSet[int]'
