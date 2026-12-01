@@ -1527,13 +1527,19 @@ class CommittedBaselineTests(unittest.TestCase):
         # frozenset constant; r6 B1: two equal nested code constants the compile keeps apart.
         "\ndef test_big():\n    value = (BIG, -BIG)\n    assert value[0] in {BIG, 1}\n"
         "\ndef test_pair():\n    pair = (lambda: 1), (lambda: 1)\n    return pair\n"
+        # r6 pass 18 A1: two equal strings the compile merges into one object, beside a nested class
+        # whose co_qualname this process interns in place at its first compile (so the plain compile
+        # below ties it to the __qualname__ constant and every later compile keeps two objects).
+        "\ndef test_strings_r7():\n    class Job:\n        pass\n"
+        "    pair = ('one long noninterned string!', 'one long noninterned string!')\n    return Job, pair\n"
     ).replace("BIG", BIG)
     # Source body -> its equivalence class: test_a and test_b share text but not a line, so they are
     # two bodies; the two `lambda: 3` share file, line, name and bytecode but not their columns, which
     # the line table (part of the body since r6 pass 16 A1) carries, so they are two bodies as well (so
     # are the two lambdas inside test_pair). Every source body is its own class.
-    ORACLE = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    ORACLE = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
     PAIR = 9  # the index of test_pair: merging its nested code constants after compile makes another body
+    STRINGS = 12  # the index of test_strings_r7: splitting its merged strings after compile makes another body
 
     def test_generated_copies_count_exactly_the_distinct_bodies(self) -> None:
         import ast
@@ -1593,6 +1599,15 @@ class CommittedBaselineTests(unittest.TestCase):
                         merged = merge(rng.choice(equivalent)(form[index]))
                         self.assertIs(*[c for c in merged.co_consts if type(c) is type(merged)])
                         field, _ = bodies_.identify(merged)
+                        self.assertTrue(field.startswith("!"), (trial, index, field))
+                    if index == self.STRINGS:  # r6 pass 18 A1: its merged strings split into two objects
+                        code = rng.choice(equivalent)(form[index])
+                        pair = next(c for c in code.co_consts if type(c) is tuple)
+                        split = tuple(s.encode().decode() for s in pair)
+                        self.assertIs(pair[0], pair[1])
+                        self.assertIsNot(split[0], split[1])
+                        field, _ = bodies_.identify(code.replace(co_consts=tuple(split if c is pair else c
+                                                                                 for c in code.co_consts)))
                         self.assertTrue(field.startswith("!"), (trial, index, field))
                 self.assertEqual(len(idents), len({self.ORACLE[i] for i in picks}), (trial, picks))
 

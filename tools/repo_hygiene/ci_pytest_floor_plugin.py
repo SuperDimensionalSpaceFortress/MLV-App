@@ -153,19 +153,30 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
       pass 13 A1, r6 pass 16 A2), slice (3.14 folds ``x[1:-1]``), and code objects by every data
       field (``_CODE_FIELDS``, r6 pass 16 A1) and constant by constant, recursively;
     - any other value is spelled ``alien`` and makes ``exact`` False, so it is never the file's own;
-    - with ``shared``, every object the walk reaches -- constants, code objects, every code field
-      and the co_consts tuple itself, at every depth -- also spells the index of its first
-      occurrence in the walk. A compile merges equal constants into one object (``pair = (10**6,
-      10**6); pair[0] is pair[1]``), shares one co_consts / co_names tuple between equal lambdas, and
-      keeps two equal code constants apart (``(lambda: 1), (lambda: 1)``), so equal objects split
-      apart (r5 pass 14 A1, r6 pass 17 A1) and separate code objects merged into one (r6 B1) make
-      another body. ``code.replace()`` copies walk the same. A marshal round trip keeps shared
-      references but re-sorts a frozenset's members, so it walks the same unless a set constant's
-      order changes (r6 pass 17 A2); a pyc-loaded test is matched by the marshal round trip of the
-      file's own compile (``_source_codes``), never by loosening this walk.
+    - with ``shared``, the walk compares the code object's whole identity graph: EVERY object it
+      reaches -- constants of every type (str included), code objects, every code field and the
+      co_consts tuple itself, at every depth -- also spells the index of its first occurrence. A
+      compile merges equal constants into one object (``pair = (10**6, 10**6)`` or two equal
+      strings; ``pair[0] is pair[1]``), shares one co_consts / co_names tuple between equal lambdas,
+      and keeps two equal code constants apart (``(lambda: 1), (lambda: 1)``), so equal objects split
+      apart (r5 pass 14 A1, r6 pass 17 A1, r6 pass 18 A1) and separate objects merged into one (r6
+      B1) make another body. ``code.replace()`` copies walk the same. A marshal round trip keeps
+      shared references but re-sorts a frozenset's members, so it walks the same unless a set
+      constant's order changes (r6 pass 17 A2); a pyc-loaded test is matched by the marshal round
+      trip of the file's own compile (``_source_codes``), never by loosening this walk;
+    - strings have two identity spaces, each compared in full: NAME strings (every str reached
+      through a code field: co_name, co_qualname, co_filename, the strings of co_names / co_varnames
+      / co_cellvars / co_freevars) and CONSTANT strings (every str reached through co_consts). Only
+      whether a name string is the same object as an equal constant string is not compared: CPython
+      decides that by interning history, never by the text. The first compile of a nested class in a
+      process interns its co_qualname in place, so it stays one object with the class body's
+      ``__qualname__`` constant (and a pyc written then keeps that), while a later compile of the
+      same text finds the name interned already and keeps two (r6 real-tree false red,
+      collect-r6-iter3.txt).
 
     No spelling here can raise on a value a compile produces (r6 B2: no decimal int -> str)."""
-    first: dict[int, int] = {}
+    first: dict[int, int] = {}  # every object but a name string -> the index of its first occurrence
+    names: dict[int, int] = {}  # name strings (str reached through a code field) -> the same
     tokens: list[str] = []
     alien: list[bool] = []
     # Every object the walk has visited, held until it ends: a field read through getattr can be a
@@ -173,29 +184,29 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
     # while its object lives, so no position may be given to a freed object's reused id.
     alive: list[object] = []
 
-    def walk(value, share: bool) -> None:  # noqa: ANN001
+    def walk(value, share: bool, field: bool) -> None:  # noqa: ANN001
         kind = type(value)
-        # A str's identity is not part of a body: CPython interns strings by process history (a
-        # pyc-loaded class body's co_qualname is the same object as its __qualname__ constant; a fresh
-        # compile of the same text keeps two), so it cannot be compared stably; its value is.
-        if share and kind is not str:
+        if share:
             alive.append(value)
-            tokens.append("@%d" % first.setdefault(id(value), len(first)))
+            if field and kind is str:
+                tokens.append("@n%d" % names.setdefault(id(value), len(names)))
+            else:
+                tokens.append("@%d" % first.setdefault(id(value), len(first)))
         if kind is types.CodeType:
             # Every field and the co_consts tuple itself are walked with sharing as well: a compile
             # shares one co_consts / co_names tuple between two equal lambdas, and a test can see
             # it (`a.__code__.co_consts is b.__code__.co_consts`; adversary r6 pass 17 A1).
             tokens.append("code{")
-            for field in _CODE_FIELDS:
-                tokens.append(field)
-                walk(getattr(value, field, None), share)
+            for name in _CODE_FIELDS:
+                tokens.append(name)
+                walk(getattr(value, name, None), share, True)
             tokens.append("co_consts")
-            walk(value.co_consts, share)
+            walk(value.co_consts, share, False)
             tokens.append("}")
         elif kind is tuple:
             tokens.append("tuple%d(" % len(value))
             for part in value:
-                walk(part, share)
+                walk(part, share, field)
             tokens.append(")")
         elif kind is frozenset:
             # In ITERATION order: a loop over a set constant sees that order, so the same members in
@@ -204,12 +215,12 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
             # marshal round trip of the file's own compile (``_source_codes``).
             tokens.append("frozenset%d(" % len(value))
             for part in value:
-                walk(part, share)
+                walk(part, share, field)
             tokens.append(")")
         elif kind is slice:
             tokens.append("slice(")
             for part in (value.start, value.stop, value.step):
-                walk(part, share)
+                walk(part, share, field)
             tokens.append(")")
         elif kind is float:
             tokens.append("float:" + _float_bits(value).hex())
@@ -231,7 +242,7 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
             alien.append(True)
             tokens.append("alien")
 
-    walk(root, shared)
+    walk(root, shared, False)
     return tokens, not alien
 
 
@@ -301,8 +312,8 @@ def _digest(code) -> str:  # noqa: ANN001
     """The digest of a code object's body: its ``_walk`` with sharing (every field, every constant
     exactly, and which objects are one object, code objects and fields included, at every depth).
     A ``code.replace()`` copy has the same digest, and so has a marshal round trip unless marshal
-    re-sorts a frozenset constant (r6 pass 17 A2); a merge or a split of its objects (r5 pass 14 A1,
-    r6 B1, r6 pass 17 A1) has another."""
+    re-sorts a frozenset constant (r6 pass 17 A2); a merge or a split of its objects, strings
+    included (r5 pass 14 A1, r6 B1, r6 pass 17 A1, r6 pass 18 A1), has another."""
     return _digest_of(_walk(code)[0])
 
 
