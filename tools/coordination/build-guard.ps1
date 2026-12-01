@@ -531,6 +531,27 @@ function Get-BuildGuardJobsFreeGB($Mem) {
     return [double]$Mem.PhysGB
 }
 
+function Resolve-BuildGuardActualProcessors {
+    # Pure. [Environment]::ProcessorCount honours DOTNET_PROCESSOR_COUNT, so an inherited variable can read 64 on a 4 processor host
+    # (adversary ff409d9f-A1). The host count is the LOWER of it and the OS's own figure; $OsCount = $null means the OS figure could
+    # not be read, which fails closed to the old default of 4 (or fewer, when the environment's count is lower).
+    param([int]$EnvironmentCount, $OsCount)
+    $n = [math]::Max(1, $EnvironmentCount)
+    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, [int]$script:BuildGuardUnknownMemoryJobs) }
+    return [int][math]::Min($n, [int]$OsCount)
+}
+
+function Get-BuildGuardActualProcessors {
+    # Stop-scoped like the other probes that run under both slots: a figure that cannot be read is $null, never an error record.
+    $ErrorActionPreference = 'Stop'
+    $os = $null
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue
+        if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
+    } catch { $os = $null }
+    return Resolve-BuildGuardActualProcessors -EnvironmentCount ([Environment]::ProcessorCount) -OsCount $os
+}
+
 function Resolve-BuildGuardJobInputs {
     # A2 (adversary 34f0c9c4): -HostLogicalProcessors and -PerJobPeakGB are test seams. Beside a test seam (a memory probe file or a process
     # table file) they are taken as given. In production (neither seam) they can only TIGHTEN: processors never above the host's own count,
@@ -631,7 +652,10 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
         } | ForEach-Object { '{0}@{1}' -f [int]$_.ProcessId, (ConvertTo-BuildGuardUtc $_.CreationDate) })
     # The inputs: the seam (a positive -HostLogicalProcessors / -PerJobPeakGB) or the live host. [Environment]::ProcessorCount is a plain
     # property read (no cmdlet, so no error record can reach stderr while both slots are held).
-    $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors ([Environment]::ProcessorCount)
+    # The OS is asked for its processor count only when the answer can matter: a test seam that also gives the count is taken as given.
+    $seamGiven = [bool]([string]$Options['MemoryProbeFile'] -or [string]$Options['ProcessTableFile']) -and [int]$Options['HostLogicalProcessors'] -gt 0
+    $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors }
+    $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors $actual
     $procs = $inputs.Procs
     $perJob = $inputs.PerJobGB
     # Free memory is the admission sample Invoke-BuildGuard just took; a caller that gave none leaves it unknown.

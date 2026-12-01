@@ -180,8 +180,10 @@ def test_exempt_reason_skips_the_memory_floor_and_is_logged(box) -> None:
 def test_real_probes_are_bounded_and_still_answer(box) -> None:
     # BUILD-GUARD-CIM-TIMEOUT-1: a wedged WMI provider must not hold the guard past its deadline.
     text = GUARD.read_text(encoding="ascii")
-    assert text.count("Get-CimInstance") == text.count("Get-CimInstance Win32_") == 2
-    assert text.count("-OperationTimeoutSec $script:BuildGuardCimTimeoutSec") == 2
+    # Three probes: Win32_OperatingSystem (memory), Win32_Process (peers) and Win32_ComputerSystem (the OS's own processor count,
+    # which DOTNET_PROCESSOR_COUNT cannot raise); every one is bounded.
+    assert text.count("Get-CimInstance") == text.count("Get-CimInstance Win32_") == 3
+    assert text.count("-OperationTimeoutSec $script:BuildGuardCimTimeoutSec") == 3
     # The real probes (no injected files); exempt so the host's live memory cannot refuse the run.
     done = _ps(
         [
@@ -274,7 +276,7 @@ def test_a_make_that_launched_the_guard_is_not_a_peer(box, make_parent, expected
         ")\n"
         "ConvertTo-Json -InputObject $rows | Set-Content -LiteralPath $Table -Encoding ascii\n"
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; PollSeconds = 0.2 }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; PollSeconds = 0.2 }\n"
         "Invoke-BuildGuard -Label 'ancestor-test' -NoSlot -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
         encoding="ascii",
     )
@@ -430,6 +432,34 @@ def test_a1_invoke_buildguard_scales_to_the_unrounded_figure_of_the_admission_sa
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "jobs=7" in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "env_count, cim_count, expected",
+    [(64, 32, 32), (4, 32, 4), (32, 32, 32), (64, "$null", 4), (2, "$null", 2), (1000, 16, 16)],
+)
+def test_b1_the_actual_processor_count_is_not_raised_by_an_environment_variable(box, env_count, cim_count, expected) -> None:
+    # adversary pass 2 (ff409d9f) A1: DOTNET_PROCESSOR_COUNT=64 made [Environment]::ProcessorCount read 64 on a 4 processor host. The host
+    # count is the lower of that and the OS's own (Win32_ComputerSystem); an unreadable OS count fails closed to the old default of 4.
+    done = _library_driver(
+        box,
+        f"Write-Output \"actual=$(Resolve-BuildGuardActualProcessors -EnvironmentCount {env_count} -OsCount {cim_count})\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"actual={expected}" in done.stdout, done.stdout + done.stderr
+
+
+def test_b1_the_live_path_ignores_a_dotnet_processor_count_override(box) -> None:
+    env = _env(extra={"DOTNET_PROCESSOR_COUNT": "1000"})
+    done = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(GUARD), "-LockPath", str(box["lock"]),
+         "-ExemptLogPath", str(box["exempt_log"]), "-ExemptReason", "test of the processor count", "-PrintJobs"],
+        capture_output=True, text=True, timeout=90, env=env, check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    match = re.search(r"hostProcs=(\d+) ", done.stderr)
+    assert match and int(match.group(1)) <= (os.cpu_count() or 1), done.stderr
 
 
 def test_a2_overrides_only_tighten_outside_a_test_seam(box) -> None:
@@ -705,7 +735,7 @@ def test_library_mode_keeps_the_quoted_token_and_script_scope_results(box) -> No
     driver.write_text(
         "param([string]$Guard, [string]$Echo, [string]$Py, [string]$Lock, [string]$Mem, [string]$Table)\n"
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; PollSeconds = 0.2 }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; PollSeconds = 0.2 }\n"
         "Invoke-BuildGuard -Label 'lib-test' -Options $opts -Action {\n"
         "    param($Jobs)\n"
         "    $script:seen = $Jobs\n"
@@ -873,7 +903,7 @@ def test_two_contenders_for_one_stale_slot_admit_exactly_one_owner(box) -> None:
         )
         contenders.append(subprocess.Popen(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(GUARD),
-             "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"]),
+             "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"]),
              "-ExemptLogPath", str(box["exempt_log"]), "-MutexName", mutex, *FAST, "-DeadlineMinutes", "0.1",
              "-Command", fragment],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(),
@@ -974,7 +1004,7 @@ def _heavy(box: dict, mode: str, mode_args: list, sha: str = None, shim: Path = 
     })
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GUARD),
-         "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
+         "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
          "-ExemptLogPath", str(box["exempt_log"]), "-HeavySlotSha256", _stub_sha() if sha is None else sha, *mode_args],
         capture_output=True, text=True, timeout=120, env=env, check=False,
     )
@@ -1052,7 +1082,7 @@ def _library_driver(box: dict, body: str, lock: str, cwd: Path = None, extra: di
         "param([string]$Guard, [string]$Lock, [string]$Mem, [string]$Table, [string]$Sha)\n"
         + prelude +
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HeavySlotSha256 = $Sha; PollSeconds = 0.2 }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; HeavySlotSha256 = $Sha; PollSeconds = 0.2 }\n"
         + body,
         encoding="ascii",
     )
@@ -1708,7 +1738,7 @@ _FIX_ASSEMBLER = (
     # r6: like the tracked assembler, no deadline parameter; the guard reads the inherited MLV_HEAVY_SLOT_DEADLINE_UTC.
     "param([string]$SourceCommit, [string]$DllPairDir, [string]$OutDir, [switch]$SkipLaunchProbe)\n"
     ". $env:FIX_GUARD -Library\n"
-    "$guardOptions = @{ LockPath = $env:FIX_LOCK; MemoryProbeFile = $env:FIX_MEM; ProcessTableFile = $env:FIX_TABLE; HeavySlotSha256 = $env:FIX_SHA; PollSeconds = 0.2 }\n"
+    "$guardOptions = @{ LockPath = $env:FIX_LOCK; MemoryProbeFile = $env:FIX_MEM; ProcessTableFile = $env:FIX_TABLE; HostLogicalProcessors = 32; HeavySlotSha256 = $env:FIX_SHA; PollSeconds = 0.2 }\n"
     "Invoke-BuildGuard -Label 'attr3-assemble:0123456789ab' -Options $guardOptions -Action { param($Jobs) "
     "Write-Output \"RESULT=ASSEMBLE_OK SOURCE=$SourceCommit\" }\n"
 )
@@ -2125,7 +2155,7 @@ def test_library_mode_builds_are_wrapped_too(box) -> None:
     driver.write_text(
         "param([string]$Guard, [string]$Lock, [string]$Mem, [string]$Table, [string]$Sha)\n"
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HeavySlotSha256 = $Sha }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; HeavySlotSha256 = $Sha }\n"
         "Invoke-BuildGuard -Label 'lib-heavy' -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
         encoding="ascii",
     )
@@ -3338,7 +3368,7 @@ def test_the_other_json_records_read_in_a_strict_mode_host_never_throw(box, text
     done = _ps(["-Command",
                 f". '{GUARD}' -Library\nSet-StrictMode -Version Latest\n"
                 f"$o = @{{ LockPath = '{lock}'; MutexName = 'Local\\MLV-BuildGuardTest-{os.getpid()}-{abs(hash(text))}'; LockExpiryMinutes = 90; "
-                f"MemoryProbeFile = '{mem}'; ProcessTableFile = '{table}' }}\n"
+                f"MemoryProbeFile = '{mem}'; ProcessTableFile = '{table}'; HostLogicalProcessors = 32 }}\n"
                 "try { $r = Invoke-BuildSlotAcquire -Options $o -Label t; Write-Output \"fresh acquired=$($r.Acquired) held=$($r.Held)\" }"
                 " catch { Write-Output \"threw=$($_.Exception.GetType().Name)\" }\n"
                 f"(Get-Item -LiteralPath '{lock}').LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)\n"
@@ -3412,7 +3442,7 @@ def _heavy_popen(box: dict, mode_args: list, memory: list = None, sha: str = Non
                                              **(env_extra or {})})
     return subprocess.Popen(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GUARD),
-         "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
+         "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
          "-ExemptLogPath", str(box["exempt_log"]), "-HeavySlotSha256", _stub_sha() if sha is None else sha, *mode_args],
         stdout=streams.get("stdout", subprocess.DEVNULL), stderr=streams.get("stderr", subprocess.DEVNULL), env=env,
     )
@@ -4619,7 +4649,7 @@ def test_the_slot_functions_write_no_error_record_under_continue(box) -> None:
     done = _ps(["-Command",
                 f". '{GUARD}' -Library\n$ErrorActionPreference = 'Continue'\n"
                 f"$o = @{{ LockPath = '{lock}'; MutexName = '{name}'; LockExpiryMinutes = 90; "
-                f"MemoryProbeFile = '{missing}'; ProcessTableFile = '{missing}' }}\n"
+                f"MemoryProbeFile = '{missing}'; ProcessTableFile = '{missing}'; HostLogicalProcessors = 32 }}\n"
                 f"$h = [IO.File]::Open('{lock}', 'Open', 'Read', 'Read')\n"
                 "function Show($what, $out) {\n"
                 "    $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })\n"
