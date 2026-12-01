@@ -77,15 +77,18 @@ function Test-UmSshKeyFile([string]$Path) {
 }
 $tried = [System.Collections.Generic.List[string]]::new()
 $key = $null
-$candidates = if ($KeyPath) { @($KeyPath) } else {
+# An explicitly bound -KeyPath, even '' or $null, is never replaced by a fallback (adversary r2 A1).
+$explicitKey = $PSBoundParameters.ContainsKey('KeyPath')
+if ($explicitKey -and -not $KeyPath) { $tried.Add('-KeyPath (empty)') }
+$candidates = if ($explicitKey) { @($KeyPath) } else {
     @(
         ($repo.TrimEnd('\', '/') + '\.claude-state\ssh\ultra-magnus_id'),
         $env:MLV_UM_SSH_KEY,
         $(if ($env:USERPROFILE) { $env:USERPROFILE.TrimEnd('\', '/') + '\.ssh\id_ed25519_fleet' })
     )
 }
-if (-not $KeyPath -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KEY (unset)') }
-if (-not $KeyPath -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_ed25519_fleet (USERPROFILE unset)') }
+if (-not $explicitKey -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KEY (unset)') }
+if (-not $explicitKey -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_ed25519_fleet (USERPROFILE unset)') }
 foreach ($c in $candidates) {
     if (-not $c) { continue }
     $found = Test-UmSshKeyFile $c
