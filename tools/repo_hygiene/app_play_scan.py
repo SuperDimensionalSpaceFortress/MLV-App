@@ -916,7 +916,7 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         def inside_pinned(offset: int) -> bool:
             return any(start <= offset < end for start, end, _ in spans)
 
-        for match in _ACTION_PLAY.finditer(blank):
+        for match in _lead_finditer(_ACTION_PLAY, blank):
             if _PLAY_SAFE_AFTER.match(blank, match.end()) or _PLAY_SAFE_BEFORE.search(blank[max(0, match.start() - 40):match.start()]):
                 continue
             if inside_pinned(match.start()):
@@ -925,7 +925,7 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
                 f"{path}:{_line_of(blank, match.start())}: unreviewed use of the Play action (a trigger, an alias,"
                 f" a connect, anything but isChecked()/setChecked(false) outside the pinned helpers): "
                 f"{_normalise(blank[match.start():match.start() + 70])}")
-        for match in _ACTION_LOOP.finditer(blank):
+        for match in _lead_finditer(_ACTION_LOOP, blank):
             if _LOOP_SAFE_AFTER.match(blank, match.end()) or _LOOP_SAFE_BEFORE.search(blank[max(0, match.start() - 40):match.start()]):
                 continue
             if inside_pinned(match.start()):
@@ -933,15 +933,15 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
             problems.append(
                 f"{path}:{_line_of(blank, match.start())}: unreviewed use of the Loop action (anything but isChecked()"
                 f" outside the one pinned unchecker): {_normalise(blank[match.start():match.start() + 70])}")
-        for match in _HANDLER_START.finditer(blank):
+        for match in _lead_finditer(_HANDLER_START, blank):
             problems.append(f"{path}:{_line_of(blank, match.start())}: direct call of the Play handler that is not a stop")
-        for match in _SET_PLAYING.finditer(blank):
+        for match in _lead_finditer(_SET_PLAYING, blank):
             problems.append(f"{path}:{_line_of(blank, match.start())}: setPlaying( call")
-        for match in _INVOKE_METHOD.finditer(keep):
+        for match in _lead_finditer(_INVOKE_METHOD, keep):
             problems.append(f"{path}:{_line_of(keep, match.start())}: invokeMethod naming the Play action")
         # blank and keep are offset-aligned (literals are blanked in place), so a span found in keep -- where the
         # statement's "actionPlay" literal is still visible -- is a span in blank.
-        space_bindings = len(_SPACE_BINDING.findall(blank))
+        space_bindings = sum(1 for _ in _lead_finditer(_SPACE_BINDING, blank))
         pinned_statement, reviewed_bindings = PINNED_KEY_SPACE_BINDINGS.get(path, ("", 0))
         statement_spans = ([(m.start(), m.end()) for m in _statement_pattern(pinned_statement).finditer(keep)]
                            if pinned_statement else [])
@@ -976,13 +976,13 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         for match in _EVENT_POST.finditer(blank):
             key = (path, match.group(1))
             event_counts[key] = event_counts.get(key, 0) + 1
-        for match in _GATED_CALL.finditer(keep):
+        for match in _lead_finditer(_GATED_CALL, keep):
             site_counts[match.group(1)] = site_counts.get(match.group(1), 0) + 1
             site_args.setdefault(match.group(1), []).append(_call_second_argument(keep, match.start() + match.group(0).index("(")))
         for match in _WALL_CLOCK_PLAY_LOOP.finditer(blank):
             problems.append(f"{path}:{_line_of(blank, match.start())}: a wait loop decides a Play on a wall clock (elapsed() with the Play action); "
                             "automation waits on programmaticPlayState (the engine's source-frame count)")
-        for match in re.finditer(r"\bplayHoldReachedFloor\b", blank):
+        for match in _word_matches(blank, "playHoldReachedFloor"):
             problems.append(f"{path}:{_line_of(blank, match.start())}: playHoldReachedFloor is the retired wall-clock predicate")
         for match in _STOP_CALL.finditer(keep):
             stop_counts[match.group(1)] = stop_counts.get(match.group(1), 0) + 1
@@ -1042,7 +1042,7 @@ def _scan_stop_sites(blank: str, keep: str) -> list[str]:
         re.compile(r'(?<!::)\bprogrammaticStop\s*\('),
     )
     for slot, pattern in enumerate(patterns):
-        for match in pattern.finditer(blank):
+        for match in _lead_finditer(pattern, blank):
             counts.setdefault(_enclosing(spans, match.start()), [0, 0, 0])[slot] += 1
     for function, found in sorted(counts.items()):
         expected = REVIEWED_PLAY_STOPS.get(function)
@@ -1148,12 +1148,74 @@ _ESCAPE_BEFORE = re.compile(
     r"(?:(?<!&)&\s*(?:\w+\s*::\s*)*(?:(?:\(\s*)*\w+\s*(?:\)\s*)*[={(]\s*)?" + _OPERAND_QUALIFIER +
     r"|(?<!&)&\s*\w+\s*(?:=(?!=)|\{|\()[^;{}]*"
     r"|\(\s*&\s*\w+\s*\)\s*(?:=(?!=)|\{|\()[^;{}]*"
-    r"|" + _REFERENCE_TYPE_WORD + r"\s*(?:\(\s*)*&&\s*\w+\s*(?:\)\s*)*[={(]\s*" + _OPERAND_QUALIFIER +
+    # r7 (fable r6 blocker 2, adversary A1): a forwarding reference is bound to ANY expression like the single-`&` declarators above
+    # (`auto &&a = ( 0, m )`, `auto &&a = cond ? m : m`), not only to an object path: the tail runs to the end of the statement.
+    r"|" + _REFERENCE_TYPE_WORD + r"\s*(?:\(\s*)*&&\s*\w+\s*(?:\)\s*)*[={(][^;{}]*"
     r"|&\s*>\s*\([^;{}]*"
     r"|\b(?:swap|exchange|move|ref|addressof|tie|forward|qSwap|qExchange)\s*\(\s*" + _OPERAND_QUALIFIER +
     r"|\+\+\s*" + _OPERAND_QUALIFIER + r"|--\s*" + _OPERAND_QUALIFIER + r")$")
 _ESCAPE_WINDOW = 90
 _WORD_RUN_CAP = 40
+
+
+@functools.lru_cache(maxsize=64)
+def _tail_of(pattern: re.Pattern) -> re.Pattern | None:
+    """``pattern`` without its leading ``\\b``: a pattern that starts with a literal name, which the regex engine can skip to. ``None`` for any
+    other pattern (no leading boundary, a group or class first, a top-level alternative): those are searched as they are."""
+    source = pattern.pattern
+    if not isinstance(source, str) or not source.startswith("\\b") or not (source[2:3].isalnum() or source[2:3] == "_"):
+        return None
+    depth, escaped, in_class = 0, False, False
+    for char in source[2:]:   # a top-level alternative would leave its other branches without the boundary
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and depth == 0:
+            return None
+    return re.compile(source[2:], pattern.flags)
+
+
+def _lead_finditer(pattern: re.Pattern, text: str, start: int = 0, end: int | None = None):
+    """``pattern.finditer(text, start, end)`` for a ``pattern`` that begins ``\\b<name character>`` with no top-level ``|``, found literal-first.
+    r7 (fable r6 blocker 1): a leading ``\\b`` gives the regex engine no literal to skip to, so each such pattern cost 10-20 ms over the 2 MB
+    source, many times in every one of the ~430 scans the regression file runs; the literal first is 30x faster. The leading boundary is
+    checked by hand (the character before is not a name character), and a rejected candidate restarts one character on, so no match the
+    boundary regex finds can be skipped. The oracle test in the regression file checks it against the regex."""
+    tail = _tail_of(pattern)
+    limit = len(text) if end is None else end
+    if tail is None:
+        yield from pattern.finditer(text, start, limit)
+        return
+    position = start
+    while position <= limit:
+        found = tail.search(text, position, limit)
+        if found is None:
+            return
+        at = found.start()
+        if at and (text[at - 1].isalnum() or text[at - 1] == "_"):
+            position = at + 1
+            continue
+        yield found
+        position = found.end() if found.end() > at else at + 1
+
+
+@functools.lru_cache(maxsize=64)
+def _word_pattern(word: str) -> re.Pattern:
+    return re.compile(rf"\b{re.escape(word)}\b")
+
+
+def _word_matches(text: str, word: str, start: int = 0, end: int | None = None):
+    """``re.finditer(rf"\\b{word}\\b", text, start, end)`` for a ``word`` that starts with a name character (every pinned member does)."""
+    return _lead_finditer(_word_pattern(word), text, start, end)
 
 
 def _collapsed_before(code: str, start: int, limit: int = _ESCAPE_WINDOW) -> str:
@@ -1365,7 +1427,7 @@ def _scan_budget_writes(blank: str) -> list[str]:
     spans = function_spans(blank)
     for member, (allowed, pins) in PINNED_BUDGET_WRITES.items():
         found: dict[str, int] = {}
-        for match in re.finditer(rf"\b{member}\b", blank):
+        for match in _word_matches(blank, member):
             function = _enclosing(spans, match.start())
             line = _line_of(blank, match.start())
             before = _collapsed_before(blank, match.start())
@@ -1411,7 +1473,7 @@ def _scan_header_members(text: str) -> list[str]:
     blank, _ = strip_cpp(text)
     for member, (allowed, expected) in PINNED_HEADER_USES.items():
         found = 0
-        for match in re.finditer(rf"\b{member}\b", blank):
+        for match in _word_matches(blank, member):
             after = _collapsed_after(blank, match.end(), 40)
             if allowed.match(after) and not _ESCAPE_BEFORE.search(_collapsed_before(blank, match.start())):
                 found += 1
@@ -2018,7 +2080,7 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
         for member, (kinds, pins) in PINNED_CAPTURE_MEMBERS.items():
             found: dict[tuple[str, str], int] = {}
             scope = PINNED_CAPTURE_SCOPES.get(member)
-            for match in re.finditer(rf"\b{member}\b", blank):
+            for match in _word_matches(blank, member):
                 function = _enclosing(spans, match.start())
                 if scope and (function != scope or re.search(r"(?:\.|->)\s*$", blank[max(0, match.start() - 4):match.start()])):
                     continue   # another variable of that name, or another object's field
@@ -2143,7 +2205,7 @@ def _scan_pinned_capture(blank: str, keep: str, header_text: str, window_header_
             if open_conditionals != 0:
                 problems.append(f"pinned-capture: {function} starts inside {open_conditionals} open conditional-compilation block(s)")
             # r4 sibling: a goto inside a lambda body jumps only inside that lambda (a pinned site inside a lambda is refused as opaque above)
-            gotos = [m.start() for m in re.finditer(r"\bgoto\b", blank[:span_end]) if m.start() >= span_start]
+            gotos = [m.start() for m in _word_matches(blank, "goto", span_start, span_end)]
             goto_snapshots = _walk_contexts(blank, span_start, gotos) if gotos else {}
             if any(not _exit_binds_to_a_lambda(blank, span_start, at, goto_snapshots[at][0]) for at in gotos):
                 problems.append(f"pinned-capture: {function} contains a goto (it can jump over a pinned statement)")

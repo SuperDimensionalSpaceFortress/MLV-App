@@ -703,6 +703,30 @@ class PinnedCaptureBindingQualifierTests(_PinnedCaptureCase):
         problems = scan_app_play_sources(mutated)
         self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
 
+    def test_r7_a_forwarding_reference_bound_to_any_expression_is_an_escape(self) -> None:
+        """r7 (fable r6 blocker 2, adversary A1): the `&&` declarator took only an object path after its `=`; the single-`&` alternatives take
+        ANY expression (`bool &a = cond ? m : m`). The guard contract says "any `&` / `&&` declarator initialised from an expression that holds a
+        pinned name", so the `&&` heads x non-path expressions are checked against their construction (each one binds the member)."""
+        heads = ("auto &&a = ", "auto &&a{ ", "auto &&a( ", "const auto &&a = ", "{T} ( &&a ) = ", "{T} &&a = ", "auto ( &&a ) = ")
+        expressions = ("( 0, ", "true ? ", "false ? other : ", "f( ", "g( 1, ", "qMax( 0, ", "( ", "1 + ", "cond ? ( ", "0, ", "( 0, ( ")
+        missed, checked = [], 0
+        for member, type_name in _BINDING_MEMBERS.items():
+            for head in heads:
+                for expression in expressions:
+                    before = "x = 1; " + head.replace("{T}", type_name) + expression
+                    checked += 1
+                    if not self._escapes(before, member):
+                        missed.append(before + member)
+        self.assertGreater(checked, 400)
+        self.assertEqual(missed, [])
+
+    def test_r7_a_forwarding_reference_is_not_a_logical_and(self) -> None:
+        """The other side: `a && b` between two reads binds nothing (no declarator head), and a read on the right of a statement boundary is free."""
+        for member in _BINDING_MEMBERS:
+            for read in ("if( ready && ", "return ready && ", "bool both = ready && ", "x = y; z = ready && ( 0, ", "int v = ( 0, "):
+                with self.subTest(member=member, read=read):
+                    self.assertFalse(self._escapes(read, member), read + member)
+
     def test_r6_sibling_members_with_a_qualified_binding_are_caught_by_the_full_scan(self) -> None:
         """The sweep: the same qualified binding over each sibling input, through the full scan (the scanners are separate: the counter, the
         requirement, the budget and the pace each have their own use loop)."""
@@ -748,6 +772,16 @@ class PinnedCaptureAdversaryR6Tests(_PinnedCaptureCase):
             ("auto *self4 = this; int64_t &alias4 = self4->m_playRequiredSourceFrames; alias4 = 0;", "m_playRequiredSourceFrames", "escapes"),
             ("double &alias5 = true ? m_playPaceFps : m_playPaceFps; alias5 = 1.0;", "m_playPaceFps", "escapes"),
             ("auto *self6 = this; int *p6 = &self6->m_playbackSmokeTargetPresentedFrames; *p6 = 0;", "m_playbackSmokeTargetPresentedFrames", "escapes"),
+        ])
+
+    def test_r7_a_forwarding_reference_bound_to_an_expression_is_an_escape_in_the_full_scan(self) -> None:
+        """r7 (fable r6 blocker 2, adversary A1 first input): the two review repros, and their siblings over the other pinned inputs."""
+        self._assert_each_line_flagged([
+            ("auto &&alias7 = (0, displayFrame); alias7 = 0;", "displayFrame", "escapes"),
+            ("auto &&alias8 = true ? displayFrame : displayFrame; alias8 = 0;", "displayFrame", "escapes"),
+            ("auto &&alias9 = ( 0, m_playRequiredSourceFrames ); alias9 = 0;", "m_playRequiredSourceFrames", "escapes"),
+            ("auto &&alias10 = true ? m_playPaceFps : m_playPaceFps; alias10 = 1.0;", "m_playPaceFps", "escapes"),
+            ("auto &&alias11 = ( 0, m_playbackSmokeTargetPresentedFrames ); alias11 = 0;", "m_playbackSmokeTargetPresentedFrames", "escapes"),
         ])
 
     def test_a4_and_eq_or_eq_xor_eq_are_writes(self) -> None:
@@ -865,6 +899,54 @@ class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
             self.assertEqual(aps.function_spans(blank), self._reference_spans(blank), repr(blank))
         real = aps.strip_cpp(self.sources[MW])[0]
         self.assertEqual(aps.function_spans(real), self._reference_spans(real))
+
+    def test_r7_word_matches_equal_the_word_boundary_regex_oracle(self) -> None:
+        """r7 (blocker 1): a member's uses are found by the literal first (30x faster than a leading `\\b` over 2 MB) with the boundary checked by
+        hand; the oracle is the `\\b<word>\\b` regex it replaced, on generated text (identifier runs glued to the word, digits, underscores, a
+        word that overlaps itself) and on every pinned member of the real source."""
+        import random
+        rng = random.Random(881_009)
+        words = ["m_a", "m_ab", "m_m", "displayFrame", "m_playbackSmokeActive"]
+        pieces = ["m_a", "m_ab", "m_m", "m_mm", "_m_m", "displayFrame", "xdisplayFrame", "displayFrame_", "displayFrame9", "m_playbackSmokeActive",
+                  "m_playbackSmokeActiveX", " ", " ", ";", "(", ")", "->", ".", "9", "_", "\n", "a", "é", "::"]
+        for _ in range(600):
+            text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 30)))
+            for word in words:
+                expected = [(m.start(), m.end()) for m in re.finditer(rf"\b{word}\b", text)]
+                self.assertEqual([(m.start(), m.end()) for m in aps._word_matches(text, word)], expected, (word, text))
+        blank = aps.strip_cpp(self.sources[MW])[0]
+        for member in aps.PINNED_CAPTURE_MEMBERS:
+            expected = [(m.start(), m.end()) for m in re.finditer(rf"\b{member}\b", blank)]
+            self.assertTrue(expected, member)
+            self.assertEqual([(m.start(), m.end()) for m in aps._word_matches(blank, member)], expected, member)
+        # the old goto search: a slice to the span end, then a filter on the span start (the boundary look-behind sees the character before it)
+        for _ in range(400):
+            text = "".join(rng.choice(["goto", "xgoto", "goto_", "goto9", " ", ";", "{", "}", "a", "_", "\n"]) for _ in range(rng.randint(0, 24)))
+            span_start = rng.randint(0, len(text))
+            span_end = rng.randint(span_start, len(text))
+            old = [(m.start(), m.end()) for m in re.finditer(r"\bgoto\b", text[:span_end]) if m.start() >= span_start]
+            self.assertEqual([(m.start(), m.end()) for m in aps._word_matches(text, "goto", span_start, span_end)], old, (text, span_start, span_end))
+
+    def test_r7_lead_finditer_equals_finditer_for_every_converted_pattern_and_falls_back_for_the_rest(self) -> None:
+        blank, keep = aps.strip_cpp(self.sources[MW])
+        converted = ("_ACTION_PLAY", "_ACTION_LOOP", "_HANDLER_START", "_SET_PLAYING", "_INVOKE_METHOD", "_SPACE_BINDING", "_GATED_CALL")
+        for name in converted:
+            pattern = getattr(aps, name)
+            self.assertIsNotNone(aps._tail_of(pattern), name)
+            for label, text in (("blank", blank), ("keep", keep)):
+                with self.subTest(name, text=label):
+                    self.assertEqual([m.span() for m in aps._lead_finditer(pattern, text)], [m.span() for m in pattern.finditer(text)])
+        # a pattern with a top-level alternative, a look-behind first, a group first or no boundary is searched as it is
+        for source in (r"\bQKeyEvent\b|\bKey_Space\b", r"(?<!::)\bprogrammaticStop\s*\(", r"\b(?:decltype|typeof)\b", r"programmaticStop\s*\(", r"\b\s*x"):
+            self.assertIsNone(aps._tail_of(re.compile(source)), source)
+        import random
+        rng = random.Random(881_010)
+        for source in (r"\bQKeyEvent\b|\bKey_Space\b", r"(?<!::)\bprogrammaticStop\s*\(", r"\bactionPlay\s*->\s*setChecked\s*\(\s*false\s*\)"):
+            pattern = re.compile(source)
+            for _ in range(200):
+                text = "".join(rng.choice(["QKeyEvent", "xQKeyEvent", "Key_Space", "programmaticStop (", "::programmaticStop(", "actionPlay->setChecked(false)",
+                                           "_actionPlay ->setChecked( false )", " ", ";", "\n"]) for _ in range(rng.randint(0, 12)))
+                self.assertEqual([m.span() for m in aps._lead_finditer(pattern, text)], [m.span() for m in pattern.finditer(text)], (source, text))
 
     def test_r6_a_shared_function_spans_list_is_never_the_cached_one(self) -> None:
         blank = aps.strip_cpp(self.sources[MW])[0]
