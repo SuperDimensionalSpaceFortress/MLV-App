@@ -528,39 +528,56 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovalIsAccountedOnACancel)
     const int spawn = body.indexOf(QStringLiteral("pipeline.start("));
     ASSERT_TRUE(renderStart > removeAt && spawnCheck > renderStart && spawn > spawnCheck);
     const QString branch = collapseSpaces(body.mid(spawnCheck, spawn - spawnCheck));
-    // r15 (adversary A1 on fed5367a): the branch removes at that point; the earlier removal's result alone never names it.
+    // r15 (adversary A1 on fed5367a): the exit removes as its line is written; the earlier removal's result alone never
+    // names the partial.
     ASSERT_TRUE(branch.contains(QStringLiteral(
-        "constQStringpartialRemoved=removeRenderedPartial(partialPath,stalePartialRemoved);"
-        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialRemoved);")));
+        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,stalePartialRemoved);")));
 }
 
-// r15 (adversary A1 on fed5367a, DEFECT_CLASS stale read): the stale-partial removal's result is a fact about the moment
-// it ran. Another writer can recreate the partial before a later exit, so no exit names the partial as removed from that
-// result alone: the flag is read ONLY as the second argument of removeRenderedPartial, which removes the file at that
-// exit (and warns RENDER_PARTIAL_KEPT when it is still there) before it falls back to the earlier removal.
+// r15 (adversary A1 on fed5367a and on 8ce2e6ee, DEFECT_CLASS stale read): a removal's result is a fact about the moment
+// it ran. Another writer can recreate the partial before a later exit (fed5367a) or while a failure line blocks
+// (8ce2e6ee), so no exit names the partial from a removal answered earlier. The flag is read ONLY as the last argument
+// next to the path: the exit helpers take (partialPath, stalePartialRemoved), never a removal result, and remove the file
+// right where the receipt line is written (warning RENDER_PARTIAL_KEPT when it is still there).
 TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalAlone)
 {
     const QString collapsed = collapseSpaces(renderedBody());
     const QString flag = QStringLiteral("stalePartialRemoved");
-    const QString atTheExit = QStringLiteral("removeRenderedPartial(partialPath,stalePartialRemoved)");
+    const QString pathAndFlag = QStringLiteral("partialPath,stalePartialRemoved)");
     // The flag is never a selector (the fed5367a shape: stalePartialRemoved ? partialPath : ...).
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("stalePartialRemoved?")));
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("stalePartialRemoved&&")));
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("if(stalePartialRemoved")));
-    // Every read after the declaration is a removal at that exit: the four exits after the removal (the cancel before the
-    // spawn, the spawn failure, the buffer failure, the frame loop's cancel).
+    // Every read after the declaration passes it beside the path: the four exits after the removal (the cancel before
+    // the spawn, the spawn failure, the buffer failure, the frame loop's cancel).
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("constboolstalePartialRemoved=QFile::remove(partialPath);")));
-    ASSERT_EQ(4, countOccurrences(collapsed, atTheExit));
-    ASSERT_EQ(countOccurrences(collapsed, flag), 1 + countOccurrences(collapsed, atTheExit));
-    // The spawn failure (the sibling at fed5367a's :619) removes before its exit and passes that answer.
-    const int spawn = collapsed.indexOf(QStringLiteral("if(!pipeline.start("));
-    ASSERT_TRUE(spawn >= 0);
-    const int spawnExit = collapsed.indexOf(QStringLiteral("returnrenderedPreEncodeExit("), spawn);
-    ASSERT_TRUE(spawnExit > spawn);
-    const QString spawnBranch = collapsed.mid(spawn, spawnExit - spawn);
-    ASSERT_TRUE(spawnBranch.contains(QStringLiteral("constQStringpartialRemoved=") + atTheExit + QLatin1Char(';')));
-    const int spawnExitEnd = collapsed.indexOf(QStringLiteral(");"), collapsed.indexOf(QStringLiteral("baseName,framesToExport,"), spawnExit));
-    ASSERT_TRUE(collapsed.mid(spawnExit, spawnExitEnd + 2 - spawnExit).endsWith(QStringLiteral("baseName,framesToExport,partialRemoved);")));
+    ASSERT_EQ(4, countOccurrences(collapsed, pathAndFlag));
+    ASSERT_EQ(countOccurrences(collapsed, flag), 1 + countOccurrences(collapsed, pathAndFlag));
+    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    // No exit helper receives a removal result (the 8ce2e6ee shape: a removal answered before the failure line). The one
+    // removal left in the body is the frame loop's cancel, and its receipt line follows it directly.
+    ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
+        "constQStringpartialRemoved=removeRenderedPartial(partialPath,stalePartialRemoved);"
+        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
+    // The cancelled exit removes first, then writes its line.
+    const QString cancelled = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedCancelledBeforeEncode(")));
+    ASSERT_TRUE(cancelled.startsWith(QStringLiteral(
+        "intrenderedCancelledBeforeEncode(constQString&baseName,uint32_tframesToExport,"
+        "constQString&partialPath,boolstalePartialRemoved=false){"
+        "constQStringpartialRemoved=removeRenderedPartial(partialPath,stalePartialRemoved);"
+        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
+    // The failure exit hands the path and flag to both cancelled samples, and removes after its own line on a failure.
+    const QString preEncode = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit(")));
+    ASSERT_TRUE(preEncode.contains(QStringLiteral("uint32_tframesToExport,constQString&partialPath,boolstalePartialRemoved=false)")));
+    ASSERT_FALSE(preEncode.contains(QStringLiteral("partialRemoved")));
+    ASSERT_EQ(2, countOccurrences(preEncode, QStringLiteral(
+        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    const int line = preEncode.indexOf(QStringLiteral("BatchLogger::err(failureLine);"));
+    const int cleanup = preEncode.indexOf(QStringLiteral("removeRenderedPartial(partialPath,stalePartialRemoved);returnfailureCode;"));
+    ASSERT_TRUE(line >= 0 && cleanup > line);
+    ASSERT_EQ(1, countOccurrences(preEncode, QStringLiteral("removeRenderedPartial(")));
 }
 
 // r3 (r2 adversary A9 on 40efaff7): a RENDER_CANCELLED receipt names the partial as removed only when QFile::remove
@@ -572,9 +589,9 @@ TEST(ExportRenderedLookAssistWiring, PartialRemovedReflectsTheRemoval)
     ASSERT_TRUE(helper.contains(QStringLiteral("if( QFile::remove( partialPath ) ) return partialPath;")));
     ASSERT_EQ(1, countOccurrences(helper, QStringLiteral("return partialPath;")));
     const QString body = renderedBody();
-    // Every exit after the stale-partial removal (r15: the cancel before the spawn and the spawn failure too, not only the
-    // frame buffers before the loop and the loop's own cancel) names only what a removal at that exit answered.
-    ASSERT_EQ(4, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );")));
+    // The loop's own cancel names only what its removal answered. r15: the three earlier exits after the stale-partial
+    // removal pass the path to the exit helpers, which remove it there (NoExitNamesThePartialFromTheEarlierRemovalAlone).
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );")));
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderedCancelledBeforeEncode( baseName, framesToExport, partialPath )")));
     ASSERT_EQ(0, countOccurrences(collapseSpaces(body), QStringLiteral(".arg(framesToExport).arg(partialPath)")));
 }
@@ -591,10 +608,10 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovedByThisRunIsNamedOnEve
     ASSERT_TRUE(collapsedHelper.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
     const QString body = renderedBody();
     const QString collapsed = collapseSpaces(body);
-    // r15 (adversary A1 on fed5367a): the spawn failure names what a removal at that exit answered, never the earlier
-    // removal's flag directly; the cancel before the spawn, the spawn failure and the buffer failure all pass partialRemoved.
+    // r15 (adversary A1 on fed5367a and 8ce2e6ee): the cancel before the spawn, the spawn failure and the buffer failure
+    // pass the path and the flag, never the earlier removal's flag as the answer or a removal answered before the line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,stalePartialRemoved?partialPath:QString());")));
-    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialRemoved);")));
+    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
     // No exit after the removal still names nothing: the only empty partial arguments left sit before the removal.
     const int removeAt = collapsed.indexOf(QStringLiteral("constboolstalePartialRemoved="));
     ASSERT_TRUE(removeAt >= 0);
