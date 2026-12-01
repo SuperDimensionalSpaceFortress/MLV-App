@@ -13,10 +13,12 @@
 namespace batch_resume {
 
 /* All values 1-based. firstMissing: the first frame in cutIn..cutOut without a file, or 0 when every frame
- * has one (then the range's last frame is exported again, so the run still proves it can write). */
+ * has one. INAPP-BATCH-SPLIT-B-RUNNER-1 F4: 0 means the clip is complete; the runner then writes nothing, as
+ * master did (RESUME already_complete), and 0 is returned here: there is no frame to restart at. */
 inline uint32_t resumeCutIn( uint32_t firstMissing, uint32_t cutIn, uint32_t cutOut )
 {
-    uint32_t from = firstMissing == 0 ? cutOut : firstMissing;
+    if( firstMissing == 0 ) return 0;
+    uint32_t from = firstMissing;
     if( from > cutOut ) from = cutOut;
     if( from < cutIn ) from = cutIn;
     return from;

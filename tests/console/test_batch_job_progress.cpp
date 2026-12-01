@@ -1417,5 +1417,5 @@ TEST(BatchResume, ResumeRestartsAtTheFirstMissingFrame)
     ASSERT_EQ(57u, resumeCutIn(57, 1, 100));    /* 1..56 whole: from 57 */
     ASSERT_EQ(10u, resumeCutIn(3, 10, 50));     /* never below the receipt's cut-in */
     ASSERT_EQ(50u, resumeCutIn(400, 10, 50));   /* never past its cut-out */
-    ASSERT_EQ(100u, resumeCutIn(0, 1, 100));    /* every frame on disk: the last one is written again */
+    ASSERT_EQ(0u, resumeCutIn(0, 1, 100));      /* F4: every frame on disk: complete, nothing to restart at */
 }

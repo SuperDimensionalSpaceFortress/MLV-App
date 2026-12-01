@@ -318,6 +318,39 @@ QString resolveOptionalMediaProbe(
 
 } /* anonymous namespace */
 
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 F5 (fable r1 H1, runner side): every receipt- or path-derived string the runner prints
+ * into a record and that holds a line break is given to BatchProgressJson::setKnownStrings BEFORE it is printed, so
+ * under --progress-json a break inside it never splits the record or starts a forged one. A string without a line
+ * break cannot split a line and is not registered. The set grows over one run; run() clears it. */
+static QStringList s_progressKnownStrings;
+
+static void knowProgressStrings( const QStringList &strings )
+{
+    bool changed = false;
+    for( const QString &s : strings )
+    {
+        if( s.isEmpty() || s_progressKnownStrings.contains( s ) ) continue;
+        if( !s.contains( QLatin1Char('\n') ) && !s.contains( QLatin1Char('\r') ) ) continue;
+        s_progressKnownStrings << s;
+        changed = true;
+    }
+    if( changed ) BatchProgressJson::setKnownStrings( s_progressKnownStrings );
+}
+
+/* The receipt texts the runner, ReceiptLoader::printCdngSettings (darkFrameFileName, ReceiptLoader.cpp:130),
+ * ReceiptApplier (the dark-frame warnings, ReceiptApplier.cpp:490-506) and the GRADE fingerprint (transfer) print. */
+static void knowReceiptStrings( ReceiptSettings *receipt, const QString &receiptPath )
+{
+    knowProgressStrings( QStringList() << receiptPath << receipt->darkFrameFileName()
+                                       << receipt->transferFunction() << receipt->lutName() );
+}
+
+static void resetProgressStrings()
+{
+    s_progressKnownStrings.clear();
+    BatchProgressJson::setKnownStrings( QStringList() );
+}
+
 QString BatchRunner::renderedPartialPathFor( const QString &finalPath )
 {
     static QAtomicInt s_partialCounter;
@@ -486,6 +519,7 @@ int BatchRunner::exportRenderedVideoFile(
     }
 
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
+    knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
 
     /* Look Assist rewrites grade fields of the receipt (exposure, white balance, curve), as the GUI's
@@ -586,6 +620,7 @@ int BatchRunner::exportRenderedVideoFile(
     const int outHeight = plan.ffmpegFramePlan.outputHeight;
     const bool scaled   = plan.ffmpegFramePlan.scaled;
 
+    knowProgressStrings( QStringList() << finalPath << partialPath ); /* F5 */
     BatchLogger::out(QStringLiteral("[BATCH] RENDER_START %1 codec=%2 container=%3 source=%4x%5 output=%6x%7 scaled=%8 fps=%9 frames=%10 cutIn=%11 cutOut=%12 out=%13\n")
         .arg(baseName)
         .arg(plan.outputVerificationPlan.expectedCodec)
@@ -919,6 +954,7 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     }
 
+    knowProgressStrings( QStringList() << probeExecutable << finalPath ); /* F5: container_probe */
     BatchLogger::out(QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
         .arg(baseName)
         .arg(decoded.frameCount)
@@ -964,6 +1000,7 @@ static int prepareJobClip( const BatchJob &job,
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: clip %1 receipt: %2\n").arg( index + 1 ).arg( errMsg ));
             return 5;
         }
+        knowReceiptStrings( &own, clip.receiptPath ); /* F5 */
         BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=clip path=%1\n").arg( clip.receiptPath ));
         *clipReceipt = own;
     }
@@ -1028,6 +1065,17 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 {
     QElapsedTimer totalTimer;
     totalTimer.start();
+    resetProgressStrings(); /* F5: the known strings of this run only */
+    knowProgressStrings( QStringList() << inputPath << outputPath << BatchContext::receiptPath() );
+    if( BatchContext::hasJob() )
+    {
+        const BatchJob knownJob = BatchContext::job();
+        QStringList jobStrings;
+        jobStrings << knownJob.receiptPath << knownJob.outputPath << knownJob.name;
+        for( const BatchJobClip &clip : knownJob.clips )
+            jobStrings << clip.path << clip.receiptPath << clip.outputName;
+        knowProgressStrings( jobStrings );
+    }
 
     const BatchExportFormatRequest exportRequest =
         BatchContext::exportFormatRequest();
@@ -1113,6 +1161,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg(errMsg));
             return 5;
         }
+        knowReceiptStrings( &receipt, receiptPath ); /* F5 */
         BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=explicit path=%1\n").arg(receiptPath));
         ReceiptLoader::printCdngSettings(&receipt);
     }
@@ -1139,6 +1188,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg(errMsg));
             return 5;
         }
+        knowReceiptStrings( &receipt, defaultPath ); /* F5 */
         BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
         ReceiptLoader::printCdngSettings(&receipt);
     }
@@ -1162,6 +1212,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 QString errMsg;
                 if( ReceiptLoader::loadFromFile(defaultPath, &receipt, &errMsg) )
                 {
+                    knowReceiptStrings( &receipt, defaultPath ); /* F5 */
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=auto-default path=%1\n").arg(defaultPath));
                     ReceiptLoader::printCdngSettings(&receipt);
                 }
@@ -1255,14 +1306,21 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         int failed = 0;
         int lastFailureExit = 0;
         int singleClipExit = 0;
+        /* INAPP-BATCH-SPLIT-B-RUNNER-1 (r8b A2): in a folder, a job or under --progress-json every clip ends with a
+         * DONE or FAIL record, so a progress consumer never keeps the credit of a clip that published nothing. The
+         * plain single-clip CLI keeps master's log and exit codes: no FAIL line, and a preflight refusal exits 2. */
+        const bool reportEachClip = clipCount > 1 || jobMode || BatchProgressJson::enabled();
 
         for( int clipIndex = 0; clipIndex < clipCount; ++clipIndex )
         {
+            QElapsedTimer clipTimer;
+            clipTimer.start();
             const QString mlvPath = mlvFiles.at( clipIndex );
             const QString baseName = QFileInfo(mlvPath).completeBaseName();
             ReceiptSettings clipReceipt = receipt;
             QString clipOutput = outputPath;
             int clipExit = 0;
+            BatchProgressJson::setCurrentClip( baseName ); /* fable H2: before any line about this clip */
 
             if( jobMode )
             {
@@ -1299,23 +1357,30 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                         .arg(baseName)
                         .arg(clipCount)
                         .arg(batchRenderedVideoJobPlanSummary(basePlan)));
-                    return 2;
+                    if( !reportEachClip ) return 2;
+                    clipExit = 2;
                 }
 
                 /* The binary plan treats a non-empty NAME as command-ready even when nothing was
                  * found, so an --rendered-ffmpeg typo would otherwise survive preflight and only
                  * surface as a failed spawn (exit 4, "export failure"). It is a usage error:
                  * report it as one, name what was searched, and exit 2 before touching the clip. */
-                if( !batchRenderedVideoFfmpegBinaryPlanUsableAtPreflight( ffmpegBinaryPlan ) )
+                if( clipExit == 0 && !batchRenderedVideoFfmpegBinaryPlanUsableAtPreflight( ffmpegBinaryPlan ) )
                 {
                     BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video export cannot find ffmpeg. requested=%1 resolved=%2 searched=%3. Pass --rendered-ffmpeg <path-to-ffmpeg> or put ffmpeg on PATH.\n")
                         .arg(ffmpegBinaryPlan.requestedExecutable,
                              ffmpegBinaryPlan.resolvedExecutable,
                              batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
-                    return 2;
+                    if( !reportEachClip ) return 2;
+                    clipExit = 2;
                 }
+            }
 
+            if( clipExit == 0 )
+            {
                 BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
+                knowProgressStrings( QStringList() << inputPath << mlvPath << basePlan.outputPlan.outputPath
+                                                   << ffmpegBinaryPlan.resolvedExecutable ); /* F5 */
                 BatchProgressJson::setStartPaths( clipCount == 1 ? inputPath : mlvPath,
                                                   basePlan.outputPlan.outputPath,
                                                   ffmpegBinaryPlan.resolvedExecutable ); /* sol r4b A9 */
@@ -1327,16 +1392,17 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                            .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) )
                            .arg( ffmpegBinaryPlan.resolvedExecutable ));
 
-                QElapsedTimer clipTimer;
-                clipTimer.start();
                 clipExit = BatchRunner::exportRenderedVideoFile(
                     mlvPath, &clipReceipt, basePlan, renderSettings );
-                if( clipExit != 0 && clipCount > 1 )
-                {
-                    BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
-                               .arg( baseName ).arg( clipExit )
-                               .arg( clipTimer.elapsed() / 1000.0, 0, 'f', 1 ));
-                }
+            }
+
+            /* r8b A2: a clip that failed anywhere (job setup, preflight, export) ends with FAIL, the clip set first */
+            if( clipExit != 0 && reportEachClip )
+            {
+                BatchProgressJson::setCurrentClip( baseName );
+                BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
+                           .arg( baseName ).arg( clipExit )
+                           .arg( clipTimer.elapsed() / 1000.0, 0, 'f', 1 ));
             }
 
             if( clipCount == 1 ) singleClipExit = clipExit;
@@ -1552,8 +1618,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     /* ---- Resume logic (--resume flag) ----
      * Scan the output subfolder for existing DNG files and restart at the
      * first frame of the range whose file is missing. When every frame file
-     * is there, the last frame is written again (resumeCutIn returns cutOut),
-     * so the clip still ends with a DONE line. */
+     * is there the clip is complete: as on master, nothing is written
+     * (RESUME already_complete) and the clip ends with DONE exported=0. */
     if( BatchContext::resumeEnabled() )
     {
         QString subFolder = outputRoot + QStringLiteral("/") + baseName;
@@ -1588,6 +1654,20 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 }
                 complete++;
             }
+            if( firstMissing == 0 )
+            {
+                /* F4: every frame of cutIn..cutOut is on disk under its final name. As master did, the clip is
+                 * complete: nothing is written and no finished file changes (this clip's partials are swept above). */
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
+                           .arg( baseName ).arg( complete ).arg( getMlvFrameNumber( mlvObject, cutOut - 1 ) ));
+                result.success = true;
+                result.framesExported = 0;
+                result.framesSkipped = cutOut - cutIn + 1;
+                result.elapsedSeconds = 0.0;
+                freeMlvObject( mlvObject );
+                freeProcessingObject( processingObject );
+                return result;
+            }
             const uint32_t newCutIn = batch_resume::resumeCutIn( firstMissing, cutIn, cutOut );
             if( newCutIn > cutIn )
             {
@@ -1616,6 +1696,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * and receipts loaded from .marxml files.
      * Must happen AFTER resume logic (which needs raw mlvObject state for
      * video_index scanning) but BEFORE the export call. */
+    knowReceiptStrings( receipt, mlvPath ); /* F5: the dark-frame warnings ReceiptApplier prints */
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
 
     /* Analyze the ORIGINAL cut-in frame, NOT effectiveCutIn: --resume advances
