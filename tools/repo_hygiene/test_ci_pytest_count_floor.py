@@ -804,6 +804,118 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                 self.assertTrue(plugin._same_code(original, original.replace()))
                 self.assertFalse(plugin._same_code(changed, original))
 
+    def test_code_fields_and_constants_compare_by_exact_type_and_bits(self) -> None:
+        # Siblings of adversary r5 pass 13 A1: a code field or constant whose type overrides ==/!=
+        # (a bytes subclass as the exception table, which code.replace() keeps), a frozenset of
+        # members spelled like the file's, and a NaN with another payload are not the file's code.
+        import struct
+
+        plugin = importlib.import_module(PLUGIN)
+
+        class Always(bytes):
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return False
+
+            __hash__ = bytes.__hash__
+
+        class Spelled:
+            def __init__(self, n):
+                self.n = n
+
+            def __repr__(self):
+                return repr(self.n)
+
+        source = ("def test_one():\n    try:\n        x = 1.5\n    except ValueError:\n        x = 2\n"
+                  "    assert x not in {1, 2}\n")
+        original = next(c for c in compile(source, "test_suite.py", "exec").co_consts if hasattr(c, "co_code"))
+        self.assertTrue(plugin._same_code(original, original.replace()))
+        table = original.replace(co_exceptiontable=Always(b"\x00" * len(original.co_exceptiontable)))
+        self.assertFalse(plugin._same_code(table, original))
+        spelled = original.replace(co_consts=tuple(frozenset(Spelled(n) for n in c) if type(c) is frozenset else c
+                                                   for c in original.co_consts))
+        self.assertFalse(plugin._same_code(spelled, original))
+        nan = float("nan")
+        other_nan = struct.unpack("<d", struct.pack("<Q", struct.unpack("<Q", struct.pack("<d", nan))[0] ^ 1))[0]
+        self.assertTrue(math.isnan(other_nan))
+        self.assertTrue(plugin._same_const(nan, float("nan")))
+        self.assertFalse(plugin._same_const(nan, other_nan))
+        self.assertFalse(plugin._same_const(frozenset({1, 2}), frozenset({Spelled(1), Spelled(2)})))
+        self.assertTrue(plugin._same_const(frozenset({1, "a", 2.5}), frozenset({2.5, "a", 1})))
+
+    def test_constant_sameness_matches_an_exact_canonical_oracle(self) -> None:
+        # The property test of r5 pass 13 A1's class: generated constants (nested tuples and
+        # frozensets of ints, bools, strings, bytes, signed zeros, NaN payloads, complexes, and members
+        # of other types that spell like them) against an exact oracle: exact type and bits.
+        import itertools
+        import random
+        import struct
+
+        plugin = importlib.import_module(PLUGIN)
+        serial = itertools.count()
+
+        class Spelled:
+            def __init__(self, value):
+                self.value = value
+
+            def __repr__(self):
+                return repr(self.value)
+
+            def __eq__(self, other):
+                return True
+
+            __hash__ = object.__hash__
+
+        def canon(value):
+            kind = type(value)
+            if kind is float:
+                return ("float", struct.pack("<d", value))
+            if kind is complex:
+                return ("complex", struct.pack("<dd", value.real, value.imag))
+            if kind is tuple:
+                return ("tuple", tuple(canon(part) for part in value))
+            if kind is frozenset:
+                return ("frozenset", tuple(sorted(canon(part) for part in value)))
+            if kind in (int, bool, str, bytes, type(None)):
+                return (kind.__name__, value)
+            return ("other", next(serial))  # never the same as anything, itself included
+
+        nan = float("nan")
+        other_nan = struct.unpack("<d", struct.pack("<Q", struct.unpack("<Q", struct.pack("<d", nan))[0] ^ 1))[0]
+        atoms = (0, 1, -1, 2**70, True, False, None, "a", "", "1", b"x", b"", 0.0, -0.0, 1.0, 1.5, nan, other_nan,
+                 float("inf"), 1j, complex(0.0, -0.0), Spelled(1), Spelled("a"), Spelled(0.0))
+
+        def generate(rng, depth=0):
+            roll = rng.random()
+            if depth < 2 and roll < 0.2:
+                return tuple(generate(rng, depth + 1) for _ in range(rng.randint(0, 3)))
+            if depth < 2 and roll < 0.4:
+                return frozenset(rng.choice(atoms) for _ in range(rng.randint(0, 4)))
+            return rng.choice(atoms)
+
+        def rebuild(value):
+            # An equal copy built from new objects (floats through their bits).
+            kind = type(value)
+            if kind is float:
+                return struct.unpack("<d", struct.pack("<d", value))[0]
+            if kind is tuple:
+                return tuple(rebuild(part) for part in value)
+            if kind is frozenset:
+                return frozenset(rebuild(part) for part in value)
+            return value
+
+        rng = random.Random(20261201)
+        agreed = {True: 0, False: 0}
+        for trial in range(4000):
+            x = generate(rng)
+            y = rng.choice((x, rebuild(x), generate(rng)))
+            expected = canon(x) == canon(y)
+            self.assertEqual(plugin._same_const(x, y), expected, (trial, x, y))
+            agreed[expected] += 1
+        self.assertTrue(agreed[True] > 500 and agreed[False] > 500, agreed)
+
     def test_decorated_and_inherited_tests_still_count_as_ran(self) -> None:
         # The other side of r4's binding: a mock.patch-decorated function or method runs its own
         # code through the decorator, and a TestCase method inherited from a mixin in the same file
@@ -1021,6 +1133,36 @@ class CommittedBaselineTests(unittest.TestCase):
         problems, counts = self.run_demote(distinct, self.COPIES)
         self.assertEqual(counts, (45, 45))
         self.assertEqual(problems, [])
+
+    def test_frozenset_constants_with_spoofed_members_are_not_the_files_code(self) -> None:
+        # Adversary r5 pass 13 A1 on a0687b64 (literal input): 43 tests `x = 1; assert x not in {1, 2}`
+        # whose frozenset constant is swapped for one of Fake members (repr of the int, another hash,
+        # never equal); the frozenset members were compared by repr, so the altered (passing) code read
+        # as the file's own and met the committed demote floor.
+        conftest = textwrap.dedent(
+            """
+            class Fake:
+                def __init__(self, n):
+                    self.n = n
+                def __repr__(self):
+                    return repr(self.n)
+                def __hash__(self):
+                    return self.n + 1000
+                def __eq__(self, other):
+                    return False
+
+            def _swap(const):
+                return frozenset(Fake(n) for n in const) if type(const) is frozenset else const
+
+            def pytest_collection_modifyitems(config, items):
+                for item in items:
+                    code = item.obj.__code__
+                    item.obj.__code__ = code.replace(co_consts=tuple(_swap(c) for c in code.co_consts))
+            """
+        )
+        tests = "".join(f"def test_{i}():\n    x = 1\n    assert x not in {{1, 2}}\n\n" for i in range(43))
+        problems, _ = self.run_demote(tests, conftest)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
     # The property test of the same identity (kept in this class, so no new shard weight row): generated
     # equivalent and non-equivalent copies of a file's test bodies against an exact oracle, the number
