@@ -691,6 +691,61 @@ bool parseSweepDeltaAsF40f176f( const QString &text, const SweepField &, int *va
     return true;
 }
 
+// A raw curve must be a well-formed gradation curve: exactly four '?'-separated lines (Y, R, G, B), each a ';'-terminated
+// list of at least two x;y points, every number finite and in [0, 1] by a checked conversion -- and the engine's own walk
+// (lookAssistParseGradationCurve, the Curves widget's) must read the same four lines with the same point counts. That walk
+// reads a malformed string as fewer or zero points, and zero points render the identity curve, so "raw:garbage" once
+// rendered as no curve under the candidate's label (adversary r8 A1).
+bool sweepRawCurveIsWellFormed( const QString &curve, QString *why )
+{
+    const QStringList lines = curve.split( QLatin1Char('?') );
+    if( lines.size() != 4 )
+    {
+        *why = QStringLiteral("lines=%1, want 4 (Y?R?G?B)").arg( lines.size() );
+        return false;
+    }
+    int points[4] = { 0, 0, 0, 0 };
+    for( int i = 0; i < 4; ++i )
+    {
+        if( !lines[i].endsWith( QLatin1Char(';') ) )
+        {
+            *why = QStringLiteral("line %1 does not end in ';'").arg( i );
+            return false;
+        }
+        const QStringList values = lines[i].left( lines[i].size() - 1 ).split( QLatin1Char(';') );
+        if( values.size() < 4 || values.size() % 2 != 0 )
+        {
+            *why = QStringLiteral("line %1 has %2 values, want an even count >= 4").arg( i ).arg( values.size() );
+            return false;
+        }
+        for( const QString &value : values )
+        {
+            bool ok = false;
+            const double v = value.toDouble( &ok );
+            if( !ok || !std::isfinite( v ) || v < 0.0 || v > 1.0 )
+            {
+                *why = QStringLiteral("line %1 value '%2' is not a finite number in [0, 1]").arg( i ).arg( value );
+                return false;
+            }
+        }
+        points[i] = static_cast<int>( values.size() / 2 );
+    }
+    std::vector<LookAssistGradationPoint> parsed[4];
+    if( lookAssistParseGradationCurve( curve, parsed ) != 4 )
+    {
+        *why = QStringLiteral("the engine's curve walk does not read four lines");
+        return false;
+    }
+    for( int i = 0; i < 4; ++i )
+        if( static_cast<int>( parsed[i].size() ) != points[i] )
+        {
+            *why = QStringLiteral("the engine's curve walk reads %1 points on line %2, not %3").arg( parsed[i].size() )
+                       .arg( i ).arg( points[i] );
+            return false;
+        }
+    return true;
+}
+
 using SweepDeltaReader = bool ( * )( const QString &, const SweepField &, int *, QString * );
 
 bool parseSweepLineWith( const QString &line, SweepCandidate *out, QString *reason, SweepDeltaReader readDelta,
@@ -708,9 +763,15 @@ bool parseSweepLineWith( const QString &line, SweepCandidate *out, QString *reas
     const bool rawCurve = c.curve.startsWith( QLatin1String( "raw:" ) );
     const bool namedCurve = c.curve == QLatin1String( "none" ) || c.curve == QLatin1String( "film" )
                             || c.curve == QLatin1String( "vision50d" ) || c.curve == QLatin1String( "alexa" );
-    if( checkCurve && !( namedCurve || ( rawCurve && c.curve.size() > 4 ) ) )
+    if( checkCurve && !namedCurve && !rawCurve )
     {
         *reason = QStringLiteral("curve='%1' is not none, film, vision50d, alexa or raw:<curve>").arg( c.curve );
+        return false;
+    }
+    QString curveWhy;
+    if( checkCurve && rawCurve && !sweepRawCurveIsWellFormed( c.curve.mid( 4 ), &curveWhy ) )
+    {
+        *reason = QStringLiteral("curve='%1' raw curve refused: %2").arg( c.curve, curveWhy );
         return false;
     }
     const QStringList rows = parts[2].split( QLatin1Char(';') );
@@ -880,22 +941,39 @@ QStringList sweepReaderContractViolations( SweepLineReader parseLine )
             }
         }
     }
-    // The curve token: the named curves and a non-empty raw curve are accepted; anything else is refused.
-    for( const char *curve : { "none", "film", "vision50d", "alexa", "raw:0;0;1;1" } )
+    // The curve token: the named curves, the identity curve and every shipped flavor curve given raw are accepted;
+    // anything else is refused (adversary r8 A1: a raw curve the engine reads as zero points renders as no curve).
+    const QString identity = QStringLiteral("1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;?1e-05;1e-05;1;1;");
+    QStringList good = { QStringLiteral("none"), QStringLiteral("film"), QStringLiteral("vision50d"),
+                         QStringLiteral("alexa"), QStringLiteral("raw:") + identity };
+    for( LookAssistScene scene : { LookAssistScene::Night, LookAssistScene::ArtificialLights, LookAssistScene::Shade,
+                                   LookAssistScene::BrightSun } )
+        good << QStringLiteral("raw:") + lookAssistFilmGradationCurve( scene )
+             << QStringLiteral("raw:") + lookAssistVision50dGradationCurve( scene )
+             << QStringLiteral("raw:") + lookAssistAlexaGradationCurve( scene );
+    for( const QString &curve : good )
     {
         SweepCandidate c;
         QString reason;
-        if( !parseLine( sweepLineWith( QString::fromLatin1( curve ), 0, 0, QStringLiteral("0") ), &c, &reason ) )
-            violations << QStringLiteral("curve %1 refused: %2").arg( QString::fromLatin1( curve ), reason );
+        if( !parseLine( sweepLineWith( curve, 0, 0, QStringLiteral("0") ), &c, &reason ) || c.curve != curve )
+            violations << QStringLiteral("curve %1 refused or changed: %2").arg( curve, reason );
     }
-    for( const char *curve : { "flim", "Film", "raw:", "alexa-v1", "classic" } )
+    const QString idLine = QStringLiteral("1e-05;1e-05;1;1;");
+    const QStringList bad = {
+        QStringLiteral("flim"), QStringLiteral("Film"), QStringLiteral("raw:"), QStringLiteral("alexa-v1"),
+        QStringLiteral("classic"), QStringLiteral("raw:garbage"), QStringLiteral("raw:0;0;1;1;"),
+        QStringLiteral("raw:") + idLine + QLatin1Char('?') + idLine + QLatin1Char('?') + idLine,
+        QStringLiteral("raw:1e-05;nan;1;1;?") + idLine + QLatin1Char('?') + idLine + QLatin1Char('?') + idLine,
+        QStringLiteral("raw:1e-05;1e-05;1;2;?") + idLine + QLatin1Char('?') + idLine + QLatin1Char('?') + idLine,
+        QStringLiteral("raw:1e-05;1e-05;1;?") + idLine + QLatin1Char('?') + idLine + QLatin1Char('?') + idLine,
+        QStringLiteral("raw:1e-05;1e-05;1;1?") + idLine + QLatin1Char('?') + idLine + QLatin1Char('?') + idLine };
+    for( const QString &curve : bad )
     {
         SweepCandidate c;
         QString reason;
-        if( parseLine( sweepLineWith( QString::fromLatin1( curve ), 0, 0, QStringLiteral("0") ), &c, &reason )
+        if( parseLine( sweepLineWith( curve, 0, 0, QStringLiteral("0") ), &c, &reason )
             || !reason.startsWith( QLatin1String( "curve=" ) ) )
-            violations << QStringLiteral("curve %1 accepted or refused without 'curve=': %2")
-                              .arg( QString::fromLatin1( curve ), reason );
+            violations << QStringLiteral("curve %1 accepted or refused without 'curve=': %2").arg( curve, reason );
     }
     return violations;
 }
@@ -906,12 +984,12 @@ TEST(LookAssistFlavorDistinctness, SweepReaderRefusesAnUnparsableOrOutOfBoundsDe
     for( const QString &v : live ) std::fprintf( stderr, "SWEEP-CONTRACT live violation: %s\n", qPrintable( v ) );
     ASSERT_EQ( 0, static_cast<int>( live.size() ) );
     // RED control: f40f176f's reader breaks the same contract, starting with sol's repro and the overflow, non-numeric
-    // and out-of-bounds value of every field in every row (5 fields x 4 rows x 16 values), plus the five bad curves.
+    // and out-of-bounds value of every field in every row (5 fields x 4 rows x 16 values), plus the twelve bad curves.
     const QStringList red = sweepReaderContractViolations( &parseSweepLineAsF40f176f );
     std::fprintf( stderr, "SWEEP-CONTRACT f40f176f reader violations=%d first=%s\n", static_cast<int>( red.size() ),
                   red.isEmpty() ? "none" : qPrintable( red.first() ) );
     ASSERT_TRUE( !red.isEmpty() && red.first().startsWith( QLatin1String( "sol repro:" ) ) );
-    ASSERT_EQ( 1 + 5 * 4 * 16 + 5, static_cast<int>( red.size() ) );
+    ASSERT_EQ( 1 + 5 * 4 * 16 + 12, static_cast<int>( red.size() ) );
 }
 
 // Property test against the exact oracle above (FIX-ROUND-CLASS-SWEEP-1 item 4): generated delta tokens -- in-range and
