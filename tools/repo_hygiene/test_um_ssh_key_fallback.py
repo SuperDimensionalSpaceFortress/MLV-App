@@ -182,6 +182,47 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         self.assertEqual(len(error_lines), 1, text)
         self.assertIn("private key not found", error_lines[0])
 
+    # ---- adversary r1 pass 2 (sol) A1-A3 ------------------------------------------------------------
+
+    def test_P2A1_a_home_relative_key_path_still_expands_tilde(self):
+        """P2 A1: the base Test-Path expanded ~; GetFullPath alone treated it as a literal folder name."""
+        self._place(self.fleet_key)
+        for spelled in ("~/.ssh/id_ed25519_fleet", "~\\.ssh\\id_ed25519_fleet"):
+            with self.subTest(key_path=spelled):
+                self._assert_chosen(self.fleet_key, key_path=spelled)
+        self._place(self.env_key)
+        with self.subTest(env_key="~ form"):
+            self._assert_chosen(self.fleet_key, env_key="~/.ssh/id_ed25519_fleet")
+
+    def test_P2A2_a_stalled_receipt_path_cannot_hold_the_call_past_the_bound(self):
+        """P2 A2: after a resolution timeout the receipt write to an unreachable UNC ran unbounded."""
+        bound = 3
+        started = time.monotonic()
+        rc, out, text = self._resolve(env_key="\\\\192.0.2.1\\um-ssh-test\\id",
+                                      extra=["-TimeoutSeconds", str(bound), "-ReceiptPath", "\\\\192.0.2.1\\um-ssh-test\\receipt.json"])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, bound + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
+        if rc != 0:
+            self.assertEqual(rc, 124, text)
+            self.assertIn("um-ssh TIMEOUT: wall-clock bound of %d s" % bound, text)
+
+    def test_P2A2_a_local_receipt_is_still_written_at_a_resolution_timeout(self):
+        receipt = self.tmp / "receipt.json"
+        rc, out, text = self._resolve(env_key="\\\\192.0.2.1\\um-ssh-test\\id",
+                                      extra=["-TimeoutSeconds", "2", "-ReceiptPath", str(receipt)])
+        if rc == 0:
+            self.skipTest("this host failed the TEST-NET UNC stat fast; no timeout to receipt")
+        self.assertEqual(rc, 124, text)
+        self.assertTrue(receipt.is_file(), text)
+        self.assertIn("resolving the private key", receipt.read_text(encoding="ascii"))
+
+    def test_P2A3_unicode_line_separators_keep_the_error_one_line(self):
+        for sep in (" ", " ", "\u0085"):
+            with self.subTest(sep=repr(sep)):
+                rc, out, text = self._resolve(env_key="missing" + sep + "key")
+                self.assertEqual(rc, 1, text)
+                self.assertEqual(len([line for line in text.splitlines() if line.strip()]), 1, repr(text))
+
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
         self.assertNotIn("# RUN ON THE VM.", text)

@@ -39,7 +39,22 @@ param(
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
 $clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
 $khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
-function Format-UmSshOneLine([string]$Text) { $Text -replace '[\x00-\x1F\x7F]', '?' }
+function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}  ]', '?' }
+# Best-effort timeout receipt whose file open gets at most $GraceMs past the bound, so a stalled
+# UNC -ReceiptPath cannot hold the call (adversary r1 pass 2 A2). Only the local default folder is created.
+function Write-UmSshReceipt($Receipt, [int]$GraceMs = 2000) {
+    try {
+        $path = $ReceiptPath
+        if (-not $path) { [void][System.IO.Directory]::CreateDirectory($khDir); $path = Join-Path $khDir 'um-ssh-last-timeout.json' }
+        $full = [System.IO.Path]::GetFullPath($path, $fsBase)
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes((($Receipt | ConvertTo-Json) + "`r`n"))
+        $create = [System.IO.File].GetMethod('Create', [Type[]]@([string]))
+        $open = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[System.IO.FileStream]], $full, $create))
+        if (-not $open.Wait($GraceMs)) { return }
+        $fs = $open.Result
+        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+    } catch { }
+}
 
 # Key resolution. Only existence is tested, as a filesystem file (a provider path such as Env:X is
 # never a key), and each check is bounded by what is left of -TimeoutSeconds (a stalled UNC stat
@@ -50,6 +65,8 @@ $fsBase = (Get-Location -PSProvider FileSystem).ProviderPath
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
 function Test-UmSshKeyFile([string]$Path) {
     # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
+    # A leading ~ is the caller's home, as Test-Path expanded it (adversary r1 pass 2 A1).
+    if ($Path -match '^~(?=$|[\\/])') { $Path = $HOME + $Path.Substring(1) }
     try { $full = [System.IO.Path]::GetFullPath($Path, $fsBase) } catch { return '' }
     $remainingMs = [int][Math]::Max(0, ($TimeoutSeconds * 1000) - $clock.ElapsedMilliseconds)
     $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[bool]], $full, $existsMethod))
@@ -74,9 +91,7 @@ foreach ($c in $candidates) {
     if ($null -eq $found) {
         $reason = Format-UmSshOneLine "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached (resolving the private key at $c); no ssh process was started (host=$HostName)"
         [Console]::Error.WriteLine($reason)
-        if (-not $ReceiptPath) { $ReceiptPath = Join-Path $khDir 'um-ssh-last-timeout.json' }
-        $receipt = [ordered]@{ outcome = 'timeout'; reason = $reason; host = $HostName; timeoutSeconds = $TimeoutSeconds; pid = $null; atUtc = [DateTime]::UtcNow.ToString('o') }
-        try { New-Item -ItemType Directory -Force -Path (Split-Path $ReceiptPath) | Out-Null; ($receipt | ConvertTo-Json) | Set-Content -Path $ReceiptPath -Encoding ascii } catch { }
+        Write-UmSshReceipt ([ordered]@{ outcome = 'timeout'; reason = $reason; host = $HostName; timeoutSeconds = $TimeoutSeconds; pid = $null; atUtc = [DateTime]::UtcNow.ToString('o') })
         exit 124
     }
     if ($found) { $key = $found; break }
@@ -167,7 +182,6 @@ if ($timedOut) {
     $reason = "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached ($phase); ssh process tree killed (host=$HostName pid=$($proc.Id))"
     Stop-UmSshTree $proc
     [Console]::Error.WriteLine($reason)
-    if (-not $ReceiptPath) { $ReceiptPath = Join-Path $khDir 'um-ssh-last-timeout.json' }
     $receipt = [ordered]@{
         outcome        = 'timeout'
         reason         = $reason
@@ -176,7 +190,7 @@ if ($timedOut) {
         pid            = $proc.Id
         atUtc          = [DateTime]::UtcNow.ToString('o')
     }
-    try { ($receipt | ConvertTo-Json) | Set-Content -Path $ReceiptPath -Encoding ascii } catch { }
+    Write-UmSshReceipt $receipt
     exit 124
 }
 $proc.WaitForExit()
