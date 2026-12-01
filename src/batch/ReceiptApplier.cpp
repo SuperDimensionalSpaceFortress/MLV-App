@@ -105,10 +105,11 @@ static uint16_t headlessRestrictedLosslessDualIsoOutputWhiteLevel( ReceiptSettin
     return static_cast<uint16_t>( qBound( 0, qMax( originalWhite, scaledWhite ), 16383 ) );
 }
 
-// The Film grade's curve baseline: non-empty only while the Film grade replaced the receipt's (default) curve. Restoring
-// puts that curve back and clears the field, so every analysis starts from the user's own curve and a receipt that is
-// later graded Classic (or has Look Assist switched off) carries no trace of the Film grade. The curve goes back only
-// while Film still owns it; a user's edit of the laid curve is kept and the cleared field retires Film's ownership.
+// The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the receipt's
+// (default) curve. Restoring puts that curve back and clears the field, so every analysis starts from the user's own curve
+// and a receipt that is later graded Classic (or has Look Assist switched off) carries no trace of the grade. The curve
+// goes back only while a grade still owns it (by shape, across flavors: lookAssistGradeOwnsGradationCurve); a user's edit
+// of the laid curve is kept and the cleared field retires the grade's ownership.
 static void restoreHeadlessLookAssistGradationCurve( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
@@ -117,7 +118,7 @@ static void restoreHeadlessLookAssistGradationCurve( ReceiptSettings *receipt )
     receipt->setLookAssistBaselineGradationCurve( QString() );
 }
 
-// Lays the grade's curve (Film's or Kodak Vision3 50D's) over a default curve (never over a user's) and returns the
+// Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over a default curve (never over a user's) and returns the
 // grade=... decision.
 static QString applyHeadlessLookAssistFilmGrade( ReceiptSettings *receipt, LookAssistScene scene, LookAssistFlavor flavor )
 {
@@ -1231,7 +1232,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // Film's colour grade, after the preset (its tone is already in the sliders above). The baseline restore at the top of
     // this pass put the user's curve back, so the decision is made against the user's own curve.
     const QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
-    // Appended after flavor=, and only for Film and Vision50d, so a Classic or Cinematic line stays byte-identical. No '%'
+    // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
 

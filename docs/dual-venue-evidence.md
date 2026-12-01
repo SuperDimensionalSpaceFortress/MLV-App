@@ -370,7 +370,7 @@ The job composes a one-backend sheet; `New-VenueSheetPair.ps1` then pairs the tw
 into one `cuda | cpu` sheet, by frame index. Each receipt's `look` block carries the sheet's sha256 and
 path; the pair is its own record (`mlv-app/dual-venue-sheet-pair/v1`) because receipts are never edited.
 
-* `lookFlavor` (`classic` default | `cinematic` | `film` | `vision50d`) is in the leg spec and the receipt subject and is passed
+* `lookFlavor` (`classic` default | `cinematic` | `film` | `vision50d` | `alexa`) is in the leg spec and the receipt subject and is passed
   to the app as `MLVAPP_LOOK_ASSIST_FLAVOR`. The app reads it (LOOK-ASSIST-FLAVORS-1,
   [docs/look-assist-flavors.md](look-assist-flavors.md)) and reports the flavor it applied on
   `gui_smoke.visual_state` (`look_assist_flavor`). The job copies that report into its summary as
@@ -393,8 +393,10 @@ path; the pair is its own record (`mlv-app/dual-venue-sheet-pair/v1`) because re
   (`LOOK_RECEIPT_SHA_MISMATCH`, exit 31, before the app launches), and passes them to the GUI smoke as `-Receipt`, so the app applies
   them before playback. The success summary records `lookReceiptSha256`, and the receipt validator accepts it only when the committed
   spec names the same hash. It is a **measurement instrument, not a product setting**. `look-receipts/agx-off.marxml` (Look Assist on,
-  AgX, LUT and filter off, default curve) makes a Cinematic capture re-gradable frame-locked by `look-flavor-diff.py regrade`, because
-  gradation is followed only by AgX, the LUT and the filter. The legs `m16-1243-look-scale2-{cinematic,film}-agxoff` are byte copies of
+  AgX, LUT and filter off, default curve) was made so a Cinematic capture could be re-graded frame-locked by `look-flavor-diff.py regrade`, because
+  gradation is followed only by AgX, the LUT and the filter. Since LOOK-ASSIST-FLAVOR-DISTINCT-1 Film lays its own tone row, so that tool
+  refuses every Film re-grade (`REGRADE_INVALID film-tone-unbound`) until a capture-bound input exists (LOOK-REGRADE-CAPTURE-BOUND-STATE-1);
+  only its `--illustrative` strip, `valid=false`, is composed. The legs `m16-1243-look-scale2-{cinematic,film}-agxoff` are byte copies of
   their scale-2 sources plus that receipt.
 * The sheet copy (`-SheetCopyDir`) and the pair files carry the **leg id** --
   `sheet-<legId>-<venue>-<backend>-<flavor>.png`, `sheet-<legId>-<venue>-cuda-vs-cpu-<flavor>.png`,

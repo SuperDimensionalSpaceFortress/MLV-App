@@ -175,6 +175,8 @@ Q1_CPU_LOOK_LEGS = tuple(f"legs/m16-1243-q1-cpu-look-{mode}-s{scale}.json" for m
 SHIPPED_LEGS = ("legs/m16-1243-speed.json", "legs/m16-1243-look.json", "legs/m16-1243-look-scale2.json", "legs/m16-1243-look-cinematic.json", *DISPLAY_MATRIX_LEGS, *PACE_LEGS,
                 *LOOKAHEAD_LEGS, *HEAVY_LEGS, *DECODER_LEGS, "legs/m16-1243-look-scale2-cinematic.json", "legs/m16-1243-look-film.json",
                 "legs/m16-1243-look-scale2-film.json", "legs/m16-1243-look-scale2-vision50d.json",
+                # LOOK-ASSIST-FLAVOR-DISTINCT-1: the ARRI Alexa audition legs (the owner auditions Alexa on the benchmarks).
+                "legs/m16-1243-look-alexa.json", "legs/m16-1243-look-scale2-alexa.json",
                 *(f"legs/m16-1243-look-scale2-{flavor}-agxoff.json" for flavor in ("cinematic", "film", "vision50d")),
                 *(f"legs/m16-1243-display-{mode}-s{scale}-vsync1.json" for scale in (1, 2, 4) for mode in ("fullscreen", "windowed")),
                 *HFR_CONFORM_LEGS, *HFR_CONFORM_LEGS_1457, *HFR_NATIVE_LEGS, *CPU_REDUCED_LEGS, *CPU_REDUCED_PACE_LEGS, *UPSTREAM_BASELINE_LEGS, *PTRACE_LEGS,
@@ -5915,8 +5917,8 @@ class DisplayModeIsRequestedAndObservedTests(EvidenceFactory, ModuleMutationMixi
                 self.assertNotValid(receipt, repo, "LOOK_ASSIST_CLAIM_UNBACKED", status="INVALID")
 
     def test_every_flavor_the_app_names_still_backs_a_claim(self) -> None:
-        # control for the applied-flavor set: classic / cinematic / film / vision50d are lookAssistFlavorName's four values
-        for flavor in ("classic", "cinematic", "film", "vision50d"):
+        # control for the applied-flavor set: classic / cinematic / film / vision50d / alexa are lookAssistFlavorName's five values
+        for flavor in ("classic", "cinematic", "film", "vision50d", "alexa"):
             with self.subTest(flavor=flavor):
                 repo, receipt = self.look_claim("set-" + flavor, log_state=f"look_assist_enabled=1 look_assist_flavor={flavor}", summary_flavor=flavor, reported=flavor, claim_flavor=flavor)
                 self.assertAdvisory(receipt, repo)
@@ -9701,14 +9703,18 @@ class LegSpecSchemaTests(unittest.TestCase):
         """LOOK-ASSIST-FILM-FLAVOR-1: the Film legs are the Cinematic legs (the scale-2 CPU trio leg and the scale-4 owner-shape CUDA cost leg) except
         legId, look.lookFlavor and the applied-flavor criterion, which names `film` in the same place in every criteria list."""
         load = lambda name: json.loads((DV / "legs" / f"{name}.json").read_text(encoding="utf-8"))
-        for cine_id, film_id in (("m16-1243-look-scale2-cinematic", "m16-1243-look-scale2-film"), ("m16-1243-look-cinematic", "m16-1243-look-film")):
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1: the ARRI Alexa audition legs are the same twins, naming `alexa`.
+        for cine_id, film_id, flavor in (("m16-1243-look-scale2-cinematic", "m16-1243-look-scale2-film", "film"),
+                                         ("m16-1243-look-cinematic", "m16-1243-look-film", "film"),
+                                         ("m16-1243-look-scale2-cinematic", "m16-1243-look-scale2-alexa", "alexa"),
+                                         ("m16-1243-look-cinematic", "m16-1243-look-alexa", "alexa")):
             with self.subTest(leg=film_id):
                 cinematic, film = load(cine_id), load(film_id)
                 self.jsonschema.validate(film, self.schema)
                 self.assertEqual(film["legId"], film_id)
-                self.assertEqual(film["look"]["lookFlavor"], "film")
+                self.assertEqual(film["look"]["lookFlavor"], flavor)
                 applied_cine = {"metric": "lookFlavorReported", "op": "eq", "value": "cinematic"}
-                applied_film = {"metric": "lookFlavorReported", "op": "eq", "value": "film"}
+                applied_film = {"metric": "lookFlavorReported", "op": "eq", "value": flavor}
                 swapped = json.loads(json.dumps(film))
                 for per_backend in swapped["criteria"].values():
                     for backend, criteria in per_backend.items():
@@ -9858,6 +9864,8 @@ NO_PACE_TWIN_BY_DESIGN = {
     "m16-1243-look-film": "Film flavor-parity contact-sheet leg; no merged PR cites an absolute figure from it",
     "m16-1243-look-scale2-film": "Film flavor-parity contact-sheet leg at scale 2; no merged PR cites an absolute figure from it",
     "m16-1243-look-scale2-vision50d": "Vision50d flavor-parity contact-sheet leg at scale 2; no merged PR cites an absolute figure from it",
+    "m16-1243-look-alexa": "ARRI Alexa audition contact-sheet leg; no merged PR cites an absolute figure from it",
+    "m16-1243-look-scale2-alexa": "ARRI Alexa audition contact-sheet leg at scale 2; no merged PR cites an absolute figure from it",
     **{f"m16-1243-look-scale2-{flavor}-agxoff": "carries a look receipt (agx-off.marxml) that a speed leg cannot carry, so no speed leg can be the same condition"
        for flavor in ("cinematic", "film", "vision50d")},
     "m16-1243-look-scale2-cinematic-agxoff-unpaced": "an unpaced headroom leg carrying a look receipt; its capture-free twin is m16-1243-pace-cinematic-agxoff-unpaced (an unpaced pace leg carrying the receipt in generatorArgs), which this paced-only rule does not see",
@@ -11925,6 +11933,102 @@ class GeneratorWarmUpIsOptInPerClassTests(unittest.TestCase):
 
     def test_the_visual_capture_borrower_performs_zero_warm_runs(self) -> None:
         self.assertFalse(VisualCaptureGeneratorTests.__dict__.get("warm_first", False))
+
+
+@requires_windows_pwsh
+class LookFlavorSpellingIsCanonicalTests(unittest.TestCase):
+    """LOOK-ASSIST-FLAVOR-DISTINCT-1 r2 (sol r1c A2): ValidateSet binds a flavor case-insensitively (-LookFlavor ALEXA), while the app
+    reports its one lowercase spelling (look_assist_flavor=alexa) and the job compares the two ordinally (-ceq). The generator and the
+    flavor-pair composer therefore canonicalize the flavor they bound, so every accepted spelling is the one the app reports."""
+
+    setUpClass = classmethod(GeneratorByteIdentityAndVariantTests.setUpClass.__func__)
+    tearDownClass = classmethod(GeneratorByteIdentityAndVariantTests.tearDownClass.__func__)
+    warm_first = False   # a handful of requests: nothing to warm
+    generate = GeneratorByteIdentityAndVariantTests.generate
+    generator_command = classmethod(GeneratorByteIdentityAndVariantTests.generator_command.__func__)
+    parse_errors = GeneratorByteIdentityAndVariantTests.parse_errors
+
+    def test_an_uppercase_look_flavor_is_honoured_when_the_app_reports_its_canonical_spelling(self) -> None:
+        for spelling, canonical in (("ALEXA", "alexa"), ("Vision50D", "vision50d"), ("alexa", "alexa")):
+            job = self.generate(GENERATOR, f"look-{spelling}.job.ps1", ["-ForceLookAssist", "-ContactSheet", "-LookFlavor", spelling])
+            text = job.read_text(encoding="utf-8")
+            self.assertIn(f"$LookFlavor = '{canonical}'", text, spelling)
+            if spelling != canonical:
+                self.assertNotIn(f"$LookFlavor = '{spelling}'", text, spelling)
+            # the job's own honoured comparison, unchanged, on the flavor the job now carries and the app's report
+            self.assertIn("lookFlavorHonored = $(if ($LookLeg) { $lfReported -ceq $LookFlavor } else { $null })", text)
+            line = next(l.strip() for l in text.splitlines() if l.strip().startswith("$LookFlavor = '"))
+            proc = run_pwsh(["-Command", f"{line}; $lfReported = '{canonical}'; [string]($lfReported -ceq $LookFlavor)"])
+            self.assertEqual(proc.stdout.strip(), "True", f"{spelling}: {proc.stdout}{proc.stderr}")
+
+    def test_the_flavor_pair_composer_reads_an_uppercase_third_flavor_as_its_canonical_spelling(self) -> None:
+        missing = self.tmp / "no-such-receipt.json"
+        out = self.tmp / "pair-out"
+        script = DV / "New-VenueFlavorPair.ps1"
+        base = ["-File", str(script), "-ClassicReceipt", str(missing), "-CinematicReceipt", str(missing), "-OutDir", str(out)]
+        # FILM is film: a two-side pair, so no PAIR_THIRD_FLAVOR_NEEDS_TRIO (it fails later, on the missing receipt)
+        proc = run_pwsh([*base, "-ThirdFlavor", "FILM"])
+        self.assertNotIn("PAIR_THIRD_FLAVOR_NEEDS_TRIO", proc.stdout + proc.stderr)
+        # VISION50D still needs the trio, and the refusal names the canonical spelling
+        proc = run_pwsh([*base, "-ThirdFlavor", "VISION50D"])
+        self.assertIn("PAIR_THIRD_FLAVOR_NEEDS_TRIO -ThirdFlavor vision50d ", proc.stdout + proc.stderr)
+
+    # r2 pass 2 (sol A1): ValidateSet compares linguistically, so a format character (zero-width space, soft hyphen, BOM) rides
+    # through binding and through ToLowerInvariant; the app's exact selector would read 'alexa​' as unknown and apply Classic.
+    FORMAT_CHARACTERS = ("​", "­", "﻿")
+
+    def test_a_look_flavor_carrying_a_format_character_is_refused_never_emitted(self) -> None:
+        for ch in self.FORMAT_CHARACTERS:
+            out = self.tmp / f"look-fmt-{ord(ch):04x}.job.ps1"
+            proc = run_pwsh(self.generator_command(GENERATOR, out, ["-ForceLookAssist", "-ContactSheet", "-LookFlavor", "ALEXA" + ch]))
+            self.assertNotEqual(proc.returncode, 0, f"U+{ord(ch):04X}: {proc.stdout}{proc.stderr}")
+            self.assertIn("LOOK_FLAVOR_NOT_CANONICAL", proc.stdout + proc.stderr, f"U+{ord(ch):04X}")
+            self.assertFalse(out.exists(), f"U+{ord(ch):04X}: no job is written for a refused flavor")
+
+    def test_a_third_flavor_carrying_a_format_character_is_refused(self) -> None:
+        missing = self.tmp / "no-such-receipt.json"
+        base = ["-File", str(DV / "New-VenueFlavorPair.ps1"), "-ClassicReceipt", str(missing), "-CinematicReceipt", str(missing),
+                "-OutDir", str(self.tmp / "pair-out-fmt")]
+        for ch in self.FORMAT_CHARACTERS:
+            proc = run_pwsh([*base, "-ThirdFlavor", "FILM" + ch])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("PAIR_THIRD_FLAVOR_NOT_CANONICAL", proc.stdout + proc.stderr, f"U+{ord(ch):04X}")
+
+    # r4 (fast-suites FAIL on 1eee1cd6): the r2 canonicalizer read the ValidateSet back through $MyInvocation.MyCommand.Parameters.
+    # $MyInvocation is a session root for the spliced-body scan (attr3_publish_write_scan.ps1 $script:sessionRootVariables): one
+    # reference anywhere in a splice source makes every member name it cannot fold ($table.venues.$VenueName) a possible route to the
+    # session state, so the scan could no longer bind any Get-AttrCudaEmbeddedFunctionSource call in the job generator (12 unproven
+    # bindings, SplicedBodyScanOnRealSourcesTests 5 failed). The canonical names are therefore a literal list that this test holds
+    # equal, in order, to the parameter's ValidateSet; and neither canonicalizing script names a session root variable.
+    CANONICALIZERS = (
+        (GENERATOR, "LookFlavor", "lookFlavorNames"),
+        (DV / "New-VenueFlavorPair.ps1", "ThirdFlavor", "thirdFlavorNames"),
+    )
+
+    def test_each_canonical_flavor_list_is_a_literal_copy_of_its_validateset_and_names_no_session_root(self) -> None:
+        scanner = (ROOT / "tools" / "repo_hygiene" / "attr3_publish_write_scan.ps1").read_text(encoding="utf-8")
+        roots_decl = re.search(r"^\$script:sessionRootVariables = @\(([^)]*)\)", scanner, re.M)
+        self.assertIsNotNone(roots_decl, "the scan's session root list moved")
+        roots = {r.lower() for r in re.findall(r"'([^']+)'", roots_decl.group(1))}
+        self.assertIn("myinvocation", roots)
+        for path, param, names_var in self.CANONICALIZERS:
+            with self.subTest(script=path.name):
+                text = path.read_text(encoding="utf-8")
+                validate = re.search(r"\[ValidateSet\(([^)]*)\)\]\s*\[string\]\$" + param + r"\b", text)
+                self.assertIsNotNone(validate, f"{path.name}: the -{param} ValidateSet moved")
+                literal = re.search(r"^\$" + names_var + r" = @\(([^)]*)\)\s*$", text, re.M)
+                self.assertIsNotNone(literal, f"{path.name}: ${names_var} is not a literal list")
+                self.assertEqual(re.findall(r"'([^']+)'", literal.group(1)), re.findall(r"'([^']+)'", validate.group(1)),
+                                 f"{path.name}: ${names_var} differs from the -{param} ValidateSet")
+                # The variables the parser sees (comments and single-quoted text are not variables), as the scan reads them.
+                proc = run_pwsh(["-Command",
+                                 "$t = $null; $e = $null; "
+                                 f"$a = [System.Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$t, [ref]$e); "
+                                 "@($a.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) | "
+                                 "ForEach-Object { $_.VariablePath.UserPath -replace '^[A-Za-z]+:', '' } | Sort-Object -Unique) -join [char]10"])
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                named = sorted({v for v in proc.stdout.split() if v.lower() in roots})
+                self.assertEqual(named, [], f"{path.name} names a session root the spliced-body scan reads as reaching the session")
 
 
 @requires_windows_pwsh

@@ -586,6 +586,20 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     return not _pid_alive(pid)
 
 
+LEASE_END_LEG_SLACK_SEC = 5 # what legSec may read past the leg's bound plus its cleanup budget; see lease_end_leg_sec_ceiling
+
+
+def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
+    """The most legSec a leg killed at its lease's end may read: its bound, ONE cleanup budget, and a fixed slack for the things legSec cannot separate from the kill itself.
+
+    sol r1 B-03 (5715604a): this is a ceiling on wall time, NOT a refusal of every over-budget kill. A kill that runs `slack` seconds past its cleanup budget (legSec 79 for a
+    62 s bound and a 15 s budget, Kill($true) taking 17 s, both processes gone) reads inside the ceiling and passes. It cannot be refused from legSec alone: the module's
+    killConfirmed is the signal that would, but on the real hang fixture it reads False even on a run that is not over budget (legSec 75, the cleanup budget fully spent, measured
+    on this head), so asserting it would turn a healthy run red; and the runner does not read it when it types LEASE_EXPIRED (Invoke-VenueLeaseBatch.ps1, the timedOut branch). The
+    slack is the headroom the module's own comments name (each CIM scan has a 1 s floor; the tree wait's clock starts after its -WaitMs was read) plus legSec's int truncation."""
+    return int(bound_sec) + int(cleanup_sec) + LEASE_END_LEG_SLACK_SEC
+
+
 PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenizer treats as a single quote
 
 
@@ -2693,7 +2707,21 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
-        self.assertLessEqual(leg["legSec"], 66, "the leg ran past the lease's end")
+        # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
+        # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
+        # and job 142214376715). Its terms, each read from the runner and the module:
+        #   legBoundSec   the lease room read AT THE LAUNCH (Floor(leaseEnd - now), the runner's -TimeoutSec for the leg): the 63 s the open published, less what the guards
+        #                 between the open and the launch spent. The receipt records it, so the test reads the bound the run used, not a figure that guard time moves.
+        #   kill + reap   after the bound, ONE -CleanupWaitMs budget (15 s default, read from the module below) is shared by Kill($true), the process-tree wait and both stream waits.
+        #   slack         int truncation of legSec, and the child's clock starting after tLeg (process listing, Process.Start): 5 s.
+        # So legSec <= legBoundSec + CleanupWaitMs + 5 (lease_end_leg_sec_ceiling). A kill that does not come (the leg hangs 150 s) or comes more than the slack past its cleanup budget fails this and
+        # the checks below. A kill up to the slack past the budget is ACCEPTED (sol r1 B-03: legSec alone cannot tell it from legitimate overshoot; the helper's docstring says why and what stays open).
+        bound = leg["legBoundSec"]
+        self.assertGreaterEqual(bound, 1, f"the leg's bound is the lease room read at launch: {bound}")   # no upper clamp: a host clock step between the open and the launch moves it, and legSec is judged against it either way
+        cleanup = re.search(r"\[int\]\$CleanupWaitMs = (\d+)", MODULE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(cleanup, "Invoke-VenueBoundedProcess no longer declares its [int]$CleanupWaitMs default: re-derive this bound")
+        cleanup_sec = int(cleanup.group(1)) // 1000
+        self.assertLessEqual(leg["legSec"], lease_end_leg_sec_ceiling(bound, cleanup_sec), f"the leg ran past the lease's end ({bound} s) plus its kill budget ({cleanup_sec} s) plus {LEASE_END_LEG_SLACK_SEC} s of slack")
         self.assertEqual((b["legsAttempted"], b["legsRan"], b["legsCounted"]), (1, 0, 0))
         leg_pid, gc_pid, job = (self.share / "fake-leg-pids.txt").read_text(encoding="utf-8").split()
         for pid in (int(leg_pid), int(gc_pid)):
@@ -10979,6 +11007,30 @@ class ScalarSpecGuardSeamTests(unittest.TestCase):
         for seam in ("claim", "open"):
             with self.subTest(seam=seam):
                 self.assertEqual(self._guard(seam, 30.0)["code"], "SPEC_CHANGED_AFTER_PREFLIGHT")
+
+
+class LeaseEndLegSecCeilingTests(unittest.TestCase):
+    """sol r1 B-03 on 5715604a: the lease-end timing check is a ceiling, and these rows say exactly what it takes and what it leaves to other checks."""
+
+    def test_the_ceiling_takes_the_measured_runs_and_refuses_a_kill_past_the_slack(self) -> None:
+        bound, cleanup = 62, 15
+        self.assertEqual(lease_end_leg_sec_ceiling(bound, cleanup), 82)
+        for legsec in (75, 76, 77, 82):   # 75 and 76: the two hosted-runner reads of #955 head 0433ce51; 77 = bound + budget; 82 = the ceiling
+            with self.subTest(legSec=legsec):
+                self.assertLessEqual(legsec, lease_end_leg_sec_ceiling(bound, cleanup))
+        for legsec in (83, 100, 150):   # a Kill($true) of 21 s (bound + 21 = 83), and a leg that was never killed (150 s hang)
+            with self.subTest(legSec=legsec):
+                self.assertGreater(legsec, lease_end_leg_sec_ceiling(bound, cleanup))
+
+    def test_an_over_budget_kill_inside_the_slack_is_a_known_gap_not_a_claimed_refusal(self) -> None:
+        # Kill($true) taking 16 s or 17 s against a 15 s budget (legSec 78 and 79) reads inside the ceiling: the check cannot refuse it, and its comment and docstring must not say it does.
+        self.assertLessEqual(62 + 17, lease_end_leg_sec_ceiling(62, 15))
+        # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not read it, the gap stays open and this pin says so; the day the runner
+        # reads it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.index("if ($lp.timedOut) {")
+        branch = text[start:text.index("# Did it run on THIS batch's lease?", start)]
+        self.assertNotIn("killConfirmed", branch, "the runner's timedOut branch reads killConfirmed now: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
 
 
 @requires_windows_pwsh
