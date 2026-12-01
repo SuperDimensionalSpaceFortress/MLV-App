@@ -543,7 +543,7 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
 {
     const QString collapsed = collapseSpaces(renderedBody());
     const QString flag = QStringLiteral("stalePartialRemoved");
-    const QString pathAndFlag = QStringLiteral("partialPath,stalePartialRemoved)");
+    const QString pathAndFlag = QStringLiteral("partialPath,stalePartialRemoved");
     // The flag is never a selector (the fed5367a shape: stalePartialRemoved ? partialPath : ...).
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("stalePartialRemoved?")));
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("stalePartialRemoved&&")));
@@ -553,7 +553,19 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("constboolstalePartialRemoved=QFile::remove(partialPath);")));
     ASSERT_EQ(4, countOccurrences(collapsed, pathAndFlag));
     ASSERT_EQ(countOccurrences(collapsed, flag), 1 + countOccurrences(collapsed, pathAndFlag));
-    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    // r15 (adversary A1 on 828afe38): the two exits whose encoder never started (the cancel before the spawn, the spawn
+    // failure) pass no encoderRan, so they delete nothing; only the buffer failure (encoder started, then stopped) does.
+    ASSERT_EQ(2, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved,true);")));
+    const int spawnAt = collapsed.indexOf(QStringLiteral("if(!pipeline.start("));
+    const int buffersAt = collapsed.indexOf(QStringLiteral("if(frameBuffer==nullptr"));
+    ASSERT_TRUE(spawnAt >= 0 && buffersAt > spawnAt);
+    ASSERT_TRUE(collapsed.mid(spawnAt, buffersAt - spawnAt).contains(QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    const QString check = collapseSpaces(batchRunnerFunction(QStringLiteral("QString checkRenderedPartial(")));
+    ASSERT_FALSE(check.isEmpty());
+    ASSERT_FALSE(check.contains(QStringLiteral("remove")));
+    ASSERT_TRUE(check.contains(QStringLiteral("RENDER_PARTIAL_KEPT")));
+    ASSERT_TRUE(check.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
     // No exit helper receives a removal result (the 8ce2e6ee shape: a removal answered before the failure line). The one
     // removal left in the body is the frame loop's cancel, and its receipt line follows it directly.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
@@ -565,17 +577,21 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     const QString cancelled = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedCancelledBeforeEncode(")));
     ASSERT_TRUE(cancelled.startsWith(QStringLiteral(
         "intrenderedCancelledBeforeEncode(constQString&baseName,uint32_tframesToExport,"
-        "constQString&partialPath,boolstalePartialRemoved=false){"
-        "constQStringpartialRemoved=removeRenderedPartial(partialPath,stalePartialRemoved);"
+        "constQString&partialPath,boolstalePartialRemoved=false,boolencoderRan=false){"
+        "constQStringpartialRemoved=encoderRan?removeRenderedPartial(partialPath,stalePartialRemoved)"
+        ":checkRenderedPartial(partialPath,stalePartialRemoved);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
-    // The failure exit hands the path and flag to both cancelled samples, and removes after its own line on a failure.
+    // The failure exit hands the path and flag to both cancelled samples, and removes after its own line on a failure,
+    // only when its encoder ran (r15, adversary A1 on 828afe38).
     const QString preEncode = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit(")));
-    ASSERT_TRUE(preEncode.contains(QStringLiteral("uint32_tframesToExport,constQString&partialPath,boolstalePartialRemoved=false)")));
+    ASSERT_TRUE(preEncode.contains(QStringLiteral(
+        "uint32_tframesToExport,constQString&partialPath,boolstalePartialRemoved=false,boolencoderRan=false)")));
     ASSERT_FALSE(preEncode.contains(QStringLiteral("partialRemoved")));
     ASSERT_EQ(2, countOccurrences(preEncode, QStringLiteral(
-        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,stalePartialRemoved);")));
+        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,stalePartialRemoved,encoderRan);")));
     const int line = preEncode.indexOf(QStringLiteral("BatchLogger::err(failureLine);"));
-    const int cleanup = preEncode.indexOf(QStringLiteral("removeRenderedPartial(partialPath,stalePartialRemoved);returnfailureCode;"));
+    const int cleanup = preEncode.indexOf(QStringLiteral(
+        "if(encoderRan)removeRenderedPartial(partialPath,stalePartialRemoved);returnfailureCode;"));
     ASSERT_TRUE(line >= 0 && cleanup > line);
     ASSERT_EQ(1, countOccurrences(preEncode, QStringLiteral("removeRenderedPartial(")));
 }
@@ -611,7 +627,7 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovedByThisRunIsNamedOnEve
     // r15 (adversary A1 on fed5367a and 8ce2e6ee): the cancel before the spawn, the spawn failure and the buffer failure
     // pass the path and the flag, never the earlier removal's flag as the answer or a removal answered before the line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,stalePartialRemoved?partialPath:QString());")));
-    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved")));
     // No exit after the removal still names nothing: the only empty partial arguments left sit before the removal.
     const int removeAt = collapsed.indexOf(QStringLiteral("constboolstalePartialRemoved="));
     ASSERT_TRUE(removeAt >= 0);

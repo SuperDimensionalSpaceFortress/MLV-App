@@ -130,6 +130,22 @@ QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemov
     return stalePartialRemoved ? partialPath : QString();
 }
 
+/* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
+ * wrote nothing at the partial path after its stale-partial removal, so a file there now is not this run's and is never
+ * deleted (r15, adversary A1 on 828afe38: it may be another accepted export's finished output). It is named in the
+ * kept-file warning instead; nothing there answers the earlier removal, checked now (r15, adversary A1 on fed5367a). */
+QString checkRenderedPartial(const QString &partialPath, bool stalePartialRemoved)
+{
+    if( partialPath.isEmpty() ) return QString();
+    if( QFileInfo::exists( partialPath ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (not written by this run; left in place)\n")
+            .arg(partialPath));
+        return QString();
+    }
+    return stalePartialRemoved ? partialPath : QString();
+}
+
 /* A cancel seen before the first frame is written (during the Look Assist analysis, or any time up to the
  * frame loop) is the same typed cancellation the frame loop reports, never the failure of a later step
  * such as a plan that is not runnable or an encoder that does not start (EXPORT-PRORES-LOOK-ASSIST-1 r2
@@ -137,11 +153,13 @@ QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemov
  * The partial is removed HERE, right before the receipt line (r15, adversary A1 on fed5367a and on 8ce2e6ee): a removal
  * result taken earlier (the stale-partial removal, or one taken before a failure line that can block) is a stale read,
  * because another writer may have recreated the partial since. An exit before the stale-partial removal passes no path
- * and removes nothing. */
+ * and removes nothing; an exit whose encoder never ran (encoderRan false) only checks the path (checkRenderedPartial). */
 int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExport,
-                                  const QString &partialPath, bool stalePartialRemoved = false)
+                                  const QString &partialPath, bool stalePartialRemoved = false,
+                                  bool encoderRan = false)
 {
-    const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );
+    const QString partialRemoved = encoderRan ? removeRenderedPartial( partialPath, stalePartialRemoved )
+                                              : checkRenderedPartial( partialPath, stalePartialRemoved );
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
         .arg(baseName, QString::number(framesToExport),
              partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
@@ -156,16 +174,18 @@ int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExpo
  * partial is still removed or named in the kept-file warning. The caller has already freed what it holds.
  * It takes the partial's path, never a removal result: the cancelled exits remove it as their line is written, and the
  * failure removes it after its line (r15, adversary A1 on 8ce2e6ee: a removal answered before a blocked failure line
- * named a partial recreated during the block as removed). */
+ * named a partial recreated during the block as removed). Only an exit whose encoder ran (encoderRan) removes on a
+ * failure; one whose encoder never started deletes nothing (r15, adversary A1 on 828afe38). */
 int renderedPreEncodeExit(int failureCode, const QString &failureLine, const QString &baseName,
-                          uint32_t framesToExport, const QString &partialPath, bool stalePartialRemoved = false)
+                          uint32_t framesToExport, const QString &partialPath, bool stalePartialRemoved = false,
+                          bool encoderRan = false)
 {
     if( BatchRenderCancelScope::cancelled() )
-        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
     BatchLogger::err( failureLine );
     if( BatchRenderCancelScope::cancelled() )
-        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved );
-    removeRenderedPartial( partialPath, stalePartialRemoved );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
+    if( encoderRan ) removeRenderedPartial( partialPath, stalePartialRemoved );
     return failureCode;
 }
 
@@ -609,9 +629,9 @@ int BatchRunner::exportRenderedVideoFile(
     {
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        /* The exit removes the partial as its line is written: another writer may have recreated it since the
-         * stale-partial removal, so that earlier result alone never names it (r15, adversary A1 on fed5367a). A partial
-         * still there is named in a kept-file warning; nothing left answers the earlier removal. */
+        /* The exit checks the path as its line is written: another writer may have recreated it since the stale-partial
+         * removal, so that earlier result alone never names it (r15, adversary A1 on fed5367a). The encoder never ran, so a
+         * file there is not this run's: it is named in a kept-file warning and left in place (A1 on 828afe38). */
         return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved );
     }
 
@@ -624,9 +644,9 @@ int BatchRunner::exportRenderedVideoFile(
     {
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        /* The exit removes the partial after its failure line, or as its cancelled line is written (r15, adversary A1 on
-         * fed5367a and on 8ce2e6ee): a partial recreated since the stale-partial removal, or while the failure line
-         * blocked, is removed then or named in a kept-file warning, never reported as removed. */
+        /* The encoder never started, so the exit deletes nothing (r15, adversary A1 on 828afe38); it checks the path as
+         * its cancelled line is written (r15, A1 on fed5367a and 8ce2e6ee): a file there is named in a kept-file warning,
+         * never reported as removed. */
         return renderedPreEncodeExit( 4,
             QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
                 .arg(baseName, plan.ffmpegCommandPlan.executable,
@@ -652,13 +672,13 @@ int BatchRunner::exportRenderedVideoFile(
         free( scaledBuffer );
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        /* The encoder is stopped; the exit removes its partial after the failure line, or as the cancelled line is
-         * written, never from a removal answered before a line that can block (r15, adversary A1 on 8ce2e6ee). */
+        /* The encoder ran and is stopped; the exit removes its partial after the failure line, or as the cancelled line
+         * is written, never from a removal answered before a line that can block (r15, adversary A1 on 8ce2e6ee). */
         return renderedPreEncodeExit( 4,
             QStringLiteral("[BATCH] ERROR: BatchRunner could not allocate rendered-video frame buffers. clip=%1 source=%2x%3 output=%4x%5.\n")
                 .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
                      QString::number(outWidth), QString::number(outHeight)),
-            baseName, framesToExport, partialPath, stalePartialRemoved );
+            baseName, framesToExport, partialPath, stalePartialRemoved, true );
     }
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
