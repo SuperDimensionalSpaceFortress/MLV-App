@@ -701,6 +701,46 @@ TEST(BatchRunnerCli, ARenderedJobWhoseFirstClipHasNoBaseNameStillRunsEveryClip)
     ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] FAIL tiny_dual_iso ")).size());
 }
 
+/* adversary e9783b1e A1: a clip the job names ("A") needs no base name of its own. Its output is the explicit file
+ * <output>/A.<ext>, so the planner must not refuse it for the source's empty base name: the clip reaches its export
+ * (here ffmpeg, which is not a program, fails to start for BOTH clips) instead of failing preflight. */
+TEST(BatchRunnerCli, AJobClipNamedByTheJobNeedsNoBaseNameOfItsOwn)
+{
+    const BatchRenderedVideoTarget target =
+        batchRenderedVideoTargetFromRequest(batchExportFormatRequestFromString(QStringLiteral("h264")));
+    const QString suffix = QFileInfo(tinyClip()).suffix();
+    ASSERT_TRUE(batchRenderedVideoOutputPlanFromPaths(QStringLiteral("C:/clips/.") + suffix,
+                                                      QStringLiteral("C:/out/A.mp4"), target, 1).ready);
+    /* a folder output still needs the clip's own name */
+    ASSERT_TRUE(!batchRenderedVideoOutputPlanFromPaths(QStringLiteral("C:/clips/.") + suffix,
+                                                       QStringLiteral("C:/out/"), target, 1).ready);
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString nameless = QDir(dir.path()).filePath(QStringLiteral(".") + suffix);
+    ASSERT_TRUE(QFile::copy(tinyClip(), nameless));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope(logPath);
+        useRenderedH264(tinyReceipt());
+        BatchContext::setSkipErrors(true);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchJob job = jobOf(QStringList() << nameless << tinyClip(), out, tinyReceipt());
+        job.clips[0].outputName = QStringLiteral("A");
+        job.exportFormat = QStringLiteral("h264");
+        BatchContext::setJob(job);
+        exitCode = BatchRunner::run(nameless, out);
+    }
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, exitCode);
+    ASSERT_TRUE(!text.contains(QStringLiteral("input/output preflight failed")));
+    ASSERT_EQ(2, (int)text.count(QStringLiteral("could not start ffmpeg.")));
+    ASSERT_EQ(0, partialMarkersUnder(dir.path()));
+}
+
 /* adversary e542ecc0 A2: the json's input. A rendered final of 4080 bytes fitted PATH_MAX with the base's 15-byte
  * marker (4095); the .mlvapp-partial-<pid>-<n> token cannot fit even with the whole stem removed (4101). A shorter
  * token is used then, still this writer's (pid and counter) and still refused as an output name. */
