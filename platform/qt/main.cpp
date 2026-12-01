@@ -18,6 +18,7 @@
 #include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/batch/BatchLogger.h"
+#include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/MlvTrim.h"
 #include "../../src/batch/EnvFlags.h"
 #include "debug/ForceSingleThread.h"
@@ -504,7 +505,38 @@ static int runBatch(QCoreApplication &app)
         QStringLiteral("mode"));
     parser.addOption(cdngCodecOpt);
 
-    parser.process(app);
+    QCommandLineOption jobOpt(
+        QStringLiteral("job"),
+        QStringLiteral("Run a job file (JSON: clips, per-clip receipts, export format and codec, cut range, naming rule, destination). Replaces --input/--output; the job's settings are validated exactly as the equivalent flags."),
+        QStringLiteral("file"));
+    parser.addOption(jobOpt);
+
+    QCommandLineOption progressJsonOpt(
+        QStringLiteral("progress-json"),
+        QStringLiteral("Write one JSON event per line to stdout (start, file, resume, fingerprint, frame, done, fail, complete, error); the human log moves to stderr."));
+    parser.addOption(progressJsonOpt);
+
+    /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: --job expands into the flags it means before parsing, so every
+     * existing check (and its exit code) applies to a job exactly as to typed flags. */
+    QStringList batchArgs = app.arguments();
+    if( batchArgs.contains( QStringLiteral("--progress-json") ) )
+    {
+        /* INAPP-BATCH-SPLIT-B-RUNNER-1: stdout is set aside for the events (BatchProgressJson), and BatchLogger
+         * hands every runner line to the translator through its progress sink. A stdout that cannot be set aside
+         * refuses the flag rather than mixing events and human text on one stream. */
+        if( !BatchProgressJson::setEnabled( true ) )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --progress-json could not set stdout aside for the event stream.\n"));
+            return 2;
+        }
+        BatchLogger::setProgressSink( &BatchProgressJson::emitText );
+    }
+    {
+        const int jobExit = BatchRunner::expandJobArguments( &batchArgs );
+        if( jobExit != 0 ) return jobExit;
+    }
+
+    parser.process(batchArgs);
 
     /* Init log file mirror as early as possible so that --help and
      * missing-arg errors are captured in the log file too. */

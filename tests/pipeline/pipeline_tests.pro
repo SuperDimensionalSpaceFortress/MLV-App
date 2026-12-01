@@ -110,6 +110,8 @@ SOURCES += \
     $$REPO_ROOT/src/dng/dng_reader.c \
     $$REPO_ROOT/platform/mlv_blender/MLVBlender.c \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
+    $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
+    $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
     $$REPO_ROOT/src/batch/BatchPrompts.cpp \
     $$REPO_ROOT/src/batch/CdngSequenceExport.cpp \

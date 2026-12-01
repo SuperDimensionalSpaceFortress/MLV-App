@@ -23,6 +23,12 @@ public:
     /* Flush and close the log file. */
     static void shutdown();
 
+    /* INAPP-BATCH-SPLIT-B-RUNNER-1: --progress-json. With a sink set, out() writes the human line to stderr
+     * (stdout carries the events) and hands the line to the sink; err() hands the first line of a
+     * "[BATCH] ERROR" or "[BATCH] WARNING" text to it too. nullptr (the default) is the plain behaviour.
+     * main.cpp sets BatchProgressJson::emitText; BatchLogger itself never links the translator. */
+    static void setProgressSink(void (*sink)(const QString &line));
+
 private:
     BatchLogger() = delete; /* Pure static — no instances */
 };

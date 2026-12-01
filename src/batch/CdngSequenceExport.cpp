@@ -1,6 +1,7 @@
 #include "CdngSequenceExport.h"
 #include "BatchContext.h"
 #include "BatchLogger.h"
+#include "BatchProgressJson.h"
 #include "BatchPrompts.h"
 #include "WorkerThreadCount.h"
 #include "../../platform/qt/ExportProcess.h"
@@ -384,7 +385,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
                 break;
             }
         }
-        else if( BatchContext::isBatchMode() && verbose )
+        else if( BatchContext::isBatchMode() && ( verbose || BatchProgressJson::enabled() ) )
         {
             BatchLogger::out(QStringLiteral("[BATCH] FRAME %1 %2/%3\n")
                        .arg( clipBaseName )
@@ -398,7 +399,11 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
 
     if( payloadWriter )
     {
-        const int writerErr = finishDngPayloadWriter( payloadWriter );
+        /* sol r7b A5: the loop counted each frame when it was QUEUED; only the frames the writer committed
+         * are exported. A write or commit that failed in a writer thread is not. */
+        size_t committed = 0;
+        const int writerErr = finishDngPayloadWriterCounted( payloadWriter, &committed );
+        result.framesExported = static_cast<int>( committed );
         payloadWriter = nullptr;
         if( writerErr )
         {

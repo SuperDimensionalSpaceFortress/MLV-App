@@ -10,6 +10,7 @@
 static QFile       s_logFile;
 static QTextStream s_logStream;
 static bool        s_logOpen = false;
+static void      (*s_progressSink)(const QString &line) = nullptr;
 
 void BatchLogger::init(const QString &logPath)
 {
@@ -31,11 +32,27 @@ void BatchLogger::init(const QString &logPath)
     s_logOpen = true;
 }
 
+void BatchLogger::setProgressSink(void (*sink)(const QString &line))
+{
+    s_progressSink = sink;
+}
+
 void BatchLogger::out(const QString &line)
 {
-    QTextStream o(stdout);
-    o << line;
-    o.flush();
+    if( s_progressSink )
+    {
+        /* --progress-json: stdout is the JSON event stream; the human line moves to stderr. */
+        QTextStream e(stderr);
+        e << line;
+        e.flush();
+        s_progressSink(line);
+    }
+    else
+    {
+        QTextStream o(stdout);
+        o << line;
+        o.flush();
+    }
 
     if( s_logOpen )
     {
@@ -49,6 +66,13 @@ void BatchLogger::err(const QString &line)
     QTextStream e(stderr);
     e << line;
     e.flush();
+
+    /* --progress-json: typed problems are events too (the help text and other stderr prose are not). */
+    if( s_progressSink
+     && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") ) ) )
+    {
+        s_progressSink(line.section( QLatin1Char('\n'), 0, 0 ));
+    }
 
     if( s_logOpen )
     {

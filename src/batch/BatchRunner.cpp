@@ -2,11 +2,17 @@
 #include "CdngSequenceExport.h"
 #include "BatchContext.h"
 #include "BatchLogger.h"
+#include "BatchJob.h"
+#include "BatchProgressJson.h"
+#include "BatchResume.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
+#include "ReceiptGradeApplier.h"
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
 
+#include <QAtomicInt>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -312,6 +318,107 @@ QString resolveOptionalMediaProbe(
 
 } /* anonymous namespace */
 
+QString BatchRunner::renderedPartialPathFor( const QString &finalPath )
+{
+    static QAtomicInt s_partialCounter;
+    return renderedPartialPathFor( finalPath, QCoreApplication::applicationPid(), s_partialCounter );
+}
+
+namespace {
+/* sol r6 A3: the length the file system limits a name to: 255 UTF-16 units on NTFS, 255 bytes (NAME_MAX)
+ * elsewhere. */
+constexpr int kRenderedNameMax = 255;
+int renderedLeafUnits( const QString &leaf )
+{
+#ifdef Q_OS_WIN
+    return leaf.length();
+#else
+    return leaf.toUtf8().size();
+#endif
+}
+}
+
+QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 pid, int n )
+{
+    /* <stem>.mlvapp-partial-<pid>-<n>.<ext>: batchRenderedVideoPartialOutputPath's marker with this writer's
+     * token, the extension ffmpeg reads kept last. */
+    const QString trimmed = finalPath.trimmed();
+    if( trimmed.isEmpty() ) return QString();
+    const QFileInfo info( trimmed );
+    const QString leaf = info.fileName();
+    const QString suffix = info.suffix();
+    const QString dirPrefix = trimmed.left( trimmed.length() - leaf.length() );
+    QString stem = suffix.isEmpty() ? leaf : leaf.left( leaf.length() - suffix.length() - 1 );
+    const QString token = QStringLiteral(".mlvapp-partial-%1-%2").arg( pid ).arg( n )
+                        + ( suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix );
+    /* sol r6 A3: a final name the file system accepts must not fail because its partial name is longer than
+     * the limit; the stem is shortened (never inside a surrogate pair), the token stays whole */
+    while( !stem.isEmpty() && renderedLeafUnits( stem + token ) > kRenderedNameMax )
+    {
+        stem.chop( 1 );
+        if( !stem.isEmpty() && stem.at( stem.length() - 1 ).isHighSurrogate() ) stem.chop( 1 );
+    }
+    return dirPrefix + stem + token;
+}
+
+bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseName )
+{
+    if( baseName.isEmpty() ) return false;
+    const QString head = baseName + QStringLiteral("_");
+    /* <clip>_<frame>.dng.<pid>-<n>.partial, and any older <clip>_*.partial */
+    if( leaf.startsWith( head, Qt::CaseInsensitive ) && leaf.endsWith( QStringLiteral(".partial"), Qt::CaseInsensitive ) )
+        return true;
+    /* sol r6 A3: the same name shortened to 255 before its .<pid>-<n>.partial token: what is left of the frame
+     * name is a non-empty prefix of "<clip>_" */
+    static const QRegularExpression token( QStringLiteral("^(.+)\\.[0-9]+-[0-9]+\\.partial$"),
+                                           QRegularExpression::CaseInsensitiveOption );
+    const QRegularExpressionMatch m = token.match( leaf );
+    if( !m.hasMatch() ) return false;
+    const QString kept = m.captured( 1 );
+    if( !head.startsWith( kept, Qt::CaseInsensitive ) ) return false;
+    /* sol r7b A4: dngPartialFilenameFor shortens a frame leaf only when <leaf><token> is longer than 255 bytes. It
+     * keeps 255 - token bytes and backs off over continuation bytes (10xxxxxx), so the kept prefix is exactly that
+     * cut of "<clip>_". Anything else (A.4242-1.partial for clip A: a short name is never shortened) is not this
+     * clip's partial. Bytes as CdngSequenceExport hands the name to dng.c. */
+    auto nameBytes = []( const QString &s ) {
+#ifdef Q_OS_UNIX
+        return s.toUtf8();
+#else
+        return s.toLatin1();
+#endif
+    };
+    const QByteArray headBytes = nameBytes( head );
+    const QByteArray keptBytes = nameBytes( kept );
+    const int tokenBytes = nameBytes( leaf ).size() - keptBytes.size();
+    const int limit = 255 - tokenBytes;
+    /* a cut at or past the end of "<clip>_" keeps all of it, and such a leaf starts with "<clip>_" (matched above) */
+    if( limit <= 0 || limit >= headBytes.size() ) return false;
+    int keep = limit;
+    while( keep > 0 && ( static_cast<unsigned char>( headBytes.at( keep ) ) & 0xC0 ) == 0x80 ) keep--;
+    return keptBytes.size() == keep;
+}
+
+QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter )
+{
+    /* sol r6 A1: a name is only this writer's once it has created the file. A candidate that already exists
+     * (another clip published under that name, or another writer holds it) is skipped, never deleted, so every
+     * later removal of the partial deletes this writer's own file only. ffmpeg runs with -y and overwrites the
+     * reserved empty file. */
+    for( int attempt = 0; attempt < 64; ++attempt )
+    {
+        const QString candidate = renderedPartialCandidate( finalPath, pid, counter.fetchAndAddRelaxed( 1 ) + 1 );
+        if( candidate.isEmpty() ) return candidate;
+        QFile reserve( candidate );
+        if( reserve.open( QIODevice::WriteOnly | QIODevice::NewOnly ) )
+        {
+            reserve.close();
+            return candidate;
+        }
+        if( !QFileInfo::exists( candidate ) ) return QString(); /* no folder, or not writable: no name is reservable */
+    }
+    return QString();
+}
+
 int BatchRunner::exportRenderedVideoFile(
     const QString &mlvPath,
     ReceiptSettings *receipt,
@@ -349,6 +456,7 @@ int BatchRunner::exportRenderedVideoFile(
     setMlvCpuCores( mlvObject, mlvappEffectiveWorkerThreadCount() );
 
     const uint32_t totalFrames = getMlvFrames( mlvObject );
+    BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n")
         .arg( baseName ).arg( totalFrames ));
 
@@ -380,25 +488,33 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
 
-    /* Debayer. ReceiptApplier does not set it because CDNG writes Bayer data and never
-     * debayers; a rendered export does, so this mirrors the receipt-driven branch of
-     * MainWindow::startExportPipe verbatim. (The GUI's m_exportDebayerMode override has
-     * no CLI surface, so the receipt IS the headless authority.) */
-    switch( receipt->debayer() )
+    /* Look Assist rewrites grade fields of the receipt (exposure, white balance, curve), as the GUI's
+     * setSliders does before export, so it runs before the grade half is applied. */
+    ReceiptApplier::applyHeadlessLookAssist( receipt, mlvObject, processingObject,
+                                             CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+
+    /* BATCH-RECEIPT-ENGINE-UNIFY-1: the grade half of the receipt (contrast, saturation, curves, LUT,
+     * filters, sharpening, vignette, CA, ...) through the engine the GUI handlers share. A grade stage the
+     * headless path cannot honour refuses the job (exit 5) rather than exporting a different picture. */
+    const ReceiptGradeResult grade = ReceiptGradeApplier::applyGrade( receipt, mlvObject, processingObject );
+    for( const QString &warning : grade.warnings )
+        BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, warning ) );
+    if( !grade.unsupported.isEmpty() )
     {
-        case ReceiptSettings::None:     setMlvUseNoneDebayer( mlvObject );      break;
-        case ReceiptSettings::Simple:   setMlvUseSimpleDebayer( mlvObject );    break;
-        case ReceiptSettings::Bilinear: setMlvDontAlwaysUseAmaze( mlvObject );  break;
-        case ReceiptSettings::LMMSE:    setMlvUseLmmseDebayer( mlvObject );     break;
-        case ReceiptSettings::IGV:      setMlvUseIgvDebayer( mlvObject );       break;
-        case ReceiptSettings::AMaZE:    setMlvAlwaysUseAmaze( mlvObject );      break;
-        case ReceiptSettings::AHD:      setMlvUseAhdDebayer( mlvObject );       break;
-        case ReceiptSettings::RCD:      setMlvUseRcdDebayer( mlvObject );       break;
-        case ReceiptSettings::DCB:      setMlvUseDcbDebayer( mlvObject );       break;
-        default:                                                                break;
+        BatchLogger::err( QStringLiteral("[BATCH] ERROR: RECEIPT_UNSUPPORTED %1 stages=%2. The headless rendered export cannot reproduce these receipt stages; export this clip from the GUI or remove them from the receipt.\n")
+            .arg( baseName, grade.unsupported.join( QLatin1Char(',') ) ) );
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return 5;
     }
 
+    /* Debayer. ReceiptApplier does not set it because CDNG writes Bayer data and never
+     * debayers; a rendered export does (the receipt-driven branch of MainWindow::startExportPipe;
+     * the GUI's m_exportDebayerMode override has no CLI surface, so the receipt IS the authority). */
+    ReceiptGradeApplier::applyDebayer( receipt, mlvObject );
+
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
+    BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
     double stretchX = STRETCH_H_100;
@@ -445,21 +561,23 @@ int BatchRunner::exportRenderedVideoFile(
 
     /* ---- Atomic write target -------------------------------------------- */
     const QString finalPath = plan.outputPlan.outputPath;
-    const QString partialPath = batchRenderedVideoPartialOutputPath( finalPath );
-    const QString arguments =
-        batchRenderedVideoFfmpegArgumentsWithOutputPath( plan.ffmpegCommandPlan,
-                                                         partialPath );
+    /* sol r5 A1: the partial name carries this process's id and a counter, so it can never be another clip's
+     * output (a clip named "take.mlvapp-partial" exports to the plain marker name).
+     * sol r6 A1: and it is created here, before ffmpeg starts, skipping any name that already exists, so no
+     * file another clip published is ever taken or deleted as this clip's partial. */
+    if( !finalPath.trimmed().isEmpty() ) QDir().mkpath( QFileInfo( finalPath ).absolutePath() );
+    const QString partialPath = BatchRunner::renderedPartialPathFor( finalPath );
+    const QString arguments = partialPath.isEmpty() ? QString()
+        : batchRenderedVideoFfmpegArgumentsWithOutputPath( plan.ffmpegCommandPlan, partialPath );
     if( partialPath.isEmpty() || arguments.isEmpty() )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
+        if( !partialPath.isEmpty() ) QFile::remove( partialPath ); /* this writer's own reserved file */
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not reserve a partial file or build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
             .arg(baseName, finalPath));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return 2;
     }
-
-    QDir().mkpath( QFileInfo( finalPath ).absolutePath() );
-    QFile::remove( partialPath ); /* a previous cancelled run may have left one */
 
     const uint32_t framesToExport = cutOut - cutIn + 1;
     const int srcWidth  = static_cast<int>(getMlvWidth( mlvObject ));
@@ -580,6 +698,7 @@ int BatchRunner::exportRenderedVideoFile(
         /* Progress on a bounded cadence so a long clip stays legible in a log file
          * without emitting one line per frame. */
         if( BatchContext::isVerbose()
+         || BatchProgressJson::enabled()
          || framesWritten == 1
          || framesWritten == framesToExport
          || ( framesWritten % 25 ) == 0 )
@@ -825,6 +944,86 @@ int BatchRunner::exportRenderedVideoFile(
     return 0;
 }
 
+/* --job: the receipt, cut range and output name clip `index` exports with. The clip's own receipt wins over
+ * the job receipt; a job cut range wins over the receipt's. Returns 0, or the exit code to fail the clip with
+ * (5 an unreadable clip receipt, 2 an unusable output name). */
+static int prepareJobClip( const BatchJob &job,
+                           int index,
+                           const ReceiptSettings &jobReceipt,
+                           ReceiptSettings *clipReceipt,
+                           QString *outputName )
+{
+    *clipReceipt = jobReceipt;
+    const BatchJobClip &clip = job.clips.at( index );
+    if( !clip.receiptPath.isEmpty() )
+    {
+        ReceiptSettings own;
+        QString errMsg;
+        if( !ReceiptLoader::loadFromFile( clip.receiptPath, &own, &errMsg ) )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: clip %1 receipt: %2\n").arg( index + 1 ).arg( errMsg ));
+            return 5;
+        }
+        BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=clip path=%1\n").arg( clip.receiptPath ));
+        *clipReceipt = own;
+    }
+    if( job.cutIn > 0 ) clipReceipt->setCutIn( job.cutIn );
+    if( job.cutOut > 0 ) clipReceipt->setCutOut( job.cutOut );
+    QString nameError;
+    *outputName = batch_job::outputNameFor( job, index, &nameError );
+    if( outputName->isEmpty() )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg( nameError ));
+        return 2;
+    }
+    return 0;
+}
+
+int BatchRunner::expandJobArguments(QStringList *args)
+{
+    int jobIndex = -1;
+    QString jobPath;
+    for( int i = 1; i < args->size(); ++i )
+    {
+        const QString &a = args->at( i );
+        if( a == QStringLiteral("--job") && i + 1 < args->size() )
+        {
+            jobIndex = i;
+            jobPath = args->at( i + 1 );
+            args->removeAt( i + 1 );
+            args->removeAt( i );
+            break;
+        }
+        if( a.startsWith( QStringLiteral("--job=") ) )
+        {
+            jobIndex = i;
+            jobPath = a.mid( 6 );
+            args->removeAt( i );
+            break;
+        }
+    }
+    if( jobIndex < 0 ) return 0;
+    for( const QString &a : *args )
+    {
+        if( a == QStringLiteral("-i") || a == QStringLiteral("--input") || a.startsWith( QStringLiteral("--input=") )
+         || a == QStringLiteral("-o") || a == QStringLiteral("--output") || a.startsWith( QStringLiteral("--output=") ) )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
+            return 2;
+        }
+    }
+    BatchJob job;
+    QString jobError;
+    if( !batch_job::loadFile( jobPath, &job, &jobError ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: invalid job file %1: %2\n").arg( jobPath, jobError ));
+        return 2;
+    }
+    *args << batch_job::toBatchArguments( job );
+    BatchContext::setJob( job );
+    return 0;
+}
+
 int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 {
     QElapsedTimer totalTimer;
@@ -988,8 +1187,24 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     /* Collect list of .mlv files to process */
     QStringList mlvFiles;
     QFileInfo inputInfo(inputPath);
+    const bool jobMode = BatchContext::hasJob();
+    const BatchJob job = BatchContext::job();
 
-    if( inputInfo.isFile() )
+    if( jobMode )
+    {
+        /* --job: the clip set is the job's, in its order (the --input the job expanded to is its first clip). */
+        for( const BatchJobClip &clip : job.clips )
+        {
+            const QFileInfo clipInfo( clip.path );
+            if( !clipInfo.isFile() || clipInfo.suffix().compare( QStringLiteral("mlv"), Qt::CaseInsensitive ) != 0 )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: Job clip is not a readable MLV file: %1\n").arg( clip.path ));
+                return 3;
+            }
+            mlvFiles << clipInfo.absoluteFilePath();
+        }
+    }
+    else if( inputInfo.isFile() )
     {
         if( inputPath.endsWith( QStringLiteral(".mlv"), Qt::CaseInsensitive ) )
             mlvFiles << inputPath;
@@ -1013,6 +1228,15 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: No MLV files found in: %1\n").arg(inputPath));
             return 3;
         }
+        /* sol r4b A8: two clips that would write one output (names that differ only in case, on a
+         * case-sensitive file system) are refused before anything is written, for CDNG and rendered video. */
+        const QString clash = batch_job::folderOutputClash( mlvFiles );
+        if( !clash.isEmpty() )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: Two clips in %1 would write the same output: %2. Rename one of them.\n")
+                .arg(inputPath, clash));
+            return 2;
+        }
     }
     else
     {
@@ -1022,67 +1246,122 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 
     if( renderedVideoRequested )
     {
-        const QString mlvPath = mlvFiles.first();
-        const QString baseName = QFileInfo(mlvPath).completeBaseName();
-        const BatchRenderedVideoJobPlan basePlan =
-            batchRenderedVideoJobPlanFromRequest(
-                mlvPath,
-                outputPath,
-                exportRequest,
-                mlvFiles.size(),
-                renderSettings,
-                ffmpegBinaryPlan,
-                mediaProbeBinaryPlan);
+        /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: rendered video for every clip of the run (a folder --input or a
+         * job), one output file per clip, each through the same single-clip exporter. A folder needs a
+         * directory --output; an explicit output FILE still takes exactly one clip (the output plan refuses
+         * more). One clip behaves exactly as before, exit code included. */
+        const int clipCount = mlvFiles.size();
+        int succeeded = 0;
+        int failed = 0;
+        int lastFailureExit = 0;
+        int singleClipExit = 0;
 
-        if( !basePlan.preflightReady )
+        for( int clipIndex = 0; clipIndex < clipCount; ++clipIndex )
         {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
-                .arg(baseName)
-                .arg(mlvFiles.size())
-                .arg(batchRenderedVideoJobPlanSummary(basePlan)));
-            return 2;
+            const QString mlvPath = mlvFiles.at( clipIndex );
+            const QString baseName = QFileInfo(mlvPath).completeBaseName();
+            ReceiptSettings clipReceipt = receipt;
+            QString clipOutput = outputPath;
+            int clipExit = 0;
+
+            if( jobMode )
+            {
+                QString outputName;
+                clipExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
+                if( clipExit == 0 )
+                {
+                    /* The planned target's extension, then the job's name for the clip in its directory. */
+                    const BatchRenderedVideoJobPlan namingPlan =
+                        batchRenderedVideoJobPlanFromRequest( mlvPath, outputPath, exportRequest, 1,
+                                                              renderSettings, ffmpegBinaryPlan, mediaProbeBinaryPlan );
+                    QString extension = namingPlan.target.extension;
+                    if( !extension.isEmpty() && !extension.startsWith( QLatin1Char('.') ) )
+                        extension.prepend( QLatin1Char('.') );
+                    clipOutput = QDir::cleanPath( QDir( outputPath ).filePath( outputName + extension ) );
+                }
+            }
+
+            BatchRenderedVideoJobPlan basePlan;
+            if( clipExit == 0 )
+            {
+                basePlan = batchRenderedVideoJobPlanFromRequest(
+                    mlvPath,
+                    clipOutput,
+                    exportRequest,
+                    jobMode ? 1 : clipCount,
+                    renderSettings,
+                    ffmpegBinaryPlan,
+                    mediaProbeBinaryPlan);
+
+                if( !basePlan.preflightReady )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
+                        .arg(baseName)
+                        .arg(clipCount)
+                        .arg(batchRenderedVideoJobPlanSummary(basePlan)));
+                    return 2;
+                }
+
+                /* The binary plan treats a non-empty NAME as command-ready even when nothing was
+                 * found, so an --rendered-ffmpeg typo would otherwise survive preflight and only
+                 * surface as a failed spawn (exit 4, "export failure"). It is a usage error:
+                 * report it as one, name what was searched, and exit 2 before touching the clip. */
+                if( !batchRenderedVideoFfmpegBinaryPlanUsableAtPreflight( ffmpegBinaryPlan ) )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video export cannot find ffmpeg. requested=%1 resolved=%2 searched=%3. Pass --rendered-ffmpeg <path-to-ffmpeg> or put ffmpeg on PATH.\n")
+                        .arg(ffmpegBinaryPlan.requestedExecutable,
+                             ffmpegBinaryPlan.resolvedExecutable,
+                             batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
+                    return 2;
+                }
+
+                BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
+                BatchProgressJson::setStartPaths( clipCount == 1 ? inputPath : mlvPath,
+                                                  basePlan.outputPlan.outputPath,
+                                                  ffmpegBinaryPlan.resolvedExecutable ); /* sol r4b A9 */
+                BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
+                           .arg( clipCount == 1 ? inputPath : mlvPath )
+                           .arg( basePlan.outputPlan.outputPath )
+                           .arg( batchExportFormatName( exportRequest.format ) )
+                           .arg( batchRenderedVideoCodecName( exportRequest.renderedCodec ) )
+                           .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) )
+                           .arg( ffmpegBinaryPlan.resolvedExecutable ));
+
+                QElapsedTimer clipTimer;
+                clipTimer.start();
+                clipExit = BatchRunner::exportRenderedVideoFile(
+                    mlvPath, &clipReceipt, basePlan, renderSettings );
+                if( clipExit != 0 && clipCount > 1 )
+                {
+                    BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
+                               .arg( baseName ).arg( clipExit )
+                               .arg( clipTimer.elapsed() / 1000.0, 0, 'f', 1 ));
+                }
+            }
+
+            if( clipCount == 1 ) singleClipExit = clipExit;
+            if( clipExit == 0 )
+            {
+                succeeded++;
+            }
+            else
+            {
+                failed++;
+                lastFailureExit = clipExit;
+                if( !BatchContext::skipErrors() ) break;
+            }
         }
-
-        /* The binary plan treats a non-empty NAME as command-ready even when nothing was
-         * found, so an --rendered-ffmpeg typo would otherwise survive preflight and only
-         * surface as a failed spawn (exit 4, "export failure"). It is a usage error:
-         * report it as one, name what was searched, and exit 2 before touching the clip. */
-        if( !batchRenderedVideoFfmpegBinaryPlanUsableAtPreflight( ffmpegBinaryPlan ) )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video export cannot find ffmpeg. requested=%1 resolved=%2 searched=%3. Pass --rendered-ffmpeg <path-to-ffmpeg> or put ffmpeg on PATH.\n")
-                .arg(ffmpegBinaryPlan.requestedExecutable,
-                     ffmpegBinaryPlan.resolvedExecutable,
-                     batchRenderedVideoFfmpegBinaryPlanSearchedLocations(ffmpegBinaryPlan)));
-            return 2;
-        }
-
-        /* E4-1 is deliberately ONE clip to ONE output path. A folder of clips would need
-         * per-clip output naming, a queue and restart semantics, all of which the roadmap
-         * defers to E4-2 -- so refuse rather than silently exporting only the first. */
-        if( mlvFiles.size() != 1 )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video export takes exactly one clip. found=%1 input=%2. Point --input at a single .mlv file.\n")
-                .arg(mlvFiles.size()).arg(inputPath));
-            return 2;
-        }
-
-        BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
-                   .arg( inputPath )
-                   .arg( basePlan.outputPlan.outputPath )
-                   .arg( batchExportFormatName( exportRequest.format ) )
-                   .arg( batchRenderedVideoCodecName( exportRequest.renderedCodec ) )
-                   .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) )
-                   .arg( ffmpegBinaryPlan.resolvedExecutable ));
-
-        const int renderedExit = BatchRunner::exportRenderedVideoFile(
-            mlvPath, &receipt, basePlan, renderSettings );
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
-        BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=%1 failed=%2 total_elapsed=%3\n")
-                   .arg( renderedExit == 0 ? 1 : 0 )
-                   .arg( renderedExit == 0 ? 0 : 1 )
+        BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
+                   .arg( clipCount )
+                   .arg( succeeded )
+                   .arg( failed )
                    .arg( totalElapsedRendered, 0, 'f', 1 ));
-        return renderedExit;
+        if( clipCount == 1 ) return singleClipExit;
+        if( failed == 0 ) return 0;
+        if( !BatchContext::skipErrors() ) return lastFailureExit;
+        return 1;
     }
 
     /* Ensure output directory exists */
@@ -1099,6 +1378,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     const uint32_t maxFrames = BatchContext::maxFrames();
     const int cdngCodecOffset =
         normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
+    BatchProgressJson::setStartPaths( inputPath, outputPath, QString() ); /* sol r4b A9 */
     BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 skip-errors=%3 resume=%4 max-frames=%5 cdng-codec=%6 export-format=%7 rendered-codec=%8 rendered-container=%9\n")
                .arg( inputPath )
                .arg( outputPath )
@@ -1116,15 +1396,28 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     int succeeded = 0;
     int failed = 0;
 
-    for( const QString &mlvPath : mlvFiles )
+    for( int clipIndex = 0; clipIndex < mlvFiles.size(); ++clipIndex )
     {
+        const QString &mlvPath = mlvFiles.at( clipIndex );
         /* ReceiptApplier mutates clip-local runtime decisions (Dual ISO state,
          * raw levels, and headless Look Assist). Keep those derivations scoped
          * to the MLV being exported so batch directories get one look per clip. */
         ReceiptSettings clipReceipt = receipt;
-        ProcessResult res = exportSingleFile( mlvPath, outputPath, &clipReceipt );
-
         QString baseName = QFileInfo(mlvPath).completeBaseName();
+        ProcessResult res;
+        int prepExit = 0;
+        if( jobMode )
+        {
+            QString outputName;
+            prepExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
+            if( prepExit == 0 ) baseName = outputName;
+            else res.errorMessage = QStringLiteral("job clip setup failed (exit %1)").arg( prepExit );
+        }
+        /* sol A8: the progress-json translator splits "<clip> k=v" lines on the known name, so a clip named
+         * "A event=done" is never read as keys. */
+        BatchProgressJson::setCurrentClip( baseName );
+        if( prepExit == 0 )
+            res = exportSingleFile( mlvPath, outputPath, &clipReceipt, baseName );
         if( res.success )
         {
             BatchLogger::out(QStringLiteral("[BATCH] DONE %1 exported=%2 skipped=%3 elapsed=%4\n")
@@ -1150,7 +1443,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
                            .arg( mlvFiles.size() ).arg( succeeded ).arg( failed )
                            .arg( totalTimer.elapsed() / 1000.0, 0, 'f', 1 ));
-                return 4;
+                /* A job clip that could not be set up keeps its own class (5 receipt, 2 naming), as the
+                 * same receipt given by --receipt would. */
+                return prepExit != 0 ? prepExit : 4;
             }
         }
     }
@@ -1166,10 +1461,12 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 
 ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                             const QString &outputRoot,
-                                            ReceiptSettings *receipt)
+                                            ReceiptSettings *receipt,
+                                            const QString &outputName)
 {
     ProcessResult result;
-    QString baseName = QFileInfo(mlvPath).completeBaseName();
+    /* The output folder and frame-file stem: the clip's base name unless a job named it. */
+    QString baseName = outputName.isEmpty() ? QFileInfo(mlvPath).completeBaseName() : outputName;
 
     /* Open MLV file using the C API — same as MainWindow::openMlv() */
     int mlvErr = MLV_ERR_NONE;
@@ -1198,6 +1495,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     setMlvCpuCores( mlvObject, mlvappEffectiveWorkerThreadCount() );
 
     uint32_t totalFrames = getMlvFrames( mlvObject );
+    BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName ).arg( totalFrames ));
 
     /* ---- Derive export parameters from receipt ----
@@ -1252,9 +1550,10 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                           &stretchX, &stretchY );
 
     /* ---- Resume logic (--resume flag) ----
-     * Scan the output subfolder for existing DNG files.  If the clip is
-     * already fully exported, skip it entirely (exit 0, no file deletion).
-     * If partially exported, advance cutIn past the last completed frame. */
+     * Scan the output subfolder for existing DNG files and restart at the
+     * first frame of the range whose file is missing. When every frame file
+     * is there, the last frame is written again (resumeCutIn returns cutOut),
+     * so the clip still ends with a DONE line. */
     if( BatchContext::resumeEnabled() )
     {
         QString subFolder = outputRoot + QStringLiteral("/") + baseName;
@@ -1262,95 +1561,47 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
 
         if( subDir.exists() )
         {
-            /* Scan for clipBaseName_NNNNNN.dng files */
-            QStringList dngFilter;
-            dngFilter << baseName + QStringLiteral("_*.dng");
-            QFileInfoList dngFiles = subDir.entryInfoList( dngFilter, QDir::Files );
+            /* sol r3 A1: a frame file under its final name is whole (dng.c writes <name>.partial and renames it
+             * when complete), but a stop can leave ANY frame missing, not only the newest: the async writer's
+             * threads finish out of order. Resume from the first frame of the range whose file is missing,
+             * named exactly as CdngSequenceExport names it (CODEC_CNDG_DEFAULT: <clip>_<frame number>.dng),
+             * and delete the partial files the stop left behind. */
+            /* sol r6 A3: a partial of a long frame name is shortened to 255 (dngPartialFilenameFor), so it need
+             * not start with "<clip>_"; isResumePartialOf matches those too.
+             * sol r6 A8: only a removal that succeeded is counted. */
+            int partialsRemoved = 0;
+            const QStringList candidates = subDir.entryList( QStringList() << QStringLiteral("*.partial"), QDir::Files );
+            for( const QString &partial : candidates )
+                if( BatchRunner::isResumePartialOf( partial, baseName ) && subDir.remove( partial ) ) partialsRemoved++;
 
-            if( !dngFiles.isEmpty() )
+            uint32_t complete = 0;
+            uint32_t firstMissing = 0; /* 1-based; 0 = every frame of the range has its file */
+            for( uint32_t fi = cutIn - 1; fi < cutOut; fi++ )
             {
-                /* Find the highest numeric suffix among existing DNG files.
-                 * Filename pattern: clipBaseName_NNNNNN.dng
-                 * We extract NNNNNN from each matching file. */
-                uint32_t highestSuffix = 0;
-                int validCount = 0;
-                QString prefix = baseName + QStringLiteral("_");
-
-                for( const QFileInfo &fi : dngFiles )
+                const QString frameName = QStringLiteral("%1_%2.dng")
+                    .arg( baseName )
+                    .arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') );
+                if( !QFileInfo( subDir.filePath( frameName ) ).isFile() )
                 {
-                    QString fn = fi.completeBaseName(); /* clipBaseName_NNNNNN */
-                    if( !fn.startsWith(prefix) ) continue;
-                    QString numStr = fn.mid( prefix.length() );
-                    bool ok = false;
-                    uint32_t num = numStr.toUInt( &ok );
-                    if( ok )
-                    {
-                        validCount++;
-                        if( num > highestSuffix ) highestSuffix = num;
-                    }
+                    firstMissing = fi + 1;
+                    break;
                 }
-
-                if( validCount > 0 )
-                {
-                    /* Map suffix → frame_index by scanning video_index[].
-                     * Do NOT assume suffix == frame_index.  The MLV file's
-                     * VIDF blocks store arbitrary frame_number values. */
-                    int resumeFrameIndex = -1;
-                    for( uint32_t fi = 0; fi < totalFrames; fi++ )
-                    {
-                        if( getMlvFrameNumber( mlvObject, fi ) == highestSuffix )
-                        {
-                            resumeFrameIndex = (int)fi;
-                            break;
-                        }
-                    }
-
-                    if( resumeFrameIndex >= 0 )
-                    {
-                        /* Convert to 1-based cutIn: next frame after last completed */
-                        uint32_t newCutIn = (uint32_t)resumeFrameIndex + 2; /* +1 for 0→1-based, +1 for next */
-
-                        if( newCutIn > cutOut )
-                        {
-                            /* Already complete — do NOT delete files, just log and skip */
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
-                                       .arg( baseName ).arg( validCount ).arg( highestSuffix ));
-                            result.success = true;
-                            result.framesExported = 0;
-                            result.framesSkipped = cutOut - cutIn + 1;
-                            result.elapsedSeconds = 0.0;
-                            freeMlvObject( mlvObject );
-                            freeProcessingObject( processingObject );
-                            return result;
-                        }
-
-                        /* Clamp: never go below the receipt's original cutIn */
-                        if( newCutIn > cutIn )
-                        {
-                            effectiveCutIn = newCutIn;
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) existing=%4 highestSuffix=%5\n")
-                                       .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
-                                       .arg( validCount ).arg( highestSuffix ));
-                        }
-                        else
-                        {
-                            BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance highestSuffix=%2 maps_to_frame=%3 below_cutIn=%4\n")
-                                       .arg( baseName ).arg( highestSuffix )
-                                       .arg( resumeFrameIndex ).arg( cutIn ));
-                        }
-                    }
-                    else
-                    {
-                        /* Suffix not found in video_index — files may be from a different clip.
-                         * Play it safe: export from original cutIn (overwrite). */
-                        BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 suffix_not_found highestSuffix=%2 exporting_from=%3\n")
-                                   .arg( baseName ).arg( highestSuffix ).arg( cutIn ));
-                    }
-                }
+                complete++;
+            }
+            const uint32_t newCutIn = batch_resume::resumeCutIn( firstMissing, cutIn, cutOut );
+            if( newCutIn > cutIn )
+            {
+                effectiveCutIn = newCutIn;
+                /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6 credit=%7\n")
+                           .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
+                           .arg( complete ).arg( firstMissing ).arg( partialsRemoved )
+                           .arg( effectiveCutIn - cutIn ));
             }
             else
             {
-                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_existing_frames\n").arg( baseName ));
+                BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4\n")
+                           .arg( baseName ).arg( firstMissing ).arg( cutIn ).arg( partialsRemoved ));
             }
         }
         else
