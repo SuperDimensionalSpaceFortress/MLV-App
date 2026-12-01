@@ -163,6 +163,64 @@ TEST(ExportRenderedLookAssistGrade, TheHelperLeavesTheCurveAloneForADefaultCurve
     freeProcessingObject( viaWidget );
 }
 
+// r14 (master merge, INAPP-BATCH-SPLIT-A-ENGINE-1 sol r3 A7): a value past a slider's MainWindow.ui range grades as the
+// slider's end, as in the GUI and in applyGrade. Look Assist rewrites grade fields after applyToMlv clamped them, so
+// the helper clamps again before it pushes; every in-range value is pushed exactly as before.
+TEST(ExportRenderedLookAssistGrade, TheHelperGradesAValuePastASliderRangeAsTheSlidersEnd)
+{
+    struct Row { int exposure, contrast, pivot, vibrance, shadows, highlights; };
+    const Row past  { 900, -250, 180, 400, -300, 250 };
+    const Row ends  { 400, -100, 100, 100, -100, 100 };
+    const Row inside{ -37, 42, 61, -18, 25, -73 };
+    auto push = []( const Row &row, processingObject_t *processing, ReceiptSettings *receipt ) {
+        receipt->setExposure( row.exposure );
+        receipt->setContrast( row.contrast );
+        receipt->setPivot( row.pivot );
+        receipt->setVibrance( row.vibrance );
+        receipt->setShadows( row.shadows );
+        receipt->setHighlights( row.highlights );
+        ReceiptApplier::applyLookAssistGradeToProcessing( receipt, processing );
+    };
+    auto same = []( processingObject_t *a, processingObject_t *b ) {
+        return processingGetExposureStops( a ) == processingGetExposureStops( b )
+            && processingGetSimpleContrast( a ) == processingGetSimpleContrast( b )
+            && processingGetPivot( a ) == processingGetPivot( b )
+            && processingGetVibrance( a ) == processingGetVibrance( b )
+            && a->shadows_highlights.shadows == b->shadows_highlights.shadows
+            && a->shadows_highlights.highlights == b->shadows_highlights.highlights;
+    };
+
+    processingObject_t *viaPast = initProcessingObject();
+    processingObject_t *viaEnds = initProcessingObject();
+    ASSERT_TRUE( viaPast != nullptr );
+    ASSERT_TRUE( viaEnds != nullptr );
+    ReceiptSettings pastReceipt, endsReceipt;
+    push( past, viaPast, &pastReceipt );
+    push( ends, viaEnds, &endsReceipt );
+    ASSERT_TRUE( same( viaPast, viaEnds ) );
+    // The receipt itself now holds the slider's end, so the RENDER_LOOK line names what was pushed.
+    ASSERT_EQ( 400, pastReceipt.exposure() );
+    ASSERT_EQ( -100, pastReceipt.contrast() );
+    ASSERT_EQ( 100, pastReceipt.pivot() );
+    ASSERT_EQ( -100, pastReceipt.shadows() );
+    ASSERT_EQ( 100, pastReceipt.highlights() );
+
+    // In range: the handlers' own mapping, unclamped (MainWindow.cpp on_horizontalSlider*_valueChanged).
+    processingObject_t *viaInside = initProcessingObject();
+    ASSERT_TRUE( viaInside != nullptr );
+    ReceiptSettings insideReceipt;
+    push( inside, viaInside, &insideReceipt );
+    ASSERT_TRUE( std::fabs( processingGetExposureStops( viaInside ) - ( -37 / 100.0 + 1.2 ) ) < 1e-6 );
+    ASSERT_TRUE( std::fabs( processingGetSimpleContrast( viaInside ) - 0.42 * 0.65 ) < 1e-6 );   // the setter's 0.65
+    ASSERT_TRUE( std::fabs( processingGetPivot( viaInside ) - 0.61 ) < 1e-6 );
+    ASSERT_EQ( -18, insideReceipt.vibrance() );
+    ASSERT_EQ( 25, insideReceipt.shadows() );
+
+    freeProcessingObject( viaPast );
+    freeProcessingObject( viaEnds );
+    freeProcessingObject( viaInside );
+}
+
 // ---- adversary findings on 76653777 ---------------------------------------------------------------------------------
 
 // A2: an analysis that skips after the raw-levels auto-fix leaves the levels the receipt applied, so the rendered frame

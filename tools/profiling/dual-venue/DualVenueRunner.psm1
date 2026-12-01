@@ -2772,7 +2772,7 @@ function Get-DvTeamPartitionEvidence {
 }
 
 # The flavors the app can apply (src/batch/LookAssistAnalysis.cpp lookAssistFlavorName). The app's `look_assist_flavor=none` (nothing applied) is not among them.
-$script:DvAppliedLookFlavors = [string[]]@('classic', 'cinematic', 'film', 'vision50d')
+$script:DvAppliedLookFlavors = [string[]]@('classic', 'cinematic', 'film', 'vision50d', 'alexa')
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r26 (sol r25 B2 on 620182b3, its inputs: `look_assist_flavor=cinematic` followed by U+200B, U+00AD or
 # U+FEFF): a flavor token is ASCII-canonical (only [a-z0-9_], matched case-sensitively and culture-free) or it is UNREADABLE. PowerShell's -ceq / -ccontains
 # compare linguistically, where those characters are ignorable, so a ten-character `cinematic<U+200B>` equalled `cinematic` in the whitelist and in both
@@ -2927,7 +2927,7 @@ function Get-DvLookAssistEvidence {
                 elseif ($flavorsSeen.Count -gt 1 -or $lastFlavors.Count -gt 1) { $flavorReason = 'FLAVOR_AMBIGUOUS: the gui_smoke.visual_state records name more than one look_assist_flavor token, so no applied flavor is proven' }
                 elseif ($exactFlavor.Count -eq 0) { $flavorReason = 'FLAVOR_ABSENT: the answering gui_smoke.visual_state record carries no lower-case look_assist_flavor= token' }
                 elseif ($enabledValues.Count -ne 1) { $flavorReason = 'FLAVOR_UNPROVEN: the answering gui_smoke.visual_state record names look_assist_enabled more than once' }
-                else { $flavorReason = 'FLAVOR_NOT_APPLIED: the look_assist_flavor token is not an ASCII-canonical flavor the app can apply (classic, cinematic, film, vision50d)' }
+                else { $flavorReason = 'FLAVOR_NOT_APPLIED: the look_assist_flavor token is not an ASCII-canonical flavor the app can apply (classic, cinematic, film, vision50d, alexa)' }
                 # r24 (r24 adversary pass 2 A2 sibling): ORDINAL, so look_assist_enabled=<U+0661> or 1<U+200B> is never on
                 if (-not [string]::Equals($reported, '1', [StringComparison]::Ordinal)) { $reason = "the app's gui_smoke.visual_state line says look_assist_enabled=$reported (the leg asks for Look Assist on)" }
                 else { $verdict = 'HONOURED' }
@@ -7987,8 +7987,11 @@ function Test-DvCriteria {
         }
         $actual = $prop.Value; $want = $c.value; $ok = $false
         switch ([string]$c.op) {
-            'eq' { $ok = ($actual -eq $want) }
-            'ne' { $ok = ($actual -ne $want) }
+            # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
+            # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every
+            # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } else { $actual -ne $want }) }
             'gt' { $ok = ([double]$actual -gt [double]$want) }
             'ge' { $ok = ([double]$actual -ge [double]$want) }
             'lt' { $ok = ([double]$actual -lt [double]$want) }

@@ -7,19 +7,30 @@
 
 #include <QColor>
 #include <QFont>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QPainter>
 #include <QPainterPath>
 #include <QStringList>
 #include <QtGlobal>
 
+QFont lookLabelFont( int fontPx )
+{
+#ifdef Q_OS_WIN
+    QFont font( QStringLiteral( "Segoe UI" ) );
+#else
+    QFont font = QFontDatabase::systemFont( QFontDatabase::GeneralFont );
+#endif
+    font.setPixelSize( fontPx );
+    font.setWeight( QFont::DemiBold );
+    return font;
+}
+
 QImage renderLookLabelOverlayImage( const QString &text, int fontPx )
 {
     if( text.isEmpty() || fontPx <= 0 ) return QImage();
 
-    QFont font( QStringLiteral( "Segoe UI" ) );
-    font.setPixelSize( fontPx );
-    font.setWeight( QFont::DemiBold );
+    const QFont font = lookLabelFont( fontPx );
     const QFontMetrics metrics( font );
     const int padX = qMax( 4, qRound( fontPx * 0.55 ) );
     const int padY = qMax( 2, qRound( fontPx * 0.30 ) );

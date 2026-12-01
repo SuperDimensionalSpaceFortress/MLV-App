@@ -237,6 +237,14 @@ bool GpuDisplayWindow::setLookLabelIfActive(const QString &text, bool repaintNow
     return true;
 }
 
+void GpuDisplayWindow::requestLookLabelRepaintIfActive()
+{
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() ) return;
+    if ( win->m_lookLabelText.isEmpty() ) return;
+    win->update();
+}
+
 QString GpuDisplayWindow::lookLabelDrawnTextIfActive()
 {
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
@@ -2457,7 +2465,7 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
     if ( m_lookLabelText.isEmpty() || fbw <= 0 || fbh <= 0 ) return;
 
     // Rasterise only when the text or the size changes; every other paint reuses the texture.
-    const int fontPx = look_label::fontPixels(fbh);
+    const int fontPx = look_label::fontPixels(fbh, look_label::activeSizePreset());
     if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx )
     {
         m_lookLabelImage = renderLookLabelOverlayImage(m_lookLabelText, fontPx)
@@ -2495,8 +2503,10 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
         m_lookLabelTextureDirty = false;
     }
 
-    const QRect rect = look_label::overlayRect(QSize(fbw, fbh), m_lookLabelImage.size(),
-                                               look_label::marginPixels(fontPx));
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: lifted above the shown bar, keyed on the same bool the bar's draw tests.
+    const QRect rect = look_label::overlayRectAbove(QSize(fbw, fbh), m_lookLabelImage.size(),
+                                                    look_label::marginPixels(fontPx),
+                                                    look_label::barInsetPixels(m_controlBar.shown(), fbh));
     if ( rect.isEmpty() ) return;
     const float left = 2.0f * rect.x() / fbw - 1.0f;
     const float right = 2.0f * (rect.x() + rect.width()) / fbw - 1.0f;

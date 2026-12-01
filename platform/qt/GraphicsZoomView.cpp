@@ -87,12 +87,43 @@ void GraphicsZoomView::notePixmapPresentSerial(quint64 serial)
     viewport()->update();
 }
 
+//PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the opaque strip over the bottom of the view was shown or hidden; the label moves
+//above it or back to its corner. Repaints the old and new rects (and any owed rect) once, also while playing, as the GPU window
+//repaints on a show or hide; the whole viewport while a handed-over frame waits for its paint (r28-r30: that paint is credited).
+void GraphicsZoomView::setLookLabelBarShown(bool shown)
+{
+    if( m_lookLabelBarShown == shown ) return;
+    QRect dirty = m_lookLabelOwedRect.united( refreshLookLabelPixmap() );
+    m_lookLabelBarShown = shown;
+    dirty = dirty.united( refreshLookLabelPixmap() );
+    // Adversary r1 A2: no label and nothing owed paints nothing; a cleared label stored without a paint still owes its old rect.
+    if( m_lookLabelText.isEmpty() && !m_lookLabelPaintOwed ) return;
+    const bool repaintNow = true;   // a show or hide repaints once, also while playing (the GPU window's rule)
+    switch( playback_info_label::cpuLabelPaint( repaintNow, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )
+    {
+    case playback_info_label::CpuLabelPaint::LabelRects: viewport()->update( dirty ); break;
+    case playback_info_label::CpuLabelPaint::None:   // never with repaintNow true
+    case playback_info_label::CpuLabelPaint::WholeViewport: viewport()->update(); break;
+    }
+    m_lookLabelPaintOwed = false;
+    m_lookLabelOwedRect = QRect();
+}
+
+QRect GraphicsZoomView::lookLabelDeviceRect( const QSize &deviceSize, int fontPx ) const
+{
+    // r2 (adversary r2 A1): the strip over this view is a widget sized in whole logical pixels, so the lift reserves the device
+    // rows it really covers (look_label::barWidgetInsetPixels), not only the device strip height.
+    const int inset = look_label::barWidgetInsetPixels( m_lookLabelBarShown, height(), viewport()->geometry(),
+                                                        viewport()->devicePixelRatioF(), deviceSize.height() );
+    return look_label::overlayRectAbove( deviceSize, m_lookLabelPixmap.size(), look_label::marginPixels( fontPx ), inset );
+}
+
 QRect GraphicsZoomView::refreshLookLabelPixmap()
 {
     if( m_lookLabelText.isEmpty() ) return QRect();
     const qreal dpr = viewport()->devicePixelRatioF();
     const QSize deviceSize( qRound( viewport()->width() * dpr ), qRound( viewport()->height() * dpr ) );
-    const int fontPx = look_label::fontPixels( deviceSize.height() );
+    const int fontPx = look_label::fontPixels( deviceSize.height(), look_label::activeSizePreset() );
     if( m_lookLabelPixmapText != m_lookLabelText || m_lookLabelPixmapFontPx != fontPx || m_lookLabelPixmapDpr != dpr )
     {
         m_lookLabelPixmap = QPixmap::fromImage( renderLookLabelOverlayImage( m_lookLabelText, fontPx ) );
@@ -102,8 +133,7 @@ QRect GraphicsZoomView::refreshLookLabelPixmap()
         m_lookLabelPixmapDpr = dpr;
     }
     if( m_lookLabelPixmap.isNull() ) return QRect();
-    const QRect deviceRect = look_label::overlayRect( deviceSize, m_lookLabelPixmap.size(),
-                                                      look_label::marginPixels( fontPx ) );
+    const QRect deviceRect = lookLabelDeviceRect( deviceSize, fontPx );
     if( deviceRect.isEmpty() ) return QRect();
     // Logical pixels, widened by one so a fractional dpr never leaves an undrawn edge.
     return QRectF( deviceRect.x() / dpr, deviceRect.y() / dpr, deviceRect.width() / dpr, deviceRect.height() / dpr )
@@ -127,10 +157,9 @@ void GraphicsZoomView::paintLookLabel(QPainter *painter)
 
     const qreal dpr = viewport()->devicePixelRatioF();
     const QSize deviceSize( qRound( viewport()->width() * dpr ), qRound( viewport()->height() * dpr ) );
-    const int fontPx = look_label::fontPixels( deviceSize.height() );
+    const int fontPx = look_label::fontPixels( deviceSize.height(), look_label::activeSizePreset() );
     if( refreshLookLabelPixmap().isEmpty() ) return;
-    const QRect deviceRect = look_label::overlayRect( deviceSize, m_lookLabelPixmap.size(),
-                                                      look_label::marginPixels( fontPx ) );
+    const QRect deviceRect = lookLabelDeviceRect( deviceSize, fontPx );
     if( deviceRect.isEmpty() ) return;
     painter->save();
     painter->resetTransform();   // viewport coordinates, not scene coordinates

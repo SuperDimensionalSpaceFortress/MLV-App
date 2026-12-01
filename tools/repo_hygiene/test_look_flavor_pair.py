@@ -580,6 +580,12 @@ class FlavorTrioComposeTests(FlavorTrioHarness):
 # LOOK-ASSIST-FILM-FLAVOR-2: the regrade mode (Cinematic | v1 re-grade | v2 re-grade, frame-locked) --------------------------------------
 FILM_V1_MERGE = "758e978e8c1488c5f0e6dafc941b8de30c2ed839"
 STATE_OFF = {"agx": False, "lut": False, "filter": False, "source": "synthetic"}
+# LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling on adversary A1): a Film re-grade fails closed (REGRADE_INVALID film-tone-unbound) whatever
+# the state says, so every row that must reach a later check (a table refusal, the binding, a tile, the occupied out dir, the composition
+# itself) passes --illustrative and reads valid=false. The pixels and the metrics are unchanged by the ruling; only valid, the reasons, the
+# OK line's valid= and the sheet's banner are.
+ILLUSTRATIVE = ("--illustrative",)
+FILM_UNBOUND = "film-tone-unbound"
 
 
 def table_bytes(y, r, g, b):
@@ -650,7 +656,7 @@ class FlavorRegradeRefusalTests(FlavorRegradeHarness):
     def test_a_missing_or_short_table_is_a_typed_refusal_not_a_traceback(self) -> None:
         for v1, v2, missing in ((None, b"\0" * (4 * 65536 * 2), "v1"), (b"\0" * (4 * 65536 * 2), None, "v2"), (b"\0" * 100, b"\0" * (4 * 65536 * 2), "v1")):
             with self.subTest(missing=missing, short=v1 is not None and len(v1) == 100):
-                proc, out = self.run_regrade({0: None}, v1, v2)
+                proc, out = self.run_regrade({0: None}, v1, v2, extra=ILLUSTRATIVE)
                 self.assertEqual(proc.returncode, 19, proc.stdout + proc.stderr)
                 self.assertTrue(proc.stderr.startswith("REGRADE_TABLE_INVALID"), proc.stderr)
                 self.assertIn(f"the {missing} table", proc.stderr)
@@ -665,6 +671,45 @@ class FlavorRegradeRefusalTests(FlavorRegradeHarness):
                 self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
                 self.assertFalse(out.exists() and any(out.iterdir()))
 
+    def test_the_usage_and_the_module_say_a_film_regrade_fails_closed_and_no_state_field_lifts_it(self) -> None:
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling on adversary A1): r4's self-attested state "tone" is gone. The usage names the
+        # fail-closed reason and the card that owes the capture binding, and the state contract is master's again (no "tone" field).
+        proc = subprocess.run([sys.executable, str(TOOL), "regrade", "--help"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        text = " ".join(proc.stdout.split())
+        self.assertIn("FAILS CLOSED", text)
+        self.assertIn(FILM_UNBOUND, text)
+        self.assertIn("LOOK-REGRADE-CAPTURE-BOUND-STATE-1", text)
+        self.assertIn('--cinematic-state JSON object {"agx": bool, "lut": bool, "filter": bool, "source": "<where these were read>"}', text)
+        self.assertNotIn('"tone"', text)
+        source = TOOL.read_text(encoding="utf-8")
+        self.assertNotIn("REGRADE_TONE", source)
+        self.assertNotIn('state.get("tone")', source)
+        self.assertNotIn("state.get('tone')", source)
+
+    def test_a_film_regrade_is_refused_film_tone_unbound_whatever_the_state_file_claims(self) -> None:
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling 2026-11-30 on adversary A1): Film lays its own tone row, and nothing the regrade
+        # mode receives binds a render setting to the capture, so a state file's own "tone": "film" proves nothing. Until a capture-bound
+        # input exists (LOOK-REGRADE-CAPTURE-BOUND-STATE-1) every Film re-grade fails closed: REGRADE_INVALID with the reason
+        # film-tone-unbound, refused before any table, imaging import or frame read. The tables here are MISSING, so a refusal that came
+        # after the table read would be 19, and a refusal after the imaging import could not run on a host without numpy.
+        off = {"agx": False, "lut": False, "filter": False, "source": "synthetic"}
+        for state in (dict(off, tone="film"), off, dict(off, tone="cinematic"), dict(off, tone="film", captureBound=True)):
+            with self.subTest(state=state):
+                proc, out = self.run_regrade({0: None}, None, None, state=state)
+                self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+                self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
+                self.assertIn("film-tone-unbound", proc.stderr)
+                self.assertIn("LOOK-REGRADE-CAPTURE-BOUND-STATE-1", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertNotIn("LOOK_FLAVOR_REGRADE_OK", proc.stdout)
+                self.assertFalse(out.exists() and any(out.iterdir()))
+        # master's AgX / LUT / filter reasons are kept, exactly, beside the new one
+        proc, _ = self.run_regrade({0: None}, None, None, state=dict(off, agx=True, tone="film"))
+        self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+        self.assertIn("agx=True (must be false: it runs after the gradation stage)", proc.stderr)
+        self.assertIn("film-tone-unbound", proc.stderr)
+
     def test_an_out_dir_outside_claude_state_is_refused(self) -> None:
         proc, out = self.run_regrade({0: None}, None, None, out_dir=self.tmp / "public" / "regrade")
         self.assertEqual(proc.returncode, 13, proc.stdout + proc.stderr)
@@ -677,15 +722,19 @@ class FlavorRegradeComposeTests(FlavorRegradeHarness):
         import numpy as np
         from PIL import Image
         cin = {0: tile(80), 1: tile(81, letterbox=4)}
-        proc, out = self.run_regrade(cin, identity_tables(), identity_tables())
+        proc, out = self.run_regrade(cin, identity_tables(), identity_tables(), extra=ILLUSTRATIVE)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("LOOK_FLAVOR_REGRADE_OK", proc.stdout)
+        self.assertIn("valid=false", proc.stdout)
         for i, arr in cin.items():
             for v in ("v1", "v2"):
                 with Image.open(out / f"regrade-{v}-{i:02d}.png") as im:
                     self.assertTrue(np.array_equal(np.asarray(im.convert("RGB")), arr), f"{v} tile {i}")
         m = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
-        self.assertIs(m["valid"], True)
+        # AgX, LUT and filter all off: the ONLY reason left is the Film binding (LOOK-ASSIST-FLAVOR-DISTINCT-1 r5), so never valid
+        self.assertIs(m["valid"], False)
+        self.assertEqual(len(m["invalidReasons"]), 1)
+        self.assertTrue(m["invalidReasons"][0].startswith(FILM_UNBOUND), m["invalidReasons"])
         for t in m["tiles"]:
             self.assertEqual((t["MAD"]["v1"], t["MAD"]["v2"]), (0.0, 0.0))
             self.assertEqual((t["dS"]["v1"], t["dS"]["v2"]), (0.0, 0.0))
@@ -697,9 +746,10 @@ class FlavorRegradeComposeTests(FlavorRegradeHarness):
         film = {i: graded(a) for i, a in cin.items()}
         v1 = known_tables(lift=300, split=900)
         v2 = known_tables(lift=1300, split=2300)
-        proc, out = self.run_regrade(cin, v1, v2, film=film, frames={"cinematic": {0: 30, 1: 70}, "film": {0: 34, 1: 99}})
+        proc, out = self.run_regrade(cin, v1, v2, film=film, frames={"cinematic": {0: 30, 1: 70}, "film": {0: 34, 1: 99}}, extra=ILLUSTRATIVE)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         m = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
+        self.assertIs(m["valid"], False)
         with Image.open(out / "regrade-cinematic-v1-v2.png") as sheet:
             self.assertEqual(sheet.size, (3840, 220 + 2 * (44 + round(1280 * H / W))))
         ds = {"v1": [], "v2": []}
@@ -730,12 +780,13 @@ class FlavorRegradeComposeTests(FlavorRegradeHarness):
         m = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
         self.assertIs(m["valid"], False)
         self.assertTrue(any("agx" in r for r in m["invalidReasons"]))
+        self.assertTrue(any(r.startswith(FILM_UNBOUND) for r in m["invalidReasons"]), m["invalidReasons"])
 
     def test_a_regrade_into_an_occupied_out_dir_is_refused(self) -> None:
         shared = self.tmp / "occupied" / ".claude-state" / "regrade"
         shared.mkdir(parents=True)
         (shared / "regrade-metrics.json").write_bytes(b"earlier evidence")
-        proc, out = self.run_regrade({0: tile(85)}, identity_tables(), identity_tables(), out_dir=shared)
+        proc, out = self.run_regrade({0: tile(85)}, identity_tables(), identity_tables(), out_dir=shared, extra=ILLUSTRATIVE)
         self.assertEqual(proc.returncode, 16, proc.stdout + proc.stderr)
         self.assertEqual(sorted(p.name for p in out.iterdir()), ["regrade-metrics.json"])
 
@@ -892,7 +943,7 @@ class WarmCoolInputRefusalTests(FlavorRegradeHarness):
             for v3 in (False, True):
                 with self.subTest(size=f"{w}x{h}", v3=v3):
                     proc, out = self.run_regrade({0: tile(92), 1: tile(93)}, identity_tables(), identity_tables(), tool=self.empty_tile_tool(w, h),
-                                                 v3=identity_tables() if v3 else None)
+                                                 v3=identity_tables() if v3 else None, extra=ILLUSTRATIVE)
                     self.assertEqual(proc.returncode, 14, proc.stdout + proc.stderr)
                     self.assertTrue(proc.stderr.startswith(f"REGRADE_TILE_EMPTY 1 {w}x{h}"), proc.stderr)
                     self.assertNotIn("Traceback", proc.stderr)
@@ -966,7 +1017,7 @@ class RegradeV3Tests(FlavorRegradeHarness):
         film = {i: graded(a) for i, a in cin.items()}
         tables = {"v1": known_tables(lift=300, split=900), "v2": known_tables(lift=1300, split=2300), "v3": known_tables(lift=1300, split=1600)}
         proc, out = self.run_regrade(cin, tables["v1"], tables["v2"], v3=tables["v3"], film=film,
-                                     frames={"cinematic": {0: 30, 1: 70}, "film": {0: 30, 1: 99}})
+                                     frames={"cinematic": {0: 30, 1: 70}, "film": {0: 30, 1: 99}}, extra=ILLUSTRATIVE)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("dSv3=", proc.stdout)
         self.assertFalse((out / "regrade-cinematic-v1-v2.png").exists())
@@ -1006,21 +1057,33 @@ class RegradeV3Tests(FlavorRegradeHarness):
         film = {i: graded(a) for i, a in cin.items()}
         v1, v2 = known_tables(lift=300, split=900), known_tables(lift=1300, split=2300)
         runs = []
-        for tool in (TOOL, base):
-            proc, out = self.run_regrade(cin, v1, v2, film=film, frames={"cinematic": {0: 30, 1: 70}, "film": {0: 34, 1: 99}}, tool=tool)
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling on adversary A1): this tool composes a Film re-grade only with --illustrative
+        # (valid=false, the film-tone-unbound reason, a banner on the sheet); the #358 tool graded the same state as valid. Every re-graded
+        # tile and every metric are still the #358 tool's; only valid, the reasons, the OK line's valid= and the sheet's banner differ.
+        for tool, extra in ((TOOL, ILLUSTRATIVE), (base, ())):
+            proc, out = self.run_regrade(cin, v1, v2, film=film, frames={"cinematic": {0: 30, 1: 70}, "film": {0: 34, 1: 99}}, tool=tool,
+                                         extra=extra)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             metrics = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
             # the table paths name each run's own stage directory; everything else must match byte for byte
             for doc in metrics["tables"].values():
                 doc["path"] = Path(doc["path"]).name
-            hashes = {k: v for k, v in FlavorDiffComposeTests.tree_hashes(out).items() if k != "regrade-metrics.json"}
+            self.assertTrue((out / "regrade-cinematic-v1-v2.png").exists())
+            hashes = {k: v for k, v in FlavorDiffComposeTests.tree_hashes(out).items()
+                      if k not in ("regrade-metrics.json", "regrade-cinematic-v1-v2.png")}
             runs.append((proc.stdout.replace(str(out), "<OUT>"), hashes, metrics))
-        self.assertEqual(runs[0][1], runs[1][1], "every PNG is byte-identical to the #358 merge's tool")
-        self.assertEqual(runs[0][2], runs[1][2], "the metrics are the #358 merge's tool's")
-        # L-04 adds one field to the OK line, the sha256 of every table graded; the rest of the line is the #358 merge's tool's
+        self.assertEqual(runs[0][1], runs[1][1], "every re-graded tile PNG is byte-identical to the #358 merge's tool")
+        self.assertEqual((runs[0][2].pop("valid"), runs[1][2].pop("valid")), (False, True))
+        ours, theirs = runs[0][2].pop("invalidReasons"), runs[1][2].pop("invalidReasons")
+        self.assertEqual(theirs, [])
+        self.assertEqual(len(ours), 1, ours)
+        self.assertTrue(ours[0].startswith(FILM_UNBOUND), ours)
+        self.assertEqual(runs[0][2], runs[1][2], "every other metric is the #358 merge's tool's")
+        # L-04 adds one field to the OK line, the sha256 of every table graded; the rest of the line is the #358 merge's tool's but valid=
         added = f" tableSha256=v1:{hashlib.sha256(v1).hexdigest()},v2:{hashlib.sha256(v2).hexdigest()}"
         self.assertIn(added, runs[0][0])
-        self.assertEqual(runs[0][0].replace(added, ""), runs[1][0])
+        self.assertIn(" valid=false ", runs[0][0])
+        self.assertEqual(runs[0][0].replace(added, "").replace(" valid=false ", " valid=true "), runs[1][0])
         self.assertNotIn("dLean", json.dumps(runs[0][2]))
 
 
@@ -1034,7 +1097,7 @@ class RegradeTableBindingRefusalTests(FlavorRegradeHarness):
         # with --v3-table the option binds v3; without it, v2 (the newest table graded). Another table's sha does not bind it.
         for bound, v3_data, expected in (("v3", v3, sha["v2"]), ("v3", v3, "0" * 64), ("v2", None, sha["v1"])):
             with self.subTest(bound=bound, expected=expected[:8]):
-                proc, out = self.run_regrade({0: None}, v1, v2, v3=v3_data, extra=("--expect-table-sha256", expected))
+                proc, out = self.run_regrade({0: None}, v1, v2, v3=v3_data, extra=("--expect-table-sha256", expected, *ILLUSTRATIVE))
                 self.assertEqual(proc.returncode, 21, proc.stdout + proc.stderr)
                 self.assertTrue(proc.stderr.startswith("TABLE_UNBOUND"), proc.stderr)
                 self.assertIn(f"the {bound} table", proc.stderr)
@@ -1057,7 +1120,7 @@ class RegradeTableBindingComposeTests(FlavorRegradeHarness):
         cin = {0: tile(90)}
         tables = {"v1": known_tables(lift=300, split=900), "v2": known_tables(lift=1300, split=2300), "v3": known_tables(lift=1300, split=1600)}
         sha = {v: hashlib.sha256(d).hexdigest() for v, d in tables.items()}
-        proc, out = self.run_regrade(cin, tables["v1"], tables["v2"], v3=tables["v3"], extra=("--expect-table-sha256", sha["v3"].upper()))
+        proc, out = self.run_regrade(cin, tables["v1"], tables["v2"], v3=tables["v3"], extra=("--expect-table-sha256", sha["v3"].upper(), *ILLUSTRATIVE))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn(f" tableSha256=v1:{sha['v1']},v2:{sha['v2']},v3:{sha['v3']}", proc.stdout)
         m = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
@@ -1067,7 +1130,7 @@ class RegradeTableBindingComposeTests(FlavorRegradeHarness):
 
     def test_without_the_option_the_ok_line_still_names_every_table_and_no_binding_is_claimed(self) -> None:
         v1, v2 = identity_tables(), known_tables(lift=1300, split=2300)
-        proc, out = self.run_regrade({0: tile(91)}, v1, v2)
+        proc, out = self.run_regrade({0: tile(91)}, v1, v2, extra=ILLUSTRATIVE)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(proc.stdout.rstrip().endswith(f" tableSha256=v1:{hashlib.sha256(v1).hexdigest()},v2:{hashlib.sha256(v2).hexdigest()}"),
                         proc.stdout)

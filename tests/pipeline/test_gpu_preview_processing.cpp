@@ -3583,7 +3583,9 @@ TEST(GpuPreviewProcessing, EngineAnchoredLookAssistFlavorsMatchEngineWithReceipt
 {
     /* Classic: the venue clip's Night preset (contrast 14 pivot 46 shadows 32
      * highlights -26 vibrance 3). Cinematic: the same preset through the
-     * production flavor table, which must land on the venue's 34/43/22/-36/7. */
+     * production flavor table. The venue captured 34/43/22/-36/7 on the table
+     * before LOOK-ASSIST-FLAVOR-DISTINCT-1 strengthened it (+20 -> +60 contrast,
+     * -10 -> -50 shadows on Night); the strengthened row lands on 74/43/-18/-41/11. */
     LookAssistPreset classic;
     classic.contrast = 14;
     classic.pivot = 46;
@@ -3592,25 +3594,28 @@ TEST(GpuPreviewProcessing, EngineAnchoredLookAssistFlavorsMatchEngineWithReceipt
     classic.vibrance = 3;
     LookAssistPreset cinematic = classic;
     lookAssistApplyFlavorDeltas(&cinematic, LookAssistScene::Night, LookAssistFlavor::Cinematic);
-    ASSERT_EQ(34, cinematic.contrast);
+    ASSERT_EQ(74, cinematic.contrast);
     ASSERT_EQ(43, cinematic.pivot);
-    ASSERT_EQ(22, cinematic.shadows);
-    ASSERT_EQ(-36, cinematic.highlights);
-    ASSERT_EQ(7, cinematic.vibrance);
+    ASSERT_EQ(-18, cinematic.shadows);
+    ASSERT_EQ(-41, cinematic.highlights);
+    ASSERT_EQ(11, cinematic.vibrance);
 
     run_look_assist_flavor_real_frame_case("look_assist_cinematic_night_real_frame", cinematic);
     run_look_assist_flavor_real_frame_case("look_assist_classic_night_real_frame", classic);   /* control */
 
-    /* LOOK-ASSIST-FILM-FLAVOR-1: Film = the Cinematic preset (the same table) + the Night split curves. The display
-     * shader takes them (no refused stage), the preset stays direct8-eligible, and both CPU routes match the shader at
-     * the same budgets. */
+    /* LOOK-ASSIST-FILM-FLAVOR-1: Film = its own tone row (LOOK-ASSIST-FLAVOR-DISTINCT-1; it was Cinematic's) + the Night
+     * split curves. The display shader takes them (no refused stage), the preset stays direct8-eligible, and both CPU
+     * routes match the shader at the same budgets. */
+    const auto expectOwnRow = [&classic](const LookAssistPreset & p, LookAssistFlavor flavor) {
+        const lookassist::LookAssistFlavorDeltas d = lookassist::lookAssistFlavorDeltasForScene(LookAssistScene::Night, flavor);
+        return p.contrast == qBound(-100, classic.contrast + d.contrast, 100) && p.pivot == qBound(0, classic.pivot + d.pivot, 100)
+            && p.shadows == qBound(-100, classic.shadows + d.shadows, 100)
+            && p.highlights == qBound(-100, classic.highlights + d.highlights, 100)
+            && p.vibrance == qBound(-100, classic.vibrance + d.vibrance, 100);
+    };
     LookAssistPreset film = classic;
     lookAssistApplyFlavorDeltas(&film, LookAssistScene::Night, LookAssistFlavor::Film);
-    ASSERT_EQ(cinematic.contrast, film.contrast);
-    ASSERT_EQ(cinematic.pivot, film.pivot);
-    ASSERT_EQ(cinematic.shadows, film.shadows);
-    ASSERT_EQ(cinematic.highlights, film.highlights);
-    ASSERT_EQ(cinematic.vibrance, film.vibrance);
+    ASSERT_TRUE(expectOwnRow(film, LookAssistFlavor::Film));
     /* LOOK-ASSIST-FILM-FLAVOR-2/-3: film-v2 was the first Film case with a non-identity Y line (black lift, shoulder) and
      * a non-identity G table, both through the shader's one composed creative-curve texture; film-v3 keeps both. Night
      * and the full-strength Shade curves, on the same preset. */
@@ -3634,16 +3639,12 @@ TEST(GpuPreviewProcessing, EngineAnchoredLookAssistFlavorsMatchEngineWithReceipt
                                                film, curve);
     }
 
-    /* LOOK-ASSIST-KODAK-VISION-50D-1: Kodak Vision3 50D = the Cinematic preset + the vibrance delta, and the vision50d-v1
-     * curves (a crisper Y line and a near-neutral R / B mirror). The display shader and both CPU routes match the engine at
-     * the same budgets, Night and Shade. */
+    /* LOOK-ASSIST-KODAK-VISION-50D-1: Kodak Vision3 50D = its own tone row with the vibrance delta (LOOK-ASSIST-FLAVOR-
+     * DISTINCT-1), and the vision50d-v1 curves (a crisper Y line and a near-neutral R / B mirror). The display shader and
+     * both CPU routes match the engine at the same budgets, Night and Shade. */
     LookAssistPreset vision50d = classic;
     lookAssistApplyFlavorDeltas(&vision50d, LookAssistScene::Night, LookAssistFlavor::Vision50d);
-    ASSERT_EQ(cinematic.contrast, vision50d.contrast);
-    ASSERT_EQ(cinematic.pivot, vision50d.pivot);
-    ASSERT_EQ(cinematic.shadows, vision50d.shadows);
-    ASSERT_EQ(cinematic.highlights, vision50d.highlights);
-    ASSERT_EQ(cinematic.vibrance + lookassist::lookAssistVision50dVibranceDelta(), vision50d.vibrance);
+    ASSERT_TRUE(expectOwnRow(vision50d, LookAssistFlavor::Vision50d));
     for (const LookAssistScene scene : { LookAssistScene::Night, LookAssistScene::Shade })
     {
         const QString curve = lookassist::lookAssistVision50dGradationCurve(scene);
@@ -3660,6 +3661,30 @@ TEST(GpuPreviewProcessing, EngineAnchoredLookAssistFlavorsMatchEngineWithReceipt
         run_look_assist_flavor_real_frame_case(scene == LookAssistScene::Night ? "look_assist_vision50d_night_real_frame"
                                                                              : "look_assist_vision50d_shade_real_frame",
                                                vision50d, curve);
+    }
+
+    /* LOOK-ASSIST-FLAVOR-DISTINCT-1: ARRI Alexa = its own tone row (gentle contrast, soft highlights, lower saturation) and
+     * the alexa-v1 curves (a six-point Y line with a long shoulder, a slight warm R / B lean). The display shader and both
+     * CPU routes match the engine at the same budgets, Night and Shade. */
+    LookAssistPreset alexa = classic;
+    lookAssistApplyFlavorDeltas(&alexa, LookAssistScene::Night, LookAssistFlavor::Alexa);
+    ASSERT_TRUE(expectOwnRow(alexa, LookAssistFlavor::Alexa));
+    for (const LookAssistScene scene : { LookAssistScene::Night, LookAssistScene::Shade })
+    {
+        const QString curve = lookassist::lookAssistAlexaGradationCurve(scene);
+        processingObject_t * probe = initProcessingObject();
+        ASSERT_TRUE(probe != nullptr);
+        lookAssistTestApplyGradationCurve(probe, curve);
+        int yMoved = 0;
+        for (int index = 0; index < 65536; ++index)
+        {
+            if (std::abs(static_cast<int>(probe->gcurve_y[index]) - index) > 200) ++yMoved;
+        }
+        freeProcessingObject(probe);
+        ASSERT_TRUE(yMoved > 1000);
+        run_look_assist_flavor_real_frame_case(scene == LookAssistScene::Night ? "look_assist_alexa_night_real_frame"
+                                                                             : "look_assist_alexa_shade_real_frame",
+                                               alexa, curve);
     }
 }
 

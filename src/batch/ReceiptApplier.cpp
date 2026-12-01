@@ -2,6 +2,7 @@
 #include "BatchContext.h"
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
+#include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
@@ -107,10 +108,11 @@ static uint16_t headlessRestrictedLosslessDualIsoOutputWhiteLevel( ReceiptSettin
     return static_cast<uint16_t>( qBound( 0, qMax( originalWhite, scaledWhite ), 16383 ) );
 }
 
-// The Film grade's curve baseline: non-empty only while the Film grade replaced the receipt's (default) curve. Restoring
-// puts that curve back and clears the field, so every analysis starts from the user's own curve and a receipt that is
-// later graded Classic (or has Look Assist switched off) carries no trace of the Film grade. The curve goes back only
-// while Film still owns it; a user's edit of the laid curve is kept and the cleared field retires Film's ownership.
+// The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the receipt's
+// (default) curve. Restoring puts that curve back and clears the field, so every analysis starts from the user's own curve
+// and a receipt that is later graded Classic (or has Look Assist switched off) carries no trace of the grade. The curve
+// goes back only while a grade still owns it (by shape, across flavors: lookAssistGradeOwnsGradationCurve); a user's edit
+// of the laid curve is kept and the cleared field retires the grade's ownership.
 static void restoreHeadlessLookAssistGradationCurve( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
@@ -119,7 +121,7 @@ static void restoreHeadlessLookAssistGradationCurve( ReceiptSettings *receipt )
     receipt->setLookAssistBaselineGradationCurve( QString() );
 }
 
-// Lays the grade's curve (Film's or Kodak Vision3 50D's) over a default curve (never over a user's) and returns the
+// Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over a default curve (never over a user's) and returns the
 // grade=... decision.
 static QString applyHeadlessLookAssistFilmGrade( ReceiptSettings *receipt, LookAssistScene scene, LookAssistFlavor flavor )
 {
@@ -275,6 +277,48 @@ static void restoreHeadlessRawLevels( const HeadlessRawLevels &levels,
 
 }
 
+void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
+{
+    using namespace receipt_grade;
+    if( !r ) return;
+    r->setExposure( clampToSlider( r->exposure(), kExposureRange ) );
+    r->setContrast( clampToSlider( r->contrast(), kContrastRange ) );
+    r->setPivot( clampToSlider( r->pivot(), kPivotRange ) );
+    /* sol r4b A1: temperature, tint, the deflicker target, vignette radius and the four CA values are left as
+     * they are. setSliders puts them on their widgets and then calls the handler with the receipt value itself
+     * (MainWindow.cpp on_horizontalSliderTemperature_valueChanged( receipt->temperature() ) and its siblings),
+     * so the GUI processes the unclamped value. */
+    r->setClarity( clampToSlider( r->clarity(), kClarityRange ) );
+    r->setVibrance( clampToSlider( r->vibrance(), kVibranceRange ) );
+    r->setSaturation( clampToSlider( r->saturation(), kSaturationRange ) );
+    r->setDs( clampToSlider( r->ds(), kDsRange ) );
+    r->setDr( clampToSlider( r->dr(), kDrRange ) );
+    r->setLs( clampToSlider( r->ls(), kLsRange ) );
+    r->setLr( clampToSlider( r->lr(), kLrRange ) );
+    r->setLightening( clampToSlider( r->lightening(), kLighteningRange ) );
+    r->setShadows( clampToSlider( r->shadows(), kShadowsRange ) );
+    r->setHighlights( clampToSlider( r->highlights(), kHighlightsRange ) );
+    r->setGradientExposure( clampToSlider( r->gradientExposure(), kGradientExposureRange ) );
+    r->setGradientContrast( clampToSlider( r->gradientContrast(), kGradientContrastRange ) );
+    r->setGradientAngle( clampToSlider( r->gradientAngle(), kGradientAngleRange ) );
+    r->setGradientLength( clampToSlider( r->gradientLength(), kGradientLengthRange ) );
+    r->setSharpen( clampToSlider( r->sharpen(), kSharpenRange ) );
+    r->setShMasking( clampToSlider( r->shMasking(), kShMaskingRange ) );
+    r->setChromaBlur( clampToSlider( r->chromaBlur(), kChromaBlurRange ) );
+    r->setGamma( clampToSlider( r->gamma(), kGammaRange ) );
+    r->setDenoiserStrength( clampToSlider( r->denoiserStrength(), kDenoiserStrengthRange ) );
+    r->setRbfDenoiserLuma( clampToSlider( r->rbfDenoiserLuma(), kRbfLumaRange ) );
+    r->setRbfDenoiserChroma( clampToSlider( r->rbfDenoiserChroma(), kRbfChromaRange ) );
+    r->setRbfDenoiserRange( clampToSlider( r->rbfDenoiserRange(), kRbfRangeRange ) );
+    r->setGrainStrength( clampToSlider( r->grainStrength(), kGrainStrengthRange ) );
+    r->setGrainLumaWeight( clampToSlider( r->grainLumaWeight(), kGrainLumaWeightRange ) );
+
+    r->setToningStrength( (uint8_t)clampToSlider( r->toningStrength(), kToningStrengthRange ) );
+    r->setLutStrength( (uint8_t)clampToSlider( r->lutStrength(), kLutStrengthRange ) );
+    r->setFilterStrength( clampToSlider( r->filterStrength(), kFilterStrengthRange ) );
+    r->setVignetteStrength( clampToSlider( r->vignetteStrength(), kVignetteStrengthRange ) );
+    r->setVignetteShape( clampToSlider( r->vignetteShape(), kVignetteShapeRange ) );
+}
 /* -----------------------------------------------------------------------
  * applyToMlv()
  *
@@ -292,6 +336,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
                                  processingObject_t *processingObject)
 {
+    /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
+    clampToGuiRanges( receipt );
+
     /* ---- Raw fixes enable/disable ---- */
     llrpSetFixRawMode( mlvObject, (int)receipt->rawFixesEnabled() );
 
@@ -515,6 +562,11 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         }
         else
         {
+            /* fable key3 B5: say so instead of turning the stage off silently. A rendered export refuses this
+             * receipt before it gets here (ReceiptGradeApplier, "dark-frame-missing"). */
+            if( receipt->darkFrameEnabled() == 1 )
+                BatchLogger::err( QStringLiteral("[BATCH] WARNING dark frame file not found, subtraction off: %1\n")
+                                      .arg( dfName ) );
             llrpFreeDarkFrameExtFileName( mlvObject );
         }
 
@@ -1256,7 +1308,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // Film's colour grade, after the preset (its tone is already in the sliders above). The baseline restore at the top of
     // this pass put the user's curve back, so the decision is made against the user's own curve.
     const QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
-    // Appended after flavor=, and only for Film and Vision50d, so a Classic or Cinematic line stays byte-identical. No '%'
+    // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
 
@@ -1329,6 +1381,10 @@ bool ReceiptApplier::applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
                                                       processingObject_t *processingObject)
 {
     if( !receipt || !processingObject ) return false;
+
+    /* Values outside a GUI slider's range grade as the slider's end, as in the GUI (INAPP-BATCH-SPLIT-A-ENGINE-1 sol r3
+     * A7): headless Look Assist may have rewritten grade fields since applyToMlv clamped them, as applyGrade notes. */
+    clampToGuiRanges( receipt );
 
     processingSetExposureStops( processingObject, receipt->exposure() / 100.0 + 1.2 );
     processingSetSimpleContrast( processingObject, receipt->contrast() / 100.0 );

@@ -769,7 +769,7 @@ jobs:
           # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
           # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
           # renders above, so the shared remainder of its window stops inheriting that cost.
-          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndCinematicsToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
+          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
             $end = [Math]::Min($offset + $testsPerShard, $testNames.Count)

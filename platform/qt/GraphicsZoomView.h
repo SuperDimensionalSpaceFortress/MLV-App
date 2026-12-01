@@ -37,12 +37,16 @@ public:
     // false stores the text with no paint of its own (playback_info_label::cpuLabelPaint), owed to the next frame's hand-over or
     // to the paint debt, which repaints an owed change with the same text and `repaintNow` true.
     void setLookLabel(const QString &text, bool repaintNow);
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: whether the opaque strip MainWindow shows over the bottom of this view is shown;
+    // the label is lifted above it (look_label::barInsetPixels). A change repaints the old and new label rects once, also while
+    // playing, and the whole viewport while a handed-over frame waits for its paint.
+    void setLookLabelBarShown(bool shown);
     // The label text the most recent viewport paint drew ("" when it drew none).
     QString lookLabelDrawnText(void) const { return m_lookLabelDrawnText; }
     // LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A1): blits the cached label in the viewport's corner with `painter` (viewport
     // coordinates) and records what it drew. drawForeground() calls it; so does the GPU widget viewport's paintGL, which owns the
     // Paint event while a frame is pending, so QGraphicsView::paintEvent (and drawForeground) never run on that path.
-    // Q_INVOKABLE: the viewport calls it by name (GpuDisplayViewport.cpp is also built into gui_tests, which does not link this class).
+    // Q_INVOKABLE: the viewport calls it by name (GpuDisplayViewport.cpp never names this class; gui_tests also drives a plain QGraphicsView).
     Q_INVOKABLE void paintLookLabel(QPainter *painter);
     // Whether a label is set (the GPU widget viewport opens a QPainter only for one).
     Q_INVOKABLE bool hasLookLabel(void) const { return !m_lookLabelText.isEmpty(); }
@@ -96,7 +100,10 @@ protected:
     // LOOK-LABEL-PLAYBACK-INFO-1: brings the cached label pixmap up to date with m_lookLabelText and returns where it
     // sits, in viewport (logical) pixels; empty when there is no label.
     QRect refreshLookLabelPixmap(void);
+    // Where the cached label pixmap sits in device pixels on a viewport of deviceSize: the corner, lifted above the shown strip.
+    QRect lookLabelDeviceRect( const QSize &deviceSize, int fontPx ) const;
     QString m_lookLabelText;
+    bool m_lookLabelBarShown = false;
     QString m_lookLabelPixmapText;
     int m_lookLabelPixmapFontPx = 0;
     qreal m_lookLabelPixmapDpr = 0.0;

@@ -8,6 +8,7 @@
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../platform/qt/Histogram.h"
 #include "../../platform/qt/LookLabelOverlay.h"
+#include "../../platform/qt/LookLabelPolicy.h"
 #include "../../platform/qt/MainWindowGpuPreviewPolicy.h"
 #include "../../platform/qt/PlaybackScopesDuringPlayback.h"
 #include "../../platform/qt/PlayerShortcutBinding.h"
@@ -727,6 +728,8 @@ private slots:
     void fullscreenControlBar_exitClickLeavesFullscreen();
     void fullscreenControlBar_clickHitsWhatIsPaintedWhenTheGeometryLags();
     void fullscreenControlBar_wheelDuringAForeignGestureReachesTheView();
+    void fullscreenControlBar_liftedLookLabelClearsTheShownBar();
+    void lookLabelLift_viewDrivesTheBarTransition();
     // PLAYER-DOUBLECLICK-FULLSCREEN-1
     void viewerDoubleClick_viewportTogglesOnceAndIsSwallowed();
     void viewerDoubleClick_glWindowTogglesOnce();
@@ -760,6 +763,8 @@ private slots:
     void scopesLabelDispatchesRawVectorScopeExactly();
     void lookLabelOverlaySingleLineIsUnchanged();
     void lookLabelOverlayGrowsWithLineCount();
+    void lookLabelFontIsSegoeDemiBoldOnWindows();
+    void lookLabelOverlayLargeIsTaller();
     void glWindowViewerInput_picksMapToSceneAndRespectArming();
     void glWindowViewerInput_contextMenuOnPlatformTriggerOnly();
     void glWindowViewerInput_dragAndDropReachTheHooks();
@@ -836,15 +841,39 @@ void GuiSmokeTest::lookLabelOverlayGrowsWithLineCount()
     const QImage three = renderLookLabelOverlayImage(
         QStringLiteral( "Look: Cinematic\nGPU display GPU Tex NR\n24.0/24 fps DF on 1920x1080" ), px );
     QVERIFY( !one.isNull() && !two.isNull() && !three.isNull() );
-    QFont font( QStringLiteral( "Segoe UI" ) );
-    font.setPixelSize( px );
-    font.setWeight( QFont::DemiBold );
+    const QFont font = lookLabelFont( px );
     const int step = QFontMetrics( font ).lineSpacing();
     QCOMPARE( two.height(), one.height() + step );
     QCOMPARE( three.height(), one.height() + 2 * step );
     // Width is the widest line's.
     QVERIFY( three.width() >= two.width() );
     QVERIFY( two.width() >= one.width() );
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1: Segoe UI DemiBold on Windows (the pixels lookLabelOverlaySingleLineIsUnchanged pins); the
+// system UI font elsewhere, still DemiBold at the asked pixel size.
+void GuiSmokeTest::lookLabelFontIsSegoeDemiBoldOnWindows()
+{
+    const QFont font = lookLabelFont( 20 );
+#ifdef Q_OS_WIN
+    QCOMPARE( font.family(), QStringLiteral( "Segoe UI" ) );
+#endif
+    QCOMPARE( font.weight(), QFont::DemiBold );
+    QCOMPARE( font.pixelSize(), 20 );
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1: on a 1080-line surface the Large preset's label is taller than Medium's, which is taller than Small's.
+void GuiSmokeTest::lookLabelOverlayLargeIsTaller()
+{
+    const QString text = QStringLiteral( "Look: Cinematic" );
+    const QImage smallImage = renderLookLabelOverlayImage( text, look_label::fontPixels( 1080, look_label::SizePreset::Small ) );
+    const QImage mediumImage = renderLookLabelOverlayImage( text, look_label::fontPixels( 1080, look_label::SizePreset::Medium ) );
+    const QImage largeImage = renderLookLabelOverlayImage( text, look_label::fontPixels( 1080, look_label::SizePreset::Large ) );
+    QVERIFY( !smallImage.isNull() && !mediumImage.isNull() && !largeImage.isNull() );
+    QVERIFY2( largeImage.height() > mediumImage.height(),
+              qPrintable( QStringLiteral( "large %1 medium %2" ).arg( largeImage.height() ).arg( mediumImage.height() ) ) );
+    QVERIFY2( mediumImage.height() > smallImage.height(),
+              qPrintable( QStringLiteral( "medium %1 small %2" ).arg( mediumImage.height() ).arg( smallImage.height() ) ) );
 }
 
 void GuiSmokeTest::checkedStateUpdatesPalette()
@@ -6584,6 +6613,64 @@ void GuiSmokeTest::fullscreenControlBar_wheelDuringAForeignGestureReachesTheView
     QVERIFY(!f.input.seekDrag);
     sendBarWheel(f.bar, f.onPart(l.timecode), Qt::LeftButton);
     QCOMPARE(f.view->wheels, 2);
+}
+
+// PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the corner label, rasterised as the surfaces rasterise it and placed as
+// GraphicsZoomView places it, lies wholly above the shown bar widget (the opaque widget that covered it), and back in its
+// old corner once the bar hides.
+#include "../../platform/qt/LookLabelPolicy.h"
+
+void GuiSmokeTest::fullscreenControlBar_liftedLookLabelClearsTheShownBar()
+{
+    FullscreenBarFixture f;
+    f.enterFullscreen();
+    QCursor::setPos(f.entryPos + QPoint(40, 0));
+    sendBarMouse(f.viewport, QEvent::MouseMove, f.viewport->mapFromGlobal(f.entryPos) + QPoint(40, 0));
+    QVERIFY(f.bar->isVisible());
+    QVERIFY(f.bar->presenter().shown());
+
+    const qreal dpr = f.view->devicePixelRatioF();
+    const QSize viewDevice(qRound(f.view->width() * dpr), qRound(f.view->height() * dpr));
+    const int fontPx = look_label::fontPixels(viewDevice.height());
+    const int margin = look_label::marginPixels(fontPx);
+    // The widget's device rect, rounded outward.
+    const QRect g = f.bar->geometry();
+    const QRect barDevice = QRectF(g.x() * dpr, g.y() * dpr, g.width() * dpr, g.height() * dpr).toAlignedRect();
+    QVERIFY(!barDevice.isEmpty());
+
+    const QString texts[] = { QStringLiteral("Look: Cinematic"),
+                              QStringLiteral("Look: Cinematic\nGPU display GPU Tex NR"),
+                              QStringLiteral("Look: Cinematic\nGPU display GPU Tex NR\n24.0/24 fps DF on 1920x1080") };
+    for (const QString &text : texts) {
+        const QImage img = renderLookLabelOverlayImage(text, fontPx);
+        QVERIFY(!img.isNull());
+        const QRect lifted = look_label::overlayRectAbove(viewDevice, img.size(), margin,
+                                                          look_label::barInsetPixels(f.bar->presenter().shown(), viewDevice.height()));
+        QVERIFY(!lifted.isEmpty());
+        QVERIFY2(!lifted.intersects(barDevice),
+                 qPrintable(QStringLiteral("label %1,%2 %3x%4 under the bar at y=%5")
+                     .arg(lifted.x()).arg(lifted.y()).arg(lifted.width()).arg(lifted.height()).arg(barDevice.y())));
+        // Unlifted, the label lay inside the shown bar: the defect this card fixes.
+        QVERIFY(look_label::overlayRect(viewDevice, img.size(), margin).intersects(barDevice));
+    }
+
+    // Hidden: the label is placed exactly as before.
+    f.bar->setBarShown(false, f.clock.elapsed());
+    QVERIFY(!f.bar->isVisible());
+    for (const QString &text : texts) {
+        const QImage img = renderLookLabelOverlayImage(text, fontPx);
+        QCOMPARE(look_label::overlayRectAbove(viewDevice, img.size(), margin,
+                                              look_label::barInsetPixels(f.bar->presenter().shown(), viewDevice.height())),
+                 look_label::overlayRect(viewDevice, img.size(), margin));
+    }
+}
+
+// r2: the real GraphicsZoomView driven through show, hide and show (tests/gui/look_label_lift_view_check.h).
+#include "look_label_lift_view_check.h"
+
+void GuiSmokeTest::lookLabelLift_viewDrivesTheBarTransition()
+{
+    look_label_lift_view_check::run();
 }
 
 int main(int argc, char ** argv)

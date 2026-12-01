@@ -2385,13 +2385,19 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->setupUi(this);
     // HFR-NATIVE-60FPS-FULLRES-1 r29: the display surfaces report each painted serial here (the conform tracker's credit)
     playback_paint_credit::setSink( &MainWindow::playbackPaintCreditSink, this );
+    // LOOK-ASSIST-FLAVOR-TOOLTIPS-1: every item carries its own blurb (what the look does, what it suits, how it differs
+    // from Classic); the combo's own tooltip is the short shared one in MainWindow.ui. help.htm uses the same text.
     ui->comboBoxLookAssistFlavor->setItemData( 0, lookAssistFlavorName( LookAssistFlavor::Classic ) );
+    ui->comboBoxLookAssistFlavor->setItemData( 0, tr( "The standard Look Assist look: balanced contrast, natural colour and gently lifted shadows. It suits any footage and is the safest starting point for your own grade. Classic is the reference every other flavor is built on." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 1, lookAssistFlavorName( LookAssistFlavor::Cinematic ) );
     // "Film grade", not "Film": the Profile preset "Film" is a different thing.
     ui->comboBoxLookAssistFlavor->setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "Colour-graded look: cool shadows, warm highlights" ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "A punchy S-curve: deep shadows, denser mid-tones and controlled highlights, with slightly richer colour. It suits narrative and dramatic footage. Compared with Classic it has much more contrast and far darker shadows." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "A matte colour grade: lifted, milky blacks, the most muted colour of all the flavors, cool teal shadows and warm highlights. It suits moody, nostalgic and music-video footage. Compared with Classic it is flatter in the blacks, much less saturated and visibly split-toned." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 3, lookAssistFlavorName( LookAssistFlavor::Vision50d ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast, neutral colour balance, richer colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast with open shadows, clean bright highlights and the richest colour of all the flavors. It suits sunny daylight exteriors, landscapes and travel footage. Compared with Classic it is punchier and noticeably more saturated." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, tr( "ARRI Alexa-style look (LogC to Rec.709): gentle contrast, a long soft highlight roll-off and lower saturation, with slightly warm skin and greens leaning toward yellow. It suits interviews, people and scenes with bright skies or windows. Compared with Classic it is softer and more natural, with smoother highlights." ), Qt::ToolTipRole );
 
     /* Wire the "Abort batch export" button in BatchPrompts QMessageBox */
     BatchPrompts::setAbortBatchCallback([this]{ exportAbort(); });
@@ -4050,6 +4056,7 @@ void MainWindow::fullscreenBarSetShown( bool shown )
     if( shown )
     {
         m_fullscreenBarWidget->setBarShown( true, now );
+        ui->graphicsView->setLookLabelBarShown( true );
         m_fullscreenBarSliderFeed = connect( ui->horizontalSliderPosition, &QSlider::valueChanged, this, [this]( int ) { fullscreenBarFeed(); } );
         m_fullscreenBarFrameFeed = true;   // drawFrameNumberLabel: each presented frame
         fullscreenBarFeed();
@@ -4059,6 +4066,7 @@ void MainWindow::fullscreenBarSetShown( bool shown )
         disconnect( m_fullscreenBarSliderFeed );
         m_fullscreenBarFrameFeed = false;
         m_fullscreenBarWidget->setBarShown( false, now );
+        ui->graphicsView->setLookLabelBarShown( false );
         fullscreen_bar::Feed feed = m_fullscreenBarWidget->presenter().feed();
         feed.playing = ui->actionPlay->isChecked();
         GpuDisplayWindow::setControlBarStateIfActive( false, feed, now );
@@ -14152,6 +14160,35 @@ void MainWindow::initGui( void )
             ui->menuPlayback->insertMenu( playbackActions.at( lookAt + 1 ), infoMenu );
         else
             ui->menuPlayback->addMenu( infoMenu );
+
+        // LOOK-LABEL-FONT-SETTINGS-1: the fullscreen label's size preset, right after Fullscreen Info. Its actions
+        // are connected via triggered, so the settings read's setChecked never writes the setting back.
+        QMenu *sizeMenu = new QMenu( tr( "Fullscreen Label Size" ), ui->menuPlayback );
+        sizeMenu->setObjectName( QStringLiteral( "menuFullscreenLabelSize" ) );
+        QActionGroup *sizeGroup = new QActionGroup( sizeMenu );
+        sizeGroup->setExclusive( true );
+        struct SizeItem { const char *text; const char *objectName; look_label::SizePreset preset; };
+        const SizeItem sizeItems[] = {
+            { QT_TR_NOOP( "Small" ), "actionLookLabelSizeSmall", look_label::SizePreset::Small },
+            { QT_TR_NOOP( "Medium" ), "actionLookLabelSizeMedium", look_label::SizePreset::Medium },
+            { QT_TR_NOOP( "Large" ), "actionLookLabelSizeLarge", look_label::SizePreset::Large },
+        };
+        for( const SizeItem &item : sizeItems )
+        {
+            QAction *action = sizeMenu->addAction( tr( item.text ) );
+            action->setObjectName( QLatin1String( item.objectName ) );
+            action->setCheckable( true );
+            action->setChecked( item.preset == look_label::activeSizePreset() );
+            sizeGroup->addAction( action );
+            const look_label::SizePreset preset = item.preset;
+            connect( action, &QAction::triggered, this, [this, preset]() { setLookLabelSizePreset( preset ); } );
+        }
+        const QList<QAction *> afterInfo = ui->menuPlayback->actions();
+        const int infoAt = afterInfo.indexOf( infoMenu->menuAction() );
+        if( infoAt >= 0 && infoAt + 1 < afterInfo.size() )
+            ui->menuPlayback->insertMenu( afterInfo.at( infoAt + 1 ), sizeMenu );
+        else
+            ui->menuPlayback->addMenu( sizeMenu );
     }
     connect( ui->actionDropFrameMode,
              &QAction::toggled,
@@ -18643,10 +18680,11 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     restoreLookAssistBaselineGradationCurve( receipt );
 }
 
-// The Film grade's curve baseline: non-empty only while the Film grade replaced the user's (default) curve. Putting it back
-// clears it, so every analysis measures at the user's own curve and a later Classic / Cinematic grade carries no trace.
-// The baseline goes back only while Film still owns the curve the widget shows; a user's edit of the laid curve is kept
-// (and Film's ownership retired with the cleared field), as the user-curve rule keeps any other user curve.
+// The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the user's
+// (default) curve. Putting it back clears it, so every analysis measures at the user's own curve and a later Classic /
+// Cinematic grade carries no trace. The baseline goes back only while a grade still owns the curve the widget shows (by
+// shape, across flavors: lookAssistGradeOwnsGradationCurve); a user's edit of the laid curve is kept (and the grade's
+// ownership retired with the cleared field), as the user-curve rule keeps any other user curve.
 void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
@@ -18657,7 +18695,7 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     ui->labelCurves->setConfiguration( curve );
 }
 
-// Lays the grade's curve (Film's or Kodak Vision3 50D's) over the finished balance, on the receipt and on the curve widget
+// Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over the finished balance, on the receipt and on the curve widget
 // (which pushes it to the live processing object), and only over a default curve: a user's curve is kept. Classic and
 // Cinematic return "none" untouched. The widget is what the user sees (the receipt's copy can lag an edit), so the
 // decision is made on it.
@@ -19352,7 +19390,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int raw_w_copy = raw_w;
         int raw_h_copy = raw_h;
 
-        // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film and Vision50d.
+        // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film, Vision50d and Alexa.
         const QString dispatchFilmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor )
             ? QStringLiteral(" grade=") + lookAssistGradeDecision( flavor, ui->labelCurves->configuration() )
             : QString();
@@ -21019,7 +21057,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied
-    // grade= is appended after flavor=, and only for Film and Vision50d, so a Classic or Cinematic line stays byte-identical.
+    // grade= is appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical.
     // No '%' in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
     logInteractionEvent(
@@ -24922,6 +24960,14 @@ void MainWindow::initPlaybackQualityFromSettings( void )
         const QList<QAction *> infoActions = infoMenu->actions();
         for( int i = 0; i < infoActions.size() && i < 6; ++i ) infoActions.at( i )->setChecked( states[i] );
     }
+    // LOOK-LABEL-FONT-SETTINGS-1: the Fullscreen Label Size preset (its menu is built in the constructor: Small, Medium, Large).
+    look_label::setActiveSizePreset( look_label::labelSizeFromSettings() );
+    if( QMenu *sizeMenu = ui->menuPlayback->findChild<QMenu *>( QStringLiteral( "menuFullscreenLabelSize" ) ) )
+    {
+        const QList<QAction *> sizeActions = sizeMenu->actions();
+        const int index = static_cast<int>( look_label::activeSizePreset() );
+        if( index >= 0 && index < sizeActions.size() ) sizeActions.at( index )->setChecked( true );
+    }
     //PLAYER-DOUBLECLICK-FULLSCREEN-1: "Double-Click Viewer Toggles Fullscreen" (on by default)
     m_doubleClickViewerFullscreen = set.value( viewer_dblclick::kSettingsKey(), viewer_dblclick::kSettingsDefault() ).toBool();
     if ( ui->actionDoubleClickViewerFullscreen )
@@ -26130,6 +26176,18 @@ void MainWindow::on_actionShowLookLabelInFullscreen_triggered()
     m_lookLabelShowInFullscreen = ui->actionShowLookLabelInFullscreen->isChecked();
     look_label::showInFullscreenWriteToSettings( m_lookLabelShowInFullscreen );
     updateLookLabel();
+}
+
+// LOOK-LABEL-FONT-SETTINGS-1: "Fullscreen Label Size" (Small / Medium / Large). Applies at once and persists. Both surfaces
+// key their cached label image on the font size, so one repaint re-rasterises it; nothing here runs per frame.
+void MainWindow::setLookLabelSizePreset( look_label::SizePreset preset )
+{
+    look_label::setActiveSizePreset( preset );
+    look_label::labelSizeWriteToSettings( preset );
+    ui->graphicsView->viewport()->update();
+    GpuDisplayWindow::requestLookLabelRepaintIfActive();
+    logInteractionEvent( QStringLiteral( "look_label.size" ),
+                         QStringLiteral( "preset=%1" ).arg( QLatin1String( look_label::sizePresetToken( preset ) ) ) );
 }
 
 //PLAYER-DOUBLECLICK-FULLSCREEN-1: "Double-Click Viewer Toggles Fullscreen". Applies at once and persists.

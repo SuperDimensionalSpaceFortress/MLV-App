@@ -117,7 +117,9 @@ inline Run run( const FixtureCase &fixtureCase, bool lookAssist, bool gradeLikeG
 
     // ... and the gradation curve the way the Curves widget pushes it, when Look Assist laid one (the Film grade): a
     // default curve is left alone, so Classic and Cinematic render exactly as before. EXPORT-PRORES-LOOK-ASSIST-1: the
-    // one definition of this mapping is the product helper a rendered batch export calls.
+    // one definition of this mapping is the product helper a rendered batch export calls. It clamps every slider to its
+    // MainWindow.ui range first (ReceiptApplier::clampToGuiRanges, sol r3 A7 of INAPP-BATCH-SPLIT-A-ENGINE-1), as the
+    // GUI handlers read the sliders.
     if( gradeLikeGui )
         ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, fixture.processing() );
     resetMlvCache( fixture.video() );

@@ -2495,6 +2495,7 @@ private:
     // r1 adversary A1/A3: relabels only when a pipeline/scale/debayer input changed (int compares; safe per presented frame).
     void refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus status, bool scopePerformanceCaveat );
     void setPlaybackInfoToggle( bool playback_info_label::Toggles::*field, bool on );
+    void setLookLabelSizePreset( look_label::SizePreset preset );   // LOOK-LABEL-FONT-SETTINGS-1
     void setGradientMask( void );
     uint16_t autoCorrectRawBlackLevel( void );
     uint16_t autoCorrectRawWhiteLevel( void );
