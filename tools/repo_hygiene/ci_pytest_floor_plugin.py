@@ -45,7 +45,9 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import struct
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -112,42 +114,62 @@ def _code(item):  # noqa: ANN001, ANN202 (pytest.Item -> CodeType | None)
     except ValueError:  # a __wrapped__ cycle
         return None
     code = getattr(func, "__code__", None)
-    return code if code is not None and hasattr(code, "co_filename") else None
+    return code if type(code) is types.CodeType else None
 
 
 _CODE_FIELDS = ("co_code", "co_names", "co_varnames", "co_freevars", "co_cellvars", "co_name", "co_firstlineno",
                 "co_flags", "co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_exceptiontable")
 
 
+# The only types a compile of source text puts in a code object's fields and constants and that are
+# compared with ==; each is matched by exact type, so no subclass's __eq__ / __ne__ is ever asked.
+_EXACT_TYPES = (type(None), type(Ellipsis), bool, int, str, bytes)
+
+
+def _float_bits(value) -> bytes:  # noqa: ANN001
+    return struct.pack("<d", value)
+
+
 def _same_const(x, y) -> bool:  # noqa: ANN001
-    """Two code constants are the same value, exactly: same type, and floats and complexes by their
-    repr, so NaN is not 1.0 and -0.0 is not 0.0 (adversary r4 pass 11 A1); tuples and frozensets
-    element by element; code objects by ``_same_code``."""
-    if type(x) is not type(y):
+    """Two code constants (or code fields) are the same value, exactly: the same exact type, of the
+    types a compile produces only; floats and complexes by their bits, so NaN is not 1.0, -0.0 is not
+    0.0 and one NaN payload is not another (adversary r4 pass 11 A1); tuples element by element;
+    frozensets member by member in their canonical order, each member exactly, so members that only
+    spell like the file's are not its members (r5 pass 13 A1); code objects by ``_same_code``. A
+    value of any other type (or a subclass: a bytes exception table that says it equals anything) is
+    never the file's own."""
+    kind = type(x)
+    if kind is not type(y):
         return False
-    if hasattr(x, "co_code"):
+    if kind is types.CodeType:
         return _same_code(x, y)
-    if isinstance(x, tuple):
+    if kind is tuple:
         return len(x) == len(y) and all(_same_const(p, q) for p, q in zip(x, y))
-    if isinstance(x, frozenset):
-        return sorted(map(repr, x)) == sorted(map(repr, y))
-    if isinstance(x, (float, complex)):
-        return repr(x) == repr(y)
-    return x == y
+    if kind is frozenset:
+        if len(x) != len(y):
+            return False
+        return all(_same_const(p, q) for p, q in zip(sorted(x, key=_const_token), sorted(y, key=_const_token)))
+    if kind is float:
+        return _float_bits(x) == _float_bits(y)
+    if kind is complex:
+        return _float_bits(x.real) + _float_bits(x.imag) == _float_bits(y.real) + _float_bits(y.imag)
+    return kind in _EXACT_TYPES and x == y
 
 
 def _same_code(a, b) -> bool:  # noqa: ANN001
-    """Two code objects compiled from the same source text: same bytecode, names, signature shape
-    and constants (exactly, recursively)."""
-    if any(getattr(a, field, None) != getattr(b, field, None) for field in _CODE_FIELDS):
+    """Two code objects compiled from the same source text: same bytecode, names, signature shape,
+    exception table and constants, every field exactly (``_same_const``), recursively."""
+    if type(a) is not types.CodeType or type(b) is not types.CodeType:
         return False
-    return len(a.co_consts) == len(b.co_consts) and all(_same_const(x, y) for x, y in zip(a.co_consts, b.co_consts))
+    if not all(_same_const(getattr(a, field, None), getattr(b, field, None)) for field in _CODE_FIELDS):
+        return False
+    return _same_const(tuple(a.co_consts), tuple(b.co_consts))
 
 
 def _codes_in(code):  # noqa: ANN001, ANN202
     yield code
     for const in code.co_consts:
-        if hasattr(const, "co_code"):
+        if type(const) is types.CodeType:
             yield from _codes_in(const)
 
 
@@ -173,15 +195,21 @@ def _source_codes(filename: str, config) -> list:  # noqa: ANN001
 
 
 def _const_token(const) -> str:  # noqa: ANN001
-    """A stable spelling of a code constant, exact in the sense of ``_same_const``: its type, floats
-    and complexes by repr (NaN, -0.0), tuples and frozensets element by element, code by digest."""
-    if hasattr(const, "co_code"):
+    """A stable spelling of a code constant, exact in the sense of ``_same_const``: its exact type,
+    floats and complexes by their bits (NaN payloads, -0.0), tuples and frozensets element by element,
+    code by digest. It orders frozenset members for ``_same_const`` and spells the body digest."""
+    kind = type(const)
+    if kind is types.CodeType:
         return "code:" + _digest(const)
-    if isinstance(const, tuple):
+    if kind is tuple:
         return "tuple(" + ",".join(_const_token(part) for part in const) + ")"
-    if isinstance(const, frozenset):
+    if kind is frozenset:
         return "frozenset(" + ",".join(sorted(_const_token(part) for part in const)) + ")"
-    return f"{type(const).__module__}.{type(const).__qualname__}:{const!r}"
+    if kind is float:
+        return "float:" + _float_bits(const).hex()
+    if kind is complex:
+        return "complex:" + (_float_bits(const.real) + _float_bits(const.imag)).hex()
+    return f"{kind.__module__}.{kind.__qualname__}:{const!r}"
 
 
 def _digest(code) -> str:  # noqa: ANN001

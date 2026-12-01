@@ -1160,9 +1160,13 @@ class CommittedBaselineTests(unittest.TestCase):
                     item.obj.__code__ = code.replace(co_consts=tuple(_swap(c) for c in code.co_consts))
             """
         )
-        tests = "".join(f"def test_{i}():\n    x = 1\n    assert x not in {{1, 2}}\n\n" for i in range(43))
+        # pytest's assert rewrite builds the set at run time, so the membership test is spelled as an
+        # `if` here: both compiles keep {1, 2} as a frozenset constant, as the adversary's input needs.
+        tests = "".join(f"def test_{i}():\n    x = 1\n    if x in {{1, 2}}:\n        raise AssertionError(x)\n\n"
+                        for i in range(43))
         problems, _ = self.run_demote(tests, conftest)
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        self.assertFalse(any("failed or errored" in p for p in problems), problems)  # the altered code passes
 
     # The property test of the same identity (kept in this class, so no new shard weight row): generated
     # equivalent and non-equivalent copies of a file's test bodies against an exact oracle, the number
