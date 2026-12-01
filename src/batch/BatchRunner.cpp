@@ -374,6 +374,15 @@ int renderedLeafUnits( const QString &leaf )
 
 QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 pid, int n )
 {
+#ifdef Q_OS_UNIX
+    return renderedPartialCandidateWithin( finalPath, pid, n, 4095 );
+#else
+    return renderedPartialCandidateWithin( finalPath, pid, n, 0 );
+#endif
+}
+
+QString BatchRunner::renderedPartialCandidateWithin( const QString &finalPath, qint64 pid, int n, int pathMaxBytes )
+{
     /* <stem>.mlvapp-partial-<pid>-<n>.<ext>: batchRenderedVideoPartialOutputPath's marker with this writer's
      * token, the extension ffmpeg reads kept last. */
     const QString trimmed = finalPath.trimmed();
@@ -391,9 +400,7 @@ QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 
      * longer than the base's marker, so a final that fits must not get a partial that does not */
     auto tooLong = [&]( const QString &candidateStem ) {
         if( renderedLeafUnits( candidateStem + token ) > kRenderedNameMax ) return true;
-#ifdef Q_OS_UNIX
-        if( ( dirPrefix + candidateStem + token ).toUtf8().size() > 4095 ) return true;
-#endif
+        if( pathMaxBytes > 0 && ( dirPrefix + candidateStem + token ).toUtf8().size() > pathMaxBytes ) return true;
         return false;
     };
     while( !stem.isEmpty() && tooLong( stem ) )

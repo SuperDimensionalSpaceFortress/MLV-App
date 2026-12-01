@@ -39,6 +39,9 @@ public:
      * counter. renderedPartialCandidate is the name for one (pid, n), with no file-system access. */
     static QString renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter );
     static QString renderedPartialCandidate( const QString &finalPath, qint64 pid, int n );
+    /* adversary e542ecc0 A2: the same with the whole-path limit given (UTF-8 bytes without the NUL; 0 = none).
+     * renderedPartialCandidate passes PATH_MAX - 1 (4095) on POSIX and 0 on Windows. */
+    static QString renderedPartialCandidateWithin( const QString &finalPath, qint64 pid, int n, int pathMaxBytes );
     /* sol r6 A3: true when leaf (a file in clip baseName's CDNG folder) is a partial a stopped run of that clip
      * left: <clip>_*.partial, or that name shortened to 255 by dngPartialFilenameFor. */
     static bool isResumePartialOf( const QString &leaf, const QString &baseName );
