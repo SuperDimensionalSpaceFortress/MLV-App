@@ -16,7 +16,7 @@ which fails the job when the report is missing or unreadable, or when pytest REP
 reached the run loop, so not deselected at any point) or RAN (reported, its own code ran, not skipped
 or xfailed) fewer distinct tests than the step's committed floor in ci_pytest_count_floor.json (both
 counted from the plugin's record ``<report>.floor.json``, which reads pytest's item objects; a test
-counts as ran only when its collected code object started in its call phase), when the report
+counts as ran only when its collected code object started while pytest had that item set up), when the report
 records a failed or errored test (the
 pytest step's exit code was swallowed), or when it holds a test outside the step's committed
 ``modules`` (another step's report copied over this one). A step owns a junit classname when one of
@@ -182,7 +182,7 @@ def report_counts(report_text: str, record_text: str) -> tuple[int, int]:
     times is one test (pass 4 A2, pass 5 A2). ``reached`` is set only when pytest runs the item's
     protocol, so a test deselected after the record was read is not reported (r4: pass 8 A2), and
     ``reported`` is further capped by the junit test elements written. ``called`` is set only when
-    the test's collected code object starts inside its call phase, so ``--setup-only`` /
+    the test's collected code object starts while pytest has that very item set up (r8), so ``--setup-only`` /
     ``--setup-plan`` call nothing (r1 A1) whatever fixture subtests add (pass 4 A1), and a swapped
     or bypassed callable calls nothing either (r4: pass 8 A1, pass 9 A1). ``ran`` is further capped
     by the junit suites' ``tests`` minus ``skipped`` totals."""

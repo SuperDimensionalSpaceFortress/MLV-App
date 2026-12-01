@@ -28,11 +28,14 @@ from pytest's own item objects rather than from junit attributes (a conftest can
   loop-generated tests sharing one body read as one test (fail closed);
 - ``reached``: pytest ran the item's runtest protocol, so a test deselected after the record was
   read (a ``pytest_collection_finish`` hookwrapper) is not reported (r4: pass 8 A2);
-- ``called``: the test's collected code object started executing inside its own call phase,
-  observed by ``sys.monitoring`` (``PY_START`` on that one code object), so a callable swapped in
-  by a ``pytest_runtest_call`` / ``pytest_pyfunc_call`` hook, or a hook that returns without
-  calling, never reads as called (r4: pass 8 A1, pass 9 A1, opus key3 r3); never under
-  ``--setup-only`` / ``--setup-plan`` / ``--collect-only``, never for a test skipped at setup;
+- ``called``: the test's collected code object started executing while pytest had that very item
+  set up (on pytest's own ``SetupState`` stack, from its setup to its teardown), observed by
+  ``sys.monitoring`` (``PY_START`` on the collected code objects, watched for the session), so a
+  callable swapped in by a ``pytest_runtest_call`` / ``pytest_pyfunc_call`` hook, or a hook that
+  returns without calling, never reads as called (r4: pass 8 A1, pass 9 A1, opus key3 r3), and no
+  hook ordered outside the recorder's can run the body unseen (r8: adversary pass 22 A1); never
+  under ``--setup-only`` / ``--setup-plan`` / ``--collect-only`` unless committed code calls the
+  body itself (the forging limit below), never for a test skipped at setup;
 - ``skipped`` / ``failed``: from the test's own setup, call and teardown reports (a subtest's skip
   does not skip its test; a subtest's failure fails it).
 
@@ -469,8 +472,8 @@ class _Recorder:
         self.root = Path(str(config.rootpath)).resolve()
         self.bodies = _Bodies(self.base, config)
         self.tool = self._claim_tool()
-        self._expect: object = None  # the code object whose start marks the running test called
-        self._started = False
+        self.session: object = None
+        self.watched: dict[int, list[int]] = {}  # id(watched code, held in ``codes``) -> id(item) of each item running it
 
     @staticmethod
     def _claim_tool() -> int | None:
@@ -485,8 +488,22 @@ class _Recorder:
         return None
 
     def _on_start(self, code, offset):  # noqa: ANN001, ANN202 (sys.monitoring PY_START callback)
-        if code is self._expect:
-            self._started = True
+        """A watched body started: its item is called when pytest has THAT item set up right now --
+        the very item object is on pytest's own ``SetupState`` stack, which holds an item from its
+        setup to its teardown, in every phase. It reads pytest's state at the moment the body starts,
+        never a window this recorder's hooks open, so no hook ordered outside the recorder's can run
+        the body unseen (adversary r8 pass 22 A1: a later tryfirst ``pytest_runtest_call``
+        hookwrapper ran it before a call-phase watch was armed). A body started while its item is not
+        set up (before its setup, after its teardown, under another item, at collection) is not
+        pytest's run of that test and calls nothing."""
+        try:
+            owners = self.watched.get(id(code))
+            stack = getattr(getattr(self.session, "_setupstate", None), "stack", None) if owners else None
+            for node in list(stack) if stack is not None else ():
+                if id(node) in owners and self.items.get(id(node)) is node and self.codes.get(id(node)) is code:
+                    self.rows[id(node)]["called"] = True
+        except Exception:  # noqa: BLE001 (never raise into the test; an unattributed start calls nothing)
+            pass
 
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
         for item in session.items:
@@ -508,6 +525,16 @@ class _Recorder:
                                    "code": code_module,
                                    "key": _key(item, module, body),
                                    "reached": False, "called": False, "skipped": False, "failed": False}
+            if code is not None:
+                self.watched.setdefault(id(code), []).append(id(item))
+        # Watch every collected body from here to the end of the session (``_on_start``); with no free
+        # tool id nothing is watched and no test reads as called (fail closed).
+        self.session = session
+        if self.tool is not None and self.watched:
+            monitoring = sys.monitoring
+            monitoring.register_callback(self.tool, monitoring.events.PY_START, self._on_start)
+            for code in {id(c): c for c in self.codes.values() if c is not None}.values():
+                monitoring.set_local_events(self.tool, code, monitoring.events.PY_START)
 
     def _row(self, item):  # noqa: ANN001, ANN202
         """The row of this very item object, or None: an item swapped in after the record is another
@@ -528,32 +555,15 @@ class _Recorder:
         finally:
             self._current = previous
 
-    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
-    def pytest_runtest_call(self, item):  # noqa: ANN001, ANN201
-        # The outermost wrapper of the call phase: the row is called only when the test's own
-        # collected code object starts executing between here and the end of the phase, whatever the
-        # hooks inside do (r4: a swapped item.obj, a pytest_pyfunc_call that returns True).
-        row, code = self._row(item), self.codes.get(id(item))
-        watch = row is not None and code is not None and self.tool is not None
-        if watch:
-            monitoring = sys.monitoring
-            self._expect, self._started = code, False
-            monitoring.register_callback(self.tool, monitoring.events.PY_START, self._on_start)
-            monitoring.set_local_events(self.tool, code, monitoring.events.PY_START)
-        try:
-            yield
-        finally:
-            if watch:
-                sys.monitoring.set_local_events(self.tool, code, 0)
-                sys.monitoring.register_callback(self.tool, sys.monitoring.events.PY_START, None)
-                if self._started:
-                    row["called"] = True
-                self._expect, self._started = None, False
-
     def pytest_unconfigure(self, config) -> None:  # noqa: ANN001
         if self.tool is not None:
-            sys.monitoring.free_tool_id(self.tool)
+            monitoring = sys.monitoring
+            for code in {id(c): c for c in self.codes.values() if c is not None}.values():
+                monitoring.set_local_events(self.tool, code, 0)
+            monitoring.register_callback(self.tool, monitoring.events.PY_START, None)
+            monitoring.free_tool_id(self.tool)
             self.tool = None
+        self.watched = {}
 
     def pytest_runtest_logreport(self, report) -> None:  # noqa: ANN001
         # A report logged inside a recorded item's own protocol, under that item's node id, is that
