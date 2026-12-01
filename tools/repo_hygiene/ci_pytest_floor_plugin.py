@@ -119,8 +119,14 @@ def _code(item):  # noqa: ANN001, ANN202 (pytest.Item -> CodeType | None)
     return code if type(code) is types.CodeType else None
 
 
+# Every data field of a code object besides co_consts (which ``_walk`` walks with sharing): each is
+# observable by the test's own code (``sys._getframe().f_code.co_stacksize``, ``f_lineno`` from
+# co_linetable, ``__qualname__``), so a copy differing in any of them is another body (adversary r6
+# pass 16 A1). co_lines / co_positions / co_lnotab are views of co_linetable; a test pins that this
+# tuple covers every data field of the running Python's code objects.
 _CODE_FIELDS = ("co_code", "co_names", "co_varnames", "co_freevars", "co_cellvars", "co_name", "co_firstlineno",
-                "co_flags", "co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_exceptiontable")
+                "co_flags", "co_argcount", "co_posonlyargcount", "co_kwonlyargcount", "co_exceptiontable",
+                "co_nlocals", "co_stacksize", "co_filename", "co_qualname", "co_linetable")
 
 
 def _float_bits(value) -> bytes:  # noqa: ANN001
@@ -143,9 +149,9 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
       subclass and no metaclass is ever asked anything), and only the types a compile of source text
       puts in a code object: None, Ellipsis, bool, int (sign and hex, ``_int_spelling``), str
       (``repr``), bytes (hex), float and complex by their bits (NaN payloads, -0.0; adversary r4
-      pass 11 A1), tuple element by element, frozenset member by member in the canonical order of
-      their value spellings (r5 pass 13 A1), slice (3.14 folds ``x[1:-1]``), and code objects field
-      by field (``_CODE_FIELDS``) and constant by constant, recursively;
+      pass 11 A1), tuple element by element, frozenset member by member in its iteration order (r5
+      pass 13 A1, r6 pass 16 A2), slice (3.14 folds ``x[1:-1]``), and code objects by every data
+      field (``_CODE_FIELDS``, r6 pass 16 A1) and constant by constant, recursively;
     - any other value is spelled ``alien`` and makes ``exact`` False, so it is never the file's own;
     - with ``shared``, every constant reached through ``co_consts`` -- code objects included, at
       every depth -- also spells the index of its first occurrence in the walk. A compile merges
@@ -179,8 +185,12 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
                 walk(part, share)
             tokens.append(")")
         elif kind is frozenset:
+            # In ITERATION order: a loop over a set constant sees that order, so the same members in
+            # another order are another body (adversary r6 pass 16 A2: frozenset([8, 0, 16]) for the
+            # file's {0, 8, 16}). A pyc-loaded copy, whose order marshal re-sorts, is matched by the
+            # marshal round trip of the file's own compile (``_source_codes``).
             tokens.append("frozenset%d(" % len(value))
-            for part in sorted(value, key=_spelling):
+            for part in value:
                 walk(part, share)
             tokens.append(")")
         elif kind is slice:
@@ -212,12 +222,6 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
     return tokens, not alien
 
 
-def _spelling(value) -> list[str]:  # noqa: ANN001
-    """The value-only spelling of a constant (``_walk`` without sharing): the canonical order of a
-    frozenset's members, which must not depend on the positions it is used to assign."""
-    return _walk(value, False)[0]
-
-
 def _same_const(x, y) -> bool:  # noqa: ANN001
     """Two constants (or code fields) are the same value, exactly, by ``_walk``'s value spelling:
     the same exact types and values, of the types a compile produces only."""
@@ -243,7 +247,18 @@ def _codes_in(code):  # noqa: ANN001, ANN202
 
 def _source_codes(filename: str, config) -> list:  # noqa: ANN001
     """The module code objects of ``filename``'s own text: compiled plainly, and with pytest's
-    assertion rewriting as pytest imports a test module; [] when the file cannot be read or parsed."""
+    assertion rewriting as pytest imports a test module, each also through a marshal round trip (a
+    pyc: marshal re-sorts a frozenset constant's members, so a cached compile can iterate a set
+    constant in another order than a fresh one; r6 pass 16 A2); [] when the file cannot be read or
+    parsed. The plain compile stays first: it names the body (``_Bodies.identify``)."""
+    import ast
+    import marshal
+
+    codes = _fresh_codes(filename, config)
+    return codes + [marshal.loads(marshal.dumps(code)) for code in codes]
+
+
+def _fresh_codes(filename: str, config) -> list:  # noqa: ANN001
     import ast
 
     try:

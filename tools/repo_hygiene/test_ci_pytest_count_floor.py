@@ -843,7 +843,9 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         self.assertTrue(plugin._same_const(nan, float("nan")))
         self.assertFalse(plugin._same_const(nan, other_nan))
         self.assertFalse(plugin._same_const(frozenset({1, 2}), frozenset({Spelled(1), Spelled(2)})))
-        self.assertTrue(plugin._same_const(frozenset({1, "a", 2.5}), frozenset({2.5, "a", 1})))
+        # r6 pass 16 A2: a frozenset is the same constant only in the same iteration order.
+        x, y = frozenset({1, "a", 2.5}), frozenset({2.5, "a", 1})
+        self.assertEqual(plugin._same_const(x, y), list(x) == list(y))
 
     def test_constant_sameness_matches_an_exact_canonical_oracle(self) -> None:
         # The property test of r5 pass 13 A1's class: generated constants (nested tuples and
@@ -876,8 +878,8 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                 return ("complex", struct.pack("<dd", value.real, value.imag))
             if kind is tuple:
                 return ("tuple", tuple(canon(part) for part in value))
-            if kind is frozenset:
-                return ("frozenset", tuple(sorted(canon(part) for part in value)))
+            if kind is frozenset:  # in iteration order, which a loop over the constant sees (r6 pass 16 A2)
+                return ("frozenset", tuple(canon(part) for part in value))
             if kind is slice:
                 return ("slice", canon((value.start, value.stop, value.step)))
             if kind in (int, bool, str, bytes, type(None)):
@@ -912,11 +914,21 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                 return frozenset(rebuild(part) for part in value)
             return value
 
+        def reorder(value):
+            # The same members, every frozenset rebuilt by inserting them in reverse iteration order
+            # (r6 pass 16 A2: the order can change, and the oracle reads the order it ends up in).
+            kind = type(value)
+            if kind is tuple:
+                return tuple(reorder(part) for part in value)
+            if kind is frozenset:
+                return frozenset(reversed([reorder(part) for part in value]))
+            return value
+
         rng = random.Random(20261201)
         agreed = {True: 0, False: 0}
         for trial in range(4000):
             x = generate(rng)
-            y = rng.choice((x, rebuild(x), generate(rng)))
+            y = rng.choice((x, rebuild(x), generate(rng), reorder(x)))
             expected = canon(x) == canon(y)
             self.assertEqual(plugin._same_const(x, y), expected, (trial, x, y))
             agreed[expected] += 1
@@ -1404,9 +1416,10 @@ class CommittedBaselineTests(unittest.TestCase):
         "\ndef test_pair():\n    pair = (lambda: 1), (lambda: 1)\n    return pair\n"
     ).replace("BIG", BIG)
     # Source body -> its equivalence class: test_a and test_b share text but not a line, so they are
-    # two bodies; the two `lambda: 3` share file, line, name and code, so they are one body (so are the
-    # two lambdas inside test_pair).
-    ORACLE = (0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9)
+    # two bodies; the two `lambda: 3` share file, line, name and bytecode but not their columns, which
+    # the line table (part of the body since r6 pass 16 A1) carries, so they are two bodies as well (so
+    # are the two lambdas inside test_pair). Every source body is its own class.
+    ORACLE = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
     PAIR = 9  # the index of test_pair: merging its nested code constants after compile makes another body
 
     def test_generated_copies_count_exactly_the_distinct_bodies(self) -> None:
@@ -1439,12 +1452,17 @@ class CommittedBaselineTests(unittest.TestCase):
                 lambda c: c,
                 lambda c: c.replace(),
                 lambda c: marshal.loads(marshal.dumps(c)),
-                lambda c: c.replace(co_qualname="anything.else") if hasattr(c, "co_qualname") else c.replace(),
+                lambda c: marshal.loads(marshal.dumps(c.replace())),
             )
+            # r6 pass 16 A1: every data field is part of the body, the qualified name, stack size and
+            # line table included (a test can read each of them from its own frame).
             different = (
                 lambda c: c.replace(co_consts=c.co_consts + (12345,)),
                 lambda c: c.replace(co_name="test_zz"),
                 lambda c: c.replace(co_firstlineno=c.co_firstlineno + 100),
+                lambda c: c.replace(co_qualname="anything.else"),
+                lambda c: c.replace(co_stacksize=c.co_stacksize + 1000),
+                lambda c: c.replace(co_linetable=b""),
             )
             rng = random.Random(20261201)
             for trial in range(300):
