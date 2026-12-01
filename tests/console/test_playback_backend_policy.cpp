@@ -231,6 +231,8 @@ TEST(PlaybackBackendPolicy, ResolveFullMatrixSettingByProbeByOverride)
                 ASSERT_EQ(e.applyPreset, d.applyProfilingPreset);
                 ASSERT_EQ(e.fellBack, d.fellBack);
                 ASSERT_QSTR_EQ(e.label, d.label);
+                // adversary A3 (e901c6bf): a managed decision that applies nothing clears GUI-marked values it inherited
+                ASSERT_EQ(e.managed && !e.applyBackend && !e.applyPreset, d.clearManagedBackendEnv);
                 ASSERT_FALSE(d.reason.trimmed().isEmpty());
                 // the backend env and the preset are never both applied
                 ASSERT_FALSE(d.applyCudaBackendEnv && d.applyProfilingPreset);
@@ -338,6 +340,91 @@ TEST(PlaybackBackendPolicy, ExternalGpuEnvIsAnyBackendVariableSetWithoutItsGuiMa
     env.clear();
     env.insert("MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", "1");
     ASSERT_FALSE(playback_backend::externalGpuEnvPresent(get));
+}
+
+// adversary A4 (e901c6bf): every GPU request main.cpp honours (shouldPreferDesktopOpenGl / shouldShareOpenGlContexts) is an
+// explicit request, the legacy widget viewport and the GPU bilinear debayer included. Auto with a usable CUDA device used to
+// apply the CUDA bundle over MLVAPP_EXPERIMENTAL_GL_VIEWPORT=1 and swap the requested widget viewport for the GPU window.
+TEST(PlaybackBackendPolicy, TheLegacyViewportAndTheGpuBilinearDebayerAreExplicitRequestsToo)
+{
+    QMap<QByteArray, QByteArray> env;
+    auto get = [&env](const char *name) { return env.value(QByteArray(name)); };
+    for (const QByteArray &name : {QByteArray("MLVAPP_EXPERIMENTAL_GL_VIEWPORT"), QByteArray("MLVAPP_EXPERIMENTAL_GPU_DEBAYER")})
+    {
+        env.clear();
+        env.insert(name, "1");
+        ASSERT_TRUE(playback_backend::externalGpuEnvPresent(get));
+        Overrides o;
+        o.externalGpuEnv = playback_backend::externalGpuEnvPresent(get);
+        ASSERT_FALSE(playback_backend::probeNeeded(Backend::Auto, o));
+        const Decision d = playback_backend::resolve(Backend::Auto, probeOf(Probe::Cuda::Usable), o);
+        ASSERT_FALSE(d.applyCudaBackendEnv);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), d.label);
+    }
+    // the legacy viewport set by an earlier GUI apply (its marker present) is not the user's request
+    env.clear();
+    env.insert("MLVAPP_EXPERIMENTAL_GL_VIEWPORT", "1");
+    env.insert("MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED", "1");
+    ASSERT_FALSE(playback_backend::externalGpuEnvPresent(get));
+    // the detector covers every GPU variable main.cpp reads for the GL decisions
+    const QString main = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
+    const int fn = main.indexOf(QStringLiteral("static bool shouldShareOpenGlContexts("));
+    ASSERT_TRUE(fn > 0);
+    const QString body = main.mid(fn, main.indexOf(QStringLiteral("\n}\n"), fn) - fn);
+    int seen = 0;
+    for (int at = body.indexOf(QStringLiteral("qEnvironmentVariableIsSet(\"")); at >= 0;
+         at = body.indexOf(QStringLiteral("qEnvironmentVariableIsSet(\""), at + 1))
+    {
+        const int start = at + static_cast<int>(QStringLiteral("qEnvironmentVariableIsSet(\"").size());
+        const QByteArray name = body.mid(start, body.indexOf(QLatin1Char('"'), start) - start).toLatin1();
+        env.clear();
+        env.insert(name, "1");
+        ASSERT_TRUE(playback_backend::externalGpuEnvPresent(get));
+        ++seen;
+    }
+    ASSERT_TRUE(seen >= 7);
+}
+
+TEST(PlaybackBackendPolicy, ManagedGpuEnvPresentSeesOnlyGuiMarkedValues)
+{
+    QMap<QByteArray, QByteArray> env;
+    auto get = [&env](const char *name) { return env.value(QByteArray(name)); };
+    ASSERT_FALSE(playback_backend::managedGpuEnvPresent(get));
+    env.insert("MLVAPP_GPU_PLAYBACK_RECON", "1");
+    ASSERT_FALSE(playback_backend::managedGpuEnvPresent(get));   // the user's own value
+    env.insert("MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", "1");
+    ASSERT_TRUE(playback_backend::managedGpuEnvPresent(get));
+    env.clear();
+    env.insert("MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED", "1");
+    ASSERT_TRUE(playback_backend::managedGpuEnvPresent(get));
+}
+
+// adversary A2 (e901c6bf): the macOS Intel workflow builds MLVApp.pro with Qt 5 and C++14 (MLVApp.pro: Qt 5 -> c++14). The
+// header is included by the app, so it may use neither QVariant::metaType() (Qt 6) nor inline variables (C++17).
+TEST(PlaybackBackendPolicy, ThePolicyHeaderStaysQt5AndCpp14Compatible)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/PlaybackBackendPolicy.h"));
+    ASSERT_FALSE(header.contains(QStringLiteral("metaType()")));
+    ASSERT_FALSE(header.contains(QStringLiteral("inline constexpr")));
+    ASSERT_FALSE(header.contains(QStringLiteral("if constexpr")));
+    ASSERT_FALSE(header.contains(QStringLiteral("std::optional")));
+    ASSERT_FALSE(header.contains(QStringLiteral("std::string_view")));
+    const QString backend = readRepoFile(QStringLiteral("platform/qt/PlaybackBackend.cpp"));
+    ASSERT_FALSE(backend.contains(QStringLiteral("metaType()")));
+    ASSERT_FALSE(backend.contains(QStringLiteral("inline constexpr")));
+}
+
+// advisory A5 (e901c6bf): a GPU safe start inherited from an earlier session is not a loss in this one.
+TEST(PlaybackBackendPolicy, ASafeStartAtLaunchIsNotReadAsCudaLostThisSession)
+{
+    Overrides preset;
+    preset.profilingPresetOn = true;
+    Decision d = playback_backend::resolve(Backend::Auto, Probe(), preset);
+    d.cudaSuppressedAtStart = true;
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), playback_backend::sessionLabel(d, true));
+    d.cudaSuppressedAtStart = false;
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(d, true));
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), playback_backend::sessionLabel(d, false));
 }
 
 TEST(PlaybackBackendPolicy, SessionLabelReadsCudaLostOnlyForACudaDecisionWhoseCudaWasSuppressedThisSession)
@@ -480,6 +567,25 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
     ASSERT_TRUE(src.contains(QStringLiteral("CrashForensics::applyCudaPlaybackProfilingEnvironment(true)")));
     ASSERT_TRUE(src.contains(QStringLiteral("CrashForensics::applyCudaPlaybackBackendEnvironment(true)")));
     ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("\"playback_backend setting="))));
+}
+
+// adversary A1 (e901c6bf): accepting Performance Profiling with the preset unchecked called
+// applyCudaPlaybackProfilingEnvironment(false), which stripped the backend rows this start's setting applied (the markers
+// are shared), while the label still read CUDA. The dialog now goes through playback_backend::profilingPresetChanged, which
+// restores them (pinned behaviourally in tests/pipeline/test_playback_backend_apply.cpp).
+TEST(PlaybackBackendWiring, ThePerformanceProfilingDialogChangesThePresetThroughTheBackend)
+{
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("void MainWindow::showPerformanceProfilingDialog"));
+    ASSERT_TRUE(fn > 0);
+    const QString body = mw.mid(fn, mw.indexOf(QStringLiteral("\n}\n"), fn) - fn);
+    ASSERT_TRUE(body.contains(QStringLiteral("playback_backend::profilingPresetChanged( cudaEnabled );")));
+    ASSERT_FALSE(body.contains(QStringLiteral("applyCudaPlaybackProfilingEnvironment")));
+    // the user's "try the GPU again" still follows the preset change
+    ASSERT_TRUE(body.indexOf(QStringLiteral("GpuDeviceLossBreaker::userReenableGpu();"))
+                > body.indexOf(QStringLiteral("playback_backend::profilingPresetChanged( cudaEnabled );")));
+    // no other caller in the app sets the preset environment outside the backend
+    ASSERT_EQ(0, static_cast<int>(mw.count(QStringLiteral("applyCudaPlaybackProfilingEnvironment"))));
 }
 
 TEST(PlaybackBackendWiring, TheMenuIsBuiltFromTheRowTableAndOnlyPersists)
