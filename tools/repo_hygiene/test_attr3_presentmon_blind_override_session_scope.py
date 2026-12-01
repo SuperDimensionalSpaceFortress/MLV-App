@@ -938,5 +938,106 @@ class MutationTests(unittest.TestCase):
         self.assertIsNone(run_case(mutated, text, "2")["override"]["refusal"])
 
 
+# r6 (sol r5 key B1, fable key3 r5 blocker, adversary r5 A1): a session token is the measured session only when it is EXACTLY the ASCII decimal id, compared ordinally.
+# PowerShell's -ceq / -eq are culture-aware, so a code point with no collation weight (NUL, soft hyphen, ZWSP, ZWNJ, BOM) anywhere in the token compared equal to the id,
+# the field allow-list then refused the token and a bare record NAME was kept: both presence flags read true and the typed missing-evidence refusal was suppressed.
+IGNORABLE_CHARACTERS = ("\u0000", "­", "​", "‌", "﻿")
+MEASURED_ID = "12"
+
+
+def tainted_tokens(measured: str = MEASURED_ID) -> list[tuple[str, str]]:
+    """(label, token): every ignorable character as a suffix, a prefix and an infix of the measured id."""
+    out = []
+    for char in IGNORABLE_CHARACTERS:
+        code = f"U+{ord(char):04X}"
+        out += [(f"{code} suffix", measured + char), (f"{code} prefix", char + measured), (f"{code} infix", measured[:1] + char + measured[1:])]
+    return out
+
+
+def run_module_reads(cases: list[dict]) -> list[dict]:
+    """The real module's four measured-session reads per case (record text for each record kind, swap, foreground), one pwsh run."""
+    with tempfile.TemporaryDirectory(prefix="attr3-blind-override-ign-") as d:
+        tmp = Path(d)
+        (tmp / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+        (tmp / "run.ps1").write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{ps(MODULE)}' -Force\n"
+            f"$cases = Get-Content -Raw -LiteralPath '{ps(tmp / 'cases.json')}' -Encoding utf8 | ConvertFrom-Json\n"
+            "$out = @(foreach ($c in $cases) {\n"
+            "    $t = [string]$c.log; $s = [string]$c.session\n"
+            "    [ordered]@{\n"
+            "        swapText = (Get-AttrCudaMeasuredSessionRecordText -LogText $t -RecordName @('playback_smoke.gpu_window_swaps') -MeasuredSessionId $s)\n"
+            "        gateText = (Get-AttrCudaMeasuredSessionRecordText -LogText $t -RecordName @('playback_smoke.gate') -MeasuredSessionId $s)\n"
+            "        foregroundText = (Get-AttrCudaMeasuredSessionRecordText -LogText $t -RecordName @('playback_smoke.foreground') -MeasuredSessionId $s)\n"
+            "        swaps = (Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $t -MeasuredSessionId $s)\n"
+            "        foreground = (Get-AttrCudaMeasuredSessionForegroundVerification -LogText $t -MeasuredSessionId $s)\n"
+            "    }\n"
+            "})\n"
+            f"[IO.File]::WriteAllText('{ps(tmp / 'r.json')}', (ConvertTo-Json -InputObject $out -Depth 8))\n", encoding="utf-8")
+        proc = run_pwsh(["-File", str(tmp / "run.ps1")])
+        if proc.returncode != 0:
+            raise AssertionError(proc.stdout + proc.stderr)
+        return json.loads((tmp / "r.json").read_text(encoding="utf-8"))
+
+
+def tainted_records(token: str) -> tuple[str, str, str]:
+    """(swap, foreground, gate) records of the session the token names, in the app's field order."""
+    return (SWAP_RECORD.replace("session=2", "session=" + token), FOREGROUND_RECORD.replace("session=2", "session=" + token),
+            f"playback_smoke.gate session={token} frames_presented=999")
+
+
+@requires_windows_pwsh
+class IgnorableCharacterSessionTokenTests(unittest.TestCase):
+    """r6 B1: a session token carrying an ignorable code point is never the measured session, in any reader, and the typed refusal stands."""
+
+    def test_the_job_slice_refuses_a_session_token_with_an_ignorable_character_anywhere(self) -> None:
+        # sol r5 B1 repro (session 2, suffix U+200B) plus every character the key named, as suffix, prefix and infix, through the REAL job slice
+        cases, labels = [], []
+        for label, token in [("sol B1 repro", "2​")] + tainted_tokens():
+            swap, foreground, gate = tainted_records(token)
+            session = "2" if label == "sol B1 repro" else MEASURED_ID
+            cases.append({"log": "\n".join([swap, foreground, gate]), "session": session, "status": "DISPLAY_ASLEEP"})
+            labels.append(label)
+        for label, got in zip(labels, run_cases(OVERRIDE_SLICE, cases)):
+            with self.subTest(token=label):
+                self.assertIs(got["overridden"], False)
+                self.assertIs(got["override"]["triggered"], False)
+                self.assertIsNone(got["override"]["newFrameSwapCount"])
+                self.assertIs(got["override"]["measuredSessionSwapLinePresent"], False, "a record of another token is no record of the measured session")
+                self.assertIs(got["override"]["measuredSessionForegroundLinePresent"], False)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertEqual(got["override"]["refusal"], REFUSAL)
+                self.assertIsNone(got["swaps"]["source"], "no gate fallback from a gate record of another token either")
+                self.assertIsNone(got["swaps"]["swapCount"])
+
+    def test_every_reader_keeps_no_record_for_a_session_token_with_an_ignorable_character(self) -> None:
+        tokens = tainted_tokens()
+        results = run_module_reads([{"log": "\n".join(tainted_records(token)), "session": MEASURED_ID} for _, token in tokens])
+        for (label, _), got in zip(tokens, results):
+            with self.subTest(token=label):
+                self.assertEqual((got["swapText"], got["gateText"], got["foregroundText"]), ("", "", ""), "neither record is a record of session 12")
+                self.assertIs(got["swaps"]["sessionLinePresent"], False)
+                self.assertEqual((got["swaps"]["source"], got["swaps"]["swapCount"], got["swaps"]["newFrameSwapCount"], got["swaps"]["appCadence"]), (None, None, None, None))
+                self.assertIs(got["foreground"]["sessionLinePresent"], False)
+                self.assertIs(got["foreground"]["verified"], False)
+                self.assertIn("no playback_smoke.foreground record for the measured session 12", got["foreground"]["reason"])
+
+    def test_a_later_tainted_swap_record_never_replaces_the_measured_records_cadence(self) -> None:
+        # fable key3 r5 sibling: a real session record, then a record of a tainted token; the tainted line was kept as a bare name, became the LAST kept line, and the cadence went null
+        cases, labels = [], []
+        for label, token in tainted_tokens():
+            swap, foreground, gate = tainted_records(token)
+            cases.append({"log": "\n".join([SWAP_RECORD.replace("session=2", "session=" + MEASURED_ID), FOREGROUND_RECORD.replace("session=2", "session=" + MEASURED_ID),
+                                            swap, gate, foreground]), "session": MEASURED_ID, "status": "DISPLAY_ASLEEP"})
+            labels.append(label)
+        for label, got in zip(labels, run_cases(OVERRIDE_SLICE, cases)):
+            with self.subTest(token=label):
+                self.assertIs(got["overridden"], True)
+                self.assertEqual(got["override"]["newFrameSwapCount"], 120)
+                cadence = got["cadence"]
+                self.assertEqual((cadence["newFrameSwapFps"], cadence["newFrameMaxGapMs"], cadence["newFrameP95GapMs"]), (59.94, 25.125, 17.5))
+                self.assertEqual(cadence["sessionId"], MEASURED_ID)
+
+
 if __name__ == "__main__":
     unittest.main()
