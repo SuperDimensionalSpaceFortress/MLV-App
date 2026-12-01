@@ -16,8 +16,14 @@ pytest's own item objects rather than from junit attributes (a conftest can rewr
   file's functions re-parented under this step's module (``Function.from_parent(callobj=...)``) or
   exported through its globals (``runpy.run_path`` + ``globals().update``) name the file they came
   from, which the floor binds to the step's modules too (r4: adversary pass 8 A3, pass 9 A2);
-- ``key``: the test's identity (file, class, the function object, parametrize id), so one test
-  collected many times, under its own name or another, is one test (pass 4 A2, pass 5 A2);
+- ``key``: the test's identity (file, class, test BODY, parametrize id), never an object identity:
+  the body is the function of the file's own text that the collected code matches (its dotted
+  module, qualified name, first line, ordinal at that line and plain-compile digest, read by
+  ``_Bodies``), so one test body collected many times, under its own name or another, through a
+  wrapper, as an equivalent ``code.replace()`` / marshal copy, or as the plain rather than the
+  assert-rewritten compile, is one test (pass 4 A2, pass 5 A2, pass 11 A2; r5: sol r4 A1). Tests a
+  conftest ADDS as new classes or parametrize ids are new keys (pytest's own test identity);
+  loop-generated tests sharing one body read as one test (fail closed);
 - ``reached``: pytest ran the item's runtest protocol, so a test deselected after the record was
   read (a ``pytest_collection_finish`` hookwrapper) is not reported (r4: pass 8 A2);
 - ``called``: the test's collected code object started executing inside its own call phase,
@@ -166,16 +172,76 @@ def _source_codes(filename: str, config) -> list:  # noqa: ANN001
     return codes
 
 
-def _key(item, module: str) -> str:  # noqa: ANN001
-    # The identity is the code object the body runs (through every wrapper), so distinct
-    # functools.wraps wrappers of one test are one test (adversary r4 pass 11 A2).
-    code = _code(item)
-    obj = getattr(item, "obj", None)
-    obj = getattr(obj, "__func__", obj)
+def _const_token(const) -> str:  # noqa: ANN001
+    """A stable spelling of a code constant, exact in the sense of ``_same_const``: its type, floats
+    and complexes by repr (NaN, -0.0), tuples and frozensets element by element, code by digest."""
+    if hasattr(const, "co_code"):
+        return "code:" + _digest(const)
+    if isinstance(const, tuple):
+        return "tuple(" + ",".join(_const_token(part) for part in const) + ")"
+    if isinstance(const, frozenset):
+        return "frozenset(" + ",".join(sorted(_const_token(part) for part in const)) + ")"
+    return f"{type(const).__module__}.{type(const).__qualname__}:{const!r}"
+
+
+def _digest(code) -> str:  # noqa: ANN001
+    """The digest of a code object's body: its bytecode and its constants (recursively, exactly);
+    every equivalent copy (``code.replace()``, a marshal round trip) has the same digest."""
+    import hashlib
+
+    digest = hashlib.sha256(bytes(code.co_code))
+    digest.update(_const_token(tuple(code.co_consts)).encode("utf-8", "surrogatepass"))
+    return digest.hexdigest()[:32]
+
+
+class _Bodies:
+    """Which test body of a file's own text a code object is (r5: sol r4 A1, opus key3 r4 B1,
+    adversary r4b A1: keyed by ``id(code)``, 43 equivalent ``code.replace()`` copies of one test were
+    43 tests). A body is a function of the file's text, so its identity is read from the source code
+    object it matches, never from the object itself: the file's dotted module (resolved against the
+    invocation directory), the matched function's qualified name and first line, its ordinal among
+    the file's functions of that name at that line, and the digest of its plain compile. The plain
+    compile and pytest's assert-rewritten compile of one function are one body, and so is every
+    equivalent copy of either."""
+
+    def __init__(self, base: Path, config) -> None:  # noqa: ANN001
+        self.base = base
+        self.config = config
+        self._sources: dict[str, list] = {}  # file name -> code objects its own text compiles to
+
+    def identify(self, code) -> tuple[str, str]:  # noqa: ANN001
+        """(``code`` field, body identity) of a test's code object. The field is the dotted module of
+        the file ``code`` was compiled from once its bytecode matches a function that file's own text
+        compiles to at the same line, and a ``!`` marker no step owns otherwise (adversary r4 pass 10
+        A2: another file's text compiled under this file's name); a marker's identity is the code's
+        own digest, so equivalent copies of a foreign body are still one body."""
+        if code is None:
+            return "", "nocode"
+        dotted = _dotted(code.co_filename, self.base)
+        if code.co_filename not in self._sources:
+            self._sources[code.co_filename] = _source_codes(code.co_filename, self.config)
+        compiles = self._sources[code.co_filename]
+        for module_code in compiles:
+            here = [own for own in _codes_in(module_code)
+                    if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
+            for ordinal, own in enumerate(here):
+                if _same_code(code, own):
+                    plain = [own for own in _codes_in(compiles[0])
+                             if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
+                    body = plain[ordinal] if ordinal < len(plain) else own
+                    qualname = getattr(body, "co_qualname", body.co_name)
+                    return dotted, (f"body:{os.path.normcase(dotted)}:{qualname}:{body.co_firstlineno}:"
+                                    f"{ordinal}:{_digest(body)}")
+        return f"!source-mismatch={dotted}", f"foreign:{_digest(code)}"
+
+
+def _key(item, module: str, body: str) -> str:  # noqa: ANN001
+    # The identity is the test body ``_Bodies.identify`` read from the file's own text (through every
+    # wrapper), never an object: distinct functools.wraps wrappers of one test (adversary r4 pass 11
+    # A2) and equivalent copies of its code object (r5: sol r4 A1) are one test.
     cls = getattr(item, "cls", None)
     spec = getattr(item, "callspec", None)
-    ident = f"code{id(code)}" if code is not None else f"fn{id(obj)}" if obj is not None else item.nodeid
-    return "|".join((module, getattr(cls, "__qualname__", ""), ident, spec.id if spec is not None else ""))
+    return "|".join((module, getattr(cls, "__qualname__", ""), body, spec.id if spec is not None else ""))
 
 
 class _Recorder:
@@ -183,10 +249,10 @@ class _Recorder:
         self.config = config
         self.rows: dict[str, dict] = {}
         self.items: dict[str, object] = {}  # node id -> the very item object the row was read from
-        self.codes: dict[str, object] = {}  # node id -> the code object its body runs
-        self._sources: dict[str, list] = {}  # file name -> code objects its own text compiles to
+        self.codes: dict[str, object] = {}  # node id -> the code object its body runs (watched, not keyed)
         self.base = Path(str(config.invocation_params.dir)).resolve()
         self.root = Path(str(config.rootpath)).resolve()
+        self.bodies = _Bodies(self.base, config)
         self.tool = self._claim_tool()
         self._expect: object = None  # the code object whose start marks the running test called
         self._started = False
@@ -207,30 +273,16 @@ class _Recorder:
         if code is self._expect:
             self._started = True
 
-    def _code_module(self, code) -> str:  # noqa: ANN001
-        """The dotted module of the file ``code`` was compiled from, once its bytecode matches a
-        function that file's own text compiles to at the same line; a ``!`` marker no step owns
-        otherwise (adversary r4 pass 10 A2: another file's text compiled under this file's name)."""
-        if code is None:
-            return ""
-        dotted = _dotted(code.co_filename, self.base)
-        if code.co_filename not in self._sources:
-            self._sources[code.co_filename] = _source_codes(code.co_filename, self.config)
-        for module_code in self._sources[code.co_filename]:
-            if any(_same_code(code, own) for own in _codes_in(module_code)
-                   if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno):
-                return dotted
-        return f"!source-mismatch={dotted}"
-
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
         for item in session.items:
             module = _module(item, self.base, self.root)
             code = _code(item)
+            code_module, body = self.bodies.identify(code)
             self.items[item.nodeid] = item
             self.codes[item.nodeid] = code
             self.rows[item.nodeid] = {"module": module,
-                                      "code": self._code_module(code),
-                                      "key": _key(item, module),
+                                      "code": code_module,
+                                      "key": _key(item, module, body),
                                       "reached": False, "called": False, "skipped": False, "failed": False}
 
     def _row(self, item):  # noqa: ANN001, ANN202
