@@ -17,6 +17,7 @@
 #include <QTextStream>
 #include <QVariant>
 
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -1953,6 +1954,19 @@ TEST(LookLabelPolicy, LiftRaisesByExactlyTheInsetAndNeverLeavesTheSurface)
             ASSERT_TRUE(r == look_label::overlayRectAbove(QSize(100, 100), QSize(10, 10), 0, inset));
         }
     ASSERT_TRUE(QRect(0, 0, 100, 100).contains(look_label::overlayRect(QSize(100, 100), QSize(10, 10), -1)));
+    // Adversary r1 A2 (8de2567a): extreme margins and insets never overflow the subtraction; the rect stays on the surface.
+    const int extremes[] = { std::numeric_limits<int>::min(), -1, 0, 1, std::numeric_limits<int>::max() };
+    for ( int margin : extremes )
+        for ( int inset : extremes )
+            for ( const QSize &surface : { QSize(1, 1), QSize(2, 2), QSize(100, 40), QSize(3840, 2160) } )
+            {
+                const QRect r = look_label::overlayRectAbove(surface, QSize(2, 2), margin, inset);
+                ASSERT_TRUE(QRect(QPoint(), surface).contains(r));
+                const int gap = qBound(0, margin, qMax(surface.width(), surface.height()));
+                ASSERT_TRUE(r == look_label::overlayRectAbove(surface, QSize(2, 2), gap, inset));
+            }
+    // The bound is identical for every margin up to the surface's larger side.
+    ASSERT_TRUE(look_label::overlayRectAbove(QSize(100, 40), QSize(10, 10), 60, 0) == QRect(30, 0, 10, 10));
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(), QSize(10, 10), 4, 30).isEmpty());
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(0, 100), QSize(10, 10), 4, 30).isEmpty());
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(100, 100), QSize(), 4, 30).isEmpty());

@@ -307,13 +307,13 @@ inline int barInsetPixels( bool barShown, int surfaceHeightPx )
 }
 
 /*! The label lifted by bottomInsetPx (negative = 0): bottom-right, margin in from the right edge and margin above the inset.
- *  Clamped so it never leaves the surface (a negative margin counts as 0); empty when the surface or the label is empty.
- *  Inset 0 is overlayRect exactly. */
+ *  Clamped so it never leaves the surface (a negative margin counts as 0, and one past the surface's larger side as that side,
+ *  which places the same and never overflows); empty when the surface or the label is empty. Inset 0 is overlayRect exactly. */
 inline QRect overlayRectAbove( const QSize &surface, const QSize &label, int margin, int bottomInsetPx )
 {
     if( surface.isEmpty() || label.isEmpty() ) return QRect();
     const int inset = qBound( 0, bottomInsetPx, surface.height() );
-    const int gap = qMax( 0, margin );
+    const int gap = qBound( 0, margin, qMax( surface.width(), surface.height() ) );
     const int w = qMin( label.width(), surface.width() );
     const int h = qMin( label.height(), surface.height() );
     const int x = qMax( 0, surface.width() - gap - w );
