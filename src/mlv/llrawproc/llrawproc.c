@@ -2437,7 +2437,10 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return llrawproc_gpu_export_backend_available_named(prefer_playback_dll, NULL);
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded_named(int prefer_playback_dll, const char * backend_name)
+/* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
+ * of this one body, not a second unlocking body, so the backend unlock stays in the body the device-loss guard lists
+ * (GpuDeviceLossBreaker.EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing). */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
 {
     int available = 0;
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -2450,17 +2453,12 @@ static int llrawproc_gpu_recon_backend_available_guarded_named(int prefer_playba
     return available;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
-{
-    return llrawproc_gpu_recon_backend_available_guarded_named(prefer_playback_dll, NULL);
-}
-
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row B: the playback runs pass prefer_playback_dll=1, so this loads
  * the same DLL/backend name and the first run's llrawproc_gpu_export_backend_available(1) is a hit. */
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
 {
     const double start_s = mlv_stage_timing_now();
-    const int available = llrawproc_gpu_recon_backend_available_guarded(1);
+    const int available = llrawproc_gpu_recon_backend_available_guarded(1, NULL);
     if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
     return available;
 }
@@ -2472,7 +2470,7 @@ int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms
 {
     const double start_s = mlv_stage_timing_now();
     const int available = (backend_name && *backend_name)
-        ? llrawproc_gpu_recon_backend_available_guarded_named(1, backend_name)
+        ? llrawproc_gpu_recon_backend_available_guarded(1, backend_name)
         : 0;
     if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
     return available;
@@ -4248,8 +4246,9 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return 0;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
 {
+    (void)backend_name;
     return llrawproc_gpu_export_backend_available(prefer_playback_dll);
 }
 
@@ -6092,7 +6091,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 {
                     llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_EMPTY_RAW_IMAGE);
                 }
-                else if (!llrawproc_gpu_recon_backend_available_guarded(0))
+                else if (!llrawproc_gpu_recon_backend_available_guarded(0, NULL))
                 {
                     llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_BACKEND_UNAVAILABLE);
                 }
