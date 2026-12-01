@@ -126,6 +126,11 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename);
  * bytes is always enough). Returns 0 on success. */
 size_t dngPartialFilenameBytes(const char * dng_filename);
 int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes);
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 (r8b A5): dngPartialFilenameFor with the path separators given: the leaf starts after
+ * the last character of `separators`. dngPartialFilenameFor passes "/\\" on Windows and "/" elsewhere, where a
+ * backslash is an ordinary file-name byte. */
+int dngPartialFilenameForRules(const char * dng_filename, unsigned long pid, unsigned long n, const char * separators,
+                               char * out, size_t out_bytes);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);

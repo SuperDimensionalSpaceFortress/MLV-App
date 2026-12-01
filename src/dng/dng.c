@@ -3032,6 +3032,13 @@ size_t dngPartialFilenameBytes(const char * dng_filename)
  * UTF-16 units, which a 255-byte leaf never exceeds. */
 #define DNG_PARTIAL_NAME_MAX 255
 
+int dngPartialFilenameForRules(const char * dng_filename, unsigned long pid, unsigned long n, const char * separators,
+                               char * out, size_t out_bytes)
+{
+    (void)separators;
+    return dngPartialFilenameFor(dng_filename, pid, n, out, out_bytes);
+}
+
 int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes)
 {
     char token[64];

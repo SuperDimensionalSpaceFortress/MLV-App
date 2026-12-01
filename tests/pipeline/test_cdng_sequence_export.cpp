@@ -13,10 +13,15 @@
 #include "mlv_pipeline_fixture.h"
 #include "../../platform/qt/ExportCodecIds.h"
 
+#include <QDate>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QList>
 #include <QTemporaryDir>
+#include <QTime>
+#include <QTimeZone>
 
 #ifdef QT_WIDGETS_LIB
 #error The pipeline test target must remain buildable without QtWidgets.
@@ -274,7 +279,9 @@ TEST(CdngSequenceExport, DngPartialNamesFitNameMax)
                 const std::string leafIn = std::string(leafLen - 4, 'b') + ".dng";
                 const std::string finalName = std::string("C:\\out\\") + leafIn;
                 std::string partial(dngPartialFilenameBytes(finalName.c_str()), '\0');
-                ASSERT_EQ(0, dngPartialFilenameFor(finalName.c_str(), pid, n, &partial[0], partial.size()));
+                /* r8b A5 sibling: "C:\\out\\" is a Windows path, so the Windows separators are given explicitly and
+                 * the property holds on POSIX too, where a backslash is part of the leaf */
+                ASSERT_EQ(0, dngPartialFilenameForRules(finalName.c_str(), pid, n, "/\\", &partial[0], partial.size()));
                 partial.resize(strlen(partial.c_str()));
                 const std::string token = "." + std::to_string(pid) + "-" + std::to_string(n) + ".partial";
                 const size_t expected = leafIn.size() + token.size() <= 255 ? leafIn.size() + token.size() : 255;
@@ -395,4 +402,147 @@ TEST(CdngSequenceExport, AnAsyncFrameThatNeverCommitsIsNotExported)
     ASSERT_TRUE(!result.success);
     ASSERT_EQ(0, result.framesExported);
     ASSERT_TRUE(QFileInfo(QDir(dir.path()).filePath(QStringLiteral("A/") + frameName)).isDir());
+}
+
+/* r8b A5 (F2), the json's input: on POSIX a backslash is an ordinary file-name byte. The leaf after the last '/' of
+ * "/out/" + 200 x 'a' + "\\" + 39 x 'b' + "_000001.dng" is 251 bytes, so its partial must be shortened to 255 bytes;
+ * measuring only the 50 bytes after the backslash made a 266-byte leaf (ENAMETOOLONG) where the base wrote the
+ * final name directly. With the Windows separators the backslash ends the folder and the leaf is unshortened. */
+TEST(CdngSequenceExport, APosixBackslashIsPartOfTheLeaf)
+{
+    const std::string json = std::string("/out/") + std::string(200, 'a') + "\\" + std::string(39, 'b') + "_000001.dng";
+    const std::string finalLeaf = json.substr(5);
+    ASSERT_EQ((size_t)251, finalLeaf.size());
+    {
+        std::string partial(dngPartialFilenameBytes(json.c_str()), '\0');
+        ASSERT_EQ(0, dngPartialFilenameForRules(json.c_str(), 4242, 1, "/", &partial[0], partial.size()));
+        partial.resize(strlen(partial.c_str()));
+        const std::string leaf = partial.substr(partial.find_last_of('/') + 1);
+        ASSERT_EQ((size_t)255, leaf.size());
+        ASSERT_EQ(std::string(".4242-1.partial"), leaf.substr(leaf.size() - 15));
+        ASSERT_EQ(finalLeaf.substr(0, 240), leaf.substr(0, 240));
+    }
+    {
+        std::string partial(dngPartialFilenameBytes(json.c_str()), '\0');
+        ASSERT_EQ(0, dngPartialFilenameForRules(json.c_str(), 4242, 1, "/\\", &partial[0], partial.size()));
+        partial.resize(strlen(partial.c_str()));
+        const std::string leaf = partial.substr(partial.find_last_of('\\') + 1);
+        ASSERT_EQ(std::string(39, 'b') + "_000001.dng.4242-1.partial", leaf);
+    }
+}
+
+#ifdef Q_OS_WIN
+/* F3 (Windows MAX_PATH): the partial adds about 16 characters to the final path. A final DNG path of 250 characters,
+ * which master wrote with fopen, must still be writable through its partial: dngOpenPartial opens it and
+ * dngCommitPartial publishes the bytes under the final name, leaving no *.partial. */
+TEST(CdngSequenceExport, APartialOfAFinalPathThatFitsMaxPathIsWritable)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString leaf = QStringLiteral("F_000001.dng");
+    const int target = 250;
+    QString folder = QDir::toNativeSeparators(QDir(dir.path()).absolutePath());
+    int segment = 0;
+    while( folder.size() + 1 + leaf.size() < target )
+    {
+        const int room = target - ( folder.size() + 1 + leaf.size() ); /* characters left for "\\<segment>" */
+        if( room < 2 ) { folder += QLatin1Char('d'); continue; }
+        const int len = room - 1 > 40 ? 40 : room - 1;
+        folder += QLatin1Char('\\') + QString(len, QChar(QLatin1Char('a' + ( segment++ % 26 ))));
+    }
+    const QString finalPath = folder + QLatin1Char('\\') + leaf;
+    ASSERT_EQ(target, (int)finalPath.size());
+    ASSERT_TRUE(QDir().mkpath(QDir::fromNativeSeparators(folder)));
+    const QByteArray finalName = finalPath.toLocal8Bit();
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(finalName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    fputs("a complete frame", f);
+    ASSERT_EQ(0, dngCommitPartial(f, partial, finalName.constData(), 0));
+    QFile published(QDir::fromNativeSeparators(finalPath));
+    ASSERT_TRUE(published.open(QIODevice::ReadOnly));
+    ASSERT_EQ(std::string("a complete frame"), published.readAll().toStdString());
+    published.close();
+    ASSERT_EQ(0, (int)QDir(QDir::fromNativeSeparators(folder)).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+}
+#endif
+
+/* F4 (behaviour that must not change): --resume of a clip whose every frame of the range is on disk writes nothing,
+ * as master did (RESUME already_complete): every DNG keeps its bytes and its modification time, no partial is left. */
+TEST(CdngSequenceExport, ResumeOfACompleteClipWritesNothing)
+{
+    RestoreBatchRunFlags restore;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchContext::setBatchMode(true);
+    BatchContext::setSkipErrors(false);
+    BatchContext::setMaxFrames(3);
+    BatchContext::setResumeEnabled(false);
+    BatchContext::setReceiptPath(repo_file_path(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml")));
+    const QString clip = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_EQ(0, BatchRunner::run(clip, dir.path()));
+
+    const QDir out(QDir(dir.path()).filePath(QFileInfo(clip).completeBaseName()));
+    const QStringList dngs = out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(dngs.size() >= 1 && dngs.size() <= 3);
+    const QDateTime stamp(QDate(2020, 1, 2), QTime(3, 4, 5), QTimeZone::UTC);
+    QList<QByteArray> bytes;
+    for( const QString &name : dngs )
+    {
+        QFile f(out.filePath(name));
+        ASSERT_TRUE(f.open(QIODevice::ReadWrite));
+        bytes << f.readAll();
+        ASSERT_TRUE(f.setFileTime(stamp, QFileDevice::FileModificationTime));
+    }
+
+    BatchContext::setResumeEnabled(true);
+    ASSERT_EQ(0, BatchRunner::run(clip, dir.path()));
+    const QStringList after = out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
+    ASSERT_TRUE(after == dngs);
+    for( int i = 0; i < dngs.size(); ++i )
+    {
+        const QFileInfo info(out.filePath(dngs.at(i)));
+        ASSERT_TRUE(info.lastModified().toUTC() == stamp);
+        QFile f(info.filePath());
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(f.readAll() == bytes.at(i));
+    }
+    ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+}
+
+/* Behaviour that must not change: the GUI's CDNG export (exportCdngSequence with a progress callback, batch mode
+ * off) now goes through partial-then-rename too. With the async writer off and on, every frame it counts is a file
+ * under its final name and no *.partial is left. */
+TEST(CdngSequenceExport, AGuiModeExportPublishesEveryFrameAndNoPartial)
+{
+    RestoreBatchRunFlags restore;
+    BatchContext::setBatchMode(false);
+    const QByteArray before = qgetenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER");
+    const bool hadBefore = qEnvironmentVariableIsSet("MLVAPP_CDNG_EXPORT_ASYNC_WRITER");
+    const char *modes[] = { "0", "1" };
+    for( const char *async : modes )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE(fixture.openTinyDualIso(&error));
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        qputenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER", QByteArray(async));
+        int callbacks = 0;
+        const uint32_t frames = getMlvFrames(fixture.video()) < 3 ? getMlvFrames(fixture.video()) : 3;
+        ASSERT_TRUE(frames >= 1);
+        const ProcessResult result = CdngSequenceExport::exportCdngSequence(
+            fixture.video(), dir.path(), QStringLiteral("G"), CODEC_CDNG, CODEC_CNDG_DEFAULT, 1, frames,
+            STRETCH_H_100, STRETCH_V_100, false, false,
+            [&callbacks](int, int) { ++callbacks; return true; });
+        if( hadBefore ) qputenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER", before);
+        else qunsetenv("MLVAPP_CDNG_EXPORT_ASYNC_WRITER");
+        ASSERT_TRUE(result.success);
+        ASSERT_TRUE(callbacks > 0);
+        const QDir out(QDir(dir.path()).filePath(QStringLiteral("G")));
+        const int files = (int)out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size();
+        ASSERT_EQ((int)frames, result.framesExported);
+        ASSERT_EQ(result.framesExported, files);
+        ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    }
 }

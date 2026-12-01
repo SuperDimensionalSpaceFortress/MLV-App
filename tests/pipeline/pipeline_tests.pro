@@ -155,6 +155,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_upstream_sync_hardening.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_parity.cpp \
     $$REPO_ROOT/tests/pipeline/test_cdng_sequence_export.cpp \
+    $$REPO_ROOT/tests/pipeline/test_batch_runner_cli.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_fixture_scene.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_wb_gate_probe.cpp \
     $$REPO_ROOT/tests/pipeline/test_repo_root_pin.cpp \
