@@ -375,25 +375,32 @@ inline int marginPixels( int fontPx )
 }
 
 /*! PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the device rows the shown fullscreen control bar covers at the bottom of a
- *  surface this many device pixels high (fullscreen_bar::layoutFor's bar height); 0 while the bar is hidden. */
+ *  surface this many device pixels high (fullscreen_bar::layoutFor's bar height); 0 while the bar is hidden. For any int it is
+ *  within [0, max(0, surfaceHeightPx)] and at most 120, with no addition or subtraction to overflow (r2 class sweep). */
 inline int barInsetPixels( bool barShown, int surfaceHeightPx )
 {
     if( !barShown || surfaceHeightPx <= 0 ) return 0;
     return qMin( fullscreen_bar::barHeightPixels( surfaceHeightPx ), surfaceHeightPx );
 }
 
-/*! The label lifted by bottomInsetPx (negative = 0): bottom-right, margin in from the right edge and margin above the inset.
- *  Clamped so it never leaves the surface (a negative margin counts as 0, and one past the surface's larger side as that side,
- *  which places the same and never overflows); empty when the surface or the label is empty. Inset 0 is overlayRect exactly. */
+/*! The label lifted by bottomInsetPx: bottom-right, margin in from the right edge and margin above the inset. Empty when the
+ *  surface or the label is empty. Inset 0 is overlayRect exactly.
+ *  Guaranteed for EVERY QSize and every int margin and inset (r2, sol r1 B1): a negative margin or inset counts as 0, an inset
+ *  past the surface's height as that height, a label larger than the surface as the surface; the rect then lies wholly on the
+ *  surface (0 <= x, x + w <= width, 0 <= y, y + h <= height). No step overflows: x and y are computed in 64 bits, where each
+ *  operand is within [0, 2^31) and so every intermediate within (-2^33, 2^31); the clamped result lies in [0, side - label side],
+ *  which fits an int, and is only then narrowed. */
 inline QRect overlayRectAbove( const QSize &surface, const QSize &label, int margin, int bottomInsetPx )
 {
     if( surface.isEmpty() || label.isEmpty() ) return QRect();
-    const int inset = qBound( 0, bottomInsetPx, surface.height() );
-    const int gap = qBound( 0, margin, qMax( surface.width(), surface.height() ) );
+    const qint64 sw = surface.width();
+    const qint64 sh = surface.height();
+    const qint64 inset = qMin( qMax<qint64>( 0, bottomInsetPx ), sh );
+    const qint64 gap = qMax<qint64>( 0, margin );
     const int w = qMin( label.width(), surface.width() );
     const int h = qMin( label.height(), surface.height() );
-    const int x = qMax( 0, surface.width() - gap - w );
-    const int y = qMax( 0, surface.height() - inset - gap - h );
+    const int x = static_cast<int>( qMax<qint64>( 0, sw - gap - w ) );
+    const int y = static_cast<int>( qMax<qint64>( 0, sh - inset - gap - h ) );
     return QRect( x, y, w, h );
 }
 
