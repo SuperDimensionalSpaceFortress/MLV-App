@@ -21,7 +21,8 @@ namespace
 
 struct Session
 {
-    Decision decision;
+    Decision start;      // what applyAtStartup decided (the preset dialog restores its backend rows)
+    Decision decision;   // what is in force now (the label and the menu)
     Probe probe;
 };
 
@@ -77,7 +78,8 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
         }
     }
 
-    const Decision decision = resolve( setting, probe, overrides );
+    Decision decision = resolve( setting, probe, overrides );
+    decision.cudaSuppressedAtStart = llrpGpuCudaSuppressed() != 0;
     const char *applied = "none";
     if( decision.applyProfilingPreset )
     {
@@ -89,7 +91,15 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
         CrashForensics::applyCudaPlaybackBackendEnvironment(true);
         applied = "backend";
     }
+    else if( decision.clearManagedBackendEnv && managedGpuEnvPresent( []( const char *name ) { return qgetenv( name ); } ) )
+    {
+        // adversary A3 (e901c6bf): GUI-marked CUDA values a parent process left would keep the GPU route on under a CPU
+        // decision. Only marked values go; the user's own (unmarked) values made this start unmanaged long before here.
+        CrashForensics::applyCudaPlaybackBackendEnvironment(false);
+        applied = "cleared";
+    }
 
+    session().start = decision;
     session().decision = decision;
     session().probe = probe;
 
@@ -106,6 +116,44 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
                                                     : QStringLiteral( "unmanaged" ) )
                              .arg( QString::fromLatin1( applied ) )
                          + QStringLiteral( " reason=\"" ) + reason + QStringLiteral( "\"" );
+}
+
+void profilingPresetChanged( bool presetOn )
+{
+    CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );
+    Session &s = session();
+    if( presetOn )
+    {
+        Decision d;
+        d.setting = s.start.setting;
+        d.effective = Backend::Cuda;
+        d.managed = true;
+        d.applyProfilingPreset = true;
+        d.cudaSuppressedAtStart = s.start.cudaSuppressedAtStart;
+        d.label = QStringLiteral( "CUDA (profiling preset)" );
+        d.reason = QStringLiteral( "profiling preset turned on" );
+        s.decision = d;
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=1 applied=preset" );
+        return;
+    }
+    if( s.start.applyCudaBackendEnv )
+    {
+        // the preset's removal took the shared backend rows with it: put back what this start's setting applied
+        CrashForensics::applyCudaPlaybackBackendEnvironment( true );
+        s.decision = s.start;
+        qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=backend" );
+        return;
+    }
+    if( s.decision.applyProfilingPreset && s.decision.managed )
+    {
+        Decision d = s.decision;
+        d.effective = Backend::Cpu;
+        d.applyProfilingPreset = false;
+        d.label = QStringLiteral( "CPU (profiling preset turned off)" );
+        d.reason = QStringLiteral( "profiling preset turned off" );
+        s.decision = d;
+    }
+    qInfo().noquote() << QStringLiteral( "playback_backend preset_changed on=0 applied=none" );
 }
 
 const Decision &sessionDecision()

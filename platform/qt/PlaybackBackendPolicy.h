@@ -38,15 +38,17 @@ struct Row
     bool needsCudaDevice;     // the row is only enabled where the CUDA probe said usable (or it is the stored choice)
 };
 
-inline constexpr Row kRows[] = {
+// No inline variables: the Qt 5 macOS configuration builds the app as C++14 (MLVApp.pro). A namespace-scope constexpr
+// object has internal linkage, so every translation unit gets its own identical copy.
+constexpr Row kRows[] = {
     { Backend::Auto, "auto", "Auto", false },
     { Backend::Cuda, "cuda", "CUDA", true },
     { Backend::Cpu, "cpu", "CPU", false },
 };
-inline constexpr int kRowCount = static_cast<int>( sizeof( kRows ) / sizeof( kRows[0] ) );
+constexpr int kRowCount = static_cast<int>( sizeof( kRows ) / sizeof( kRows[0] ) );
 
 /*! \brief The persisted key. The value is the row TOKEN string, never an int, so a new row never shifts stored values. */
-inline constexpr const char *kSettingsKey = "Playback/Backend";
+constexpr const char *kSettingsKey = "Playback/Backend";
 
 inline const Row &rowFor( Backend id )
 {
@@ -82,7 +84,7 @@ inline Backend parseSettingValue( const QVariant &value, bool *stale )
         if( stale ) *stale = false;
         return Backend::Auto;
     }
-    const int type = value.metaType().id();
+    const int type = value.userType();   // Qt 5 and Qt 6 (QVariant::metaType is Qt 6 only)
     if( type == QMetaType::QString ) return parseSetting( value.toString(), stale );
     if( type == QMetaType::QByteArray ) return parseSetting( QString::fromUtf8( value.toByteArray() ), stale );
     if( stale ) *stale = true;
@@ -136,6 +138,8 @@ struct Decision
     bool applyCudaBackendEnv = false;    // CrashForensics::applyCudaPlaybackBackendEnvironment(true)
     bool applyProfilingPreset = false;   // CrashForensics::applyCudaPlaybackProfilingEnvironment(true) (the base behaviour)
     bool fellBack = false;               // CUDA was chosen and is not usable: CPU in use
+    bool clearManagedBackendEnv = false; // managed and nothing applied: remove GUI-marked backend values a parent left
+    bool cudaSuppressedAtStart = false;  // set by applyAtStartup: a GPU safe start was already in force at launch
     QString label;                       // the info label's backend ("" = nothing shown)
     QString reason;                      // the log's reason
 };
@@ -156,7 +160,9 @@ inline QString unavailableReason( const Probe &probe )
  *  c. a --gpu-* flag or an external GPU env: unmanaged, "Command line" / "Environment"; the setting is not applied.
  *  d. CPU: nothing applied.
  *  e. CUDA: usable gives the CUDA backend env; otherwise CPU with the reason (fellBack).
- *  f. Auto: usable gives the CUDA backend env; otherwise CPU. */
+ *  f. Auto: usable gives the CUDA backend env; otherwise CPU.
+ *  In d-f a decision that applies nothing clears GUI-marked backend values a parent process left (adversary A3 on
+ *  e901c6bf: a CPU choice kept an inherited CUDA bundle); an unmarked value is a request and never reaches d-f. */
 inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o )
 {
     Decision d;
@@ -183,6 +189,7 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
         return d;
     }
     d.managed = true;
+    d.clearManagedBackendEnv = true;   // cleared again below when CUDA is applied
     const bool usable = probe.cuda == Probe::Cuda::Usable;
     if( setting == Backend::Cpu )
     {
@@ -195,6 +202,7 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
     {
         d.effective = Backend::Cuda;
         d.applyCudaBackendEnv = true;
+        d.clearManagedBackendEnv = false;
         d.label = setting == Backend::Cuda ? QStringLiteral( "CUDA" ) : QStringLiteral( "CUDA (Auto)" );
         d.reason = QStringLiteral( "cuda usable" );
         return d;
@@ -216,7 +224,7 @@ inline Decision resolve( Backend setting, const Probe &probe, const Overrides &o
 inline QString sessionLabel( const Decision &decision, bool cudaSuppressedNow )
 {
     if( decision.managed && decision.effective == Backend::Cuda && cudaSuppressedNow )
-        return QStringLiteral( "CPU (CUDA lost this session)" );
+        return decision.cudaSuppressedAtStart ? QStringLiteral( "CPU (GPU safe start)" ) : QStringLiteral( "CPU (CUDA lost this session)" );
     return decision.label;
 }
 
@@ -247,9 +255,8 @@ inline bool rowEnabled( const Row &row, Backend stored, const Probe &probe )
     return probe.cuda == Probe::Cuda::Usable || probe.cuda == Probe::Cuda::NotProbed || stored == row.id;
 }
 
-/*! \brief The variables CrashForensics::applyCudaPlaybackBackendEnvironment manages. Any of them set to a non-empty value
- *  WITHOUT its *_GUI_MANAGED marker is the user's explicit request, and outranks the setting. */
-inline constexpr const char *kBackendEnvNames[] = {
+/*! \brief The variables CrashForensics::applyCudaPlaybackBackendEnvironment manages (each with a *_GUI_MANAGED marker). */
+constexpr const char *kBackendEnvNames[] = {
     "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT",
     "MLVAPP_EXPERIMENTAL_GPU_PROCESSING",
     "MLVAPP_GPU_PLAYBACK_RECON",
@@ -259,15 +266,44 @@ inline constexpr const char *kBackendEnvNames[] = {
     "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT",
 };
 
+/*! \brief Every GPU request main.cpp honours for the GL decisions (shouldPreferDesktopOpenGl / shouldShareOpenGlContexts): the
+ *  backend rows plus the legacy widget viewport and the GPU bilinear debayer (adversary A4 on e901c6bf: Auto used to apply
+ *  the CUDA bundle over a requested MLVAPP_EXPERIMENTAL_GL_VIEWPORT and swap the widget viewport for the GPU window). */
+constexpr const char *kExternalGpuRequestEnvNames[] = {
+    "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT",
+    "MLVAPP_EXPERIMENTAL_GPU_PROCESSING",
+    "MLVAPP_GPU_PLAYBACK_RECON",
+    "MLVAPP_GPU_PLAYBACK_RECON_BACKEND",
+    "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT",
+    "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER",
+    "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT",
+    "MLVAPP_EXPERIMENTAL_GL_VIEWPORT",
+    "MLVAPP_EXPERIMENTAL_GPU_DEBAYER",
+};
+
+inline QByteArray guiManagedMarker( const char *name )
+{
+    return QByteArray( name ) + QByteArrayLiteral( "_GUI_MANAGED" );
+}
+
+/*! \brief Any GPU request set to a non-empty value WITHOUT its *_GUI_MANAGED marker is the user's explicit request. */
 inline bool externalGpuEnvPresent( const std::function<QByteArray( const char * )> &get )
 {
-    for( const char *name : kBackendEnvNames )
+    for( const char *name : kExternalGpuRequestEnvNames )
     {
         if( get( name ).isEmpty() ) continue;
-        const QByteArray marker = QByteArray( name ) + QByteArrayLiteral( "_GUI_MANAGED" );
-        if( get( marker.constData() ).isEmpty() ) return true;
+        if( get( guiManagedMarker( name ).constData() ).isEmpty() ) return true;
     }
     return false;
+}
+
+/*! \brief A GUI-marked backend value (or the marked legacy viewport) is present: something a GUI apply set, in this process or
+ *  a parent's. CrashForensics::applyCudaPlaybackBackendEnvironment(false) removes exactly these. */
+inline bool managedGpuEnvPresent( const std::function<QByteArray( const char * )> &get )
+{
+    for( const char *name : kBackendEnvNames )
+        if( !get( guiManagedMarker( name ).constData() ).isEmpty() ) return true;
+    return !get( "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED" ).isEmpty();
 }
 
 } // namespace playback_backend

@@ -17,6 +17,11 @@ namespace playback_backend
  *  suppressed: no CUDA call at all); applies the decided environment; logs one line. Called once, normal GUI starts only. */
 void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine );
 
+/*! \brief Performance Profiling accepted mid-session (the dialog persists the preset itself). On: the preset's full environment,
+ *  as on the base. Off: the preset's environment is removed, then the backend rows THIS start's setting applied are restored
+ *  (the two share their *_GUI_MANAGED markers; adversary A1 on e901c6bf). The session label follows what is now set. */
+void profilingPresetChanged( bool presetOn );
+
 /*! \brief This session's decision and probe (defaults when applyAtStartup never ran: smoke, profile, batch, trim). */
 const Decision &sessionDecision();
 const Probe &sessionProbe();

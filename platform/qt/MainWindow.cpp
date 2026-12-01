@@ -13973,7 +13973,9 @@ void MainWindow::showPerformanceProfilingDialog( void )
     CrashForensics::applyPerformanceFieldLogEnvironment( enabled );
     const bool cudaEnabled = cudaPlaybackPreset->isChecked();
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled( cudaEnabled );
-    CrashForensics::applyCudaPlaybackProfilingEnvironment( cudaEnabled );
+    // PLAYBACK-BACKEND-SETTING-UI-1 (adversary A1): the preset's environment, then the backend rows this start's Playback
+    // Backend setting applied are put back (they share the preset's *_GUI_MANAGED markers).
+    playback_backend::profilingPresetChanged( cudaEnabled );
     // GPU-DEVICE-LOSS-SELF-HEAL-1: turning the preset on is the user's "try the GPU again".
     if( cudaEnabled ) GpuDeviceLossBreaker::userReenableGpu();
     const bool dngAsyncEnabled = dngAsyncPreset->isChecked();
