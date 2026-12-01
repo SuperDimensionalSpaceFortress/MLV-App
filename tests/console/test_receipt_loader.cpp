@@ -258,10 +258,11 @@ TEST(ReceiptLoader, AMalformedEarlierOptOutDoesNotHideALaterOne)
     ASSERT_FALSE(receipt.lookAssistEnabled());
 }
 
-// r4 (sol r3 B1 on 875d5e40): a lookAssistEnabled with no integer in it (a child element, an empty element, garbage
-// text) is no value, never a valid 0: Look Assist keeps its documented default (on). The compact receipt makes the walk
-// stop at </cutOut>, so the recovery scan is what reads the malformed element; the indented receipt is the walk's own
-// handler reading it.
+// r4 (sol r3 B1 on 875d5e40): a lookAssistEnabled the base walk never reached (the compact receipt makes the walk stop
+// at </cutOut>, so only the recovery scan reads it) with no integer in it (a child element, an empty element, garbage
+// text) is no value, never a valid 0: Look Assist keeps its documented default (on), as on base. r10 (fable r5 B1,
+// RECEIPT-LOOKASSIST-ENABLED-NONINTEGER-BASE-PARITY-1): an element the walk's own handler reads (the indented rows) reads
+// as base read it, (bool)toInt() of its text, so text with no integer in it is OFF, never on.
 TEST(ReceiptLoader, AMalformedOptOutNeverSwitchesLookAssistOff)
 {
     ReceiptSettings defaults;
@@ -288,13 +289,180 @@ TEST(ReceiptLoader, AMalformedOptOutNeverSwitchesLookAssistOff)
     {
         ReceiptSettings receipt;
         ASSERT_TRUE(loadReceiptText(QByteArray(text), &receipt));
-        ASSERT_TRUE(receipt.lookAssistEnabled());
+        ASSERT_FALSE(receipt.lookAssistEnabled());   // r10: base's toInt("")/toInt("garbage") is 0
         ASSERT_EQ(2u, receipt.cutIn());
     }
     // A child element inside the indented handler's element is the typed XML parse failure, as on base.
     ReceiptSettings nested;
     ASSERT_FALSE(loadReceiptText(QByteArrayLiteral(
         "<receipt version=\"4\">\n  <lookAssistEnabled><value/></lookAssistEnabled>\n</receipt>\n"), &nested));
+}
+
+// r10 (fable r5 B1, RECEIPT-LOOKASSIST-ENABLED-NONINTEGER-BASE-PARITY-1; re-confirmed by opus r9 and fable key3 r9 on
+// 632aba7b): a lookAssistEnabled the base walk reads itself reads exactly as base read it, (bool)readElementText().toInt().
+// Text toInt cannot parse (false, garbage, empty, whitespace-only, self-closing) is OFF; an integer is (bool)value. Base
+// read <lookAssistEnabled>false</lookAssistEnabled> as off; 632aba7b read it as on.
+static QByteArray indentedFlagReceipt(const QByteArray & element)
+{
+    return QByteArrayLiteral("<receipt version=\"4\">\n  ") + element
+         + QByteArrayLiteral("\n  <cutIn>2</cutIn>\n</receipt>\n");
+}
+
+TEST(ReceiptLoader, AFlagTheWalkReadsReadsAsBaseRead)
+{
+    const char *const off[] = {
+        "<lookAssistEnabled>false</lookAssistEnabled>",
+        "<lookAssistEnabled>garbage</lookAssistEnabled>",
+        "<lookAssistEnabled></lookAssistEnabled>",
+        "<lookAssistEnabled>   </lookAssistEnabled>",
+        "<lookAssistEnabled/>",
+        "<lookAssistEnabled> 0 </lookAssistEnabled>",
+        "<lookAssistEnabled>0x1</lookAssistEnabled>",
+        "<lookAssistEnabled>true</lookAssistEnabled>",
+    };
+    for (const char *element : off)
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(indentedFlagReceipt(QByteArray(element)), &receipt));
+        ASSERT_FALSE(receipt.lookAssistEnabled());
+        ASSERT_EQ(2u, receipt.cutIn());
+    }
+    const char *const on[] = {
+        "<lookAssistEnabled>1</lookAssistEnabled>",
+        "<lookAssistEnabled> 1 </lookAssistEnabled>",
+        "<lookAssistEnabled>-1</lookAssistEnabled>",
+        "<lookAssistEnabled>7</lookAssistEnabled>",
+    };
+    for (const char *element : on)
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(indentedFlagReceipt(QByteArray(element)), &receipt));
+        ASSERT_TRUE(receipt.lookAssistEnabled());
+        ASSERT_EQ(2u, receipt.cutIn());
+    }
+
+    // The compact first element is read by the walk too (base read it, then stopped at the next element's end).
+    const char *const compactOff[] = {
+        "<receipt version=\"4\"><lookAssistEnabled>false</lookAssistEnabled><cutIn>2</cutIn></receipt>",
+        "<receipt version=\"4\"><lookAssistEnabled/><cutIn>2</cutIn></receipt>",
+        "<receipt version=\"4\"><lookAssistEnabled>garbage</lookAssistEnabled></receipt>",
+        // A later element the walk never reached, with no integer in it, changes nothing (r4, sol r3 B1).
+        "<receipt version=\"4\"><lookAssistEnabled>false</lookAssistEnabled><cutIn>1</cutIn>"
+        "<lookAssistEnabled>garbage</lookAssistEnabled></receipt>",
+    };
+    for (const char *text : compactOff)
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(QByteArray(text), &receipt));
+        ASSERT_FALSE(receipt.lookAssistEnabled());
+    }
+    // A later direct integer the walk never reached still wins, as a compact 0 then 1 does.
+    ReceiptSettings later;
+    ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+        "<receipt version=\"4\"><lookAssistEnabled>false</lookAssistEnabled><cutIn>1</cutIn>"
+        "<lookAssistEnabled>1</lookAssistEnabled></receipt>"), &later));
+    ASSERT_TRUE(later.lookAssistEnabled());
+
+    // Sibling in the recovery scan: when an extension makes the scan run, a plain element the walk read keeps base's
+    // value there too, so a walked false is the last plain value (as a walked 0 is, r2 B2b) and never skipped for an
+    // earlier 1.
+    const char *const extensionOff[] = {
+        "<receipt version=\"4\" xmlns:x=\"urn:metadata\">\n<lookAssistEnabled>1</lookAssistEnabled>\n"
+        "<lookAssistEnabled>false</lookAssistEnabled>\n<x:lookAssistEnabled>0</x:lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\" xmlns:x=\"urn:metadata\">\n<lookAssistEnabled>1</lookAssistEnabled>\n"
+        "<lookAssistEnabled>false</lookAssistEnabled>\n<x:lookAssistEnabled>1</x:lookAssistEnabled>\n</receipt>\n",
+    };
+    for (const char *text : extensionOff)
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(QByteArray(text), &receipt));
+        ASSERT_FALSE(receipt.lookAssistEnabled());
+    }
+}
+
+// r10 (FIX-ROUND-CLASS-SWEEP-1 item 4): a differential test over generated text. The oracle is an exact decimal reader
+// written independently of Qt: surrounding XML whitespace, one optional sign, ASCII digits, a value inside int; anything
+// else is no integer. It is checked against base's own expression, (bool)QString::toInt(), on every input, and the loader
+// must agree with it in every layout: an element the walk reads is base's value (no integer is OFF); an element only the
+// recovery scan reaches counts only when it holds an integer (otherwise the default, on, stands: r4, sol r3 B1).
+static bool exactFlagInteger(const QByteArray & text, bool * nonZero)
+{
+    int begin = 0;
+    int end = text.size();
+    auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n'; };
+    while (begin < end && space(text[begin])) ++begin;
+    while (end > begin && space(text[end - 1])) --end;
+    bool negative = false;
+    if (begin < end && (text[begin] == '+' || text[begin] == '-'))
+    {
+        negative = text[begin] == '-';
+        ++begin;
+    }
+    if (begin == end) return false;
+    long long value = 0;
+    for (int i = begin; i < end; ++i)
+    {
+        if (text[i] < '0' || text[i] > '9') return false;
+        value = value * 10 + (text[i] - '0');
+        if (value > 2147483648LL) return false;
+    }
+    if (!negative && value > 2147483647LL) return false;
+    *nonZero = value != 0;
+    return true;
+}
+
+TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
+{
+    QList<QByteArray> inputs = {
+        "", " ", "\t\n", "0", "1", "-1", "+1", "-0", "+0", "00", "007", " 1 ", "\n0\n", "false", "true", "1 2", "--1",
+        "+-1", "- 1", "1-", "0x1", "1e3", "0.5", "2147483647", "2147483648", "-2147483648", "-2147483649",
+        "99999999999", "000000000001", "a", "1a",
+    };
+    static const char alphabet[] = " \t\n+-0123456789aefx01";
+    quint32 state = 0x2545F491u;
+    for (int i = 0; i < 240; ++i)
+    {
+        state = state * 1664525u + 1013904223u;
+        const int length = int((state >> 24) % 7u);
+        QByteArray text;
+        for (int k = 0; k < length; ++k)
+        {
+            state = state * 1664525u + 1013904223u;
+            text += alphabet[(state >> 24) % (sizeof(alphabet) - 1)];
+        }
+        inputs << text;
+    }
+
+    int index = 0;
+    for (const QByteArray & text : inputs)
+    {
+        bool nonZero = false;
+        const bool integer = exactFlagInteger(text, &nonZero);
+        const bool baseValue = (bool)QString::fromLatin1(text).toInt();
+        ASSERT_EQ(integer && nonZero, baseValue);   // the oracle is base's rule
+
+        const QByteArray element = QByteArrayLiteral("<lookAssistEnabled>") + text
+                                 + QByteArrayLiteral("</lookAssistEnabled>");
+        const QByteArray extension = (index++ % 2) ? QByteArrayLiteral("1") : QByteArrayLiteral("0");
+        const QByteArray walked[] = {
+            indentedFlagReceipt(element),
+            QByteArrayLiteral("<receipt version=\"4\">") + element + QByteArrayLiteral("<cutIn>2</cutIn></receipt>"),
+            QByteArrayLiteral("<receipt version=\"4\" xmlns:x=\"urn:metadata\">\n") + element
+                + QByteArrayLiteral("\n<x:lookAssistEnabled>") + extension
+                + QByteArrayLiteral("</x:lookAssistEnabled>\n</receipt>\n"),
+        };
+        for (const QByteArray & receiptText : walked)
+        {
+            ReceiptSettings receipt;
+            ASSERT_TRUE(loadReceiptText(receiptText, &receipt));
+            ASSERT_EQ(baseValue, receipt.lookAssistEnabled());
+        }
+
+        ReceiptSettings scanned;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral("<receipt version=\"4\"><cutIn>1</cutIn><cutOut>1</cutOut>")
+                                    + element + QByteArrayLiteral("</receipt>"), &scanned));
+        ASSERT_EQ(integer ? nonZero : true, scanned.lookAssistEnabled());
+    }
 }
 
 // r4 (r4 adversary A1 on 07462a6a): text around a child element (mixed content) is no scalar either. The scan read
@@ -418,16 +586,15 @@ static const QString kOptOutApply = QStringLiteral(
     "    bool lookAssistDirect = true;\n"
     "    if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )\n"
     "        receipt->setLookAssistEnabled( lookAssistDirect );");
-// r4 (sol r3 B1): both handlers read the value through the scan's own rule, so an element with no integer in it keeps
-// the current value in the walk exactly as in the scan. r6 (sol r5 B1): both handlers take a value only from a direct
-// child of the receipt, so the GUI reader (no console seam) is pinned to the batch reader's guarded handler.
+// r6 (sol r5 B1): both handlers take a value only from a direct child of the receipt, so the GUI reader (no console
+// seam) is pinned to the batch reader's guarded handler. r10 (fable r5 B1): both handlers read the value with base's
+// rule through the one shared helper, (bool)toInt() of the text, so text with no integer in it is OFF in the batch
+// (CDNG and rendered) and GUI readers alike; r4's skip-on-no-integer stays only in the scan, for elements base never read.
 static const QString kOptOutHandler = QStringLiteral(
     "            optOutWatch.sawLookAssistEnabled( Rxml );\n"
-    "            bool lookAssistOn = true;\n"
     "            const QString lookAssistText = Rxml->readElementText();\n"
-    "            if( optOutWatch.atDirectChild()\n"
-    "             && ReceiptXmlWalk::lookAssistEnabledValue( lookAssistText, &lookAssistOn ) )\n"
-    "                receipt->setLookAssistEnabled( lookAssistOn );");
+    "            if( optOutWatch.atDirectChild() )\n"
+    "                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );");
 
 // r3 (r2 adversary A3 on 40efaff7): the opt-out scan re-reads the bytes the walk parsed, never the file, so a file
 // saved between two reads cannot mix two versions. Every caller of the two element readers parses a QBuffer filled
@@ -450,9 +617,15 @@ TEST(ReceiptLoader, TheOptOutScanReadsTheWalksOwnBytes)
     // r4 (r4 adversary A1): the scan reads the element token by token, so a child inside it is seen (readElementText
     // with SkipChildElements kept the text around a skipped child); A2's later scalar is still reached (pinned above).
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("readElementText(")));
-    ASSERT_TRUE(helper.indexOf(QStringLiteral("!childElement && lookAssistEnabledValue( text, &on )")) >= 0);
-    // r4 (sol r3 B1): the scan reads a child's value with the handlers' rule, never a bare toInt() of any text.
-    ASSERT_TRUE(helper.indexOf(QStringLiteral("lookAssistEnabledValue( text, &on )")) >= 0);
+    // r10 (fable r5 B1): base's rule is one helper, byte for byte base's expression; the scan reads an element the walk
+    // read with it, and an element only the scan reaches with r4's integer-only rule (sol r3 B1), never toInt() bare.
+    ASSERT_TRUE(helper.indexOf(QStringLiteral(
+        "inline bool lookAssistEnabledBaseValue( const QString &text )\n{\n    return (bool)text.toInt();\n}")) >= 0);
+    ASSERT_EQ(1, countOf(helper, QStringLiteral("toInt()")));
+    ASSERT_TRUE(helper.indexOf(QStringLiteral(
+        "if( walkedElement ) lastValue = lookAssistEnabledBaseValue( text ) ? 1 : 0;")) >= 0);
+    ASSERT_TRUE(helper.indexOf(QStringLiteral(
+        "else if( lookAssistEnabledValue( text, &on ) ) lastValue = on ? 1 : 0;")) >= 0);
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("text.toInt() != 0")));
 
     QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
