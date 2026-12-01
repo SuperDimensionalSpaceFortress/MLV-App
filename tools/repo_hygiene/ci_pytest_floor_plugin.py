@@ -109,6 +109,48 @@ def _code(item):  # noqa: ANN001, ANN202 (pytest.Item -> CodeType | None)
     return code if code is not None and hasattr(code, "co_filename") else None
 
 
+def _same_code(a, b) -> bool:  # noqa: ANN001
+    """Two code objects compiled from the same source text: same bytecode, names and constants."""
+    if (a.co_code, a.co_names, a.co_varnames, a.co_name, a.co_firstlineno) != \
+            (b.co_code, b.co_names, b.co_varnames, b.co_name, b.co_firstlineno) or len(a.co_consts) != len(b.co_consts):
+        return False
+    for x, y in zip(a.co_consts, b.co_consts):
+        if hasattr(x, "co_code") or hasattr(y, "co_code"):
+            if not (hasattr(x, "co_code") and hasattr(y, "co_code") and _same_code(x, y)):
+                return False
+        elif type(x) is not type(y) or (x != y and x == x):  # NaN equals nothing, itself included
+            return False
+    return True
+
+
+def _codes_in(code):  # noqa: ANN001, ANN202
+    yield code
+    for const in code.co_consts:
+        if hasattr(const, "co_code"):
+            yield from _codes_in(const)
+
+
+def _source_codes(filename: str, config) -> list:  # noqa: ANN001
+    """The module code objects of ``filename``'s own text: compiled plainly, and with pytest's
+    assertion rewriting as pytest imports a test module; [] when the file cannot be read or parsed."""
+    import ast
+
+    try:
+        source = Path(filename).read_bytes()
+        trees = [ast.parse(source, filename), ast.parse(source, filename)]
+    except (OSError, SyntaxError, ValueError):
+        return []
+    codes = [compile(trees[0], filename, "exec", dont_inherit=True)]
+    try:
+        from _pytest.assertion.rewrite import rewrite_asserts
+
+        rewrite_asserts(trees[1], source, filename, config)
+        codes.append(compile(trees[1], filename, "exec", dont_inherit=True))
+    except Exception:  # noqa: BLE001 (a rewrite this pytest cannot do: the plain compile still counts)
+        pass
+    return codes
+
+
 def _key(item, module: str) -> str:  # noqa: ANN001
     obj = getattr(item, "obj", None)
     obj = getattr(obj, "__func__", obj)
@@ -124,6 +166,7 @@ class _Recorder:
         self.rows: dict[str, dict] = {}
         self.items: dict[str, object] = {}  # node id -> the very item object the row was read from
         self.codes: dict[str, object] = {}  # node id -> the code object its body runs
+        self._sources: dict[str, list] = {}  # file name -> code objects its own text compiles to
         self.base = Path(str(config.invocation_params.dir)).resolve()
         self.root = Path(str(config.rootpath)).resolve()
         self.tool = self._claim_tool()
@@ -146,6 +189,21 @@ class _Recorder:
         if code is self._expect:
             self._started = True
 
+    def _code_module(self, code) -> str:  # noqa: ANN001
+        """The dotted module of the file ``code`` was compiled from, once its bytecode matches a
+        function that file's own text compiles to at the same line; a ``!`` marker no step owns
+        otherwise (adversary r4 pass 10 A2: another file's text compiled under this file's name)."""
+        if code is None:
+            return ""
+        dotted = _dotted(code.co_filename, self.base)
+        if code.co_filename not in self._sources:
+            self._sources[code.co_filename] = _source_codes(code.co_filename, self.config)
+        for module_code in self._sources[code.co_filename]:
+            if any(_same_code(code, own) for own in _codes_in(module_code)
+                   if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno):
+                return dotted
+        return f"!source-mismatch={dotted}"
+
     def pytest_collection_finish(self, session) -> None:  # noqa: ANN001
         for item in session.items:
             module = _module(item, self.base, self.root)
@@ -153,7 +211,7 @@ class _Recorder:
             self.items[item.nodeid] = item
             self.codes[item.nodeid] = code
             self.rows[item.nodeid] = {"module": module,
-                                      "code": _dotted(code.co_filename, self.base) if code is not None else "",
+                                      "code": self._code_module(code),
                                       "key": _key(item, module),
                                       "reached": False, "called": False, "skipped": False, "failed": False}
 

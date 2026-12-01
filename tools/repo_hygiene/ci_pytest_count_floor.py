@@ -128,6 +128,24 @@ def owning_step(classname: str, steps: dict) -> str | None:
     return best
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def owning_file_step(module: str, steps: dict, root: Path = REPO_ROOT) -> str | None:
+    """``owning_step`` for a record row, whose name is a test FILE's dotted module: a pinned name
+    that is itself a ``.py`` file under ``root`` owns that file only, never a directory beside it
+    with the same name (adversary r4 pass 10 A1: test_demote_factory_bridge/foreign_tests.py)."""
+    best, best_len = None, -1
+    for step, entry in steps.items():
+        for pinned in entry["modules"]:
+            if module == pinned or (
+                module.startswith(pinned + ".") and not root.joinpath(*pinned.split(".")).with_suffix(".py").is_file()
+            ):
+                if len(pinned) > best_len:
+                    best, best_len = step, len(pinned)
+    return best
+
+
 def record_rows(record_text: str) -> list[dict]:
     """The rows of a ci_pytest_floor_plugin.py record; raises ValueError when it is not one."""
     try:
@@ -230,8 +248,8 @@ def floor_problems(step: str, report_text: str | None, baseline: object, record_
     # every record row by the file its test's own code was compiled from (r4: pass 8 A3, pass 9 A2:
     # another file's functions re-parented under, or exported through, this step's module).
     steps = baseline["steps"]  # type: ignore[index]
-    foreign = [row["module"] for row in rows if owning_step(row["module"], steps) != step]
-    foreign += [f"code:{row['code']}" for row in rows if owning_step(row["code"], steps) != step]
+    foreign = [row["module"] for row in rows if owning_file_step(row["module"], steps) != step]
+    foreign += [f"code:{row['code']}" for row in rows if owning_file_step(row["code"], steps) != step]
     foreign += [address for address in addresses if owning_step(address, steps) != step]
     if foreign:
         problems.append(

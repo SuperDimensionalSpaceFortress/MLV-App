@@ -67,11 +67,15 @@ def record_from_junit(report: str) -> str | None:
             # A collection report (a module skipped or broken at import) is no test item, so the
             # real plugin writes no row for it (adversary r2 pass 6 A2).
             continue
-        module = case.get("classname") or ""
+        # The plugin's row names the test's FILE module; a junit classname may end in its class.
+        parts = (case.get("classname") or "").split(".")
+        while len(parts) > 1 and parts[-1][:1].isupper():
+            parts.pop()
+        module = ".".join(parts)
         rows.append({
             "module": module,
             "code": module,
-            "key": f"{module}|{case.get('name')}",
+            "key": f"{case.get('classname')}|{case.get('name')}",
             "reached": True,
             "called": case.find("properties/property[@name='synthetic-called']") is not None,
             "skipped": case.find("skipped") is not None,
