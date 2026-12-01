@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -1921,12 +1922,21 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         return (f"    if ($env:{env} -and $GateLog -and $Line -match $env:{env} -and -not (Test-Path variable:script:WvqLock)) {{ $script:WvqLock = [IO.File]::Open($GateLog, "
                 "[IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }\n")
 
+    # CI-FLAKE-VENUE-CLAIM-FIFO-TIMING-1: a third seam, in Get-GateCount after its last hard-cutoff ask (the listing is then a read already in flight): WVQ_READ_HOLD_PAST_SEC holds a
+    # running\ read that starts before the hard cutoff until that many seconds past it, as a stalled runner holds one (hosted runs 46633831989 and 46398519393: the gate's last read
+    # straddled the cutoff and the gate ended GATE_BUSY, not GATE_CUTOFF phase=gate-read).
+    READ_HOLD_ANCHOR = "    if (Test-HardCutoffPassed) { return $null }\n    try {\n"
+    READ_HOLD_SEAM = ("    if ($env:WVQ_READ_HOLD_PAST_SEC -and $null -ne $hardCutoff -and $Dir -like '*\\running') { $wvqLeft = ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds; "
+                      "if ($wvqLeft -gt 0) { Start-Sleep -Milliseconds ([int](($wvqLeft + [double]$env:WVQ_READ_HOLD_PAST_SEC) * 1000)) } }\n")
+
     def seamed_log_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
         text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertEqual(text.count(self.STALL_ANCHOR), 1, "the stall seam anchors on Write-Gate's first statement")
         self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1, "the lock seam anchors on Write-Gate's append")
         text = text.replace(self.STALL_ANCHOR, self.STALL_ANCHOR + self.STALL_TEXT + self.lock_seam("WVQ_LOCK_BEFORE"))
         text = text.replace(self.LOCK_AFTER_ANCHOR, self.LOCK_AFTER_ANCHOR + self.lock_seam("WVQ_LOCK_AFTER"))
+        self.assertEqual(text.count(self.READ_HOLD_ANCHOR), 1, "the read-hold seam anchors on Get-GateCount's last cutoff ask before its listing")
+        text = text.replace(self.READ_HOLD_ANCHOR, self.READ_HOLD_ANCHOR + self.READ_HOLD_SEAM)
         root = self.case / f"fake-tree-{name}"
         dv = root / "dual-venue"
         quiet = copy_with_siblings(QUIET, dv, self.fake_job_runtime(text))
@@ -1944,14 +1954,20 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         # r11 pass 2 (adversary-6b6d0739.json A1): a busy gate polls up to the hard cutoff, and the share read after that poll no longer starts (no new step after the cutoff), so
         # the busy row with a cutoff ends on the gate's own cutoff refusal; still exit 3, still on stdout whatever the log does. The stall seam matches that line now.
         gate_read_line = r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=gate-read"
+        # CI-FLAKE-VENUE-CLAIM-FIFO-TIMING-1: which of the two busy-gate refusals ends a 1 s poll depends on whether the runner finishes the last read before the cutoff (hosted runs
+        # 46633831989, 46398519393: a read straddled it and the gate ended GATE_BUSY). Each busy row with a cutoff now COUNTS its reads: -GatePollSec 30 polls once, so the gate
+        # makes exactly ONE share read, 20 s before the cutoff, and its next read is the refused one (gate-read); gate-busy-read-in-flight holds that one read until 1 s past the
+        # cutoff (a stalled runner), so it ends GATE_BUSY, and still with one read (none STARTS past the cutoff).
+        busy_cut_line = r"(?m)^GATE_BUSY quiet-probe waitedSec=\d+"
         cases = (
-            # name, queue busy, hard cutoff seconds out (None: no cutoff, -MaxGateSec 3), seam env, the refusal line
-            ("um-run-waits-log-held", False, 9, {"WVQ_LOCK_AFTER": r"^GATE quiet-probe "}, um_line),
-            ("um-run-waits-append-stalls", False, 9, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, um_line),
-            ("gate-busy-append-stalls", True, 8, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, gate_read_line),
-            ("gate-busy-log-held-no-cutoff", True, None, {"WVQ_LOCK_BEFORE": r"^GATE_BUSY "}, busy_line),
+            # name, queue busy, hard cutoff seconds out (None: no cutoff, -MaxGateSec 3), -GatePollSec, seam env, the refusal line, GATE lines (None: not counted)
+            ("um-run-waits-log-held", False, 9, 1, {"WVQ_LOCK_AFTER": r"^GATE quiet-probe "}, um_line, None),
+            ("um-run-waits-append-stalls", False, 9, 1, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, um_line, None),
+            ("gate-busy-append-stalls", True, 20, 30, {"WVQ_STALL_PATTERN": r"^GATE_CUTOFF "}, gate_read_line, 1),
+            ("gate-busy-read-in-flight-append-stalls", True, 20, 30, {"WVQ_STALL_PATTERN": r"^GATE_BUSY ", "WVQ_READ_HOLD_PAST_SEC": "1"}, busy_cut_line, 1),
+            ("gate-busy-log-held-no-cutoff", True, None, 1, {"WVQ_LOCK_BEFORE": r"^GATE_BUSY "}, busy_line, None),
         )
-        for name, busy, cutoff_sec, env, want_line in cases:
+        for name, busy, cutoff_sec, poll, env, want_line, want_gate_lines in cases:
             with self.subTest(case=name):
                 share = self.case / f"share-656e2caf-{name}"
                 (share / "inbox").mkdir(parents=True)
@@ -1972,7 +1988,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                 if "WVQ_STALL_PATTERN" in seam_env:
                     seam_env["WVQ_STALL_UNTIL"] = (cutoff + timedelta(seconds=30)).isoformat()
                 argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(work / "gate.log"),
-                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-GatePollSec", str(poll), "-RecheckSec", "1", "-ReadAttempts", "1",
                         "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *extra]
                 p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **seam_env})
                 text, hung = self.run_reaped(p, 120)
@@ -1984,6 +2000,8 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                     self.assertNotRegex(text, r"(?m)^GATE_CUTOFF .* phase=before-write", f"the cutoff passed before the gate cleared (host too slow for this case): {text}")
                 self.assertEqual(p.returncode, 3, f"the refusal's gate-log append changed the typed exit 3: {text}")
                 self.assertRegex(text, want_line, text)
+                if want_gate_lines is not None:
+                    self.assertEqual(len(re.findall(r"(?m)^GATE quiet-probe bachelor queued=", text)), want_gate_lines, f"the gate's share reads were not the counted ones: {text}")
                 if cutoff is not None:
                     self.assertLess(ended, cutoff + timedelta(seconds=6), f"the refusal's gate-log append held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
                 self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
@@ -2433,10 +2451,12 @@ $phase = (Get-Content -LiteralPath $A.path -Raw | ConvertFrom-Json).phase
 [pscustomobject]@{ state = $r.state; granted = [bool]$r.granted; phase = $phase; note = [string]$r.note; ticket = $A.name; elapsed = $elapsed } | ConvertTo-Json -Compress
 """
 
-    def run_flip_with_a_foreign_handle(self, release_after_sec: float | None, phase: str = "cooldown", template: str | None = None) -> dict:
+    def run_flip_with_a_foreign_handle(self, release_after_sec: float | None, phase: str = "cooldown", template: str | None = None, module: Path | None = None) -> dict:
         # a handle opened WITHOUT FileShare.Delete (CPython's open() on Windows shares read and write, not delete) on the older waiter's ticket makes the heartbeat's rename-over fail
         import threading
         ready, held = self.case / "flip-ready.txt", self.case / "flip-held.txt"
+        for f in (ready, held):   # a second call in one test (subtests) must not see the first call's hand-off files
+            f.unlink(missing_ok=True)
         stop = threading.Event()
         def holder() -> None:
             t0 = time.time()
@@ -2455,7 +2475,7 @@ $phase = (Get-Content -LiteralPath $A.path -Raw | ConvertFrom-Json).phase
         th = threading.Thread(target=holder, daemon=True)
         th.start()
         try:
-            return self.ps((template or self.FLIP_BUSY).replace("@@READY@@", str(ready)).replace("@@HELD@@", str(held)).replace("@@PHASE@@", phase))
+            return self.ps((template or self.FLIP_BUSY).replace("@@READY@@", str(ready)).replace("@@HELD@@", str(held)).replace("@@PHASE@@", phase), module)
         finally:
             stop.set()
             th.join(timeout=70)
@@ -2577,17 +2597,60 @@ $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d -StaleAfterSec
 [IO.File]::WriteAllText('@@READY@@', $A.path)
 $t0 = [DateTime]::UtcNow
 while (-not (Test-Path -LiteralPath '@@HELD@@') -and ([DateTime]::UtcNow - $t0).TotalSeconds -lt 30) { Start-Sleep -Milliseconds 50 }
+$global:SeamSteps = [Collections.Generic.List[string]]::new(); $global:SeamRenameHoldMs = @@HOLD@@
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $r = Update-VenueTicket -Ticket $A -Phase 'waiting' -BudgetSec 0.3
-[pscustomobject]@{ result = [string]$r; elapsed = $sw.Elapsed.TotalSeconds } | ConvertTo-Json -Compress
+[pscustomobject]@{ result = [string]$r; elapsed = $sw.Elapsed.TotalSeconds; steps = @($global:SeamSteps) } | ConvertTo-Json -Compress
 """
+    # CI-FLAKE-VENUE-CLAIM-FIFO-TIMING-1: the update's own budget clock ($clock), read by a seam in a module COPY at each budget ask before an attempt (ASK), after it lets the attempt
+    # start (START), and at each back-off (SLEEP: the clock before Get-VenueBackoffMs read it, and the milliseconds it chose). $global:SeamRenameHoldMs holds the FIRST rename that
+    # many ms after Write-VenueTicketAtomic's last budget ask (a step already in flight, as a stalled runner holds one).
+    BUDGET_SEAMS = (
+        ("        if ($attempt -gt 1) { Start-Sleep -Milliseconds (Get-VenueBackoffMs ($attempt - 1) $clock $BudgetSec) }",
+         "        if ($attempt -gt 1) { $seamAt = $clock.Elapsed.TotalSeconds; $seamMs = Get-VenueBackoffMs ($attempt - 1) $clock $BudgetSec; "
+         "$global:SeamSteps.Add('SLEEP ' + $attempt + ' ' + $seamAt.ToString('R', [Globalization.CultureInfo]::InvariantCulture) + ' ' + $seamMs); Start-Sleep -Milliseconds $seamMs }"),
+        ("        if ($BudgetSec -gt 0 -and $clock.Elapsed.TotalSeconds -ge $BudgetSec) { break }\n",
+         "        $global:SeamSteps.Add('ASK ' + $attempt + ' ' + $clock.Elapsed.TotalSeconds.ToString('R', [Globalization.CultureInfo]::InvariantCulture))\n"
+         "        if ($BudgetSec -gt 0 -and $clock.Elapsed.TotalSeconds -ge $BudgetSec) { break }\n"
+         "        $global:SeamSteps.Add('START ' + $attempt)\n"),
+        ("        [IO.File]::Move($tmp, $Path, $true)",
+         "        if ($global:SeamRenameHoldMs -gt 0) { Start-Sleep -Milliseconds $global:SeamRenameHoldMs; $global:SeamRenameHoldMs = 0 }\n        [IO.File]::Move($tmp, $Path, $true)"),
+    )
 
     def test_a_ticket_update_with_a_budget_starts_no_attempt_and_sleeps_no_back_off_past_it(self) -> None:
         # r7 adversary A6: Request-VenueClaim admitted a whole five-attempt update while less than one attempt's budget remained, so a flip could land after its 2 s. Update-VenueTicket
         # now takes -BudgetSec: with the rename refused for good, it answers BUSY inside the budget (plus one attempt), never the full five attempts and their back-offs.
-        r = self.run_flip_with_a_foreign_handle(None, template=self.BUDGET_BUSY)
-        self.assertEqual(r["result"], "BUSY")
-        self.assertLess(r["elapsed"], 0.5, f"an update given 0.3 s ran on past it: {r}")
+        # CI-FLAKE-VENUE-CLAIM-FIFO-TIMING-1: bounded on the update's OWN clock and on counted attempts, never on the runner's wall time (a hosted runner held one in-flight step and the
+        # whole call took 1.02 s, run 46412812828). An ASK read at or past the budget comes before the product's own ask, so no START may follow it; a SLEEP that sleeps at all ends
+        # inside the budget. 'held-rename': the first rename is held 1 s in flight, past the 0.3 s budget, so exactly ONE attempt starts and the next back-off sleeps nothing.
+        budget = 0.3
+        text = MODULE.read_text(encoding="utf-8")
+        for anchor, _ in self.BUDGET_SEAMS:
+            self.assertEqual(text.count(anchor), 1, f"seam anchor moved: {anchor!r}")
+        for anchor, seam in self.BUDGET_SEAMS:
+            text = text.replace(anchor, seam)
+        mod = copy_with_siblings(MODULE, Path(tempfile.mkdtemp(prefix="seam-budget-", dir=self.case)), text)
+        for name, hold_ms in (("free-running", 0), ("held-rename", 1000)):
+            with self.subTest(case=name):
+                r = self.run_flip_with_a_foreign_handle(None, template=self.BUDGET_BUSY.replace("@@HOLD@@", str(hold_ms)), module=mod)
+                self.assertEqual(r["result"], "BUSY", r)
+                steps = [s.split() for s in r["steps"]]
+                asks = {int(s[1]): float(s[2]) for s in steps if s[0] == "ASK"}
+                starts = [int(s[1]) for s in steps if s[0] == "START"]
+                sleeps = [(int(s[1]), float(s[2]), int(s[3])) for s in steps if s[0] == "SLEEP"]
+                self.assertTrue(starts and starts[0] == 1 and len(starts) <= 5, r)
+                for n in starts:
+                    self.assertLess(asks[n], budget, f"attempt {n} started although the budget clock read {asks[n]} s before the update's own ask: {r}")
+                for n, at, ms in sleeps:
+                    if ms > 0:
+                        self.assertLessEqual(at + ms / 1000.0, budget + 1e-9, f"the back-off before attempt {n} slept past the budget: {r}")
+                if hold_ms:
+                    self.assertEqual(starts, [1], f"an attempt started after the held rename had spent the budget: {r}")
+                    self.assertGreaterEqual(asks.get(2, 0.0), hold_ms / 1000.0, f"the ask after the held rename did not see the hold: {r}")
+                    self.assertEqual([ms for n, _, ms in sleeps], [0], f"a back-off slept after the budget was spent: {r}")
+                else:
+                    # an update with no budget sleeps 40+80+120+160 ms: with one, the back-offs fit inside it
+                    self.assertLessEqual(sum(ms for _, _, ms in sleeps) / 1000.0, budget, r)
 
     def test_the_phase_flip_retry_of_a_request_stays_inside_its_two_second_bound(self) -> None:
         # r7 adversary A6 (the request level): a flip that cannot land is still QUEUED, within about 2 s (the unbounded reads after it are not part of the bound).
