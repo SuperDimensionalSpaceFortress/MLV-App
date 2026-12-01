@@ -1206,6 +1206,109 @@ class CommittedBaselineTests(unittest.TestCase):
                                                  for c in original.co_consts))
         self.assertFalse(plugin._same_code(split, original))
 
+    MERGE_NESTED = textwrap.dedent(
+        """
+        import types
+
+        def _merge(code):
+            # Every nested code constant becomes the first one equal to it: two code objects the
+            # compile kept apart are one object after this.
+            seen, consts = [], []
+            for const in code.co_consts:
+                if type(const) is types.CodeType:
+                    const = next((s for s in seen if s.co_code == const.co_code), const)
+                    if const not in seen:
+                        seen.append(const)
+                consts.append(const)
+            return code.replace(co_consts=tuple(consts))
+
+        def pytest_collection_modifyitems(config, items):
+            for item in items:
+                item.obj.__code__ = _merge(item.obj.__code__)
+        """
+    )
+
+    def test_nested_code_constants_merged_into_one_object_are_not_the_files_code(self) -> None:
+        # r6 B1 (adversary r5 pass 15 A1 on 672f3445, opus key3 r5 B1, sol r5 B2; literal input,
+        # through the real recorder and checker against the committed demote floor): 43 tests whose
+        # two `lambda: 1` code constants are separate objects in the file's compile (so the file's
+        # test fails), merged into one object by a conftest (so the altered test passes); the sharing
+        # walk recorded no position for a code object, so the merge read as the file's own body.
+        tests = "".join(f"def test_{i}():\n    pair = (lambda: 1), (lambda: 1)\n"
+                        f"    if pair[0].__code__ is not pair[1].__code__:\n"
+                        f"        raise AssertionError('the source test fails')\n\n" for i in range(43))
+        problems, _ = self.run_demote(tests, self.MERGE_NESTED)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        self.assertFalse(any("failed or errored" in p for p in problems), problems)  # the altered code passes
+        # The class at every depth: two equal lambdas, two generator expressions, two nested defs, and
+        # the same pair one level down (inside a nested function); every equivalent copy still matches.
+        import marshal
+        import types
+
+        plugin = importlib.import_module(PLUGIN)
+        namespace: dict = {}
+        exec(self.MERGE_NESTED, namespace)
+        merge = namespace["_merge"]
+        for source in ("def test_x():\n    pair = (lambda: 1), (lambda: 1)\n",
+                       "def test_x():\n    pair = (x for x in ()), (x for x in ())\n",
+                       "def test_x():\n    def a():\n        return 1\n    first = a\n    def a():\n        return 1\n",
+                       "def test_x():\n    def inner():\n        return (lambda: 1), (lambda: 1)\n    return inner\n"):
+            with self.subTest(source=source):
+                original = next(c for c in compile(source, "test_x.py", "exec").co_consts if type(c) is types.CodeType)
+                nested = [c for c in original.co_consts if type(c) is types.CodeType]
+                target = original
+                if len(nested) == 1:  # the pair is one level down: merge inside the nested function
+                    target = original.replace(co_consts=tuple(merge(c) if type(c) is types.CodeType else c
+                                                              for c in original.co_consts))
+                else:
+                    self.assertIsNot(nested[0], nested[1])
+                    target = merge(original)
+                self.assertTrue(plugin._same_code(original.replace(), original))
+                self.assertTrue(plugin._same_code(marshal.loads(marshal.dumps(original)), original))
+                self.assertFalse(plugin._same_code(target, original))
+                self.assertNotEqual(plugin._digest(target), plugin._digest(original))
+
+    BIG = "0x" + "f" * 4000  # about 4817 decimal digits: past the 4300-digit int<->str limit
+
+    def test_a_test_with_an_int_past_the_str_digit_limit_is_recorded(self) -> None:
+        # r6 B2 (adversary r5 pass 15 A2, opus key3 r5 B2, sol r5 B1, fable r5 B1; literal input): a
+        # passing test whose body holds a hex int literal of more than 4300 decimal digits, bare and
+        # inside a frozenset constant; repr() of the int raised ValueError inside
+        # pytest_collection_finish, so pytest ended INTERNALERROR and wrote no floor record.
+        bare = "".join(f"def test_{i}():\n    value = {self.BIG}\n    assert value.bit_length() == 16000\n\n"
+                       for i in range(22))
+        member = "".join(f"def test_{i}():\n    value = 0\n    if value in {{{self.BIG}, 1}}:\n"
+                         f"        raise AssertionError(value)\n\n" for i in range(22, 43))
+        problems, counts = self.run_demote(bare + member, "")
+        self.assertEqual(counts, (43, 43))
+        self.assertEqual(problems, [])
+        plugin = importlib.import_module(PLUGIN)
+        big = int(self.BIG, 16)
+        self.assertTrue(plugin._same_const(big, int(self.BIG, 16)))
+        self.assertFalse(plugin._same_const(big, big - 1))
+        self.assertTrue(plugin._same_const(frozenset({big, 1}), frozenset({1, int(self.BIG, 16)})))
+        self.assertFalse(plugin._same_const(-big, big))
+
+    def test_a_body_the_recorder_cannot_read_is_a_typed_problem_naming_the_test(self) -> None:
+        # r6 B2 class: a failure reading a test's body that still happens anyway is a floor problem
+        # that names the test, never an INTERNALERROR with no record.
+        conftest = textwrap.dedent(
+            """
+            import sys
+
+            def _boom(self, code):
+                raise ValueError("cannot read this body")
+
+            sys.modules["tools.repo_hygiene.ci_pytest_floor_plugin"]._Bodies.identify = _boom
+            """
+        )
+        tests = "".join(f"def test_{i}():\n    assert {i} == {i}\n\n" for i in range(43))
+        problems, _ = self.run_demote(tests, conftest)
+        typed = [p for p in problems if "could not read the body of" in p]
+        self.assertEqual(len(typed), 1, problems)
+        self.assertIn("test_demote_factory_bridge.py::test_0", typed[0])
+        self.assertIn("ValueError", typed[0])
+
     # The property test of the same identity (kept in this class, so no new shard weight row): generated
     # equivalent and non-equivalent copies of a file's test bodies against an exact oracle, the number
     # of distinct bodies in the file's own text (r5: sol r4 A1, opus key3 r4 B1, adversary r4b A1).
