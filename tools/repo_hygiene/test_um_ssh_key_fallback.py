@@ -346,6 +346,105 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), "", text)
                 self.assertIn("-KeyPath (empty)", text)
 
+    # ---- adversary r2 pass on 56023fc1 (sol) A1 + advisory A2, fixed in r3 ------------------------------
+
+    @staticmethod
+    def _unmapped_letter():
+        for letter in "QRSTUVWXYJKLMNOP":
+            if not os.path.exists(letter + ":\\"):
+                return letter
+        return None
+
+    def _traced(self, script_args, env_extra=None):
+        """Run um-ssh.ps1 under Trace-Command (PathResolution, LocationGlobber), the session path API's own
+        tracer, and return (rc, stdout+stderr, trace text). A recording seam with no change to the script."""
+        trace = self.tmp / ("trace-%d.txt" % len(list(self.tmp.glob("trace-*.txt"))))
+        quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in script_args)
+        inner = ("Trace-Command -Name PathResolution,LocationGlobber -FilePath '%s' -Expression { & '%s' %s }; "
+                 "exit $LASTEXITCODE") % (str(trace).replace("'", "''"), str(self.script).replace("'", "''"), quoted)
+        env = dict(os.environ, USERPROFILE=str(self.profile))
+        env.pop("MLV_UM_SSH_KEY", None)
+        env.update(env_extra or {})
+        result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+        text = result.stdout + result.stderr
+        self.assertTrue(trace.is_file(), "Trace-Command wrote no trace file\n" + text)
+        return result.returncode, text, trace.read_text(encoding="utf-8", errors="replace")
+
+    def test_R3A1_control_the_trace_records_the_session_path_api(self):
+        """Control for the R3A1 negatives: a relative key still goes through the session path API, and the trace
+        shows it. Without this, an empty trace would pass the negatives vacuously."""
+        rc, text, trace = self._traced(["-Command", "x", "-ResolveKeyOnly", "-SshPath", "none.exe",
+                                        "-KeyPath", "rel\\um_r3_control_marker"])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("um_r3_control_marker", trace)
+
+    def test_R3A1_a_rooted_drive_letter_or_unc_key_never_reaches_the_session_path_api(self):
+        """r2 pass 6 A1: GetUnresolvedProviderPathFromPSPath ran before the bounded File.Exists wait. For a drive
+        letter that is not a PSDrive it auto-mounts the drive (a volume lookup that a stalled share holds past
+        -TimeoutSeconds). A rooted drive-letter path, a drive-relative path on such a letter and a UNC path are
+        resolved as strings only; the trace must not show the session API looking at them."""
+        letter = self._unmapped_letter()
+        if not letter:
+            self.skipTest("no unmapped drive letter on this host")
+        unc = "\\\\localhost\\um_r3_no_share\\um_r3_unc_marker_id"
+        cases = [
+            ("env rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":\\um_r3_env_marker\\id"}),
+            ("explicit rooted", ["-Command", "x", "-KeyPath", letter + ":\\um_r3_kp_marker\\id"], {}),
+            ("explicit drive-relative", ["-Command", "x", "-KeyPath", letter + ":um_r3_drel_marker_id"], {}),
+            ("env forward-slash rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":/um_r3_fwd_marker/id"}),
+            ("explicit UNC", ["-Command", "x", "-KeyPath", unc], {}),
+            ("env UNC", ["-Command", "x"], {"MLV_UM_SSH_KEY": unc}),
+        ]
+        for name, args, env_extra in cases:
+            with self.subTest(case=name):
+                rc, text, trace = self._traced(args + ["-ResolveKeyOnly", "-SshPath", "none.exe",
+                                                       "-TimeoutSeconds", "30"], env_extra)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("private key not found", text)
+                hits = [l for l in trace.splitlines()
+                        if "um_r3_" in l or l.rstrip().endswith("Drive Name: " + letter)]
+                self.assertEqual(hits, [], "the session path API looked at the key path\n" + text)
+
+    def test_R3A1_sibling_the_temp_folder_is_joined_as_a_string(self):
+        """Sibling sweep: line 44 joined the known_hosts folder onto GetTempPath() with Join-Path, which looks up
+        the drive (and auto-mounts it) before the key is resolved under the bound."""
+        letter = self._unmapped_letter()
+        if not letter:
+            self.skipTest("no unmapped drive letter on this host")
+        self._place(self.fleet_key)
+        temp = letter + ":\\um_r3_temp_marker\\"
+        rc, text, trace = self._traced(["-Command", "x", "-ResolveKeyOnly", "-SshPath", "none.exe"],
+                                       {"TMP": temp, "TEMP": temp})
+        self.assertEqual(rc, 0, text)
+        hits = [l for l in trace.splitlines() if "um_r3_" in l or l.rstrip().endswith("Drive Name: " + letter)]
+        self.assertEqual(hits, [], "the temp folder path went through the session path API\n" + text)
+
+    def test_R3A2_a_provider_qualified_relative_key_path_is_made_absolute(self):
+        """r2 advisory A2 (pass on 61fad817): -KeyPath 'FileSystem::rel\\id' came back as the relative payload."""
+        self._place(self.tmp / "rel" / "id_rel")
+        for spelled in ("FileSystem::rel\\id_rel", "Microsoft.PowerShell.Core\\FileSystem::.\\rel\\id_rel"):
+            with self.subTest(key_path=spelled):
+                self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=spelled)
+
+    def test_R3A1_rooted_keys_still_resolve_on_both_hosts(self):
+        """The string-only route still finds a rooted key, on PowerShell 7 and Windows PowerShell 5.1."""
+        self._place(self.env_key)
+        self._place(self.explicit_key)
+        shells = [("pwsh", None)]
+        winps = shutil.which("powershell")
+        if winps:
+            shells.append(("powershell 5.1", winps))
+        dotted = str(self.tmp / "explicit dir" / ".." / "explicit dir" / "id_explicit")
+        for label, shell in shells:
+            with self.subTest(shell=label, case="env"):
+                self._assert_chosen(self.env_key, shell=shell, env_key=self.env_key)
+            with self.subTest(shell=label, case="dotted explicit"):
+                self._assert_chosen(self.explicit_key, shell=shell, key_path=dotted)
+            with self.subTest(shell=label, case="forward slashes"):
+                self._assert_chosen(self.explicit_key, shell=shell, key_path=str(self.explicit_key).replace("\\", "/"))
+
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
         self.assertNotIn("# RUN ON THE VM.", text)
