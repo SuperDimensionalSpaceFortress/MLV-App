@@ -17,11 +17,14 @@
 #include <QString>
 #include <QUuid>
 
+#include <cstring>
 #include <string>
+#include <vector>
 
 extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
 extern "C" int llrpResetGpuExportBackendForTesting(void);
 extern "C" int llrpGpuExportBackendAttemptedForTesting(void);
+extern "C" int llrpSetGpuReconCreateForTesting(void *(*create)(const char *backend_name));
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -49,7 +52,49 @@ QList<QByteArray> allNames()
     for (const auto &row : kBackendRows) names << row[0] << row[1];
     for (const char *name : kPresetOnly) names << name << QByteArray(name) + "_GUI_MANAGED";
     names << "MLVAPP_EXPERIMENTAL_GL_VIEWPORT" << "MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED" << "MLVAPP_EXPERIMENTAL_GPU_DEBAYER";
+    // r2: the loader's other backend-name and DLL-path sources (llrawproc_gpu_recon_backend_name / _dll_path)
+    names << "MLVAPP_GPU_RECON_BACKEND" << "MLVAPP_GPU_EXPORT_BACKEND" << "MLVAPP_GPU_PLAYBACK_RECON_DLL"
+          << "MLVAPP_GPU_RECON_DLL" << "MLVAPP_GPU_EXPORT_DLL";
     return names;
+}
+
+// r2 (adversary A1 on d1312e56, key3 H6): igpu_recon_cuda.cu igpu_recon_create's own name rule (NULL or exactly "cuda",
+// else NULL before any device call), then a device answer in place of cudaGetDeviceCount. Only the DLL load and the device
+// detection are seamed: the name is whatever llrawproc's real resolution hands to create.
+std::vector<std::string> g_createdNames;
+bool g_cudaDevicePresent = true;
+char g_cudaBackendSentinel;
+
+void *createLikeTheCudaDll(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    if (backendName && std::strcmp(backendName, "cuda") != 0) return nullptr;   // igpu_recon_cuda.cu:1537
+    return g_cudaDevicePresent ? &g_cudaBackendSentinel : nullptr;
+}
+
+// Declared after Scope, so it is torn down first: the loader drops the seamed backend before the seam goes.
+struct CudaDllScope
+{
+    explicit CudaDllScope(bool devicePresent)
+    {
+        g_createdNames.clear();
+        g_cudaDevicePresent = devicePresent;
+        llrpSetGpuReconCreateForTesting(createLikeTheCudaDll);
+    }
+    ~CudaDllScope()
+    {
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        g_createdNames.clear();
+        g_cudaDevicePresent = true;
+    }
+};
+
+std::string createdNames()
+{
+    std::string out;
+    for (const std::string &name : g_createdNames) out += "[" + name + "]";
+    return out;
 }
 
 // Clears every variable the backend can touch for the test and restores the process environment afterwards; isolates the
@@ -319,4 +364,87 @@ TEST(PlaybackBackendApply, TheBreakerReportsALossInThisSessionOnly)
     if (QCoreApplication::instance()) QCoreApplication::processEvents();   // drain the queued handler while isolated
     GpuDeviceLossBreaker::resetForTesting();
     ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+}
+
+// r2, adversary A1 (d1312e56): a GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND a parent process left ("cpu", "CUDA",
+// "cuda " or garbage) used to reach the probe's create (llrawproc.c name resolution), which the CUDA DLL refuses before
+// device detection: a working device read Unavailable, the start fell back to CPU and never retried with cuda. Through
+// the real name resolution; only the DLL load and the device detection are seamed.
+TEST(PlaybackBackendApply, AnInheritedGuiManagedBackendNameNeverReachesTheStartupProbe)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Cuda, playback_backend::Backend::Auto})
+    {
+        for (const char *inherited : {"cpu", "CUDA", "cuda ", "garbage", "cuda"})
+        {
+            Scope scope;
+            CudaDllScope dll(true);
+            playback_backend::writeSetting(setting);
+            qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", QByteArray(inherited));
+            qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", QByteArrayLiteral("1"));
+            playback_backend::applyAtStartup(false, false);
+            ASSERT_EQ(std::string("[cuda]"), createdNames());   // the probe examined the backend the setting selects
+            ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+            assertBackendRows(true);                             // and pinned that same backend for playback
+            ASSERT_QSTR_EQ(setting == playback_backend::Backend::Cuda ? QStringLiteral("CUDA") : QStringLiteral("CUDA (Auto)"),
+                           labelNow());
+            // the playback route's own preload resolves cuda from the applied bundle: a hit, no second create
+            ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+            ASSERT_EQ(std::string("[cuda]"), createdNames());
+        }
+    }
+}
+
+// r2, key3 H6 (d1312e56): the probe used to take its name from MLVAPP_GPU_RECON_BACKEND / MLVAPP_GPU_EXPORT_BACKEND (not
+// requests: they never make a start unmanaged), while the bundle pins MLVAPP_GPU_PLAYBACK_RECON_BACKEND=cuda, so "usable"
+// described a backend playback never loads.
+TEST(PlaybackBackendApply, TheProbeAndTheAppliedBundleNameTheSameBackend)
+{
+    for (const char *source : {"MLVAPP_GPU_RECON_BACKEND", "MLVAPP_GPU_EXPORT_BACKEND"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        qputenv(source, QByteArrayLiteral("xyz"));
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Usable);
+        assertBackendRows(true);
+        ASSERT_EQ(std::string("xyz"), qgetenv(source).toStdString());   // the export path's own choice is not touched
+        ASSERT_EQ(1, llrpGpuPlaybackReconPreloadBackend(nullptr));
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+    }
+}
+
+// r2: with no device the probe still asks for cuda (and only once), falls back to CPU and clears the inherited marked value.
+TEST(PlaybackBackendApply, WithNoDeviceTheProbeStillExaminesCudaAndClearsTheInheritedValue)
+{
+    Scope scope;
+    CudaDllScope dll(false);
+    playback_backend::writeSetting(playback_backend::Backend::Cuda);
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", QByteArrayLiteral("cpu"));
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", QByteArrayLiteral("1"));
+    playback_backend::applyAtStartup(false, false);
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
+    assertBackendRows(false);
+    ASSERT_TRUE(playback_backend::sessionDecision().fellBack);
+}
+
+// r2: a real external override (no GUI-managed marker) is still the user's request: unmanaged, untouched, never probed.
+TEST(PlaybackBackendApply, AnUnmarkedBackendNameIsStillAnExternalOverride)
+{
+    for (const char *value : {"cpu", "cuda", "garbage"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        playback_backend::writeSetting(playback_backend::Backend::Cuda);
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND", QByteArray(value));
+        playback_backend::applyAtStartup(false, false);
+        ASSERT_EQ(std::string(), createdNames());
+        ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
+        ASSERT_EQ(std::string(value), qgetenv("MLVAPP_GPU_PLAYBACK_RECON_BACKEND").toStdString());
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED"));
+        ASSERT_FALSE(playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(QStringLiteral("Environment"), labelNow());
+    }
 }

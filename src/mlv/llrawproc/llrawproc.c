@@ -2207,7 +2207,20 @@ static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
     return proc;
 }
 
-static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2 test-only: stands in for LoadLibrary and the DLL's igpu_recon_create
+ * (device detection) while the backend name still comes from the real resolution below. NULL in the app. */
+typedef void * (*llrawproc_gpu_create_for_testing_fn)(const char * backend_name);
+static llrawproc_gpu_create_for_testing_fn g_llrawproc_gpu_create_for_testing = NULL;
+
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
+{
+    g_llrawproc_gpu_create_for_testing = create;
+    return 1;
+}
+
+/* backend_name_override: NULL resolves the name from the environment (llrawproc_gpu_recon_backend_name). */
+static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     const char * dll_path;
@@ -2224,7 +2237,8 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     }
 
     dll_path = llrawproc_gpu_recon_backend_dll_path(prefer_playback_dll);
-    backend_name = llrawproc_gpu_recon_backend_name(prefer_playback_dll);
+    backend_name = backend_name_override ? backend_name_override
+                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll);
 
     if(g->backend)
     {
@@ -2242,6 +2256,29 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     g->attempted = 1;
     snprintf(g->backend_name, sizeof(g->backend_name), "%s", backend_name);
     snprintf(g->dll_path, sizeof(g->dll_path), "%s", dll_path);
+
+    if(g_llrawproc_gpu_create_for_testing)
+    {
+        /* the in-process fake's function table with the test's create: no DLL, the real name */
+        snprintf(g->dll_resolved_path, sizeof(g->dll_resolved_path), "%s", "<create-for-testing>");
+        g->abi_version = llrawproc_fake_gpu_backend_abi_version;
+        g->describe = llrawproc_fake_gpu_backend_describe;
+        g->set_clip = llrawproc_fake_gpu_backend_set_clip;
+        g->set_luts = llrawproc_fake_gpu_backend_set_luts;
+        g->run = llrawproc_fake_gpu_backend_run;
+        g->last_timing = llrawproc_fake_gpu_backend_last_timing;
+        g->destroy = llrawproc_fake_gpu_backend_destroy;
+        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name);
+        if(!g->backend)
+        {
+            llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
+            return 0;
+        }
+        g->clip_configured = 0;
+        g->luts_configured = 0;
+        g->notch_configured = 0;
+        return 1;
+    }
 
     g->dll = LoadLibraryA(dll_path);
     if(!g->dll)
@@ -2372,7 +2409,12 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return 1;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
+{
+    return llrawproc_gpu_export_backend_available_named(prefer_playback_dll, NULL);
+}
+
+static int llrawproc_gpu_recon_backend_available_guarded_named(int prefer_playback_dll, const char * backend_name)
 {
     int available = 0;
     pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
@@ -2380,9 +2422,14 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
      * call), so a suppressed session reads it as unavailable, under the lock. */
     if(!llrpGpuCudaSuppressed())
-        available = llrawproc_gpu_export_backend_available(prefer_playback_dll);
+        available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     return available;
+}
+
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+{
+    return llrawproc_gpu_recon_backend_available_guarded_named(prefer_playback_dll, NULL);
 }
 
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row B: the playback runs pass prefer_playback_dll=1, so this loads
@@ -4175,6 +4222,13 @@ int llrpResetGpuExportBackendForTesting(void);
 int llrpResetGpuExportBackendForTesting(void)
 {
     return 1;
+}
+
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
+{
+    (void)create;
+    return 0;
 }
 
 int llrpGpuExportBackendAttemptedForTesting(void);
