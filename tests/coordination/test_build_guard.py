@@ -287,6 +287,111 @@ def test_a_make_that_launched_the_guard_is_not_a_peer(box, make_parent, expected
     assert expected in done.stdout, done.stdout + done.stderr
 
 
+# --- job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1) ---------------------------
+#
+# jobs = clamp(min(logical processors, floor(free physical GB / per-job GB)), 2, JobsCap), halved (floor, never below 2) beside
+# another live compiler. The per-job budget is 2.5 GB (1.5 GB measured cc1plus, see the comment above the constant in the guard)
+# and the cap is 16. The decision is a pure function, so these cases never read the host: -HostLogicalProcessors is the seam
+# for the processor count and the memory probe file is the seam for free memory.
+
+
+def _scaled(box, free_phys_gb, procs, peers=(), extra=()):
+    memory = [{"freePhysGB": free_phys_gb, "freeCommitGB": 40}]
+    return _print_jobs(box, memory, list(peers), ["-HostLogicalProcessors", str(procs), *extra])
+
+
+def test_a_big_host_with_free_memory_scales_well_above_four(box) -> None:
+    done = _scaled(box, 60, 32)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "-j16", "min(32 threads, 24 by memory) = 24, held to the 16 cap"
+    assert int(done.stdout.strip()[2:]) > 4
+
+
+def test_a_host_with_fewer_threads_than_memory_allows_is_thread_bound(box) -> None:
+    done = _scaled(box, 60, 12)
+    assert done.stdout.strip() == "-j12", done.stdout + done.stderr
+    assert "bound=threads" in done.stderr, done.stderr
+
+
+def test_low_free_memory_binds_below_the_thread_count(box) -> None:
+    done = _scaled(box, 20, 32)
+    assert done.stdout.strip() == "-j8", "floor(20 / 2.5) = 8 on a 32 thread host: " + done.stderr
+    assert "bound=memory" in done.stderr, done.stderr
+    # Just above the 6 GB floor the budget allows two jobs, not four.
+    assert _scaled(box, 6, 32).stdout.strip() == "-j2"
+
+
+def test_another_live_compiler_halves_the_scaled_count(box) -> None:
+    peer = [_row(4242, "cc1plus.exe", "2026-10-13T20:05:06Z")]
+    done = _scaled(box, 60, 32, peer)
+    assert done.stdout.strip() == "-j8", "16 halved: " + done.stderr
+    assert "4242@2026-10-13T20:05:06" in done.stderr
+    assert _scaled(box, 20, 32, peer).stdout.strip() == "-j4", "memory-bound 8 halved"
+    assert _scaled(box, 20, 32, [_row(7, "mingw32-make.exe")]).stdout.strip() == "-j4"
+
+
+@pytest.mark.parametrize("procs", [1, 2, 3])
+def test_a_tiny_host_never_goes_below_two_jobs(box, procs) -> None:
+    peer = [_row(4242, "cc1plus.exe")]
+    assert _scaled(box, 60, procs).stdout.strip() == ("-j3" if procs == 3 else "-j2")
+    assert _scaled(box, 60, procs, peer).stdout.strip() == "-j2", "halving never goes below two"
+
+
+def test_an_explicit_requested_job_count_still_wins_and_never_raises(box) -> None:
+    assert _scaled(box, 60, 32, extra=["-RequestedJobs", "3"]).stdout.strip() == "-j3"
+    assert _scaled(box, 60, 32, extra=["-RequestedJobs", "1"]).stdout.strip() == "-j1", "a caller may build smaller than the floor of two"
+    assert _scaled(box, 60, 32, extra=["-RequestedJobs", "99"]).stdout.strip() == "-j16", "a request is a cap, never a raise"
+    assert _scaled(box, 20, 32, extra=["-RequestedJobs", "99"]).stdout.strip() == "-j8"
+
+
+def test_the_admitted_line_names_the_inputs_and_the_bound(box) -> None:
+    done = _scaled(box, 20, 32)
+    line = next((l for l in done.stderr.splitlines() if "[build-guard] admitted label=" in l), "")
+    assert re.search(r"jobs=8 reason=default peers=\[\] freePhysGB=20", line), line
+    assert "hostProcs=32" in line and "perJobGB=2.5" in line and "jobsCap=16" in line and "bound=memory" in line, line
+
+
+@pytest.mark.parametrize(
+    "procs, free, peers, expected_jobs, expected_bound",
+    [
+        (32, 94.0, "false", 16, "cap"),
+        (32, 60.0, "false", 16, "cap"),
+        (32, 40.0, "false", 16, "memory"),
+        (32, 20.0, "false", 8, "memory"),
+        (32, 10.0, "false", 4, "memory"),
+        (4, 94.0, "false", 4, "threads"),
+        (1, 94.0, "false", 2, "min"),
+        (32, 1.0, "false", 2, "min"),
+        (32, 94.0, "true", 8, "cap"),
+        (32, 20.0, "true", 4, "memory"),
+        (4, 94.0, "true", 2, "threads"),
+        (2, 94.0, "true", 2, "min"),
+    ],
+)
+def test_the_job_choice_is_a_pure_function_of_its_four_inputs(box, procs, free, peers, expected_jobs, expected_bound) -> None:
+    done = _library_driver(
+        box,
+        f"$c = Get-BuildGuardJobChoice -LogicalProcessors {procs} -FreePhysGB {free} -PeersLive ${peers} -PerJobGB 2.5\n"
+        "Write-Output \"choice jobs=$($c.Jobs) bound=$($c.Bound)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"choice jobs={expected_jobs} bound={expected_bound}" in done.stdout, done.stdout + done.stderr
+
+
+def test_the_live_path_reads_the_host_and_stays_within_the_clamp(box) -> None:
+    # No -HostLogicalProcessors: the guard reads [Environment]::ProcessorCount and the live free memory. Exempt so the host's
+    # own free memory cannot refuse the run; the answer must lie in [2, 16] and never exceed the processor count unless that is 1.
+    done = _ps(
+        ["-File", str(GUARD), "-LockPath", str(box["lock"]), "-ExemptLogPath", str(box["exempt_log"]),
+         "-ExemptReason", "test of the live job-count path", "-PrintJobs"]
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    jobs = int(done.stdout.strip()[2:])
+    assert 2 <= jobs <= max(2, os.cpu_count() or 2) and jobs <= 16, done.stdout + done.stderr
+    assert f"hostProcs={os.cpu_count()} " in done.stderr, done.stderr
+
+
 # --- quoting -----------------------------------------------------------------------------------
 
 
