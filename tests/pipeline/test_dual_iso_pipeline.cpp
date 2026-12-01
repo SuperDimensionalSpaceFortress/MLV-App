@@ -983,6 +983,10 @@ struct GpuExportEligibleRow {
 };
 static const GpuExportEligibleRow kGpuExportEligibleRows[] = {
     { "alias-on-fr-on",  { DISOI_MEAN23, FR_ON,  FR_ON,  CS_OFF } },
+    // Alias map off engages the GPU too: the CUDA backend runs alias-off as the CPU
+    // does (igpu_recon_cuda.cu STAGE 7). Ultra-Magnus 4090 2026-12-01: run_attempted=1
+    // replaced=1 mismatch=0, byte-equal DNGs (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1).
+    { "alias-off-fr-on", { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
 };
 
 // Each ineligible row pins the skip code the export reports. AMaZE reports
