@@ -62,18 +62,24 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # so a malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
 # as the base Test-Path resolved it (against the PowerShell location, ~ = home), on Windows PowerShell
 # 5.1 and PowerShell 7 alike (adversary r1 pass 3 A1), and resolution itself never touches the disk.
-# The session's path API is used only for a spelling that needs it: relative, ~, provider-qualified, or
-# on a drive already in the session's drive table. A UNC path, or a path on a drive letter that is not
-# yet a PSDrive, is resolved as a string by the one-argument GetFullPath: the session API would look that
-# drive up and auto-mount it (a volume lookup a stalled share holds) before the bounded wait below
-# (adversary r2 pass on 56023fc1 A1). A provider-qualified relative path is anchored to the PowerShell
-# location, never returned relative (advisory A2). The drive table is read once, with no volume I/O.
+# The session's path API is used only for a spelling that needs it: relative, ~ or provider-qualified.
+# A UNC path or any single-letter drive path (X:\id, X:/id, X:id) is resolved as a string by the
+# one-argument GetFullPath: the session API would look the drive up and auto-mount a letter that is not
+# yet a PSDrive (a volume lookup a stalled share holds) before the bounded wait below (adversary r2 pass
+# on 56023fc1 A1). No drive census is taken either: listing the session's drives can enumerate and
+# auto-mount the same way (r3 pass on d0b41456 A1). A drive-relative path on the drive of the PowerShell
+# location is anchored to that location, as Test-Path did. A provider-qualified relative path is anchored
+# to the PowerShell location, never returned relative (advisory A2).
 # The key file is never read, copied or moved; only its full path reaches ssh -i.
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
-$fsDrives = @(try { $ExecutionContext.SessionState.Drive.GetAllForProvider('FileSystem') | ForEach-Object { $_.Name } } catch { })
 function Resolve-UmSshKeyPath([string]$Path) {
     # A full filesystem path, or '' when the spelling is not a filesystem path. Throws on a malformed one.
-    if ($Path -match '^[\\/]{2}' -or ($Path -match '^([A-Za-z]):' -and $fsDrives -notcontains $Matches[1])) {
+    if ($Path -match '^[\\/]{2}' -or $Path -match '^[A-Za-z]:[\\/]') { return [System.IO.Path]::GetFullPath($Path) }
+    if ($Path -match '^[A-Za-z]:') {
+        $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        if ($here -match '^([A-Za-z]):' -and $Matches[1] -eq $Path.Substring(0, 1)) {
+            return [System.IO.Path]::GetFullPath($here.TrimEnd('\', '/') + '\' + $Path.Substring(2))
+        }
         return [System.IO.Path]::GetFullPath($Path)
     }
     $provider = $null; $drive = $null
