@@ -28,9 +28,10 @@ Import-Module (Join-Path $PSScriptRoot 'VenueRawJson.psm1') -DisableNameChecking
 
 $script:HeatMaxThrottledRows = 6
 $script:HeatMeanMaxC = 88.0
-# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the start-heat ceiling for UNPACED CPU legs only (Get-VenueUnpacedCpuStartHeat). Derived from the r1 receipts of
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, applied to EVERY leg by BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1: the start-heat ceiling (Get-VenueUnpacedCpuStartHeat; the name is #936's, the verdict is
+# the same for a paced or CUDA leg). Derived from the r1 receipts of
 # BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1: the largest start mean with no fps loss beyond noise was 63.7 C (0 throttled rows); the smallest with a loss was 70.2 C; 66 C sits
-# inside that interval. Invoke-VenueLeaseBatch.ps1 -UnpacedCpuStartMaxMeanC / -UnpacedCpuStartMaxThrottledRows carry the same defaults (test_venue_thermal_gate.py holds them equal).
+# inside that interval. Invoke-VenueLeaseBatch.ps1 -StartMaxMeanC / -StartMaxThrottledRows (aliases -UnpacedCpuStartMax*) carry the same defaults (test_venue_thermal_gate.py holds them equal).
 $script:UnpacedCpuStartMeanMaxC = 66.0
 $script:UnpacedCpuStartMaxThrottledRows = 0
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
@@ -139,7 +140,9 @@ function Get-VenueHeatVerdict {
 }
 
 function Test-VenueUnpacedCpuLeg {
-    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the one class the tighter start-heat gate applies to: an UNPACED leg (its spec's generatorArgs.unpaced is the JSON boolean true) on the CPU
+    # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1: the start-heat ceiling covers EVERY leg (r1), and an UNREADABLE reading is never cool for any leg (r2), so this class no longer changes the gate:
+    # the runner only names it on the START_HEAT_GATE line (legClass=unpaced-cpu | other).
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the class: an UNPACED leg (its spec's generatorArgs.unpaced is the JSON boolean true) on the CPU
     # backend. Paced legs and CUDA legs keep the agent's rule alone. -Unpaced must be a real boolean true: the text "true", 1, an array or $null is not "unpaced" (a leg that is
     # not known to be unpaced is not gated by the stricter rule, which only ever ADDS a wait). -Backend is compared as the runner names it, case-insensitively, exactly 'cpu': an empty
     # backend (the spec's own default) is not classified here.
@@ -150,7 +153,7 @@ function Test-VenueUnpacedCpuLeg {
 }
 
 function Get-VenueUnpacedCpuStartHeat {
-    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the start-heat verdict for an UNPACED CPU leg: 'clear' | 'warm' | 'hot' | 'unknown'.
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the start-heat verdict for a leg (every leg since BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1; the name is #936's): 'clear' | 'warm' | 'hot' | 'unknown'.
     #   hot     the agent's own rule already reads hot (-Heat 'hot', from Get-VenueHeatVerdict under the agent's published thresholds): unchanged, the leg waits and is skipped at the cap.
     #   warm    not hot by the agent's rule, but the before-leg reading is above the CPU-unpaced ceiling: mean > -MaxMeanC (66 C), or more than -MaxThrottledRows (0) throttled rows of the
     #           window. The r1 evidence (BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1): legs that started at 70.2-77 C with 0-6 throttled rows lost 8.7-24 % of their fps against the two cooler
@@ -181,7 +184,7 @@ function Get-VenueUnpacedCpuStartHeat {
 }
 
 function Get-VenueStartHeatDecision {
-    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the typed gate decision for an unpaced CPU leg, from the start-heat verdict (Get-VenueUnpacedCpuStartHeat) and the gate step
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the typed gate decision for a leg (every leg since BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1), from the start-heat verdict (Get-VenueUnpacedCpuStartHeat) and the gate step
     # (Get-VenueThermalGateStep run over 'hot' for every verdict but clear). -Quiet is whether the probe that made the reading was a QUIET one: a leg is never launched on a busy probe.
     #   RUN  + clear + -Quiet        -> ADMITTED (no wait) or ADMITTED_AFTER_WAIT (waited -WaitSec): admit, counted as far as the other classes say
     #   WAIT                         -> WAIT: re-probe

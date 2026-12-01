@@ -225,6 +225,9 @@ $mode = $modes[[Math]::Min($n, $modes.Count - 1)]
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} QUIET {1} until={3} maxWait={2}" -f [DateTime]::UtcNow.Ticks, $mode, $MaxWaitSec, $(if ($WaitUntilUtc) { $WaitUntilUtc } else { '-' }))
 # r4 pass 2 (adversary A1): FAKE_QUIET_SLOW_SEC = the probe child's own time around its agent jobs (a slow gate-log append), which the runner cannot see
 if ($env:FAKE_QUIET_SLOW_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_QUIET_SLOW_SEC) }
+# BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2: every probe prints a CLEAR heat reading (50 C, 0 throttled rows: under the 66 C / 0-row start ceiling), as Wait-VenueQuiet prints the
+# agent's feed. While the gate is on, an unreadable reading is never counted on ANY leg, so a case that is not about heat gets a clear one; a heat case owns its reading (FAKE_HEAT).
+if (-not $env:FAKE_HEAT) { '  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=45.0C max15=55.0C mean=50.0C throttled=0/60 W=12.3' }
 switch ($mode) {
     'QUIET' { "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
     'COOLDOWN' { "COOLDOWN_UNMET mean=32.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
