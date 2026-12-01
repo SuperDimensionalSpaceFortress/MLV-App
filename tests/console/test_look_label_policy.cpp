@@ -2146,6 +2146,84 @@ TEST(LookLabelPolicy, LiftClearsTheCpuBarWidgetAtFractionalDpr)
         "return fullscreen_bar::layoutFor( QSize( qRound( m_view->width() * dpr ), qRound( m_view->height() * dpr ) ) );")));
 }
 
+namespace
+{
+
+// FullscreenControlBarWidget::followView's widget top, in the viewport's device rows: the widget is qMin(view height,
+// qCeil(device bar height / dpr)) logical rows at the bottom of the view (viewLayout: layoutFor of the view's device size),
+// and the viewport sits at viewportInView inside the view. Written from followView's text, pinned in the test above.
+qreal barWidgetTopInViewportDevice(int viewHeightLogical, const QRect &viewportInView, qreal dpr)
+{
+    const fullscreen_bar::Layout l = fullscreen_bar::layoutFor(QSize(qRound(1280 * dpr), qRound(viewHeightLogical * dpr)));
+    const int h = qMin(viewHeightLogical, qCeil(l.bar.height() / dpr));
+    return (viewHeightLogical - h - viewportInView.y()) * dpr;
+}
+
+} // namespace
+
+// r2 (adversary r2 A1 on 1d21359a, introduced/major): the CPU bar is a widget sized in whole logical pixels, so at a large dpr
+// it covers more device rows than the device bar the lift reserved. QT_SCALE_FACTOR=100 on a 19x11 view: the 61-row device bar
+// becomes a 1-logical-row widget covering 100 device rows, and the label's bottom 19 rows lay under it.
+TEST(LookLabelPolicy, LiftClearsTheCpuBarWidgetAtAnyDprAndFrame)
+{
+    {
+        const qreal dpr = 100.0;
+        const QRect viewport(0, 0, 19, 11);
+        const QSize device(qRound(19 * dpr), qRound(11 * dpr));
+        ASSERT_EQ(1100, device.height());
+        const int margin = look_label::marginPixels(look_label::fontPixels(device.height()));
+        ASSERT_EQ(20, margin);
+        ASSERT_EQ(61, look_label::barInsetPixels(true, device.height()));
+        const qreal widgetTop = barWidgetTopInViewportDevice(11, viewport, dpr);
+        ASSERT_TRUE(widgetTop == 1000.0);
+        const QSize label(300, labelLinesHeight(93, device.height()));
+        // The defect on 1d21359a: the device-bar inset put the label's exclusive bottom at 1019, under the widget from 1000.
+        const QRect before = look_label::overlayRectAbove(device, label, margin, look_label::barInsetPixels(true, device.height()));
+        ASSERT_EQ(1019, before.bottom() + 1);
+        ASSERT_TRUE(qreal(before.bottom() + 1) > widgetTop);
+        const int inset = look_label::barWidgetInsetPixels(true, 11, viewport, dpr, device.height());
+        ASSERT_EQ(100, inset);
+        const QRect r = look_label::overlayRectAbove(device, label, margin, inset);
+        ASSERT_EQ(980, r.bottom() + 1);
+        ASSERT_TRUE(qreal(r.bottom() + 1) + margin <= widgetTop);
+    }
+    const qreal dprs[] = { 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0, 5.0, 7.5, 10.0, 16.0, 33.0, 64.0, 100.0 };
+    const int linesAt1080[] = { 39, 66, 93 };
+    int checked = 0;
+    for ( qreal dpr : dprs )
+        for ( int viewH = 11; viewH <= 2400; viewH += 3 )
+            for ( int frame : { 0, 1, 2 } )
+            {
+                const QRect viewport(frame, frame, 1280 - 2 * frame, viewH - 2 * frame);
+                if ( viewport.isEmpty() ) continue;
+                // GraphicsZoomView's deviceSize: the viewport's logical size times the dpr, rounded.
+                const QSize device(qRound(viewport.width() * dpr), qRound(viewport.height() * dpr));
+                const int inset = look_label::barWidgetInsetPixels(true, viewH, viewport, dpr, device.height());
+                ASSERT_EQ(0, look_label::barWidgetInsetPixels(false, viewH, viewport, dpr, device.height()));
+                ASSERT_TRUE(inset >= look_label::barInsetPixels(true, device.height()));   // never below the GPU window's lift
+                ASSERT_TRUE(inset <= device.height());
+                const qreal widgetTop = barWidgetTopInViewportDevice(viewH, viewport, dpr);
+                ASSERT_TRUE(qreal(device.height() - inset) <= qMax<qreal>(0.0, widgetTop));   // the reserved rows start at or above it
+                if ( frame == 0 && dpr == 1.0 ) ASSERT_EQ(look_label::barInsetPixels(true, device.height()), inset);   // r1 placement
+                const int margin = look_label::marginPixels(look_label::fontPixels(device.height()));
+                for ( int lines : linesAt1080 )
+                {
+                    const QSize label(300, labelLinesHeight(lines, device.height()));
+                    if ( label.height() + margin + inset > device.height() ) continue;
+                    const QRect r = look_label::overlayRectAbove(device, label, margin, inset);
+                    ASSERT_TRUE(qreal(r.bottom() + 1) + margin <= widgetTop);   // clears the widget by a full margin
+                    ++checked;
+                }
+            }
+    ASSERT_TRUE(checked > 100000);
+    // Degenerate inputs fall back to the device bar (or 0): never a crash, never more than the viewport.
+    ASSERT_EQ(look_label::barInsetPixels(true, 1080), look_label::barWidgetInsetPixels(true, 0, QRect(0, 0, 10, 10), 1.0, 1080));
+    ASSERT_EQ(look_label::barInsetPixels(true, 1080), look_label::barWidgetInsetPixels(true, 1080, QRect(), 1.0, 1080));
+    ASSERT_EQ(look_label::barInsetPixels(true, 1080), look_label::barWidgetInsetPixels(true, 1080, QRect(0, 0, 10, 1080), 0.0, 1080));
+    ASSERT_EQ(0, look_label::barWidgetInsetPixels(true, 1080, QRect(0, 0, 10, 1080), 1.0, 0));
+    ASSERT_EQ(5, look_label::barWidgetInsetPixels(true, 1080, QRect(0, 0, 10, 1080), 100.0, 5));
+}
+
 TEST(LookLabelWiring, BothSurfacesPlaceTheLabelAboveTheShownBar)
 {
     // GPU window: the inset keys on the bool drawControlBar tests, so the lift and the bar never disagree within a paint.
@@ -2162,7 +2240,13 @@ TEST(LookLabelWiring, BothSurfacesPlaceTheLabelAboveTheShownBar)
     const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
     const QString place = functionBody(zoom, QStringLiteral("QRect GraphicsZoomView::lookLabelDeviceRect( const QSize &deviceSize, int fontPx ) const"));
     ASSERT_TRUE(place.contains(QStringLiteral("look_label::overlayRectAbove(")));
-    ASSERT_TRUE(place.contains(QStringLiteral("look_label::barInsetPixels( m_lookLabelBarShown")));
+    // r2 (adversary r2 A1): the CPU lift reserves the rows the bar widget covers, from the view's height and the viewport's frame.
+    ASSERT_TRUE(place.contains(QStringLiteral(
+        "look_label::barWidgetInsetPixels( m_lookLabelBarShown, height(), viewport()->geometry(),\n"
+        "                                                        viewport()->devicePixelRatioF(), deviceSize.height() );")));
+    ASSERT_TRUE(place.contains(QStringLiteral(
+        "return look_label::overlayRectAbove( deviceSize, m_lookLabelPixmap.size(), look_label::marginPixels( fontPx ), inset );")));
+    ASSERT_FALSE(place.contains(QStringLiteral("look_label::barInsetPixels(")));
     const char *placers[] = { "QRect GraphicsZoomView::refreshLookLabelPixmap()", "void GraphicsZoomView::paintLookLabel(QPainter *painter)" };
     for ( const char *signature : placers )
     {

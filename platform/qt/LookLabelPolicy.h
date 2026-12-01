@@ -21,6 +21,9 @@
 #include <QString>
 #include <QVariant>
 #include <QtGlobal>
+#include <QtMath>
+
+#include <cmath>
 
 namespace look_label
 {
@@ -381,6 +384,29 @@ inline int barInsetPixels( bool barShown, int surfaceHeightPx )
 {
     if( !barShown || surfaceHeightPx <= 0 ) return 0;
     return qMin( fullscreen_bar::barHeightPixels( surfaceHeightPx ), surfaceHeightPx );
+}
+
+/*! r2 (adversary r2 A1 on 1d21359a): the device rows at the bottom of the CPU viewport that the shown bar WIDGET covers.
+ *  FullscreenControlBarWidget::followView sizes that widget in whole logical pixels at the bottom of the VIEW (its parent):
+ *  qMin( view height, qCeil( device bar height / dpr ) ), the device bar being layoutFor's for the view's device size. At a
+ *  dpr above 1 it covers up to one dpr more device rows than the device bar (QT_SCALE_FACTOR=100 on an 11-row view: 100
+ *  rows for a 61-row bar), so the lift reserves the rows it really covers: from the floor of its device top in viewport
+ *  coordinates to the viewport's bottom. viewportInView is the viewport's geometry in the view (the frame), logical pixels.
+ *  Never less than barInsetPixels for the viewport (the GPU window's lift), never more than the viewport; 0 while hidden or
+ *  for an empty view, viewport or dpr. */
+inline int barWidgetInsetPixels( bool barShown, int viewHeightLogical, const QRect &viewportInView, qreal dpr,
+                                 int viewportDeviceHeight )
+{
+    if( !barShown || viewportDeviceHeight <= 0 ) return 0;
+    const int floorRows = barInsetPixels( true, viewportDeviceHeight );
+    if( viewHeightLogical <= 0 || viewportInView.isEmpty() || !( dpr > 0.0 ) ) return floorRows;
+    const int viewDeviceHeight = qRound( viewHeightLogical * dpr );
+    const int barDevice = barInsetPixels( true, viewDeviceHeight );
+    const int widgetLogical = qMin( viewHeightLogical, qCeil( barDevice / dpr ) );
+    const qint64 widgetTopInViewport = qint64( viewHeightLogical ) - widgetLogical - viewportInView.y();
+    const qint64 widgetTopDevice = qint64( std::floor( widgetTopInViewport * dpr ) );
+    const qint64 rows = qint64( viewportDeviceHeight ) - widgetTopDevice;
+    return static_cast<int>( qMin<qint64>( qMax<qint64>( rows, floorRows ), viewportDeviceHeight ) );
 }
 
 /*! The label lifted by bottomInsetPx: bottom-right, margin in from the right edge and margin above the inset. Empty when the

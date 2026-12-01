@@ -111,8 +111,11 @@ void GraphicsZoomView::setLookLabelBarShown(bool shown)
 
 QRect GraphicsZoomView::lookLabelDeviceRect( const QSize &deviceSize, int fontPx ) const
 {
-    return look_label::overlayRectAbove( deviceSize, m_lookLabelPixmap.size(), look_label::marginPixels( fontPx ),
-                                         look_label::barInsetPixels( m_lookLabelBarShown, deviceSize.height() ) );
+    // r2 (adversary r2 A1): the strip over this view is a widget sized in whole logical pixels, so the lift reserves the device
+    // rows it really covers (look_label::barWidgetInsetPixels), not only the device strip height.
+    const int inset = look_label::barWidgetInsetPixels( m_lookLabelBarShown, height(), viewport()->geometry(),
+                                                        viewport()->devicePixelRatioF(), deviceSize.height() );
+    return look_label::overlayRectAbove( deviceSize, m_lookLabelPixmap.size(), look_label::marginPixels( fontPx ), inset );
 }
 
 QRect GraphicsZoomView::refreshLookLabelPixmap()
