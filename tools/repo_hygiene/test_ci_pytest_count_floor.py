@@ -264,8 +264,9 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         return run_env
 
     def run_pytest(self, *extra: str, addopts: str = "", conftest: str | None = None, suite: str | None = None,
-                   others: dict[str, str] | None = None) -> list[str]:
-        """Run pytest the way a required step does (see ``step_env``) and check its report and record."""
+                   others: dict[str, str] | None = None, files: dict[str, str] | None = None) -> list[str]:
+        """Run pytest the way a required step does (see ``step_env``) and check its report and record.
+        ``others`` are test files named on the command line too; ``files`` are only written."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp, "work")
             temp = Path(tmp, "runner temp")
@@ -273,7 +274,7 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
             temp.mkdir()
             Path(work, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
             Path(work, "test_suite.py").write_text(self.SUITE if suite is None else suite, encoding="utf-8")
-            for name, text in (others or {}).items():
+            for name, text in {**(others or {}), **(files or {})}.items():
                 Path(work, name).write_text(text, encoding="utf-8")
             if conftest is not None:
                 Path(work, "conftest.py").write_text(conftest, encoding="utf-8")
@@ -590,6 +591,137 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
                                   cwd=cwd, env=self.step_env(temp), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("INTERNALERROR", proc.stdout + proc.stderr)
+
+    # r4: a test counts as ran only when its own collected code object starts executing inside its
+    # call phase (sol r3 A1, opus key3 r3 blocker 2, adversary pass 8 A1 and pass 9 A1). Each input
+    # below runs no original test body; the old recorder marked every one called before the swap.
+    def test_a_runtest_call_hook_that_swaps_the_callable_does_not_count_as_ran(self) -> None:
+        # Adversary pass 8 A1 / sol r3 A1 (literal shape): a conftest pytest_runtest_call, run after
+        # the recorder's hook, swaps item.obj; the replacement body runs, the original never does.
+        conftest = textwrap.dedent(
+            """
+            def pytest_runtest_call(item):
+                item.obj = lambda: None
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("pytest ran 0" in p for p in problems), problems)
+
+    def test_a_pyfunc_call_hook_that_swaps_the_callable_does_not_count_as_ran(self) -> None:
+        # Adversary pass 9 A1 on 54a08eea (literal input).
+        conftest = textwrap.dedent(
+            """
+            def pytest_pyfunc_call(pyfuncitem):
+                pyfuncitem.obj = lambda: None
+                return True
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("pytest ran 0" in p for p in problems), problems)
+
+    def test_a_pyfunc_call_hook_that_returns_without_calling_does_not_count_as_ran(self) -> None:
+        # Opus key3 r3 blocker 2 (literal input): pytest_pyfunc_call is firstresult and pytest's own
+        # implementation is trylast, so `return True` runs no test body and junit shows passes.
+        conftest = "def pytest_pyfunc_call(pyfuncitem):\n    return True\n"
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("pytest ran 0" in p for p in problems), problems)
+
+    def test_tests_deselected_after_the_collection_snapshot_are_not_reported(self) -> None:
+        # Sol r3 A2 / opus key3 r3 blocker 1 / adversary pass 8 A2 (literal shape: 870 collected,
+        # items[833:] cut by a collection_finish hookwrapper after the recorder's snapshot). Here the
+        # suite's skipped test is cut, as slot-heavy's 19 skips would be: reported must fall to 4.
+        conftest = textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.hookimpl(hookwrapper=True)
+            def pytest_collection_finish(session):
+                yield
+                session.config.hook.pytest_deselected(items=session.items[4:])
+                session.items[:] = session.items[:4]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("reported 4" in p for p in problems), problems)
+
+    FOREIGN = "".join(f"def test_{i}(): pass\n" for i in range(6))
+
+    def test_another_files_callables_reparented_under_this_steps_module_are_foreign(self) -> None:
+        # Adversary pass 8 A3 / sol r3 A3 (literal shape): another step's functions re-attached under
+        # this step's collector with Function.from_parent(home, callobj=foreign); item.path, the node
+        # id, the collector and its module's __file__ all name this step's file.
+        conftest = textwrap.dedent(
+            """
+            import importlib.util
+            import pytest
+
+            def pytest_collection_modifyitems(config, items):
+                spec = importlib.util.spec_from_file_location(
+                    "other_step_tests", config.invocation_params.dir / "other_step_tests.py")
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                home = items[0].parent
+                config.hook.pytest_deselected(items=list(items))
+                items[:] = [pytest.Function.from_parent(home, name=f"test_{i}", callobj=getattr(mod, f"test_{i}"))
+                            for i in range(6)]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest, files={"other_step_tests.py": self.FOREIGN})
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
+    def test_another_files_functions_exported_through_globals_are_foreign(self) -> None:
+        # Adversary pass 9 A2 on 54a08eea (literal input, 6 functions for 45): this step's module
+        # loads another file with runpy.run_path and exports its test functions through
+        # globals().update, so the module's own __file__ is unchanged.
+        suite = self.SUITE + textwrap.dedent(
+            """
+            import runpy
+            from pathlib import Path
+
+            globals().update({k: v for k, v in runpy.run_path(str(Path(__file__).with_name("other_step_tests.py"))).items()
+                              if k.startswith("test_")})
+            """
+        )
+        foreign = "".join(f"exec(compile('def test_foreign_{i}(): pass\\n', __file__, 'exec'))\n" for i in range(6))
+        problems = self.run_pytest(suite=suite, files={"other_step_tests.py": foreign})
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
+    def test_decorated_and_inherited_tests_still_count_as_ran(self) -> None:
+        # The other side of r4's binding: a mock.patch-decorated function or method runs its own
+        # code through the decorator, and a TestCase method inherited from a mixin in the same file
+        # is that file's code; all of them meet the floor.
+        suite = self.SUITE + textwrap.dedent(
+            """
+            import unittest
+            from unittest import mock
+
+            @mock.patch("os.getcwd", return_value="x")
+            def test_patched(getcwd):
+                assert getcwd() == "x"
+
+            class Mixin:
+                def test_inherited(self):
+                    pass
+
+            class TestCaseDecorated(Mixin, unittest.TestCase):
+                @mock.patch("os.getcwd", return_value="y")
+                def test_m(self, getcwd):
+                    assert getcwd() == "y"
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work, temp = Path(tmp, "work"), Path(tmp, "runner temp")
+            work.mkdir()
+            temp.mkdir()
+            Path(work, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            Path(work, "test_suite.py").write_text(suite, encoding="utf-8")
+            subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "test_suite.py", "-q"],
+                           cwd=work, env=self.step_env(temp), capture_output=True, text=True, timeout=300)
+            text = (temp / "pytest-floor-s.xml").read_text(encoding="utf-8")
+            record = (temp / "pytest-floor-s.floor.json").read_text(encoding="utf-8")
+        # 4 plain + 1 skipped + patched + inherited + decorated method: 8 reported, 7 ran.
+        self.assertEqual(floor_module().report_counts(text, record), (8, 7))
+        self.assertEqual(floor_module().floor_problems("s", text, baseline(8, 7), record), [])
 
 
 def margin(measured: int) -> int:
