@@ -445,6 +445,25 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             with self.subTest(shell=label, case="forward slashes"):
                 self._assert_chosen(self.explicit_key, shell=shell, key_path=str(self.explicit_key).replace("\\", "/"))
 
+    def test_R3P1A1_key_resolution_takes_no_drive_census(self):
+        """r3 pass on d0b41456 A1: reading the session's drive table (Drive.GetAllForProvider) can enumerate the
+        system drives and auto-mount a letter mapped after startup, a volume lookup before the bounded wait. The
+        script must take no drive census at all: no Drive.* intrinsic and no Get-PSDrive.
+
+        A source pin: a drive mapped after PowerShell starts, onto a stalled share, cannot be built in a test
+        without changing the host's drive map."""
+        code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
+        offenders = [l.strip() for l in code
+                     if ".Drive." in l or "Get-PSDrive" in l or "GetAllForProvider" in l or "DriveInfo" in l]
+        self.assertEqual(offenders, [], "um-ssh.ps1 takes a drive census")
+
+    def test_R3P1A1_a_drive_relative_key_on_the_current_drive_resolves_against_the_location(self):
+        """With no drive census, a drive-relative key on the current drive (C:rel\\id) is still anchored to the
+        PowerShell location, as the base Test-Path resolved it."""
+        self._place(self.tmp / "rel" / "id_rel")
+        letter = str(self.tmp)[0]
+        self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=letter + ":rel\\id_rel")
+
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
         self.assertNotIn("# RUN ON THE VM.", text)
