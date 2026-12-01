@@ -404,7 +404,8 @@ inline SizePreset labelSizeFromSettings()
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     const QVariant value = set.value( Settings::kKeyLabelSize() );
-    if( value.typeId() != QMetaType::QString ) return Settings::kDefaultLabelSize();
+    // userType(), not the Qt 6 only typeId(): the Intel macOS release still builds with Qt 5 (adversary r1 A1).
+    if( value.userType() != QMetaType::QString ) return Settings::kDefaultLabelSize();
     return sizePresetResolve( sizePresetFromToken( value.toString() ) );
 }
 

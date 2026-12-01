@@ -2001,6 +2001,17 @@ TEST(LookLabelPolicy, LabelSizeSettingDefaultsToMediumAndPersists)
     store->sync();
 }
 
+// LOOK-LABEL-FONT-SETTINGS-1 adversary r1 A1 (68b936d9): LookLabelPolicy.h is included by MainWindow, both surfaces and the
+// tests, and the Intel macOS release builds with Qt 5 (.github/workflows/macOS-Intel.yml QTDIR qt@5). QVariant::typeId() is
+// Qt 6 only, so the settings reader must use userType(), which both majors have (PlaybackConformPolicy.h does the same).
+TEST(LookLabelPolicy, A1LabelSizeReaderCompilesOnQt5)
+{
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/LookLabelPolicy.h"));
+    ASSERT_FALSE(policy.contains(QStringLiteral(".typeId()")));
+    const QString reader = functionBody(policy, QStringLiteral("inline SizePreset labelSizeFromSettings()"));
+    ASSERT_TRUE(reader.contains(QStringLiteral("value.userType() != QMetaType::QString")));
+}
+
 TEST(LookLabelWiring, SizePresetReachesBothSurfacesAndTheMenu)
 {
     const QString zoom = readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"));
