@@ -417,7 +417,7 @@ function Install-PinnedVendoredPayload {
         outputDir     = ''
         # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary e9d903be-A3): the stable typed token of a refusal that is about the extractor
         # itself, not the payload. Empty unless one applies: 'extractor-contract-unsupported', or 'git-ownership-refused' (r2: the -RepoRoot
-        # checkout belongs to another account; the reason names `git config --global safe.directory <path>`).
+        # checkout belongs to another account; the reason names `git config --global --add safe.directory <path>`).
         refusal       = ''
     }
     # Every step fills $result; anything that throws (a locked installed file, an unreadable report) is a
@@ -542,7 +542,7 @@ function Invoke-PinnedPayloadInstall {
     # same prefix tools.repo_hygiene.git_env strips (r1 carried inherited `safe.directory` entries across this strip, adversary 4703cce6-A1,
     # and four adversary passes found four ways for that hand-written config parsing to disagree with git; it is gone, in both places).
     # A -RepoRoot checkout owned by another account is refused by the extractor with `git-ownership-refused` and the remedy
-    # `git config --global safe.directory <path>`; the wrapper reports that as its `refusal` token below.
+    # `git config --global --add safe.directory <path>`; the wrapper reports that as its `refusal` token below.
     foreach ($name in @($psi.Environment.Keys)) {
         if ([string]$name -like 'GIT_*') { [void]$psi.Environment.Remove([string]$name) }
     }
@@ -617,7 +617,7 @@ function Invoke-PinnedPayloadInstall {
         # owned by another account ("dubious ownership") makes the extractor exit with ITS DEDICATED CODE, git_env.OWNERSHIP_EXIT_CODE, which
         # it returns only when a GitOwnershipRefusal ended the run (decided by exception TYPE). The token is keyed on that code and on nothing
         # in stderr: a manifest path that quotes `git-ownership-refused:` is an ordinary exit 1. `reason` carries the extractor's message,
-        # which names `git config --global safe.directory "<path>"`. A test pins this number to the Python constant.
+        # which names `git config --global --add safe.directory "<path>"`. A test pins this number to the Python constant.
         $ownershipExitCode = 75
         if ($result.exitCode -eq $ownershipExitCode) {
             $result.refusal = 'git-ownership-refused'

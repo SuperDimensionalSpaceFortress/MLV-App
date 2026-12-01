@@ -162,7 +162,9 @@ NOT_OWNERSHIP_STDERR = (
     "fatal: detected dubious ownership in repository\n",
     "hint: fatal: detected dubious ownership in repository at '/srv/checkout'\n",
 )
-REMEDY = "git config --global safe.directory"
+# r5 (adversary 97cd08b9-A1): ``git config --global safe.directory <path>`` REPLACES the one existing value, and exits 5 when the account already
+# has several (a multivalued key), so it is not a remedy for an account that trusts other checkouts; ``--add`` appends (git's own hint says so).
+REMEDY = "git config --global --add safe.directory"
 TOKEN_OWNERSHIP = "git-ownership-refused"
 
 
@@ -447,7 +449,7 @@ class SharedGitHelperTests(unittest.TestCase):
 
 class OwnershipRefusalTests(unittest.TestCase):
     """r2 STOP RULE: a -RepoRoot checkout owned by another account is refused with ``git-ownership-refused`` and the remedy
-    ``git config --global safe.directory <path>`` (it used to read as "must be Git-tracked", or be carried through by hand-written config
+    ``git config --global --add safe.directory <path>`` (it used to read as "must be Git-tracked", or be carried through by hand-written config
     parsing). Every other git failure keeps its plain return code."""
 
     def test_a_failure_git_itself_lifts_with_safe_directory_is_the_typed_refusal_whatever_it_printed(self) -> None:
@@ -505,6 +507,7 @@ class OwnershipRefusalTests(unittest.TestCase):
             self.assertIn("if adding safe.directory does not help", message, "the text says what it means when the remedy fails")
             self.assertIn("changed during the probes", message, "and names the other cause it cannot rule out")
             self.assertIn("nothing was admitted", message)
+            self.assertNotIn("config --global safe.directory", message, "the replace form (exit 5 on a multivalued key) is not the remedy")
             for claim in ("because it is owned by another account", "is owned by another account", "git will not read"):
                 self.assertNotIn(claim, message, f"no definite claim about the owner: {claim!r}")
 

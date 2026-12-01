@@ -12,7 +12,8 @@ names are case-insensitive), and ``run_git`` starts ``git -C <repo_root> ...`` w
 same prefix (``GIT_ENV_PREFIX``); ``test_extractor_invocation_contract.py`` pins both ends, so they cannot drift.
 
 A checkout owned by another account is git's "dubious ownership" refusal (exit 128). ``run_git`` turns it into ``GitOwnershipRefusal``,
-whose message starts with ``git-ownership-refused:`` and names ``git config --global safe.directory "<path>"`` as the remedy. Nothing from
+whose message starts with ``git-ownership-refused:`` and names ``git config --global --add safe.directory "<path>"`` as the remedy (``--add``: without it git replaces the one existing value
+and exits 5 when the account has several, adversary 97cd08b9-A1). Nothing from
 the inherited ``GIT_CONFIG_*`` variables is carried to make that refusal go away (r1 did, and four adversary passes found four disagreements
 with git's own parsing of them; the hub's STOP RULE removed the carry-over).
 
@@ -173,7 +174,7 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
         # witness shows that a config the checkout's own writer can change held still between them, so the text says what the probes
         # indicate and what it means when the remedy does not help. The token, the exit code and the type are unchanged (callers key on them).
         f'{OWNERSHIP_TOKEN}: git\'s probes indicate an ownership refusal for {path} ("dubious ownership"); nothing was admitted. '
-        f'Remedy: run `git config --global safe.directory "{path}"` as the account that runs this tool, then retry; '
+        f'Remedy: run `git config --global --add safe.directory "{path}"` as the account that runs this tool, then retry; '
         f'if adding safe.directory does not help, the cause is something else (for example a config that changed during the probes); '
         f'the failure still refuses and nothing is admitted.'
     )
@@ -184,7 +185,7 @@ def run_git(repo_root: Path, *args: str, check: bool = False, text: bool = False
 
     r2 STOP RULE: NO git config reaches the child (r1 carried inherited ``safe.directory`` entries across the strip and four adversary passes
     found four ways for that parsing to disagree with git). A command that exits 128 is probed once (``_ownership_refusal``): when git itself
-    lifts the failure with ``safe.directory=<this checkout>`` it raises ``GitOwnershipRefusal`` naming ``git config --global safe.directory
+    lifts the failure with ``safe.directory=<this checkout>`` it raises ``GitOwnershipRefusal`` naming ``git config --global --add safe.directory
     <path>``. Every other failure keeps its return code (or, with ``check=True``, raises ``CalledProcessError``).
     """
     done = _start_git(["-C", str(repo_root), *args], text=text)
