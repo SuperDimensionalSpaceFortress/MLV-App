@@ -2442,6 +2442,19 @@ int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
     return available;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2 (adversary A1, key3 H6 on d1312e56): the startup probe names its backend instead of
+ * reading MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _RECON_BACKEND / _EXPORT_BACKEND, so an inherited value cannot make it
+ * examine a backend other than the one the applied bundle pins. Same DLL path and loader as the preload above. */
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms)
+{
+    const double start_s = mlv_stage_timing_now();
+    const int available = (backend_name && *backend_name)
+        ? llrawproc_gpu_recon_backend_available_guarded_named(1, backend_name)
+        : 0;
+    if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
+    return available;
+}
+
 /* GPU-FIELD-TELEMETRY-1: one stage call's outcome, captured under the backend
  * mutex (or the preupload bypass claim) and handed to the sink after it is
  * released. */
@@ -4214,6 +4227,13 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
 
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
 {
+    if(load_ms) *load_ms = 0.0;
+    return 0;
+}
+
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms)
+{
+    (void)backend_name;
     if(load_ms) *load_ms = 0.0;
     return 0;
 }

@@ -284,6 +284,10 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
  * clip or LUTs and never runs. 1 when the backend is available; load_ms (may be NULL) receives the call's wall
  * time. Always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2: as llrpGpuPlaybackReconPreloadBackend, but creates the backend NAMED here instead of
+ * the one the environment names (the startup probe passes the name the applied bundle pins). 0 for a NULL or empty
+ * name, and always 0 in a build without the GPU recon loader. */
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
  * Play frame-0 prepare-only recon on the recon worker thread. Save moves this thread's last-run playback recon state
  * (what the llrpGpuPlaybackReconGetLast* calls return) aside and leaves it empty; Restore drops what the warm left and

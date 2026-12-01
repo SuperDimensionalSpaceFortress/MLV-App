@@ -69,9 +69,11 @@ void applyAtStartup( bool automationRun, bool gpuFlagOnCommandLine )
         else
         {
             // Loads igpu_recon_cuda.dll, resolves its symbols, creates the backend and checks the ABI; 0 on any failure.
-            // The same DLL and backend name the playback route uses, so its later preload is a hit.
+            // r2 (adversary A1, key3 H6 on d1312e56): it creates the backend the setting selects, by name, never one an
+            // inherited GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND or MLVAPP_GPU_RECON/EXPORT_BACKEND names. A usable
+            // probe applies the bundle that pins this same name, so the playback route's later preload is a hit.
             double ms = 0.0;
-            const int usable = llrpGpuPlaybackReconPreloadBackend( &ms );
+            const int usable = llrpGpuPlaybackReconProbeBackend( CrashForensics::kCudaPlaybackReconBackendName, &ms );
             probe.ms = ms;
             probe.cuda = usable ? Probe::Cuda::Usable : Probe::Cuda::Unavailable;
             if( !usable ) probe.reason = QStringLiteral( "backend load or create failed" );

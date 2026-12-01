@@ -116,7 +116,7 @@ inline bool writeSetting( Backend id )
     return false;
 }
 
-/*! \brief What the start-time CUDA probe (llrpGpuPlaybackReconPreloadBackend) found. */
+/*! \brief What the start-time CUDA probe (llrpGpuPlaybackReconProbeBackend, by name; r2) found. */
 struct Probe
 {
     enum class Cuda { NotProbed, Usable, Unavailable, Suppressed } cuda = Cuda::NotProbed;
