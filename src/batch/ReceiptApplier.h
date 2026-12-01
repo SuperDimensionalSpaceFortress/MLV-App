@@ -20,6 +20,11 @@ public:
     /* Apply all CDNG-relevant receipt settings to the MLV pipeline.
      * receipt is non-const because the GUI logic mutates certain fields
      * (e.g. dualIsoForced, dualIso) during application. */
+    /* sol r3 A7: clamp every slider-backed receipt value to its GUI slider range (receipt_grade::kSliderRanges),
+     * as setSliders does by putting the value on the slider. A temperature of -1 (as shot) is kept. Called by
+     * applyToMlv and ReceiptGradeApplier::applyGrade; idempotent. */
+    static void clampToGuiRanges(ReceiptSettings *receipt);
+
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject);

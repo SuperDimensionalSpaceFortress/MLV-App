@@ -120,12 +120,14 @@ inline Run run( const FixtureCase &fixtureCase, bool lookAssist, bool gradeLikeG
     if( gradeLikeGui )
     {
         processingObject_t *proc = fixture.processing();
-        processingSetExposureStops( proc, receipt.exposure() / 100.0 + 1.2 );
-        processingSetSimpleContrast( proc, receipt.contrast() / 100.0 );
-        processingSetPivot( proc, receipt.pivot() / 100.0 );
-        processingSetVibrance( proc, std::pow( ( receipt.vibrance() + 100 ) / 200.0 * 2.0, std::log( 3.6 ) / std::log( 2.0 ) ) );
-        processingSetShadows( proc, receipt.shadows() * 1.5 / 100.0 );
-        processingSetHighlights( proc, receipt.highlights() * 1.5 / 100.0 );
+        // sol r3 A7: the GUI handlers read the sliders, which clamp to the MainWindow.ui ranges.
+        auto onSlider = []( int v, int lo, int hi ) { return v < lo ? lo : ( v > hi ? hi : v ); };
+        processingSetExposureStops( proc, onSlider( receipt.exposure(), -400, 400 ) / 100.0 + 1.2 );
+        processingSetSimpleContrast( proc, onSlider( receipt.contrast(), -100, 100 ) / 100.0 );
+        processingSetPivot( proc, onSlider( receipt.pivot(), 0, 100 ) / 100.0 );
+        processingSetVibrance( proc, std::pow( ( onSlider( receipt.vibrance(), -100, 100 ) + 100 ) / 200.0 * 2.0, std::log( 3.6 ) / std::log( 2.0 ) ) );
+        processingSetShadows( proc, onSlider( receipt.shadows(), -100, 100 ) * 1.5 / 100.0 );
+        processingSetHighlights( proc, onSlider( receipt.highlights(), -100, 100 ) * 1.5 / 100.0 );
 #ifdef LOOK_FLAVOR_RUN_HAS_FILM_GRADE   // defined by the flavor test; master has no Film grade
         // ... and the gradation curve the way the Curves widget pushes it, when Look Assist laid one (the Film grade):
         // a default curve is left alone, so Classic and Cinematic render exactly as before.
