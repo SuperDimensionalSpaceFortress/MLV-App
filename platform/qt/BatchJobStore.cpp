@@ -279,6 +279,28 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->message.clear();
 }
 
+namespace {
+
+/* The job's frames done and total from its per-clip counts. Clips the child has not reached yet keep their share
+ * of the estimate. INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1): every event that changes a clip's count
+ * (FRAME, DONE, FAIL) refreshes these, so a clip settled by DONE alone (a resume that found every frame on disk)
+ * is never left at 0/0. */
+void refreshTotals( QueuedJob *job )
+{
+    qint64 sumDone = 0;
+    for( qint64 v : job->clipDone ) sumDone += v;
+    qint64 sumTotal = 0;
+    for( qint64 v : job->clipTotal ) sumTotal += v;
+    const int clipsSeen = job->clipTotal.size();
+    const int clipCount = job->job.clips.size();
+    if( clipCount > clipsSeen && job->estimateTotal > 0 && clipCount > 0 )
+        sumTotal += job->estimateTotal * ( clipCount - clipsSeen ) / clipCount;
+    job->framesDone = sumDone;
+    job->framesTotal = qMax( sumTotal, sumDone );
+}
+
+} // namespace
+
 bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
 {
     const QString kind = event.value( QStringLiteral("event") ).toString();
@@ -314,24 +336,13 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         const qint64 total = static_cast<qint64>( event.value( QStringLiteral("total") ).toDouble() );
         job->clipDone.insert( clip, credit + done );
         if( total > 0 ) job->clipTotal.insert( clip, credit + total );
-
-        qint64 sumDone = 0;
-        for( qint64 v : job->clipDone ) sumDone += v;
-        qint64 sumTotal = 0;
-        for( qint64 v : job->clipTotal ) sumTotal += v;
-        /* Clips the child has not reached yet keep their share of the estimate. */
-        const int clipsSeen = job->clipTotal.size();
-        const int clipCount = job->job.clips.size();
-        if( clipCount > clipsSeen && job->estimateTotal > 0 && clipCount > 0 )
-            sumTotal += job->estimateTotal * ( clipCount - clipsSeen ) / clipCount;
-        job->framesDone = sumDone;
-        job->framesTotal = qMax( sumTotal, sumDone );
+        refreshTotals( job );
 
         /* sol r6 A5: the rate counts frames processed in this run. A resume credit is work done by an earlier
          * run, so it counts toward progress (framesDone) but never toward the speed. */
         qint64 sumCredit = 0;
         for( qint64 v : job->clipCredit ) sumCredit += v;
-        const qint64 processed = sumDone - sumCredit;
+        const qint64 processed = job->framesDone - sumCredit;
         if( ms >= 0 )
         {
             if( job->rateStartMs < 0 )
@@ -357,6 +368,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             job->clipDone.insert( clip, credit + exported + skipped );
             job->clipTotal.insert( clip, credit + exported + skipped );
         }
+        refreshTotals( job ); /* adversary df68a662 A1: a clip settled by DONE alone (no FRAME) counts at once */
         return true;
     }
     if( kind == QLatin1String("fail") )
@@ -370,9 +382,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         {
             const qint64 exported = qMax<qint64>( 0, static_cast<qint64>( exportedValue.toDouble() ) );
             job->clipDone.insert( clip, credit + exported );
-            qint64 sumDone = 0;
-            for( qint64 v : job->clipDone ) sumDone += v;
-            job->framesDone = sumDone;
+            refreshTotals( job ); /* adversary df68a662 A1 sibling: the total follows too */
         }
         return true;
     }
