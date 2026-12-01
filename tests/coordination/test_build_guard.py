@@ -100,6 +100,9 @@ def _write_argv_echo(tmp_path: Path) -> Path:
 def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -> subprocess.CompletedProcess:
     memory_file = _write_json(box["dir"] / "memory.json", memory)
     table_file = _write_json(box["dir"] / "table.json", table)
+    # The job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): a fixed processor count keeps every case here independent
+    # of the machine that runs the suite. A case that tests the scaling passes its own -HostLogicalProcessors.
+    procs = [] if "-HostLogicalProcessors" in extra else ["-HostLogicalProcessors", "32"]
     return _ps(
         [
             "-File", str(GUARD),
@@ -107,6 +110,7 @@ def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -
             "-ProcessTableFile", table_file,
             "-LockPath", str(box["lock"]),
             "-ExemptLogPath", str(box["exempt_log"]),
+            *procs,
             *extra,
             *mode,
         ],
@@ -134,7 +138,7 @@ def test_memory_pass_prints_the_default_job_count(box) -> None:
 def test_memory_at_exactly_the_floor_passes(box) -> None:
     done = _print_jobs(box, [{"freePhysGB": 6, "freeCommitGB": 8}], [])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() == "-j4"
+    assert done.stdout.strip() == "-j2", "6 GB free is floor(6 / 2.5) = 2 jobs now that the count scales to free memory"
 
 
 def test_memory_wait_then_pass(box) -> None:
@@ -168,7 +172,7 @@ def test_exempt_reason_skips_the_memory_floor_and_is_logged(box) -> None:
         ["-PrintJobs"],
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() == "-j4"
+    assert done.stdout.strip() == "-j2", "5.9 GB free: floor(5.9 / 2.5) = 2 jobs"
     assert "BUILD_GUARD_EXEMPT" in done.stderr
     assert "hub ruling 2026-10-13 test" in box["exempt_log"].read_text(encoding="ascii")
 
@@ -189,7 +193,8 @@ def test_real_probes_are_bounded_and_still_answer(box) -> None:
         ]
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() in ("-j2", "-j4"), done.stdout + done.stderr
+    # Scaled to the live host: anywhere in the [2, 16] clamp (it was -j2 or -j4 before the job count scaled).
+    assert re.fullmatch(r"-j(\d+)", done.stdout.strip()) and 2 <= int(done.stdout.strip()[2:]) <= 16, done.stdout + done.stderr
 
 
 @pytest.mark.parametrize("value", ["0", "false", "OFF", "no", " ", ""], ids=repr)
