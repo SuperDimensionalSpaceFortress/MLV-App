@@ -8,8 +8,13 @@
 #ifndef LOOKLABELOVERLAY_H
 #define LOOKLABELOVERLAY_H
 
+#include <QFont>
 #include <QImage>
 #include <QString>
+
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: the label's font at `fontPx` pixels, DemiBold. Segoe UI on Windows (the pixels
+ *  every Windows user already sees); elsewhere the system UI font, which is always installed. */
+QFont lookLabelFont( int fontPx );
 
 /*! \brief White text on a translucent dark rounded backing, premultiplied ARGB32, in device pixels.
  *  The backing keeps it readable on bright frames and the soft edge on dark ones. `fontPx` is the

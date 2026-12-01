@@ -213,6 +213,10 @@ public:
      * stores the text: the next frame's paintGL() draws it, so the label adds no paint (swap
      * telemetry, playback_paint_credit and the composed-paint count are unaffected). */
     static bool setLookLabelIfActive(const QString &text, bool repaintNow = true);
+    /* LOOK-LABEL-FONT-SETTINGS-1: one repaint after the user picks a Fullscreen Label Size (the
+     * menu action only, never per frame), and only while a label is set: paintGL() re-rasterises
+     * it at the new size (its cache keys on the font size). GUI-thread only. */
+    static void requestLookLabelRepaintIfActive(void);
     /* The label text the most recent paintGL() actually drew ("" when it drew none). */
     static QString lookLabelDrawnTextIfActive(void);
 
