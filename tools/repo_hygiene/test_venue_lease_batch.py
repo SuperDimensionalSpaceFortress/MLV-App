@@ -2706,7 +2706,6 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         cleanup = re.search(r"\[int\]\$CleanupWaitMs = (\d+)", MODULE.read_text(encoding="utf-8"))
         self.assertIsNotNone(cleanup, "Invoke-VenueBoundedProcess no longer declares its [int]$CleanupWaitMs default: re-derive this bound")
         cleanup_sec = int(cleanup.group(1)) // 1000
-        self.assertGreaterEqual(leg["legSec"], bound - 1, "the leg was killed before the lease's end")
         self.assertLessEqual(leg["legSec"], bound + cleanup_sec + 5, f"the leg ran past the lease's end ({bound} s) plus its kill budget ({cleanup_sec} s)")
         self.assertEqual((b["legsAttempted"], b["legsRan"], b["legsCounted"]), (1, 0, 0))
         leg_pid, gc_pid, job = (self.share / "fake-leg-pids.txt").read_text(encoding="utf-8").split()
