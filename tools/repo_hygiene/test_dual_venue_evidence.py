@@ -9891,7 +9891,9 @@ NO_PACE_TWIN_BY_DESIGN = {
        for mode in ("fullscreen", "windowed") for scale in (1, 2, 4)},
     # PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1: the OpenMP team-size sweep arms (t16 / t8 / t4) and the LIGHT utilisation-sampler twin (util-light) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size / utilisation-sampler A/B arm of the s1 team-partition source: its figures compare it with that source on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
-       for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")},
+       for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")
+       # PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1 r2: windowed t16 now has its capture-free LA-on pace twin (-la-on), so it leaves this list
+       if (mode, arm) != ("windowed", "t16")},
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
