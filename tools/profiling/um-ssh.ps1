@@ -1,7 +1,14 @@
 # um-ssh.ps1
-# RUN ON THE VM. Executes a command on Ultra-Magnus over SSH using the dedicated
-# key (passwordless). The remote default shell is PowerShell (set by
-# enable-openssh-admin.ps1), so -Command runs as PowerShell on the host.
+# Runs on the VM, or on any mesh host that has the fleet key. Executes a command on
+# Ultra-Magnus over SSH with a passwordless key. The remote default shell is PowerShell
+# (set by enable-openssh-admin.ps1), so -Command runs as PowerShell on the host.
+#
+# Key resolution (the first existing file wins; -ResolveKeyOnly prints it and exits 0):
+#   1. -KeyPath, when given (never replaced: a missing -KeyPath fails)
+#   2. <repo>\.claude-state\ssh\ultra-magnus_id   (the VIRTUAL-TEN VM key)
+#   3. $env:MLV_UM_SSH_KEY
+#   4. $env:USERPROFILE\.ssh\id_ed25519_fleet      (the mesh fleet key, e.g. PC-MINI3)
+# With none present the call fails and names every candidate it tried.
 #
 # Usage:
 #   .\um-ssh.ps1 -Command 'hostname; (Get-CimInstance Win32_VideoController).Name'
@@ -22,18 +29,37 @@ param(
     # Test seams: the ssh executable, the private key and the timeout receipt location.
     [string]$SshPath = 'ssh.exe',
     [string]$KeyPath = '',
-    [string]$ReceiptPath = ''
+    [string]$ReceiptPath = '',
+    # Print the private key path that would be used and exit 0, before any ssh call.
+    [switch]$ResolveKeyOnly
 )
 # Exit codes: ssh's own exit code passes through (255 = ssh failure); 124 = wall-clock timeout.
 # stdin is closed (EOF) before ssh reads it, so an inherited stdin from a hidden scheduled task
 # or a headless lane can never park the call (bus TRAPS airmypc 2026-10-16).
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
-$key  = Join-Path $repo '.claude-state\ssh\ultra-magnus_id'
-if ($KeyPath) { $key = $KeyPath }
+# Only existence is tested; the key file is never read, copied or printed beyond its path.
+$tried = [System.Collections.Generic.List[string]]::new()
+$key = $null
+$candidates = if ($KeyPath) { @($KeyPath) } else {
+    @(
+        (Join-Path $repo '.claude-state\ssh\ultra-magnus_id'),
+        $(if ($env:MLV_UM_SSH_KEY) { $env:MLV_UM_SSH_KEY } else { $null }),
+        $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.ssh\id_ed25519_fleet' } else { $null })
+    )
+}
+if (-not $KeyPath -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KEY (unset)') }
+if (-not $KeyPath -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_ed25519_fleet (USERPROFILE unset)') }
+foreach ($c in $candidates) {
+    if (-not $c) { continue }
+    if (Test-Path -LiteralPath $c -PathType Leaf) { $key = $c; break }
+    $tried.Add($c)
+}
+# Written to stderr as one line (a throw's error view wraps long paths mid-name); exit 1 as the throw did.
+if (-not $key) { [Console]::Error.WriteLine("um-ssh: private key not found; tried: " + ($tried -join '; ')); exit 1 }
+if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
 $khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
 New-Item -ItemType Directory -Force -Path $khDir | Out-Null
 $kh   = Join-Path $khDir 'known_hosts'
-if (-not (Test-Path $key)) { throw "VM private key not found: $key" }
 
 $sshArgs = @(
     '-i', $key,
