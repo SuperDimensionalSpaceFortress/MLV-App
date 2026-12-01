@@ -21,6 +21,8 @@
 #include "../../src/mlv/llrawproc/dualiso.h"
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/playback_downsample.h"
+#include "playback_path_test_state.h"
+#include "../../platform/qt/PlaybackInfoLabelPolicy.h"
 
 #include <QDir>
 #include <QImage>
@@ -797,4 +799,111 @@ TEST(CpuDualIsoPreviewScale, LutKeepIsByteIdenticalAtScale1And2And4)
                     scale, keptRebuildsAfterFirst);
         ASSERT_EQ(0, keptRebuildsAfterFirst);
     }
+}
+
+namespace {
+
+// The route facts RenderFrameThread hands the playback info label for a CPU 8-bit frame the engine just returned
+// (MainWindow::presentedPlaybackRouteCode reads them from that frame's telemetry): the active scale, the direct-8 flag and
+// the thread-local route tag, all read from the engine. A CPU 8-bit frame never has a GPU debayer or a GPU recon, and its
+// processed stage is measured on a cache hit as on a render (the r13 replay case).
+playback_info_label::PresentedRouteFacts engineRouteFactsOfLastFrame8(MlvPipelineFixture & fixture)
+{
+    playback_info_label::PresentedRouteFacts r;
+    r.contextValid = true;
+    r.activeScale = fixture.video()->playback_scale_factor_active;
+    r.gpuDebayer = false;
+    r.processedStageMeasured = true;
+    r.direct8 = getMlvLastProcessed8DirectPathActive() != 0;
+    r.gpuRecon = false;
+    r.routeTag = mlv_phase4bv2_last_path_taken();
+    return r;
+}
+
+QString labelDebayerOf(const playback_info_label::PresentedRouteFacts & route)
+{
+    playback_info_label::Facts f;
+    f.processingBadge = QStringLiteral("CPU");
+    f.debayer = QStringLiteral("AMaZE");
+    f.requestedScale = 1;
+    f.presentedScale = 1;
+    f.presentedValid = true;
+    f.presentedFrameScale = route.activeScale;
+    f.dualIsoClip = true;
+    f.dualIsoOn = true;
+    f.presentedRoute = playback_info_label::presentedRouteOfFrame(route);
+    return playback_info_label::debayerField(f);
+}
+
+} // namespace
+
+// LOOK-LABEL-ENGINE-REPLAY-REGRESSION-1 (sol hardening on #834, B1 class; the engine half of
+// tests/console/test_playback_info_label.cpp R13B1CachedDirect8FrameReplaysRouteZeroNotAnOlderProxy, which runs the label on
+// hand-built replayed facts and pins the engine resets only as source text). This drives the engine as the render thread does:
+// HQ Dual-ISO clip at Full scale, Preview Resolution Auto, so the x1 proxy renders an older frame and leaves its proxy route
+// tag (6/7/9/10) on this thread. Preview Resolution Full: direct-8 renders frame N at full resolution (cache miss, the tag is
+// stored with the frame). The same-frame redraw (a fullscreen toggle) is a processed-8 cache hit: the direct-8 flag is clear,
+// so the label trusts the replayed tag. The replayed tag and the label facts must equal the first render's (route 0, the
+// selected AMaZE), never the older proxy (the pre-r13 engine stored and replayed it: "AMaZE->Bilinear (Half proxy)" over a
+// full-resolution AMaZE frame). Scale 1 only: B1 (every scale > 1 route writes its own tag) is not on master.
+TEST(CpuDualIsoPreviewScale, SameFrameScaleOneCacheReplayKeepsTheFirstRendersRouteNotAnOlderProxy)
+{
+    KillSwitchGuard guard;
+    ScopedPlaybackPathTestState playbackPathState(ScopedPlaybackPathTestState::Processed8PrefetchPolicy::Disabled);
+    mlvSetPlaybackProxyLevel(-1);
+
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error));
+    ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &error));
+    fixture.receipt().setFocusPixels(0);
+    ASSERT_TRUE(fixture.applyReceipt(&error));
+    ASSERT_TRUE(llrpHQDualIso(fixture.video()) != 0);
+    // the x1 proxy core's own eligibility (mlv_x1_reduced_proxy_would_engage): the fixture must reach it, never skip
+    ASSERT_EQ(0, fixture.width() % 4);
+    ASSERT_TRUE((fixture.height() / 16) * 16 >= 16);
+
+    // (1) Preview Resolution Auto: the playback dispatch refuses direct-8 at x1 and the proxy renders an older frame
+    ASSERT_EQ(0, mlvPreviewPlaybackCpuRoute(fixture.video(), 1, 0, nullptr));
+    const std::vector<uint8_t> older = fixture.renderFrame8Scaled(1, 1, 1);
+    ASSERT_FALSE(older.empty());
+    ASSERT_EQ(1, fixture.video()->playback_scale_factor_active);
+    const int olderProxy = mlv_phase4bv2_last_path_taken();
+    std::printf("[cpu-dualiso-preview-scale] replay: older x1 proxy route tag %d\n", olderProxy);
+    ASSERT_TRUE(playback_info_label::proxyRouteHalvings(olderProxy) > 0);
+    ASSERT_TRUE(labelDebayerOf(engineRouteFactsOfLastFrame8(fixture)).contains(QStringLiteral("proxy")));
+
+    // (2) Preview Resolution Full: frame N renders through direct-8 at full resolution (miss; the tag is stored with it)
+    mlvSetPlaybackProxyLevel(0);
+    ASSERT_EQ(1, mlvPreviewPlaybackCpuRoute(fixture.video(), 1, 0, nullptr));
+    const std::vector<uint8_t> first = fixture.renderFrame8Scaled(0, 1, 1);
+    ASSERT_FALSE(first.empty());
+    ASSERT_EQ(0, getMlvLastProcessed8CacheHit());
+    ASSERT_EQ(1, getMlvLastProcessed8DirectPathActive());
+    ASSERT_EQ(1, fixture.video()->playback_scale_factor_active);
+    const int firstTag = mlv_phase4bv2_last_path_taken();
+    const playback_info_label::PresentedRouteFacts firstFacts = engineRouteFactsOfLastFrame8(fixture);
+    const QString firstDebayer = labelDebayerOf(firstFacts);
+    ASSERT_EQ(0, firstTag);
+    ASSERT_EQ(0, playback_info_label::presentedRouteOfFrame(firstFacts));
+    ASSERT_EQ(std::string("AMaZE"), firstDebayer.toStdString());
+
+    // (3) the same-frame redraw: a processed-8 cache hit at scale 1 replays the stored tag, and the direct-8 flag is clear
+    const std::vector<uint8_t> replay = fixture.renderFrame8Scaled(0, 1, 1);
+    ASSERT_TRUE(first == replay);
+    ASSERT_EQ(1, getMlvLastProcessed8CacheHit());
+    ASSERT_EQ(1, getMlvLastProcessed8CacheHitScaleFactor());
+    ASSERT_EQ(0, getMlvLastProcessed8DirectPathActive());
+    ASSERT_EQ(1, fixture.video()->playback_scale_factor_active);
+    const int replayTag = mlv_phase4bv2_last_path_taken();
+    const playback_info_label::PresentedRouteFacts replayFacts = engineRouteFactsOfLastFrame8(fixture);
+    std::printf("[cpu-dualiso-preview-scale] replay: first render tag %d, replayed tag %d\n", firstTag, replayTag);
+    ASSERT_EQ(firstTag, replayTag);
+    ASSERT_NE(olderProxy, replayTag);
+    ASSERT_EQ(firstFacts.activeScale, replayFacts.activeScale);
+    ASSERT_EQ(firstFacts.routeTag, replayFacts.routeTag);
+    ASSERT_EQ(playback_info_label::presentedRouteOfFrame(firstFacts),
+              playback_info_label::presentedRouteOfFrame(replayFacts));
+    ASSERT_EQ(firstDebayer.toStdString(), labelDebayerOf(replayFacts).toStdString());
+    ASSERT_FALSE(labelDebayerOf(replayFacts).contains(QStringLiteral("proxy")));
 }

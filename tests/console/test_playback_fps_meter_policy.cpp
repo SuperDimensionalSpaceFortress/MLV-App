@@ -12,7 +12,9 @@
 
 using playback_fps_meter::fpsMeterShouldReset;
 using playback_fps_meter::fpsMeterStalled;
+using playback_fps_meter::fpsTextUpdateDue;
 using playback_fps_meter::kFpsMeterStallMs;
+using playback_fps_meter::kFpsTextUpdateMs;
 using playback_fps_meter::smoothedFrameMs;
 using playback_fps_meter::stampAgeMs;
 
@@ -43,7 +45,8 @@ TEST(PlaybackFpsMeterPolicy, SeedsFromTheFirstSampleAndSmoothsAfter)
 TEST(PlaybackFpsMeterPolicy, IgnoresANonPositiveIntervalAndRestartsAfterAStall)
 {
     ASSERT_EQ(42.0, smoothedFrameMs(42.0, 0));
-    ASSERT_EQ(42.0, smoothedFrameMs(42.0, -3)); // clock wrap across midnight
+    // clock wrap across midnight: stalled, so the average is cleared (r21 pass 20 A4), never preserved
+    ASSERT_EQ(0.0, smoothedFrameMs(42.0, -3));
     // A long gap is a restart, not a sample to smooth into the old average.
     ASSERT_EQ(900.0, smoothedFrameMs(42.0, 900));
     ASSERT_FALSE(fpsMeterStalled(kFpsMeterStallMs));
@@ -67,25 +70,60 @@ TEST(PlaybackFpsMeterPolicy, ResetsWhenPausedBeforeAnyDrawOrStalledButNotBetween
     ASSERT_TRUE(fpsMeterShouldReset(true, true, kFpsMeterStallMs + 1));
 }
 
+// LOOK-LABEL-PLAYBACK-INFO-1 r7 (adversary pass 9 A1 on 2239db98): the meter's QTime is wall clock, so
+// lastDrawTime 23:59:59.900 -> now 00:00:00.500 reads -86399400 ms. A negative (wrapped or stepped) draw age
+// is stalled like one past the limit; otherwise the stall reset and its stored-label repaint never run.
+TEST(PlaybackFpsMeterPolicy, R7A1ANegativeOrWrappedDrawAgeCountsAsStalled)
+{
+    const int midnightWrapMs = -86399400; // QTime(23,59,59,900).msecsTo(QTime(0,0,0,500))
+    ASSERT_TRUE(fpsMeterStalled(midnightWrapMs));
+    ASSERT_TRUE(fpsMeterStalled(-1));
+    ASSERT_TRUE(fpsMeterShouldReset(true, true, midnightWrapMs));
+    ASSERT_TRUE(fpsMeterShouldReset(true, true, -1));
+    // zero (same millisecond) and a normal frame period are not stalls
+    ASSERT_FALSE(fpsMeterStalled(0));
+    ASSERT_FALSE(fpsMeterShouldReset(true, true, 0));
+    // r21 (pass 20 A4): the smoothing step clears the average on a negative sample, as the stall check above says
+    ASSERT_EQ(0.0, smoothedFrameMs(42.0, midnightWrapMs));
+}
+
+// r7 A1 sibling (MainWindow.cpp fps-text gate): the same wall-clock wrap on the 250 ms text gate held the
+// status fps and the corner label's rate for a day when a draw, not an idle tick, was the first to see it.
+TEST(PlaybackFpsMeterPolicy, R7A1TheFpsTextGateTreatsAWrapAsDue)
+{
+    ASSERT_EQ(250, kFpsTextUpdateMs);
+    ASSERT_TRUE(fpsTextUpdateDue(-86399400));
+    ASSERT_TRUE(fpsTextUpdateDue(-1));
+    ASSERT_FALSE(fpsTextUpdateDue(0));
+    ASSERT_FALSE(fpsTextUpdateDue(kFpsTextUpdateMs - 1));
+    ASSERT_TRUE(fpsTextUpdateDue(kFpsTextUpdateMs));
+    ASSERT_TRUE(fpsTextUpdateDue(900));
+}
+
 // ---- PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1: CHARACTERIZATION of the wall clock the meter used to read ----
 // These rows pin what a time-of-day stamp does at the three gates (stall check, EMA sample, 250 ms status
-// throttle). They pass on both trees: they document the defect, the wiring row forbids the clock.
+// throttle). The wiring row forbids the clock. LOOK-LABEL-PLAYBACK-INFO-1 r22 (master merge): on this branch the
+// policy already treats a negative age as stalled (r7 A1), clears the sample (r21 pass 20 A4) and makes the text gate
+// due (r7 A1 sibling), so these rows pin the merged policy's answer to the same wall-clock ages; the raw `>= 250`
+// comparison master's gate used is still frozen by them, which is the defect the monotonic clock removes.
 
 TEST(PlaybackFpsMeterPolicy, CharacterizationWallClockAcrossMidnightFreezesAllThreeGates)
 {
     const int age = QTime(23, 59, 59, 990).msecsTo(QTime(0, 0, 0, 20)); // 30 ms of real time
     ASSERT_EQ(-86399970, age);
-    ASSERT_FALSE(fpsMeterShouldReset(true, true, age)); // a stall is never seen
-    ASSERT_EQ(42.0, smoothedFrameMs(42.0, age));        // the sample is dropped
-    ASSERT_FALSE(age >= 250);                           // the status text never refreshes
+    ASSERT_TRUE(fpsMeterShouldReset(true, true, age)); // r7 A1: a wrapped age is stalled
+    ASSERT_EQ(0.0, smoothedFrameMs(42.0, age));        // r21 A4: the sample clears the average
+    ASSERT_TRUE(fpsTextUpdateDue(age));                // r7 A1 sibling: the policy gate is due
+    ASSERT_FALSE(age >= 250);                          // the raw comparison never refreshes
 }
 
 TEST(PlaybackFpsMeterPolicy, CharacterizationWallClockAcrossADstEndFreezesAllThreeGates)
 {
     const int age = QTime(2, 0, 0, 10).msecsTo(QTime(1, 0, 0, 50)); // 40 ms of real time, clock set back 1 h
     ASSERT_EQ(-3599960, age);
-    ASSERT_FALSE(fpsMeterShouldReset(true, true, age));
-    ASSERT_EQ(42.0, smoothedFrameMs(42.0, age));
+    ASSERT_TRUE(fpsMeterShouldReset(true, true, age));
+    ASSERT_EQ(0.0, smoothedFrameMs(42.0, age));
+    ASSERT_TRUE(fpsTextUpdateDue(age));
     ASSERT_FALSE(age >= 250);
 }
 

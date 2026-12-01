@@ -66,6 +66,23 @@ void free_lut(lut_t *lut)
     }
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a41b56cb advisory A2): a size line after table data used to allocate a
+ * new, uninitialized table and keep counting rows into it, so the file loaded with garbage (and leaked the first
+ * table). It is an error: the table this load allocated is freed (data_rows > 0 means it did), the stream closed. */
+static int size_line_after_data( lut_t *lut, unsigned int data_rows, FILE *fp, char *error_message )
+{
+    if( data_rows == 0 ) return 0;
+    sprintf(error_message, "LUT size line after table data.");
+#ifndef STDOUT_SILENT
+    printf("%s\n", error_message);
+#endif
+    free( lut->cube );
+    lut->cube = NULL;
+    lut->dimension = 0;
+    fclose( fp );
+    return 1;
+}
+
 //Load the LUT
 int load_lut( lut_t *lut, char *filename, char *error_message )
 {
@@ -77,6 +94,13 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
 
     FILE *fp;
     fp = fopen( filename, "r" );
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1 (adversary 11c87cea A1): a path that exists but cannot be opened as a file
+     * (a directory, a file held without read sharing) is an error, never a NULL stream handed to fgets. */
+    if( !fp )
+    {
+        sprintf(error_message, "Could not open file.");
+        return -4;
+    }
 
     //Settings standard parameters, which mustn't be in cube file
     for( int i = 0; i < 3; i++ )
@@ -106,6 +130,8 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
 #ifndef STDOUT_SILENT
             printf("LUT_1D_SIZE %u\n", lut->dimension);
 #endif
+            if( size_line_after_data( lut, i, fp, error_message ) ) return -6;
+            if( lut_size && lut->cube ) free( lut->cube ); //A size line repeated before the data: the last one counts
             lut_size = lut->dimension * 3;
             lut->is3d = 0;
             lut->cube = malloc( lut_size * sizeof( float ) );
@@ -116,6 +142,8 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
 #ifndef STDOUT_SILENT
             printf("LUT_3D_SIZE %u\n", lut->dimension);
 #endif
+            if( size_line_after_data( lut, i, fp, error_message ) ) return -6;
+            if( lut_size && lut->cube ) free( lut->cube ); //A size line repeated before the data: the last one counts
             lut_size = (uint32_t)lut->dimension * (uint32_t)lut->dimension * (uint32_t)lut->dimension * 3;
             lut->is3d = 1;
             lut->cube = malloc( lut_size * sizeof( float ) );
@@ -123,7 +151,7 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
         }
         else if( sscanf(line, "%f%*[ \t]%f%*[ \t]%f%*[^\n]", &r, &g, &b ) == 3) //Read data
         {
-            if(!lut_size || i >= lut_size) //File with invalid header or file is too long
+            if(!lut_size || i >= lut_size || !lut->cube) //File with invalid header, file is too long, or no memory for the table
             {
                 sprintf(error_message, "File with invalid header or file is too long.");
 #ifndef STDOUT_SILENT
@@ -181,6 +209,20 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
         }
     }
 
+    /* INAPP-BATCH-SPLIT-A-ENGINE-1 r2 (adversary a423ff7f A3): a file without a size line (an empty file, only a
+     * title or comments) or with a table apply_lut skips (size 0 or 1) is no LUT. It used to return 0 with the
+     * dimension of whatever table was loaded before, so an empty file kept an earlier LUT or applied nothing. */
+    if( !lut_size || lut->dimension < 2 || !lut->cube )
+    {
+        sprintf(error_message, "No LUT table.");
+#ifndef STDOUT_SILENT
+        printf("%s\n", error_message);
+#endif
+        unload_lut( lut );
+        fclose( fp );
+        return -5;
+    }
+
     if(i < lut_size) //File is too short
     {
         sprintf(error_message, "File too short.");
@@ -200,8 +242,9 @@ int load_lut( lut_t *lut, char *filename, char *error_message )
 void unload_lut( lut_t *lut )
 {
     if( !lut ) return;
-    if( lut->dimension == 0 ) return;
+    /* r3 (sol H1): no early return at dimension 0: "LUT_3D_SIZE 0" leaves a malloc(0) block that must go too */
     if( lut->cube ) free( lut->cube );
+    lut->cube = NULL; /* r2: never a freed pointer left behind for a later free or a "!cube" check */
     lut->dimension = 0;
 }
 

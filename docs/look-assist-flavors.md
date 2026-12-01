@@ -1,8 +1,10 @@
-# Look Assist flavors: Classic | Cinematic | Film grade | Kodak Vision3 50D
+# Look Assist flavors: Classic | Cinematic | Film grade | Kodak Vision3 50D | ARRI Alexa
 
 Look Assist analyses a clip (scene verdict, exposure, white balance) and writes a handful of receipt sliders.
 Since LOOK-ASSIST-FLAVORS-1 it can do so in one of two flavors, since LOOK-ASSIST-FILM-FLAVOR-1 in a third
-(Film grade, below), and since LOOK-ASSIST-KODAK-VISION-50D-1 in a fourth (Kodak Vision3 50D, below). The owner's directive (2026-09-26): *video shouldn't look raw or unprocessed with look
+(Film grade, below), since LOOK-ASSIST-KODAK-VISION-50D-1 in a fourth (Kodak Vision3 50D, below), and since
+LOOK-ASSIST-FLAVOR-DISTINCT-1 in a fifth (ARRI Alexa, below), with every graded flavor on its own tone row so that no
+two read as the same look (below, *Each flavor's own tone*). The owner's directive (2026-09-26): *video shouldn't look raw or unprocessed with look
 assist active; it should have an aesthetic cinematic color grade.*
 
 * **Classic** is Look Assist exactly as it was: the same sliders, the same receipt, the same picture, in every
@@ -29,10 +31,10 @@ lift), Cinematic's is that value. A test pins this table against the code
 <!-- cinematic-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +20 | -3 | -10 | -10 | +4 |
-| ArtificialLights | 0 | +32 | -5 | -14 | -12 | +5 |
-| Shade | 0 | +40 | -5 | -20 | -15 | +6 |
-| BrightSun | 0 | +30 | -5 | -12 | -10 | +5 |
+| Night | 0 | +60 | -3 | -50 | -15 | +8 |
+| ArtificialLights | 0 | +70 | -5 | -55 | -15 | +8 |
+| Shade | 0 | +70 | -5 | -55 | -15 | +8 |
+| BrightSun | 0 | +70 | -5 | -55 | -15 | +8 |
 <!-- cinematic-table:end -->
 
 Intent, column by column:
@@ -78,7 +80,8 @@ gentle), which is why the deltas are larger than the Classic presets they sit on
 ## Film grade
 
 The owner (2026-10-08): Classic and Cinematic look too similar; a third flavor should read as a colour-graded,
-big-studio film look. **Film = Cinematic's tone (the same table, reused) + a colour grade in the gradation curves.**
+big-studio film look. **Film = its own matte tone row + a colour grade in the gradation curves.** (Until
+LOOK-ASSIST-FLAVOR-DISTINCT-1 its tone was Cinematic's table, reused; see *Each flavor's own tone*.)
 There is no new engine stage, no LUT, no hue curve, no toning and no profile change. The selector label is *Film grade*,
 not *Film*: the Profile preset *Film* is a different thing.
 
@@ -216,7 +219,8 @@ exactly the two identity points within 1e-6; an empty string counts as default),
 lays the tone deltas only and reports `grade=skipped_user_curve`.
 
 **The baseline.** The curve Film replaced is kept in the receipt element `lookAssistBaselineGradationCurve`, written
-**only while it is non-empty** (a Classic or Cinematic receipt is byte-identical to before). Look Assist's baseline
+**only while it is non-empty** (a Classic or Cinematic receipt carries no such element; Classic's is byte-identical to
+before, Cinematic's differs only by its strengthened sliders). Look Assist's baseline
 restore (GUI `restoreLookAssistBaseline`, the safety fallback, headless `restoreHeadlessLookAssistBaseline`) puts
 that curve back and clears the element, so every analysis measures at the user's own curve. Capturing a fresh
 baseline does the same first. Switching Look Assist off, or re-running as Classic or Cinematic, therefore leaves no
@@ -249,9 +253,14 @@ computes `T_ch[T_Y[c * 257]]` and divides by 257, rounding, and writes a Cinemat
 plus `regrade-metrics.json` with S, GA and MAD per tile. With `--v3-table` it adds a v3 column (four 960 px columns,
 `regrade-cinematic-v1-v2-v3.png`), the v3 metrics, `dSRatioV3OverV2` and the warm-cool lean change `dLean` of each
 re-grade; without it the outputs are byte-identical to before. Gradation is the last stage before AgX, LUT and filter, so the
-re-grade is the engine's picture only when the Cinematic render had all three **off**; otherwise the tool refuses
-(`REGRADE_INVALID`). The app's default receipt has AgX on (`ReceiptSettings`), so a venue capture without a receipt is
-invalid for this. `--illustrative` still composes an eyeball-only strip, marked `valid=false`.
+re-grade is the engine's picture only when the capture had all three **off** (the state file says so; otherwise the tool
+refuses, `REGRADE_INVALID`) and was rendered at **Film's own tone row**. Film lays its own tone row, not Cinematic's, and
+nothing the regrade mode reads binds a render setting to the capture: a state file's own claim is not a binding. So a
+**Film re-grade is refused until a capture binding exists**: the tool always answers `REGRADE_INVALID` (exit 18) with the
+reason `film-tone-unbound`, whatever the state file says, before any table or frame is read. A capture-bound,
+hash-checked input is queued as LOOK-REGRADE-CAPTURE-BOUND-STATE-1. The app's default receipt has AgX on
+(`ReceiptSettings`), so a venue capture without a receipt also carries the AgX reason. `--illustrative` still composes an
+eyeball-only strip, marked `valid=false` with every reason; it is never evidence.
 
 Licence: the control points are original and are evaluated by the already-vendored `tk::spline`; no third-party
 LUT or colour-science maths is borrowed.
@@ -262,7 +271,7 @@ Kodak and Vision3 are trademarks of Eastman Kodak Company. This mode is an origi
 are original, and no Kodak LUT or data is used. It is not affiliated with or endorsed by Kodak.
 
 The owner's pick from the 2026-10-15 preview sheet (look C, "Vision3 50D clean"): crisp contrast, a neutral colour
-balance, richer colour. **Kodak Vision3 50D = Cinematic's tone + a vibrance delta + its own gradation curve**
+balance, richer colour. **Kodak Vision3 50D = its own tone row (with the vibrance delta) + its own gradation curve**
 (`vision50d-v1`): a crisper Y line and a near-neutral R / B mirror at one knot. The machine spelling is `vision50d`; the
 GUI label is *Kodak Vision3 50D*. The curve is laid exactly where and how Film's is (only over a default curve, the same
 baseline element), and the restore puts either grade's curve back (`lookAssistGradeOwnsGradationCurve`). The recipe, its
@@ -271,11 +280,117 @@ table, the vibrance ladder, the gates and the measured numbers are in
 lean gate (R2) failed at `s = 1` and passes at `s = 0.70` with a thin margin (+0.005619 against B = 1.5 / 255; the R2
 row of that page's re-grade table).
 
+## Each flavor's own tone (LOOK-ASSIST-FLAVOR-DISTINCT-1)
+
+The owner (2026-11-29): *"Can we be sure that these dont look too similar? I want them distinct."* Until this card,
+Film grade and Kodak Vision3 50D laid **Cinematic's** tone row (Vision50d + 12 vibrance), so the three graded flavors
+differed only by their gradation curves and read as one look (the measured before / after matrix is in the card's PR).
+Now every graded flavor lays its OWN row (`lookAssistFlavorDeltasForScene()`), each in its
+own corner of the look space, and the white balance and exposure are still Classic's in every flavor:
+
+* **Cinematic** -- the punchy S-curve: the most contrast, shadows pressed well down. Its table (above) was
+  strengthened by this card (it was +20..+40 contrast, -10..-20 shadows) so it separates from Classic.
+* **Film grade** -- matte: less contrast than Cinematic, **lifted** shadows (with film-v3's black lift), muted colour,
+  so the teal / warm split reads as the grade.
+* **Kodak Vision3 50D** -- clean daylight stock: crisp contrast with open shadows and brighter, less-rolled
+  highlights, and by far the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12). Night carries
+  the most vibrance and opens the shadows further, because colour reads least in a dark picture; past about +65 total
+  vibrance the GPU display shader drifted from the engine on the Night real-frame parity case, so shadows carry the rest.
+* **ARRI Alexa** -- gentle contrast, a long soft highlight roll-off, lower saturation (below).
+
+A test pins each table against the code (`LookAssistFlavors.TheDocumentedFlavorToneTablesAreTheCodeTables`).
+
+Film grade:
+
+<!-- film-tone-table:begin -->
+| Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
+|---|---|---|---|---|---|---|
+| Night | 0 | +10 | -3 | +48 | -20 | -36 |
+| ArtificialLights | 0 | +10 | -3 | +48 | -20 | -36 |
+| Shade | 0 | +10 | -3 | +48 | -20 | -36 |
+| BrightSun | 0 | +10 | -3 | +48 | -20 | -36 |
+<!-- film-tone-table:end -->
+
+Kodak Vision3 50D:
+
+<!-- vision50d-tone-table:begin -->
+| Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
+|---|---|---|---|---|---|---|
+| Night | 0 | +50 | -5 | +20 | +10 | +65 |
+| ArtificialLights | 0 | +40 | -5 | 0 | +5 | +43 |
+| Shade | 0 | +35 | -5 | 0 | +5 | +43 |
+| BrightSun | 0 | +35 | -5 | 0 | +5 | +43 |
+<!-- vision50d-tone-table:end -->
+
+ARRI Alexa:
+
+<!-- alexa-tone-table:begin -->
+| Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
+|---|---|---|---|---|---|---|
+| Night | 0 | -8 | 0 | +3 | -42 | -42 |
+| ArtificialLights | 0 | -8 | 0 | +3 | -42 | -28 |
+| Shade | 0 | -8 | 0 | +3 | -42 | -28 |
+| BrightSun | 0 | -8 | 0 | +3 | -42 | -28 |
+<!-- alexa-tone-table:end -->
+
+### The distinctness floor
+
+`tests/pipeline/test_look_assist_flavor_distinctness.cpp` renders every flavor -- the exact sliders
+`presetForLookAssistScene()` gives it and its gradation curve, through the real processing engine (the tracked tiny
+fixture's receipt-applied processing object) -- over four synthetic scene-linear test scenes: **daylight** (a 24-patch
+colour chart, skin tones and a grey ramp; BrightSun rows), **low key** (the chart at 1/8 light, a near-black field and two
+lamps; Night rows), **skin** (eight large skin tones, deep to fair, plus the chart; Shade rows) and **high contrast** (the
+chart in shadow beside the chart in sun, with an eight-stop ramp; ArtificialLights rows). For every pair of flavors and every
+scene it measures the per-pixel CIEDE2000 colour difference (sRGB D65 to CIELAB; the formula is checked against Sharma,
+Wu and Dalal's reference pairs) and requires, in every scene, **whole-frame mean dE00 >= 3.5** and **subject mean
+dE00 >= 4.0** (every pixel but the flat background field: the chart, skin, ramp and lamps, where the eye looks). The usual
+tolerance bands read dE00 below 1 as not perceptible, 1 to 2 as visible on close inspection, 2 to 3.5 as visible at a
+glance and 3.5 to 5 as a clear difference; a look picked from a list must be a clear difference, so the floor is the
+bottom of that band, and over the subject 4.0, the top of "visible at a glance" plus half a unit, so a dark frame's
+black field cannot hide a weak look. The p95 is reported, not pinned: a whole-picture look moves every pixel a little,
+and a tail floor would reward wrecking a few patches. The low-key scene binds (most of its pixels are dark); the
+tables were tuned with the test's sweep (`MLVAPP_FLAVOR_DISTINCT_SWEEP`), one lever at a time first. A future tweak that
+lets two flavors converge fails that test, by name and scene. `ReportTheMatrixBeforeTheFlavorsWereSeparated` prints the
+pre-card matrix for comparison, and with `MLVAPP_FLAVOR_DISTINCT_OUT=<file>` the main test writes the full matrix plus a
+tone (ramp L* p05 / p50 / p95), chroma, skin-hue, foliage-hue and neutral-lean summary per flavor and scene.
+
+## ARRI Alexa
+
+ARRI and ALEXA are trademarks of ARRI AG. This mode is an original approximation of the Alexa's LogC-to-Rec.709 (K1S1-
+style) character: its control points are original, and no ARRI LUT or data is used. It is not affiliated with or endorsed
+by ARRI. The machine spelling is `alexa`; the GUI label is *ARRI Alexa* (owner ruling 2026-11-29: *"Lets also have one
+that looks like Arri Alexa ... Feel free to use the name despite trademark."*). None of the four earlier flavors was
+Alexa-like (Cinematic and Vision50d are the two most contrasty, Film grade is a split-tone grade), so it is a new flavor,
+not a rename.
+
+**ARRI Alexa = its own tone row (above) + its own gradation curve (`alexa-v1`).** The tone row is gentle contrast, a
+strong highlight-slider roll-off and lower vibrance. The curve, each control point `y = x + s * (y_full - x)` at the
+scene's strength `s` (`kAlexaGradeStrength`: Night 0.70, every other scene 1.0):
+
+<!-- alexa-table:begin -->
+| Line | Knots at full strength |
+|---|---|
+| Y | (1e-5, 0.010) (0.18, 0.176) (0.45, 0.455) (0.70, 0.688) (0.88, 0.835) (1, 0.945) |
+| R | (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1) |
+| G | (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1) |
+| B | (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.646) (1, 1) |
+<!-- alexa-table:end -->
+
+* **Y:** a slight toe and a long, soft shoulder from 0.70 up, with white rolled to 0.945: highlights compress instead of
+  clipping, the Alexa's signature.
+* **R / B:** R a little up and B a little down through the mid-tones: skin reads neutral to slightly warm and greens turn
+  a little toward yellow. At every knot the neutral lean is warm and at most 3 / 255 (B - R), inside the colour-cast
+  safety's 4 / 255, and the green-magenta lean is within 1.5 / 255
+  (`LookAssistFlavors.TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheCastSafety`).
+* The curve is laid exactly where and how Film's is: only over a default curve, the same baseline element, and the
+  restore puts it back (`lookAssistGradeOwnsGradationCurve` includes `lookAssistAlexaOwnsGradationCurve`). Its grade id
+  is `alexa-v1`, reported as ` grade=alexa-v1|skipped_user_curve` after `flavor=`.
+
 ## Choosing the flavor
 
 Layers, first non-empty one wins (`lookAssistSelectFlavor()`):
 
-1. `MLVAPP_LOOK_ASSIST_FLAVOR=classic|cinematic|film|vision50d`: for runs (the venue legs set it). Case and whitespace do not matter.
+1. `MLVAPP_LOOK_ASSIST_FLAVOR=classic|cinematic|film|vision50d|alexa`: for runs (the venue legs set it). Case and whitespace do not matter.
 2. The receipt's `<lookAssistFlavor>` element, which the headless / batch path reads. It is **written only for a
    non-Classic flavor**, so a Classic receipt is byte-identical to what it always was; absent means Classic.
 3. The GUI's *Look Assist flavor* selector next to *Auto Look Assist*, persisted as the app setting
@@ -294,11 +409,11 @@ the selector and is corrected on the receipt).
 
 The flavor applied is always reported, appended to the end of the existing lines (never inserted):
 
-* GUI `look_assist.apply.result`: `... next_serial=<n> <decision trace fields> flavor=<classic|cinematic|film|vision50d>` (the trace is LOOK-ASSIST-DIAG-LOGGING-1's, `has_ev100=` .. `playback_scale=`; flavor comes after it).
+* GUI `look_assist.apply.result`: `... next_serial=<n> <decision trace fields> flavor=<classic|cinematic|film|vision50d|alexa>` (the trace is LOOK-ASSIST-DIAG-LOGGING-1's, `has_ev100=` .. `playback_scale=`; flavor comes after it).
 * GUI `look_assist.apply.async_dispatch`: `... floor_lifted=<0|1> flavor=<...>`.
 * Headless `[BATCH] LOOK_ASSIST applied ...`: `... initialPatchFinalChroma=<x> <decision trace fields> flavor=<...>`.
 * On those three lines a Film apply appends ` grade=<film-v3|skipped_user_curve|none>` after `flavor=`, and a Kodak
-  Vision3 50D apply ` grade=<vision50d-v1|skipped_user_curve>`; Classic and Cinematic lines carry no `grade=` field (they stay byte-identical), and a reader takes its absence as `none`. The
+  Vision3 50D apply ` grade=<vision50d-v1|skipped_user_curve>` (an ARRI Alexa apply ` grade=<alexa-v1|skipped_user_curve>`); Classic and Cinematic lines carry no `grade=` field (they stay byte-identical), and a reader takes its absence as `none`. The
   venue's GUI-smoke result carries it as `visualQuality.lookAssist.presetGrade`.
 * `gui_smoke.visual_state`: `... gpu_preview_processing_reject_reason=<r> look_assist_flavor=<...|none>`. It
   names a flavor only for a look that is on screen: `none` until an analysis lands, and `none` again after the
@@ -335,7 +450,14 @@ The flavor applied is always reported, appended to the end of the existing lines
   environment. With `MLVAPP_FLAVOR_SHEET_DIR` set, `LookAssistFlavorsFixture.ContactSheets` writes raw | classic |
   cinematic renders of the tracked fixtures (fixture renders only) for model judging. A Film column there was
   deferred (not shipped); Film's fixture picture is covered by `FilmIsADifferentGradedPictureFromCinematic` instead.
-* Film grade (film-v3): the documented table is the code's and Film's tone is Cinematic's; the selector accepts `film`;
+* Distinctness (LOOK-ASSIST-FLAVOR-DISTINCT-1): `LookAssistFlavorDistinctness.EveryPairOfFlavorsIsVisiblyDifferentInEveryScene`
+  pins mean dE00 >= 3.5 for every pair in every test scene; every graded flavor is Classic plus its own row on the whole
+  grid (`EveryGradedFlavorIsClassicPlusItsOwnTableOnTheWholeGrid`) and the tone tables above are the code's
+  (`TheDocumentedFlavorToneTablesAreTheCodeTables`). ARRI Alexa: the selector (`AlexaIsOneMoreSpellingOfTheSameSelector`),
+  the curve's ownership and lean (`TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheCastSafety`), the GUI selector
+  (`TheGuiSelectorOffersKodakVision3_50DAndArriAlexa`) and the GPU parity cases `look_assist_alexa_night_real_frame` and
+  `look_assist_alexa_shade_real_frame`.
+* Film grade (film-v3): the documented table is the code's and Film's tone is its own row; the selector accepts `film`;
   the curve built through `processingSetGCurve` keeps `|r + b - 2 default| <= 2` on every reachable entry, G never a
   whole code below the default, and Y the lift / shoulder line (`FilmV3CurveIsTealGoldWithANeutralLean`); the neutral
   ramp's blue-amber lean is within 1.5 / 255 at every scene (`FilmV3RampLeanIsNeutral`); v3, v2 and v1 are three

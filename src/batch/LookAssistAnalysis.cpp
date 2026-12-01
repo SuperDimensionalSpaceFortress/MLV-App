@@ -9,6 +9,7 @@
 
 #include <QtGlobal>
 #include <algorithm>
+#include <cmath>
 #include <math.h>
 
 namespace lookassist
@@ -1643,10 +1644,10 @@ int lookAssistDisplayTargetMedianForScene( LookAssistScene scene )
 static const LookAssistFlavorDeltas kCinematicFlavorDeltas[] =
 {
     //  exposure contrast pivot shadows highlights vibrance
-    {      0,      20,     -3,   -10,     -10,        4 },   // Night
-    {      0,      32,     -5,   -14,     -12,        5 },   // ArtificialLights
-    {      0,      40,     -5,   -20,     -15,        6 },   // Shade
-    {      0,      30,     -5,   -12,     -10,        5 },   // BrightSun
+    {      0,      60,     -3,   -50,     -15,        8 },   // Night
+    {      0,      70,     -5,   -55,     -15,        8 },   // ArtificialLights
+    {      0,      70,     -5,   -55,     -15,        8 },   // Shade
+    {      0,      70,     -5,   -55,     -15,        8 },   // BrightSun
 };
 
 LookAssistFlavorDeltas lookAssistCinematicDeltasForScene( LookAssistScene scene )
@@ -1667,11 +1668,82 @@ int lookAssistVision50dVibranceDelta()
     return kVision50dVibranceDelta;
 }
 
+// LOOK-ASSIST-FLAVOR-DISTINCT-1: the graded flavors' own tone tables, one row per scene in LookAssistScene order, additive
+// over the Classic preset exactly as Cinematic's (exposure is always 0: see kCinematicFlavorDeltas). Each flavor owns one
+// corner of the look space, so no two of them can be mistaken for each other (tests/pipeline/
+// test_look_assist_flavor_distinctness.cpp pins mean CIEDE2000 >= 3.5, the 'clear difference' band, between every pair
+// in every test scene; tuned with that test's sweep):
+//   Cinematic   the punchy S-curve: most contrast, shadows pressed well down                    (kCinematicFlavorDeltas)
+//   Film grade  matte: less contrast than Cinematic, LIFTED shadows (with its curve's black lift), muted colour, so the
+//               teal / warm split reads as the grade
+//   Vision50d   clean daylight stock: crisp contrast with open shadows, brighter, less-rolled highlights and by far the
+//               richest colour (its own vibrance plus the vibrance delta). Night opens the shadows more instead of pushing
+//               vibrance past ~+65, where the GPU display shader drifts from the engine (look_assist_vision50d_night)
+//   Alexa       the ARRI Alexa (LogC to Rec.709) character: gentle contrast, a long soft highlight roll-off (the slider and
+//               the alexa-v1 shoulder), lower saturation; its curve warms skin slightly and nudges greens toward yellow
+static const LookAssistFlavorDeltas kFilmFlavorDeltas[] =
+{
+    //  exposure contrast pivot shadows highlights vibrance
+    {      0,      10,     -3,    48,     -20,       -36 },   // Night
+    {      0,      10,     -3,    48,     -20,       -36 },   // ArtificialLights
+    {      0,      10,     -3,    48,     -20,       -36 },   // Shade
+    {      0,      10,     -3,    48,     -20,       -36 },   // BrightSun
+};
+
+static const LookAssistFlavorDeltas kVision50dFlavorDeltas[] =
+{
+    //  exposure contrast pivot shadows highlights vibrance (+ kVision50dVibranceDelta)
+    {      0,      50,     -5,    20,      10,       53 },   // Night (open shadows carry the look where colour reads least)
+    {      0,      40,     -5,     0,       5,       31 },   // ArtificialLights
+    {      0,      35,     -5,     0,       5,       31 },   // Shade
+    {      0,      35,     -5,     0,       5,       31 },   // BrightSun
+};
+
+static const LookAssistFlavorDeltas kAlexaFlavorDeltas[] =
+{
+    //  exposure contrast pivot shadows highlights vibrance
+    {      0,      -8,      0,     3,     -42,       -42 },   // Night (a dark picture needs the most to read as softer)
+    {      0,      -8,      0,     3,     -42,       -28 },   // ArtificialLights
+    {      0,      -8,      0,     3,     -42,       -28 },   // Shade
+    {      0,      -8,      0,     3,     -42,       -28 },   // BrightSun
+};
+
+LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, LookAssistFlavor flavor )
+{
+    const int index = static_cast<int>( scene );
+    if( index < 0 || index >= 4 ) return LookAssistFlavorDeltas();
+    switch( flavor )
+    {
+    case LookAssistFlavor::Classic:
+        return LookAssistFlavorDeltas();
+    case LookAssistFlavor::Cinematic:
+        return lookAssistCinematicDeltasForScene( scene );
+    case LookAssistFlavor::Film:
+        return kFilmFlavorDeltas[index];
+    case LookAssistFlavor::Vision50d:
+    {
+        LookAssistFlavorDeltas d = kVision50dFlavorDeltas[index];
+        d.vibrance += lookAssistVision50dVibranceDelta();
+        return d;
+    }
+    case LookAssistFlavor::Alexa:
+        return kAlexaFlavorDeltas[index];
+    }
+    return LookAssistFlavorDeltas();
+}
+
 QString lookAssistFlavorName( LookAssistFlavor flavor )
 {
     if( flavor == LookAssistFlavor::Film ) return QStringLiteral("film");
     if( flavor == LookAssistFlavor::Vision50d ) return QStringLiteral("vision50d");
+    if( flavor == LookAssistFlavor::Alexa ) return QStringLiteral("alexa");
     return flavor == LookAssistFlavor::Cinematic ? QStringLiteral("cinematic") : QStringLiteral("classic");
+}
+
+QList<LookAssistFlavor> lookAssistFlavors()
+{
+    return { LookAssistFlavor::Classic, LookAssistFlavor::Cinematic, LookAssistFlavor::Film, LookAssistFlavor::Vision50d,
+             LookAssistFlavor::Alexa };
 }
 
 QString lookAssistFlavorEnvironmentValue()
@@ -1703,6 +1775,8 @@ LookAssistFlavorSelection lookAssistSelectFlavor( const QString &environmentValu
             selection.flavor = LookAssistFlavor::Film;
         else if( value == QLatin1String( "vision50d" ) )
             selection.flavor = LookAssistFlavor::Vision50d;
+        else if( value == QLatin1String( "alexa" ) )
+            selection.flavor = LookAssistFlavor::Alexa;
         else
         {
             selection.flavor = LookAssistFlavor::Classic;
@@ -1729,15 +1803,14 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     // Exposure is deliberately absent: the white-balance refinement renders the picture at the preset's exposure,
     // and the scene limits (Night >= 0, BrightSun <= 0) are Classic's own, already applied. Re-clamping here once
     // turned a BrightSun exposure of 114 into 0.
-    // Film's tone is Cinematic's: the same table, reused (its grade is the gradation curve, not a slider). Vision50d's is
-    // Cinematic's plus its vibrance delta.
-    const LookAssistFlavorDeltas d = lookAssistCinematicDeltasForScene( scene );
+    // Every flavor has its own row (LOOK-ASSIST-FLAVOR-DISTINCT-1): Film's and Vision50d's tone used to be Cinematic's, and
+    // the three graded flavors read as one look.
+    const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
     preset->contrast += d.contrast;
     preset->pivot += d.pivot;
     preset->shadows += d.shadows;
     preset->highlights += d.highlights;
     preset->vibrance += d.vibrance;
-    if( flavor == LookAssistFlavor::Vision50d ) preset->vibrance += lookAssistVision50dVibranceDelta();
     preset->contrast = qBound( -100, preset->contrast, 100 );
     preset->pivot = qBound( 0, preset->pivot, 100 );
     preset->shadows = qBound( -100, preset->shadows, 100 );
@@ -1909,6 +1982,14 @@ int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistG
     return read;
 }
 
+// One curve value is another's within 1e-6, as parsed. Both must be finite: toFloat reads "nan" and "inf", and a NaN
+// difference compares false both ways, so a "> 1e-6 means different" test would call a nan point equal to anything
+// (LOOK-ASSIST-FLAVOR-DISTINCT-1 r2, sol r1c A1). Every curve comparison below goes through this one test.
+static bool lookAssistGradationValueWithin( double a, double b )
+{
+    return std::isfinite( a ) && std::isfinite( b ) && std::fabs( a - b ) <= 1e-6;
+}
+
 bool lookAssistIsDefaultGradationCurve( const QString &curve )
 {
     if( curve.trimmed().isEmpty() ) return true;
@@ -1917,8 +1998,8 @@ bool lookAssistIsDefaultGradationCurve( const QString &curve )
     for( const std::vector<LookAssistGradationPoint> &line : lines )
     {
         if( line.size() != 2 ) return false;
-        if( fabs( line[0].x - 1e-5 ) > 1e-6 || fabs( line[0].y - 1e-5 ) > 1e-6 ) return false;
-        if( fabs( line[1].x - 1.0 ) > 1e-6 || fabs( line[1].y - 1.0 ) > 1e-6 ) return false;
+        if( !lookAssistGradationValueWithin( line[0].x, 1e-5 ) || !lookAssistGradationValueWithin( line[0].y, 1e-5 ) ) return false;
+        if( !lookAssistGradationValueWithin( line[1].x, 1.0 ) || !lookAssistGradationValueWithin( line[1].y, 1.0 ) ) return false;
     }
     return true;
 }
@@ -1947,7 +2028,8 @@ bool lookAssistFilmOwnsGradationCurve( const QString &curve )
             {
                 same = current[i].size() == film[i].size();
                 for( size_t p = 0; p < film[i].size() && same; ++p )
-                    same = fabs( current[i][p].x - film[i][p].x ) <= 1e-6 && fabs( current[i][p].y - film[i][p].y ) <= 1e-6;
+                    same = lookAssistGradationValueWithin( current[i][p].x, film[i][p].x )
+                        && lookAssistGradationValueWithin( current[i][p].y, film[i][p].y );
             }
             if( same ) return true;
         }
@@ -2003,14 +2085,15 @@ QString lookAssistVision50dGradationCurve( const LookAssistVision50dGrade &g )
 
 namespace
 {
-// Point for point, within 1e-6 as parsed: the same comparison Film's ownership makes.
+// Point for point, within 1e-6 as parsed, every value finite: the same comparison Film's ownership makes.
 bool sameGradationCurve( const std::vector<LookAssistGradationPoint> a[4], const std::vector<LookAssistGradationPoint> b[4] )
 {
     for( int i = 0; i < 4; ++i )
     {
         if( a[i].size() != b[i].size() ) return false;
         for( size_t p = 0; p < b[i].size(); ++p )
-            if( fabs( a[i][p].x - b[i][p].x ) > 1e-6 || fabs( a[i][p].y - b[i][p].y ) > 1e-6 ) return false;
+            if( !lookAssistGradationValueWithin( a[i][p].x, b[i][p].x ) || !lookAssistGradationValueWithin( a[i][p].y, b[i][p].y ) )
+                return false;
     }
     return true;
 }
@@ -2029,40 +2112,106 @@ bool lookAssistVision50dOwnsGradationCurve( const QString &curve )
     return false;
 }
 
+// The ARRI Alexa grade, alexa-v1 (LOOK-ASSIST-FLAVOR-DISTINCT-1): the ONE strength table, one row per scene in
+// LookAssistScene order. Night is lighter: the picture is rescued from the dark, and a long shoulder there only dims lamps.
+static const double kAlexaGradeStrength[] =
+{
+    0.70,   // Night
+    1.00,   // ArtificialLights
+    1.00,   // Shade
+    1.00,   // BrightSun
+};
+static const int kAlexaGradeScenes = static_cast<int>( sizeof( kAlexaGradeStrength ) / sizeof( kAlexaGradeStrength[0] ) );
+
+LookAssistAlexaGrade lookAssistAlexaGradeForScene( LookAssistScene scene )
+{
+    LookAssistAlexaGrade grade;
+    const int index = static_cast<int>( scene );
+    if( index < 0 || index >= kAlexaGradeScenes ) return grade;
+    grade.strength = kAlexaGradeStrength[index];
+    return grade;
+}
+
+QString lookAssistAlexaGradeId()
+{
+    return QStringLiteral("alexa-v1");
+}
+
+QString lookAssistAlexaGradationCurve( LookAssistScene scene )
+{
+    return lookAssistAlexaGradationCurve( lookAssistAlexaGradeForScene( scene ) );
+}
+
+QString lookAssistAlexaGradationCurve( const LookAssistAlexaGrade &g )
+{
+    // Knots at full strength (the header's table); each point moves from identity toward them by the strength.
+    const double s = g.strength;
+    const auto at = [s]( double x, double yFull ) { return x + s * ( yFull - x ); };
+    const double toneX[] = { 1e-5, 0.18, 0.45, 0.70, 0.88, 1.0 };
+    const double toneY[] = { at( 1e-5, 0.010 ), at( 0.18, 0.176 ), at( 0.45, 0.455 ), at( 0.70, 0.688 ), at( 0.88, 0.835 ),
+                             at( 1.0, 0.945 ) };
+    const double knotX[] = { 1e-5, 0.35, 0.65, 1.0 };
+    const double redY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.354 ), at( 0.65, 0.657 ), at( 1.0, 1.0 ) };
+    const double greenY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.351 ), at( 0.65, 0.651 ), at( 1.0, 1.0 ) };
+    const double blueY[] = { at( 1e-5, 1e-5 ), at( 0.35, 0.347 ), at( 0.65, 0.646 ), at( 1.0, 1.0 ) };
+    return filmCurveLine( toneX, toneY, 6 ) + QStringLiteral("?") + filmCurveLine( knotX, redY, 4 ) + QStringLiteral("?")
+         + filmCurveLine( knotX, greenY, 4 ) + QStringLiteral("?") + filmCurveLine( knotX, blueY, 4 );
+}
+
+bool lookAssistAlexaOwnsGradationCurve( const QString &curve )
+{
+    std::vector<LookAssistGradationPoint> current[4];
+    if( lookAssistParseGradationCurve( curve, current ) != 4 ) return false;
+    for( int s = 0; s < kAlexaGradeScenes; ++s )
+    {
+        std::vector<LookAssistGradationPoint> laid[4];
+        lookAssistParseGradationCurve( lookAssistAlexaGradationCurve( static_cast<LookAssistScene>( s ) ), laid );
+        if( sameGradationCurve( current, laid ) ) return true;
+    }
+    return false;
+}
+
 bool lookAssistGradeOwnsGradationCurve( const QString &curve )
 {
-    return lookAssistFilmOwnsGradationCurve( curve ) || lookAssistVision50dOwnsGradationCurve( curve );
+    return lookAssistFilmOwnsGradationCurve( curve ) || lookAssistVision50dOwnsGradationCurve( curve )
+        || lookAssistAlexaOwnsGradationCurve( curve );
 }
 
 QString lookAssistGradationCurveAfterFilmRestore( const QString &currentCurve, const QString &baselineCurve )
 {
-    // Any Look Assist grade's curve (Film's or Kodak Vision3 50D's) goes back to the baseline; a user's edit is kept.
+    // Any Look Assist grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) goes back to the baseline; a user's edit
+    // is kept. Ownership is by shape on purpose, across flavors: a curve any of the three grades lays is owned whichever
+    // flavor the receipt names (docs/look-assist-flavors.md). Binding it to the laying grade is
+    // LOOK-ASSIST-CURVE-OWNERSHIP-BY-LAYING-GRADE-1.
     return lookAssistGradeOwnsGradationCurve( currentCurve ) ? baselineCurve : currentCurve;
 }
 
 bool lookAssistFlavorLaysGradationCurve( LookAssistFlavor flavor )
 {
-    return flavor == LookAssistFlavor::Film || flavor == LookAssistFlavor::Vision50d;
+    return flavor == LookAssistFlavor::Film || flavor == LookAssistFlavor::Vision50d || flavor == LookAssistFlavor::Alexa;
 }
 
 QString lookAssistGradeIdForFlavor( LookAssistFlavor flavor )
 {
     if( flavor == LookAssistFlavor::Film ) return lookAssistFilmGradeId();
     if( flavor == LookAssistFlavor::Vision50d ) return lookAssistVision50dGradeId();
+    if( flavor == LookAssistFlavor::Alexa ) return lookAssistAlexaGradeId();
     return QString();
 }
 
 QString lookAssistGradeDecision( LookAssistFlavor flavor, const QString &currentCurve )
 {
     if( flavor == LookAssistFlavor::Film ) return lookAssistFilmGradeDecision( flavor, currentCurve );
-    if( flavor != LookAssistFlavor::Vision50d ) return QStringLiteral("none");
-    return lookAssistIsDefaultGradationCurve( currentCurve ) ? lookAssistVision50dGradeId() : QStringLiteral("skipped_user_curve");
+    if( flavor != LookAssistFlavor::Vision50d && flavor != LookAssistFlavor::Alexa ) return QStringLiteral("none");
+    return lookAssistIsDefaultGradationCurve( currentCurve ) ? lookAssistGradeIdForFlavor( flavor )
+                                                             : QStringLiteral("skipped_user_curve");
 }
 
 QString lookAssistGradationCurveForFlavor( LookAssistFlavor flavor, LookAssistScene scene )
 {
     if( flavor == LookAssistFlavor::Film ) return lookAssistFilmGradationCurve( scene );
     if( flavor == LookAssistFlavor::Vision50d ) return lookAssistVision50dGradationCurve( scene );
+    if( flavor == LookAssistFlavor::Alexa ) return lookAssistAlexaGradationCurve( scene );
     return QString();
 }
 
