@@ -598,9 +598,11 @@ int BatchRunner::exportRenderedVideoFile(
     {
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        // The stale partial this run removed, else one still there (removed now, or named in a kept-file warning).
-        const QString stalePartial = stalePartialRemoved ? partialPath : removeRenderedPartial( partialPath );
-        return renderedCancelledBeforeEncode( baseName, framesToExport, stalePartial );
+        /* Removed here, at this exit: another writer may have recreated the partial since the stale-partial removal, so
+         * that earlier result alone never names it (r15, adversary A1 on fed5367a). A partial still there is named in a
+         * kept-file warning; nothing left answers the earlier removal. */
+        const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, partialRemoved );
     }
 
     export_process::StreamingPipeline pipeline;
@@ -612,11 +614,14 @@ int BatchRunner::exportRenderedVideoFile(
     {
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
+        /* The same removal at this exit (r15, sibling of adversary A1 on fed5367a): a partial recreated since the
+         * stale-partial removal is removed now, or named in a kept-file warning, never reported as removed. */
+        const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );
         return renderedPreEncodeExit( 4,
             QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
                 .arg(baseName, plan.ffmpegCommandPlan.executable,
                      pipeline.diagnostics().trimmed()),
-            baseName, framesToExport, stalePartialRemoved ? partialPath : QString() );
+            baseName, framesToExport, partialRemoved );
     }
 
     const size_t sourcePixels = static_cast<size_t>(srcWidth)
