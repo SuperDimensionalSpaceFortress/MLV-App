@@ -146,6 +146,25 @@ static bool loadReceiptText(const QByteArray & text, ReceiptSettings * receipt)
     return ReceiptLoader::loadFromFile(receiptPath, receipt, &error_message) && error_message.isEmpty();
 }
 
+// r12 (fable r11 RECEIPT-LOOKASSIST-SCAN-WALKED-AFTER-ERROR-1 = opus key3 r11 RECEIPT-OPTOUT-SCAN-WALK-ERROR-ABORT-1):
+// a receipt whose base walk stops on an XML error (readElementText meets a child element). The load fails, but the
+// receipt object keeps what the walk and the opt-out scan set, and the batch auto-default route (BatchRunner "using
+// defaults"), the GUI default receipt and GUI Import Receipt go on with it. True when the load failed with the typed XML
+// parse error, so a row that stops proving the error-stop route fails here rather than passing on another route.
+static bool loadReceiptTextStoppedByError(const QByteArray & text, ReceiptSettings * receipt)
+{
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) return false;
+    const QString receiptPath = tempDir.filePath(QStringLiteral("error-stop.marxml"));
+    QFile file(receiptPath);
+    if (!file.open(QIODevice::WriteOnly)) return false;
+    file.write(text);
+    file.close();
+    QString error_message;
+    const bool loaded = ReceiptLoader::loadFromFile(receiptPath, receipt, &error_message);
+    return !loaded && error_message.startsWith(QStringLiteral("XML parse error"));
+}
+
 TEST(ReceiptLoader, ACompactReceiptLosesNoOptOut)
 {
     ReceiptSettings receipt;
@@ -462,6 +481,37 @@ TEST(ReceiptLoader, TheFlagMatchesAnExactOracleOnGeneratedText)
         ASSERT_TRUE(loadReceiptText(QByteArrayLiteral("<receipt version=\"4\"><cutIn>1</cutIn><cutOut>1</cutOut>")
                                     + element + QByteArrayLiteral("</receipt>"), &scanned));
         ASSERT_EQ(integer ? nonZero : true, scanned.lookAssistEnabled());
+
+        // r12 error-stop layouts (fable r11 / opus key3 r11): the walk stops on an XML error. An element after the
+        // error is reached only by the scan (integer-only, else the default on stands); one before it, and the one the
+        // walk stopped in (base's handler read its text up to the child), keep base's value.
+        const QByteArray afterError[] = {
+            QByteArrayLiteral("<receipt version=\"4\">\n  <unknownFutureTag><child/></unknownFutureTag>\n  ") + element
+                + QByteArrayLiteral("\n</receipt>\n"),
+            QByteArrayLiteral("<receipt version=\"4\">\n  <cutIn>1<x/></cutIn>\n  ") + element
+                + QByteArrayLiteral("\n</receipt>\n"),
+            QByteArrayLiteral("<receipt version=\"4\"><cutIn>1<x/></cutIn>") + element + QByteArrayLiteral("</receipt>"),
+        };
+        for (const QByteArray & receiptText : afterError)
+        {
+            ReceiptSettings receipt;
+            ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &receipt));
+            ASSERT_EQ(integer ? nonZero : true, receipt.lookAssistEnabled());
+        }
+        const QByteArray beforeError[] = {
+            QByteArrayLiteral("<receipt version=\"4\">\n  ") + element
+                + QByteArrayLiteral("\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+                                    "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n"),
+            QByteArrayLiteral("<receipt version=\"4\">\n  <lookAssistEnabled>") + extension
+                + QByteArrayLiteral("</lookAssistEnabled>\n  <lookAssistEnabled>") + text
+                + QByteArrayLiteral("<v/></lookAssistEnabled>\n  <lookAssistEnabled>false</lookAssistEnabled>\n</receipt>\n"),
+        };
+        for (const QByteArray & receiptText : beforeError)
+        {
+            ReceiptSettings receipt;
+            ASSERT_TRUE(loadReceiptTextStoppedByError(receiptText, &receipt));
+            ASSERT_EQ(baseValue, receipt.lookAssistEnabled());
+        }
     }
 }
 
@@ -553,6 +603,70 @@ TEST(ReceiptLoader, ANestedFlagIsNoValue)
         "</receipt>\n"), &indented));
 }
 
+// r12 (fable r11 RECEIPT-LOOKASSIST-SCAN-WALKED-AFTER-ERROR-1 = opus key3 r11 RECEIPT-OPTOUT-SCAN-WALK-ERROR-ABORT-1).
+// Catalogue row: an indented receipt whose walk stops on an XML error (a direct element holding a child element), then a
+// direct lookAssistEnabled with no integer in it, leaves the flag as base left it (the default, on), never off. Base
+// 1a65d592 never read an element after the error; r10 read it with base's toInt rule because nothing was stepped past.
+// An element after the error is reached only by the scan (r4's integer-only rule); one before it was read by the walk
+// and keeps base's value, including the element the walk stopped in (base's handler read the text before its child).
+TEST(ReceiptLoader, AFlagAfterTheWalkStoppedOnAnErrorNeverSwitchesLookAssistOff)
+{
+    const char *const on[] = {
+        // The two literal inputs of the blocker.
+        "<receipt version=\"4\">\n  <unknownFutureTag><child/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>false</lookAssistEnabled>\n</receipt>\n",
+        // Every no-integer spelling after the error.
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>true</lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled></lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n  <lookAssistEnabled/>\n</receipt>\n",
+        // Sibling: the walk stops in a flag holding mixed content (base read its text before the child: on).
+        "<receipt version=\"4\">\n  <lookAssistEnabled>1<v/></lookAssistEnabled>\n"
+        "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
+        // Sibling: mixed content in a known-field handler before the flag.
+        "<receipt version=\"4\">\n  <cutIn>1<x/></cutIn>\n  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <cutIn>1<x/></cutIn>\n  <lookAssistEnabled>false</lookAssistEnabled>\n</receipt>\n",
+        // Compact: the walk stops in its first element, before any pass ends on a start element.
+        "<receipt version=\"4\"><cutIn>1<x/></cutIn><lookAssistEnabled>garbage</lookAssistEnabled></receipt>",
+        // An integer after the error still counts, as on 632aba7b.
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>\n",
+        // The element the walk stopped in keeps base's value, the text before its child, over an earlier walked 0.
+        "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n"
+        "  <lookAssistEnabled>1<v/></lookAssistEnabled>\n</receipt>\n",
+    };
+    for (const char *text : on)
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_TRUE(receipt.lookAssistEnabled());
+    }
+    const char *const off[] = {
+        // An integer 0 after the error still opts out, as on 632aba7b.
+        "<receipt version=\"4\">\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>0</lookAssistEnabled>\n</receipt>\n",
+        // A walked opt-out before the error stands: base read it, and nothing after the error is a value.
+        "<receipt version=\"4\">\n  <lookAssistEnabled>0</lookAssistEnabled>\n  <unknownFutureTag><a/></unknownFutureTag>\n"
+        "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <lookAssistEnabled>false</lookAssistEnabled>\n  <cutIn>1<x/></cutIn>\n"
+        "  <lookAssistEnabled>true</lookAssistEnabled>\n</receipt>\n",
+        // The element the walk stopped in: base read 0 before the child.
+        "<receipt version=\"4\">\n  <lookAssistEnabled>1</lookAssistEnabled>\n"
+        "  <lookAssistEnabled>0<v/></lookAssistEnabled>\n</receipt>\n",
+        "<receipt version=\"4\">\n  <lookAssistEnabled>garbage<v/></lookAssistEnabled>\n"
+        "  <lookAssistEnabled>garbage</lookAssistEnabled>\n</receipt>\n",
+    };
+    for (const char *text : off)
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(text), &receipt));
+        ASSERT_FALSE(receipt.lookAssistEnabled());
+    }
+}
+
 // r6 (adversary A1 on 624f97d7): the last plain direct element wins on or off in every layout. A direct 0, a nested 1
 // the compact walk stopped in, then a direct 1 stayed off; so did a compact 0 then 1 (indented reads on), and an
 // extension 0 after a plain 1 overwrote it.
@@ -627,6 +741,11 @@ TEST(ReceiptLoader, TheOptOutScanReadsTheWalksOwnBytes)
     ASSERT_TRUE(helper.indexOf(QStringLiteral(
         "else if( lookAssistEnabledValue( text, &on ) ) lastValue = on ? 1 : 0;")) >= 0);
     ASSERT_EQ(-1, helper.indexOf(QStringLiteral("text.toInt() != 0")));
+    // r12 (fable r11 / opus key3 r11): "walked" means before the point the walk stopped, which an XML error sets too.
+    ASSERT_TRUE(helper.indexOf(QStringLiteral(
+        "else if( reader->hasError() ) walkStopOffset = reader->characterOffset();")) >= 0);
+    ASSERT_TRUE(helper.indexOf(QStringLiteral(
+        "const bool walkedElement = walkStopOffset < 0 || scan.characterOffset() < walkStopOffset;")) >= 0);
 
     QFile loader(repo_file_path(QStringLiteral("src/batch/ReceiptLoader.cpp")));
     ASSERT_TRUE(loader.open(QIODevice::ReadOnly | QIODevice::Text));
