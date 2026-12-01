@@ -153,31 +153,44 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
       pass 13 A1, r6 pass 16 A2), slice (3.14 folds ``x[1:-1]``), and code objects by every data
       field (``_CODE_FIELDS``, r6 pass 16 A1) and constant by constant, recursively;
     - any other value is spelled ``alien`` and makes ``exact`` False, so it is never the file's own;
-    - with ``shared``, every constant reached through ``co_consts`` -- code objects included, at
-      every depth -- also spells the index of its first occurrence in the walk. A compile merges
-      equal constants into one object (``pair = (10**6, 10**6); pair[0] is pair[1]``) and keeps two
-      equal code constants apart (``(lambda: 1), (lambda: 1)``), so equal constants split into
-      separate objects (r5 pass 14 A1) and separate code objects merged into one (r6 B1) both make
-      another body. Code fields are walked by value only. Equivalent copies (``code.replace()``, a
-      marshal round trip, which keeps shared references) walk the same.
+    - with ``shared``, every object the walk reaches -- constants, code objects, every code field
+      and the co_consts tuple itself, at every depth -- also spells the index of its first
+      occurrence in the walk. A compile merges equal constants into one object (``pair = (10**6,
+      10**6); pair[0] is pair[1]``), shares one co_consts / co_names tuple between equal lambdas, and
+      keeps two equal code constants apart (``(lambda: 1), (lambda: 1)``), so equal objects split
+      apart (r5 pass 14 A1, r6 pass 17 A1) and separate code objects merged into one (r6 B1) make
+      another body. ``code.replace()`` copies walk the same. A marshal round trip keeps shared
+      references but re-sorts a frozenset's members, so it walks the same unless a set constant's
+      order changes (r6 pass 17 A2); a pyc-loaded test is matched by the marshal round trip of the
+      file's own compile (``_source_codes``), never by loosening this walk.
 
     No spelling here can raise on a value a compile produces (r6 B2: no decimal int -> str)."""
     first: dict[int, int] = {}
     tokens: list[str] = []
     alien: list[bool] = []
+    # Every object the walk has visited, held until it ends: a field read through getattr can be a
+    # new object each time (an int, a tuple a Python builds on access), and an id is unique only
+    # while its object lives, so no position may be given to a freed object's reused id.
+    alive: list[object] = []
 
     def walk(value, share: bool) -> None:  # noqa: ANN001
         kind = type(value)
-        if share:
+        # A str's identity is not part of a body: CPython interns strings by process history (a
+        # pyc-loaded class body's co_qualname is the same object as its __qualname__ constant; a fresh
+        # compile of the same text keeps two), so it cannot be compared stably; its value is.
+        if share and kind is not str:
+            alive.append(value)
             tokens.append("@%d" % first.setdefault(id(value), len(first)))
         if kind is types.CodeType:
+            # Every field and the co_consts tuple itself are walked with sharing as well: a compile
+            # shares one co_consts / co_names tuple between two equal lambdas, and a test can see
+            # it (`a.__code__.co_consts is b.__code__.co_consts`; adversary r6 pass 17 A1).
             tokens.append("code{")
             for field in _CODE_FIELDS:
                 tokens.append(field)
-                walk(getattr(value, field, None), False)
-            tokens.append("co_consts%d" % len(value.co_consts))
-            for const in value.co_consts:
-                walk(const, share)
+                walk(getattr(value, field, None), share)
+            tokens.append("co_consts")
+            walk(value.co_consts, share)
             tokens.append("}")
         elif kind is tuple:
             tokens.append("tuple%d(" % len(value))
@@ -286,9 +299,10 @@ def _digest_of(tokens: list[str]) -> str:
 
 def _digest(code) -> str:  # noqa: ANN001
     """The digest of a code object's body: its ``_walk`` with sharing (every field, every constant
-    exactly, and which constants are one object, code objects included, at every depth). Every
-    equivalent copy (``code.replace()``, a marshal round trip) has the same digest; a merge or a split
-    of its constants (r5 pass 14 A1, r6 B1) has another."""
+    exactly, and which objects are one object, code objects and fields included, at every depth).
+    A ``code.replace()`` copy has the same digest, and so has a marshal round trip unless marshal
+    re-sorts a frozenset constant (r6 pass 17 A2); a merge or a split of its objects (r5 pass 14 A1,
+    r6 B1, r6 pass 17 A1) has another."""
     return _digest_of(_walk(code)[0])
 
 
