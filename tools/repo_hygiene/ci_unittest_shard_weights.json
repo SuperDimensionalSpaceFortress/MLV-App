@@ -780,7 +780,7 @@
    "tools.repo_hygiene.test_um_run_sidefiles.UmRunFixtureContentPinInternalReadMechanismTests": 0.4,
    "tools.repo_hygiene.test_um_run_sidefiles.UmRunFixtureContentPinRaceTests": 2.4,
    "tools.repo_hygiene.test_um_run_sidefiles.UmRunFixtureContentPinTests": 9.0,
-   "tools.repo_hygiene.test_um_ssh_key_fallback.UmSshKeyFallbackTests": 3.8,
+   "tools.repo_hygiene.test_um_ssh_key_fallback.UmSshKeyFallbackTests": 8.2,
    "tools.repo_hygiene.test_um_ssh_stdin_bound.FixtureCleanupBoundTests": 2.1,
    "tools.repo_hygiene.test_um_ssh_stdin_bound.UmSshStdinBoundTests": 115.7,
    "tools.repo_hygiene.test_util_sample_leg.UtilSampleGeneratorTests": 70.7,

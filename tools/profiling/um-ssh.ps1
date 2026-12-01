@@ -37,27 +37,54 @@ param(
 # stdin is closed (EOF) before ssh reads it, so an inherited stdin from a hidden scheduled task
 # or a headless lane can never park the call (bus TRAPS airmypc 2026-10-16).
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
-# Only existence is tested; the key file is never read, copied or printed beyond its path.
+$clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
+$khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
+function Format-UmSshOneLine([string]$Text) { $Text -replace '[\x00-\x1F\x7F]', '?' }
+
+# Key resolution. Only existence is tested, as a filesystem file (a provider path such as Env:X is
+# never a key), and each check is bounded by what is left of -TimeoutSeconds (a stalled UNC stat
+# cannot outlive it). Candidate paths are built with System.IO.Path, never a provider cmdlet, so a
+# malformed USERPROFILE cannot throw before an earlier candidate is tried. The key file is never
+# read, copied or moved; only its full path reaches ssh -i.
+$fsBase = (Get-Location -PSProvider FileSystem).ProviderPath
+$existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
+function Test-UmSshKeyFile([string]$Path) {
+    # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
+    try { $full = [System.IO.Path]::GetFullPath($Path, $fsBase) } catch { return '' }
+    $remainingMs = [int][Math]::Max(0, ($TimeoutSeconds * 1000) - $clock.ElapsedMilliseconds)
+    $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[bool]], $full, $existsMethod))
+    if (-not $check.Wait($remainingMs)) { return $null }
+    if ($check.Result) { return $full }
+    return ''
+}
 $tried = [System.Collections.Generic.List[string]]::new()
 $key = $null
 $candidates = if ($KeyPath) { @($KeyPath) } else {
     @(
-        (Join-Path $repo '.claude-state\ssh\ultra-magnus_id'),
-        $(if ($env:MLV_UM_SSH_KEY) { $env:MLV_UM_SSH_KEY } else { $null }),
-        $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.ssh\id_ed25519_fleet' } else { $null })
+        [System.IO.Path]::Combine($repo, '.claude-state', 'ssh', 'ultra-magnus_id'),
+        $env:MLV_UM_SSH_KEY,
+        $(if ($env:USERPROFILE) { [System.IO.Path]::Combine($env:USERPROFILE, '.ssh', 'id_ed25519_fleet') })
     )
 }
 if (-not $KeyPath -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KEY (unset)') }
 if (-not $KeyPath -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_ed25519_fleet (USERPROFILE unset)') }
 foreach ($c in $candidates) {
     if (-not $c) { continue }
-    if (Test-Path -LiteralPath $c -PathType Leaf) { $key = $c; break }
+    $found = Test-UmSshKeyFile $c
+    if ($null -eq $found) {
+        $reason = Format-UmSshOneLine "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached (resolving the private key at $c); no ssh process was started (host=$HostName)"
+        [Console]::Error.WriteLine($reason)
+        if (-not $ReceiptPath) { $ReceiptPath = Join-Path $khDir 'um-ssh-last-timeout.json' }
+        $receipt = [ordered]@{ outcome = 'timeout'; reason = $reason; host = $HostName; timeoutSeconds = $TimeoutSeconds; pid = $null; atUtc = [DateTime]::UtcNow.ToString('o') }
+        try { New-Item -ItemType Directory -Force -Path (Split-Path $ReceiptPath) | Out-Null; ($receipt | ConvertTo-Json) | Set-Content -Path $ReceiptPath -Encoding ascii } catch { }
+        exit 124
+    }
+    if ($found) { $key = $found; break }
     $tried.Add($c)
 }
 # Written to stderr as one line (a throw's error view wraps long paths mid-name); exit 1 as the throw did.
-if (-not $key) { [Console]::Error.WriteLine("um-ssh: private key not found; tried: " + ($tried -join '; ')); exit 1 }
+if (-not $key) { [Console]::Error.WriteLine((Format-UmSshOneLine ("um-ssh: private key not found; tried: " + ($tried -join '; ')))); exit 1 }
 if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
-$khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
 New-Item -ItemType Directory -Force -Path $khDir | Out-Null
 $kh   = Join-Path $khDir 'known_hosts'
 
@@ -108,7 +135,6 @@ $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
-$clock = [System.Diagnostics.Stopwatch]::StartNew()
 $proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
 $outTask = $proc.StandardOutput.ReadLineAsync()

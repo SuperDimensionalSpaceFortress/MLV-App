@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -48,15 +49,22 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         path.write_text("placeholder, not a key\n", encoding="ascii")
         return path
 
-    def _resolve(self, env_key=None, key_path=None):
-        env = dict(os.environ, USERPROFILE=str(self.profile))
+    def _resolve(self, env_key=None, key_path=None, profile=None, extra=(), eap_stop=False):
+        env = dict(os.environ, USERPROFILE=str(profile if profile is not None else self.profile))
         env.pop("MLV_UM_SSH_KEY", None)
         if env_key is not None:
             env["MLV_UM_SSH_KEY"] = str(env_key)
-        args = [self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script), "-Command", "x",
-                "-ResolveKeyOnly", "-SshPath", str(self.tmp / "no-such-ssh.exe")]
+        script_args = ["-Command", "x", "-ResolveKeyOnly", "-SshPath", str(self.tmp / "no-such-ssh.exe")] + list(extra)
         if key_path is not None:
-            args += ["-KeyPath", str(key_path)]
+            script_args += ["-KeyPath", str(key_path)]
+        if eap_stop:
+            # A caller that runs um-ssh under ErrorActionPreference=Stop (adversary A1).
+            # Parameter names stay bare (a quoted '-Name' is a positional value under -Command); values are quoted.
+            quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in script_args)
+            inner = "$ErrorActionPreference = 'Stop'; & '%s' %s; exit $LASTEXITCODE" % (str(self.script).replace("'", "''"), quoted)
+            args = [self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner]
+        else:
+            args = [self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script)] + script_args
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
         return result.returncode, result.stdout.strip(), result.stdout + result.stderr
@@ -110,6 +118,69 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         for path in (self.vm_key, self.fleet_key, self.env_key):
             self._place(path)
         self._assert_chosen(self.vm_key, env_key=self.env_key)
+
+    # ---- adversary r1 (sol) A1-A4 -------------------------------------------------------------------
+
+    def test_A1_a_bad_userprofile_never_blocks_an_existing_env_key(self):
+        """A1: an eager Join-Path on USERPROFILE threw (DriveNotFound) before the env key was looked at."""
+        self._place(self.env_key)
+        bad_profile = "NO_SUCH_UM_DRIVE:\\profile"
+        for eap_stop in (False, True):
+            with self.subTest(eap_stop=eap_stop):
+                rc, out, text = self._resolve(env_key=self.env_key, profile=bad_profile, eap_stop=eap_stop)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(out, str(self.env_key), text)
+
+    def test_A1_a_bad_userprofile_with_no_key_fails_cleanly_and_names_it(self):
+        rc, out, text = self._resolve(profile="NO_SUCH_UM_DRIVE:\\profile", eap_stop=True)
+        self.assertEqual(rc, 1, text)
+        self.assertIn("private key not found", text)
+        self.assertIn("NO_SUCH_UM_DRIVE", text)
+
+    def test_A2_a_non_filesystem_provider_path_is_not_a_key_file(self):
+        """A2: Test-Path -PathType Leaf accepted Env:COMSPEC; only a real filesystem file may be chosen."""
+        self._place(self.fleet_key)
+        for provider_path in ("Env:COMSPEC", "Variable:PSHOME", "Function:prompt"):
+            with self.subTest(env_key=provider_path):
+                self._assert_chosen(self.fleet_key, env_key=provider_path)
+
+    def test_A2_a_directory_is_not_a_key_file(self):
+        self._place(self.fleet_key)
+        (self.tmp / "a-dir").mkdir()
+        self._assert_chosen(self.fleet_key, env_key=self.tmp / "a-dir")
+
+    def test_A2_a_relative_key_path_resolves_against_the_callers_location(self):
+        self._place(self.tmp / "rel" / "id_rel")
+        rc, out, text = self._resolve(key_path=Path("rel") / "id_rel")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(self.tmp / "rel" / "id_rel"), text)
+
+    def test_A3_key_resolution_counts_against_the_wall_clock_bound(self):
+        """A3: existence checks ran before the stopwatch, so a stalled UNC stat outlived -TimeoutSeconds.
+
+        \\\\192.0.2.1 is TEST-NET-1 (RFC 5737): no host answers, and on Windows the SMB stat stalls ~18 s before it
+        returns False. With a 3 s bound the call must end by the bound (exit 124 and a TIMEOUT reason). A host
+        whose stack fails that stat fast may instead resolve the fleet key (exit 0); either way it must be quick.
+        """
+        self._place(self.fleet_key)
+        bound = 3
+        started = time.monotonic()
+        rc, out, text = self._resolve(env_key="\\\\192.0.2.1\\um-ssh-test\\id", extra=["-TimeoutSeconds", str(bound)])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, bound + 9, "resolution took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
+        if rc == 0:
+            self.assertEqual(out, str(self.fleet_key), text)
+        else:
+            self.assertEqual(rc, 124, text)
+            self.assertIn("um-ssh TIMEOUT: wall-clock bound of %d s" % bound, text)
+            self.assertIn("resolving the private key", text)
+
+    def test_A4_a_control_character_in_a_candidate_keeps_the_error_one_line(self):
+        rc, out, text = self._resolve(env_key="missing\nkey\rmore")
+        self.assertEqual(rc, 1, text)
+        error_lines = [line for line in text.splitlines() if line.strip()]
+        self.assertEqual(len(error_lines), 1, text)
+        self.assertIn("private key not found", error_lines[0])
 
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
