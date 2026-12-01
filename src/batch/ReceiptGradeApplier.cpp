@@ -383,9 +383,15 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     {
         /* The gamma handler writes the engine's transfer function back into the line edit, whose handler
          * sets it again: reproduce the round trip so the resulting string is the same.
-         * r3 (sol r1 B2, sibling :332): the same guard, so no string ever reaches the native parser unchecked. */
+         * r3 (sol r1 B2, sibling :332): the same guard, so no string ever reaches the native parser unchecked.
+         * r6 (adversary r6 05079e0a A1): QLineEdit emits textChanged only when its text CHANGES, so the line edit's
+         * handler (which resets gamma to 1, raw_processing.c processingSetTransferFunction) runs only then. The line
+         * edit holds the receipt's text when it has one (setSliders sets it just before the gamma slider), else the
+         * engine's function: the round trip runs only where the engine's function differs from it, i.e. where the
+         * receipt's text was refused (and the receipt is refused with it). */
         QByteArray tf = QByteArray( processingGetTransferFunction( processing ) );
-        if( nativeTernaryTakes( tf ) ) processingSetTransferFunction( processing, tf.data() );
+        const QString lineEdit = receipt->transferFunction().isEmpty() ? QString::fromUtf8( tf ) : receipt->transferFunction();
+        if( QString::fromUtf8( tf ) != lineEdit && nativeTernaryTakes( tf ) ) processingSetTransferFunction( processing, tf.data() );
     }
 
     if( receipt->allowCreativeAdjustments() ) processingAllowCreativeAdjustments( processing );
