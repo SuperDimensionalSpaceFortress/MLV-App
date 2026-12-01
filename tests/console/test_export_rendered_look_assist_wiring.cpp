@@ -517,6 +517,10 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovalIsAccountedOnACancel)
     const int checkAt = body.lastIndexOf(kCancelCheck, removeAt);
     const int invocation = body.indexOf(QStringLiteral("if( partialPath.isEmpty() || arguments.isEmpty() )"));
     ASSERT_TRUE(invocation >= 0 && checkAt > invocation && removeAt > checkAt);
+    // r8 (adversary A1 on 9221e0ac): the guard sits AFTER the mkpath (it can block on a share, and a cancel that lands in
+    // it must not be followed by a removal), not before it.
+    const int mkpathAt = body.indexOf(QStringLiteral("QDir().mkpath("));
+    ASSERT_TRUE(mkpathAt > invocation && mkpathAt < removeAt && checkAt > mkpathAt);
     ASSERT_TRUE(cancelGuardRunsAlways(body, checkAt));
     ASSERT_TRUE(atTopLevelStatement(body, removeAt));
     const int renderStart = body.indexOf(QStringLiteral("[BATCH] RENDER_START"));
@@ -540,9 +544,31 @@ TEST(ExportRenderedLookAssistWiring, PartialRemovedReflectsTheRemoval)
     const QString body = renderedBody();
     // Both cancelled exits that removed a partial (frame buffers before the loop, the loop's own cancel) name only what
     // the removal answered.
-    ASSERT_EQ(2, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath );")));
+    ASSERT_EQ(2, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );")));
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderedCancelledBeforeEncode( baseName, framesToExport, partialPath )")));
     ASSERT_EQ(0, countOccurrences(collapseSpaces(body), QStringLiteral(".arg(framesToExport).arg(partialPath)")));
+}
+
+// r8 (adversary A2 on 9221e0ac): the stale partial this run removed is named on EVERY cancelled exit after the removal,
+// not only the one before the spawn. The removal helper answers it when nothing is left to remove (the encoder created
+// no replacement) and the same flag reaches the three later exits: spawn failure, buffer failure, the frame loop's cancel.
+TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovedByThisRunIsNamedOnEveryCancelledExit)
+{
+    const QString helper = batchRunnerFunction(QStringLiteral("QString removeRenderedPartial("));
+    ASSERT_FALSE(helper.isEmpty());
+    const QString collapsedHelper = collapseSpaces(helper);
+    ASSERT_TRUE(collapsedHelper.startsWith(QStringLiteral("QStringremoveRenderedPartial(constQString&partialPath,boolstalePartialRemoved)")));
+    ASSERT_TRUE(collapsedHelper.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
+    const QString body = renderedBody();
+    const QString collapsed = collapseSpaces(body);
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,stalePartialRemoved?partialPath:QString());")));
+    // No exit after the removal still names nothing: the only empty partial arguments left sit before the removal.
+    const int removeAt = collapsed.indexOf(QStringLiteral("constboolstalePartialRemoved="));
+    ASSERT_TRUE(removeAt >= 0);
+    ASSERT_EQ(0, countOccurrences(collapsed.mid(removeAt),
+                                  QStringLiteral("baseName,framesToExport,QString());")));
+    ASSERT_EQ(0, countOccurrences(collapsed.mid(removeAt),
+                                  QStringLiteral("renderedCancelledBeforeEncode(baseName,framesToExport,QString())")));
 }
 
 namespace
