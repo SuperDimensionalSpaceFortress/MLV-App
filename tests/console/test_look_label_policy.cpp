@@ -59,6 +59,9 @@ TEST(LookLabelPolicy, TextPerFlavor)
     ASSERT_EQ(std::string("Look: Film grade"), labelText(true, "film"));
     // The owner-ruled label for the Kodak Vision3 50D flavor (machine spelling vision50d).
     ASSERT_EQ(std::string("Look: Kodak Vision3 50D"), labelText(true, "vision50d"));
+    // The owner-ruled label for the ARRI Alexa flavor (machine spelling alexa, 2026-11-29).
+    ASSERT_EQ(std::string("Look: ARRI Alexa"), labelText(true, "alexa"));
+    ASSERT_EQ(std::string("Look: ARRI Alexa"), labelText(true, " Alexa "));
     // The flavor name is matched trimmed and case-insensitively, like lookAssistSelectFlavor.
     ASSERT_EQ(std::string("Look: Cinematic"), labelText(true, " Cinematic "));
 }

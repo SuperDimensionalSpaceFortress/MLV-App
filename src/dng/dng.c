@@ -222,6 +222,8 @@ static const char * export_profile_gpu_export_skip_reason(int skip_code)
         case LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE:  return "invalid_recon_state";
         case LLRP_GPU_EXPORT_SKIP_SIZE_MISMATCH:        return "size_mismatch";
         case LLRP_GPU_EXPORT_SKIP_OUTPUT_ALLOC_FAILED:  return "output_alloc_failed";
+        case LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION:
+                                                            return "unsupported_interpolation";
         default:                                        return "unknown";
     }
 }
