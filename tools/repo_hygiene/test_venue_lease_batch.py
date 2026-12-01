@@ -36,6 +36,7 @@ import threading
 import time
 import unittest
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -224,6 +225,9 @@ $mode = $modes[[Math]::Min($n, $modes.Count - 1)]
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} QUIET {1} until={3} maxWait={2}" -f [DateTime]::UtcNow.Ticks, $mode, $MaxWaitSec, $(if ($WaitUntilUtc) { $WaitUntilUtc } else { '-' }))
 # r4 pass 2 (adversary A1): FAKE_QUIET_SLOW_SEC = the probe child's own time around its agent jobs (a slow gate-log append), which the runner cannot see
 if ($env:FAKE_QUIET_SLOW_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_QUIET_SLOW_SEC) }
+# BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2: every probe prints a CLEAR heat reading (50 C, 0 throttled rows: under the 66 C / 0-row start ceiling), as Wait-VenueQuiet prints the
+# agent's feed. While the gate is on, an unreadable reading is never counted on ANY leg, so a case that is not about heat gets a clear one; a heat case owns its reading (FAKE_HEAT).
+if (-not $env:FAKE_HEAT) { '  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=45.0C max15=55.0C mean=50.0C throttled=0/60 W=12.3' }
 switch ($mode) {
     'QUIET' { "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
     'COOLDOWN' { "COOLDOWN_UNMET mean=32.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
@@ -1781,7 +1785,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         mono = [ln for ln in wvq.replace("\r\n", "\n").splitlines() if not ln.strip().startswith("#") and "(Get-WaitNowUtc) - $t0).TotalSeconds" in ln]
         tags = []
         for ln in mono:
-            m = re.search(r'Write-Gate "(\$verdict|[A-Z_]+)', ln)
+            # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): a refusal report is written by Write-GateRefusal (stdout only under a hard cutoff), a verdict by Write-Gate
+            m = re.search(r'Write-Gate(?:Refusal)? "(\$verdict|[A-Z_]+)', ln)
             self.assertIsNotNone(m, ln)
             tag = m.group(1)
             if tag == "GATE_CUTOFF":
@@ -1789,6 +1794,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             tags.append(tag)
         self.assertEqual(sorted(tags), sorted([
             "GATE_CUTOFF:before-write", "GATE_CUTOFF:before-submit", "GATE_CUTOFF:after-probe",
+            "GATE_CUTOFF:before-verdict",   # r8 (adversary-0058c874.json A1): Stop-AtHardCutoffBeforeVerdict, one report spelling shared by both verdict asks
+            "GATE_CUTOFF:um-run-waits",     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): too little left before the hard cutoff for um-run's cut waits
+            "GATE_CUTOFF:gate-read",        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (sol S1, adversary-6b6d0739.json A1): the queue gate's share reads reached the hard cutoff
+            "GATE_CUTOFF:startup",          # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r1 (adversary-23f9e1d1.json A2): an expired hard cutoff creates nothing (the work dir's creation is behind the ask)
+            "GATE_CUTOFF:before-job-write", # LEGS-2 r1 (adversary-915c99c5.json A1): the cutoff passed while the job file was being prepared, nothing written
             "VENUE_QUIET_UNKNOWN", "FOREIGN_FLOOR", "$verdict",
         ]), mono)
         # every other waitedSec report (GATE_BUSY) subtracts $t0 from $now, which is itself Get-WaitNowUtc (asserted above): no third spelling
@@ -2980,8 +2990,10 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # CI-FLAKE-LEASE-BATCH-CLAIM-READ-RACE-HARDEN-1 (b): read_claim_json is only a fix while the flaky test calls it. Reverting its c0/c1 reads to
         # json.loads(path.read_text()) stayed green, so pin the call site by source: c0 and c1 are assigned from read_claim_json and the method has no raw read_text.
         name = "test_a_long_foreign_refusal_wait_does_not_let_the_live_claim_expire"
+        # The class whose body holds the method in source: the crc32 split (_odd_name) moves cases onto an empty *OddTests subclass at import.
+        home = getattr(type(self), self._testMethodName).__qualname__.split(".")[0]
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == type(self).__name__ for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == home for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
         self.assertEqual(len(fns), 1, f"{name} was renamed or removed: re-point this pin at the test that reads the live claim")
         fn = fns[0]
         via_helper = {t.id for a in ast.walk(fn) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and isinstance(a.value.func, ast.Name) and a.value.func.id == "read_claim_json"
@@ -9722,6 +9734,25 @@ for _name in [n for n in vars(VenueLeaseBatchRunnerTests) if n.startswith("test_
 del _name
 
 
+# CI-TESTS-WALL-TIME-1: re-derived from hosted windows logs (runs 46321472619, 46316249390, 46322725183) VenueLeaseBatchRunnerTests weighs about 1375 s and
+# VenueLeaseBatchArtifactPreflightTests about 1600 s, each past the 1074 s one windows shard or heavy part holds under ShardDurationBudgetTests, so no part count
+# could place them and the part that held each ran 30-45 min. Each splits in two the way LegPlan already does: a case's home is chosen by the CRC-32 of its name
+# (stable as cases are added, no reorder of the file), every case runs once, in one class, on the same fixtures.
+def _odd_name(name: str) -> bool:
+    return zlib.crc32(name.encode("utf-8")) % 2 == 1
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchRunnerOddTests(VenueLeaseBatchRunnerTests):
+    """The VenueLeaseBatchRunnerTests cases whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1)."""
+
+
+for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchRunnerTests).items() if n.startswith("test_") and callable(f)]:
+    setattr(VenueLeaseBatchRunnerOddTests, _name, _case if _odd_name(_name) else None)
+    setattr(VenueLeaseBatchRunnerTests, _name, None if _odd_name(_name) else _case)
+del _name, _case
+
+
 # CI-WINDOWS-UNITTEST-HEAVY-PARTS-3-1: ci_unittest_shard places whole classes, and VenueLeaseBatchLegPlanTests measured 1039-1121 s on hosted windows (master
 # runs 40858861385, 40864893269, 40871917397, 40878296653), past the 1074 s one windows shard or heavy part holds under ShardDurationBudgetTests. Its test_r1_* ..
 # test_r8_* cases move, unchanged, into a sibling class on the same fixtures (the split #705 r13 staged), so no class is too heavy to place. Each case runs once.
@@ -9733,21 +9764,31 @@ class VenueLeaseBatchArtifactPreflightTests(VenueLeaseBatchLegPlanTests):
 
 
 @requires_windows_pwsh
+class VenueLeaseBatchArtifactPreflightOddTests(VenueLeaseBatchLegPlanTests):
+    """The test_artifact_preflight_* cases whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1)."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegPlanOddTests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases left in VenueLeaseBatchLegPlanTests whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1: about 1037 s, near the 1074 s a part holds)."""
+
+
+@requires_windows_pwsh
 class VenueLeaseBatchLegPlanEarlyRoundTests(VenueLeaseBatchLegPlanTests):
     """The LegPlan cases named test_r1_* through test_r8_* (letter suffixes included)."""
 
 
 def _leg_plan_home(name: str) -> type:
     if name.startswith("test_artifact_preflight_"):
-        return VenueLeaseBatchArtifactPreflightTests
+        return VenueLeaseBatchArtifactPreflightOddTests if _odd_name(name) else VenueLeaseBatchArtifactPreflightTests
     lettered = re.match(r"test_r(\d+)", name)
     if lettered and int(lettered.group(1)) <= 8:
         return VenueLeaseBatchLegPlanEarlyRoundTests
-    return VenueLeaseBatchLegPlanTests
+    return VenueLeaseBatchLegPlanOddTests if _odd_name(name) else VenueLeaseBatchLegPlanTests
 
 
 for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchLegPlanTests).items() if n.startswith("test_") and callable(f)]:
-    for _cls in (VenueLeaseBatchLegPlanTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchLegPlanEarlyRoundTests):
+    for _cls in (VenueLeaseBatchLegPlanTests, VenueLeaseBatchLegPlanOddTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchArtifactPreflightOddTests, VenueLeaseBatchLegPlanEarlyRoundTests):
         setattr(_cls, _name, _case if _cls is _leg_plan_home(_name) else None)
 del _name, _case, _cls
 

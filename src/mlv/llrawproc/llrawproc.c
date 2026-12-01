@@ -78,6 +78,8 @@ static MLV_THREAD_LOCAL double g_llrawproc_last_pre_dualiso_fix_ms = 0.0;
  * mlvObject concurrently with the foreground thread. */
 static MLV_THREAD_LOCAL int g_llrawproc_last_pre_dualiso_fix_completed = 0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_dual_iso_ms = 0.0;
+/* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: llrpDualIsoOutcome_t of this thread's last run (llrawproc.h). */
+static MLV_THREAD_LOCAL int g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_UNKNOWN;
 static MLV_THREAD_LOCAL double g_llrawproc_last_chroma_smooth_ms = 0.0;
 static MLV_THREAD_LOCAL dualiso_full20bit_timing_t g_llrawproc_last_dual_iso_full20bit_timing = {0};
 /* CPU-S1-DUALISO-MIX-CHROMA-LEVER-2 r3 (adversary e4160976 A1): counts the
@@ -2149,7 +2151,7 @@ int llrpFakeGpuBackendLastRunStateForTesting(int * width, int * height, int * bl
     if(mix) *mix = g_llrawproc_fake_gpu_backend_last_run_luts.mix_curve;
     if(fullres) *fullres = g_llrawproc_fake_gpu_backend_last_run_luts.fullres_curve;
     if(randn) *randn = g_llrawproc_fake_gpu_backend_last_run_luts.randn05;
-    if(notch) *notch = g_llrawproc_fake_gpu_backend_reduced_iso_notch;
+    if(notch) *notch = g_llrawproc_fake_gpu_backend_last_run_reduced_iso_notch;
     return 1;
 }
 
@@ -5383,6 +5385,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     g_llrawproc_last_pre_dualiso_fix_ms = 0.0;
     g_llrawproc_last_pre_dualiso_fix_completed = 0;
     g_llrawproc_last_dual_iso_ms = 0.0;
+    g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED;
     g_llrawproc_last_chroma_smooth_ms = 0.0;
     memset(&g_llrawproc_last_residual, 0, sizeof(g_llrawproc_last_residual));
     memset(&g_llrawproc_last_dual_iso_gpu_split, 0, sizeof(g_llrawproc_last_dual_iso_gpu_split));
@@ -5852,8 +5855,14 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         }
     }
 
-    if (diso_validity && dual_iso_mode)
+    /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r3 (adversary 928fad78 A5): only the two modes that name a reconstruction
+     * (1 = full, 2 = preview) enter the block. Another value (a receipt can carry any integer, ReceiptApplier.cpp
+     * forwards it) ran neither branch below but was range-scaled and reported as an attempt; it now runs as dual_iso=0
+     * and the run stays NOT_ATTEMPTED with a zero dual-ISO time. */
+    if (diso_validity && (dual_iso_mode == 1 || dual_iso_mode == 2))
     {
+        /* Attempted: every early return below reports NOT_APPLIED. */
+        g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
         raw_info.width = x_res;
         raw_info.height = y_res;
         raw_info.pitch = x_res;
@@ -6383,6 +6392,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             }
             else
             {
+                g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_APPLIED;
                 if (has_explicit_auto_match)
                 {
                     worker->diso_ev_correction = explicit_ev_correction;
@@ -6555,14 +6565,18 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         else if (dual_iso_mode == 2)
         {
             const double dual_iso_start = mlv_stage_timing_now();
-            diso_get_preview(raw_image_buff,
-                             raw_info.width,
-                             raw_info.height,
-                             raw_info.black_level,
-                             raw_info.white_level,
-                             &worker->diso_pattern,
-                             0,
-                             &worker->diso_preview_scratch);
+            const int dual_iso_preview_ok =
+                diso_get_preview(raw_image_buff,
+                                 raw_info.width,
+                                 raw_info.height,
+                                 raw_info.black_level,
+                                 raw_info.white_level,
+                                 &worker->diso_pattern,
+                                 0,
+                                 &worker->diso_preview_scratch);
+            g_llrawproc_last_dual_iso_outcome = dual_iso_preview_ok
+                ? LLRP_DUAL_ISO_OUTCOME_APPLIED
+                : LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
             dual_iso_ms += (mlv_stage_timing_now() - dual_iso_start) * 1000.0;
             g_llrawproc_last_preview_histogram_ms = worker->diso_preview_scratch.last_histogram_ms;
             g_llrawproc_last_preview_regression_ms = worker->diso_preview_scratch.last_regression_ms;
@@ -6801,6 +6815,13 @@ int applyLLRawProcObject_with_dims(mlvObject_t * video,
                                    int override_w,
                                    int override_h)
 {
+    /* LOOK-LABEL-PLAYBACK-INFO-1 r16 (adversary pass 17 A2 on 06faad35): every
+     * caller (the x1 half/quarter proxy cores and the scaled pre-recon routes in
+     * video_mlv.c) runs THIS frame's recon on the CPU here, so the thread's "last
+     * recon used CUDA" state describes this recon, as the recon worker's entry
+     * below already does. Without it a Half proxy frame after a GPU-reconstructed
+     * Full frame kept used=1 and the info label refused the proxy's route tag. */
+    llrawproc_gpu_playback_reset_last_run_state();
     return llrawproc_apply_with_dims_internal(video, raw_image_buff, raw_image_size,
                                               override_w, override_h, NULL, 0);
 }
@@ -6969,6 +6990,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     g_llrawproc_last_bad_pixels_ms = 0.0;
     g_llrawproc_last_pattern_noise_ms = 0.0;
     g_llrawproc_last_dual_iso_ms = 0.0;
+    g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED;
     g_llrawproc_last_chroma_smooth_ms = 0.0;
     memset(&g_llrawproc_last_residual, 0, sizeof(g_llrawproc_last_residual));
     memset(&g_llrawproc_last_dual_iso_gpu_split, 0, sizeof(g_llrawproc_last_dual_iso_gpu_split));
@@ -7186,6 +7208,8 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
 
     if (diso_validity && dual_iso_mode == 1)
     {
+        /* Attempted: every early return below reports NOT_APPLIED. */
+        g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
         int restricted_lossless = (video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92) && raw_info.white_level < 15000;
         uint16_t * dual_iso_failure_backup = NULL;
         if (restricted_lossless)
@@ -7348,6 +7372,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
             }
             return 0;
         }
+        g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_APPLIED;
         if (has_explicit_auto_match)
         {
             worker->diso_ev_correction = explicit_ev_correction;
@@ -7514,6 +7539,7 @@ void llrpResetLastRunTimingForCurrentThread(void)
     g_llrawproc_last_bad_pixels_ms = 0.0;
     g_llrawproc_last_pattern_noise_ms = 0.0;
     g_llrawproc_last_dual_iso_ms = 0.0;
+    g_llrawproc_last_dual_iso_outcome = LLRP_DUAL_ISO_OUTCOME_UNKNOWN;
     g_llrawproc_last_chroma_smooth_ms = 0.0;
     memset(&g_llrawproc_last_residual, 0, sizeof(g_llrawproc_last_residual));
     memset(&g_llrawproc_last_dual_iso_gpu_split, 0, sizeof(g_llrawproc_last_dual_iso_gpu_split));
@@ -7536,6 +7562,7 @@ void llrpResetLastRunTimingForCurrentThread(void)
     X(double, g_llrawproc_last_bad_pixels_ms) \
     X(double, g_llrawproc_last_pattern_noise_ms) \
     X(double, g_llrawproc_last_dual_iso_ms) \
+    X(int, g_llrawproc_last_dual_iso_outcome) \
     X(double, g_llrawproc_last_chroma_smooth_ms) \
     X(llrpResidualSubstageTiming_t, g_llrawproc_last_residual) \
     X(llrpDualIsoGpuSplitTiming_t, g_llrawproc_last_dual_iso_gpu_split) \
@@ -7568,6 +7595,11 @@ void llrpRestoreLastRunTimingForCurrentThread(void)
 double llrpGetLastDualIsoMilliseconds(void)
 {
     return g_llrawproc_last_dual_iso_ms;
+}
+
+int llrpGetLastDualIsoOutcome(void)
+{
+    return g_llrawproc_last_dual_iso_outcome;
 }
 
 double llrpGetLastChromaSmoothMilliseconds(void)
@@ -7809,7 +7841,8 @@ int llrpGetDualIsoMode(mlvObject_t * video)
 
 void llrpSetDualIsoMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->dual_iso = value;
+    /* r3 (adversary 9a8772dd A3): 1 (full) and 2 (preview) are the only modes; any other value is off (0) for every reader. */
+    video->llrawproc->dual_iso = (value == 1 || value == 2) ? value : 0;
 }
 
 int llrpGetDualIsoInterpolationMethod(mlvObject_t * video)
@@ -7873,7 +7906,7 @@ void llrpSetDualIsoPlaybackRuntimeState(mlvObject_t * video,
     if (!video || !video->llrawproc) return;
 
     pthread_mutex_lock(&video->llrawproc_mutex);
-    video->llrawproc->dual_iso = mode;
+    video->llrawproc->dual_iso = (mode == 1 || mode == 2) ? mode : 0;   /* r3 A3: as llrpSetDualIsoMode */
     video->llrawproc->diso_averaging = interpolation;
     video->llrawproc->diso_alias_map = alias_map;
     video->llrawproc->diso_frblending = fullres_blending;

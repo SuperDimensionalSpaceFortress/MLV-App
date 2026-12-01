@@ -515,6 +515,25 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     dual-ISO leg the shipped `dualIsoClassAgrees eq true` then fails on that typed reason, and no ProRes leg can PASS until successor
     `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1` adds the applied signal. A run timed 0 on every frame ran no reconstruction: the class is readable (a dual-ISO leg is
     `CLIP_CLASS_MISMATCH`). A no-dual-ISO leg whose run attempted dual-ISO stays `CLIP_CLASS_MISMATCH`. The CDNG profile's `active = ms > 0` rule above is unchanged.
+    **The producer's applied signal (`EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1`, writer only).** The stage log now records whether each `llrawproc` run applied dual-ISO.
+    `llrawproc.c` keeps the outcome of the thread's last run (`llrpGetLastDualIsoOutcome`, `llrawproc.h`). Each run starts at `not_attempted`. A run that enters the
+    dual-ISO block (only `dual_iso` 1, full, or 2, preview) is `not_applied` until its reconstruction or preview rowscale succeeds, and then `applied`.
+    `llrpResetLastRunTimingForCurrentThread` sets it to unknown. `video_mlv.c` (`mlv_note_llrawproc_stage_group`) writes one marker record right after each
+    `llrawproc_dual_iso` record: `llrawproc_dual_iso_applied`, `llrawproc_dual_iso_not_applied` or `llrawproc_dual_iso_not_attempted`, always `ms=0.000`. It writes
+    none when the outcome is unknown. For a run made while the render's `getMlvProcessedFrame16` entry is on the thread (a thread-local depth), it then writes one
+    render-decode mark, `llrawproc_dual_iso_render ms=0.000`. A cache prefetch thread never enters that entry, so its runs carry no mark. The stage names are the
+    `StageTiming.h` macros `MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED` / `_NOT_APPLIED` / `_NOT_ATTEMPTED` and `MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER`.
+    One run's records (`llrawproc`, `llrawproc_dual_iso`, the outcome marker and the render-decode mark) reach the stream in one write
+    (`StageTiming.h` `mlv_stage_timing_note_group`, r12, adversary b6751c6b A1), so a run on another thread, such as the cache worker beside the render, lands before
+    or after them and never between them. The lines and their order are as above.
+    On the producer side, `llrpSetDualIsoMode`, the playback runtime setter and `ReceiptApplier.cpp` treat any `dual_iso` value other than 1 or 2 as 0. In
+    `dualiso.c`, a preview with no regression sample (weight 0, so `a` and `b` are NaN) returns 0 before the rowscale: the run is `not_applied` and no rowscale
+    is written. The refusal writes nothing, so the frame stays as it reached the preview, after the run's earlier raw corrections (dark frame, stripes,
+    pixel fixes; adversary 47510cb1 A2): that is the decode only when none of them changed it. On a restricted-range lossless (LJ92, white below 15000) frame
+    `llrawproc.c` has also run the mode-2 range pre-scale (`scale_restricted_range`) and reset the output levels to it before the preview, so the refused frame
+    stays range-scaled with those levels (for example 2457/2867 over black 2048, white 4095 become 4911/7781, white 16376), still `not_applied`. No restore is
+    made on that refusal. The evidence reader does not consume these records yet: it reads the untabled stage names as other stages' records (held to the record shape and the frame order, never summed), so the reading above is unchanged.
+    Reading them is successor `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2`.
     From r5 a run timed `0.000` on every frame is not read as agreement on a **no**-dual-ISO leg either: the figure is rounded to the microsecond (`StageTiming.h` `%.3f`),
     so an attempt under half a microsecond prints it too. That leg's `dualIsoClassAgrees` is null with `DUALISO_APPLIED_UNKNOWN`, while a dual-ISO leg's all-zero run is still
     `CLIP_CLASS_MISMATCH` (no reconstruction takes under half a microsecond).

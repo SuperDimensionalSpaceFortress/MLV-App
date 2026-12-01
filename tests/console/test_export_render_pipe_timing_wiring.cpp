@@ -79,33 +79,58 @@ QString firstStatement(const QString & body)
 TEST(ExportRenderPipeTimingWiring, EveryLlrawprocNoteIsFollowedByTheGuardedDualIsoNote)
 {
     const QString source = readRepoFile(QStringLiteral("src/mlv/video_mlv.c"));
-    const QString llrawprocNote = QStringLiteral("mlv_stage_timing_note_elapsed(\"llrawproc\",");
-    const int llrawprocNotes = countOccurrences(source, llrawprocNote);
-    ASSERT_TRUE(llrawprocNotes >= 11);   // 11 sites on 2b79619832444c0a63a8573d04f6cd02a4a113dc
+    // r12 (adversary b6751c6b A1): every llrawproc site notes its run through the one group helper, which writes
+    // llrawproc, llrawproc_dual_iso, the outcome marker and the render mark in ONE write; no site writes a llrawproc
+    // record on its own, so no record of another thread can land between a run's records.
+    const QString groupCall = QStringLiteral("mlv_note_llrawproc_stage_group(frameIndex, ");
+    ASSERT_TRUE(countOccurrences(source, groupCall) >= 11);   // 11 sites on 2b79619832444c0a63a8573d04f6cd02a4a113dc
+    ASSERT_EQ(0, countOccurrences(source, QStringLiteral("mlv_stage_timing_note_elapsed(\"llrawproc\",")));
+    ASSERT_EQ(0, countOccurrences(source, QStringLiteral("mlv_note_llrawproc_dual_iso(")));
 
-    const QString dualIsoCall = QStringLiteral("mlv_note_llrawproc_dual_iso(frameIndex);");
-    ASSERT_EQ(llrawprocNotes, countOccurrences(source, dualIsoCall));
-
-    // each llrawproc note line is followed by the dual-ISO note within the next three lines (the same frame, the same thread)
-    const QStringList lines = source.split(QLatin1Char('\n'));
-    int followed = 0;
-    for (int i = 0; i < lines.size(); ++i) {
-        if (!lines.at(i).contains(llrawprocNote)) continue;
-        bool found = false;
-        for (int k = i + 1; k <= i + 3 && k < lines.size(); ++k) {
-            if (lines.at(k).contains(dualIsoCall)) { found = true; break; }
-        }
-        if (!found) std::cerr << "llrawproc note at video_mlv.c:" << (i + 1) << " has no dual-ISO note after it\n";
-        ASSERT_TRUE(found);
-        ++followed;
-    }
-    ASSERT_EQ(llrawprocNotes, followed);
-
-    // the helper reads nothing and writes no snapshot when timing is off: its first statement is the guard
-    const QString body = functionBody(source, QStringLiteral("static inline void mlv_note_llrawproc_dual_iso(uint64_t frameIndex)"));
-    ASSERT_TRUE(firstStatement(body) == QStringLiteral("if (!mlv_stage_timing_enabled()) return;"));
-    ASSERT_TRUE(body.contains(QStringLiteral("mlv_stage_timing_note_elapsed(MLV_STAGE_LLRAWPROC_DUAL_ISO, frameIndex, llrpGetLastDualIsoMilliseconds());")));
+    // the helper writes the llrawproc snapshot (as the llrawproc note always did, timing on or off), then the guard:
+    // with timing off it reads no getter and writes no dual-ISO snapshot
+    const QString body = functionBody(source, QStringLiteral("static inline void mlv_note_llrawproc_stage_group(uint64_t frameIndex, double llrawproc_ms)"));
+    ASSERT_TRUE(firstStatement(body) == QStringLiteral("mlv_stage_timing_note_snapshot(\"llrawproc\", frameIndex, llrawproc_ms);"));
+    const int guardAt = body.indexOf(QStringLiteral("if (!mlv_stage_timing_enabled()) return;"));
+    ASSERT_TRUE(guardAt > 0);
     ASSERT_EQ(1, countOccurrences(source, QStringLiteral("llrpGetLastDualIsoMilliseconds()")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("llrpGetLastDualIsoOutcome()")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("llrpGetLastDualIsoMilliseconds()")) > guardAt);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("llrpGetLastDualIsoOutcome()")) > guardAt);
+
+    // EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: the group names one 0.000 marker for each of the three recorded outcomes
+    // (none for UNKNOWN), after the two timing records, and is written by the one group write of StageTiming.h.
+    const QString emitter = functionBody(source, QStringLiteral("static void mlv_emit_llrawproc_stage_group("));
+    for (const char * name : { "LLRP_DUAL_ISO_OUTCOME_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED",
+                               "LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED",
+                               "LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED" }) {
+        ASSERT_EQ(1, countOccurrences(emitter, QString::fromLatin1(name)));
+    }
+    const int llrawprocAt = emitter.indexOf(QStringLiteral("{ \"llrawproc\", llrawproc_ms },"));
+    const int dualAt = emitter.indexOf(QStringLiteral("{ MLV_STAGE_LLRAWPROC_DUAL_ISO, dual_iso_ms },"));
+    const int markerAt = emitter.indexOf(QStringLiteral("{ marker, 0.0 },"));
+    const int markAt = emitter.indexOf(QStringLiteral("{ MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, 0.0 },"));
+    ASSERT_TRUE(llrawprocAt > 0);
+    ASSERT_TRUE(dualAt > llrawprocAt);
+    ASSERT_TRUE(markerAt > dualAt);
+    ASSERT_TRUE(markAt > markerAt);
+    ASSERT_TRUE(emitter.contains(QStringLiteral("const int count = !marker ? 2 : (render ? 4 : 3);")));
+    ASSERT_EQ(1, countOccurrences(emitter, QStringLiteral("mlv_stage_timing_note_group(frameIndex, group, count);")));
+    ASSERT_EQ(0, countOccurrences(emitter, QStringLiteral("mlv_stage_timing_note_elapsed(")));
+    const QString header = readRepoFile(QStringLiteral("src/debug/StageTiming.h"));
+    const QString groupWrite = functionBody(header, QStringLiteral("static inline void mlv_stage_timing_note_group("));
+    ASSERT_EQ(1, countOccurrences(groupWrite, QStringLiteral("fwrite(text, 1, used, stream);")));
+    ASSERT_EQ(0, countOccurrences(groupWrite, QStringLiteral("fprintf(")));
+
+    // r5 (adversary 22d1a0a7 A1): the render-decode mark follows the outcome marker, only while the render entry is on
+    // the thread; the one entry that raises the depth is the public getMlvProcessedFrame16, which restores it.
+    ASSERT_TRUE(body.contains(QStringLiteral("g_mlv_render_decode_depth > 0")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("++g_mlv_render_decode_depth;")));
+    ASSERT_EQ(1, countOccurrences(source, QStringLiteral("--g_mlv_render_decode_depth;")));
+    const QString entry = functionBody(source, QStringLiteral("void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)"));
+    ASSERT_TRUE(entry.contains(QStringLiteral("++g_mlv_render_decode_depth;")));
+    ASSERT_TRUE(entry.contains(QStringLiteral("--g_mlv_render_decode_depth;")));
 }
 
 TEST(ExportRenderPipeTimingWiring, StageNamesAreTheJudgesNames)
@@ -113,6 +138,10 @@ TEST(ExportRenderPipeTimingWiring, StageNamesAreTheJudgesNames)
     const QString header = readRepoFile(QStringLiteral("src/debug/StageTiming.h"));
     const char * const pairs[][2] = {
         { "MLV_STAGE_LLRAWPROC_DUAL_ISO", "\"llrawproc_dual_iso\"" },
+        { "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "\"llrawproc_dual_iso_applied\"" },
+        { "MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED", "\"llrawproc_dual_iso_not_applied\"" },
+        { "MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED", "\"llrawproc_dual_iso_not_attempted\"" },
+        { "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER", "\"llrawproc_dual_iso_render\"" },
         { "MLV_STAGE_EXPORT_SCALE", "\"export_scale\"" },
         { "MLV_STAGE_EXPORT_PIPE_WRITE", "\"export_pipe_write\"" },
         { "MLV_STAGE_EXPORT_PIPE_DRAIN", "\"export_pipe_drain\"" },

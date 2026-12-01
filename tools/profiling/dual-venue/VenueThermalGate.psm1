@@ -28,6 +28,12 @@ Import-Module (Join-Path $PSScriptRoot 'VenueRawJson.psm1') -DisableNameChecking
 
 $script:HeatMaxThrottledRows = 6
 $script:HeatMeanMaxC = 88.0
+# BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, applied to EVERY leg by BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1: the start-heat ceiling (Get-VenueUnpacedCpuStartHeat; the name is #936's, the verdict is
+# the same for a paced or CUDA leg). Derived from the r1 receipts of
+# BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1: the largest start mean with no fps loss beyond noise was 63.7 C (0 throttled rows); the smallest with a loss was 70.2 C; 66 C sits
+# inside that interval. Invoke-VenueLeaseBatch.ps1 -StartMaxMeanC / -StartMaxThrottledRows (aliases -UnpacedCpuStartMax*) carry the same defaults (test_venue_thermal_gate.py holds them equal).
+$script:UnpacedCpuStartMeanMaxC = 66.0
+$script:UnpacedCpuStartMaxThrottledRows = 0
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 
 $script:HeatSustainedRows = 60
@@ -131,6 +137,74 @@ function Get-VenueHeatVerdict {
     if (-not (ConvertTo-VenueDouble $MeanC ([ref]$m))) { return 'unknown' }
     if ([double]::IsNaN($m) -or [double]::IsNegativeInfinity($m)) { return 'unknown' }
     if ($m -ge $MeanMaxC) { 'hot' } else { 'clear' }
+}
+
+function Test-VenueUnpacedCpuLeg {
+    # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1: the start-heat ceiling covers EVERY leg (r1), and an UNREADABLE reading is never cool for any leg (r2), so this class no longer changes the gate:
+    # the runner only names it on the START_HEAT_GATE line (legClass=unpaced-cpu | other).
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the class: an UNPACED leg (its spec's generatorArgs.unpaced is the JSON boolean true) on the CPU
+    # backend. Paced legs and CUDA legs keep the agent's rule alone. -Unpaced must be a real boolean true: the text "true", 1, an array or $null is not "unpaced" (a leg that is
+    # not known to be unpaced is not gated by the stricter rule, which only ever ADDS a wait). -Backend is compared as the runner names it, case-insensitively, exactly 'cpu': an empty
+    # backend (the spec's own default) is not classified here.
+    param([AllowNull()][object]$Backend, [AllowNull()][object]$Unpaced)
+    if ($Backend -isnot [string]) { return $false }
+    if ($Unpaced -isnot [bool] -or -not $Unpaced) { return $false }
+    [string]::Equals([string]$Backend, 'cpu', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-VenueUnpacedCpuStartHeat {
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the start-heat verdict for a leg (every leg since BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1; the name is #936's): 'clear' | 'warm' | 'hot' | 'unknown'.
+    #   hot     the agent's own rule already reads hot (-Heat 'hot', from Get-VenueHeatVerdict under the agent's published thresholds): unchanged, the leg waits and is skipped at the cap.
+    #   warm    not hot by the agent's rule, but the before-leg reading is above the CPU-unpaced ceiling: mean > -MaxMeanC (66 C), or more than -MaxThrottledRows (0) throttled rows of the
+    #           window. The r1 evidence (BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1): legs that started at 70.2-77 C with 0-6 throttled rows lost 8.7-24 % of their fps against the two cooler
+    #           legs while the agent's rule (88 C / 6 rows) never held one; the noise of a like-for-like pair was 1.0-1.1 %.
+    #   unknown the reading is not usable: the agent's heat is unknown (no tele line, unusable thresholds), or the throttled count / mean is missing, NaN, negative or unparseable.
+    #           An unreadable temperature is NEVER clear: the caller waits for a readable one and, at the cap, runs the leg tagged, never as a quiet leg.
+    #   clear   not hot, mean at or below the ceiling, and no more throttled rows than allowed.
+    # The throttled count is judged first (as Get-VenueHeatVerdict does), so a mean that is NaN or missing never hides a throttled row. A +Infinity mean is warm; NaN and -Infinity are unknown.
+    param(
+        [AllowNull()][object]$Heat, [AllowNull()][object]$MeanC, [AllowNull()][object]$Throttled,
+        [double]$MaxMeanC = $script:UnpacedCpuStartMeanMaxC, [int]$MaxThrottledRows = $script:UnpacedCpuStartMaxThrottledRows
+    )
+    if ($Heat -isnot [string]) { return 'unknown' }
+    if ([string]::Equals($Heat, 'hot', [System.StringComparison]::Ordinal)) { return 'hot' }
+    if (-not [string]::Equals($Heat, 'clear', [System.StringComparison]::Ordinal)) { return 'unknown' }
+    if ([double]::IsNaN($MaxMeanC) -or [double]::IsInfinity($MaxMeanC) -or $MaxMeanC -lt 0 -or $MaxThrottledRows -lt 0) { return 'unknown' }
+    if ($null -eq $Throttled) { return 'unknown' }
+    $t = 0.0; $m = 0.0
+    if (-not (ConvertTo-VenueDouble $Throttled ([ref]$t))) { return 'unknown' }
+    if ([double]::IsNaN($t) -or [double]::IsInfinity($t) -or $t -lt 0) { return 'unknown' }
+    if ($t -gt $MaxThrottledRows) { return 'warm' }
+    if ($null -eq $MeanC) { return 'unknown' }
+    if (-not (ConvertTo-VenueDouble $MeanC ([ref]$m))) { return 'unknown' }
+    # adversary-9c232bf4.json A2: the feed parser accepts signed temperatures (a sensor's -1 error value) and the agent's rule reads such a mean clear; a package mean below 0 C is no
+    # temperature, so for this class it is unknown (-Infinity included), never clear. A mean of exactly 0 is a reading.
+    if ([double]::IsNaN($m) -or $m -lt 0) { return 'unknown' }
+    if ($m -gt $MaxMeanC) { 'warm' } else { 'clear' }
+}
+
+function Get-VenueStartHeatDecision {
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: the typed gate decision for a leg (every leg since BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1), from the start-heat verdict (Get-VenueUnpacedCpuStartHeat) and the gate step
+    # (Get-VenueThermalGateStep run over 'hot' for every verdict but clear). -Quiet is whether the probe that made the reading was a QUIET one: a leg is never launched on a busy probe.
+    #   RUN  + clear + -Quiet        -> ADMITTED (no wait) or ADMITTED_AFTER_WAIT (waited -WaitSec): admit, counted as far as the other classes say
+    #   WAIT                         -> WAIT: re-probe
+    #   SKIP + hot, or not -Quiet    -> SKIP: the existing THERMAL_HOT_SKIPPED path (never run hot, never run on a busy probe)
+    #   SKIP + warm  (and -Quiet)    -> CAP_HIT_WARM: the cap ran out while the leg was still above the ceiling: admit, TAGGED (uncounted class THERMAL_WARM_UNMET), never as a quiet leg
+    #   SKIP + unknown (and -Quiet)  -> CAP_HIT_UNKNOWN: the cap ran out with no usable reading: admit, TAGGED the same way: unknown is never cool
+    # A RUN step on any verdict but clear cannot happen (the caller feeds the gate 'hot' for it) and fails closed as SKIP.
+    param(
+        [Parameter(Mandatory)][ValidateSet('clear', 'warm', 'hot', 'unknown', IgnoreCase = $false)][string]$Verdict,
+        [Parameter(Mandatory)][ValidateSet('RUN', 'WAIT', 'SKIP', IgnoreCase = $false)][string]$Step,
+        [bool]$Quiet = $true,
+        [ValidateRange(0, [int]::MaxValue)][int]$WaitSec = 0
+    )
+    $d = $(if ($Step -ceq 'WAIT') { 'WAIT' }
+        elseif ($Step -ceq 'RUN') { if ($Verdict -cne 'clear' -or -not $Quiet) { 'SKIP' } elseif ($WaitSec -gt 0) { 'ADMITTED_AFTER_WAIT' } else { 'ADMITTED' } }   # adversary A3: a busy probe is never admitted, on any step
+        elseif ($Verdict -ceq 'hot' -or -not $Quiet) { 'SKIP' }
+        elseif ($Verdict -ceq 'warm') { 'CAP_HIT_WARM' }
+        elseif ($Verdict -ceq 'unknown') { 'CAP_HIT_UNKNOWN' }
+        else { 'SKIP' })   # a clear reading at a SKIP step cannot happen (clear feeds the gate 'clear'): fails closed
+    [pscustomobject]@{ decision = $d; admit = ($d -cin @('ADMITTED', 'ADMITTED_AFTER_WAIT', 'CAP_HIT_WARM', 'CAP_HIT_UNKNOWN')); uncounted = ($d -cin @('CAP_HIT_WARM', 'CAP_HIT_UNKNOWN')); waitSec = $WaitSec }
 }
 
 function Get-VenueRuleFromTeleLine {
@@ -502,5 +576,5 @@ function Get-VenueThermalSpreadOrder {
     [pscustomobject]@{ items = @($out | ForEach-Object { , $Items[$_] }); heavy = $newHeavy; heavyAdjacent = (Measure-VenueHeavyAdjacency -Heavy $newHeavy); heavyAdjacentBefore = (Measure-VenueHeavyAdjacency -Heavy $Heavy) }
 }
 
-Export-ModuleMember -Function Resolve-VenueHeatRule, Get-VenueHeatVerdict,ConvertFrom-VenueProbeHeatLine, Get-VenueThermalGateStep, Get-VenueThermalProbeBudget, Get-VenueThermalNowUtc, Get-VenueThermalElapsedSec, Get-VenueLegKeyFromName, Get-VenueHeavyLegKeys, Read-VenueLegHeatHistory,
+Export-ModuleMember -Function Resolve-VenueHeatRule, Get-VenueHeatVerdict, Test-VenueUnpacedCpuLeg, Get-VenueUnpacedCpuStartHeat, Get-VenueStartHeatDecision, ConvertFrom-VenueProbeHeatLine, Get-VenueThermalGateStep, Get-VenueThermalProbeBudget, Get-VenueThermalNowUtc, Get-VenueThermalElapsedSec, Get-VenueLegKeyFromName, Get-VenueHeavyLegKeys, Read-VenueLegHeatHistory,
     Measure-VenueHeavyAdjacency, Get-VenueThermalSpreadOrder

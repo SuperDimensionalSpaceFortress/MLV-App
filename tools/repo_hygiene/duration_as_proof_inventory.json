@@ -1982,16 +1982,6 @@
     },
     {
       "path": "platform/qt/PlaybackFpsMeterPolicy.h",
-      "anchor": "if ( msSinceLastDraw <= 0 ) return emaFrameMs ;",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "STATUS-FPS-METER-1: smoothedFrameMs() input-validity guard. msSinceLastDraw is the draw-to-draw age from playback_fps_meter::stampAgeMs() on monotonic QElapsedTimer stamps (PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 replaced the wall clock); a non-positive value (first draw with no prior stamp, or two draws in the same millisecond) leaves the FPS EMA unchanged instead of blending a bogus sample. A display smoothing guard for the status-bar FPS meter, not proof that any stage ran or a frame rendered.",
-      "lines": [
-        121
-      ]
-    },
-    {
-      "path": "platform/qt/PlaybackFpsMeterPolicy.h",
       "anchor": "if ( emaFrameMs <= 0.0 || fpsMeterStalled ( msSinceLastDraw ) )",
       "class": "value_fallback_select",
       "clock": "other",
@@ -3709,6 +3699,279 @@
       "justification": "PLAYER-FULLSCREEN-CONTROL-BAR-1: negative check on the pure Presenter with an injected clock (no live clock read): a bar that was never shown has accumulated zero shown time. It proves the bar did NOT show; the positive side (shows/raster/upload counters going to 1 after real activity) is asserted by counters in the same test, never by a duration.",
       "lines": [
         143
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_dual_iso_applied_stage_log.cpp",
+      "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoMilliseconds ( ) >= 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: non-negativity check on the thread-local dual-ISO ms getter (dual_iso_ms accumulates mlv_stage_timing_now() deltas in llrawproc.c). In ReconstructionThatRunsReportsApplied the run proof is llrpGetLastDualIsoOutcome() == LLRP_DUAL_ISO_OUTCOME_APPLIED plus the rewritten decode (out != source); in AttemptedReconstructionThatFailsReportsNotAppliedAndRestoresTheDecode it is the NOT_APPLIED outcome plus the restored decode. The outcome getter exists to replace ms > 0 as the dual-ISO run proof.",
+      "lines": [
+        111,
+        131
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_dual_iso_applied_stage_log.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: negative-lane check in RunWithoutDualIsoReportsNotAttempted that a run with dual-ISO off reads the run-entry reset value 0.0 ms; it never proves a stage ran, and is paired with llrpGetLastDualIsoOutcome() == LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED directly above it. r3 (adversary 928fad78 A5): the same negative-lane check in ModeThatNamesNoReconstructionReportsNotAttempted (line 183) that a dual_iso mode naming no reconstruction (3, 4, -1) times no dual-ISO; the proof there is the NOT_ATTEMPTED outcome above it and the output equal to the dual_iso=0 run.",
+      "lines": [
+        146,
+        183
+      ]
+    },
+    {
+      "path": "tests/console/test_export_render_pipe_timing_wiring.cpp",
+      "anchor": "ASSERT_EQ ( 0 , countOccurrences ( source , QStringLiteral ( \"mlv_stage_timing_note_elapsed(\\\"llrawproc\\\",\" ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): a source-text wiring check. It counts how often the call text mlv_stage_timing_note_elapsed(\"llrawproc\", appears in src/mlv/video_mlv.c and asserts zero, because every llrawproc site now goes through mlv_note_llrawproc_stage_group. No duration is read and no clock runs; the 0 is an occurrence count, and the scanner matches the 'elapsed' token inside the string literal's call name. It cannot tell a run from no run.",
+      "lines": [
+        87
+      ]
+    },
+    {
+      "path": "tests/console/test_export_render_pipe_timing_wiring.cpp",
+      "anchor": "ASSERT_EQ ( 0 , countOccurrences ( emitter , QStringLiteral ( \"mlv_stage_timing_note_elapsed(\" ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): a source-text wiring check. It asserts that the body text of mlv_emit_llrawproc_stage_group in src/mlv/video_mlv.c holds no mlv_stage_timing_note_elapsed( call, so the group is written only by the one mlv_stage_timing_note_group write. No duration is read and no clock runs; the 0 is an occurrence count, and the scanner matches the 'elapsed' token in the searched call name. It cannot tell a run from no run.",
+      "lines": [
+        119
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackFpsMeterPolicy.h",
+      "anchor": "if ( msSinceLastDraw == 0 ) return emaFrameMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "STATUS-FPS-METER-1 (LOOK-LABEL-PLAYBACK-INFO-1 r21 narrowed it from '<= 0'): smoothedFrameMs() input-validity guard. msSinceLastDraw is the presentation-to-presentation age from playback_fps_meter::stampAgeMs() on monotonic QElapsedTimer stamps (PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 replaced the wall clock; r22 master merge); a zero value (first draw with no prior timestamp, or the same millisecond) leaves the FPS EMA unchanged instead of blending a bogus sample. A display smoothing guard for the status-bar FPS meter, not proof that any stage ran or a frame rendered.",
+      "lines": [
+        157
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackFpsMeterPolicy.h",
+      "anchor": "if ( msSinceLastDraw < 0 ) return 0.0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A4): smoothedFrameMs() clears the average (0.0 = unmeasured) for a negative wall-clock draw age (midnight wrap, clock step back), which fpsMeterStalled() already counts as stalled, instead of preserving the rate of the timeline before the wrap. A display reset of the status-bar fps text and the corner rate; the value feeds only those, never whether a stage ran or a frame rendered.",
+      "lines": [
+        156
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( measuredFrameMs < 0 ) resetFpsMeterIfIdle ( nowTime , true ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A4), re-anchored by LOOK-LABEL-PLAYBACK-INFO-2 r3 (adversary pass 3 A1: INFO-2 r2 added the second argument); r22 (master merge): the age is now playback_fps_meter::stampAgeMs between two monotonic QElapsedTimer presentation stamps (PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1), so the branch is a guard. The draw branch of timerFrameEvent routes a negative presentation-to-presentation age through the one fps-meter stall reset, which zeroes the status text, the average and the corner's shown rate. A display reset for the fps text, never proof that a stage ran or a frame rendered.",
+      "lines": [
+        3240
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackFpsMeterPolicy.h",
+      "anchor": "if ( msBetweenStamps <= 0 || framesPresented <= 1 ) return msBetweenStamps ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r2 (adversary pass 1 A2), pinned by r3 (adversary pass 3 A1): presentedIntervalMs() passes a non-positive span between two presentation stamps (same millisecond, or a wrapped wall clock the caller reads as stalled) and a single-frame span through unchanged, and only otherwise divides the span by the frames presented in it. Arithmetic for the status-bar fps text and the corner rate; the value never proves that a stage ran or a frame rendered.",
+      "lines": [
+        188
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , playback_fps_meter :: presentedIntervalMs ( 0 , 4 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r2 (adversary pass 1 A2), pinned by r3 (adversary pass 3 A1): pins that a zero span between presentation stamps passes through presentedIntervalMs unchanged. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2024
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackInfoLabelPolicy.h",
+      "anchor": "if ( expectedFrameMs <= 0 ) return kLabelPaintOwedMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r4 (adversary r3 A3), moved by r5 (r5 pass A6) into labelPaintDeadlineMs: selects the fixed kLabelPaintOwedMs deadline when the expected frame period is unknown (<= 0), before any addition, else the (bounded) period plus half. A deadline choice for when a stored label's owed paint is made; it never reads a duration as proof that a stage ran.",
+      "lines": [
+        257
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackInfoLabelPolicy.h",
+      "anchor": "const qint64 now = expectedNowMs > 0 ? expectedNowMs : 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r9 (sol r8 A3, adversary pass 13 A1): labelPaintOwedStore treats an unknown (<= 0) expected frame period as no floor (0) before it records the period an arm read as the label paint debt's floor or joins it to an unpaid debt's floor. A deadline input for when a stored corner label's owed paint is made; it never reads a duration as proof that a stage ran.",
+      "lines": [
+        331
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintOwedStore ( false , false , 450 , 0 ) . floorMs ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r9 (sol r8 A3, adversary pass 13 A1, row T8): pins that an arm with an unknown (0) expected frame period records no floor. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2804
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintOwedStore ( false , false , 450 , - 5 ) . floorMs ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r9 (sol r8 A3, adversary pass 13 A1, row T8): pins that an arm with a negative expected frame period is the typed unknown and records no floor. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2805
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackInfoLabelPolicy.h",
+      "anchor": "return presentationAgeWrapped || msSinceLastDraw < 0 || msSinceLastDraw >= labelPaintDeadlineMs ( expectedFrameMs ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (r5 pass A3): labelFramesStallEntered decides whether the fps meter's reset is also a label stall (an immediate label repaint) by comparing the draw age with the label's expected-period deadline. A paint-timing choice for the corner label; it never reads a duration as proof that a stage ran.",
+      "lines": [
+        277
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackInfoLabelPolicy.h",
+      "anchor": "if ( ! std :: isfinite ( periodMs ) || periodMs <= 0.0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (adversary r4 A3): labelPaintPeriodMsOf treats a non-finite or non-positive period (no fps known, no meter interval measured yet) as unknown (0) and bounds the rest to kLabelPaintMaxExpectedFrameMs. A sample-validity filter on an input of a label paint deadline (it replaces r4's EMA-only filter), not a run-proof.",
+      "lines": [
+        372
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , playback_info_label :: labelPaintExpectedFrameMs ( 0.0 , 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r4 (adversary r3 A3, row R1c): pins that no target fps and no measured EMA give an unknown (0) expected frame period. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2233
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintExpectedFrameMs ( 0.0 , 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (adversary r4 A3, row R5c): pins that a zero rate with no measured EMA is the typed unknown (0) expected frame period. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2258
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintExpectedFrameMs ( - 24.0 , 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (adversary r4 A3, row R5c): pins that a negative rate is the typed unknown (0) expected frame period. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2259
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintExpectedFrameMs ( nan , 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (adversary r4 A3, row R5c): pins that a NaN rate is the typed unknown (0) expected frame period. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2260
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintExpectedFrameMs ( inf , 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (adversary r4 A3, row R5c): pins that an infinite rate is the typed unknown (0) expected frame period. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2261
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "ASSERT_EQ ( 0 , labelPaintExpectedFrameMs ( - inf , 0.0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-2 r5 (adversary r4 A3, row R5c): pins that a negative infinite rate is the typed unknown (0) expected frame period. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        2262
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_fps_meter_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , smoothedFrameMs ( 42.0 , - 3 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A4): pins that a negative (clock-wrapped) draw age clears the fps average. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        49
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_fps_meter_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , smoothedFrameMs ( 42.0 , midnightWrapMs ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A4): pins that the midnight-wrap draw age (-86399400 ms literal) clears the fps average. A pure arithmetic assertion on a policy function over literals; no stage or clock runs.",
+      "lines": [
+        87
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_info_label.cpp",
+      "anchor": "const int clearAt = tick . indexOf ( QStringLiteral ( \"if( measuredFrameMs < 0 )\" ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r21 (adversary pass 20 A4): a source-text search for the wiring line in MainWindow.cpp (the string literal is the searched text). It reads source text, never a duration, clock or a run of any stage.",
+      "lines": [
+        1797
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackFpsMeterPolicy.h",
+      "anchor": "return msSinceLastDraw < 0 || msSinceLastDraw > kFpsMeterStallMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r7 (adversary pass 9 A1): fpsMeterStalled() decides when the status-bar fps meter and the fullscreen corner rate read 0 and restart. msSinceLastDraw is a wall-clock QTime::msecsTo() draw age, so a negative value (midnight wrap, clock step back) is treated as stalled like one past 500 ms. A display reset for the fps text and its stored-label repaint, never proof that a stage ran or a frame rendered.",
+      "lines": [
+        129
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackFpsMeterPolicy.h",
+      "anchor": "return msSinceLastUpdate < 0 || msSinceLastUpdate >= kFpsTextUpdateMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r7 (adversary pass 9 A1 sibling): fpsTextUpdateDue() is the 250 ms refresh throttle of the status-bar fps text and the corner label's rate snapshot. A negative wall-clock age (midnight wrap) counts as due so the text is not held for a day. It chooses only when the displayed rate string is re-rendered, never whether work ran.",
+      "lines": [
+        136
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_fps_meter_policy.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , smoothedFrameMs ( 42.0 , age ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-LABEL-PLAYBACK-INFO-1 r22 (master merge of PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1's characterization rows): pins that the merged smoothedFrameMs clears the fps average (0.0 = unmeasured) for a wall-clock age that crossed midnight or a DST end (r21 pass 20 A4). A pure arithmetic assertion on a policy function over a literal QTime age; no stage or clock runs.",
+      "lines": [
+        115,
+        125
       ]
     }
   ]
