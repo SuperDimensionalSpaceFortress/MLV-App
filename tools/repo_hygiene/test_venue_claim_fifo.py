@@ -2614,7 +2614,8 @@ $r = Update-VenueTicket -Ticket $A -Phase 'waiting' -BudgetSec 0.3
          "        if ($BudgetSec -gt 0 -and $clock.Elapsed.TotalSeconds -ge $BudgetSec) { break }\n"
          "        $global:SeamSteps.Add('START ' + $attempt)\n"),
         ("        [IO.File]::Move($tmp, $Path, $true)",
-         "        if ($global:SeamRenameHoldMs -gt 0) { Start-Sleep -Milliseconds $global:SeamRenameHoldMs; $global:SeamRenameHoldMs = 0 }\n        [IO.File]::Move($tmp, $Path, $true)"),
+         "        if ($global:SeamRenameHoldMs -gt 0) { $global:SeamSteps.Add('HOLD'); Start-Sleep -Milliseconds $global:SeamRenameHoldMs; $global:SeamRenameHoldMs = 0 }\n"
+         "        [IO.File]::Move($tmp, $Path, $true)"),
     )
 
     def test_a_ticket_update_with_a_budget_starts_no_attempt_and_sleeps_no_back_off_past_it(self) -> None:
@@ -2638,16 +2639,25 @@ $r = Update-VenueTicket -Ticket $A -Phase 'waiting' -BudgetSec 0.3
                 asks = {int(s[1]): float(s[2]) for s in steps if s[0] == "ASK"}
                 starts = [int(s[1]) for s in steps if s[0] == "START"]
                 sleeps = [(int(s[1]), float(s[2]), int(s[3])) for s in steps if s[0] == "SLEEP"]
-                self.assertTrue(starts and starts[0] == 1 and len(starts) <= 5, r)
+                # attempts start in order from 1, at most five; none at all only when the first ask already read the budget spent (a runner held before it)
+                self.assertEqual(starts, list(range(1, len(starts) + 1)), r)
+                self.assertLessEqual(len(starts), 5, r)
+                if not starts:
+                    self.assertGreaterEqual(asks[1], budget, r)
                 for n in starts:
                     self.assertLess(asks[n], budget, f"attempt {n} started although the budget clock read {asks[n]} s before the update's own ask: {r}")
                 for n, at, ms in sleeps:
                     if ms > 0:
                         self.assertLessEqual(at + ms / 1000.0, budget + 1e-9, f"the back-off before attempt {n} slept past the budget: {r}")
                 if hold_ms:
-                    self.assertEqual(starts, [1], f"an attempt started after the held rename had spent the budget: {r}")
-                    self.assertGreaterEqual(asks.get(2, 0.0), hold_ms / 1000.0, f"the ask after the held rename did not see the hold: {r}")
-                    self.assertEqual([ms for n, _, ms in sleeps], [0], f"a back-off slept after the budget was spent: {r}")
+                    # adversary-e5bf01b9.json A1: a runner held inside attempt 1 BEFORE the rename spends the budget there, and the publish is refused before the held rename is
+                    # reached (no HOLD). Either way the budget is spent within attempt 1: at most that one attempt starts, its next ask reads the budget spent (the hold, when it ran),
+                    # and the one back-off before that ask sleeps nothing.
+                    self.assertLessEqual(len(starts), 1, f"an attempt started after the first one had spent the budget: {r}")
+                    if starts:
+                        held = ["HOLD"] in steps
+                        self.assertGreaterEqual(asks.get(2, 0.0), hold_ms / 1000.0 if held else budget, f"the ask after attempt 1 did not see the budget spent: {r}")
+                    self.assertEqual([ms for n, _, ms in sleeps], [0] * len(starts), f"a back-off slept after the budget was spent: {r}")
                 else:
                     # an update with no budget sleeps 40+80+120+160 ms: with one, the back-offs fit inside it
                     self.assertLessEqual(sum(ms for _, _, ms in sleeps) / 1000.0, budget, r)
