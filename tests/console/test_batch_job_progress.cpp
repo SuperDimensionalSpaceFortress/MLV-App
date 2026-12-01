@@ -1070,6 +1070,65 @@ TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
     BatchProgressJson::resetForTests();
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r5, adversary pass r5 004aec25 A1 (BatchProgressJson.cpp:332 startByGrammar; siblings
+ * :388 the START fallback, and the framing check): with no start paths known, a rendered START whose ffmpeg path holds
+ * the CDNG record's fixed fields (" skip-errors=... rendered-container=...") also fits the CDNG grammar, which was tried
+ * first: the event named the rendered middle as part of the output, dropped ffmpeg, and carried no mark. Where both
+ * grammars fit, or a grammar's fixed fields occur more than once, the boundary is a guess the event names
+ * (pathsAmbiguous). The json's input first, then a property over paths of 1..2 pieces holding each grammar's fixed
+ * fields, in every free-text slot of both START shapes: every field exact, or the mark, and the mark only where a path
+ * holds key-like text. */
+TEST(BatchProgressJson, AStartThatFitsBothGrammarsIsMarked)
+{
+    BatchProgressJson::resetForTests();
+    QJsonObject o = BatchProgressJson::translate(QStringLiteral("[BATCH] START input=/c/A.mlv output=/out/A.mp4 "
+        "export-format=rendered-video rendered-codec=h264 rendered-container=mp4 ffmpeg=/tools/ffmpeg skip-errors=false "
+        "resume=false max-frames=all cdng-codec=lossless export-format=cdng rendered-codec=h264 rendered-container=mp4"));
+    ASSERT_TRUE(o.value("pathsAmbiguous").toBool());
+
+    const QString cdngTail = QStringLiteral(" skip-errors=false resume=false max-frames=all cdng-codec=lossless export-format=cdng "
+                                            "rendered-codec=h264 rendered-container=mp4");
+    const QString renderedMiddle = QStringLiteral(" export-format=rendered rendered-codec=h264 rendered-container=mp4");
+    const QStringList pieces = { QStringLiteral("/p"), QStringLiteral(" "), cdngTail, renderedMiddle + QStringLiteral(" ffmpeg=/f"),
+                                 QStringLiteral(" output=z") };
+    std::string wrong;
+    int checked = 0;
+    for( const QString &path : piecesUpTo(pieces, 2) )
+    {
+        const std::string at = "[" + s(path) + "] ";
+        const bool keyLike = path.contains(QLatin1Char('='));
+        for( int slot = 0; slot < 3; ++slot )
+        {
+            const QString input = slot == 0 ? path : QStringLiteral("C:/c/A");
+            const QString output = slot == 1 ? path : QStringLiteral("D:/o");
+            const QString ffmpeg = slot == 2 ? path : QStringLiteral("C:/ff mpeg/ffmpeg");
+            BatchProgressJson::resetForTests();
+            if( slot < 2 )
+            {
+                o = BatchProgressJson::translate(QStringLiteral("[BATCH] START input=") + input + QStringLiteral(" output=") + output + cdngTail);
+                const bool marked = o.value("pathsAmbiguous").toBool();
+                if( !marked && ( o.value("input").toString() != input || o.value("output").toString() != output
+                                 || o.value("export-format").toString() != QStringLiteral("cdng") || o.contains("ffmpeg") ) )
+                    wrong += at + "cdng slot=" + std::to_string(slot) + " ";
+                if( marked && !keyLike ) wrong += at + "cdng-mark ";
+            }
+            o = BatchProgressJson::translate(QStringLiteral("[BATCH] START input=") + input + QStringLiteral(" output=") + output
+                                             + renderedMiddle + QStringLiteral(" ffmpeg=") + ffmpeg);
+            const bool marked = o.value("pathsAmbiguous").toBool();
+            if( !marked && ( o.value("input").toString() != input || o.value("output").toString() != output
+                             || o.value("ffmpeg").toString() != ffmpeg
+                             || o.value("export-format").toString() != QStringLiteral("rendered") || o.contains("skip-errors") ) )
+                wrong += at + "rendered slot=" + std::to_string(slot) + " ";
+            if( marked && !keyLike ) wrong += at + "rendered-mark ";
+        }
+        if( wrong.size() > 600 ) break;
+        ++checked;
+    }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(5 + 25, checked);
+    BatchProgressJson::resetForTests();
+}
+
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r3, adversary pass 07b6b322 A1 and A2 (BatchProgressJson.cpp:131, :517; siblings :152
  * :233 :252 :291 :303 :310 :354 :598): a free-text field in the MIDDLE of a runner record (RENDER_VERIFIED's
  * container_probe, the probe executable's path; START's input and output when the start paths are not known) used to be
