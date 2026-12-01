@@ -142,6 +142,19 @@ def _config_witness(repo_root: Path) -> tuple:
 _QUOTE_SAFE_PUNCTUATION = frozenset(" ./:+=,@-_")
 
 
+def _safe_directory_value_is_literal(value: str) -> bool:
+    """True only when git reads ``value`` as exactly one checkout: an absolute path with no ``*`` in it.
+
+    r6 (adversary sol-r5 blocker): git does not read every ``safe.directory`` value literally. ``*`` trusts every repository, and a value that ends
+    in ``/*`` trusts every repository beneath that directory (git 2.46+), so a checkout literally named ``/srv/checkouts/*`` turned the probe pair
+    AND the recommended remedy into a grant for all of ``/srv/checkouts``. Git also expands a leading ``~`` and ``%(prefix)/`` and ignores a relative
+    value. Any ``*`` is refused, not only the trailing one, because the point is that this code does not guess what git's matcher does with it.
+    The test ``test_a_safe_directory_value_the_helper_calls_literal_never_trusts_more_than_that_checkout_in_real_git`` asks real git."""
+    if not value or "*" in value or value.startswith(("~", "%(")):
+        return False
+    return value.startswith("/") or (len(value) >= 3 and value[0].isalpha() and value[1] == ":" and value[2] in "/\\")
+
+
 def _remedy_text(path: str) -> str:
     """The remedy sentence: a pasteable command only when ``path`` survives double quotes in every common shell, else the exact path on its own
     with the instruction to quote it for the reader's shell (this text does not guess which shell that is)."""
@@ -173,6 +186,8 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     if _start_git(plain, text=False).returncode == 0:
         return None
     path = repo_root.resolve().as_posix()  # git compares the real path of the checkout
+    if not _safe_directory_value_is_literal(path):
+        return None  # no pair and no remedy that git could read as more than this checkout (see ``_safe_directory_value_is_literal``)
     lifted =["-C", str(repo_root), "-c", f"safe.directory={path}", "-c", "core.fsmonitor=false", "rev-parse", "--git-dir"]
     if _start_git(lifted, text=False).returncode != 0:
         return None

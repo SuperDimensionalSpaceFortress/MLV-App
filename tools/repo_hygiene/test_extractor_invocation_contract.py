@@ -57,6 +57,7 @@ def _run_cli(repo: Path, out_dir: Path, env_extra: dict) -> subprocess.Completed
     )
 
 
+TABLE_OWNERS = frozenset({"sys"})  # the module whose ``modules`` table hands out any module by a computed name
 SPAWN_APIS = frozenset({"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"})
 
 
@@ -111,10 +112,19 @@ def _spawn_lines(source: str) -> list[int]:
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in functions:
                 lines.append(node.lineno)
-            elif node.func.id in {"getattr", "eval", "exec"} and node.args:
+            elif node.func.id in {"getattr", "eval", "exec", "vars"} and node.args:
                 first = node.args[0]
-                if (isinstance(first, ast.Name) and first.id in modules) or (isinstance(first, ast.Constant) and first.value == "subprocess"):
+                if (isinstance(first, ast.Name) and (first.id in modules or first.id in TABLE_OWNERS)) or (
+                        isinstance(first, ast.Constant) and first.value == "subprocess"):
                     lines.append(node.lineno)
+        # r6 (adversary sol-r5 hardening, line 90): a subscript or call that names the module as a STRING is only the spelled-out case. The
+        # class is the interpreter's module TABLE, which hands out any module under a key this scan cannot compute (`sys.modules['sub' + 'process']`,
+        # a name held in a variable, `table = sys.modules`, `from sys import modules`, `vars(sys)`, `sys.__dict__`). Naming the table is the offender,
+        # as naming `__import__` is. This is a lint over two files that have no use for the table, not a proof about arbitrary code.
+        if (isinstance(node, ast.Attribute) and (node.attr == "modules" or (node.attr == "__dict__" and isinstance(node.value, ast.Name)
+                                                                              and node.value.id in TABLE_OWNERS))) or (
+                isinstance(node, ast.ImportFrom) and node.module in TABLE_OWNERS and any(a.name in {"modules", "__dict__", "*"} for a in node.names)):
+            lines.append(node.lineno)
     return sorted(set(lines))
 
 
@@ -215,6 +225,27 @@ def _own_repo(test: unittest.TestCase) -> Path:
     done = _git(Path(tmp.name), "init", "-q")
     assert done.returncode == 0, done.stderr
     return Path(tmp.name)
+
+
+class _NamedRoot:
+    """A ``repo_root`` stand-in whose resolved path is exactly ``text``. A POSIX directory literally named ``*`` cannot be created on Windows,
+    and ``Path.resolve()`` would re-spell it there, so the path seam is this object: ``run_git`` only needs ``str()``, ``resolve().as_posix()``
+    and (for the config witness, patched out in these tests) ``/``."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def resolve(self) -> "_NamedRoot":
+        return self
+
+    def as_posix(self) -> str:
+        return self.text
+
+    def __str__(self) -> str:
+        return self.text
+
+    def __truediv__(self, other: str) -> Path:
+        return Path(self.text) / other
 
 
 def _foreign_owner_environment(test: unittest.TestCase, cleaned: dict[str, str]) -> dict[str, str]:
@@ -363,6 +394,15 @@ class SharedGitHelperTests(unittest.TestCase):
             "sys.modules subscript": "import sys\nsys.modules['subprocess'].run(['git', 'ls-files'], creationflags=0x08000000)\n",
             "sys.modules.get": "import sys\nsys.modules.get('subprocess').run(['git'])\n",
             "<module>.subprocess attribute":"import tools.repo_hygiene.git_env as g\ng.subprocess.run(['git', 'ls-files'], creationflags=0x08000000)\n",
+            # r6 (adversary sol-r5 hardening, test line 90): the module table looked up by a COMPUTED name. The class is the table itself
+            # (`sys.modules`, however its key is built), not the spelling of one key.
+            "sys.modules with a computed name": "import sys\nname = 'sub' + 'process'\nsys.modules[name].run(['git', '--version'])\n",
+            "sys.modules.get with a computed name": "import sys\nsys.modules.get(''.join(['sub', 'process'])).run(['git'])\n",
+            "from sys import modules": "from sys import modules as table\ntable['sub' + 'process'].run(['git'])\n",
+            "sys.modules bound to a name": "import sys\ntable = sys.modules\ntable['sub' + 'process'].run(['git'])\n",
+            "vars(sys)": "import sys\nvars(sys)['modules']['sub' + 'process'].run(['git'])\n",
+            "getattr(sys, computed)": "import sys\ngetattr(sys, 'mod' + 'ules')['sub' + 'process'].run(['git'])\n",
+            "sys.__dict__": "import sys\nsys.__dict__['modules']['sub' + 'process'].run(['git'])\n",
         }.items():
             with self.subTest(label):
                 self.assertGreaterEqual(len(_spawn_lines(source)), 1, source)
@@ -544,6 +584,72 @@ class OwnershipRefusalTests(unittest.TestCase):
                         self.assertNotIn(f"{REMEDY} {resolved}", message, "no pasteable command line carrying this path")
                         self.assertIn(f"{REMEDY} <path>", message, "the command is named with a placeholder, never with this path inside it")
                         self.assertIn("quote it for your shell", message)
+
+    def test_a_checkout_path_git_would_read_as_a_wildcard_is_never_probed_or_recommended(self) -> None:
+        # r6 (adversary sol-r5 blocker, ``git_env.py:176``): git does not read every ``safe.directory`` value literally. ``*`` trusts every
+        # repository, and a value ending in ``/*`` trusts every repository beneath that directory (git 2.46+). A POSIX checkout literally named
+        # ``/srv/checkouts/*`` made the probe pair, and the remedy text, a grant for all of ``/srv/checkouts``. The class: a value built from
+        # the path is only "this exact checkout" when git reads it literally. When it would not, there is no lifted probe and no remedy:
+        # the failure keeps its plain return code (the safe direction, the caller still refuses). doctrine recall: a guard that tests for a
+        # literal and a consumer that tests for a pattern disagree (TRAPS 2026-09-22).
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        for text in ("/srv/checkouts/*", "/srv/*", "/*", "/srv/a/*/b/*", "/srv/checkouts/*/", "*", "~/checkout", "%(prefix)/checkout", "relative/dir"):
+            with self.subTest(path=text):
+                fake_run, calls = _scripted_git(128, plain_probe=128, safe_probe=0)
+                with mock.patch.object(git_env.subprocess, "run", fake_run), mock.patch.object(git_env, "_config_witness", return_value=()):
+                    done = git_env.run_git(_NamedRoot(text), "ls-files")
+                self.assertEqual(done.returncode, 128, "the failure keeps its return code; it is not relabelled as an ownership refusal")
+                self.assertEqual([c for c in calls if any(str(a).startswith("safe.directory=") for a in c)], [],
+                                 "no probe carries a safe.directory value git would read as more than this checkout")
+        # control: a literal POSIX path with a space is still the typed refusal, so the guard has not simply stopped classifying
+        fake_run, calls = _scripted_git(128, plain_probe=128, safe_probe=0)
+        with mock.patch.object(git_env.subprocess, "run", fake_run), mock.patch.object(git_env, "_config_witness", return_value=()):
+            with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
+                git_env.run_git(_NamedRoot("/srv/plain dir"), "ls-files")
+        self.assertIn(f'{REMEDY} "/srv/plain dir"', str(caught.exception))
+
+    def test_a_safe_directory_value_the_helper_calls_literal_never_trusts_more_than_that_checkout_in_real_git(self) -> None:
+        # r6, differential against git itself (not a hand-written copy of git's parser, which is how r1 failed four times): for each candidate
+        # value, ask REAL git which of two sibling checkouts it trusts under a foreign owner. Whatever the helper calls literal must trust
+        # exactly the one checkout it names; the wildcard spellings must be the ones it refuses (and git must really read them as grants, or
+        # the guard would be guarding nothing).
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        if shutil.which("git") is None:
+            self.skipTest("git is not on PATH")
+        version = re.search(r"(\d+)\.(\d+)", _git(ROOT, "--version").stdout)
+        if version is None or (int(version.group(1)), int(version.group(2))) < (2, 46):
+            self.skipTest("git before 2.46 does not read a trailing /* as a subtree grant")
+        with tempfile.TemporaryDirectory(prefix="pec-trust-") as parent_name:
+            parent = Path(parent_name).resolve()
+            sibling_a, sibling_b = parent / "a", parent / "b"
+            for sibling in (sibling_a, sibling_b):
+                sibling.mkdir()
+                self.assertEqual(_git(sibling, "init", "-q").returncode, 0)
+            env = _foreign_owner_environment(self, {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")})
+
+            def trusted(value: str, checkout: Path) -> bool:
+                done = subprocess.run(["git", "-C", str(checkout), "-c", f"safe.directory={value}", "rev-parse", "--git-dir"],
+                                      capture_output=True, text=True, env=env, timeout=300)
+                return done.returncode == 0
+
+            self.assertFalse(trusted("", sibling_a), "control: the foreign owner is refused with no exception")
+            self.assertTrue(trusted(sibling_a.as_posix(), sibling_a), "control: the exact value trusts its own checkout")
+            self.assertFalse(trusted(sibling_a.as_posix(), sibling_b), "control: and not the sibling")
+            self.assertTrue(trusted(parent.as_posix() + "/*", sibling_a) and trusted(parent.as_posix() + "/*", sibling_b),
+                            "the oracle: git reads a trailing /* as a grant for every checkout beneath the directory")
+            self.assertTrue(trusted("*", sibling_b), "the oracle: git reads * as a grant for every checkout")
+            for value in (sibling_a.as_posix(), parent.as_posix() + "/*", parent.as_posix() + "/a/*", "*", "~/a", "a"):
+                with self.subTest(value=value):
+                    if git_env._safe_directory_value_is_literal(value):
+                        self.assertEqual((trusted(value, sibling_a), trusted(value, sibling_b)), (True, False),
+                                        "a value called literal trusts exactly the checkout it names")
+            self.assertTrue(git_env._safe_directory_value_is_literal(sibling_a.as_posix()))
+            for value in (parent.as_posix() + "/*", "*", "/*", "~/a", "%(prefix)/a", "a/b"):
+                self.assertFalse(git_env._safe_directory_value_is_literal(value), value)
 
     def test_a_git_failure_that_is_not_an_ownership_refusal_keeps_its_return_code(self) -> None:
         # r3 (a9b9404e-A1): text that QUOTES git's ownership line, however it got there, relabels nothing while the checkout is readable.
