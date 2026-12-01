@@ -121,6 +121,18 @@ int checkedCapturedInt( const QRegularExpressionMatch &m, int group )
     return value;
 }
 
+// The same for a documented decimal: a value QString::toDouble cannot read ("0.1.2") fails the pin instead of reading as 0.
+double checkedCapturedDouble( const QRegularExpressionMatch &m, int group )
+{
+    bool ok = false;
+    const double value = m.captured( group ).toDouble( &ok );
+    if( !ok )
+        ::minitest::fail( __FILE__, __LINE__, "documented decimal reads as a number",
+                          ( QStringLiteral("group ") + QString::number( group ) + QStringLiteral(" = '")
+                            + m.captured( group ) + QLatin1Char('\'') ).toStdString() );
+    return value;
+}
+
 } // namespace
 
 TEST(LookAssistFlavors, ClassicIsMastersPresetOnTheWholeGrid)
@@ -665,7 +677,7 @@ TEST(LookAssistFlavors, TheDocumentedFilmTableIsTheCodeTable)
                                       0.48 + g.warmOffset, 0.48 + g.greenShare * g.warmOffset, 0.48 - g.warmOffset,
                                       g.blackLift, 0.80 - g.shoulderOffset, 1.0 - g.whiteRoll };
         for( int column = 0; column < 10; ++column )
-            ASSERT_TRUE( std::fabs( expected[column] - m.captured( column + 1 ).toDouble() ) < 1e-9 );
+            ASSERT_TRUE( std::fabs( expected[column] - checkedCapturedDouble( m, column + 1 ) ) < 1e-9 );
         // t = 0.038 s, w = 0.024 s, k = 0.15, L = 0.020 s, h = 0.010 s, c = 0.030 s: the recipe, not just the table.
         ASSERT_TRUE( std::fabs( g.tealOffset - 0.038 * g.strength ) < 1e-12 );
         ASSERT_TRUE( std::fabs( g.warmOffset - 0.024 * g.strength ) < 1e-12 );
@@ -1514,7 +1526,7 @@ TEST(LookAssistFlavors, TheDocumentedVision50dTableIsTheCodeTable)
                                       .arg( QLatin1String( s.name ) ), QRegularExpression::MultilineOption );
         const QRegularExpressionMatch m = row.match( block );
         ASSERT_TRUE( m.hasMatch() );
-        ASSERT_TRUE( std::fabs( lookAssistVision50dGradeForScene( s.scene ).strength - m.captured( 1 ).toDouble() ) < 1e-12 );
+        ASSERT_TRUE( std::fabs( lookAssistVision50dGradeForScene( s.scene ).strength - checkedCapturedDouble( m, 1 ) ) < 1e-12 );
         ASSERT_EQ( lookAssistVision50dVibranceDelta(), checkedCapturedInt( m, 2 ) );
         ++rows;
     }
@@ -1538,8 +1550,8 @@ TEST(LookAssistFlavors, TheDocumentedVision50dTableIsTheCodeTable)
         {
             const QRegularExpressionMatch p = it.next();
             ASSERT_TRUE( k < l.count );
-            ASSERT_TRUE( std::fabs( p.captured( 1 ).toDouble() - l.knots[k][0] ) < 1e-12 );
-            ASSERT_TRUE( std::fabs( p.captured( 2 ).toDouble() - l.knots[k][1] ) < 1e-12 );
+            ASSERT_TRUE( std::fabs( checkedCapturedDouble( p, 1 ) - l.knots[k][0] ) < 1e-12 );
+            ASSERT_TRUE( std::fabs( checkedCapturedDouble( p, 2 ) - l.knots[k][1] ) < 1e-12 );
             ASSERT_TRUE( std::fabs( laid[l.line][k].x - l.knots[k][0] ) < 1e-6 );
             ASSERT_TRUE( std::fabs( laid[l.line][k].y - l.knots[k][1] ) < 1e-6 );
             ++k;
