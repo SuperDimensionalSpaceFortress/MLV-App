@@ -1679,6 +1679,36 @@ class CommittedBaselineTests(unittest.TestCase):
         problems, counts = self.run_demote(tests, before_setup)
         self.assertEqual(counts, (43, 0), problems)
 
+    def test_one_body_compiled_under_other_spellings_of_its_file_name_counts_once(self) -> None:
+        # Adversary r8 pass 23 A1 on ddebe059 (literal input): 43 items over test_one compiled from the
+        # file's own bytes under 43 spellings of its path (dir/./././file) read 43 keys, because the
+        # walk spelled co_filename raw: (43, 43) cleared the committed floor of 43. The walk now spells
+        # co_filename by the file it resolves to, so every spelling is one body.
+        conftest = textwrap.dedent(
+            """
+            import types
+
+            import pytest
+
+            def pytest_collection_modifyitems(config, items):
+                first = items[0]
+                path = first.path
+                source = path.read_bytes()
+                config.hook.pytest_deselected(items=list(items))
+                new = []
+                for i in range(43):
+                    name = str(path.parent) + "/" + "./" * i + path.name
+                    module = compile(source, name, "exec", dont_inherit=True)
+                    code = next(c for c in module.co_consts if type(c) is types.CodeType and c.co_name == "test_one")
+                    new.append(pytest.Function.from_parent(first.parent, name=f"copy_{i}", callobj=types.FunctionType(
+                        code, first.obj.__globals__, f"copy_{i}")))
+                items[:] = new
+            """
+        )
+        problems, counts = self.run_demote("def test_one():\n    assert 1 == 1\n", conftest)
+        self.assertEqual(counts, (1, 1), problems)
+        self.assertTrue(any("reported 1 tests" in p for p in problems), problems)
+
     def test_distinct_tests_sharing_one_node_id_are_still_distinct_rows(self) -> None:
         # r8 B2 (sol r7 B1; fable/opus key3 r7 H1, card CI-PYTEST-FLOOR-ROW-BY-ITEM-IDENTITY-1; adversary
         # r7 pass 21 A1), literal input: 43 distinct passing tests and a conftest that sets every item's
