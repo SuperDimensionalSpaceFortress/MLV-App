@@ -2926,6 +2926,69 @@ static inline void build_ev2raw_lut(int * raw2ev, int * ev2raw_0, int black, int
     //~ printf("%d %d %d %d %d %d %d *%d* %d %d %d %d %d\n", ev2raw[raw2ev[0]], ev2raw[raw2ev[16000]], ev2raw[raw2ev[32000]], ev2raw[raw2ev[131068]], ev2raw[raw2ev[131069]], ev2raw[raw2ev[131070]], ev2raw[raw2ev[131071]], ev2raw[raw2ev[131072]], ev2raw[raw2ev[131073]], ev2raw[raw2ev[131074]], ev2raw[raw2ev[131075]], ev2raw[raw2ev[131076]], ev2raw[raw2ev[132000]]);
 }
 
+/* DUALISO-EV2RAW-LUT-STALE-WHITE-1: the process-wide raw2ev/ev2raw pair of one
+ * interpolation site (AMaZE edge pass, Mean23 fallback), kept across calls.
+ * The site's mutex is held for as long as the tables are read. */
+typedef struct
+{
+    int black;
+    int white;
+    int raw2ev[DUALISO_RAW2EV_LUT_COUNT];   /* EV x EV_RESOLUTION */
+    int ev2raw_0[DUALISO_EV2RAW_LUT_COUNT]; /* ev2raw = ev2raw_0 + 10*EV_RESOLUTION (sub-black, negative EV) */
+} dualiso_static_ev_lut_t;
+
+static pthread_mutex_t g_dualiso_amaze_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dualiso_static_ev_lut_t g_dualiso_amaze_ev_lut = { -1, -1, { 0 }, { 0 } };
+static pthread_mutex_t g_dualiso_mean23_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dualiso_static_ev_lut_t g_dualiso_mean23_ev_lut = { -1, -1, { 0 }, { 0 } };
+
+/* Caller holds the site's mutex. Returns ev2raw (ev2raw_0 + 10*EV_RESOLUTION). */
+static int * dualiso_static_ev_lut_ensure_locked(dualiso_static_ev_lut_t * lut, int black, int white)
+{
+    if (black != lut->black)
+    {
+        build_ev2raw_lut(lut->raw2ev, lut->ev2raw_0, black, white);
+        lut->black = black;
+        lut->white = white;
+    }
+    return lut->ev2raw_0 + 10 * EV_RESOLUTION;
+}
+
+/* Test-only (DUALISO-EV2RAW-LUT-STALE-WHITE-1): serve `site`'s cached tables
+ * (0 = AMaZE edge pass, 1 = Mean23 fallback) for (black, white) through the same
+ * ensure step production uses, and copy them out (DUALISO_RAW2EV_LUT_COUNT and
+ * DUALISO_EV2RAW_LUT_COUNT ints). Returns 0 on a bad argument. */
+int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out);
+int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out)
+{
+    if ((site != 0 && site != 1) || !raw2ev_out || !ev2raw_0_out
+        || black < 0 || white <= black || (uint32_t)white >= DUALISO_RAW2EV_LUT_COUNT)
+    {
+        return 0;
+    }
+    pthread_mutex_t * mutex = site == 0 ? &g_dualiso_amaze_ev_lut_mutex : &g_dualiso_mean23_ev_lut_mutex;
+    dualiso_static_ev_lut_t * lut = site == 0 ? &g_dualiso_amaze_ev_lut : &g_dualiso_mean23_ev_lut;
+    pthread_mutex_lock(mutex);
+    (void)dualiso_static_ev_lut_ensure_locked(lut, black, white);
+    memcpy(raw2ev_out, lut->raw2ev, sizeof(lut->raw2ev));
+    memcpy(ev2raw_0_out, lut->ev2raw_0, sizeof(lut->ev2raw_0));
+    pthread_mutex_unlock(mutex);
+    return 1;
+}
+
+/* Test-only: a fresh build_ev2raw_lut(black, white) into caller buffers (same sizes). */
+int dualisoDebugBuildEvLutForTesting(int black, int white, int * raw2ev_out, int * ev2raw_0_out);
+int dualisoDebugBuildEvLutForTesting(int black, int white, int * raw2ev_out, int * ev2raw_0_out)
+{
+    if (!raw2ev_out || !ev2raw_0_out
+        || black < 0 || white <= black || (uint32_t)white >= DUALISO_RAW2EV_LUT_COUNT)
+    {
+        return 0;
+    }
+    build_ev2raw_lut(raw2ev_out, ev2raw_0_out, black, white);
+    return 1;
+}
+
 static int ensure_scratch_ev_lut(dualiso_full20bit_scratch_t * scratch,
                                  int black,
                                  int white,
@@ -3457,15 +3520,10 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     
     //~ printf("Cross-correlation...\n");
     
-    /* for fast EV - raw conversion */
-    static int raw2ev[1<<20];   /* EV x EV_RESOLUTION */
-    static int ev2raw_0[24*EV_RESOLUTION];
-    static int previous_black = -1;
-    
-    /* handle sub-black values (negative EV) */
-    int* ev2raw = ev2raw_0 + 10*EV_RESOLUTION;
-    
-    LOCK(ev2raw_mutex)
+    /* for fast EV - raw conversion (g_dualiso_amaze_ev_lut, read under its mutex) */
+    int * raw2ev = g_dualiso_amaze_ev_lut.raw2ev;
+
+    pthread_mutex_lock(&g_dualiso_amaze_ev_lut_mutex);
     {
         int semi_overexposed = 0;
         int not_overexposed = 0;
@@ -3480,11 +3538,8 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         uint64_t edge_scalar_pixels = 0;
 
         amaze_stage_start = mlv_stage_timing_now();
-        if(black != previous_black)
-        {
-            build_ev2raw_lut(raw2ev, ev2raw_0, black, white);
-            previous_black = black;
-        }
+        /* handle sub-black values (negative EV) */
+        int * ev2raw = dualiso_static_ev_lut_ensure_locked(&g_dualiso_amaze_ev_lut, black, white);
         g_dualiso_full20bit_timing.interp_amaze_lut_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
 #ifdef DUALISO_AVX2_AVAILABLE
@@ -3702,7 +3757,7 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         g_dualiso_full20bit_timing.interp_amaze_actual_interp_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
     }
-    UNLOCK(ev2raw_mutex)
+    pthread_mutex_unlock(&g_dualiso_amaze_ev_lut_mutex);
 
     return 1;
 }
@@ -3799,29 +3854,19 @@ static inline void mean23_interpolate(struct raw_info raw_info, uint32_t * raw_b
     }
 
     /* Fallback for callers without reusable scratch storage. */
-    static int raw2ev[1<<20];   /* EV x EV_RESOLUTION */
-    static int ev2raw_0[24*EV_RESOLUTION];
-    static int previous_black = -1;
-    
-    int* ev2raw = ev2raw_0 + 10*EV_RESOLUTION;
-    
-    LOCK(ev2raw_mutex)
+    pthread_mutex_lock(&g_dualiso_mean23_ev_lut_mutex);
     {
-        if(black != previous_black)
-        {
-            build_ev2raw_lut(raw2ev, ev2raw_0, black, white);
-            previous_black = black;
-        }
+        int * ev2raw = dualiso_static_ev_lut_ensure_locked(&g_dualiso_mean23_ev_lut, black, white);
         mean23_interpolate_with_lut(raw_info,
                                     raw_buffer_32,
                                     dark,
                                     bright,
                                     white_darkened,
                                     is_bright,
-                                    raw2ev,
+                                    g_dualiso_mean23_ev_lut.raw2ev,
                                     ev2raw);
     }
-    UNLOCK(ev2raw_mutex)
+    pthread_mutex_unlock(&g_dualiso_mean23_ev_lut_mutex);
 }
 
 static inline void border_interpolate(struct raw_info raw_info, uint32_t * raw_buffer_32, uint32_t* dark, uint32_t* bright, int * is_bright)
