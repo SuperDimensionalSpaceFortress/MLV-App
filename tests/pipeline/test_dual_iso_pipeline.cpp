@@ -3517,9 +3517,9 @@ TEST(DualIsoPipeline, GpuExportDllIgnoresBadPlaybackReconDllOverride)
 }
 
 // Lane A E2 (slice 3): GPU-INELIGIBLE configs must fall back to CPU cleanly. The GPU
-// export shadow path only ENGAGES for the base HQ config (MEAN23 + alias-on + full-res-
-// on + chroma-off); turning alias-map or full-res off, selecting AMAZE, or enabling
-// chroma smoothing disengages it (4090 finding 2026-06-17). For every such config the
+// export shadow path only ENGAGES for MEAN23 + full-res-on + chroma off or 2x2; turning
+// full-res off, selecting AMAZE, or chroma smoothing above 2x2 disengages it (4090
+// finding 2026-06-17; alias-map off alone does NOT, 4090 2026-12-01). For every such config the
 // export must keep the CPU output authoritative: replaced==0, cpu_bytes==gpu_bytes, and
 // a valid (non-empty) DNG. The per-config (backend_attempted, run_attempted, replaced,
 // mismatch) signature is logged for diagnostics, and failures do NOT abort mid-loop, so
@@ -3541,20 +3541,28 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
     ASSERT_TRUE(temp_dir.isValid());
 
     // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T4): each row also pins the skip code the
-    // export reports. AMaZE reports unsupported_interpolation; a row with -1 must keep
-    // the code it reported before r1, which is never unsupported_interpolation.
+    // export reports. AMaZE reports unsupported_interpolation. The Mean23 rows keep the
+    // code they reported before r1 on the Ultra-Magnus 4090 (2026-12-01, pre-fix head
+    // 6fd5267b): missing_recon_state, because the verify-mode state capture
+    // (dualiso.c:6881) publishes no state for fullres off or chroma above 2x2.
+    // The former "alias-off-fr-on" row (Mean23, alias off, fullres on, chroma off) is
+    // GPU-ELIGIBLE: on that run, on master's code too, it reported run_attempted=1
+    // replaced=1 mismatch=0 with byte-equal DNGs, so this test was red on the 4090
+    // before r1. It is removed here; successor GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1.
     struct IneligibleConfig {
         const char * name;
         GpuExportDualIsoConfig cfg;
         int expected_skip_code;
     };
     const IneligibleConfig configs[] = {
-        { "alias-off-fr-off", { DISOI_MEAN23, FR_OFF, FR_OFF, CS_OFF }, -1 },
-        { "alias-off-fr-on",  { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF }, -1 },
-        { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF }, -1 },
+        { "alias-off-fr-off", { DISOI_MEAN23, FR_OFF, FR_OFF, CS_OFF },
+          LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+        { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF },
+          LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
         { "amaze",            { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF },
           kGpuExportSkipUnsupportedInterpolationCode },
-        { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 }, -1 },
+        { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 },
+          LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
     };
     const int raw_states[] = { UNCOMPRESSED_RAW, COMPRESSED_RAW };
     const QString clip = QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv");
@@ -3582,10 +3590,7 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
             const int replaced = llrpGpuExportLastReplacedForTesting();
             const int mismatch = llrpGpuExportLastMismatchForTesting();
             const int skip_code = llrpGpuExportLastSkipCodeForTesting();
-            const bool skip_code_ok = ic.expected_skip_code >= 0
-                ? (skip_code == ic.expected_skip_code)
-                : (skip_code > LLRP_GPU_EXPORT_SKIP_NONE
-                   && skip_code != kGpuExportSkipUnsupportedInterpolationCode);
+            const bool skip_code_ok = (skip_code == ic.expected_skip_code);
             const bool bytes_equal = (cpu_bytes == gpu_bytes);
             // Fail closed: the backend must be genuinely loaded + attempted (so a silent
             // CUDA dropout can't make every case pass for the wrong reason), and the GPU
