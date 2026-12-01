@@ -4137,8 +4137,9 @@ BatchRenderedVideoOutputPlan batchRenderedVideoOutputPlanFromPaths(
      * partial (renderedPartialCandidate). An output under such a name could be published over another writer's
      * reserved partial, which that writer's ffmpeg (-y) then overwrites and renames away, so the name is refused for
      * an explicit output file and for an output named after its clip alike. */
+    /* adversary e542ecc0 A2: and the short form <stem>.~<pid>-<n>.<ext> it falls back to near PATH_MAX */
     static const QRegularExpression reservedPartialToken(
-        QStringLiteral("\\.mlvapp-partial-[0-9]+-[0-9]+(\\.|$)"),
+        QStringLiteral("\\.(mlvapp-partial-|~)[0-9]+-[0-9]+(\\.|$)"),
         QRegularExpression::CaseInsensitiveOption);
     const QString plannedLeaf = explicitFileOutput ? outputInfo.fileName() : baseName + extension;
     if( reservedPartialToken.match(plannedLeaf).hasMatch() )

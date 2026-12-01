@@ -117,7 +117,7 @@ QStringList linesStartingWith(const QString &text, const QString &prefix)
 int partialFilesUnder(const QString &root)
 {
     int n = 0;
-    QDirIterator it(root, QStringList() << QStringLiteral("*.partial"), QDir::Files, QDirIterator::Subdirectories);
+    QDirIterator it(root, QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
     while( it.hasNext() ) { it.next(); ++n; }
     return n;
 }
@@ -385,7 +385,7 @@ BatchJob jobOf(const QStringList &clips, const QString &out, const QString &rece
 int partialMarkersUnder(const QString &root)
 {
     int n = 0;
-    QDirIterator it(root, QDir::Files, QDirIterator::Subdirectories);
+    QDirIterator it(root, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
     while( it.hasNext() )
     {
         it.next();

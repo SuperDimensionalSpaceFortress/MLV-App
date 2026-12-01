@@ -560,6 +560,16 @@ static int runBatch(QCoreApplication &app)
         return 2;
     }
 
+    /* adversary e542ecc0 A4: a --job appends exactly one --input and one --output; any other spelling the parser
+     * accepted as either (-o=<path>, -o<path>, -hi, ...) is the usage error BatchRunner::expandJobArguments refuses */
+    if( BatchContext::hasJob()
+        && ( parser.values(inputOpt).size() != 1 || parser.values(outputOpt).size() != 1 ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
+        BatchLogger::shutdown();
+        return 2;
+    }
+
     QString inputPath   = parser.value(inputOpt);
     QString outputPath  = parser.value(outputOpt);
     bool skipErrors     = parser.isSet(skipErrorsOpt);
@@ -708,10 +718,11 @@ static int runBatch(QCoreApplication &app)
         const BatchRenderedVideoFfmpegBinaryPlan ffmpegBinaryPlan =
             batchRenderedVideoFfmpegBinaryPlanFromRequestedName(
                 renderedFfmpegExecutable);
+        /* adversary e542ecc0 A1: a job's output is a destination folder, whatever its name holds */
         const BatchRenderedVideoJobPlan renderedPlan =
             batchRenderedVideoJobPlanFromRequest(
                 inputPath,
-                outputPath,
+                BatchRunner::renderedPlanningOutput(outputPath, BatchContext::hasJob()),
                 exportRequest,
                 renderedSettings,
                 ffmpegBinaryPlan);
@@ -743,7 +754,9 @@ static int runBatch(QCoreApplication &app)
             BatchLogger::shutdown();
             return 2;
         }
-        if( !renderedPlan.outputReady )
+        /* adversary e542ecc0 A1: a job's clips are named and refused one by one by BatchRunner (the run-level plan
+         * names the output after the first clip, which the job may rename) */
+        if( !renderedPlan.outputReady && !BatchContext::hasJob() )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: rendered-video output path is invalid. %1. %2. %3. Choose an output directory or an explicit rendered file path ending in %4.\n\n")
                 .arg(batchExportFormatRequestSummary(renderedPlan.request))

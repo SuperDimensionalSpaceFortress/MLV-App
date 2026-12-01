@@ -3020,6 +3020,11 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+/* adversary e542ecc0 A5: glibc declares O_PATH only under _GNU_SOURCE, which this C file does not set before its first
+ * include; the kernel's asm-generic value (every Linux architecture but alpha, parisc and sparc) is used then. */
+#if defined(__linux__) && !defined(O_PATH) && !defined(__alpha__) && !defined(__hppa__) && !defined(__sparc__)
+#define O_PATH 010000000
+#endif
 #endif
 
 static volatile long dng_partial_counter = 0;
@@ -3161,8 +3166,28 @@ static int dng_open_dir_of(const char * path, int * dirfd, const char ** leaf)
     if(!dir) return 1;
     if(dir_len == 0) { dir[0] = '/'; dir[1] = '\0'; }
     else { memcpy(dir, path, dir_len); dir[dir_len] = '\0'; }
-    const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    /* adversary e542ecc0 A5: the folder needs search permission only (as the final's own path did), not read: a
+     * write+search folder (0300) cannot be opened O_RDONLY. O_PATH (Linux) or O_SEARCH asks for search only; O_RDONLY
+     * stays the fallback where neither exists or the kernel refuses it. errno is the real cause on failure. */
+    int fd = -1;
+#if defined(O_PATH)
+    fd = open(dir, O_PATH | O_DIRECTORY);
+#elif defined(O_SEARCH)
+    fd = open(dir, O_SEARCH | O_DIRECTORY);
+#endif
+    if(fd < 0)
+    {
+#if defined(O_PATH) || defined(O_SEARCH)
+        const int search_errno = errno;
+        fd = open(dir, O_RDONLY | O_DIRECTORY);
+        if(fd < 0 && errno == EACCES && search_errno != EINVAL) errno = search_errno;
+#else
+        fd = open(dir, O_RDONLY | O_DIRECTORY);
+#endif
+    }
+    const int open_errno = errno;
     free(dir);
+    errno = open_errno;
     if(fd < 0) return 1;
     *dirfd = fd;
     *leaf = slash + 1;
@@ -3190,7 +3215,7 @@ static int dng_open_partial_fd(const char * partial)
     if(fd >= 0 || errno != ENAMETOOLONG) return fd;
     int dirfd = -1;
     const char * leaf = NULL;
-    if(dng_open_dir_of(partial, &dirfd, &leaf)) { errno = ENAMETOOLONG; return -1; }
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) return -1; /* adversary e542ecc0 A5: the folder's real errno */
     const int at_fd = openat(dirfd, leaf, O_WRONLY | O_CREAT | O_EXCL, 0666);
     const int at_errno = errno;
     dng_close_dir(dirfd);
@@ -3271,7 +3296,9 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
         *partial_filename = partial;
         return dngf;
     }
+    const int open_errno = errno; /* adversary e542ecc0 A5: the caller sees why the partial could not be made */
     free(partial);
+    errno = open_errno;
     return NULL;
 }
 

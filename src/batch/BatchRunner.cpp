@@ -391,24 +391,36 @@ QString BatchRunner::renderedPartialCandidateWithin( const QString &finalPath, q
     const QString leaf = info.fileName();
     const QString suffix = info.suffix();
     const QString dirPrefix = trimmed.left( trimmed.length() - leaf.length() );
-    QString stem = suffix.isEmpty() ? leaf : leaf.left( leaf.length() - suffix.length() - 1 );
-    const QString token = QStringLiteral(".mlvapp-partial-%1-%2").arg( pid ).arg( n )
-                        + ( suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix );
+    const QString fullStem = suffix.isEmpty() ? leaf : leaf.left( leaf.length() - suffix.length() - 1 );
+    const QString ext = suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix;
+    const QString token = QStringLiteral(".mlvapp-partial-%1-%2").arg( pid ).arg( n ) + ext;
     /* sol r6 A3: a final name the file system accepts must not fail because its partial name is longer than
      * the limit; the stem is shortened (never inside a surrogate pair), the token stays whole */
     /* adversary 4c5834af A2: on POSIX the whole path is limited too (PATH_MAX, 4096 bytes with its NUL); the token is
      * longer than the base's marker, so a final that fits must not get a partial that does not */
-    auto tooLong = [&]( const QString &candidateStem ) {
-        if( renderedLeafUnits( candidateStem + token ) > kRenderedNameMax ) return true;
-        if( pathMaxBytes > 0 && ( dirPrefix + candidateStem + token ).toUtf8().size() > pathMaxBytes ) return true;
+    auto tooLong = [&]( const QString &candidateStem, const QString &candidateToken ) {
+        if( renderedLeafUnits( candidateStem + candidateToken ) > kRenderedNameMax ) return true;
+        if( pathMaxBytes > 0 && ( dirPrefix + candidateStem + candidateToken ).toUtf8().size() > pathMaxBytes ) return true;
         return false;
     };
-    while( !stem.isEmpty() && tooLong( stem ) )
-    {
-        stem.chop( 1 );
-        if( !stem.isEmpty() && stem.at( stem.length() - 1 ).isHighSurrogate() ) stem.chop( 1 );
-    }
-    return dirPrefix + stem + token;
+    auto shortenFor = [&]( const QString &candidateToken ) {
+        QString stem = fullStem;
+        while( !stem.isEmpty() && tooLong( stem, candidateToken ) )
+        {
+            stem.chop( 1 );
+            if( !stem.isEmpty() && stem.at( stem.length() - 1 ).isHighSurrogate() ) stem.chop( 1 );
+        }
+        return stem;
+    };
+    const QString stem = shortenFor( token );
+    if( !tooLong( stem, token ) ) return dirPrefix + stem + token;
+    /* adversary e542ecc0 A2: within 15 bytes of PATH_MAX the long token cannot fit even with the whole stem removed,
+     * where the base's 15-byte marker did. The short token .~<pid>-<n> (still this writer's pid and counter, and
+     * reserved: batchRenderedVideoOutputPlanFromPaths refuses an output named with it) is used then. */
+    const QString shortToken = QStringLiteral(".~%1-%2").arg( pid ).arg( n ) + ext;
+    const QString shortStem = shortenFor( shortToken );
+    if( !tooLong( shortStem, shortToken ) ) return dirPrefix + shortStem + shortToken;
+    return dirPrefix + stem + token; /* nothing fits: reserving it fails, as before */
 }
 
 bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseName )
@@ -1055,6 +1067,32 @@ static int prepareJobClip( const BatchJob &job,
     return 0;
 }
 
+QString BatchRunner::renderedPlanningOutput(const QString &outputPath, bool jobMode)
+{
+    const QString trimmed = outputPath.trimmed();
+    if( trimmed.isEmpty() || trimmed.endsWith( QLatin1Char('/') ) || trimmed.endsWith( QLatin1Char('\\') ) )
+        return outputPath;
+    if( jobMode || QFileInfo( trimmed ).isDir() ) return trimmed + QLatin1Char('/');
+    return outputPath;
+}
+
+namespace {
+/* adversary e542ecc0 A4: QCommandLineParser reads "-o=<path>", "-o<path>", "-hi" (compacted short options: -h needs no
+ * value, so the next letter is read too) as --input / --output. True for a single-dash argument whose first letter
+ * after any -h is i or o. */
+bool isShortInputOrOutputSpelling(const QString &a)
+{
+    if( a.size() < 2 || a.at( 0 ) != QLatin1Char('-') || a.at( 1 ) == QLatin1Char('-') ) return false;
+    for( int i = 1; i < a.size(); ++i )
+    {
+        const QChar c = a.at( i );
+        if( c == QLatin1Char('h') ) continue;
+        return c == QLatin1Char('i') || c == QLatin1Char('o');
+    }
+    return false;
+}
+}
+
 int BatchRunner::expandJobArguments(QStringList *args)
 {
     int jobIndex = -1;
@@ -1088,8 +1126,10 @@ int BatchRunner::expandJobArguments(QStringList *args)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job may be given only once.\n"));
             return 2;
         }
-        if( a == QStringLiteral("-i") || a == QStringLiteral("--input") || a.startsWith( QStringLiteral("--input=") )
-         || a == QStringLiteral("-o") || a == QStringLiteral("--output") || a.startsWith( QStringLiteral("--output=") ) )
+        if( a == QStringLiteral("--") ) break; /* the rest are positional arguments, never options */
+        if( a == QStringLiteral("--input") || a.startsWith( QStringLiteral("--input=") )
+         || a == QStringLiteral("--output") || a.startsWith( QStringLiteral("--output=") )
+         || isShortInputOrOutputSpelling( a ) /* adversary e542ecc0 A4: -i, -o, -o=<path>, -o<path>, -hi */ )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job replaces --input and --output; pass one or the other.\n"));
             return 2;
@@ -1140,12 +1180,14 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         renderedVideoRequested
             ? batchRenderedVideoMediaProbeBinaryPlanFromCurrentEnvironment()
             : BatchRenderedVideoMediaProbeBinaryPlan();
+    /* adversary e542ecc0 A1: a job's output is a destination folder; its clips are named one by one below */
+    const bool jobRun = BatchContext::hasJob();
     if( exportRequest.format == BatchExportFormat::RenderedVideo )
     {
         const BatchRenderedVideoJobPlan renderedPlan =
             batchRenderedVideoJobPlanFromRequest(
                 inputPath,
-                outputPath,
+                BatchRunner::renderedPlanningOutput( outputPath, jobRun ),
                 exportRequest,
                 renderSettings,
                 ffmpegBinaryPlan,
@@ -1172,7 +1214,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                      batchRenderedVideoEncoderPresetSummary(renderedPlan.encoderPreset)));
             return 2;
         }
-        if( !renderedPlan.outputReady )
+        /* adversary e542ecc0 A1: in a job the run-level plan names its output after the FIRST clip, which may have
+         * no usable name of its own (the job names it). Each clip's output is planned and refused for that clip alone
+         * (a FAIL record; --skip-errors decides whether the rest export), so only the plain CLI refuses here. */
+        if( !renderedPlan.outputReady && !jobRun )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output path is invalid. %1. %2. %3. Choose an output directory or an explicit rendered file path ending in %4.\n")
                 .arg(batchExportFormatRequestSummary(renderedPlan.request),
@@ -1370,7 +1415,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             const QString mlvPath = mlvFiles.at( clipIndex );
             const QString baseName = QFileInfo(mlvPath).completeBaseName();
             ReceiptSettings clipReceipt = receipt;
-            QString clipOutput = outputPath;
+            QString clipOutput = BatchRunner::renderedPlanningOutput( outputPath, jobMode ); /* adversary e542ecc0 A1 */
             int clipExit = 0;
             BatchProgressJson::setCurrentClip( baseName ); /* fable H2: before any line about this clip */
 
@@ -1383,7 +1428,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 {
                     /* The planned target's extension, then the job's name for the clip in its directory. */
                     const BatchRenderedVideoJobPlan namingPlan =
-                        batchRenderedVideoJobPlanFromRequest( mlvPath, outputPath, exportRequest, 1,
+                        batchRenderedVideoJobPlanFromRequest( mlvPath, clipOutput, exportRequest, 1,
                                                               renderSettings, ffmpegBinaryPlan, mediaProbeBinaryPlan );
                     QString extension = namingPlan.target.extension;
                     if( !extension.isEmpty() && !extension.startsWith( QLatin1Char('.') ) )
@@ -1693,7 +1738,9 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
              * not start with "<clip>_"; isResumePartialOf matches those too.
              * sol r6 A8: only a removal that succeeded is counted. */
             int partialsRemoved = 0;
-            const QStringList candidates = subDir.entryList( QStringList() << QStringLiteral("*.partial"), QDir::Files );
+            /* adversary e542ecc0 A3: a clip named ".A" writes hidden partials (.A_<frame>.dng.<pid>-<n>.partial) */
+            const QStringList candidates = subDir.entryList( QStringList() << QStringLiteral("*.partial"),
+                                                             QDir::Files | QDir::Hidden );
             for( const QString &partial : candidates )
                 if( BatchRunner::isResumePartialOf( partial, baseName )
                     && !BatchRunner::resumePartialWriterIsAlive( partial ) /* adversary b8c1326a A1 */

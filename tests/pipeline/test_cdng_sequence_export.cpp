@@ -124,7 +124,7 @@ TEST(CdngSequenceExport, ResumeRewritesTheFirstMissingFrameAndClearsPartials)
     QDir out(QDir(dir.path()).filePath(QFileInfo(clip).completeBaseName()));
     const QStringList dngs = out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files, QDir::Name);
     ASSERT_TRUE(dngs.size() >= 2);
-    ASSERT_EQ(0, out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    ASSERT_EQ(0, out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
 
     const QString first = out.filePath(dngs.first());
     const qint64 firstSize = QFileInfo(first).size();
@@ -140,7 +140,7 @@ TEST(CdngSequenceExport, ResumeRewritesTheFirstMissingFrameAndClearsPartials)
     ASSERT_EQ(0, BatchRunner::run(clip, dir.path()));
     ASSERT_TRUE(QFileInfo(first).isFile());
     ASSERT_EQ(firstSize, QFileInfo(first).size());
-    ASSERT_EQ(0, out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    ASSERT_EQ(0, out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
     ASSERT_EQ(dngs.size(), out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
 }
 
@@ -172,7 +172,7 @@ TEST(CdngSequenceExport, EveryWriterGetsItsOwnPartialFile)
         ASSERT_TRUE(f.open(QIODevice::ReadOnly));
         ASSERT_EQ(std::string("complete frame A"), f.readAll().toStdString());
     }
-    ASSERT_EQ(0, QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    ASSERT_EQ(0, QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
 }
 
 /* sol r5 A1: a rendered partial name is new on every call and never the plain marker name, which a clip called
@@ -487,7 +487,7 @@ TEST(CdngSequenceExport, APartialOfAFinalPathThatFitsMaxPathIsWritable)
     ASSERT_TRUE(published.open(QIODevice::ReadOnly));
     ASSERT_EQ(std::string("a complete frame"), published.readAll().toStdString());
     published.close();
-    ASSERT_EQ(0, (int)QDir(QDir::fromNativeSeparators(folder)).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    ASSERT_EQ(0, (int)QDir(QDir::fromNativeSeparators(folder)).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
 
     /* the base's limit on the FINAL name is kept: a 260-character final fails as master's fopen did */
     const QString tooLong = folder + QLatin1Char('\\') + QStringLiteral("F_0000000000000001.dng");
@@ -539,7 +539,7 @@ TEST(CdngSequenceExport, ResumeOfACompleteClipWritesNothing)
         ASSERT_TRUE(f.open(QIODevice::ReadOnly));
         ASSERT_TRUE(f.readAll() == bytes.at(i));
     }
-    ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
 }
 
 /* Behaviour that must not change: the GUI's CDNG export (exportCdngSequence with a progress callback, batch mode
@@ -575,7 +575,7 @@ TEST(CdngSequenceExport, AGuiModeExportPublishesEveryFrameAndNoPartial)
         const int files = (int)out.entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size();
         ASSERT_EQ((int)frames, result.framesExported);
         ASSERT_EQ(result.framesExported, files);
-        ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+        ASSERT_EQ(0, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
     }
 }
 
@@ -615,7 +615,7 @@ TEST(CdngSequenceExport, ResumeKeepsALiveWritersPartial)
     ASSERT_TRUE(QFileInfo(first).isFile());
     ASSERT_TRUE(QFileInfo(live).isFile());
     ASSERT_TRUE(!QFileInfo(dead).exists());
-    ASSERT_EQ(1, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+    ASSERT_EQ(1, (int)out.entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size());
 }
 
 /* adversary b8c1326a A1, the liveness rule itself: this process is alive, a pid that is no process is not, and a

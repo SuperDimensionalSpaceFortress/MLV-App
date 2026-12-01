@@ -30,6 +30,12 @@ public:
      * or 2 for a job file that cannot be read or a --job given with --input / --output. */
     static int expandJobArguments(QStringList *args);
 
+    /* adversary e542ecc0 A1: the output a rendered run is planned against. A job's output is a destination folder (the
+     * job declares it so), and so is an existing directory: either is given a trailing separator, so a folder named
+     * "out.v1" is never read as an explicit output file with the extension "v1". Any other path is returned as given
+     * (the plain CLI keeps master's rule: a non-existent path with a suffix is an explicit output file). */
+    static QString renderedPlanningOutput(const QString &outputPath, bool jobMode);
+
     /* sol r5 A1: the rendered partial file for finalPath, <name>.mlvapp-partial-<pid>-<n>.<ext>, new on every
      * call, so no partial name is ever another clip's output. sol r6 A1: the file is created (empty) by this
      * call, skipping every name that already exists, so it belongs to the caller, who removes or renames it.
