@@ -1426,6 +1426,29 @@ class CommittedBaselineTests(unittest.TestCase):
                 self.assertFalse(plugin._same_code(target, original))
                 self.assertNotEqual(plugin._digest(target), plugin._digest(original))
 
+    def test_a_lambda_only_the_assert_rewrite_keeps_is_its_own_body(self) -> None:
+        # Adversary r7 pass 19 A1 on 0cbee81f (literal input, through the real recorder and checker
+        # against the committed demote floor): `assert True or (lambda: None)()` keeps its lambda only in
+        # pytest's rewritten compile (the plain compile folds the assert away), so pairing the rewritten
+        # compile's functions with the plain compile's by their ordinal at a line gave that lambda the
+        # identity of the visible lambda beside it: 43 distinct passing bodies counted as 22.
+        tests = "".join(f"assert True or (lambda: None)(); _visible_{i} = lambda: None\n" for i in range(21))
+        tests += "_last = lambda: None\n" + textwrap.dedent(
+            """
+            import sys as _sys
+            import types as _types
+
+            _n = 0
+            for _c in _sys._getframe().f_code.co_consts:
+                if type(_c) is _types.CodeType:
+                    globals()["test_%d" % _n] = _types.FunctionType(_c, globals())
+                    _n += 1
+            """
+        )
+        problems, counts = self.run_demote(tests, "")
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+
     def test_a_pyc_whose_class_name_is_one_object_with_its_qualname_constant_is_the_files_code(self) -> None:
         # The other side of the string walk (the r6 real-tree false red, collect-r6-iter3.txt: 18 rows of
         # tests/coordination/test_doctrine_outbox_routes.py): the first compile of a nested class in a
