@@ -98,7 +98,8 @@ void GraphicsZoomView::setLookLabelBarShown(bool shown)
     dirty = dirty.united( refreshLookLabelPixmap() );
     // Adversary r1 A2: no label and nothing owed paints nothing; a cleared label stored without a paint still owes its old rect.
     if( m_lookLabelText.isEmpty() && !m_lookLabelPaintOwed ) return;
-    switch( playback_info_label::cpuLabelPaint( true, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )
+    const bool repaintNow = true;   // a show or hide repaints once, also while playing (the GPU window's rule)
+    switch( playback_info_label::cpuLabelPaint( repaintNow, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )
     {
     case playback_info_label::CpuLabelPaint::LabelRects: viewport()->update( dirty ); break;
     case playback_info_label::CpuLabelPaint::None:   // never with repaintNow true

@@ -1943,6 +1943,16 @@ TEST(LookLabelPolicy, LiftRaisesByExactlyTheInsetAndNeverLeavesTheSurface)
                         else ASSERT_EQ(clampedY, r.y());
                         if ( inset >= h ) ASSERT_EQ(0, r.y());
                     }
+    // Adversary r1 A1 (0b7e0674): a negative margin counts as 0, so the rect still never leaves the surface (production margins
+    // are >= 8, where the placement is the base's bit for bit).
+    for ( int margin : { -1, -8, -1000 } )
+        for ( int inset : { 0, 28, 1000 } )
+        {
+            const QRect r = look_label::overlayRectAbove(QSize(100, 100), QSize(10, 10), margin, inset);
+            ASSERT_TRUE(QRect(0, 0, 100, 100).contains(r));
+            ASSERT_TRUE(r == look_label::overlayRectAbove(QSize(100, 100), QSize(10, 10), 0, inset));
+        }
+    ASSERT_TRUE(QRect(0, 0, 100, 100).contains(look_label::overlayRect(QSize(100, 100), QSize(10, 10), -1)));
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(), QSize(10, 10), 4, 30).isEmpty());
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(0, 100), QSize(10, 10), 4, 30).isEmpty());
     ASSERT_TRUE(look_label::overlayRectAbove(QSize(100, 100), QSize(), 4, 30).isEmpty());
@@ -2052,8 +2062,10 @@ TEST(LookLabelWiring, BothSurfacesPlaceTheLabelAboveTheShownBar)
     const QString lift = functionBody(zoom, QStringLiteral("void GraphicsZoomView::setLookLabelBarShown(bool shown)"));
     ASSERT_TRUE(lift.contains(QStringLiteral("if( m_lookLabelBarShown == shown ) return;")));
     // The full argument list (fast-suites POLICY_MUTANT_SURVIVED on 8de2567a: each argument flipped survived a prefix pin).
+    // repaintNow is named so a flip of it is caught by this pin (policy_callsite_mutation_smoke needs the parameter's name).
+    ASSERT_EQ(1, int(lift.count(QStringLiteral("const bool repaintNow = true;"))));
     ASSERT_EQ(1, int(lift.count(QStringLiteral(
-        "switch( playback_info_label::cpuLabelPaint( true, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )"))));
+        "switch( playback_info_label::cpuLabelPaint( repaintNow, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )"))));
     ASSERT_EQ(1, int(lift.count(QStringLiteral("cpuLabelPaint("))));
     ASSERT_TRUE(lift.contains(QStringLiteral("case playback_info_label::CpuLabelPaint::LabelRects: viewport()->update( dirty ); break;")));
     ASSERT_TRUE(lift.contains(QStringLiteral("case playback_info_label::CpuLabelPaint::WholeViewport: viewport()->update(); break;")));
