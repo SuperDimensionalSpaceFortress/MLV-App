@@ -2693,7 +2693,21 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
-        self.assertLessEqual(leg["legSec"], 66, "the leg ran past the lease's end")
+        # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
+        # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
+        # and job 142214376715). Its terms, each read from the runner and the module:
+        #   legBoundSec   the lease room read AT THE LAUNCH (Floor(leaseEnd - now), the runner's -TimeoutSec for the leg): at most the 63 s the open published, less what the guards
+        #                 between the open and the launch spent. The receipt records it, so the test reads the bound the run used, not a figure that guard time moves.
+        #   kill + reap   after the bound, ONE -CleanupWaitMs budget (15 s default, read from the module below) is shared by Kill($true), the process-tree wait and both stream waits.
+        #   slack         int truncation of legSec, and the child's clock starting after tLeg (process listing, Process.Start): 5 s.
+        # So legSec <= legBoundSec + CleanupWaitMs + 5. A kill that does not come (the leg hangs 150 s) or comes later than its cleanup budget still fails this and the checks below.
+        bound = leg["legBoundSec"]
+        self.assertTrue(1 <= bound <= 63, f"the leg's bound is the lease room read at launch: {bound}")
+        cleanup = re.search(r"\[int\]\$CleanupWaitMs = (\d+)", MODULE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(cleanup, "Invoke-VenueBoundedProcess no longer declares its [int]$CleanupWaitMs default: re-derive this bound")
+        cleanup_sec = int(cleanup.group(1)) // 1000
+        self.assertGreaterEqual(leg["legSec"], bound - 1, "the leg was killed before the lease's end")
+        self.assertLessEqual(leg["legSec"], bound + cleanup_sec + 5, f"the leg ran past the lease's end ({bound} s) plus its kill budget ({cleanup_sec} s)")
         self.assertEqual((b["legsAttempted"], b["legsRan"], b["legsCounted"]), (1, 0, 0))
         leg_pid, gc_pid, job = (self.share / "fake-leg-pids.txt").read_text(encoding="utf-8").split()
         for pid in (int(leg_pid), int(gc_pid)):
