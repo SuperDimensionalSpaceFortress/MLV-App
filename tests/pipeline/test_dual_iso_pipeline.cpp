@@ -3737,6 +3737,49 @@ TEST(DualIsoPipeline, GpuExportTelemetryIsIdleWhenGpuExportIsDisabled)
     assert_gpu_export_telemetry_idle(LLRP_GPU_EXPORT_SKIP_DISABLED);
 }
 
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T2): the per-frame profile JSON writes skip
+// codes by number (dng.c "gpu_export_skip_code"), so the enum is append-only.
+static_assert(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE == 10, "skip codes are append-only");
+static_assert(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION == 13, "skip codes are append-only");
+static_assert(LLRP_GPU_EXPORT_SKIP_COUNT == 14, "skip codes are append-only");
+
+TEST(DualIsoPipeline, GpuExportSkipCodesAreAppendOnly)
+{
+    ASSERT_EQ(0, LLRP_GPU_EXPORT_SKIP_NONE);
+    ASSERT_EQ(1, LLRP_GPU_EXPORT_SKIP_DISABLED);
+    ASSERT_EQ(2, LLRP_GPU_EXPORT_SKIP_NOT_DUAL_ISO);
+    ASSERT_EQ(3, LLRP_GPU_EXPORT_SKIP_EMPTY_RAW_IMAGE);
+    ASSERT_EQ(4, LLRP_GPU_EXPORT_SKIP_BACKEND_UNAVAILABLE);
+    ASSERT_EQ(5, LLRP_GPU_EXPORT_SKIP_INPUT_ALLOC_FAILED);
+    ASSERT_EQ(6, LLRP_GPU_EXPORT_SKIP_PLAYBACK_RECON_USED);
+    ASSERT_EQ(7, LLRP_GPU_EXPORT_SKIP_DUAL_ISO_RECON_FAILED);
+    ASSERT_EQ(8, LLRP_GPU_EXPORT_SKIP_MISSING_INPUT);
+    ASSERT_EQ(9, LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE);
+    ASSERT_EQ(10, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+    ASSERT_EQ(11, LLRP_GPU_EXPORT_SKIP_SIZE_MISMATCH);
+    ASSERT_EQ(12, LLRP_GPU_EXPORT_SKIP_OUTPUT_ALLOC_FAILED);
+    ASSERT_EQ(13, LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION);
+    ASSERT_EQ(14, LLRP_GPU_EXPORT_SKIP_COUNT);
+    // T4 compares against a literal so it compiles on the pre-fix head; bind it here.
+    ASSERT_EQ(kGpuExportSkipUnsupportedInterpolationCode,
+              LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION);
+}
+
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3): the CUDA recon admits interp_method 1
+// (DISOI_MEAN23) only, so a recon state refused under any other effective
+// interpolation is reported as unsupported_interpolation. Mean23 keeps
+// invalid_recon_state (fullres off and chroma above 2x2 are r1-unchanged).
+TEST(DualIsoPipeline, GpuExportReconStateSkipCodeNamesUnsupportedInterpolation)
+{
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeForTesting(DISOI_AMAZE));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeForTesting(DISOI_MEAN23));
+    // Not a known interpolation: the GPU cannot run it either.
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeForTesting(2));
+}
+
 // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T5): pin the CPU fact a bit-exact CUDA AMaZE
 // port depends on. amaze_interpolate (dualiso.c:3311-3324) splits the squeezed frame
 // into `threads` horizontal chunks of h/threads rows (rounded to even), and AMaZE
