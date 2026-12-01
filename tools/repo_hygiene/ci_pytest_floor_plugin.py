@@ -161,6 +161,18 @@ def _int_spelling(value: int) -> str:
     return ("-" if value < 0 else "") + format(-value if value < 0 else value, "x")
 
 
+@functools.lru_cache(maxsize=4096)
+def _file_spelling(filename: str) -> str:
+    """The file a ``co_filename`` names: its resolved, case-normalised path, so every spelling of one
+    file (``dir/./././test_x.py``, another case on Windows, a symlink) is one file (adversary r8 pass
+    23 A1: 43 compiles of one body under 43 spellings read as 43 bodies), and its raw text when it
+    does not resolve."""
+    try:
+        return "file:" + os.path.normcase(str(Path(filename).resolve()))
+    except (OSError, ValueError, RuntimeError):
+        return "raw:" + repr(filename)
+
+
 def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
     """The ONE canonical walk of a code object or a constant, behind every comparison and digest of
     this module (``_same_const``, ``_same_code``, ``_digest``, ``_Bodies.identify`` and the foreign
@@ -172,7 +184,8 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
       (``repr``), bytes (hex), float and complex by their bits (NaN payloads, -0.0; adversary r4
       pass 11 A1), tuple element by element, frozenset member by member in its iteration order (r5
       pass 13 A1, r6 pass 16 A2), slice (3.14 folds ``x[1:-1]``), and code objects by every data
-      field (``_CODE_FIELDS``, r6 pass 16 A1) and constant by constant, recursively;
+      field (``_CODE_FIELDS``, r6 pass 16 A1; ``co_filename`` by the file it resolves to,
+      ``_file_spelling``, r8 pass 23 A1) and constant by constant, recursively;
     - any other value is spelled ``alien`` and makes ``exact`` False, so it is never the file's own;
     - with ``shared``, the walk compares the code object's whole identity graph: EVERY object it
       reaches -- constants of every type (str included), code objects, every code field and the
@@ -220,7 +233,15 @@ def _walk(root, shared: bool = True) -> tuple[list[str], bool]:  # noqa: ANN001
             tokens.append("code{")
             for name in _CODE_FIELDS:
                 tokens.append(name)
-                walk(getattr(value, name, None), share, True)
+                field_value = getattr(value, name, None)
+                if name == "co_filename" and type(field_value) is str:
+                    # Its identity token as for any name string, its value by the file it resolves to.
+                    if share:
+                        alive.append(field_value)
+                        tokens.append("@n%d" % names.setdefault(id(field_value), len(names)))
+                    tokens.append(_file_spelling(field_value))
+                    continue
+                walk(field_value, share, True)
             tokens.append("co_consts")
             walk(value.co_consts, share, False)
             tokens.append("}")
