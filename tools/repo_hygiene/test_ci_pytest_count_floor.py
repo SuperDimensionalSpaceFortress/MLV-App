@@ -700,6 +700,43 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         problems = self.run_pytest(suite=suite, files={"other_step_tests.py": self.FOREIGN})
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
+    def test_distinct_wrappers_of_one_test_count_once(self) -> None:
+        # Adversary pass 11 A2 on a4790341 (literal shape, 6 aliases for 43): uniquely named items,
+        # each a distinct functools.wraps(original) wrapper forwarding to the same original test.
+        conftest = textwrap.dedent(
+            """
+            import functools
+            import pytest
+
+            def _alias(original):
+                @functools.wraps(original)
+                def wrapper(*args, **kwargs):
+                    return original(*args, **kwargs)
+                return wrapper
+
+            def pytest_collection_modifyitems(config, items):
+                first = items[0]
+                config.hook.pytest_deselected(items=list(items))
+                items[:] = [pytest.Function.from_parent(first.parent, name=f"alias_{i}", callobj=_alias(first.obj))
+                            for i in range(6)]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("reported 1" in p for p in problems), problems)
+
+    def test_constants_changed_without_changing_their_equality_are_another_body(self) -> None:
+        # Adversary pass 11 A1 on a4790341 (literal input): a float constant replaced by NaN (or a
+        # zero by a negative zero) after compile; NaN equals nothing, so a != comparison let it by.
+        plugin = importlib.import_module(PLUGIN)
+        for source, swap in (("def test_one():\n    value = 1.0\n    assert value != value\n", float("nan")),
+                             ("def test_one():\n    value = 0.0\n    assert str(value) == '0.0'\n", -0.0)):
+            with self.subTest(swap=swap):
+                module = compile(source, "test_suite.py", "exec")
+                original = next(c for c in module.co_consts if hasattr(c, "co_code"))
+                changed = original.replace(co_consts=tuple(swap if type(c) is float else c for c in original.co_consts))
+                self.assertTrue(plugin._same_code(original, original.replace()))
+                self.assertFalse(plugin._same_code(changed, original))
+
     def test_decorated_and_inherited_tests_still_count_as_ran(self) -> None:
         # The other side of r4's binding: a mock.patch-decorated function or method runs its own
         # code through the decorator, and a TestCase method inherited from a mixin in the same file
@@ -855,6 +892,14 @@ class CommittedBaselineTests(unittest.TestCase):
             f'errors="0" failures="0" skipped="0" tests="43" time="1">{cases}</testsuite></testsuites>'
         )
         problems = floor_module().floor_problems("shard8-demote-factory-bridge", report, data, record)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        # Adversary pass 11 A3 on a4790341 (literal input): the same rows with the pinned file absent
+        # at checker time; whether a pin is a file or a package must not depend on the checkout.
+        from unittest import mock
+
+        with mock.patch.object(Path, "is_file", return_value=False), \
+                mock.patch.object(Path, "exists", return_value=False):
+            problems = floor_module().floor_problems("shard8-demote-factory-bridge", report, data, record)
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
         # The pinned file itself, and a class inside it in the junit classname, are still the step's.
         demote = "tools.coordination.test_demote_factory_bridge"
