@@ -41,9 +41,6 @@ param(
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
 $clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
 $budgetMs = [long]$TimeoutSeconds * 1000
-# String-joined: Join-Path looks the drive up, which auto-mounts a drive letter that is not yet a PSDrive
-# (a volume lookup a stalled share holds) before the bound below covers anything (r3 sibling of A1).
-$khDir = [System.IO.Path]::GetTempPath().TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
 function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}\u2028\u2029]', '?' }
 # Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
 # a budget computed earlier can never go stale (adversary r1 pass 3 A2).
@@ -71,34 +68,51 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # location is anchored to that location, as Test-Path did. A provider-qualified relative path is anchored
 # to the PowerShell location, never returned relative (advisory A2).
 # The key file is never read, copied or moved; only its full path reaches ssh -i.
+# Normalization (GetFullPath) runs as a bounded task too, never inline: it expands an 8.3 name such as
+# ID_RSA~1 through GetLongPathNameW, which touches the disk (r3 pass on f04f839c A1).
+# Known limit (OPEN, card UM-SSH-SINGLE-LETTER-PSDRIVE-1): a caller-made single-letter PSDrive that
+# shadows no native drive (New-PSDrive Q -Root C:\x) is not honoured; seeing it needs a drive lookup.
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
+$fullPathMethod = [System.IO.Path].GetMethod('GetFullPath', [Type[]]@([string]))
 function Resolve-UmSshKeyPath([string]$Path) {
-    # A full filesystem path, or '' when the spelling is not a filesystem path. Throws on a malformed one.
-    if ($Path -match '^[\\/]{2}' -or $Path -match '^[A-Za-z]:[\\/]') { return [System.IO.Path]::GetFullPath($Path) }
+    # An absolute filesystem spelling, not yet normalized, or '' when it is not a filesystem path.
+    if ($Path -match '^[\\/]{2}' -or $Path -match '^[A-Za-z]:[\\/]') { return $Path }
     if ($Path -match '^[A-Za-z]:') {
         $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
         if ($here -match '^([A-Za-z]):' -and $Matches[1] -eq $Path.Substring(0, 1)) {
-            return [System.IO.Path]::GetFullPath($here.TrimEnd('\', '/') + '\' + $Path.Substring(2))
+            return $here.TrimEnd('\', '/') + '\' + $Path.Substring(2)
         }
-        return [System.IO.Path]::GetFullPath($Path)
+        return $Path
     }
     $provider = $null; $drive = $null
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
     if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or -not $full) { return '' }
-    if ($full -match '^([\\/]{2}|[A-Za-z]:)') { return [System.IO.Path]::GetFullPath($full) }
+    if ($full -match '^([\\/]{2}|[A-Za-z]:)') { return $full }
     # Provider-direct and relative ('FileSystem::rel\id', advisory A2): anchor it to the PowerShell location.
     $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-    if ($full -match '^[\\/]') { return [System.IO.Path]::GetFullPath([System.IO.Path]::GetPathRoot($here).TrimEnd('\', '/') + $full) }
-    return [System.IO.Path]::GetFullPath($here.TrimEnd('\', '/') + '\' + $full)
+    if ($full -match '^[\\/]') {
+        if ($here -match '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $full }
+        return ''
+    }
+    return $here.TrimEnd('\', '/') + '\' + $full
+}
+function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method) {
+    # Method(Arg) on a worker thread, bounded by what is left of -TimeoutSeconds: its result, or $null when
+    # the bound ran out. Throws when Method throws.
+    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
+    $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate($FuncType, $Arg, $Method))
+    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
+    return $check.Result
 }
 function Test-UmSshKeyFile([string]$Path) {
     # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
-    try { $full = Resolve-UmSshKeyPath $Path } catch { return '' }
-    if (-not $full) { return '' }
-    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
-    $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[bool]], $full, $existsMethod))
-    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
-    if ($check.Result) { return $full }
+    try { $raw = Resolve-UmSshKeyPath $Path } catch { return '' }
+    if (-not $raw) { return '' }
+    try { $full = Invoke-UmSshBounded ([Func[string]]) $raw $fullPathMethod } catch { return '' }
+    if ($null -eq $full) { return $null }
+    $exists = Invoke-UmSshBounded ([Func[bool]]) $full $existsMethod
+    if ($null -eq $exists) { return $null }
+    if ($exists) { return $full }
     return ''
 }
 $tried = [System.Collections.Generic.List[string]]::new()
@@ -126,6 +140,9 @@ foreach ($c in $candidates) {
 if (-not $key) { [Console]::Error.WriteLine((Format-UmSshOneLine ("um-ssh: private key not found; tried: " + ($tried -join '; ')))); exit 1 }
 if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'after resolving the private key' }
 if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
+# Computed only after the key is resolved: GetTempPath normalizes like GetFullPath (r3 pass on f04f839c A1
+# sibling), and String-joined, since Join-Path looks the drive up and can auto-mount it (r3 sibling of A1).
+$khDir = [System.IO.Path]::GetTempPath().TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
 New-Item -ItemType Directory -Force -Path $khDir | Out-Null
 $kh   = Join-Path $khDir 'known_hosts'
 
