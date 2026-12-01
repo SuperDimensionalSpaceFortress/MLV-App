@@ -362,6 +362,10 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *EVERY_FRAME_OLDEST_FIRST_LEGS)
 # test_la_onoff_ab_leg pins its shape and criteria.
 LA_OFF_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-off.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
+# PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1: the capture-free Look-Assist-ON arm of that A/B (a speed leg with generatorArgs.forceLookAssist true and the
+# cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
+LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
+SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9603,6 +9607,11 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
             elif spec["card"] == "HFR-NATIVE-60FPS-FULLRES-1":   # the Look Assist ON control of the native s1 pair (its -nola twin is classic)
                 self.assert_hfr_native_s1_flavored_leg(spec, path.name)
+            elif spec["card"] == "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1":   # the capture-free ON arm of the t16 windowed s1 -teampart Look Assist A/B
+                self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertEqual(spec["legType"], "speed", path.name)
+                self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
