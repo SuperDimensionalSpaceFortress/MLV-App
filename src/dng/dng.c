@@ -3032,24 +3032,29 @@ size_t dngPartialFilenameBytes(const char * dng_filename)
  * UTF-16 units, which a 255-byte leaf never exceeds. */
 #define DNG_PARTIAL_NAME_MAX 255
 
+int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    return dngPartialFilenameForRules(dng_filename, pid, n, "/\\", out, out_bytes);
+#else
+    return dngPartialFilenameForRules(dng_filename, pid, n, "/", out, out_bytes);
+#endif
+}
+
 int dngPartialFilenameForRules(const char * dng_filename, unsigned long pid, unsigned long n, const char * separators,
                                char * out, size_t out_bytes)
 {
-    (void)separators;
-    return dngPartialFilenameFor(dng_filename, pid, n, out, out_bytes);
-}
-
-int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned long n, char * out, size_t out_bytes)
-{
+    if(!dng_filename || !separators || !out) return 1;
     char token[64];
     const int token_len = snprintf(token, sizeof(token), ".%lu-%lu%s", pid, n, DNG_PARTIAL_SUFFIX);
     if(token_len < 0 || (size_t)token_len >= sizeof(token) || token_len >= DNG_PARTIAL_NAME_MAX) return 1;
-    /* The leaf starts after the last separator ('/' or '\\'; MLV App writes both on Windows). A final leaf the
-     * file system accepts must not fail because <leaf><token> is longer than the limit: the leaf is shortened
-     * to fit, never inside a UTF-8 sequence, and the token stays whole, so the name is still this writer's. */
+    /* The leaf starts after the last separator: '/' or '\\' on Windows (MLV App writes both there), '/' only on
+     * POSIX, where a backslash is an ordinary file-name byte (r8b A5). A final leaf the file system accepts must
+     * not fail because <leaf><token> is longer than the limit: the leaf is shortened to fit, never inside a UTF-8
+     * sequence, and the token stays whole, so the name is still this writer's. */
     const size_t len = strlen(dng_filename);
     size_t leaf_start = len;
-    while(leaf_start > 0 && dng_filename[leaf_start - 1] != '/' && dng_filename[leaf_start - 1] != '\\') leaf_start--;
+    while(leaf_start > 0 && !strchr(separators, dng_filename[leaf_start - 1])) leaf_start--;
     size_t keep = len - leaf_start;
     if(keep + (size_t)token_len > DNG_PARTIAL_NAME_MAX)
     {
@@ -3060,9 +3065,86 @@ int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned
     return (written < 0 || (size_t)written >= out_bytes) ? 1 : 0;
 }
 
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 F3: the \\?\ form of an absolute path (GetFullPathNameW's output): "\\?\" before a
+ * drive path, "\\?\UNC\" in place of the leading "\\" of a \\server\share path, an existing \\?\ or \\.\ path
+ * unchanged. Pure, so it is tested on every platform. Returns 0, or 1 when out (out_chars wide characters) is too
+ * small or an argument is NULL. */
+int dngLongPathFromFullPathW(const wchar_t * full_path, wchar_t * out, size_t out_chars)
+{
+    if(!full_path || !out || out_chars == 0) return 1;
+    const wchar_t * prefix = L"\\\\?\\";
+    const wchar_t * rest = full_path;
+    if(wcsncmp(full_path, L"\\\\?\\", 4) == 0 || wcsncmp(full_path, L"\\\\.\\", 4) == 0)
+    {
+        prefix = L"";
+    }
+    else if(full_path[0] == L'\\' && full_path[1] == L'\\')
+    {
+        prefix = L"\\\\?\\UNC\\";
+        rest = full_path + 2;
+    }
+    if(wcslen(prefix) + wcslen(rest) + 1 > out_chars) return 1;
+    wcscpy(out, prefix);
+    wcscat(out, rest);
+    return 0;
+}
+
+#if defined(_WIN32) || defined(__WIN32)
+/* F3 (Windows MAX_PATH): the partial name adds about 16 characters to the final path, and MLV App has no
+ * longPathAware manifest, so the narrow _open and MoveFileExA fail past 259 characters where master's fopen of the
+ * final name still worked. The partial and the final are therefore addressed through wide \\?\ paths: the narrow
+ * name is read in the code page the narrow CRT uses (CP_ACP), made absolute by GetFullPathNameW (which is not
+ * limited to MAX_PATH) and prefixed. Returns a malloc'd path, or NULL; *full_chars (when given) is the length of
+ * the absolute path without the prefix. */
+static wchar_t * dng_long_path_w(const char * path, size_t * full_chars)
+{
+    const int wide_chars = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
+    if(wide_chars <= 0) return NULL;
+    wchar_t * wide = (wchar_t*)malloc((size_t)wide_chars * sizeof(wchar_t));
+    if(!wide) return NULL;
+    if(MultiByteToWideChar(CP_ACP, 0, path, -1, wide, wide_chars) <= 0) { free(wide); return NULL; }
+    const DWORD need = GetFullPathNameW(wide, 0, NULL, NULL);
+    if(need == 0) { free(wide); return NULL; }
+    wchar_t * full = (wchar_t*)malloc((size_t)need * sizeof(wchar_t));
+    if(!full) { free(wide); return NULL; }
+    const DWORD got = GetFullPathNameW(wide, need, full, NULL);
+    free(wide);
+    if(got == 0 || got >= need) { free(full); return NULL; }
+    if(full_chars) *full_chars = (size_t)got;
+    const size_t out_chars = (size_t)got + 9;
+    wchar_t * out = (wchar_t*)malloc(out_chars * sizeof(wchar_t));
+    if(out && dngLongPathFromFullPathW(full, out, out_chars)) { free(out); out = NULL; }
+    free(full);
+    return out;
+}
+
+static void dng_remove_partial(const char * partial)
+{
+    wchar_t * wide = dng_long_path_w(partial, NULL);
+    if(wide) { _wremove(wide); free(wide); }
+    else remove(partial);
+}
+#else
+static void dng_remove_partial(const char * partial)
+{
+    remove(partial);
+}
+#endif
+
 FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 {
     *partial_filename = NULL;
+#if defined(_WIN32) || defined(__WIN32)
+    /* F3: the base's limit on the FINAL name is kept: a final whose full path is MAX_PATH (260) characters or longer
+     * fails here exactly as master's fopen of it did. Only the partial's extra characters may pass the limit. */
+    {
+        size_t final_chars = 0;
+        wchar_t * final_w = dng_long_path_w(dng_filename, &final_chars);
+        const int final_ok = final_w != NULL && final_chars < MAX_PATH;
+        free(final_w);
+        if(!final_ok) return NULL;
+    }
+#endif
     const size_t bytes = dngPartialFilenameBytes(dng_filename);
     char * partial = (char*)malloc(bytes);
     if(!partial) return NULL;
@@ -3071,7 +3153,12 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 #if defined(_WIN32) || defined(__WIN32)
         const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
         if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, partial, bytes)) break;
-        const int fd = _open(partial, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        wchar_t * partial_w = dng_long_path_w(partial, NULL);
+        if(!partial_w) break;
+        const int fd = _wopen(partial_w, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        const int open_errno = errno;
+        free(partial_w);
+        errno = open_errno;
 #else
         const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
         if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, partial, bytes)) break;
@@ -3091,7 +3178,7 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 #endif
         if(!dngf)
         {
-            remove(partial);
+            dng_remove_partial(partial);
             break;
         }
         *partial_filename = partial;
@@ -3110,12 +3197,17 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
     if(!ret)
     {
 #if defined(_WIN32) || defined(__WIN32)
-        if(!MoveFileExA(partial_filename, dng_filename, MOVEFILE_REPLACE_EXISTING)) ret = 1;
+        /* F3: wide \\?\ paths, so a partial past MAX_PATH still moves over a final that fits it */
+        wchar_t * from = dng_long_path_w(partial_filename, NULL);
+        wchar_t * to = dng_long_path_w(dng_filename, NULL);
+        if(!from || !to || !MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING)) ret = 1;
+        free(from);
+        free(to);
 #else
         if(rename(partial_filename, dng_filename) != 0) ret = 1;
 #endif
     }
-    if(ret) remove(partial_filename);
+    if(ret) dng_remove_partial(partial_filename);
     free(partial_filename);
     return ret;
 }

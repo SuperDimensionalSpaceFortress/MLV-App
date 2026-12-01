@@ -431,6 +431,29 @@ TEST(CdngSequenceExport, APosixBackslashIsPartOfTheLeaf)
     }
 }
 
+/* F3: the long-path builder dngOpenPartial and dngCommitPartial use on Windows, on every platform: a drive path gets
+ * "\\?\", a UNC path (the agent share is one) gets "\\?\UNC\" in place of its leading "\\", a path already in
+ * either device form is unchanged, and a buffer one character short is refused. */
+TEST(CdngSequenceExport, TheLongPathBuilderPrefixesDriveAndUncPaths)
+{
+    wchar_t out[160];
+    ASSERT_EQ(0, dngLongPathFromFullPathW(L"C:\\out\\A\\A_000001.dng", out, 160));
+    ASSERT_TRUE(std::wstring(out) == L"\\\\?\\C:\\out\\A\\A_000001.dng");
+    ASSERT_EQ(0, dngLongPathFromFullPathW(L"\\\\server\\share\\out\\A_000001.dng", out, 160));
+    ASSERT_TRUE(std::wstring(out) == L"\\\\?\\UNC\\server\\share\\out\\A_000001.dng");
+    ASSERT_EQ(0, dngLongPathFromFullPathW(L"\\\\?\\C:\\out\\A_000001.dng", out, 160));
+    ASSERT_TRUE(std::wstring(out) == L"\\\\?\\C:\\out\\A_000001.dng");
+    ASSERT_EQ(0, dngLongPathFromFullPathW(L"\\\\.\\C:\\out\\A_000001.dng", out, 160));
+    ASSERT_TRUE(std::wstring(out) == L"\\\\.\\C:\\out\\A_000001.dng");
+    const std::wstring drive = L"C:\\out\\A_000001.dng";
+    ASSERT_EQ(1, dngLongPathFromFullPathW(drive.c_str(), out, drive.size() + 4)); /* needs prefix 4 + NUL */
+    ASSERT_EQ(0, dngLongPathFromFullPathW(drive.c_str(), out, drive.size() + 5));
+    const std::wstring unc = L"\\\\server\\share\\A.dng";
+    ASSERT_EQ(1, dngLongPathFromFullPathW(unc.c_str(), out, unc.size() - 2 + 8));
+    ASSERT_EQ(0, dngLongPathFromFullPathW(unc.c_str(), out, unc.size() - 2 + 9));
+    ASSERT_EQ(1, dngLongPathFromFullPathW(nullptr, out, 160));
+}
+
 #ifdef Q_OS_WIN
 /* F3 (Windows MAX_PATH): the partial adds about 16 characters to the final path. A final DNG path of 250 characters,
  * which master wrote with fopen, must still be writable through its partial: dngOpenPartial opens it and
@@ -464,6 +487,14 @@ TEST(CdngSequenceExport, APartialOfAFinalPathThatFitsMaxPathIsWritable)
     ASSERT_EQ(std::string("a complete frame"), published.readAll().toStdString());
     published.close();
     ASSERT_EQ(0, (int)QDir(QDir::fromNativeSeparators(folder)).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files).size());
+
+    /* the base's limit on the FINAL name is kept: a 260-character final fails as master's fopen did */
+    const QString tooLong = folder + QLatin1Char('\\') + QStringLiteral("F_0000000000000001.dng");
+    ASSERT_EQ(260, (int)tooLong.size());
+    const QByteArray tooLongName = tooLong.toLocal8Bit();
+    char *refused = nullptr;
+    ASSERT_TRUE(dngOpenPartial(tooLongName.constData(), &refused) == nullptr);
+    ASSERT_TRUE(refused == nullptr);
 }
 #endif
 

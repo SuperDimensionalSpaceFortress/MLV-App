@@ -22,6 +22,7 @@
 #define _dng_h
 
 #include <stdio.h>
+#include <wchar.h>
 #include <sys/types.h>
 #include "../mlv/mlv_object.h"
 
@@ -131,6 +132,10 @@ int dngPartialFilenameFor(const char * dng_filename, unsigned long pid, unsigned
  * backslash is an ordinary file-name byte. */
 int dngPartialFilenameForRules(const char * dng_filename, unsigned long pid, unsigned long n, const char * separators,
                                char * out, size_t out_bytes);
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 F3: the \\?\ form of an absolute Windows path, as dngOpenPartial and dngCommitPartial
+ * address the partial and the final on Windows ("\\?\" + a drive path, "\\?\UNC\server\share\..." for
+ * "\\server\share\...", a \\?\ or \\.\ path unchanged). Returns 0, or 1 when out_chars is too small. */
+int dngLongPathFromFullPathW(const wchar_t * full_path, wchar_t * out, size_t out_chars);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
