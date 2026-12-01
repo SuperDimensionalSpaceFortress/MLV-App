@@ -25,6 +25,8 @@ param(
     # is 124. Default 3600 s: no tracked caller exists and the longest documented use is the
     # host profile bundle (duration not measured here); 1 h is a generous ceiling that still ends
     # a hang long before a 6 h task limit. A caller with a longer job passes a larger value.
+    # The bound also covers key resolution: reached before ssh starts, it exits 124 with the reason
+    # on stderr only (no ssh process exists, so there is no tree to kill and no receipt).
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600,
     # Test seams: the ssh executable, the private key and the timeout receipt location.
     [string]$SshPath = 'ssh.exe',
@@ -38,39 +40,37 @@ param(
 # or a headless lane can never park the call (bus TRAPS airmypc 2026-10-16).
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
 $clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
+$budgetMs = [long]$TimeoutSeconds * 1000
 $khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
 function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}  ]', '?' }
-# Best-effort timeout receipt whose file open gets at most $GraceMs past the bound, so a stalled
-# UNC -ReceiptPath cannot hold the call (adversary r1 pass 2 A2). Only the local default folder is created.
-function Write-UmSshReceipt($Receipt, [int]$GraceMs = 2000) {
-    try {
-        $path = $ReceiptPath
-        if (-not $path) { [void][System.IO.Directory]::CreateDirectory($khDir); $path = Join-Path $khDir 'um-ssh-last-timeout.json' }
-        $full = [System.IO.Path]::GetFullPath($path, $fsBase)
-        $bytes = [System.Text.Encoding]::ASCII.GetBytes((($Receipt | ConvertTo-Json) + "`r`n"))
-        $create = [System.IO.File].GetMethod('Create', [Type[]]@([string]))
-        $open = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[System.IO.FileStream]], $full, $create))
-        if (-not $open.Wait($GraceMs)) { return }
-        $fs = $open.Result
-        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
-    } catch { }
+# Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
+# a budget computed earlier can never go stale (adversary r1 pass 3 A2).
+function Test-UmSshExpired { $clock.ElapsedMilliseconds -ge $budgetMs }
+# A timeout before ssh starts reports on stderr only. It writes no receipt: no ssh process existed, and
+# receipt I/O to a stalled UNC path would itself outlive the bound (adversary r1 pass 3 A3/A4).
+function Exit-UmSshEarlyTimeout([string]$Where) {
+    [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached ($Where); no ssh process was started (host=$HostName)"))
+    exit 124
 }
 
 # Key resolution. Only existence is tested, as a filesystem file (a provider path such as Env:X is
 # never a key), and each check is bounded by what is left of -TimeoutSeconds (a stalled UNC stat
 # cannot outlive it). Candidate paths are built with System.IO.Path, never a provider cmdlet, so a
-# malformed USERPROFILE cannot throw before an earlier candidate is tried. The key file is never
-# read, copied or moved; only its full path reaches ssh -i.
-$fsBase = (Get-Location -PSProvider FileSystem).ProviderPath
+# malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
+# as the base Test-Path resolved it (against the PowerShell location, ~ = home) by the session's own
+# path API, which exists on Windows PowerShell 5.1 and PowerShell 7 alike and never touches the disk
+# (adversary r1 pass 3 A1). The key file is never read, copied or moved; only its full path reaches ssh -i.
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
 function Test-UmSshKeyFile([string]$Path) {
     # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
-    # A leading ~ is the caller's home, as Test-Path expanded it (adversary r1 pass 2 A1).
-    if ($Path -match '^~(?=$|[\\/])') { $Path = $HOME + $Path.Substring(1) }
-    try { $full = [System.IO.Path]::GetFullPath($Path, $fsBase) } catch { return '' }
-    $remainingMs = [int][Math]::Max(0, ($TimeoutSeconds * 1000) - $clock.ElapsedMilliseconds)
+    try {
+        $provider = $null; $drive = $null
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    } catch { return '' }
+    if ($null -eq $provider -or $provider.Name -ne 'FileSystem') { return '' }
+    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
     $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[bool]], $full, $existsMethod))
-    if (-not $check.Wait($remainingMs)) { return $null }
+    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
     if ($check.Result) { return $full }
     return ''
 }
@@ -88,17 +88,13 @@ if (-not $KeyPath -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_
 foreach ($c in $candidates) {
     if (-not $c) { continue }
     $found = Test-UmSshKeyFile $c
-    if ($null -eq $found) {
-        $reason = Format-UmSshOneLine "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached (resolving the private key at $c); no ssh process was started (host=$HostName)"
-        [Console]::Error.WriteLine($reason)
-        Write-UmSshReceipt ([ordered]@{ outcome = 'timeout'; reason = $reason; host = $HostName; timeoutSeconds = $TimeoutSeconds; pid = $null; atUtc = [DateTime]::UtcNow.ToString('o') })
-        exit 124
-    }
+    if ($null -eq $found) { Exit-UmSshEarlyTimeout "resolving the private key at $c" }
     if ($found) { $key = $found; break }
     $tried.Add($c)
 }
 # Written to stderr as one line (a throw's error view wraps long paths mid-name); exit 1 as the throw did.
 if (-not $key) { [Console]::Error.WriteLine((Format-UmSshOneLine ("um-ssh: private key not found; tried: " + ($tried -join '; ')))); exit 1 }
+if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'after resolving the private key' }
 if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
 New-Item -ItemType Directory -Force -Path $khDir | Out-Null
 $kh   = Join-Path $khDir 'known_hosts'
@@ -150,6 +146,7 @@ $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
+if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'before starting ssh' }
 $proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
 $outTask = $proc.StandardOutput.ReadLineAsync()
@@ -182,6 +179,7 @@ if ($timedOut) {
     $reason = "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached ($phase); ssh process tree killed (host=$HostName pid=$($proc.Id))"
     Stop-UmSshTree $proc
     [Console]::Error.WriteLine($reason)
+    if (-not $ReceiptPath) { $ReceiptPath = Join-Path $khDir 'um-ssh-last-timeout.json' }
     $receipt = [ordered]@{
         outcome        = 'timeout'
         reason         = $reason
@@ -190,7 +188,7 @@ if ($timedOut) {
         pid            = $proc.Id
         atUtc          = [DateTime]::UtcNow.ToString('o')
     }
-    Write-UmSshReceipt $receipt
+    try { ($receipt | ConvertTo-Json) | Set-Content -Path $ReceiptPath -Encoding ascii } catch { }
     exit 124
 }
 $proc.WaitForExit()
