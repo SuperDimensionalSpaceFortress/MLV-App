@@ -533,3 +533,59 @@ TEST(BatchWorkerPool, TheChildGetsTheGpuExportSwitchesOfTheApp)
                 == (QStringList() << QStringLiteral("--batch") << QStringLiteral("--job") << QStringLiteral("C:/q/job.json")
                                   << QStringLiteral("--progress-json")));
 }
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
+ * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
+ * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
+ * the clip at 100 and the job's totals follow at once (not only on a FRAME event), so the Done row and the
+ * frame-weighted Batch bar both read 100/100. Sibling: a FAIL also refreshes the total, not only the frames done. */
+TEST(BatchJobStore, ADoneEventRefreshesTheJobTotals)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("done"), QStringLiteral("C:/clips/A"));
+    job.resume = true;
+    ASSERT_TRUE(store.add(job, 0, &error));
+    QueuedJob *q = store.find(QStringLiteral("done"));
+    q->state = QueuedJobState::Running;
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    file.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    file.insert(QStringLiteral("frames"), 100.0);
+    QJsonObject resume;
+    resume.insert(QStringLiteral("event"), QStringLiteral("resume"));
+    resume.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    resume.insert(QStringLiteral("state"), QStringLiteral("already_complete"));
+    resume.insert(QStringLiteral("existing"), 100.0);
+    resume.insert(QStringLiteral("highestSuffix"), 99.0);
+    QJsonObject done;
+    done.insert(QStringLiteral("event"), QStringLiteral("done"));
+    done.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    done.insert(QStringLiteral("exported"), 0.0);
+    done.insert(QStringLiteral("skipped"), 100.0);
+    done.insert(QStringLiteral("elapsed"), 0.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, resume));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, done));
+    ASSERT_EQ(100, (int)q->framesDone);
+    ASSERT_EQ(100, (int)q->framesTotal);
+    q->state = QueuedJobState::Done;
+    ASSERT_EQ(100, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+    ASSERT_EQ(100, (int)BatchJobStore::cumulativeFramesTotal(store.jobs()));
+    ASSERT_NEAR(1.0, BatchJobStore::cumulativeFraction(store.jobs()), 1e-12);
+
+    /* sibling: no estimate, FILE then FAIL with 7 committed and no FRAME event: 7 done and the total is not 0 */
+    BatchJob other = makeJob(QStringLiteral("fail"), QStringLiteral("C:/clips/B"));
+    ASSERT_TRUE(store.add(other, 0, &error));
+    q = store.find(QStringLiteral("fail"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    QJsonObject fail;
+    fail.insert(QStringLiteral("event"), QStringLiteral("fail"));
+    fail.insert(QStringLiteral("clip"), QStringLiteral("B"));
+    fail.insert(QStringLiteral("error"), QStringLiteral("disk full"));
+    fail.insert(QStringLiteral("exported"), 7.0);
+    fail.insert(QStringLiteral("skipped"), 0.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fail));
+    ASSERT_EQ(7, (int)q->framesDone);
+    ASSERT_TRUE(q->framesTotal >= 7);
+}
