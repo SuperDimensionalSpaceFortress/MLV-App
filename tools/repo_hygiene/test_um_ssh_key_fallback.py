@@ -464,6 +464,27 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         letter = str(self.tmp)[0]
         self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=letter + ":rel\\id_rel")
 
+    def test_R3P2A1_path_normalization_runs_inside_the_bound(self):
+        """r3 pass on f04f839c A1: the one-argument GetFullPath expands an 8.3 name ('ID_RSA~1') through
+        GetLongPathNameW, which touches the disk, and it ran synchronously before the bounded wait. Every
+        GetFullPath must run as a bounded task (bound through a MethodInfo, never called inline), and the temp
+        folder (GetTempPath, which normalizes the same way) is computed only after the key is resolved.
+
+        A source pin: a stalled SMB short-name lookup cannot be built in a test."""
+        code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
+        inline = [l.strip() for l in code if "GetFullPath(" in l or "GetPathRoot(" in l]
+        self.assertEqual(inline, [], "path normalization called inline, outside the bounded wait")
+        self.assertTrue(any("'GetFullPath'" in l for l in code), "GetFullPath is not bound as a task")
+        resolve_only = next(i for i, l in enumerate(code) if l.strip().startswith("if ($ResolveKeyOnly)"))
+        temp_lines = [i for i, l in enumerate(code) if "GetTempPath(" in l]
+        self.assertTrue(temp_lines and all(i > resolve_only for i in temp_lines), temp_lines)
+
+    def test_R3P2A1_a_dotted_forward_slash_spelling_still_normalizes(self):
+        """GetFullPath still normalizes inside the bound: '..' and '/' collapse in the printed path."""
+        self._place(self.explicit_key)
+        dotted = str(self.tmp).replace("\\", "/") + "/x/../explicit dir/id_explicit"
+        self._assert_chosen(self.explicit_key, key_path=dotted)
+
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
         self.assertNotIn("# RUN ON THE VM.", text)
