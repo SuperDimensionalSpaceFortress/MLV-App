@@ -452,12 +452,101 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     which export never accrues, so any value published for it is held inside `llrawproc` with the rest. A test re-derives the table from the C sources by call-site
     reachability. (r18 had made these checks advisory while the table carried the scaled-path windows; `containmentAdvisory` stays in the evidence and in
     `receipt.export` as an always-empty array.)
+  * **CDNG llrawproc total containment (`EXPORT-CDNG-TOTAL-CONTAINMENT-1`, Dot I5 on #838).** `llrawproc_ms` (the producer's bracket around the llrawproc call, which is the
+    published `llrawprocTotal`) is held on **every successful frame**, not on the means alone: inside `producer_frame_ms` (`EXPORT_STAGE_CONTAINMENT_MISMATCH`, so one frame's
+    130 ms beside 63 ms of producer work is `INVALID` though the 30-frame mean is not), and the seven timed `llrawproc_*` children plus `llrawproc_other_ms` (the worker's own
+    total, `dng.c` `llrawproc_other = max(0, total - timed children)`) inside it. Its own typed reason is `EXPORT_STAGE_SUM_MISMATCH`: children past the total on a frame, or the
+    total past that sum on more than a tenth of the frames (the bracket's entry and exit time is outside the worker's clock, so that direction is a systematic-gap rule: one scheduler
+    pause in a few frames does not void a run), or a frame's worker `llrawproc_total_ms` (when published) apart from that sum either way (one clock, an exact identity). Same
+    tolerance as every pair (5 % + 1 ms, with the one 4e-7 ms epsilon described below). A frame with no `llrawproc_ms` is not judged against it (a stage the
+    app did not run is permitted absent). A frame without all eight figures is still held to the ones it carries: they are a **lower bound** on the sum, so they must fit inside
+    `llrawproc_ms` and inside the worker total (`EXPORT_STAGE_SUM_MISMATCH`); only "the total is longer than its children" needs all eight. A **present** `llrawproc_total_ms` is
+    schema-checked like every timing (a string, null, array, boolean, negative or over-the-24 h-ceiling value is `EXPORT_RECORD_INVALID`, never read as absent). A published worker total is also **inside the `llrawproc_ms` bracket that wraps the
+    worker call** (inside `producer_frame_ms` when there is no bracket): `EXPORT_STAGE_CONTAINMENT_MISMATCH`. Every containment comparison (means, disjoint groups, pairs, the wall, each frame) is made in
+    unrounded decimal arithmetic on exact decimal means against the exact limit (5 % + 1 ms) plus ONE epsilon of 4e-7 ms, four tenths of the 1e-6 ms the writers emit (the published rows keep their
+    6-place means and the 6-place `wallSeconds`, but the gate never rounds the limit and the figure to that precision first: that let an overrun of a full emitted increment read PASS; the wall limit is
+    built from the DONE `elapsed` exactly as the log wrote it, up to 9 decimals, plus half its last printed place (r5 of `EXPORT-RENDER-PIPE-TIMING-1`), never from the rounded `wallSeconds`; the epsilon is a policy choice, not a correction of decimal arithmetic), so a figure exactly at the documented tolerance
+    is accepted at any magnitude and a mean a sub-precision hair (under four tenths of an increment) past it is not refused, while an overrun of half an increment or more is. Writer, receipt re-derivation and the reader share `Get-DvExportEvidence`, so all three apply it under empty and shipped criteria.
   * ProRes: the denominator is the mean `processed16_total`, the timed per-frame work. The top-level stages are `debayered_frame` and `processing`.
-    `raw_uint16` and `llrawproc` nest inside `debayered_frame`. The batch's `DONE elapsed` starts before the clip opens and also times finish, verify and
-    probe, so it is never a denominator. `batchWallPerFrameMs` and `untimedPerFrameMs` (wall per frame minus `processed16_total`: open, pipe write,
-    ffmpeg back-pressure, finish, verify) are reported beside the table, not as a stage.
-  * The app does not time the untimed part per stage, and the rendered path has no dual-ISO stage. For that reason ProRes legs carry no
-    `dualIsoClassAgrees` criterion. Both gaps belong to successor `EXPORT-RENDER-PIPE-TIMING-1` (product code).
+    `raw_uint16` and `llrawproc` nest inside `debayered_frame`, and `llrawproc_dual_iso` nests inside `llrawproc`. The batch's `DONE elapsed` starts before the clip opens
+    and also times finish, verify and probe, so it is never a denominator.
+  * **ProRes pipe, drain and verify (`EXPORT-RENDER-PIPE-TIMING-1`).** Under `MLVAPP_STAGE_TIMING` the rendered path also emits `llrawproc_dual_iso` per frame (the CDNG
+    profile's `llrawproc_dual_iso_ms` by the same name, `0.000` on a frame no dual-ISO ran on), `export_pipe_write` per frame (and `export_scale` when the frame plan is scaled),
+    and `export_pipe_drain` and `export_verify` once per clip on its last frame. The per-frame stages are held to `processed16_total`'s frames like every other stage
+    (`EXPORT_STAGE_WINDOW_MISMATCH`); the pipe stages follow `processed16_total`, so they are published with no share of it (`largestStage` is unchanged). A once-per-clip stage
+    recorded twice is `EXPORT_RECORD_INVALID`, and one on another frame is `EXPORT_STAGE_WINDOW_MISMATCH`; both are listed under `clipRows`. `processed16_total`, plus
+    `export_scale` and `export_pipe_write`, plus (drain + verify) / frames exported, must fit inside the batch wall per frame. `untimedPerFrameMs` is the wall per frame minus that
+    sum, so what is left is clip open, receipt apply, frame plan and ffmpeg start, the diagnostics read and teardown between the drain and the verify, and the publish.
+    `dualIsoClassAgrees` / `dualIsoActiveFrames` are read over `llrawproc_dual_iso` (from r3 they fail closed, see below), and `renderPipeTimed` is true when the pipe write is on every timed frame with one drain and one verify. Both ProRes legs gate
+    `dualIsoClassAgrees eq true` and `renderPipeTimed eq true`. A stage log from a build before that card has none of these stages: both metrics are null with a
+    `CouldNotCheck` naming that, no problem is added, and `untimedPerFrameMs` is the wall per frame minus `processed16_total` as before. **One exception
+    (`EXPORT-RENDER-PIPE-TIMING-2` r4, sol r4 H-DOC):** a PRESENT `RENDER_START` is read by the line grammar and its bindings on every ProRes route, an older or unnamed
+    build included (`DualVenueRunner.psm1`, `if ($pipeRoute -or $batch.start.count -gt 0)`), and the capture is `INVALID` when it fails; an absent one adds nothing there.
+    From r2 the reader also holds the log to the producer's own sequence and declaration: each `llrawproc_dual_iso` record on a frame that carries `llrawproc` is the record
+    right after an `llrawproc` record of that frame and fits inside it; the drain follows every per-frame record and the verify follows the drain (`EXPORT_RECORD_INVALID`);
+    `RENDER_START` is read whole, once, for the clip `DONE` names, before `RENDER_VERIFIED` and `DONE`, and its cut is the frame window (the loop times frames
+    `cutIn - 1 .. cutOut - 1`, `EXPORT_STAGE_WINDOW_MISMATCH` otherwise). The build identity (the job summary's `sourceCommit`) is classed from that commit's own
+    `src/debug/StageTiming.h`: a build that defines these stages with a log carrying none of them is an incomplete capture (`EXPORT_PROFILE_ABSENT`), a build that does not
+    with a log carrying them is `EXPORT_PROFILE_FOREIGN`, and a build this repository cannot name keeps the reading above (with the same exception: a present
+    `RENDER_START` that fails the grammar or its bindings is `INVALID` on an older or unnamed build too).
+    **Batch-line rule G and one verdict (`EXPORT-RENDER-PIPE-TIMING-3` r1, sol r4 B1-B4).** The producer prints the clip, `out=` and `container_probe=` unescaped, so a
+    line alone is ambiguous; the writer is not changed. *G1:* `DONE`'s clip is positional (the text between the tag and the right-peeled `exported= skipped= elapsed=`), never
+    field-parsed, so `take elapsed=1.0` is a legal clip. It is bound to a witness per format: on ProRes, `RENDER_START` and `RENDER_VERIFIED` must start with
+    `<tag> <clip> ` (every ProRes route requires `RENDER_VERIFIED`); on CDNG, every DNG leaf the manifest names (`first.name`, `last.name`) is `<clip>_<frame>.dng`, the
+    one form the batch route writes (r2: `BatchRunner.cpp:1393` passes `CODEC_CNDG_DEFAULT`, so `CdngSequenceExport.cpp:269-271` names the frames; the dated form at
+    `:275-280` is never written on this route and is refused, since it let a foreign clip's standard leaves certify `DONE view-0`), and both endpoints' stems (the leaf
+    less its trailing `_<frame>.dng`) are that clip, or the capture is `EXPORT_BATCH_LOG_UNREADABLE`. No output to bind (no manifest, count 0) adds nothing. *G2:*
+    every field key appears at most once per line. A space-delimited token of the verbatim `out=` / `container_probe=` value that starts with that key's `=`, or with another
+    key of the line followed by a value of that field's shape, is that field named again (`INVALID`). The domain is fail-closed: a real path whose space-delimited component
+    reads as a field of its line in that field's shape is refused, never read as PASS (`C:/kit dimensions=archive/ffprobe.exe` is still clean). The job builds both paths
+    under its scratch root from validated tokens. *G3:* the no-probe sentinel rule is unchanged and runs first. *One verdict:* the line order, the `out=` leaf, the verified
+    dimensions and the CDNG clip witness are one module function, `Get-DvBatchExportBindingProblems`. The central reader and the Bachelor job
+    (`export-stage-job.ps1`, which embeds it verbatim with the declaration reader and its tables) both call it, so a run whose shared bindings fail is
+    `EXPORT_OUTPUT_MISMATCH` at the venue, never `EXPORT_CAPTURED`. Parity covers those bindings only (READER-HARDENING-1 r1, sol r2 B2). Three checks are
+    central-only, so the job can print `EXPORT_CAPTURED` where the central reader returns `INVALID`: an absent `RENDER_START` (the job reads it only when present,
+    key3 r1 row 1), `scaled=true` with no `export_scale` timed (`EXPORT_PROFILE_ABSENT`), and timing outside `cutIn` / `cutOut` (`EXPORT_STAGE_WINDOW_MISMATCH`;
+    the last two are pinned by a test). The receipt still reads `INVALID`: the leg's verdict is the central re-derivation (`Invoke-VenueLeg.ps1:760`, `:780`).
+    CDNG `<frame>` (sol r2 B1) is a `uint32` padded to six digits: six digits, or seven to ten with no leading zero, at most `4294967295`.
+    From r3 `RENDER_START` must also be the ProRes producer's own declaration: `codec=prores container=mov` (the strings `BatchRenderedVideoPlan.h` names for ProRes and
+    Mov), source and output dimensions above 0, and an fps that is a finite decimal above 0. Anything else is `EXPORT_PROFILE_FOREIGN`.
+    **Dual-ISO fails closed (r3, KNOWN GAP).** A `llrawproc_dual_iso` time above 0 is the time of the dual-ISO *attempt*. `llrawproc.c` times the attempt, and `dualiso.c`
+    can refuse the reconstruction inside it (a receipt's `dualIsoInterpolation 2`). The rendered path publishes no producer signal that the reconstruction was *applied*.
+    So a ProRes run with any frame timed above 0 has `dualIsoActiveFrames` and `dualIsoClassAgrees` null, with `CouldNotCheck` `DUALISO_APPLIED_UNKNOWN`. On a
+    dual-ISO leg the shipped `dualIsoClassAgrees eq true` then fails on that typed reason, and no ProRes leg can PASS until successor
+    `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1` adds the applied signal. A run timed 0 on every frame ran no reconstruction: the class is readable (a dual-ISO leg is
+    `CLIP_CLASS_MISMATCH`). A no-dual-ISO leg whose run attempted dual-ISO stays `CLIP_CLASS_MISMATCH`. The CDNG profile's `active = ms > 0` rule above is unchanged.
+    **The producer's applied signal (`EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1`, writer only).** The stage log now records whether each `llrawproc` run applied dual-ISO.
+    `llrawproc.c` keeps the outcome of the thread's last run (`llrpGetLastDualIsoOutcome`, `llrawproc.h`). Each run starts at `not_attempted`. A run that enters the
+    dual-ISO block (only `dual_iso` 1, full, or 2, preview) is `not_applied` until its reconstruction or preview rowscale succeeds, and then `applied`.
+    `llrpResetLastRunTimingForCurrentThread` sets it to unknown. `video_mlv.c` (`mlv_note_llrawproc_stage_group`) writes one marker record right after each
+    `llrawproc_dual_iso` record: `llrawproc_dual_iso_applied`, `llrawproc_dual_iso_not_applied` or `llrawproc_dual_iso_not_attempted`, always `ms=0.000`. It writes
+    none when the outcome is unknown. For a run made while the render's `getMlvProcessedFrame16` entry is on the thread (a thread-local depth), it then writes one
+    render-decode mark, `llrawproc_dual_iso_render ms=0.000`. A cache prefetch thread never enters that entry, so its runs carry no mark. The stage names are the
+    `StageTiming.h` macros `MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED` / `_NOT_APPLIED` / `_NOT_ATTEMPTED` and `MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER`.
+    One run's records (`llrawproc`, `llrawproc_dual_iso`, the outcome marker and the render-decode mark) reach the stream in one write
+    (`StageTiming.h` `mlv_stage_timing_note_group`, r12, adversary b6751c6b A1), so a run on another thread, such as the cache worker beside the render, lands before
+    or after them and never between them. The lines and their order are as above.
+    On the producer side, `llrpSetDualIsoMode`, the playback runtime setter and `ReceiptApplier.cpp` treat any `dual_iso` value other than 1 or 2 as 0. In
+    `dualiso.c`, a preview with no regression sample (weight 0, so `a` and `b` are NaN) returns 0 before the rowscale: the run is `not_applied` and no rowscale
+    is written. The refusal writes nothing, so the frame stays as it reached the preview, after the run's earlier raw corrections (dark frame, stripes,
+    pixel fixes; adversary 47510cb1 A2): that is the decode only when none of them changed it. On a restricted-range lossless (LJ92, white below 15000) frame
+    `llrawproc.c` has also run the mode-2 range pre-scale (`scale_restricted_range`) and reset the output levels to it before the preview, so the refused frame
+    stays range-scaled with those levels (for example 2457/2867 over black 2048, white 4095 become 4911/7781, white 16376), still `not_applied`. No restore is
+    made on that refusal. The evidence reader does not consume these records yet: it reads the untabled stage names as other stages' records (held to the record shape and the frame order, never summed), so the reading above is unchanged.
+    Reading them is successor `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2`.
+    From r5 a run timed `0.000` on every frame is not read as agreement on a **no**-dual-ISO leg either: the figure is rounded to the microsecond (`StageTiming.h` `%.3f`),
+    so an attempt under half a microsecond prints it too. That leg's `dualIsoClassAgrees` is null with `DUALISO_APPLIED_UNKNOWN`, while a dual-ISO leg's all-zero run is still
+    `CLIP_CLASS_MISMATCH` (no reconstruction takes under half a microsecond).
+    From r6 that mismatch's detail reports the observed rounded figure (`0.000 ms on every one of N timed frame(s)`) and what it shows (no frame was reconstructed). It
+    makes no claim that no attempt ran, since the rounded timer cannot show that.
+    **r5 evidence binding.** The frame loop's order now also refuses a second `processed16_total` on one frame and a frame that is recorded but never written
+    (`EXPORT_RECORD_INVALID`). `RENDER_START` `out=` must name the `.mov` the output manifest lists (the file leaf of the path), and `RENDER_VERIFIED` `dimensions=` must be
+    the declared `output=`; otherwise `EXPORT_OUTPUT_MISMATCH`. From r6 `dimensions=` is a required field, read at the producer's token position (between
+    `decoded_frame_bytes=` and `bytes=`, `BatchRunner.cpp`). A line without it there is `EXPORT_OUTPUT_MISMATCH`. Text later on the line, such as a
+    `container_probe=` path that contains ` dimensions=`, never counts as the field. The declared fps lies inside the producer's uint32-over-uint32 range as QLocale prints it
+    (`2.32831e-10 .. 4.29497e+09`); otherwise `EXPORT_PROFILE_FOREIGN`. The wall gates (CDNG and ProRes) build their limit from the largest wall the printed `DONE elapsed`
+    rounds from, the figure plus half its last printed place (`elapsed=0.3` is a wall up to 0.35 s; the producer prints tenths), and the ProRes means are taken over each
+    record's exact decimal figure, never a double. `export_scale` is stamped after the avir worker pool's scope closes, so it includes the pool's join.
 * **Time budget** (`Get-ExportJobTimeBudget`): the job timeout is one margined identity read of the clip (at the measured cold rate), plus the quiescence
   samples (3 x 12 + 30 = 66 s), plus the export wait, plus a fixed 600 s margin. The export wait is `max(900, 4 x maxFrames)` s plus another identity-read
   allowance, for the app's own re-read. The export wait is the job's own `WaitForExit`, so the smoke runner's 3600 s process ceiling does not cap it.
@@ -498,7 +587,7 @@ A leg's `scaleFactor` is the playback scale it **requests**. It is not necessari
 texture route clamped every requested scale other than 1 to 1 (three production receipts of `m16-1243-look` on CUDA logged
 `playback_scale_clamped_for_gpu_texture_route requested=4 effective=1` and `scale_active_last=1`). It now **honours 2 and 4**: the GPU reconstructs the
 dual-ISO frame at the preview size (`mlvDualIsoGpuPreviewScaleReconPlan`) and ends with a same-colour ISO-period notch that removes the 4-row dual-ISO mesh
-(a recon DLL without `igpu_recon_set_reduced_iso_notch` makes the plan refuse with "recon DLL lacks the reduced ISO notch"); the reduced Bayer is shrunk on phase-correct same-colour, same-ISO-row tent bins (`pl_downsample_bayer_to_bayer_phase_tent`, GPU plan only; counted with its mean time in `playback_smoke.reduced_phase_tent_summary`), which removes the 2-column comb the old decimator's off-site Gr/Gb gave AMaZE, so the r3 horizontal [1,2,1]/4 AMaZE filter is off (`kReducedHnyquistOnReducedPresents = 0`; with it on, an AMaZE DLL without `igpu_amaze_debayer_set_reduced_hnyquist` is refused, counted in `playback_smoke.reduced_hnyquist_summary`), decided once per play session and logged as
+(a recon DLL without `igpu_recon_set_reduced_iso_notch` makes the plan refuse with "recon DLL lacks the reduced ISO notch"); the reduced Bayer is shrunk on phase-correct same-colour, same-ISO-row tent bins (`pl_downsample_bayer_to_bayer_phase_tent`; both the GPU and the CPU reduced plans use it at x2 and x4 and x8 keeps its decimator, `plan->phaseTentShrink` in `src/mlv/video_mlv.c`; counted with its mean time in `playback_smoke.reduced_phase_tent_summary`), which removes the 2-column comb the old decimator's off-site Gr/Gb gave AMaZE, so the r3 horizontal [1,2,1]/4 AMaZE filter is off (`kReducedHnyquistOnReducedPresents = 0`; with it on, an AMaZE DLL without `igpu_amaze_debayer_set_reduced_hnyquist` is refused, counted in `playback_smoke.reduced_hnyquist_summary`), decided once per play session and logged as
 `playback_scale_gpu_texture_route_session requested=<S> effective=<S or 1> reason="..."`. Scale 8 and any session the plan refuses keep the clamp
 (`platform/qt/MainWindowGpuPreviewPolicy.h`, pinned by `tests/gui/test_gui_smoke.cpp`), and `scale_active_last` reports the scale actually reconstructed, so a
 session that fell back reads 1, never the request.
@@ -647,6 +736,125 @@ pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueStageNightly.ps1 [-
 - It refuses over a live venue claim or ticket (`AGENT_BUSY`). It honours the shared board disk floor and commit ceiling
   (`.claude-state\hub-autopilot\disk-floor.ps1`, `host-commit-gate.ps1`): exit 3 with the gate's own text, and a missing gate is
   `GATE_UNAVAILABLE`. It bounds every child by `-MaxTotalSec`. The typed exit table is in the script header.
+
+## The display-path block (`venue.displayPath`, VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2)
+
+Why it exists: two legs on one venue with a byte-identical exe, clip and spec can still differ, and a receipt that does not say which video
+adapters and display device the venue reported cannot show whether its display route was the same on both (Bachelor's 59.56 -> 38.78 fps control,
+BACHELOR-1457-NATIVE-GUI-LATE-ENV-DIFF-1, is the case that raised the question; that investigation left the cause open, recorded a cadence change on
+identical app inputs and a later display-route sample, and established no earlier adapter route, so this block does not say an adapter caused it).
+A receipt therefore carries ONE display-path block, written by ONE writer and read by ONE reader. It replaces the closed PR #904 (VENUE-LEG-DISPLAY-PATH-RECEIPT-1), whose wider collector and
+timing work were not carried over: the v2 block adds no venue read, no CIM query, no clock and no wait. (The v3 block below adds eight bounded readings to the same probe job.)
+
+**Writer.** `New-DvDisplayPathBlock -ProbeStdout <the health probe job's stdout>` (`DualVenueRunner.psm1`), called once by `Invoke-VenueLeg.ps1`
+right after the health probe job returns and BEFORE the probe's other fields are parsed and copied (so the block is attached even when
+`ConvertFrom-DvProbeStdout` later refuses the line, and an unhealthy or host-mismatched leg carries the block too). It reads the same `DVE_PROBE=` line
+`ConvertFrom-DvProbeStdout` reads (the first one), but with `System.Text.Json` and strict options, and copies three fields the probe already reports:
+
+| Field | Type | Value |
+|---|---|---|
+| `schema` | string | exactly `mlv-app/venue-display-path/v2` (`v1` was the closed #904 shape; it reads malformed). The writer now writes `v3`, which adds `displayState` (see below); a `v2` block still reads as described here |
+| `source` | string | exactly `health-probe`: the probe's sample, taken before the measurement job is submitted, never re-read during the run |
+| `adapters` | list of strings | the probe's `gpuNames` (every `Win32_VideoController` name, in probe order), 1 to 64 of them |
+| `firstAdapterDriverVersion` | string or null | the probe's `driverVersion` (the first video controller's driver) |
+| `primaryDisplayDevice` | string or null | the probe's `displayDevice` (`Screen.PrimaryScreen.DeviceName`, e.g. `\\.\DISPLAY1`) |
+
+The writer writes **no** block, never a malformed one and never a throw, when the line is missing or not a strict JSON object, or when a field
+is missing, appears twice, appears in another letter case or has the wrong type. The same goes for a member name at the root of the probe line
+that cannot be read back, for an unreadable string among the three copied values (each `gpuNames` element, `driverVersion`, `displayDevice`), and for
+any block its reader would not type `present` (for example an empty adapter list or a name that lost a letter on the way). A receipt written
+without a block reads `NO_SIGNAL`. The writer validates exactly those three copied fields and the member names at the root of the line, and no other
+probe string: a probe whose `hostName` (not a copied field) is an unreadable escape such as `"\ud800"` still yields a present block, which never
+carries that string, so that receipt does not read `NO_SIGNAL`. Since the line is read with `System.Text.Json`, a time-looking device name is copied as the text the probe printed. The block names the
+adapters and the primary display device. It does not say which adapter drives that display.
+Because the block copies the probe's own report and no hashed artifact carries it, `Test-DvReceiptValid` lists `DISPLAY_PATH_UNBOUND` among the
+`unbound` claims of a PASS / FAIL receipt that carries it, and a sheet-pair record lists `venue.displayPath` as unbound. It is never a verdict input.
+
+**The receipt text at the validator.** `ConvertFrom-Json` (object and `-AsHashtable`) keeps only the last of two same-name members, so a parsed
+receipt cannot show a first `venue` block that the strict reader types `malformed`. `Test-DvReceiptValid -ReceiptText <the text the receipt was
+parsed from>` therefore reads the text too (`Get-DvReceiptTextDisplayPathFacts`, `System.Text.Json`, the same name rule as the reader). The two
+file readers that pair receipts (`New-VenueSheetPair.ps1`, `New-VenueFlavorPair.ps1`), `Invoke-VenueBaseline.ps1` and `Write-DvReceipt` pass it.
+With the text, the `DISPLAY_PATH_UNBOUND` marker and the duplicate finding come from one of two sources, which are these two cases:
+(a) The member scan completes: the text is strict JSON for `System.Text.Json` default options, has an object root and stays within its depth limit.
+A lone-surrogate string or member name elsewhere does not stop the scan, which looks only at the `venue` and `displayPath` member names, and it owes no marker
+of its own. The marker is owed when ANY `venue` occurrence in the text holds a `displayPath` member, and a PASS / FAIL receipt that names `venue` more than
+once, or one `venue` that names `displayPath` more than once, in any letter case, is `INVALID` with `DISPLAY_PATH_DUPLICATE_MEMBER` (it fails closed). The scan keeps
+its marker and its duplicate finding even when the readability check then finds a lone surrogate.
+(b) The scan yields no facts (a comment, a trailing comma, nesting past its depth limit, a root that is not an object, or a scan that threw): nothing comes from the text,
+and the marker follows the parsed object alone (`ConvertFrom-Json` keeps the last of two same-name members), so it is not guaranteed when only an earlier duplicate
+`venue` holds the block.
+In every case the strict reader cannot inspect (those in (b), and a lone surrogate in (a)) a PASS / FAIL receipt is `INVALID` with `DISPLAY_PATH_TEXT_UNREADABLE`, whatever the marker says. A text that was supplied and that the strict reader cannot inspect
+(not strict JSON for `System.Text.Json` default options: a comment, a trailing comma, nesting deeper than 64, which `ConvertFrom-Json` reads up to 1024;
+or a root that is not an object, or any name or string that cannot be read back, an escaped lone surrogate) cannot be ruled free of a duplicate member, so a PASS / FAIL receipt carrying it is `INVALID` with
+`DISPLAY_PATH_TEXT_UNREADABLE`; the parsed object's own status is never the answer for it. The depth limit is not raised: the strict reader's grammar is
+the contract. A caller that omits `-ReceiptText` (or passes an empty one) is judged on the parsed object alone, as before.
+
+**Reader.** `Read-DvReceiptDisplayPath -ReceiptText <the receipt file's text>` reads with `System.Text.Json` and its strict default options
+(no comments, no trailing commas, double-quoted names and strings only, depth 64), every string exactly as written. There is no second reader,
+no `ConvertFrom-Json` fallback and no recovery rewrite. It returns `{ state; block; reason }` with `state` one of:
+
+* `present`: `block` is the typed block above.
+* `NO_SIGNAL`: no `venue` member, or a `venue` object with no `displayPath` member. That is every receipt written before this card, so a legacy
+  receipt reads as it did on fork/master. `Test-DvReceiptValid` does not read the block, and its status for a receipt that names `venue` once is unchanged.
+* `malformed`: any parse failure of the block. That covers a text that is not strict JSON, a root that is not an object, `venue` or `displayPath`
+  twice in any letter case, a `venue` that is not an object, a block member not spelled `displayPath`, a block that is not an object (JSON
+  `null` included), and a missing, unknown, doubled or wrongly typed field. So are a `schema`/`source` that is not the exact string, an empty
+  adapter list (every Windows host has a video controller, so none is a failed read) or more than 64 adapters, and a name or string anywhere
+  in the receipt that cannot be read back (an escaped lone surrogate). So is a block string that carries U+FFFD or `?`. Those are the marks
+  of a text that was not carried as reported: a decoder turns a lone surrogate into U+FFFD, and a venue agent that writes its result as ASCII
+  turns a non-ASCII letter into `?`. No adapter, driver or display name holds either. Every name and string comparison is ordinal:
+  PowerShell's `-ceq` / `-cne` / `-cnotcontains` compare by culture and ignore a NUL or a soft hyphen inside a text.
+
+`ConvertFrom-Json` reads several of those texts differently: it keeps the last of two same-name keys, accepts `//` comments, single quotes and
+trailing commas, reads a lone surrogate and turns `2026-11-24T00:00:00Z` into a `[datetime]`. That is why the block is read with one grammar
+only (pass-2 A3 of #904). `tools/repo_hygiene/test_venue_leg_display_path.py` pins the four rows: grammar parity, malformed, legacy `NO_SIGNAL`
+and the round trip through `Write-DvReceipt` and `Invoke-VenueLeg`.
+
+### The v3 block: `displayState` (VENUE-LEG-DISPLAY-STATE-FIELDS-1)
+
+The v2 block above names the adapters and the primary display device but not which adapter drives the panel, its driver date, the display mode, the
+Windows build or the boot, so a cadence change between two legs could not be attributed from the receipt alone. **#915's NARROW cut dropped these
+fields because the closed #904's collector read the registry and CIM without a bound (A1, a blocker) and NARROW-2 promised "no change to CIM
+sampling"; that reason does not cover a bounded read**, so this card adds them. The writer now writes `mlv-app/venue-display-path/v3`: the five v2 fields
+plus one member, `displayState`, of eight readings the health probe takes in the same job (`New-DvDisplayStateProbeText`, appended to the probe job: no
+new job, process, write, network call or elevation). A **v2 block (every receipt written before this card) reads exactly as before**: the block's own
+`schema` text picks the field set, and only the exact v3 schema reads the six-field set.
+
+Each reading is `{ "value": <typed>, "unknown": null }` or `{ "value": null, "unknown": "<reason>" }`: exactly one is non-null. A read that fails,
+times out or returns nothing is a typed unknown, never a guess and never a missing member.
+
+| `displayState` field | Value | Source |
+|---|---|---|
+| `displayAdapterName` | text | `Win32_VideoController.Name` of the first controller that reports a current mode (width, height and refresh each a whole number from 1 to 2147483647; a null, a 0 or the uint32 sentinel 4294967295 is not usable, so a controller with a resolution and no usable refresh is skipped, like a headless render adapter): the adapter driving a display |
+| `displayAdapterDriverVersion` | text | the same controller's `DriverVersion` |
+| `displayAdapterDriverDate` | `yyyy-MM-dd` | the same controller's `DriverDate`, the calendar date as reported: CIM hands over a local-kind `DateTime` (the instant shown in the host's zone), so it is converted back to UTC before it is cut to a date, and a driver dated `20240514000000.000000-000` reads `2024-05-14` on a UTC-6 host too. Limit: CIM keeps the instant and not the DMTF offset, so a date reported with a positive offset (`+120`) reads as the UTC day, the day before; Windows reports driver dates as `-000` midnight |
+| `displays` | 1 to 64 of `{ adapter; width; height; refreshHz }` | every controller with a current mode (the same rule as the adapter's): `CurrentHorizontalResolution`, `CurrentVerticalResolution`, `CurrentRefreshRate`. One entry per video controller (adapter), not per monitor: a second monitor on the same adapter is not listed (follow-up VENUE-LEG-DISPLAY-STATE-PER-MONITOR-MODES-1) |
+| `windowsBuild` | digits | `Win32_OperatingSystem.BuildNumber` |
+| `windowsUbr` | int | the registry value `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\UBR` (CIM carries no UBR; an in-process read-only registry read) |
+| `lastBootUtc` | `yyyy-MM-ddTHH:mm:ssZ` | `Win32_OperatingSystem.LastBootUpTime`, in UTC |
+| `hotfixCount` | int | the number of `Win32_QuickFixEngineering` records: the one new CIM read, with its own `-OperationTimeoutSec` (at most 15 s; a 30 s budget gates the start of each of the fragment's two reads, this and the UBR; all inside the probe job's own 120 s deadline) |
+
+The adapter, display, build and boot readings reuse the `Win32_VideoController` and `Win32_OperatingSystem` reads the probe already made. A video-controller
+read that errors keeps its error (`-ErrorVariable`), so a failed read is typed `CIM_ERROR` or `CIM_TIMEOUT` and not `CIM_EMPTY`; an error recorded beside
+returned controllers makes the enumeration incomplete, so the four adapter readings carry the failure and never a partial list. **Known limit (OPEN, not
+introduced here):** the block's `adapters` list keeps its v2 rule (empty is malformed: a sample with no video controller is a failed read), so when the
+controller read returns no controller at all the whole block is not written and the receipt reads `NO_SIGNAL`, with the OS readings lost with it.
+
+Typed unknown reasons: `CIM_ERROR` (the read threw), `CIM_TIMEOUT` (the operation timed out), `CIM_EMPTY` (it returned nothing, or a record without the
+property; an empty hotfix list is never read as "zero hotfixes"), `NO_ACTIVE_OUTPUT` (no controller reports a current mode: the three adapter readings; `displays` too, unless a controller did report a resolution and no usable refresh, when `displays` is `CIM_EMPTY` and no list is guessed), `REGISTRY_ERROR` (the UBR
+value is missing or not a number), `DEADLINE` (the fragment's budget was spent before the read started, so the read was never made), `NOT_REPORTED` (the probe
+carried no such reading: an older probe, or the fragment's own catch-all left `displayState` null) and `MALFORMED` (the probe reported the reading in a shape the
+reader's rule refuses). Any failure inside the fragment leaves `displayState` null and never fails the probe or the leg.
+
+**Escaping.** A control character (C0, DEL, C1 including U+0085) or U+2028 / U+2029 in a name (`adapters`, `firstAdapterDriverVersion`,
+`primaryDisplayDevice`, the adapter and display names of `displayState`) is written as the six characters `\uXXXX`, never raw, so no record line can be split
+by one. The v3 reader refuses a name that still holds one (`malformed`). A v2 block's names are read as they always were.
+
+**Reader (v3).** The same one reader, `Read-DvReceiptDisplayPath`, with the same grammar. A v3 block is `malformed` when `displayState` is missing,
+doubled or not an object, holds an unknown or missing field, or any reading is not exactly `{ value, unknown }` with one non-null, an `unknown` outside the
+typed reasons, a value of the wrong type (text not plain, a date or time that does not parse, a negative or fractional count, an empty or more than 64
+display list, a non-positive width, height or refresh), or carries U+FFFD or `?`. `NO_SIGNAL` and `DISPLAY_PATH_UNBOUND` semantics are unchanged, and the
+block stays a recorded, unbound claim: never a verdict input.
 
 ## How to read the evidence
 

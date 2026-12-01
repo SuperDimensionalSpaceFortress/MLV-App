@@ -811,12 +811,11 @@ makeGpuPlaybackReconTextureLutKey( const llrpGpuPlaybackReconState_t &source,
     key.useAliasMap = source.use_alias_map != 0;
     key.useFullres = source.use_fullres != 0;
     key.chromaSmoothMethod = source.chroma_smooth_method;
-    for( size_t i = 0; i < key.isBright.size(); ++i )
-    {
-        key.isBright[i] = source.is_bright[i];
-    }
+    /* adversary r13 A1: the ISO pattern is not part of the key (see LutSnapshotKey). */
     key.applyDither = source.apply_dither != 0;
     key.processingGeneration = processingGeneration;
+    /* adversary r7 A1: tables rewritten in place keep their addresses, so the stamp is part of the key. */
+    key.lutGeneration = source.lut_generation;
     return key;
 }
 
@@ -987,6 +986,7 @@ bool assignGpuPlaybackReconTextureState(
     destination.applyDither = source.apply_dither != 0;
     destination.processingGeneration = processingGeneration;
     destination.frameId = source.frame_id;
+    destination.lutGeneration = source.lut_generation;
     return true;
 }
 
@@ -1429,17 +1429,18 @@ bool RenderFrameThread::upstreamWorkInFlightLocked( int excludeSlotIndex ) const
     return false;
 }
 
-bool RenderFrameThread::acquireLatestReadyFrame(ReadyFrame *frame)
+bool RenderFrameThread::acquireLatestReadyFrame(ReadyFrame *frame, bool oldestFirst)
 {
     QMutexLocker locker(&m_mutex);
-    const int readySlotIndex = findLatestReadySlotLocked();
+    // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8: every-frame Play takes the oldest ready frame and discards nothing
+    const int readySlotIndex = oldestFirst ? findOldestReadySlotLocked() : findLatestReadySlotLocked();
     if( readySlotIndex < 0 )
     {
         m_frameReady = false;
         return false;
     }
 
-    return acquireReadySlotLocked( frame, readySlotIndex, true );
+    return acquireReadySlotLocked( frame, readySlotIndex, !oldestFirst );
 }
 
 bool RenderFrameThread::acquireOldestGpuTextureNoReadbackReadyFrame(ReadyFrame *frame)
@@ -1545,13 +1546,14 @@ bool RenderFrameThread::acquireOldestGpuTextureNoReadbackReadyFrameForPlaybackTa
 bool RenderFrameThread::acquireLatestReadyFrameForPlaybackTarget(
     ReadyFrame *frame,
     int activePlaybackTarget,
-    uint64_t activeGeneration )
+    uint64_t activeGeneration,
+    bool oldestFirst )
 {
     QMutexLocker locker(&m_mutex);
     // fix 2 (adversary A1 on 4bbdcd9a): a retired generation's lookahead slot is skipped below, so it is freed here
     releaseRetiredPlaybackLookaheadSlotsLocked( activeGeneration );
     int readySlotIndex = -1;
-    uint64_t latestRequestSerial = 0;
+    uint64_t chosenRequestSerial = 0;
     for( int i = 0; i < static_cast<int>( m_frameSlots.size() ); ++i )
     {
         const FrameSlot &slot = m_frameSlots[i];
@@ -1563,10 +1565,12 @@ bool RenderFrameThread::acquireLatestReadyFrameForPlaybackTarget(
         {
             continue;
         }
-        if( readySlotIndex < 0 || slot.requestSerial >= latestRequestSerial )
+        // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8: every-frame Play takes the OLDEST ready frame (oldestFirst), so a ready
+        // frame never overtakes an older ready one (the venue's skip_backward drops); otherwise the newest, as before
+        if( playback_frame_range::readySlotPreferred( oldestFirst, readySlotIndex >= 0, slot.requestSerial, chosenRequestSerial ) )
         {
             readySlotIndex = i;
-            latestRequestSerial = slot.requestSerial;
+            chosenRequestSerial = slot.requestSerial;
         }
     }
     if( readySlotIndex < 0 )
@@ -5124,6 +5128,17 @@ void RenderFrameThread::drawFrame( int slotIndex,
         renderedImageHeight = cpuRenderedImageHeight;
         slot.renderedImageWidth = renderedImageWidth;
         slot.renderedImageHeight = renderedImageHeight;
+        /* LOOK-LABEL-PLAYBACK-INFO-1 r18 (keys B2 on 00c600a9): the rendered-size
+         * keys were written above with the reduced recon size; rewrite them with
+         * the size this frame is made at, as the consumed-reduced-recon branch
+         * does, so every reader (the playback label's shown and debayer scale,
+         * the toolbar indicator, the render manifest) reads a full-size frame. */
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("render_thread_rendered_width"),
+            renderedImageWidth );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("render_thread_rendered_height"),
+            renderedImageHeight );
     }
     slot.stageTimingTelemetry.insert(
         QStringLiteral("gpu_playback_recon_amaze_texture_present_skip_gate_output_mode"),
@@ -5215,6 +5230,11 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * thread-local and stale otherwise. */
     bool renderThreadProcessed8StageRan = false;
     bool renderThreadProcessed16StageRan = false;
+    /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: false when the OutputDebayered16 branch's GPU branch
+     * rendered the frame, so no CPU Debayered16 entry recorded this draw's debayered-frame total; the
+     * draw then reports only that branch's own CPU debayer (debayered16DrawDebayeredFrameMs). */
+    bool debayered16CpuEntryRan = true;
+    double debayered16GpuBranchCpuDebayerMs = 0.0;
     /* CPU-S1-RECON-UNDER-LOOK-PACE-LEVER-1 (Part A, r1 adversary pass 2 A1): set only where this
      * render actually consumed the worker's reconstruction; a refused reuse leaves it false. */
     bool renderConsumedWorkerRecon = false;
@@ -5260,6 +5280,9 @@ void RenderFrameThread::drawFrame( int slotIndex,
     }
     else if ( outputMode == OutputDebayered16 && !slot.rawImage16.empty() )
     {
+        /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: the GPU branch below runs no CPU Debayered16 entry, so the
+         * thread's debayer-stage records would be a previous frame's; every entry resets and rewrites them. */
+        resetMlvLastDebayerStageMilliseconds();
         bool usedGpuBilinearDebayer = false;
         bool usedGpuAmazeDebayer = false;
         bool renderedDebayeredFrame = false;
@@ -5393,9 +5416,11 @@ void RenderFrameThread::drawFrame( int slotIndex,
             const int height = getMlvHeight( m_pMlvObject );
             const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
             m_gpuBilinearDebayerRawFrame.resize( pixelCount );
+            const double gpuBilinearFrameStart = mlv_stage_timing_now();
             getMlvRawFrameFloat( m_pMlvObject,
                                  frameNumber,
                                  m_gpuBilinearDebayerRawFrame.data() );
+            const double gpuBilinearRawFloatMs = ( mlv_stage_timing_now() - gpuBilinearFrameStart ) * 1000.0;
 
             QString gpuReason;
             QString rendererDescription;
@@ -5423,11 +5448,17 @@ void RenderFrameThread::drawFrame( int slotIndex,
             }
             else
             {
+                const double cpuFallbackStart = mlv_stage_timing_now();
                 debayerBasic( slot.rawImage16.data(),
                               m_gpuBilinearDebayerRawFrame.data(),
                               width,
                               height,
                               1 );
+                /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: this CPU debayer's total contains its own decode and
+                 * llrawproc (the raw-float read), as a CPU Debayered16 entry's does, and never the failed GPU
+                 * attempt between the two (adversary 3b8a688e A1). */
+                debayered16GpuBranchCpuDebayerMs =
+                    gpuBilinearRawFloatMs + ( mlv_stage_timing_now() - cpuFallbackStart ) * 1000.0;
                 renderedDebayeredFrame = true;
                 slot.usedGpuBilinearDebayer = false;
                 slot.gpuBilinearRendererDescription = rendererDescription;
@@ -5454,6 +5485,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
         Debayered16ReconRefusal phase3ReconReuseOutcome =
             Debayered16ReconRefusal::GpuDebayerRendered;
         Debayered16RenderedDims debayered16Dims;
+        debayered16CpuEntryRan = !renderedDebayeredFrame;
         if ( !renderedDebayeredFrame )
         {
             const size_t reconPixelCount =
@@ -6562,8 +6594,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
     const double debayerCaMs = getMlvLastDebayerCaMilliseconds();
     const double debayerKernelMs = getMlvLastDebayerKernelMilliseconds();
     const double debayerWbUndoMs = getMlvLastDebayerWbUndoMilliseconds();
+    const double debayeredFrameMs =
+        debayered16DrawDebayeredFrameMs( debayered16CpuEntryRan,
+                                         getMlvLastDebayeredFrameMilliseconds(),
+                                         debayered16GpuBranchCpuDebayerMs );
     const double debayerExclusiveMs = qMax( 0.0,
-                                            getMlvLastDebayeredFrameMilliseconds()
+                                            debayeredFrameMs
                                                 - renderThreadRawUint16Ms
                                                 - renderThreadLlrawprocMs );
     const double debayerKnownMs =
@@ -7069,7 +7105,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
     slot.stageTimingTelemetry.insert( QStringLiteral("dual_iso_preview_rowscale_ms"),
                                       slot.dualIsoPreviewRowscaleMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("debayered_frame_ms"),
-                                      getMlvLastDebayeredFrameMilliseconds() );
+                                      debayeredFrameMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("raw_float_convert_ms"),
                                       rawFloatConvertMs );
     slot.stageTimingTelemetry.insert( QStringLiteral("debayer_exclusive_ms"),

@@ -8,6 +8,8 @@ This file is an INDEX. It carries pointers and session-start procedure only; det
 py -3 tools/docs/check_pinned_tokens.py
 ```
 
+Standing November 29 owner rule: never hand work back to the owner; name an agent route, swarm and act, send merges and keys to the hub. Follow [agents/never-hand-back.md](agents/never-hand-back.md).
+
 Section headings are stable IDs. Demoted sections and where they went:
 
 | Section (stable ID) | Now lives in |

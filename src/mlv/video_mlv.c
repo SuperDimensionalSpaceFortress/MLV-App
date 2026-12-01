@@ -89,6 +89,60 @@ static MLV_STAGE_THREAD_LOCAL int g_mlv_last_raw_uint16_source = 0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_frame_lj92_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_uint16_inflight_wait_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_llrawproc_ms = 0.0;
+
+/* EXPORT-RENDER-PIPE-TIMING-1: the llrawproc run that just finished on THIS thread, its dual-ISO share, by the CDNG
+ * export profile's name (dng.c export_profile_note_llrawproc_breakdown reads the same getter; llrawproc.c resets
+ * the thread-local value at the start of each run, so it is 0.000 for a frame no dual-ISO ran on). Called right
+ * after every "llrawproc" note, so the rendered export's stage-timing log can read the clip's dual-ISO class.
+ * Off: no getter call and no snapshot write for these names (only the llrawproc snapshot, as its note always wrote).
+ * EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: then one 0.000 marker record naming whether that run applied dual-ISO
+ * (llrpGetLastDualIsoOutcome); an UNKNOWN outcome (no run recorded on this thread) writes no marker.
+ * r5 (adversary 22d1a0a7 A1): then, only while the render's getMlvProcessedFrame16 entry is on this thread
+ * (g_mlv_render_decode_depth), one 0.000 render-decode mark record (StageTiming.h). Cache prefetch
+ * threads never enter that entry, so their runs carry none, and the reader no longer tells them apart by position.
+ * r12 (adversary b6751c6b A1): every llrawproc site notes its run through mlv_note_llrawproc_stage_group, which writes
+ * the run's records (llrawproc, llrawproc_dual_iso, the outcome marker, the render mark) in ONE write
+ * (StageTiming.h mlv_stage_timing_note_group). Written one by one, a run on another thread (the cache worker beside the
+ * render) could land between them: the reader (DualVenueRunner.psm1) reads a llrawproc_dual_iso record by the llrawproc
+ * record right before it, and rejected the log. The lines, their order and their text are unchanged. */
+static MLV_STAGE_THREAD_LOCAL int g_mlv_render_decode_depth = 0;
+/* Test seam (video_mlv.h): runs on the writing thread after each write a group makes to the stream. NULL in the product. */
+static void (*g_mlv_llrawproc_stage_group_write_hook)(void *) = NULL;
+static void * g_mlv_llrawproc_stage_group_write_hook_context = NULL;
+static void mlv_emit_llrawproc_stage_group(uint64_t frameIndex, double llrawproc_ms, double dual_iso_ms, int outcome, int render)
+{
+    const char * const marker = (outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED
+                              : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED
+                              : (outcome == LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED) ? MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED
+                              : NULL;
+    const mlv_stage_timing_record_t group[MLV_STAGE_TIMING_GROUP_CAPACITY] = {
+        { "llrawproc", llrawproc_ms },
+        { MLV_STAGE_LLRAWPROC_DUAL_ISO, dual_iso_ms },
+        { marker, 0.0 },
+        { MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, 0.0 },
+    };
+    /* no marker for an UNKNOWN outcome, and the render mark only after a marker, only on the render's own run */
+    const int count = !marker ? 2 : (render ? 4 : 3);
+    mlv_stage_timing_note_group(frameIndex, group, count);
+    if (g_mlv_llrawproc_stage_group_write_hook) g_mlv_llrawproc_stage_group_write_hook(g_mlv_llrawproc_stage_group_write_hook_context);
+}
+static inline void mlv_note_llrawproc_stage_group(uint64_t frameIndex, double llrawproc_ms)
+{
+    mlv_stage_timing_note_snapshot("llrawproc", frameIndex, llrawproc_ms);
+    if (!mlv_stage_timing_enabled()) return;
+    mlv_emit_llrawproc_stage_group(frameIndex, llrawproc_ms, llrpGetLastDualIsoMilliseconds(), llrpGetLastDualIsoOutcome(),
+                                   g_mlv_render_decode_depth > 0);
+}
+void mlvSetLlrawprocStageGroupWriteHookForTest(void (*hook)(void *), void * context)
+{
+    g_mlv_llrawproc_stage_group_write_hook_context = context;
+    g_mlv_llrawproc_stage_group_write_hook = hook;
+}
+void mlvNoteLlrawprocStageGroupForTest(uint64_t frameIndex, double llrawproc_ms, double dual_iso_ms, int outcome, int render)
+{
+    if (!mlv_stage_timing_enabled()) return;
+    mlv_emit_llrawproc_stage_group(frameIndex, llrawproc_ms, dual_iso_ms, outcome, render);
+}
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_raw_float_convert_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_debayered_frame_ms = 0.0;
 static MLV_STAGE_THREAD_LOCAL double g_mlv_last_processing_ms = 0.0;
@@ -338,6 +392,25 @@ int mlvPlaybackFastX4HqPathMode(void)
 #else
     return g_mlv_playback_fast_x4_hq_path_mode != 0;
 #endif
+}
+
+/* DEBAYER-CAPTURE-LABEL-1: the one name table for doesMlvAlwaysUseAmaze values, keyed by the
+ * setters in macros.h and named in the app's vocabulary (MainWindow::selectedPlaybackDebayerLabel). */
+const char * getMlvDebayerName(int debayer_type)
+{
+    switch (debayer_type)
+    {
+        case 0: return "bilinear"; /* setMlvDontAlwaysUseAmaze */
+        case 1: return "amaze";    /* setMlvAlwaysUseAmaze */
+        case 2: return "none";     /* setMlvUseNoneDebayer */
+        case 3: return "simple";   /* setMlvUseSimpleDebayer */
+        case 4: return "lmmse";    /* setMlvUseLmmseDebayer */
+        case 5: return "igv";      /* setMlvUseIgvDebayer */
+        case 6: return "ahd";      /* setMlvUseAhdDebayer */
+        case 7: return "rcd";      /* setMlvUseRcdDebayer */
+        case 8: return "dcb";      /* setMlvUseDcbDebayer */
+        default: return "unknown";
+    }
 }
 
 /* Matches lj92.c's lj92_pred6_split_enabled-style truthy check: any non-empty
@@ -4683,7 +4756,7 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     }
     llrpFreeWorkerState(&analysis_worker);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     if (bit_shift)
@@ -4839,7 +4912,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
     mlv_pipeline_capture_set_current_frame(frameIndex);
     applyLLRawProcObject(video, outputFrame, output_frame_size);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     if (bit_shift)
@@ -5480,7 +5553,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     /* Step 4: debayer narrowed bayer → RGB16 at (mid_w, mid_h) directly
@@ -5601,7 +5674,7 @@ static int mlv_render_scaled_rgb16_x2_full_xy_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -5775,7 +5848,7 @@ static int mlv_render_scaled_rgb16_x2_quarter_preview_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -5939,7 +6012,7 @@ static int mlv_render_scaled_rgb16_x1_half_preview_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6319,7 +6392,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     /* Step 4: debayer narrowed bayer → RGB16 at (mid_w, mid_h). */
@@ -6396,7 +6469,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6509,7 +6582,7 @@ static int mlv_render_scaled_rgb16_v4_x8_full_xy_core(mlvObject_t * video,
         return 0;
     }
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
     const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
@@ -6783,7 +6856,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                         if (llraw_ok)
                         {
                             const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-                            mlv_stage_timing_note_elapsed("llrawproc", frameIndex, llrawproc_ms);
+                            mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
                             g_mlv_last_llrawproc_ms = llrawproc_ms;
                             const int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
                             const double debayer_start = mlv_stage_timing_now();
@@ -6853,7 +6926,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
     mlv_pipeline_capture_set_current_frame(frameIndex);
     applyLLRawProcObject(video, unpacked, (size_t)in_pixels * sizeof(uint16_t));
     g_mlv_last_llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
-    mlv_stage_timing_note_elapsed("llrawproc", frameIndex, g_mlv_last_llrawproc_ms);
+    mlv_note_llrawproc_stage_group(frameIndex, g_mlv_last_llrawproc_ms);
 
     const double debayer_start = mlv_stage_timing_now();
     if (scaleFactor == 4)
@@ -6961,6 +7034,10 @@ static int mlv_render_scaled_rgb16(mlvObject_t * video,
 
 void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame)
 {
+    /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: a frame refused below runs no debayer either, so the thread's
+     * debayered-frame and processing records are cleared before the refusal, not after it. */
+    g_mlv_last_debayered_frame_ms = 0.0;
+    g_mlv_last_processing_ms = 0.0;
     int width = getMlvWidth(video);
     int height = getMlvHeight(video);
     if (!outputFrame || width <= 0 || height <= 0
@@ -6976,6 +7053,14 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
     uint64_t pixels_count = frame_pixels;
     mlv_reset_last_raw_stage_telemetry();
     resetMlvLastDebayerStageMilliseconds();
+    /* CPU-S1-1457-HEAVY-SPEC-AND-STALE-FIELDS-1: the debayered-frame and processing records are this thread's last-run
+     * values, and the CPU Debayered16 route never refreshed them, so every playback_smoke.frame row of a cpu leg carried
+     * the render thread's first (warm-up) frame, not the frame's own (debayered_frame_ms 345.418 on all 475 rows of a
+     * 1243 s1 leg). A cache hit below runs no debayer, and this route runs no processing stage: both read 0 now. The three entries
+     * set the thread record only and publish no "debayered_frame" stage-timing record: getMlvProcessedFrame16_with_scale calls
+     * this entry inside its own published "debayered_frame" interval, so a second publish would count the nested work twice. */
+    g_mlv_last_debayered_frame_ms = 0.0;
+    g_mlv_last_processing_ms = 0.0;
     mlv_cache_ensure_window(video, frameIndex);
     int copied_from_cache = 0;
     int cache_state = MLV_FRAME_NOT_CACHED;
@@ -7044,7 +7129,11 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
         return;
     }
 
+    /* The debayered-frame total contains this call's own decode and llrawproc, as every sibling route's does
+     * (RenderFrameThread subtracts the raw and llrawproc records to get debayer_exclusive_ms). */
+    const double debayer_start = mlv_stage_timing_now();
     get_mlv_raw_frame_debayered(video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
+    g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
     pthread_mutex_lock(&video->g_mutexFind);
     memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
     video->current_cached_frame_active = 1;
@@ -7077,13 +7166,18 @@ int getMlvRawFrameDebayeredFromReconnedRaw16(mlvObject_t * video,
     resetMlvLastDebayerStageMilliseconds();
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
+    /* CPU-S1-1457-HEAVY-SPEC-AND-STALE-FIELDS-1: no processing stage runs here, and the debayered-frame total is this
+     * call's own (below), never the render thread's last Processed8/Processed16 frame. */
+    g_mlv_last_debayered_frame_ms = 0.0;
+    g_mlv_last_processing_ms = 0.0;
     llrpResetLastRunTimingForCurrentThread();
 
     /* What getMlvRawFrameProcessedUint16 reports after its llrawproc run, from
      * the HQ dual-ISO state the recon ran under (r3: never the live object,
      * whose settings may have changed since the caller's admission check). */
     const int bit_shift = reconHqDualIso ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
-    return get_mlv_raw_frame_debayered_from_processed_raw_u16(
+    const double debayer_start = mlv_stage_timing_now();
+    const int debayered = get_mlv_raw_frame_debayered_from_processed_raw_u16(
         video,
         frameIndex,
         reconnedRawScratch,
@@ -7092,6 +7186,8 @@ int getMlvRawFrameDebayeredFromReconnedRaw16(mlvObject_t * video,
         bit_shift,
         getMlvCpuCores(video),
         "get_mlv_raw_frame_debayered_from_reconned_raw16");
+    g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
+    return debayered;
 }
 
 /* CPU-DEBAYERED16-HONOUR-SCALE-1: test-only error added to the reduced entry's
@@ -7160,10 +7256,15 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
     resetMlvLastDebayerStageMilliseconds();
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
+    /* CPU-S1-1457-HEAVY-SPEC-AND-STALE-FIELDS-1: as getMlvRawFrameDebayeredFromReconnedRaw16 (no processing stage; the
+     * debayered-frame total is this call's own, set below). */
+    g_mlv_last_debayered_frame_ms = 0.0;
+    g_mlv_last_processing_ms = 0.0;
     llrpResetLastRunTimingForCurrentThread();
 
     const int bit_shift = (reconHqDualIso ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel))
                         + g_mlv_debayered16_reduced_bit_shift_error_for_testing;
+    const double debayer_start = mlv_stage_timing_now();
     /* debayerBasicU16 applies a nonzero bit shift to its input in place; the
      * caller's reduced Bayer is not read again after this frame. */
     debayerBasicU16RecordingKernelMilliseconds(outputFrame, (uint16_t *)reducedReconnedRaw, reducedWidth, reducedHeight,
@@ -7176,6 +7277,7 @@ int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
     {
         memcpy(outputFrame + (size_t)y * row_words, last_row, row_words * sizeof(uint16_t));
     }
+    g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
     if (outWidth) *outWidth = out_w;
     if (outHeight) *outHeight = out_h;
     return 1;
@@ -7555,6 +7657,13 @@ static int mlv_render_processed_frame8_direct_with_processing(mlvObject_t * vide
     }
     else
     {
+        /* LOOK-LABEL-PLAYBACK-INFO-1 r13 (keys B1): this full-resolution
+         * render never writes the thread-local route tag, and both callers
+         * (the foreground entry and the processed8 prefetch worker) store the
+         * tag with the frame, so clear it: a cached direct8 frame replays
+         * route 0, never an older proxy code. Telemetry only (scale 1: the
+         * presentation resampler returns Nearest before it reads the tag). */
+        g_mlv_phase4bv2_path_taken = 0;
         get_mlv_raw_frame_debayered(video,
                                     frameIndex,
                                     raw_frame,
@@ -7886,6 +7995,10 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
          * producer, so avoid the full CPU AMaZE fallback that otherwise
          * dominates the path; the displayed pixels still come from the CUDA
          * AMaZE/device-Bayer presenter. */
+        /* LOOK-LABEL-PLAYBACK-INFO-1 r13 (keys B1, class sweep): this scale-1
+         * render never writes the thread-local route tag and its caller
+         * stores the tag with the frame, so clear it (telemetry only). */
+        g_mlv_phase4bv2_path_taken = 0;
         debayerBasicU16RecordingKernelMilliseconds(unprocessed_frame, reconnedRawFrame, full_w, full_h,
                         threads, bit_shift);
     }
@@ -8331,7 +8444,11 @@ processed16_store:
 /* Phase 4A: scale-1 entrypoint preserves the original public API. */
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads)
 {
+    /* r5 (adversary 22d1a0a7 A1): the render entry (BatchRunner.cpp export loop, CdngSequenceExport.cpp, the GUI
+     * exports). Every llrawproc run this thread makes inside the call carries the render-decode mark. */
+    ++g_mlv_render_decode_depth;
     getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, 1, 1, 0);
+    --g_mlv_render_decode_depth;
 }
 
 /* Phase 4A: scale-aware variant. The pipeline still renders at full
@@ -8398,6 +8515,22 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
         video->playback_scale_factor_active = normalizedScale;
     }
     processingSetPlaybackPreviewScaleFactor(normalizedScale);
+
+    /* LOOK-LABEL-PLAYBACK-INFO-1 r13 (keys B1): the route tag is thread-local
+     * and only the CPU processed cores write it (the x1 proxy writes 6/7/9/10).
+     * At scale 1 the direct8 render (get_mlv_raw_frame_debayered) never writes
+     * it, so a proxy code left by an earlier frame on this thread was stored
+     * with a full-resolution direct8 frame below and replayed on its cache
+     * hit, and the playback label read "(Half proxy)" over that frame. Clear
+     * it before the cache lookup and any render, as the 16-bit entry does.
+     * Telemetry only: at scale <= 1 the presentation resampler returns Nearest
+     * before it reads the tag (PlaybackScaling.h
+     * playbackChoosePresentationScaleResampler), so no pixel changes. Scale > 1
+     * is left as it was: there the tag picks the x4/x8 Cubic resize. */
+    if (normalizedScale <= 1)
+    {
+        g_mlv_phase4bv2_path_taken = 0;
+    }
 
     /* Phase 4B: size the output by *effective* scale, not full sensor.
      * The downstream direct8 path reads playback_scale_factor_active to

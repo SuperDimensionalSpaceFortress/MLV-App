@@ -22,7 +22,10 @@
 #         The lease is never released and re-requested on a busy desktop. The lease's own end bounds the retries;
 #      c. the leg's agent result is read BY NAME (outbox\<jobId>.result.json). The leg counts only if it ran on THIS batch's lease (admission.leaseBatch
 #         .leaseId) and kept it (slotContinuity). Class: QUIET_PRELOAD_OK (counted) when its own pre-load mean is <= 30 %; otherwise QUIET_PRELOAD_HIGH,
-#         QUIET_PRELOAD_UNKNOWN or LEASE_LOST (uncounted). r5 (V-01): a FOREIGN_FLOOR line from ANY probe of the leg (an earlier attempt or batch included)
+#         QUIET_PRELOAD_UNKNOWN or LEASE_LOST (uncounted); a quiet pre-load whose smoke host load (result.json hostLoad) is provisional or was not collected is
+#         HOSTLOAD_PROVISIONAL (uncounted, line REFERENCE_PROVISIONAL leg=<id> reason=hostload-<state>; VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1). The class takes that
+#         name only for a pre-load <= 30 %: a provisional leg whose pre-load is > 30 % or unknown keeps QUIET_PRELOAD_HIGH / QUIET_PRELOAD_UNKNOWN (still uncounted,
+#         the typed line still printed), and a lease or foreign-floor class keeps its own name (r3, sol r2). r5 (V-01): a FOREIGN_FLOOR line from ANY probe of the leg (an earlier attempt or batch included)
 #         sticks: the leg is COOLDOWN_UNMET (uncounted) whatever a later QUIET probe reads, as in Invoke-VenueChain. It never carries into the next leg.
 #   4. END. A batch ends when its legs are done (ALL_LEGS_DONE), the claim is lost (CLAIM_LOST, 8b), the open's sidecar cannot be written (LIVENESS_UNAVAILABLE,
 #      8a), the next leg would outlive the lease (LEASE_REMAINING_SHORT: the rest go to the next batch; also
@@ -134,10 +137,23 @@
 #      wakeup that comes late moves the real start past it. The sleep is therefore re-evaluated AFTER the log write, and the deadline is checked on the monotonic clock
 #      IMMEDIATELY before every re-probe dispatch (the same function, mayDispatchNow): an expired wait ends as THERMAL_HOT_SKIPPED (expiredBeforeProbe=1) with no further
 #      probe. The soft budget is cap + at most one probe already started before the deadline (+ 1 s of timer granularity); runner delay never buys another probe.
-#      Unknown heat is not gated. Each RAN row records thermalWaitSec, thermalWaitOvershootSec, heatAtProbe (the first reading), heatAtLaunch and the agent's
+#      Unknown heat is judged by item 11 (r2: never counted while the gate is on). Each RAN row records thermalWaitSec, thermalWaitOvershootSec, heatAtProbe (the first reading), heatAtLaunch and the agent's
 #      heatAtGrant; a skipped row records thermalWaitSec and thermalWaitOvershootSec; the batch receipt counts thermalWaits and thermalSkips. b. SPREAD: -PlanOrder ThermalSpread -HeatFrom <earlier run dirs> measures heavy leg keys from those
 #      receipts (a key whose next leg on the same lease read hot) and orders the plan so no two heavy legs are adjacent (leg-plan.json thermalSpread).
 #      The inter-lease cooldown (CAPS b) is untouched.
+#  11. START-HEAT CEILING FOR EVERY COUNTED LEG (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, widened by BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1; VenueThermalGate.psm1 Get-VenueUnpacedCpuStartHeat). In
+#      BACHELOR-1457-CPU-HEADROOM-ORDER-CONTROL-1 r1 the agent's rule (mean >= 88 C or > 6 throttled rows) never held a leg while six unpaced CPU legs lost 24 % of their fps (23.5 -> 18.0) across the
+#      sitting; legs that started at 70.2-77 C lost 8.7-24 % against the two cooler ones. #936 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1) applied the ceiling to unpaced CPU legs only. WHICH LEGS IT COVERS NOW:
+#      EVERY leg the batch launches, paced and unpaced, CPU and CUDA, whatever its spec says. Why: the paced OMP sweep legs (m16-1243-display-*-s1-teampart-t*.json) were outside #936's class, so item 10's
+#      loose rule still let them start at 69-75 C: in PLAYBACK-CPU-OMP-SWEEP-FULLSCREEN-COUNTED-1 r1 legs 3-6 started at 69.4-73.4 C and gave the low T8/T4 readings, and PLAYBACK-CPU-OMP-ABOVE-16-SWEEP-1 r1
+#      reproduced it (starts >= 66 C read 10.1-11.9 fps). A leg waits, inside -ThermalWaitCapSec and by the same poll / cap machinery, until its before-leg reading is at or below -StartMaxMeanC (66 C;
+#      the old name -UnpacedCpuStartMaxMeanC is an alias) with at most -StartMaxThrottledRows (0; alias -UnpacedCpuStartMaxThrottledRows) throttled rows of the window. A wait that ends at the cap still WARM
+#      does not skip the leg: it runs TAGGED, class THERMAL_WARM_UNMET (uncounted, like COOLDOWN_UNMET), so its fps is never taken for a quiet leg; a HOT reading (the agent's rule) or a busy probe still skips
+#      as item 10 says. An UNREADABLE reading (UNKNOWN: no tele line, a missing or negative mean, a missing throttled count) is never cool for ANY leg (r2, sol r1 B1 and the hub's ruling: the first
+#      probe's or one after a warm reading that caused a wait): the leg has not established cooling, so it waits and, at the cap, runs tagged CAP_HIT_UNKNOWN (THERMAL_WARM_UNMET, uncounted). A venue
+#      with no heat feed therefore tags every leg it runs with the gate on; such a venue's spec turns the gate off (-ThermalWaitCapSec 0) with a recorded reason. Each RAN row the gate judged carries startHeatGate (ADMITTED | ADMITTED_AFTER_WAIT | CAP_HIT_WARM |
+#      CAP_HIT_UNKNOWN), startHeatVerdict, startHeatMeanC, startHeatThrottled, startHeatMaxMeanC, startHeatMaxThrottledRows and startHeatWaitSec, and the log one START_HEAT_GATE line.
+#      -ThermalWaitCapSec 0 turns the gate off, this ceiling included. The wait costs bench time: cooling to 66 C inside the cap is UNMEASURED (see the card). The first bench proof is PLAYBACK-CPU-OMP-ABOVE-16-SWEEP-2.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -191,6 +207,12 @@ param(
     [ValidateRange(0, 1800)][int]$ThermalWaitCapSec = 180,
     [ValidateRange(1, 600)][int]$ThermalPollSec = 30,
     [ValidateRange(0, 5)][int]$ThermalRequeueMax = 1,
+    # item 11 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, widened to EVERY leg by BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1): the start-heat ceiling of every leg, paced or unpaced, CPU or CUDA.
+    # A leg waits, inside -ThermalWaitCapSec, until the before-leg reading is at or below this mean and has at most this many throttled rows of its window; past the cap it runs TAGGED
+    # (class THERMAL_WARM_UNMET, uncounted), never as a quiet leg. The defaults are VenueThermalGate.psm1's (test_venue_thermal_gate.py holds them equal). -ThermalWaitCapSec 0 turns this off too.
+    # The names -UnpacedCpuStartMaxMeanC / -UnpacedCpuStartMaxThrottledRows (the #936 names, which said "unpaced CPU only") remain as aliases: existing callers and tests keep working.
+    [Alias('UnpacedCpuStartMaxMeanC')][ValidateRange(0.0, 120.0)][double]$StartMaxMeanC = 66.0,
+    [Alias('UnpacedCpuStartMaxThrottledRows')][ValidateRange(0, 60)][int]$StartMaxThrottledRows = 0,
     [string]$Purpose = '',
     [string]$SheetCopyDir = '',
     # LEASE-BATCH-RECEIPT-ROOT-1: where every leg's receipt (and the evidence directory beside it) goes. Empty (the default) forwards NOTHING and the leg writes to its own
@@ -256,9 +278,15 @@ param(
     # r4 (sol r3 B1): '<claim|open>:<existence|identity|spec>=<sec>' makes that guard's read of that kind take <sec> longer, so a test can time a slow file system read inside
     # the guard. Offline only: refused with the real um-run.ps1, like the two probe seams above. r5 (sol r4 B1): '<guard>:rundir=<sec>' delays every read of -RunDir itself, in that
     # guard's worker and on the main thread after it (Wait-RunDirReadSeam), as a -RunDir that stopped answering would. r6: and every TEMP read after it that reaches -RunDir (Get-TempReadSeamMs).
-    [string]$GuardReadDelay = ''
+    [string]$GuardReadDelay = '',
+    # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1: '<n>:<ms>[,<n>:<ms>...]' makes the n-th file-system key lookup of the run (Get-SpecDigestKey's LocateWithin; counted from 1, one per spelled
+    # path, as the memo answers every later call) answer <ms> late, so a test can time out one lookup (its bound is 1 s) while the others answer. Offline only: refused with the real um-run.ps1.
+    [string]$SpecDigestKeyDelay = ''
 )
 $ErrorActionPreference = 'Stop'
+# DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
+# raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
+$PSNativeCommandUseErrorActionPreference = $false
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
@@ -297,8 +325,26 @@ $script:ExportBudgetPreflightReserveSec = 2
 $script:ExportBudgetPreflightCleanupMs = 1500   # (adversary r11 A6: the one budget the killed child's kill wait and stream waits share, taken out of the room before the bound is set)
 # r19 (sol r18 B1): the sha256 of the leg spec bytes the export-budget preflight judged, by spec path (Get-ExportBudgetRefusal records it). Every later read of that spec before a
 # lease or a leg is compared with it (Get-InputContentRefusal, and the leg itself through -ExpectSpecSha256), so a lease is never spent on bytes the budget did not judge.
-$script:SpecBudgetSha256 = @{}
-$script:SpecShapeSha256 = @{}   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
+# DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r3 (adversary pass 2 A2): ORDINAL keys. A PowerShell @{} folds case, so on a case-sensitive directory two distinct files A.json and
+# a.json shared one digest and the second read overwrote the first's (a false SPEC_CHANGED_AFTER_PREFLIGHT before the claim, and the guard and child bound to the other file's bytes).
+$script:SpecBudgetSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+$script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
+$script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
+$script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
+$script:SpecFirstBackend = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and the first backend those bytes list: the one a leg planned with no backend runs)
+# DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): the key those two maps are read and written under, resolved ONCE per spelled path (Get-SpecDigestKey), and the offline delay seam's state
+$script:SpecDigestKeyMemo = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+$script:SpecDigestKeyCalls = 0
+$script:SpecDigestKeyFallback = [Collections.Hashtable]::new([StringComparer]::Ordinal)
+$script:SpecDigestKeyDelayMs = @{}
+if ($SpecDigestKeyDelay) {
+    if ($umRunIsReal) { Stop-Usage '-SpecDigestKeyDelay is an offline test seam: with the real um-run.ps1 the spec digest key is looked up as it is' }
+    foreach ($pair in ($SpecDigestKeyDelay -split ',')) {
+        # (the ordinal counts from 1; adversary pass 2 A9: a 0 named a lookup that never exists)
+        if ($pair.Trim() -cnotmatch '^([1-9][0-9]{0,3}):([0-9]{1,6})\z') { Stop-Usage "-SpecDigestKeyDelay '$SpecDigestKeyDelay' is not <n>:<ms>[,<n>:<ms>...]" }
+        $script:SpecDigestKeyDelayMs[[int]$Matches[1]] = [int]$Matches[2]
+    }
+}
 foreach ($s in @($StagedBuildProbeScript, $ArtifactProbeScript) | Where-Object { $_ }) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
 $stagedBuildProbe = $(if ($StagedBuildProbeScript) { [scriptblock]::Create([IO.File]::ReadAllText($StagedBuildProbeScript)) } else { $null })
 $artifactProbe = $(if ($ArtifactProbeScript) { [scriptblock]::Create([IO.File]::ReadAllText($ArtifactProbeScript)) } else { $null })
@@ -1429,6 +1475,58 @@ function Get-SpecReadBoundSec {
     [Math]::Min([double]$cap, ($dl - [DateTime]::UtcNow).TotalSeconds - 2.0)
 }
 
+function Get-SpecDigestKey([string]$Path) {
+    # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A3): the key SpecBudgetSha256 / SpecShapeSha256 are read and written under. The maps are ORDINAL (r3 A2: A.json and a.json
+    # are two files in a case-sensitive directory), so the key must be the file's own canonical name: the path the file system opens (GetFinalPathNameByHandle: the on-disk case, links
+    # resolved), read on a pool thread and given up on after 1 s. One file named by two spellings (a case twin, a junction) is then ONE key, so the second read overwrites the first's digest
+    # and the first entry is refused (SPEC_CHANGED_AFTER_PREFLIGHT) before any claim; two distinct files of a case-sensitive directory stay two. A path that cannot be resolved (missing,
+    # no answer in time) falls back to its full path, still ordinal.
+    # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1, fable + opus): that choice was made PER CALL, so a spelling off the on-disk name (a case twin, 8.3, subst, a mapped drive) whose
+    # first call got no answer in 1 s stored a digest under the spelled path and was looked up under the final one: an entry with no digest, which '' -cne '' did not refuse, and a leg
+    # launched with no -ExpectSpecSha256. The key is now resolved ONCE per spelled path for the run (the memo, by the full path), so every call for one spelling gets the same key whichever way the
+    # first one went; and an entry with no judged digest is refused before any claim in every form (Get-UnjudgedSpecRefusal), whatever the key did.
+    $digestFull = try { [IO.Path]::GetFullPath($Path) } catch { return $Path }
+    if ($script:SpecDigestKeyMemo.ContainsKey($digestFull)) { return [string]$script:SpecDigestKeyMemo[$digestFull] }
+    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { try { $null = Get-PhysicalPath $PSScriptRoot } catch { } }
+    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { return $digestFull }
+    # R10 pass 1 A2 (on 5a73d8e8): the wait is bounded by what is left before -DeadlineUtc too (the read bound's own room, less its 2 s reserve), under the 1 s: a lookup that started with 250 ms left held
+    # the typed refusal 750 ms past the deadline. R10 pass 2 A3 (on 0cffc10b): no room is NO lookup (a zero wait still handed the pool a task that opened the file after the caller gave up), and the
+    # read right after it is then the typed SPEC_READ_TIMEOUT before the deadline. R10 pass 2 A4: the deadline is read as the script's own variable, never through the variable-lookup cmdlet (a caller's
+    # $PSDefaultParameterValues default for its Scope parameter made that call answer nothing, and the room fell back to the 120 s cap).
+    $room = $(if ($script:deadline -is [datetime]) { ($script:deadline - [DateTime]::UtcNow).TotalSeconds - 2.0 } else { 120.0 })
+    $waitMs = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(1.0, $room)) * 1000.0)
+    $located = $false; $ph = $null; $ik = $null
+    if ($waitMs -gt 0) {
+        $script:SpecDigestKeyCalls++
+        $keyDelayMs = $(if ($script:SpecDigestKeyDelayMs.ContainsKey([int]$script:SpecDigestKeyCalls)) { [int]$script:SpecDigestKeyDelayMs[[int]$script:SpecDigestKeyCalls] } else { 0 })   # offline seam (-SpecDigestKeyDelay); 0 in production
+        $located = try { [VenueLeaseBatchFinalPath]::LocateWithin($digestFull, $keyDelayMs, $waitMs, [ref]$ph, [ref]$ik) } catch { $false }
+    }
+    # R10 pass 2 A1 (on 0cffc10b): the key is the file's IDENTITY (volume serial + file index, the second answer LocateWithin gives), not its final path: two hard links of one file have two final paths and one
+    # identity, so the second read overwrites the first's digest and the first entry is refused before any claim, as a case twin or a junction spelling is; two distinct files stay two. (An identity
+    # cannot collide with the spelled-path fallback: it has no path separator.)
+    $key = $(if ($located -and $ik) { [string]$ik } else { $digestFull })
+    # R10 pass 1 A1 (on 5a73d8e8): a spelling that fell back keeps its fallback for the run, but is recorded: it was not folded with its twin spellings (a twin that resolved has the identity as its key), so
+    # Get-UnresolvedSpecKeyRefusal ends the run before any claim instead of leaving the swap of one twin's bytes to the content guard after the claim
+    if (-not ($located -and $ik)) { $script:SpecDigestKeyFallback[$digestFull] = $true }
+    $script:SpecDigestKeyMemo[$digestFull] = $key
+    $key
+}
+
+function Get-UnresolvedSpecKeyRefusal([string]$Spec) {
+    # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (adversary pass 1 A1): $null unless this spec's key is the spelled-path fallback (the file system gave no final path in time, or none), in which case a
+    # readable spec cannot be told from a twin spelling of another entry, and the run is refused before any claim: a rerun, not a claim taken and given back by the content guard
+    $full = try { [IO.Path]::GetFullPath($Spec) } catch { return $null }
+    if (-not $script:SpecDigestKeyFallback.ContainsKey($full)) { return $null }
+    "SPEC_KEY_UNRESOLVED '$Spec' cannot be run: the file system gave no final path for this leg spec in time, so it cannot be told apart from another spelling of the same file; no claim or lease is taken on it (run it again)"
+}
+
+function Get-UnjudgedSpecRefusal([string]$Spec, [string]$JudgedSha, [string]$BoundSha) {
+    # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): $null when the entry has a judged digest AND its path is bound to one. An empty one (nothing stored it, or it was stored under another key)
+    # is never "equal to another empty one": a leg is never launched without -ExpectSpecSha256, and the typed refusal comes before any claim or lease.
+    if ($JudgedSha -and $BoundSha) { return $null }
+    "SPEC_NOT_JUDGED '$Spec' cannot be run: no export budget read judged this leg spec's bytes (entry sha256 '$JudgedSha', path-bound sha256 '$BoundSha'), so no leg could be bound to them with -ExpectSpecSha256; no claim or lease is taken on bytes nothing judged"
+}
+
 function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 0) {
     # r19 (sol r18 B2): a leg spec's bytes read on a pool thread and given up on after $BoundSec, so a share that stopped answering cannot hold the caller past -DeadlineUtc (a
     # synchronous ReadAllBytes could, before any remaining-room check ran). state OK (bytes), FAILED (error: the read threw) or TIMEOUT (no answer in the bound, or no bound left).
@@ -1477,10 +1575,15 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
     $spec = $(if ($specRead.state -ceq 'OK') { try { [Text.Encoding]::UTF8.GetString($specRead.bytes) | ConvertFrom-Json -NoEnumerate } catch { $null } } else { $null })
     if ($null -eq $spec -or $spec -isnot [System.Management.Automation.PSCustomObject]) { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }
+    # R2-NARROW-1 r2 (adversary-7c5bfe86.json A7): a spec the strict reader cannot type (a member repeated in any spelling) is refused here, before any claim, as the set planner already refuses it (DVE_LEGSET_INVALID).
+    # The shape check and the export budget read these bytes last-wins; the host-load classification takes the strict reader's answer ('unknown'): one set of bytes must never be planned as one thing and classified as another.
+    if ([string]::Equals((Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))), 'unknown', [StringComparison]::Ordinal)) {
+        return 'LEG_SPEC_INVALID', "'$Path' cannot be run: its legType cannot be judged by the strict spec reader (a member repeated in any spelling): a spec whose legType is ambiguous is never planned or run"
+    }
     # r19 (sol r18 B1 sibling): the bytes this shape check judged, so the budget preflight can prove it judged the same ones (Get-ExportBudgetRefusal)
     # r20: and the third element of a '' answer, so the content guard compares THESE bytes with the judged ones (one read, after master's own typed refusals)
     $judgedSha = Get-BytesSha256 $specRead.bytes
-    if ($script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[$Path] = $judgedSha }
+    if ($script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = $judgedSha }   # (R9-R2 A3: keyed by the file's canonical name)
     $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
     if ($null -ne $shapeRefusal) { return 'LEG_SPEC_INVALID', "'$Path' cannot be run: $shapeRefusal" }
     if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { return 'LEG_SPEC_INVALID', "'$Path' schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
@@ -1520,13 +1623,25 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # r19 (sol r18 B1 = pass20-A1): these are the bytes the budget judges. Their sha256 is recorded, and every later read before a lease or a leg is compared with it
     # (Get-InputContentRefusal; the leg's own read through -ExpectSpecSha256). The shape check's earlier read must have judged the same bytes, or the two checks judged two specs.
     $judgedSha = Get-BytesSha256 $specBytes
-    if ($script:SpecShapeSha256.ContainsKey($Path) -and [string]$script:SpecShapeSha256[$Path] -cne $judgedSha) {
-        return 'SPEC_CHANGED_AFTER_PREFLIGHT', "'$Path' cannot be run: the leg spec changed between the preflight's shape check (sha256 $($script:SpecShapeSha256[$Path])) and its export budget read (sha256 $judgedSha); no claim or lease is taken on bytes no single check judged"
+    $digestKey = Get-SpecDigestKey $Path   # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A3): one file under two spellings is one key
+    if ($script:SpecShapeSha256.ContainsKey($digestKey) -and [string]$script:SpecShapeSha256[$digestKey] -cne $judgedSha) {
+        return 'SPEC_CHANGED_AFTER_PREFLIGHT', "'$Path' cannot be run: the leg spec changed between the preflight's shape check (sha256 $($script:SpecShapeSha256[$digestKey])) and its export budget read (sha256 $judgedSha); no claim or lease is taken on bytes no single check judged"
     }
-    $script:SpecBudgetSha256[$Path] = $judgedSha
+    $script:SpecBudgetSha256[$digestKey] = $judgedSha
+    # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (adversary-fa329743.json A3/A4): the planned leg type is judged HERE, from the judged bytes, and recorded; the
+    # host-load read after the leg uses the record and never reopens the spec (no unbounded read at classification, no later file change can grant or revoke)
+    $script:SpecPlannedLegType[$digestKey] = Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specBytes).TrimStart([char]0xFEFF))
     try { $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
     catch { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the leg spec no longer parses on the export budget preflight's read ($($_.Exception.Message -replace '\s+', ' ')), so its job budget is unchecked; no claim or lease is taken on it" }
     if ($spec -isnot [System.Management.Automation.PSCustomObject]) { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the leg spec is no longer one JSON object on the export budget preflight's read, so its job budget is unchecked; no claim or lease is taken on it" }
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: whether the leg is unpaced is read from THESE judged bytes (never a second read at gate time): only the JSON boolean true counts
+    $unpacedArg = Get-DvProp (Get-DvProp $spec 'generatorArgs') 'unpaced'
+    $script:SpecUnpaced[$digestKey] = ($unpacedArg -is [bool] -and $unpacedArg)
+    # adversary-9c232bf4.json A1: a scalar call with no -Backend plans backend '' and Invoke-VenueLeg then runs the FIRST backend the spec lists (Invoke-VenueLeg.ps1:326, the same expression)
+    $specBackends = Get-DvProp $spec 'backends'   # (assigned first: Get-DvProp returns `, $value`, and @(Get-DvProp ...) would hold the whole array as ONE element)
+    # adversary-9bed3018.json A2: a spec whose backends list is empty passed the shape check; indexing [0] of it threw an unhandled 'Index was outside the bounds of the array.' where the scalar call
+    # used to get its typed refusal (BAD_BACKEND / the generator's). No first backend is '' (a leg with no known backend is not an unpaced CPU leg), never an exception.
+    $script:SpecFirstBackend[$digestKey] = $(if (@($specBackends).Count -gt 0) { [string]@($specBackends)[0] } else { '' })
     if ([string](Get-DvProp $spec 'legType') -cne 'export') { return '', '' }
     $export = Get-DvProp $spec 'export'
     $clipId = [string](Get-DvProp $spec 'clipId'); $format = [string](Get-DvProp $export 'format'); $frames = Get-DvProp $export 'maxFrames'
@@ -1543,7 +1658,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     if ($boundFloor -lt 1) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc (less $($script:ExportBudgetPreflightReserveSec) s)" }
     $boundSec = [int]$boundFloor   # (in range: the floor is between 1 and the 120 s cap)
     $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-PreflightBudgetOnly', '-ClipId', $clipId, '-Format', $format, '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs
-    if ($bp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight did not answer in $boundSec s and was killed ($(if ($bp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }
+    if ($bp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', $(if ($bp.started -eq $false) { "'$Path' cannot be run: the export budget preflight was not started: the process listing before its launch used the whole $boundSec s allowance (nothing was launched, so nothing was killed)" } else { "'$Path' cannot be run: the export budget preflight did not answer in $boundSec s and was killed ($(if ($bp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }) }
     $text = (@($bp.stdout, $bp.stderr) | Where-Object { $_ }) -join "`n"
     if ($text -match '(?m)DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED[^\r\n]*') { return 'EXPORT_TIME_BUDGET_EXCEEDED', "'$Path' cannot be run: $($Matches[0] -replace '\s+', ' ')" }
     if ($bp.exit -eq 0) { return '', '' }
@@ -1556,7 +1671,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     if ($boundFloor -lt 1) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc (less $($script:ExportBudgetPreflightReserveSec) s)" }
     $boundSec = [int]$boundFloor
     $fp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-DescribeTimeBudgetBytes', '0', '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs
-    if ($fp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor did not answer in $boundSec s and was killed ($(if ($fp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }
+    if ($fp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', $(if ($fp.started -eq $false) { "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor was not started: the process listing before its launch used the whole $boundSec s allowance (nothing was launched, so nothing was killed)" } else { "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor did not answer in $boundSec s and was killed ($(if ($fp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }) }
     $floorText = (@($fp.stdout, $fp.stderr) | Where-Object { $_ }) -join "`n"
     if ($floorText -match '(?m)DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED[^\r\n]*') { return 'EXPORT_TIME_BUDGET_EXCEEDED', "'$Path' cannot be run: the clip did not resolve here, and the clip-independent floor alone (a 0-byte clip) is refused: $($Matches[0] -replace '\s+', ' ')" }
     # (adversary pass 19 A1: the floor reads no clip, so a floor child that ends with no answer -- a nonzero exit and no marker, e.g. its module import held without read sharing -- is
@@ -1575,13 +1690,20 @@ function Get-ScalarLegShapeRefusal([string]$Path) {
     # fix 2 (adversary r8 fix-1 A1): a root the leg rejects is refused too -- bytes that are not JSON (the leg's ConvertFrom-Json throws) and a JSON null (it parses
     # to $null, which the predicate refuses as not one object); a predicate that throws is a refusal, never an unhandled exit.
     # r19 (sol r18 B2 sibling :1421): a bounded read (Read-SpecBytesWithin); no answer before -DeadlineUtc is the typed SPEC_READ_TIMEOUT (its caller stops on the code itself)
+    if ($script:SpecShapeSha256 -is [hashtable]) { [void]$script:SpecShapeSha256.Remove((Get-SpecDigestKey $Path)) }   # BATCH-3 r9 (adversary pass 11 A2): only THIS read may answer for the path (a read that fails leaves no digest)
     $specRead = Read-SpecBytesWithin $Path (Get-SpecReadBoundSec)
     if ($specRead.state -ceq 'TIMEOUT') { return "SPEC_READ_TIMEOUT '$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc; no claim or lease is taken on it" }
     if ($specRead.state -cne 'OK') { return "the leg spec is not valid JSON (it could not be read: $($specRead.error -replace '\s+', ' '))" }
+    # r19 (sol r18 B1 sibling): the bytes this shape check judged. DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): recorded BEFORE the parse, so the
+    # -LegSet caller compares them with the planner's sha256 before a parse refusal can stand in for SPEC_CHANGED_AFTER_PREFLIGHT
+    $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = Get-BytesSha256 $specRead.bytes
     try { $spec = [Text.Encoding]::UTF8.GetString($specRead.bytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
     catch { return "the leg spec is not valid JSON ($($_.Exception.Message -replace '\s+', ' '))" }
-    $script:SpecShapeSha256[$Path] = Get-BytesSha256 $specRead.bytes  # r19 (sol r18 B1 sibling): the bytes this shape check judged
     try { $refusal = Get-DvLegSpecShapeRefusal -Spec $spec } catch { return "the leg spec cannot be shape-checked ($($_.Exception.Message -replace '\s+', ' '))" }
+    # R2-NARROW-1 r2 (adversary-7c5bfe86.json A7, sibling of Get-LegSpecRefusal): a spec the strict reader cannot type (a member repeated in any spelling) is refused on the scalar route too, before any claim
+    if ($null -eq $refusal -and [string]::Equals((Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))), 'unknown', [StringComparison]::Ordinal)) {
+        return "the leg spec cannot be run: its legType cannot be judged by the strict spec reader (a member repeated in any spelling): a spec whose legType is ambiguous is never planned or run"
+    }
     $(if ($null -ne $refusal) { [string]$refusal } else { '' })
 }
 
@@ -1629,7 +1751,8 @@ if ($legPlanMode) {
             if ($specRefusal[0]) { Stop-PlanRefused $specRefusal[0] $n $specRefusal[1] }
             $budgetRefusal = Get-ExportBudgetRefusal $path   # r8 (adversary r7 A3): an export window the agent's job cap refuses is refused HERE, before any claim or lease
             if ($budgetRefusal[0]) { Stop-PlanRefused $budgetRefusal[0] $n $budgetRefusal[1] }
-            $items.Add([pscustomobject]@{ item = $n; legId = (Get-LegSpecId $path); spec = $path; backend = $be.ToLowerInvariant(); arm = $arm; sourceCommit = $sc.ToLowerInvariant(); buildManifestSha256 = $ms.ToLowerInvariant() })
+            $items.Add([pscustomobject]@{ item = $n; legId = (Get-LegSpecId $path); spec = $path; backend = $be.ToLowerInvariant(); arm = $arm; sourceCommit = $sc.ToLowerInvariant(); buildManifestSha256 = $ms.ToLowerInvariant()
+                    specSha256 = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey $path)] })   # r2 (adversary A1 class): THIS item's judged bytes
         }
         # Each build once (the read Invoke-VenueChain's supplementary leg makes): staged on the venue, and with exactly the manifest the item names.
         $builds = [ordered]@{}
@@ -1665,7 +1788,7 @@ if ($legPlanMode) {
         }
         foreach ($it in $ordered) {
             $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}-{3}' -f ($plan.Count + 1), $it.legId, $it.backend, $it.arm); spec = $it.spec; backend = $it.backend
-                    arm = $it.arm; sourceCommit = $it.sourceCommit; buildManifestSha256 = $it.buildManifestSha256; planItem = $it.item })
+                    arm = $it.arm; sourceCommit = $it.sourceCommit; buildManifestSha256 = $it.buildManifestSha256; planItem = $it.item; specSha256 = $it.specSha256 })
         }
         $planRecord = [ordered]@{ schema = 'mlv-app/venue-lease-leg-plan-run/v1'; legPlan = $planPath; order = $PlanOrder; arms = @($plan | ForEach-Object { $_.arm } | Select-Object -Unique)
             legs = @($plan | ForEach-Object { [ordered]@{ name = $_.name; planItem = $_.planItem; arm = $_.arm; backend = $_.backend; sourceCommit = $_.sourceCommit; buildManifestSha256 = $_.buildManifestSha256; spec = $_.spec } })
@@ -1680,11 +1803,30 @@ if ($legPlanMode) {
     $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
     foreach ($e in $sp.plan) {
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath)   # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does
-        if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage $shapeRefusal }   # r19 (sol r18 B2 sibling): the read's own typed code
+        if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage "$shapeRefusal (planned_sha256=$($e.specSha256))" }   # r19 (sol r18 B2 sibling): the read's own typed code (r2 A4: with the planner's hash, as the other -LegSet refusals)
+        # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): the planner comparison comes BEFORE the shape and budget verdicts, so bytes that changed after
+        # planning are named as changed (with the planned hash) whatever those checks would have said about the new bytes
+        $shapeSha = [string]$script:SpecShapeSha256[(Get-SpecDigestKey ([string]$e.specPath))]
+        if ($shapeSha -and $shapeSha -cne [string]$e.specSha256) {
+            Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $shapeSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no claim or lease is taken on bytes the planner did not judge"
+        }
         if ($shapeRefusal) { Stop-Usage "LEG_SPEC_INVALID '$($e.specPath)' cannot be run: $shapeRefusal" }
         $budgetRefusal = Get-ExportBudgetRefusal ([string]$e.specPath)   # r8 (adversary r7 A3): before the lease, as -LegPlan does
-        if ($budgetRefusal[0]) { Stop-Usage "$($budgetRefusal[0]) $($budgetRefusal[1])" }
-        $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend })
+        # DV-PLANNED-SPEC-HASH-BIND-R9-RESIDUE-1 r1 (sol r9): bytes replaced AFTER the shape read and BEFORE the budget read are refused by the budget read itself, whose message knows no
+        # planner. In this -LegSet loop that refusal names the planner's hash like every other spec-changed refusal here.
+        # (r2, adversary pass 1 A4: every budget-read refusal here, SPEC_READ_FAILED and the preflight timeout included, names the hash the planner judged)
+        if ($budgetRefusal[0]) { Stop-Usage "$($budgetRefusal[0]) $($budgetRefusal[1]) (planned_sha256=$($e.specSha256))" }
+        # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): the set planner judged THESE bytes (legId, twin, the name it reached; Get-DvLegSetPlan's specSha256), and the
+        # shape and budget reads above are later reads of the same path. The bytes they judged (and every later read, the leg's own -ExpectSpecSha256 included, is bound to) must
+        # be the planner's, or bytes swapped in after planning (a committed visual twin's) would pass both checks and run in the planned speed slot. Refused before any claim or lease.
+        $entryBoundSha = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey ([string]$e.specPath))]
+        # R10 (key r10 B1): no digest at all is not "changed bytes" (the old refusal named an empty sha256): it is bytes nothing judged
+        $unjudged = Get-UnjudgedSpecRefusal ([string]$e.specPath) ([string]$e.specSha256) $entryBoundSha
+        if ($unjudged) { Stop-Usage "$unjudged (planned_sha256=$($e.specSha256))" }
+        if ($entryBoundSha -cne [string]$e.specSha256) {
+            Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $entryBoundSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no claim or lease is taken on bytes the planner did not judge"
+        }
+        $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256 })
     }
 } else {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
@@ -1702,9 +1844,27 @@ if ($legPlanMode) {
         $budgetRefusal = Get-ExportBudgetRefusal $path   # r8 (adversary r7 A3): before any claim or lease, as -LegPlan does
         if ($budgetRefusal[0]) { Stop-Usage "$($budgetRefusal[0]) $($budgetRefusal[1])" }
         $legId = Get-LegSpecId $path
+        $judgedSha = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey $path)]   # r2 (adversary A1 class): THIS entry's judged bytes
         for ($r = 1; $r -le $Repeats; $r++) {
-            $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }) })
+            $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $judgedSha })
         }
+    }
+}
+# DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A1): the input guard and the leg child below are bound through the PATH-keyed SpecBudgetSha256, which holds the LAST
+# preflight read of a path. A path named by two entries (a set, a -LegSpec list or a plan naming it twice) whose bytes changed between their preflights would bind the first
+# entry (planned and judged as other bytes) to the second's. Every entry must have been judged as the bytes its path is bound to, in every form, before any claim or lease.
+foreach ($leg in $plan) {
+    $boundSha = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey ([string]$leg.spec))]
+    # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): an entry with no judged digest, or a path bound to none, is refused FIRST, in every form (-LegSpec, -LegPlan, -LegSet): '' -cne '' is false, so
+    # the check below let one through, the content guard skipped its re-read and the leg launched with no -ExpectSpecSha256
+    # (adversary pass 1 A1: a key that fell back to the spelled path is refused first, before any claim, so one spelling's swap is never left to the content guard after the claim)
+    $unresolved = Get-UnresolvedSpecKeyRefusal ([string]$leg.spec)
+    if ($unresolved) { if ($legPlanMode) { Stop-PlanRefused 'SPEC_KEY_UNRESOLVED' $leg.planItem ($unresolved -replace '^SPEC_KEY_UNRESOLVED ', '') } else { Stop-Usage $unresolved } }
+    $unjudged = Get-UnjudgedSpecRefusal ([string]$leg.spec) ([string]$leg.specSha256) $boundSha
+    if ($unjudged) { if ($legPlanMode) { Stop-PlanRefused 'SPEC_NOT_JUDGED' $leg.planItem ($unjudged -replace '^SPEC_NOT_JUDGED ', '') } else { Stop-Usage $unjudged }; }
+    if ([string]$leg.specSha256 -cne $boundSha) {
+        $msg = "'$($leg.spec)' cannot be run: leg $($leg.name) was judged as sha256 $($leg.specSha256) but a later preflight read of the same path judged sha256 $boundSha (planned_sha256=$($leg.specSha256)); no claim or lease is taken on bytes this leg's checks did not judge"
+        if ($legPlanMode) { Stop-PlanRefused 'SPEC_CHANGED_AFTER_PREFLIGHT' $leg.planItem $msg } else { Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT $msg" }
     }
 }
 # r11 (sol r10 blocker 2): every generated output name is checked HERE, before any claim, for every form: a leg name built from an accepted spec's own basename (the legId fallback) and a
@@ -1719,7 +1879,7 @@ foreach ($leg in $plan) {
 # r11 (sol r10 blocker 3): the validated inputs, kept for the re-check once the claim is held (Get-InputOutputRefusal). A -LegSet's specs are inputs too, so they are checked now as well.
 $script:guardedInputs = [System.Collections.Generic.List[object]]::new()
 if ($legPlanMode) { $script:guardedInputs.Add([pscustomobject]@{ path = $planPath; kind = 'plan'; item = 0 }) }
-foreach ($p in $plan) { $script:guardedInputs.Add([pscustomobject]@{ path = $p.spec; kind = 'spec'; item = $(if ($legPlanMode) { $p.planItem } else { 0 }); backend = $p.backend; specSha256 = [string]$script:SpecBudgetSha256[[string]$p.spec] }) }   # r19 (sol r18 B1): the judged bytes' sha256
+foreach ($p in $plan) { $script:guardedInputs.Add([pscustomobject]@{ path = $p.spec; kind = 'spec'; item = $(if ($legPlanMode) { $p.planItem } else { 0 }); backend = $p.backend; specSha256 = [string]$p.specSha256 }) }   # r19 (sol r18 B1): the judged bytes' sha256; r3 (A2 class): THIS entry's own, never a path-keyed lookup
 # r12 (adversary r12 A1): and each staged build manifest the plan reads (-LegPlan only; the scalar form's one build is read inside the leg job, after the lease)
 if ($legPlanMode) { foreach ($b in $builds.GetEnumerator()) { $first = @($items | Where-Object { [string]::Equals([string]$_.sourceCommit, [string]$b.Key, [StringComparison]::Ordinal) })[0]; $script:guardedInputs.Add([pscustomobject]@{ path = $b.Value.path; kind = 'build'; item = $first.item; commit = $b.Key; sha256 = $first.buildManifestSha256 }) } }
 # r6 pass 3 (adversary r6 pass 2 A1): each input's physical path and file identity as accepted (the preflight guard just resolved it), for Get-WriteDestinationHit
@@ -1790,12 +1950,24 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # share): an expired wait dispatches nothing and the caller skips on the reading it already has
     # r6 (adversary r5 A1): the quiet-wait allowance is made HERE too, from the same clock reading, after every check that can stall: min(-ProbeMaxWaitSec, the lease room left
     # (Get-ProbeLaunchVerdict), the cap left). Fixed at the loop top, a stall in between dispatched a wait that outlived the cap.
+    # r9 (hosted CI, idle_end_r8_adv_a1): the -DeadlineUtc bounds below (the whole-seconds cut, the hard cutoff, the last re-read) apply when the batch has a deadline, which the
+    # script always sets (:387, the 6 h default). A probe called without one (its unit harness) is bounded by the cap alone, as before the deadline cut: a missing $deadline
+    # was read as 63e9 s in the past (a $null minus a DateTime), so every thermal re-probe was refused as expired and none placed its wait end. Only $null is "no deadline": any
+    # other value (a DateTime, a start cap's instant) keeps every bound, so a deadline of an unexpected type is never skipped.
+    $hasDeadline = ($null -ne $ThermalState) -and ($null -ne $deadline); $dlLeftSec = [long]::MaxValue
     if ($null -ne $ThermalState) {
         $el = Get-ThermalElapsedSec $ThermalState -Ceiling
         $wait = [int][Math]::Max(0, [Math]::Min($wait, $ThermalWaitCapSec - $el))
+        # adversary-ad551b0e.json A1: nor past -DeadlineUtc. The poll / busy sleeps are cut to the WHOLE seconds left before it, so a re-probe can start with under a second left (a 0 s sleep)
+        # and its guards, its queue wait and its job then run past the deadline with the lease held. The wait is cut to the whole seconds left, read now, and less than one whole second
+        # left admits no re-probe at all (the same typed skip the cap makes; the loop top then ends the batch DEADLINE).
+        if ($hasDeadline) {
+            $dlLeftSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+            $wait = [int][Math]::Max(0L, [Math]::Min([long]$wait, $dlLeftSec))
+        }
     }
     $qArgs[$qArgs.IndexOf('-MaxWaitSec') + 1] = [string]$wait
-    if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow) {
+    if ($null -ne $ThermalState -and ($dlLeftSec -lt 1 -or -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow)) {
         return [pscustomobject]@{ expiredBeforeDispatch = $true }
     }
     # r5 pass 1 A2: the probe's output is CAPTURED, not redirected to the file: a `*>` file redirect opens (creates) the file after the admission above, and that open can stall on a share (a
@@ -1809,7 +1981,27 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # r9b (adversary-74e14dda.json A1): and the same end on the MONOTONIC counter the child shares with this process (it runs on this host): a suspend after this point and a
     # step of the wall clock during it moved the -WaitUntilUtc instant and the child's own -MaxWaitSec, but they cannot move this one.
     $qArgs += @('-WaitUntilTs', [string]($dispatchTs + [long]($wait * [double][Diagnostics.Stopwatch]::Frequency)))
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6 (adversary-bc0614c0.json A1): the admission above read -DeadlineUtc once, and the argument building, the stopwatch reads and the
+    # descheduling between it and the process start are not bounded by it (a 2 s stall let a re-probe start after the deadline, and Wait-VenueQuiet's first-probe exemption then submitted
+    # a remote job). So the deadline is read AGAIN here, on its own clock reading, the last statement before the process start (as the cap's check reads its own clock), and the same
+    # instant goes to the child as -HardCutoffUtc, which has no first-probe exemption. Under a whole second left nothing starts: the typed skip, on the reading already taken.
+    # r7 (adversary-8e715b8d.json A2): and the same instant on the MONOTONIC counter the child shares (-HardCutoffTs), so a wall clock stepped back during the child's startup cannot un-expire
+    # it. The counter is read BEFORE the wall clock, so a pause between the two only makes the instant earlier.
+    # r9 (hosted CI, preflight_r10 lint): the counter instant is built without a [Math]::Max on an integer first operand: the clamped seconds left are a double, the ticks a long, and
+    # an instant below 1 is raised to 1 by a plain comparison (the child reads 0 or less as "no counter cutoff").
+    if ($hasDeadline) {
+        $qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))
+        $hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec = ($deadline - [DateTime]::UtcNow).TotalSeconds
+        $hcEndTs = $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency); if ($hcEndTs -lt 1L) { $hcEndTs = 1L }
+        $qArgs += @('-HardCutoffTs', [string]$hcEndTs)
+    }
     $startTs = [Diagnostics.Stopwatch]::GetTimestamp()   # r4 pass 2 (adversary A1): the probe's dispatch, the latest instant provably before its agent jobs (the idle anchor)
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r2 (adversary-0ef116c9.json A3, the dispatch-time sibling of sol r1 B1): the cap admission above read the thermal clock BEFORE the argument
+    # building, and a hold there (elapsed 9 on cap 10 at the admission, 12 at the launch) launched a re-probe past the cap. The admission is asked again HERE on a fresh clock read
+    # (the cap, the slowest re-probe and the dispatch grace), with the deadline below, the last statements before the process start (clock reads, no file or share).
+    if ($null -ne $ThermalState) { $el = Get-ThermalElapsedSec $ThermalState -Ceiling }
+    if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
+    if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)
@@ -1835,6 +2027,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     $ht = ConvertFrom-VenueProbeHeatLine -Lines $lines
     [pscustomobject]@{ verdict = $verdict; code = $code; mean = $mean; reason = $reason; foreignFloor = [bool]$ff; foreignFloorLine = [string]$ff; heat = $ht.heat; heatText = $ht.text
         thresholdsSource = $ht.thresholdsSource; heatReason = $ht.reason
+        heatMeanC = $(if ($ht.PSObject.Properties['meanC']) { $ht.meanC } else { $null }); heatThrottled = $(if ($ht.PSObject.Properties['throttled']) { $ht.throttled } else { $null })   # item 11: the numbers the unpaced-CPU start-heat ceiling is judged on
         endTs = $endTs; endUtc = $endUtc; startTs = $startTs; maxWaitSec = $wait }
 }
 
@@ -2064,6 +2257,17 @@ foreach ($p in $plan) { $pending.Add($p) }
 $legForeign = @{}
 # item 10: leg name -> its thermal gate state (first heat read, first hot reading in this batch, the wait, skips so far)
 $legThermal = @{}
+# item 11: is this leg an UNPACED CPU leg? Its backend as planned, and the preflight's judged spec bytes (never a second read here); a leg the preflight did not record is not unpaced
+function Test-LegUnpacedCpu($Leg) {
+    $k = Get-SpecDigestKey ([string]$Leg.spec)
+    # the backend the leg RUNS: the planned one, else (a scalar call with no -Backend) the first its spec lists, as Invoke-VenueLeg resolves it
+    $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
+    # adversary-b51c2634.json A1: the runner's own backend checks (ValidateSet, -notin the spec's backends) compare with PowerShell's culture-aware -eq, so a spelling with an ignorable
+    # character ('c' + U+00AD + 'pu') runs as CPU; the class is decided on the canonical name that comparison resolves to, so the leg that RUNS on cpu is the leg that is gated
+    $beCanon = @('cuda', 'cpu') | Where-Object { $_ -eq $be } | Select-Object -First 1
+    if ($null -ne $beCanon) { $be = [string]$beCanon }
+    Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
+}
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     if ($null -eq $Th.firstHotUtc) { return 0 }
@@ -2775,7 +2979,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # adversary r2b A3: the leg's thermal state is made here, so the first KNOWN heat reading counts even from a busy (COOLDOWN_UNMET) probe: heatAtProbe is
                 # the leg's reading right after its predecessor, which the spread measures heavy keys from
                 $th = $legThermal[$leg.name]
-                if ($null -eq $th) { $th = [ordered]@{ firstHeat = $null; firstHeatText = $null; firstHotUtc = $null; firstHotTs = 0L; batch = $batchNo; waitSec = 0; slowProbeSec = 0; reprobePending = $false; doneWaitSec = 0; doneOvershootSec = 0; polls = 0; skips = 0 }; $legThermal[$leg.name] = $th }
+                if ($null -eq $th) { $th = [ordered]@{ firstHeat = $null; firstHeatText = $null; firstHotUtc = $null; firstHotTs = 0L; batch = $batchNo; waitSec = 0; slowProbeSec = 0; reprobePending = $false; doneWaitSec = 0; doneOvershootSec = 0; polls = 0; skips = 0; startGate = $null }; $legThermal[$leg.name] = $th }
                 # adversary r1 A6: the first reading belongs to the leg's CURRENT predecessor, so it is taken again after a re-queue or in a new batch
                 if ($th.batch -ne $batchNo) { $th.firstHotUtc = $null; $th.firstHeat = $null; $th.slowProbeSec = 0; $th.doneWaitSec = 0; $th.doneOvershootSec = 0; $th.batch = $batchNo }
                 # r9 (sol r8 B1): the first KNOWN reading is kept: an unknown first reading (its leg then returned VENUE_NOT_QUIESCENT, never played) is replaced by the retry's known
@@ -2810,14 +3014,29 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         # adversary r3 A1: during a thermal wait the next probe starts no later than the deadline less the slowest re-probe (the same budget function as the poll sleep).
                         # r4: read the clock AFTER the log write, so a stalled append shortens (or removes) the sleep instead of being added to it
                         if ($thermalActive) { $busySleep = (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec (Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }
+                        # adversary-ec9076a5.json A1 (sibling), adversary-b6806aae.json A1: a thermal wait's busy-retry sleep is cut to the whole seconds left before -DeadlineUtc too, AFTER the budget
+                        # above: the budget's -WantSleepSec starts at 1, so a cut made before it (to 0 with under a second left) was an argument error that ended the batch BATCH_ERROR (exit 12)
+                        # instead of DEADLINE (exit 3). Cut here, a 0 only skips the sleep and the loop top ends the batch DEADLINE (as the poll sleep below does)
+                        if ($thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
                         if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }
                     }
                     continue
                 }
                 # item 10 (BACHELOR-THERMAL-GATE-WAIT-1): WAIT FOR COOL. The QUIET probe's heat reading (the agent's feed and rule) must be clear before launch:
                 # hot -> re-probe every -ThermalPollSec up to -ThermalWaitCapSec from the first hot reading in this batch; still hot then -> THERMAL_HOT_SKIPPED and
-                # re-queued at the end (at most -ThermalRequeueMax times, then the leg is THERMAL_HOT_SKIPPED for good), never run and discarded. Unknown heat runs.
+                # re-queued at the end (at most -ThermalRequeueMax times, then the leg is THERMAL_HOT_SKIPPED for good), never run and discarded. (Unknown heat: item 11 below; never counted while the gate is on.)
                 $gateHeat = $(if ($q.verdict -cne 'QUIET') { 'hot' } else { $q.heat })   # a busy probe reaches here only on the hot / cap-ran-out route above
+                # item 11 (BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1, widened by BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1): EVERY leg is held to the tighter start-heat ceiling too, paced or unpaced,
+                # CPU or CUDA. Its verdict is clear | warm | hot | unknown (VenueThermalGate.psm1 Get-VenueUnpacedCpuStartHeat); every verdict but clear feeds the SAME wait / cap machinery as hot,
+                # so the cap, the poll and the idle allowance govern it unchanged. r2 (sol r1 B1, hub ruling): unknown heat (no tele line, a missing or non-finite or negative mean, a missing
+                # throttled count) is NEVER clear for ANY leg, paced or unpaced, CPU or CUDA, whether it is the first reading or follows a warm one that caused a wait: a leg that has not
+                # established cooling waits and, at the cap, runs tagged CAP_HIT_UNKNOWN (uncounted). This replaces item 10's "unknown heat runs" while the gate is on.
+                # Only -ThermalWaitCapSec 0 leaves a leg on the agent's rule alone ($startVerdict stays $null and no field is written).
+                $startVerdict = $null
+                if ($ThermalWaitCapSec -gt 0) {
+                    $startVerdict = $(if ($q.verdict -cne 'QUIET') { 'hot' } else { Get-VenueUnpacedCpuStartHeat -Heat $q.heat -MeanC $q.heatMeanC -Throttled $q.heatThrottled -MaxMeanC $StartMaxMeanC -MaxThrottledRows $StartMaxThrottledRows })
+                    $gateHeat = $(if ($startVerdict -ceq 'clear') { 'clear' } else { 'hot' })
+                }
                 # adversary r4 A2: a first hot reading is anchored at the probe's return ($probeEndUtc / $probeEndTs), and the gate is asked with the monotonic time since it, so whatever the
                 # runner spent between the probe and here (a stalled log append) is already part of the wait
                 $gFirstUtc = $th.firstHotUtc; $gFirstTs = $th.firstHotTs
@@ -2850,10 +3069,48 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # r5 pass 2 (adversary r5 A2): the poll sleep runs no agent job, so it never runs past what is left of the agent's idle allowance (a -ThermalPollSec above it let the
                     # agent release the lease under every hot wait: idle ends, then LEASE_IDLE_CHURN, before the thermal skip and re-queue). The re-probe, a measuring one, restarts it.
                     $sleep = [int][Math]::Min([long]$sleep, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))
+                    # adversary-ec9076a5.json A1: nor past -DeadlineUtc (this card makes a warm unpaced CPU start WAIT where the base saw it as clear): the sleep is cut to the whole seconds left, read now
+                    # (after the log writes above), and the loop top then ends the batch DEADLINE instead of the lease being held past it
+                    $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
                     if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
                     continue
                 }
-                if ($gs.step -ceq 'SKIP') {
+                # item 11: the typed start-heat decision of a leg (every leg while the gate is on). A wait that ran out while the leg was still WARM (above the ceiling, not hot by the agent's rule) or UNKNOWN does not
+                # skip the leg: it is admitted TAGGED (class THERMAL_WARM_UNMET, uncounted), never as a quiet leg. A hot reading, or a busy probe, still skips exactly as before.
+                $startDec = $null
+                if ($null -ne $startVerdict -and $gs.step -cne 'WAIT') { $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step $gs.step -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec) }
+                # adversary-4467a420.json A1: the tagged admission is a CAP hit, never earlier. The gate turns WAIT into SKIP as soon as no further re-probe can END inside the cap (Get-VenueThermalProbeBudget;
+                # a slow probe can do that with most of the cap unspent). Such a leg is admitted tagged only after the REST of the cap has been waited out here (no probe: none fits), bounded by the agent's
+                # idle allowance and the lease room; when the rest cannot be waited out, the leg is not admitted: it is skipped and re-queued exactly as before (never run on a wait that ended early).
+                if ($null -ne $startDec -and $startDec.decision -cin @('CAP_HIT_WARM', 'CAP_HIT_UNKNOWN') -and [int]$gs.waitSec -lt $ThermalWaitCapSec) {
+                    $capLeft = [int]($ThermalWaitCapSec - [int]$gs.waitSec)
+                    $roomNow = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
+                    # adversary-ea4fbc7e.json A1: the rest of the cap also ends before -DeadlineUtc (the launch below ends the batch DEADLINE at or after it, so a sleep that ran past it would only lose the leg)
+                    if ($capLeft -le [long](Get-IdleAllowanceSec) -and ($roomNow - $capLeft - $legBudget) -ge 1 -and [DateTime]::UtcNow.AddSeconds($capLeft + 1) -lt $deadline) {
+                        L "START_HEAT_CAP_WAIT leg=$($leg.name) batch=$batchNo verdict=$startVerdict waitSec=$($gs.waitSec) capSec=$ThermalWaitCapSec capLeftSec=$capLeft (no further re-probe fits inside the cap: the rest of it is waited out, then the leg runs tagged)"
+                        # adversary-b51c2634.json A2 / A3: the log append above may have stalled, so what is left of the cap, of the agent's idle allowance and of the lease room is read AGAIN with the
+                        # clock now (the sleep is no longer the one planned before the append), and the wait the row records is the elapsed time, not the cap. When the append used up the rest of the
+                        # cap there is nothing to sleep; when the allowance or the room no longer covers the rest, the leg is skipped as before (never admitted on a wait that ended early).
+                        $capLeftNow = [int][Math]::Max(0, [int]$ThermalWaitCapSec - (Get-ThermalElapsedSec $th))
+                        # adversary-9bed3018.json A1: whichever way the checks below go (admitted after the rest, or skipped because the rest no longer fits), the wait the receipt and the log carry is
+                        # the elapsed one, the stall included
+                        $elapsedAfterLog = [int][Math]::Max([int]$gs.waitSec, (Get-ThermalElapsedSec $th -Ceiling))
+                        $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $elapsedAfterLog; remainingSec = 0 }
+                        $th.waitSec = $elapsedAfterLog
+                        $roomAfterLog = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
+                        # (the deadline is read again here too: the append above may have stalled, and a stalled one must not start a sleep that ends past -DeadlineUtc)
+                        if ($capLeftNow -le [long](Get-IdleAllowanceSec) -and ($roomAfterLog - $capLeftNow - $legBudget) -ge 1 -and [DateTime]::UtcNow.AddSeconds($capLeftNow + 1) -lt $deadline) {
+                            if ($capLeftNow -gt 0) { Start-Sleep -Seconds $capLeftNow }
+                            $waitedSec = [int][Math]::Max([int]$ThermalWaitCapSec, (Get-ThermalElapsedSec $th -Ceiling))
+                            $gs = [pscustomobject]@{ step = 'SKIP'; firstHotUtc = $gs.firstHotUtc; waitSec = $waitedSec; remainingSec = 0 }
+                            $th.waitSec = $gs.waitSec
+                            $startDec = Get-VenueStartHeatDecision -Verdict $startVerdict -Step 'SKIP' -Quiet ($q.verdict -ceq 'QUIET') -WaitSec ([int]$gs.waitSec)
+                        }
+                        else { $startDec = $null }
+                    }
+                    else { $startDec = $null }
+                }
+                if ($gs.step -ceq 'SKIP' -and -not ($null -ne $startDec -and $startDec.admit)) {
                     $th.skips++; $requeue = ($th.skips -le $ThermalRequeueMax); $th.firstHotUtc = $null; $th.slowProbeSec = 0
                     $skipFirstHeat = $th.firstHeat; $skipFirstHeatText = $th.firstHeatText; $th.firstHeat = $null; $th.firstHeatText = $null
                     $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'THERMAL_HOT_SKIPPED'; outcome = 'NOT_RUN'; class = 'THERMAL_HOT_SKIPPED'; counted = $false
@@ -2869,6 +3126,16 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # adversary r4 pass 2 A5: what that wait cost stays in the leg's receipt totals (a retry's fresh gate overwrote waitSec with 0 and the receipt lost it)
                 $th.doneWaitSec = [int]($th.doneWaitSec + $th.waitSec); $th.doneOvershootSec = [int]($th.doneOvershootSec + [Math]::Max(0, $th.waitSec - $ThermalWaitCapSec)); $th.waitSec = 0
                 $th.firstHotUtc = $null; $th.slowProbeSec = 0; $th.reprobePending = $false
+                # item 11: the gate's decision for this leg, on its receipt row (startHeat*) and as one log line; only -ThermalWaitCapSec 0 leaves a leg with none
+                $th.startGate = $null
+                if ($null -ne $startDec) {
+                    $th.startGate = [pscustomobject]@{ decision = $startDec.decision; uncounted = $startDec.uncounted; verdict = $startVerdict; meanC = $q.heatMeanC; throttled = $q.heatThrottled; waitSec = [int]$th.doneWaitSec }
+                    $sgMean = $(if ($q.heatMeanC -is [double] -and -not [double]::IsNaN($q.heatMeanC) -and -not [double]::IsInfinity($q.heatMeanC)) { $q.heatMeanC.ToString('0.0##', [Globalization.CultureInfo]::InvariantCulture) } else { 'unreadable' })
+                    # r2 (fable r1 H2): the class no longer changes the gate, so the line names it (unpaced-cpu | other: #936's class, by the backend the leg RUNS) for the bench analysis that splits by it;
+                    # it is read only here, once per decided leg (opus r1: no longer on every leg pass, nor at -ThermalWaitCapSec 0)
+                    $sgClass = $(if (Test-LegUnpacedCpu $leg) { 'unpaced-cpu' } else { 'other' })
+                    L "START_HEAT_GATE leg=$($leg.name) batch=$batchNo decision=$($startDec.decision) verdict=$startVerdict meanC=$sgMean throttled=$(if ($null -ne $q.heatThrottled) { $q.heatThrottled } else { 'unreadable' }) maxMeanC=$StartMaxMeanC maxThrottledRows=$StartMaxThrottledRows waitSec=$([int]$th.doneWaitSec) capSec=$ThermalWaitCapSec uncounted=$($startDec.uncounted) legClass=$sgClass"
+                }
                 # QUIET under the lease: the leg, on the same lease (r5b, Grok G1: while the claim is still this run's).
                 $cl = Get-VenueClaimKeeperLoss -Keeper $claimKeeper -ClaimExpiresUtc $claim.expiresUtc
                 if ($cl) { $b.endReason = 'CLAIM_LOST'; $b.endDetail = "before leg $($leg.name): $($cl.detail)"; L "CLAIM_LOST batch=$batchNo leg=$($leg.name) phase=leg $($cl.detail)"; break }
@@ -2878,7 +3145,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $lArgs = @('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $leg.sourceCommit, '-BuildManifestSha256', $leg.buildManifestSha256, '-LeaseBatch', $token)
                 if ($leg.backend) { $lArgs += @('-Backend', $leg.backend) }
                 # r19 (sol r18 B1): the leg itself compares the bytes IT reads with the ones the export-budget preflight judged, and refuses before anything is generated or submitted
-                if ($script:SpecBudgetSha256[[string]$leg.spec]) { $lArgs += @('-ExpectSpecSha256', [string]$script:SpecBudgetSha256[[string]$leg.spec]) }
+                # r3 (adversary pass 2 A2 class): THIS entry's own judged sha256 (every form carries it, and the plan check above proved it is the one its path was bound to)
+                # R10 (key r10 B1): unconditional. Get-UnjudgedSpecRefusal refused an entry with no digest before any claim; a leg is never launched without the bound hash (an empty one fails the leg's own 64-hex pattern)
+                $lArgs += @('-ExpectSpecSha256', [string]$leg.specSha256)
                 if ($SheetCopyDir) { $lArgs += @('-SheetCopyDir', $SheetCopyDir) }
                 if ($ReceiptRoot) { $lArgs += @('-ReceiptRoot', $ReceiptRoot) }   # LEASE-BATCH-RECEIPT-ROOT-1: the one leg call site, so an in-lease retry forwards it too; empty adds no argument
                 L "LEG $($leg.name) RUN batch=$batchNo lease=$($b.leaseId) quietMean=$(Format-Mean $q.mean) roomSec=$room legBudgetSec=$legBudget spec=$($leg.spec) backend=$(if ($leg.backend) { $leg.backend } else { 'spec' })$(if ($legPlanMode) { " arm=$($leg.arm) sourceCommit=$($leg.sourceCommit) buildManifestSha256=$($leg.buildManifestSha256)" })"
@@ -2909,6 +3178,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     if ($_.Exception -is [ComponentModel.Win32Exception] -or $_.Exception.InnerException -is [ComponentModel.Win32Exception]) { $inFlightLeg = $null }
                     throw
                 }
+                # R2-RESIDUE-2 r1 (adversary A2 on 36c22ed2): a call whose process listing used the whole allowance launched NOTHING (started=$false): the leg is not consumed (no LEASE_EXPIRED row, no
+                # cancel, nothing removed from pending) and goes to the next batch, exactly as a launch with too little room does above
+                if ($lp.started -eq $false) {
+                    $b.legsAttempted--; $launchShort = $true; $inFlightLeg = $null
+                    $b.endReason = 'LEASE_REMAINING_SHORT'; $b.endDetail = "at the launch of leg $($leg.name): the process listing before its launch used the whole $legBoundSec s allowance (nothing was launched): it goes to the next batch"
+                    L "LEG $($leg.name) NOT_LAUNCHED batch=$batchNo boundSec=$legBoundSec (the process listing before the launch used the whole allowance; nothing was launched, so nothing was killed)"
+                    break
+                }
                 $legReturnTs = [Diagnostics.Stopwatch]::GetTimestamp()   # r6 (adversary-848f6559.json A1): the child's return; the idle anchor is placed from the leg job's own result below
                 $text =[string]$lp.stdout + [string]$lp.stderr   # r7: read from the child, never back from the file, whose write the guard may refuse
                 if (Test-RunDirWrite $out) { [IO.File]::WriteAllText($out, $text, [Text.UTF8Encoding]::new($false)) }
@@ -2919,8 +3196,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $legLines = @($text -split "`r?`n")
                 $o = $legLines | Where-Object { $_ -match '^DVE_OUTCOME=(\S+)' } | Select-Object -Last 1
                 $outcome = $(if ($o -and $o -match '^DVE_OUTCOME=(\S+)') { $Matches[1] } else { 'NONE' })
-                $pl = $legLines | Where-Object { $_ -match '^DVE_RECEIPT_PATH=(.+)$' } | Select-Object -Last 1
+                # R2-NARROW-1 r2 (adversary-7c5bfe86.json A5, adversary-baf2e69a.json A3): the receipt PATH and its sha256 are read from the child's STDOUT alone (as Invoke-VenueChain does), the same stream, so a line on
+                # stderr can neither replace the hash the leg published nor name another receipt to pair with it
+                $legStdoutLines = @(([string]$lp.stdout) -split "`r?`n")
+                $pl = $legStdoutLines | Where-Object { $_ -match '^DVE_RECEIPT_PATH=(.+)$' } | Select-Object -Last 1
                 $receipt = $(if ($pl -and $pl -match '^DVE_RECEIPT_PATH=(.+)$') { $Matches[1].Trim() } else { $null })
+                # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes the child wrote ('' when it printed none: the read is unknown)
+                $rs = $legStdoutLines | Where-Object { $_ -cmatch '^DVE_RECEIPT_SHA256=[0-9A-Fa-f]{64}$' } | Select-Object -Last 1
+                $receiptSha = $(if ($rs) { $rs.Substring('DVE_RECEIPT_SHA256='.Length) } else { '' })
                 $dl = $legLines | Where-Object { $_ -match '^DVE_DETAIL=' } | Select-Object -Last 1
                 $detail = $(if ($dl) { ($dl -replace '^DVE_DETAIL=', '').Trim() } else { '' })
                 $legJobId = @(Get-VenueRemoteJobIds -Text $text | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
@@ -2997,9 +3280,23 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # Only a QUIET probe reaches here, so the class is the lease, then the leg's sticky foreign floor (r5, V-01: a FOREIGN_FLOOR in ANY probe of this
                 # leg, an earlier attempt or batch included, leaves it contended: COOLDOWN_UNMET, never counted), then the pre-load.
                 $legFF = $legForeign.ContainsKey($leg.name)
-                $class = $(if ($leaseClass) { $leaseClass } elseif ($legFF) { 'COOLDOWN_UNMET' } elseif ($null -eq $preLoad) { 'QUIET_PRELOAD_UNKNOWN' } elseif ($preLoad -le 30.0) { 'QUIET_PRELOAD_OK' } else { 'QUIET_PRELOAD_HIGH' })
+                # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: the smoke's own host-load verdict (result.json hostLoad). A leg whose host load was provisional or not collected
+                # (2026-11-21 a134532e: CimException, state unknown) is recorded as RAN but is never a counted class: HOSTLOAD_PROVISIONAL, with its typed line.
+                # r6 (sol r5 B2): the export exemption comes only from the leg's PLANNED type (its spec's legType, bound to the bytes the preflight judged when it
+                # recorded them), never from the receipt's shape
+                $plannedTypeKey = Get-SpecDigestKey ([string]$leg.spec)   # the one key the budget preflight wrote under (master's ordinal digest key; one file under two spellings is one key)
+                $plannedType = $(if ($script:SpecPlannedLegType.ContainsKey($plannedTypeKey)) { [string]$script:SpecPlannedLegType[$plannedTypeKey] } else { 'unknown' })
+                # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): read only from the receipt bytes the child wrote (a receipt and result.json swapped in together read unknown)
+                # (adversary-7efea617.json A4: each file read is bounded by 20 s or what is left before -DeadlineUtc, whichever is less; under 1 s left it is not started and the standing is unknown, uncounted)
+                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
+                # R2-RESIDUE-1 r2 (adversary-f1221390.json A2): a standing this caller sees after its own -DeadlineUtc is never acted on, whatever the reader returned (the caller can be suspended after the reader's last check)
+                # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
+                $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline
+                $hlRefusal = Get-VenueReferenceHostLoadRefusal -LegId $(if ($receipt) { [IO.Path]::GetFileNameWithoutExtension($receipt) } else { "leg:$($leg.name)" }) -Standing $hl
+                $class = $(if ($leaseClass) { $leaseClass } elseif ($legFF) { 'COOLDOWN_UNMET' } elseif ($th.startGate -and $th.startGate.uncounted) { 'THERMAL_WARM_UNMET' } elseif ($null -eq $preLoad) { 'QUIET_PRELOAD_UNKNOWN' } elseif ($preLoad -le 30.0) { $(if ($hlRefusal) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_OK' }) } else { 'QUIET_PRELOAD_HIGH' })
                 $counted = ($class -ceq 'QUIET_PRELOAD_OK')
                 $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'RAN'; outcome = $outcome; class = $class; counted = $counted; quietVerdict = $q.verdict; quietMean = $q.mean; preLoadMean = $preLoad
+                    hostLoadState = [string]$hl.state; hostLoadProvisional = [bool]$hl.provisional
                     receipt = $receipt; jobId = $legJobId; jobLease = $jobLease; onLease = $onLease; renewOkMaxGapSec = $gap; legSec = $legSec; legExit = $legCode; exit75Refusals = $legRef; foreignFloor = $legFF }
                 if ($legFF) { $row['foreignFloorLine'] = $legForeign[$leg.name] }
                 if ($detail) { $row['outcomeDetail'] = $detail }
@@ -3009,13 +3306,19 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # published: an agent that predates it) or 'invalid' (published but unusable: heat is unknown, heatReasonAtLaunch is THERMAL_THRESHOLDS_INVALID)
                 $row['thresholds_source'] = $(if ($q.PSObject.Properties['thresholdsSource'] -and $q.thresholdsSource) { [string]$q.thresholdsSource } else { 'default' })
                 if ($q.PSObject.Properties['heatReason'] -and $q.heatReason) { $row['heatReasonAtLaunch'] = [string]$q.heatReason }
+                # item 11 (BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r1): the start-heat gate's typed decision and the reading it judged. On every RAN leg (r2: an unreadable reading too, tagged CAP_HIT_UNKNOWN), unless -ThermalWaitCapSec is 0.
+                if ($null -ne $th.startGate) {
+                    $row['startHeatGate'] = $th.startGate.decision; $row['startHeatVerdict'] = $th.startGate.verdict; $row['startHeatMeanC'] = $th.startGate.meanC; $row['startHeatThrottled'] = $th.startGate.throttled
+                    $row['startHeatMaxMeanC'] = $StartMaxMeanC; $row['startHeatMaxThrottledRows'] = $StartMaxThrottledRows; $row['startHeatWaitSec'] = $th.startGate.waitSec
+                }
                 $row['heatAtGrant'] = $(if ($null -ne $ja -and $ja.PSObject.Properties['heat'] -and $ja.heat) { [string]$ja.heat } else { 'unknown' })
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
                 $b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row; $pending.RemoveAt(0)
                 Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
                 $b.legsRan++; if ($counted) { $b.legsCounted++ }
-                LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' })"
+                LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' })"
+                if ($hlRefusal -and $receipt) { LogBest $hlRefusal }   # r1 (adversary-b0c05520.json A5): whatever the class (a high or unknown pre-load too)
                 if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
                 if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                 if ($pending.Count -gt 0 -and $CooldownSec -gt 0) {

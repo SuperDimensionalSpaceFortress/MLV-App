@@ -56,6 +56,7 @@ Run only the console/pipeline suite the acceptance test lives in (`tests/README.
   through WMI (`Win32_Process.Create`, ShowWindow 0, one Create per pwsh process: `hub-tools\Start-HiddenDetached.ps1`),
   which survives your exit; a `Start-Process` child does not (`docs/lane-containment.md`, "Detached children").
 - Prefer the Read and Grep tools over shell `grep` or `cat` for reading files.
+- Your hand-off (PR, head, evidence, open items) goes to the hub, never to the owner; see `agents/never-hand-back.md`.
 - `.github/workflows/tests.yml` is the source of truth for building and running the console, pipeline and GUI
   tests, including every environment variable its GUI test job sets. Copy from it rather than reconstructing it.
   If a Qt test or the app exits immediately with no output, compare your environment against that job: the Qt

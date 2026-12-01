@@ -596,7 +596,10 @@ __global__ void k_alias_gauss(uint16_t* __restrict alias_map,
     + (AX(-2,-6)+AX(2,-6)+AX(-6,-2)+AX(6,-2)+AX(-6,2)+AX(6,2)+AX(-2,6)+AX(2,6)) * 111 / 1024
     + (AX(-2,-6)+AX(2,-6)+AX(-6,-2)+AX(6,-2)+AX(-6,2)+AX(6,2)+AX(-2,6)+AX(2,6)) * 57 / 1024;
     #undef AX
-    alias_map[x + (size_t)y*W] = (uint16_t)c;
+    /* c can exceed 65535 (tap weights sum to ~13.6): saturate exactly like the
+     * CPU (dualiso.c build_alias_map and build_alias_map_gaussian_row_avx2);
+     * a wrapping store turned a strong alias into a weak one (M16-1457 f86). */
+    alias_map[x + (size_t)y*W] = (uint16_t)imin(c, 0xFFFF);
 }
 
 __global__ void k_alias_gray(uint16_t* __restrict alias_map, int W, int H)
@@ -2497,6 +2500,23 @@ int igpu_recon_set_reduced_iso_notch(igpu_recon_backend* b, int enable)
 {
     if (!b || (enable != 0 && enable != 1)) return -1;
     b->reduced_iso_notch = enable;
+    return 0;
+}
+
+/* DUALISO-CONFIGURE-CACHE-1: the pattern-only configure. The dual-ISO prepare
+ * re-derives the ISO pattern per frame (M16-1456/1457: it moves between frames
+ * while dims and levels stay), and set_clip for a pattern change cost ~1.5 ms of
+ * synchronous constant copies that igpu_recon_run_internal repeats anyway: it
+ * pushes d_is_bright from b->is_bright on EVERY run. So the pattern needs only
+ * to reach b->is_bright. No CUDA call, nothing to free or reallocate. */
+IGPU_API
+int igpu_recon_set_iso_pattern(igpu_recon_backend* b, const int* is_bright)
+{
+    if (!b || !is_bright || !b->have_clip) return -1;
+    for (int i = 0; i < 4; i++) {
+        if (is_bright[i] != 0 && is_bright[i] != 1) return -1;
+    }
+    for (int i = 0; i < 4; i++) b->is_bright[i] = is_bright[i];
     return 0;
 }
 

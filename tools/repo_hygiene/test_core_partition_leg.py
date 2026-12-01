@@ -4902,7 +4902,7 @@ class CorePartitionSpecTests(unittest.TestCase):
 
 
 # --- VENUE-LEG-PLAYBACK-MAX-THREADS-ARG-1: a leg sets the app's playback worker-thread cap ---------------------------------------------------
-# generatorArgs.playbackMaxThreads (1..16) -> Invoke-VenueLeg -PlaybackMaxThreads -> the smoke runner's EXISTING -Threads <n> (which sets
+# generatorArgs.playbackMaxThreads (1..20) ->Invoke-VenueLeg -PlaybackMaxThreads -> the smoke runner's EXISTING -Threads <n> (which sets
 # MLVAPP_PLAYBACK_MAX_THREADS for the app and records playbackMaxThreads in its result.json). FAIL CLOSED: the leg is INVALID
 # (WORKER_THREADS_NOT_HONOURED) unless the measured session's worker_threads= and the job's proof fields all say n.
 # PROCESSED8-MEASURED-BRANCH-HEAVY-LEG-SPEC-1 r4 (forced companion), kept through the r8 master merge: this tree's default (HEAVY) job carries the bracketed
@@ -4960,7 +4960,7 @@ class PlaybackMaxThreadsGeneratorTests(unittest.TestCase):
             requests += [(f"head-{name}", GENERATOR, shape), (f"zero-{name}", GENERATOR, [*shape, "-PlaybackMaxThreads", "0"]),
                          (f"t12-{name}", GENERATOR, [*shape, "-PlaybackMaxThreads", "12"]),
                          (f"off-{name}", off_generator, shape), (f"off-t12-{name}", off_generator, [*shape, "-PlaybackMaxThreads", "12"])]
-        requests += [(f"t{n}", GENERATOR, ["-PlaybackMaxThreads", str(n)]) for n in (1, 16, 17, -1)]
+        requests += [(f"t{n}", GENERATOR, ["-PlaybackMaxThreads", str(n)]) for n in (1, 16, 20, 21, -1)]
         cls.out = {}
         commands = []
         for key, script, extra in requests:
@@ -5052,11 +5052,12 @@ class PlaybackMaxThreadsGeneratorTests(unittest.TestCase):
         proc = run_pwsh(["-Command", script], env_extra={"MT_JOBS": "|".join(paths)})
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, ""), proc.stderr)
 
-    def test_the_cap_is_1_to_16(self) -> None:
-        for n in (1, 16):
+    def test_the_cap_is_1_to_20(self) -> None:
+        # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the job's [ValidateRange(0, 20)] on -PlaybackMaxThreads (the venue's 20 logical CPUs): 20 accepted, 21 refused.
+        for n in (1, 16, 20):
             with self.subTest(n=n):
                 self.assertIn(f" -Threads {n} ", self.job(f"t{n}"))
-        for n in (17, -1):
+        for n in (21, -1):
             with self.subTest(n=n):
                 self.assertNotEqual(self.proc[f"t{n}"].returncode, 0, f"the generator accepted -PlaybackMaxThreads {n}")
 
@@ -5575,13 +5576,14 @@ class PlaybackMaxThreadsSpecTests(unittest.TestCase):
                 want["generatorArgs"]["playbackMaxThreads"] = 12
                 self.assertEqual(spec, want)
 
-    def test_the_schema_accepts_1_to_16_and_refuses_the_rest(self) -> None:
+    def test_the_schema_accepts_1_to_20_and_refuses_the_rest(self) -> None:
+        # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the bound is the venue's 20 logical CPUs (20 accepted, 21 refused); 16 stays accepted.
         import jsonschema
         spec = json.loads((DV / next(iter(THREADS_LEGS))).read_text(encoding="utf-8"))
-        for n in (1, 16):
+        for n in (1, 16, 20):
             with self.subTest(n=n):
                 jsonschema.validate(dict(spec, generatorArgs=dict(spec["generatorArgs"], playbackMaxThreads=n)), self.schema)
-        for bad in (0, 17, -1, "12", 12.5, True):
+        for bad in (0, 21, -1, "12", 12.5, True):
             with self.subTest(bad=bad), self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(dict(spec, generatorArgs=dict(spec["generatorArgs"], playbackMaxThreads=bad)), self.schema)
 
