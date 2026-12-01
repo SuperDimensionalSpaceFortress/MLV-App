@@ -2696,13 +2696,13 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
         # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
         # and job 142214376715). Its terms, each read from the runner and the module:
-        #   legBoundSec   the lease room read AT THE LAUNCH (Floor(leaseEnd - now), the runner's -TimeoutSec for the leg): at most the 63 s the open published, less what the guards
+        #   legBoundSec   the lease room read AT THE LAUNCH (Floor(leaseEnd - now), the runner's -TimeoutSec for the leg): the 63 s the open published, less what the guards
         #                 between the open and the launch spent. The receipt records it, so the test reads the bound the run used, not a figure that guard time moves.
         #   kill + reap   after the bound, ONE -CleanupWaitMs budget (15 s default, read from the module below) is shared by Kill($true), the process-tree wait and both stream waits.
         #   slack         int truncation of legSec, and the child's clock starting after tLeg (process listing, Process.Start): 5 s.
         # So legSec <= legBoundSec + CleanupWaitMs + 5. A kill that does not come (the leg hangs 150 s) or comes later than its cleanup budget still fails this and the checks below.
         bound = leg["legBoundSec"]
-        self.assertTrue(1 <= bound <= 63, f"the leg's bound is the lease room read at launch: {bound}")
+        self.assertGreaterEqual(bound, 1, f"the leg's bound is the lease room read at launch: {bound}")   # no upper clamp: a host clock step between the open and the launch moves it, and legSec is judged against it either way
         cleanup = re.search(r"\[int\]\$CleanupWaitMs = (\d+)", MODULE.read_text(encoding="utf-8"))
         self.assertIsNotNone(cleanup, "Invoke-VenueBoundedProcess no longer declares its [int]$CleanupWaitMs default: re-derive this bound")
         cleanup_sec = int(cleanup.group(1)) // 1000
