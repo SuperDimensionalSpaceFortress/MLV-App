@@ -494,12 +494,17 @@ TEST(PlaybackBackendWiring, ApplyAtStartupMakesNoCudaCallWhenSuppressedAndLogsOn
 {
     const QString src = readRepoFile(QStringLiteral("platform/qt/PlaybackBackend.cpp"));
     const int suppressed = src.indexOf(QStringLiteral("llrpGpuCudaSuppressed()"));
-    const int preload = src.indexOf(QStringLiteral("llrpGpuPlaybackReconPreloadBackend("));
+    // r2 (adversary A1, key3 H6 on d1312e56): the probe creates the backend the bundle pins, by name; the environment-resolved
+    // preload (which an inherited MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _RECON_BACKEND / _EXPORT_BACKEND steers) is not used
+    const int preload = src.indexOf(QStringLiteral("llrpGpuPlaybackReconProbeBackend( CrashForensics::kCudaPlaybackReconBackendName, "));
     const int needed = src.indexOf(QStringLiteral("probeNeeded("));
     ASSERT_TRUE(needed > 0);
     ASSERT_TRUE(suppressed > needed);
     ASSERT_TRUE(preload > suppressed);
-    ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconPreloadBackend("))));
+    ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconProbeBackend("))));
+    ASSERT_EQ(0, static_cast<int>(src.count(QStringLiteral("llrpGpuPlaybackReconPreloadBackend("))));
+    const QString cf = readRepoFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
+    ASSERT_TRUE(cf.contains(QStringLiteral("\"MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED\", kCudaPlaybackReconBackendName }")));
     ASSERT_TRUE(src.contains(QStringLiteral("CrashForensics::applyCudaPlaybackProfilingEnvironment(true)")));
     ASSERT_TRUE(src.contains(QStringLiteral("CrashForensics::applyCudaPlaybackBackendEnvironment(true)")));
     ASSERT_EQ(1, static_cast<int>(src.count(QStringLiteral("\"playback_backend setting="))));
