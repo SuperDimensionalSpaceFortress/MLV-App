@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QJsonDocument>
+#include <QPair>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QStringView>
@@ -125,7 +126,10 @@ static const QRegularExpression *recordGrammar( const QString &tag )
         { QStringLiteral("DONE"), QRegularExpression( QStringLiteral("^(.+) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"), dot ) },
         { QStringLiteral("FRAME"), QRegularExpression( QStringLiteral("^(.+) (\\S+/\\S+)$"), dot ) },
         { QStringLiteral("RENDER_PROGRESS"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) elapsed=(\\S+)$"), dot ) },
-        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) partial_removed=(\\S+)$"), dot ) },
+        /* r5 (fable r4 B1): partial_removed is the partial file's path, <output dir>/<clip>.mlvapp-partial.<ext>
+         * (BatchRunner.cpp:614, BatchRenderedVideoPlan.cpp:3173-3188), last on the line: it runs to the end, spaces and
+         * all; the counts are the runner's two integers */
+        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.+) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot ) },
         /* r3 (adversary 07b6b322 A1): container_probe is the probe executable's path (BatchRunner.cpp:810), spaces and all */
         { QStringLiteral("RENDER_VERIFIED"), QRegularExpression( QStringLiteral(
               "^(.+) decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ "
@@ -536,6 +540,35 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         QString separator;
         if( tag == QStringLiteral("RENDER_START") ) { tailKey = QStringLiteral("out"); separator = QStringLiteral(" codec="); }
         else if( tag == QStringLiteral("RENDER_AUDIO_DROPPED") ) { tailKey = QStringLiteral("reason"); separator = QStringLiteral(" reason="); }
+        /* r5 (fable r4 B1): RENDER_CANCELLED ends with partial_removed=<path>, and that path carries the clip name
+         * (BatchRunner.cpp:614), so it runs to the end of the line; a " key=" inside it is never a field */
+        else if( tag == QStringLiteral("RENDER_CANCELLED") ) tailKey = QStringLiteral("partial_removed");
+        /* r5 (fable r4 B1, face 1): with no current clip, the clip ends where the record's fixed fields
+         * " frames=<n>/<m> partial_removed=" start. Where they occur more than once (the clip name holds them, and so does
+         * the path, which carries the clip), the boundary is a guess the event names (clipAmbiguous): the last place whose
+         * path carries the clip before it, else the last place. */
+        if( tag == QStringLiteral("RENDER_CANCELLED") && !restStartsWithClip )
+        {
+            static const QRegularExpression fixedFields( QStringLiteral(" frames=\\d+/\\d+ partial_removed=") );
+            QVector<QPair<int, int>> places; /* start, end */
+            for( QRegularExpressionMatchIterator it = fixedFields.globalMatch( rest ); it.hasNext(); )
+            {
+                const QRegularExpressionMatch m = it.next();
+                if( m.capturedStart( 0 ) > 0 ) places.append( qMakePair( m.capturedStart( 0 ), m.capturedEnd( 0 ) ) );
+            }
+            if( !places.isEmpty() )
+            {
+                int pick = places.size() - 1;
+                if( places.size() > 1 )
+                {
+                    for( int i = places.size() - 1; i >= 0; --i )
+                        if( rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
+                    o.insert( QStringLiteral("clipAmbiguous"), true );
+                }
+                clip = rest.left( places.at( pick ).first );
+                afterClip = rest.mid( places.at( pick ).first + 1 );
+            }
+        }
         /* r3 (adversary r2b A1, sibling :411-421): no current clip: the clip runs, whole, to the record's first field
          * (codec= / reason=), and where that field's key occurs again the boundary is a guess the event names */
         const int separatorAt = separator.isEmpty() || restStartsWithClip ? -1 : rest.indexOf( separator );

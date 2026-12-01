@@ -21,13 +21,25 @@ static QString windowsFolderKey( const QString &name )
     return n.toCaseFolded();
 }
 
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 r5 (adversary r4b A1, BATCH-JOB-NULL-FIELD-REFUSE-1): a JSON null is a value of the
+ * wrong type, never "absent": "skipErrors":null used to export with the default. It refuses the job naming the field;
+ * a field left out still takes its default. toJson never writes a null. */
+static bool refuseNull( const QJsonValue &v, const char *key, QString *error, const char *prefix )
+{
+    if( !v.isNull() ) return false;
+    if( error ) *error = QStringLiteral("job field '%1%2' is null; leave it out to take the default")
+                             .arg( QLatin1String( prefix ), QLatin1String( key ) );
+    return true;
+}
+
 /* fable key3 B2: a job field is validated like the typed flag it stands for. A field of the wrong JSON type
  * or out of range refuses the job (exit 2, naming the field) instead of falling back to a default. */
 static bool readString( const QJsonObject &o, const char *key, const QString &fallback, QString *out, QString *error,
                         const char *prefix = "" )
 {
     const QJsonValue v = o.value( QLatin1String( key ) );
-    if( v.isUndefined() || v.isNull() ) { *out = fallback; return true; }
+    if( refuseNull( v, key, error, prefix ) ) return false;
+    if( v.isUndefined() ) { *out = fallback; return true; }
     if( !v.isString() )
     {
         if( error ) *error = QStringLiteral("job field '%1%2' must be a string").arg( QLatin1String( prefix ), QLatin1String( key ) );
@@ -40,7 +52,8 @@ static bool readString( const QJsonObject &o, const char *key, const QString &fa
 static bool readBool( const QJsonObject &o, const char *key, bool *out, QString *error, const char *prefix = "" )
 {
     const QJsonValue v = o.value( QLatin1String( key ) );
-    if( v.isUndefined() || v.isNull() ) { *out = false; return true; }
+    if( refuseNull( v, key, error, prefix ) ) return false;
+    if( v.isUndefined() ) { *out = false; return true; }
     if( !v.isBool() )
     {
         if( error ) *error = QStringLiteral("job field '%1%2' must be true or false").arg( QLatin1String( prefix ), QLatin1String( key ) );
@@ -50,13 +63,14 @@ static bool readBool( const QJsonObject &o, const char *key, bool *out, QString 
     return true;
 }
 
-/* A whole number in [0, max]; absent or null reads as 0 (unset). Checked before any cast, so 1e20 never
- * reaches an out-of-range double-to-integer conversion. */
+/* A whole number in [0, max]; absent reads as 0 (unset), null is refused (r5, adversary r4b A1). Checked before any
+ * cast, so 1e20 never reaches an out-of-range double-to-integer conversion. */
 static bool readCount( const QJsonObject &o, const char *key, double max, uint32_t *out, QString *error,
                        const char *prefix = "" )
 {
     const QJsonValue v = o.value( QLatin1String( key ) );
-    if( v.isUndefined() || v.isNull() ) { *out = 0u; return true; }
+    if( refuseNull( v, key, error, prefix ) ) return false;
+    if( v.isUndefined() ) { *out = 0u; return true; }
     const double d = v.isDouble() ? v.toDouble() : -1.0;
     if( !v.isDouble() || !std::isfinite( d ) || d < 0.0 || d > max || std::floor( d ) != d )
     {
@@ -91,7 +105,8 @@ bool fromJson( const QByteArray &json, BatchJob *job, QString *error )
 
     BatchJob j;
     const QJsonValue renderedValue = o.value( QStringLiteral("rendered") );
-    if( !renderedValue.isUndefined() && !renderedValue.isNull() && !renderedValue.isObject() )
+    if( refuseNull( renderedValue, "rendered", error, "" ) ) return false;
+    if( !renderedValue.isUndefined() && !renderedValue.isObject() )
     {
         if( error ) *error = QStringLiteral("job field 'rendered' must be an object");
         return false;

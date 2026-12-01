@@ -167,6 +167,16 @@ static bool nativeTernaryTakes( const QByteArray &bytes )
  * exact step per expression instead of a whole grade per expression; applyGrade still calls it, unchanged. */
 void ReceiptGradeApplier::applyTransferFunction( processingObject_t *processing, const QString &text, ReceiptGradeResult *result )
 {
+    /* r5 (fable r4 hardening, RECEIPT-GRADE-APPLY-TRANSFER-FUNCTION-NULL-GUARD-1): the public step guards its own
+     * inputs, as applyGrade guards before it. No result: nothing is applied (a refusal would have nowhere to go). No
+     * engine: the typed refusal. An empty text is no function: the engine keeps the one it had, as in applyGrade. */
+    if( !result ) return;
+    if( !processing )
+    {
+        result->unsupported << QStringLiteral("transfer-function-invalid:%1").arg( text );
+        return;
+    }
+    if( text.isEmpty() ) return;
     QByteArray tf = localPathBytes( text );
     if( !nativeTernaryTakes( tf ) || processingSetTransferFunction( processing, tf.data() ) != 0 )
         result->unsupported << QStringLiteral("transfer-function-invalid:%1").arg( text );
