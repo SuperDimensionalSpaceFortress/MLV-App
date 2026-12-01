@@ -19,16 +19,23 @@
 #include <QRect>
 #include <QSize>
 #include <QString>
+#include <QVariant>
 #include <QtGlobal>
 
 namespace look_label
 {
 
-/*! \brief The persisted "Show Look Label in Fullscreen" setting. Shown by default. */
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: the "Fullscreen Label Size" preset, a scale of the 1/54 surface height (fontPixels). */
+enum class SizePreset { Small = 0, Medium, Large };
+
+/*! \brief The persisted "Show Look Label in Fullscreen" setting. Shown by default.
+ *  LOOK-LABEL-FONT-SETTINGS-1: and the label size preset, Medium (today's size) by default. */
 namespace Settings
 {
     inline constexpr const char * kKeyShowInFullscreen() { return "Playback/ShowLookLabelInFullscreen"; }
     inline constexpr bool kDefaultShowInFullscreen() { return true; }
+    inline constexpr const char * kKeyLabelSize() { return "Playback/LookLabelSize"; }
+    inline constexpr SizePreset kDefaultLabelSize() { return SizePreset::Medium; }
 }
 
 /*! \brief The flavor's name as the user reads it, from its machine spelling (lookAssistFlavorName:
@@ -285,11 +292,80 @@ inline bool fullscreenOverlayShown( bool fullscreen, bool showInFullscreenSettin
     return fullscreen && showInFullscreenSetting;
 }
 
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: Small 0.75x, Medium 1x, Large 1.5x. */
+inline double sizePresetScale( SizePreset preset )
+{
+    switch( preset )
+    {
+    case SizePreset::Small: return 0.75;
+    case SizePreset::Medium: return 1.0;
+    case SizePreset::Large: return 1.5;
+    }
+    return 1.0;
+}
+
+/*! \brief Text height in device pixels for a surface of this device-pixel height at a size preset: about 1/54 of it
+ *  times the preset's scale, scaled first and then clamped to 14..64, so no preset draws a label larger than the 64 px
+ *  that was always the most. Medium is exactly the one-argument size (h * 1.0 is exact in double). */
+inline int fontPixels( int surfaceHeightPx, SizePreset preset )
+{
+    return qBound( 14, qRound( surfaceHeightPx * sizePresetScale( preset ) / 54.0 ), 64 );
+}
+
 /*! \brief Text height in device pixels for a surface of this device-pixel height: about 1/54 of it
- *  (40 px on a 2160-line panel, 20 px on 1080), never under 14 or over 64. Small and readable from a sofa. */
+ *  (40 px on a 2160-line panel, 20 px on 1080), never under 14 or over 64. Small and readable from a sofa.
+ *  LOOK-LABEL-FONT-SETTINGS-1: the Medium preset. */
 inline int fontPixels( int surfaceHeightPx )
 {
-    return qBound( 14, qRound( surfaceHeightPx / 54.0 ), 64 );
+    return fontPixels( surfaceHeightPx, SizePreset::Medium );
+}
+
+/*! \brief "small" | "medium" | "large", the persisted spelling of a preset. */
+inline const char *sizePresetToken( SizePreset preset )
+{
+    switch( preset )
+    {
+    case SizePreset::Small: return "small";
+    case SizePreset::Medium: return "medium";
+    case SizePreset::Large: return "large";
+    }
+    return "medium";
+}
+
+/*! \brief A token (case and surrounding space ignored) is its preset's index; anything else is -1, no preset. */
+inline int sizePresetFromToken( const QString &value )
+{
+    const QString token = value.trimmed().toLower();
+    if( token == QLatin1String( "small" ) ) return static_cast<int>( SizePreset::Small );
+    if( token == QLatin1String( "medium" ) ) return static_cast<int>( SizePreset::Medium );
+    if( token == QLatin1String( "large" ) ) return static_cast<int>( SizePreset::Large );
+    return -1;
+}
+
+/*! \brief A preset index from sizePresetFromToken; -1 (or anything out of range) is the default, Medium. */
+inline SizePreset sizePresetResolve( int value )
+{
+    if( value >= static_cast<int>( SizePreset::Small ) && value <= static_cast<int>( SizePreset::Large ) )
+        return static_cast<SizePreset>( value );
+    return Settings::kDefaultLabelSize();
+}
+
+/*! \brief The one process-wide preset both fullscreen surfaces read (GraphicsZoomView, GpuDisplayWindow). GUI thread only:
+ *  both surfaces draw on it, and MainWindow sets it at the settings read and from the menu. */
+inline SizePreset &activeSizePresetStorage()
+{
+    static SizePreset preset = SizePreset::Medium;
+    return preset;
+}
+
+inline SizePreset activeSizePreset()
+{
+    return activeSizePresetStorage();
+}
+
+inline void setActiveSizePreset( SizePreset preset )
+{
+    activeSizePresetStorage() = preset;
 }
 
 /*! \brief Gap between the label and the surface's right and bottom edges, in device pixels. */
@@ -339,6 +415,23 @@ inline void showInFullscreenWriteToSettings( bool show )
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( Settings::kKeyShowInFullscreen(), show );
+}
+
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: the persisted size preset. Only a string token is read: absent, an unknown word,
+ *  a number or a list is Medium. */
+inline SizePreset labelSizeFromSettings()
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    const QVariant value = set.value( Settings::kKeyLabelSize() );
+    // userType(), not the Qt 6 only typeId(): the Intel macOS release still builds with Qt 5 (adversary r1 A1).
+    if( value.userType() != QMetaType::QString ) return Settings::kDefaultLabelSize();
+    return sizePresetResolve( sizePresetFromToken( value.toString() ) );
+}
+
+inline void labelSizeWriteToSettings( SizePreset preset )
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    set.setValue( Settings::kKeyLabelSize(), QString::fromLatin1( sizePresetToken( preset ) ) );
 }
 
 } // namespace look_label

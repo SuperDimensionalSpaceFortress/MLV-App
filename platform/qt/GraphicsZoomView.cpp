@@ -120,7 +120,7 @@ QRect GraphicsZoomView::refreshLookLabelPixmap()
     if( m_lookLabelText.isEmpty() ) return QRect();
     const qreal dpr = viewport()->devicePixelRatioF();
     const QSize deviceSize( qRound( viewport()->width() * dpr ), qRound( viewport()->height() * dpr ) );
-    const int fontPx = look_label::fontPixels( deviceSize.height() );
+    const int fontPx = look_label::fontPixels( deviceSize.height(), look_label::activeSizePreset() );
     if( m_lookLabelPixmapText != m_lookLabelText || m_lookLabelPixmapFontPx != fontPx || m_lookLabelPixmapDpr != dpr )
     {
         m_lookLabelPixmap = QPixmap::fromImage( renderLookLabelOverlayImage( m_lookLabelText, fontPx ) );
@@ -154,7 +154,7 @@ void GraphicsZoomView::paintLookLabel(QPainter *painter)
 
     const qreal dpr = viewport()->devicePixelRatioF();
     const QSize deviceSize( qRound( viewport()->width() * dpr ), qRound( viewport()->height() * dpr ) );
-    const int fontPx = look_label::fontPixels( deviceSize.height() );
+    const int fontPx = look_label::fontPixels( deviceSize.height(), look_label::activeSizePreset() );
     if( refreshLookLabelPixmap().isEmpty() ) return;
     const QRect deviceRect = lookLabelDeviceRect( deviceSize, fontPx );
     if( deviceRect.isEmpty() ) return;
