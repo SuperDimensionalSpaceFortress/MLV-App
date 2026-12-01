@@ -435,6 +435,9 @@ function New-EvidencePacket {
     if (-not [System.IO.Path]::GetExtension($packetFullPath)) {
         $packetFullPath += ".zip"
     }
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($packetFullPath)) {
+        throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $packetFullPath."
+    }
     $packetParent = Split-Path -Parent $packetFullPath
     if ($packetParent) {
         New-Item -ItemType Directory -Force -Path $packetParent | Out-Null

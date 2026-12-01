@@ -306,6 +306,12 @@ $packetFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathF
 if (-not [System.IO.Path]::GetExtension($packetFullPath)) {
     $packetFullPath += ".zip"
 }
+# Compress-Archive has no literal form: [ ] * ? in either path select some OTHER directory.
+foreach ($archivePath in @($packetFullPath, $runRootResolved)) {
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($archivePath)) {
+        throw "Refusing to package: Compress-Archive would expand the wildcard characters in $archivePath."
+    }
+}
 
 $manifestPath = Join-Path $runRootResolved "local-cuda-proof-packet-manifest.json"
 Assert-DistinctProofPaths -Paths ([ordered]@{

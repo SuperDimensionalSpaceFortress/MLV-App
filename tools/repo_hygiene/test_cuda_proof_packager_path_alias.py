@@ -161,6 +161,39 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
                 self.assertIn(f"if (-not [System.IO.Path]::GetExtension({var})) {{", text)
                 self.assertIn(f"{var} += \".zip\"", text)
 
+    # ---- r1 adversary 795471dd A1 (+ advisory A2): Compress-Archive has no literal path form -----
+
+    def test_r1b_a1_wildcard_packet_parent_is_refused_before_it_selects_another_dir(self) -> None:
+        run = self.make_run("run")
+        (self.tmp / "a").mkdir()
+        (self.tmp / "[a]").mkdir()
+        proc = self.package("-RunRoot", str(run), "-ReportPath", str(self.tmp / "a" / "report.md"),
+                            "-PacketPath", str(self.tmp / "[a]" / "report.json"))
+        self.assert_refused_and_report_intact(proc, self.tmp / "a" / "report.json")
+
+    def test_r1b_a2_wildcard_run_root_is_refused_before_it_packages_another_dir(self) -> None:
+        run = self.make_run("[a]")
+        (self.tmp / "a").mkdir()
+        (self.tmp / "a" / "decoy.txt").write_text("WRONG RUN", encoding="utf-8")
+        packet = self.tmp / "packet.zip"
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertFalse(packet.exists())
+
+    def test_r1b_a1_every_compress_archive_destination_refuses_wildcards(self) -> None:
+        for rel, var in (
+            ("tools/profiling/package-local-cuda-proof-result.ps1", "$archivePath"),
+            ("tools/profiling/run-ultramagnus-p3-validation.ps1", "$packetFullPath"),
+            ("tools/profiling/invoke-ultramagnus-cdng-export-evidence.ps1", "$RemotePacketPath"),
+            ("tools/profiling/export-release-cuda-dogfood-kit.ps1", "$zipPath"),
+            ("tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1", "$stagedPkgPath"),
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(rel=rel):
+                self.assertIn(f"[System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters({var})", text)
+
     def test_distinct_destinations_still_package(self) -> None:
         run = self.make_run("proof-run")
         packet = self.tmp / "packet.zip"

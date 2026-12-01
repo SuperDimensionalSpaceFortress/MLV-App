@@ -420,6 +420,9 @@ try {
     # against what was in the release dir (Compress-Archive -Path dir\* omits a file with the Hidden attribute).
     $releaseExeSha = Get-ShaLower $releaseExe
     $releaseExeBytes = ([System.IO.FileInfo]::new($releaseExe)).Length
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($stagedPkgPath)) {
+        throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $stagedPkgPath."
+    }
     if (Test-Path -LiteralPath $stagedPkgPath) { Remove-Item -LiteralPath $stagedPkgPath -Force }
     Compress-Archive -Path (Join-Path $releaseDir '*') -DestinationPath $stagedPkgPath -Force
     Copy-Item -LiteralPath $releaseExe -Destination $stagedExePath -Force
