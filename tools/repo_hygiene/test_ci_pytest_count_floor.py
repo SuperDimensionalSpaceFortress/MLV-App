@@ -688,6 +688,14 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         problems = self.run_pytest(suite=suite, files={"other_step_tests.py": foreign})
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
 
+    def test_foreign_source_compiled_under_this_steps_file_name_is_foreign(self) -> None:
+        # Adversary pass 10 A2 on 04caab88 (literal input, 6 functions for 43): this step's file
+        # compiles another file's text under its own __file__, so co_filename names this step's file.
+        suite = ("from pathlib import Path\n"
+                 "exec(compile(Path(__file__).with_name('other_step_tests.py').read_text(encoding='utf-8'), __file__, 'exec'))\n")
+        problems = self.run_pytest(suite=suite, files={"other_step_tests.py": self.FOREIGN})
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
     def test_decorated_and_inherited_tests_still_count_as_ran(self) -> None:
         # The other side of r4's binding: a mock.patch-decorated function or method runs its own
         # code through the decorator, and a TestCase method inherited from a mixin in the same file
@@ -826,6 +834,29 @@ class CommittedBaselineTests(unittest.TestCase):
             'skipped="1" tests="44"', 'skipped="0" tests="43"'), data, record), [])
         problems = floor_module().floor_problems(step, report, data, record)
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+
+    def test_a_directory_named_after_a_pinned_test_file_is_not_that_file(self) -> None:
+        # Adversary pass 10 A1 on 04caab88 (literal input): tools/coordination/test_demote_factory_
+        # bridge/foreign_tests.py spells tools.coordination.test_demote_factory_bridge.foreign_tests,
+        # which the pinned module name matched as a package prefix. A pinned name that is a .py file
+        # owns that file's rows only, not a directory beside it.
+        data = self.load()
+        foreign = "tools.coordination.test_demote_factory_bridge.foreign_tests"
+        rows = [{"module": foreign, "code": foreign, "key": f"{foreign}||fn{i}|", "reached": True, "called": True,
+                 "skipped": False, "failed": False} for i in range(43)]
+        record = json.dumps({"schema": "ci-pytest-floor-record.v2", "tests": rows})
+        cases = "".join(f'<testcase classname="{foreign}" name="test_foreign_{i}" time="0.01" />' for i in range(43))
+        report = (
+            '<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" '
+            f'errors="0" failures="0" skipped="0" tests="43" time="1">{cases}</testsuite></testsuites>'
+        )
+        problems = floor_module().floor_problems("shard8-demote-factory-bridge", report, data, record)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        # The pinned file itself, and a class inside it in the junit classname, are still the step's.
+        demote = "tools.coordination.test_demote_factory_bridge"
+        own = record.replace(foreign, demote)
+        self.assertEqual(floor_module().floor_problems(
+            "shard8-demote-factory-bridge", report.replace(foreign, demote + ".DemoteTests"), data, own), [])
 
     def test_baseline_problems_refuses_a_floor_lowered_without_a_measurement(self) -> None:
         data = self.load()
