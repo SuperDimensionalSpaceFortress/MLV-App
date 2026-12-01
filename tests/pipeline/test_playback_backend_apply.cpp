@@ -25,6 +25,7 @@ extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
 extern "C" int llrpResetGpuExportBackendForTesting(void);
 extern "C" int llrpGpuExportBackendAttemptedForTesting(void);
 extern "C" int llrpSetGpuReconCreateForTesting(void *(*create)(const char *backend_name));
+extern "C" int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
 
 #define ASSERT_QSTR_EQ(EXPECTED, ACTUAL) \
     ASSERT_EQ(std::string(QString(EXPECTED).toStdString()), std::string(QString(ACTUAL).toStdString()))
@@ -428,6 +429,43 @@ TEST(PlaybackBackendApply, WithNoDeviceTheProbeStillExaminesCudaAndClearsTheInhe
     ASSERT_TRUE(playback_backend::sessionProbe().cuda == playback_backend::Probe::Cuda::Unavailable);
     assertBackendRows(false);
     ASSERT_TRUE(playback_backend::sessionDecision().fellBack);
+}
+
+// r3, adversary A1 (f867c3a9): the startup probe's create fails on a device loss (cudaGetDeviceCount 702). The DLL's note
+// reaches the released notes (llrawproc_gpu_export_backend_release keeps it); the guarded check must classify it before
+// its unlock, so the flag is set and no later availability check (the export's, the preload) calls into CUDA again.
+// A code that is not a device loss (2, out of memory) leaves the flag clear. Only the DLL load and its create are seamed.
+int g_createNotesCode = 0;
+
+void *createThatNotesACodeAndFails(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    llrpNoteReleasedCudaErrorForTesting(0, g_createNotesCode);   // what igpu_recon_create's create:device_count noted
+    return nullptr;
+}
+
+TEST(PlaybackBackendApply, ADeviceLossInTheStartupProbesCreateSuppressesBeforeTheUnlock)
+{
+    for (const int code : {702, 2})
+    {
+        Scope scope;
+        llrpNoteReleasedCudaErrorForTesting(-1, 0);
+        llrpSetGpuDeviceLossClassifier(&GpuDeviceLossBreaker::classifyDeviceLossCodeForBackend);
+        g_createdNames.clear();
+        g_createNotesCode = code;
+        llrpSetGpuReconCreateForTesting(createThatNotesACodeAndFails);
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        playback_backend::applyAtStartup(false, false);
+        const std::string created = createdNames();
+        const int suppressed = llrpGpuCudaSuppressed();
+        llrpResetGpuExportBackendForTesting();
+        llrpSetGpuReconCreateForTesting(nullptr);
+        llrpSetGpuDeviceLossClassifier(nullptr);
+        llrpNoteReleasedCudaErrorForTesting(-1, 0);
+        g_createdNames.clear();
+        ASSERT_EQ(std::string("[cuda]"), created);
+        ASSERT_EQ(code == 702 ? 1 : 0, suppressed);
+    }
 }
 
 // r2: a real external override (no GUI-managed marker) is still the user's request: unmanaged, untouched, never probed.
