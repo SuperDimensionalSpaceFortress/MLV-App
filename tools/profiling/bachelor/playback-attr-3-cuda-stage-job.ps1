@@ -52,7 +52,8 @@
 # STAGE-JOB-MANIFEST-DLLPAIR-SHA-1: the INCOMING manifest is judged first, by that same rule, once the stage lock is held and before the guard reads the cache. One the leg job
 # would refuse (no well-formed dllPairManifestSha256, another sourceCommit, a non-boolean pendingSymbolPresence, unparseable) prints
 # STAGE_REFUSED_INCOMING_MANIFEST sha=<12> reason=<ATTRCUDA_BUILD_MANIFEST_*> and exits 8 (step incomingManifestJudge), writing nothing and leaving the cache and the inbox as they were;
-# incoming bytes that are not the baked ones are STAGE_REFUSED_INCOMING_UNREADABLE (exit 7), never a pass.
+# incoming bytes that are not the baked ones are STAGE_REFUSED_INCOMING_UNREADABLE (exit 7), never a pass. A manifest that is not JSON at all is refused earlier, at the arrival
+# read, as manifestBinding (exit 5); the judge's "unparseable" is JSON that parses but is not a build manifest.
 
 [CmdletBinding()]
 param(

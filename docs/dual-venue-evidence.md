@@ -720,7 +720,8 @@ pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueStageNightly.ps1 [-
   leg job's own `Assert-AttrCudaBuildManifest` on the manifest it is about to publish. One the leg would refuse (no well-formed
   `dllPairManifestSha256`, another `sourceCommit`, a non-boolean `pendingSymbolPresence`, unparseable) prints
   `STAGE_REFUSED_INCOMING_MANIFEST sha=<12> reason=<code>` and exits 8 (step `incomingManifestJudge`), before any cache write and whatever the cache
-  holds. Bytes that are not the ones the job was baked for are `STAGE_REFUSED_INCOMING_UNREADABLE`, exit 7, never a pass.
+  holds. Bytes that are not the ones the job was baked for are `STAGE_REFUSED_INCOMING_UNREADABLE`, exit 7, never a pass. A manifest that is not JSON at
+  all never reaches the judge: the arrival read refuses it first as `manifestBinding`, exit 5, with nothing written.
 - The receipt row (`<main checkout>\.claude-state\dual-venue\stage-nightly.jsonl`, schema `mlv-app/venue-stage-nightly/v1`) records
   `buildManifestSha256` as that by-name hash. It is the exact file `Invoke-VenueBaseline.ps1` and `Invoke-VenueLeg.ps1` hash.
 - The night is reserved before it is spent. Before the first staging step, the driver appends a `STAGE_RESERVED` row (venue, `nightKey`,
