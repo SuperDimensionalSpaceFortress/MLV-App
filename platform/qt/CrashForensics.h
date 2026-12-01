@@ -95,6 +95,9 @@ void applyPerformanceFieldLogEnvironment(bool enabled);
 bool cudaPlaybackProfilingSettingsEnabled();
 void setCudaPlaybackProfilingSettingsEnabled(bool enabled);
 void applyCudaPlaybackProfilingEnvironment(bool enabled);
+/*! PLAYBACK-BACKEND-SETTING-UI-1: the user's Playback Backend setting (CUDA). Only the backend rows of the
+ * preset above (never its quality / scale / spin pins), with the same *_GUI_MANAGED semantics. */
+void applyCudaPlaybackBackendEnvironment(bool enabled);
 
 bool dngAsyncCompressionProfilingSettingsEnabled();
 int dngAsyncCompressionQueueDepthSettingsValue();

@@ -9,6 +9,7 @@
 #include "../../src/batch/CdngSequenceExport.h"
 #include "ui_MainWindow.h"
 #include "CrashForensics.h"
+#include "PlaybackBackend.h"
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
 #include "../../src/batch/LookAssistAnalysis.h"
@@ -14123,6 +14124,59 @@ void MainWindow::initGui( void )
              &MainWindow::showPerformanceProfilingDialog );
     ui->menuPlayback->addSeparator();
     ui->menuPlayback->addAction( performanceProfilingAction );
+    // PLAYBACK-BACKEND-SETTING-UI-1 (owner, 2026-12-01: "CUDA vs CPU playback needs to be a setting in the UI and enabled if a
+    // CUDA card is detected"): Auto / CUDA / CPU, built from the policy's row table (the only list of backends). The choice is
+    // decided at app start (main.cpp, playback_backend::applyAtStartup), so a change here is persisted and takes effect at
+    // the next start: no environment, route or surface changes mid-session.
+    {
+        QMenu *backendMenu = new QMenu( tr( "Playback Backend" ), ui->menuPlayback );
+        backendMenu->setObjectName( QStringLiteral( "menuPlaybackBackend" ) );
+        QActionGroup *backendGroup = new QActionGroup( backendMenu );
+        backendGroup->setExclusive( true );
+        const playback_backend::Backend storedAtStart = playback_backend::readSetting( nullptr );
+        for( int i = 0; i < playback_backend::kRowCount; ++i )
+        {
+            QAction *action = backendMenu->addAction( tr( playback_backend::kRows[i].menuText ) );
+            action->setCheckable( true );
+            action->setData( i );
+            action->setChecked( playback_backend::kRows[i].id == storedAtStart );
+            backendGroup->addAction( action );
+        }
+        backendMenu->addSeparator();
+        QAction *activeNow = backendMenu->addAction( QString() );
+        activeNow->setEnabled( false );
+        // The texts and the enabled state, from this start's probe and the CURRENT stored choice; "Active now" re-reads the
+        // session label, so a device loss during the session shows as soon as the menu opens.
+        const auto refreshBackendMenu = [backendGroup, activeNow]()
+        {
+            const playback_backend::Backend stored = playback_backend::readSetting( nullptr );
+            const playback_backend::Decision &decision = playback_backend::sessionDecision();
+            const playback_backend::Probe &probe = playback_backend::sessionProbe();
+            for( QAction *action : backendGroup->actions() )
+            {
+                const int i = action->data().toInt();
+                if( i < 0 || i >= playback_backend::kRowCount ) continue;
+                const playback_backend::Row &row = playback_backend::kRows[i];
+                action->setText( playback_backend::menuText( row, stored, decision, probe ) );
+                action->setEnabled( playback_backend::rowEnabled( row, stored, probe ) );
+                action->setChecked( row.id == stored );
+            }
+            const QString label = playback_backend::sessionLabel( decision, llrpGpuCudaSuppressed() != 0 );
+            activeNow->setText( tr( "Active now: %1" ).arg( label.isEmpty() ? tr( "automation run" ) : label ) );
+        };
+        refreshBackendMenu();
+        connect( backendMenu, &QMenu::aboutToShow, this, refreshBackendMenu );
+        connect( backendGroup, &QActionGroup::triggered, this, [this, refreshBackendMenu]( QAction *action )
+        {
+            const int i = action->data().toInt();
+            if( i < 0 || i >= playback_backend::kRowCount ) return;
+            playback_backend::writeSetting( playback_backend::kRows[i].id );
+            refreshBackendMenu();
+            statusBar()->showMessage( tr( "Playback backend set to %1; takes effect at next start" ).arg( action->text() ), 5000 );
+        } );
+        ui->menuPlayback->addMenu( backendMenu );
+    }
+    // PLAYBACK-BACKEND-SETTING-UI-1: end of the Playback Backend menu
     setupPlaybackConformMenu();
     // LOOK-LABEL-PLAYBACK-INFO-1: which info lines the fullscreen corner shows, right after "Show Look Label in
     // Fullscreen" (that switch still hides everything in fullscreen). Each persists at once and relabels.
@@ -35295,6 +35349,8 @@ playback_info_label::Facts MainWindow::playbackInfoFacts( void )
     playback_info_label::Facts facts;
     if( !m_fileLoaded || !m_pMlvObject ) return facts;   // no clip: callers show no info
     facts.gpuDisplay = gpuPreviewSurfaceActive();
+    // PLAYBACK-BACKEND-SETTING-UI-1: the backend decided at this start ("" when none was: smoke, profile), CPU once CUDA was lost.
+    facts.backend = playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0 );
     if( m_lastPresentedRequestContextValid )
     {
         GpuPlaybackPipelineStatus status = GpuPlaybackPipelineStatus::Cpu;
