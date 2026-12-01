@@ -7801,6 +7801,8 @@ function Get-AttrCudaMeasuredSessionRecordText {
     cut after its leading run of ' key=value' tokens of plain characters, so a quoted value (any quote), a bracket, the Qt " (<source path>:<line>)" location suffix or a
     key that is the tail of a longer token can never supply or overwrite a field of the record. r4: a record is one LF-separated line (one trailing CR dropped), as the app's writer separates
     records; VT, FF, NEL, U+2028, U+2029 and a lone CR stay inside their line, where the allow-list ends the record at the first of them. A key the record names twice is left out entirely (unreadable, never last-wins); a record that names session= twice is not kept at all.
+    r6: the session token (everything after session= up to the next space) is the measured session only when it is ASCII digits and ordinally equal to the id -- never a
+    culture-aware -eq/-ceq, which takes a token carrying NUL, U+00AD, U+200B, U+200C or U+FEFF as the id -- and a kept record always starts 'name session=<id>'.
     Self-contained (embedded verbatim into the job).
     #>
     [CmdletBinding()]
@@ -7825,8 +7827,12 @@ function Get-AttrCudaMeasuredSessionRecordText {
     foreach ($rawLine in $LogText.Split([char]10)) {
         $line = $rawLine -replace '\r\z', ''
         foreach ($name in $RecordName) {
-            $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>\S*)(?: |$).*)')))
-            if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {
+            $sessionMatch = @([regex]::Matches($line, ('^(?<prefix>(?:\[[^\]\r\n]*\] ){0,3})(?<body>' + [regex]::Escape($name) + ' session=(?<s>[^ ]*)(?: |$).*)')))
+            # r6 (sol r5 key B1, fable key3 r5, adversary r5 A1): the session token is the measured session only when it is EXACTLY the ASCII decimal id, compared ORDINALLY.
+            # -ceq / -eq are culture-aware: a code point with no collation weight (NUL, U+00AD, U+200B, U+200C, U+FEFF, combining marks) anywhere in the token compared equal to the id.
+            # The token is everything up to the next space, it must be ASCII digits ([0-9] in a .NET regex is the ordinal range U+0030-U+0039), and String.Equals is Ordinal.
+            if ($sessionMatch.Count -eq 1 -and ($sessionMatch[0].Groups['s'].Value -cmatch '^[0-9]+\z') -and
+                [string]::Equals($sessionMatch[0].Groups['s'].Value, $MeasuredSessionId, [StringComparison]::Ordinal)) {
                 # r2 (adversary pass 2): the record's fields are the LEADING run of ' key=value' tokens whose key is a whole plain identifier and whose value is plain characters
                 # (letters, digits, _ . : + -), each token ending at a space or the end of the line. The first token that is anything else -- a quote of ANY kind, a bracket, the
                 # Qt ' (<path>:<line>)' location suffix, a key that is the tail of a longer token such as 'diagnostic.new_frame_swap_fps=144', a value with '=' in it -- ends the
@@ -7849,6 +7855,9 @@ function Get-AttrCudaMeasuredSessionRecordText {
                     if (($recordToken -match '=') -and ($keyCounts[($recordToken -split '=', 2)[0]] -gt 1)) { continue }
                     $keptTokens += $recordToken
                 }
+                # r6: a kept record always carries its own identity -- its first field after the name is exactly session=<the id> (ordinal). A record whose session token the
+                # allow-list refused is never kept as a bare record NAME (that bare name read as "the measured session left a record" in both presence flags).
+                if (-not (($keptTokens.Count -ge 2) -and [string]::Equals([string]$keptTokens[1], ('session=' + $MeasuredSessionId), [StringComparison]::Ordinal))) { break }
                 $kept += ($keptTokens -join ' ')
                 break
             }

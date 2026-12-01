@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import random
 import tempfile
+import unicodedata
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -35,7 +36,13 @@ SWAP_READ = "$earlyAppSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -
 FOREGROUND_READ = "$displayAsleepForegroundVerification = Get-AttrCudaMeasuredSessionForegroundVerification -LogText $rawLog " + SCOPED_READ
 RECEIPT_SWAP_READ = "$appSwapTelemetry = Get-AttrCudaMeasuredSessionSwapTelemetry -LogText $rawLog " + SCOPED_READ
 RECEIPT_SWAP_GUARD = "if ($displayAsleepOverridden) { " + RECEIPT_SWAP_READ + " }"
-SESSION_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {"
+SESSION_FILTER = ("if ($sessionMatch.Count -eq 1 -and ($sessionMatch[0].Groups['s'].Value -cmatch '^[0-9]+\\z') -and\n"
+                  "                [string]::Equals($sessionMatch[0].Groups['s'].Value, $MeasuredSessionId, [StringComparison]::Ordinal)) {")
+# r6: the second, structural half of the identity rule -- a kept record always starts 'name session=<id>' (never a bare record name)
+IDENTITY_GUARD = ("                if (-not (($keptTokens.Count -ge 2) -and [string]::Equals([string]$keptTokens[1], ('session=' + $MeasuredSessionId), "
+                  "[StringComparison]::Ordinal))) { break }\n")
+# r5's culture-aware compare: the mutation that brings sol r5 B1 back
+CULTURE_FILTER = "if ($sessionMatch.Count -eq 1 -and $sessionMatch[0].Groups['s'].Value -ceq $MeasuredSessionId) {"
 
 PREFIX = "[2026-11-30T00:10:00.000Z] [INFO] [0x1b0c] "
 
@@ -906,9 +913,37 @@ class MutationTests(unittest.TestCase):
     def mutated_module(self, directory: str) -> Path:
         text = lf(MODULE.read_text(encoding="utf-8"))
         self.assertEqual(text.count(SESSION_FILTER), 1)
+        self.assertEqual(text.count(IDENTITY_GUARD), 1)
         copy = Path(directory) / "AttrCudaArtifacts.psm1"
-        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) {"), encoding="utf-8")
+        copy.write_text(text.replace(SESSION_FILTER, "if ($sessionMatch.Count -eq 1) {").replace(IDENTITY_GUARD, ""), encoding="utf-8")
         return copy
+
+    def test_mutation_back_to_the_culture_aware_compare_takes_a_tainted_token_as_the_measured_session(self) -> None:
+        # r6: put r5's -ceq back (and drop the structural guard) and sol r5 B1 returns: both presence flags true, no refusal
+        text = lf(MODULE.read_text(encoding="utf-8"))
+        swap, foreground, _ = tainted_records("2​")
+        case = "\n".join([swap, foreground])
+        self.assertEqual(run_case(OVERRIDE_SLICE, case, "2")["override"]["refusal"], REFUSAL)
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
+            copy = Path(d) / "AttrCudaArtifacts.psm1"
+            copy.write_text(text.replace(SESSION_FILTER, CULTURE_FILTER).replace(IDENTITY_GUARD, ""), encoding="utf-8")
+            got = run_case(OVERRIDE_SLICE, case, "2", module=copy)
+        self.assertIs(got["override"]["measuredSessionSwapLinePresent"], True, "the pre-fix state")
+        self.assertIsNone(got["override"]["refusal"])
+
+    def test_mutation_without_the_identity_guard_alone_still_refuses_because_the_compare_is_ordinal(self) -> None:
+        # the two halves are independent: either one alone keeps a tainted token out
+        text = lf(MODULE.read_text(encoding="utf-8"))
+        swap, foreground, _ = tainted_records("2​")
+        with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
+            copy = Path(d) / "AttrCudaArtifacts.psm1"
+            copy.write_text(text.replace(IDENTITY_GUARD, ""), encoding="utf-8")
+            only_compare = run_case(OVERRIDE_SLICE, "\n".join([swap, foreground]), "2", module=copy)
+            copy.write_text(text.replace(SESSION_FILTER, CULTURE_FILTER), encoding="utf-8")
+            only_guard = run_case(OVERRIDE_SLICE, "\n".join([swap, foreground]), "2", module=copy)
+        for got in (only_compare, only_guard):
+            self.assertEqual(got["override"]["refusal"], REFUSAL)
+            self.assertIs(got["override"]["measuredSessionSwapLinePresent"], False)
 
     def test_mutation_without_the_session_filter_a_later_session_overrules_the_measured_zero(self) -> None:
         with tempfile.TemporaryDirectory(prefix="attr3-blind-override-mut-") as d:
@@ -1037,6 +1072,55 @@ class IgnorableCharacterSessionTokenTests(unittest.TestCase):
                 cadence = got["cadence"]
                 self.assertEqual((cadence["newFrameSwapFps"], cadence["newFrameMaxGapMs"], cadence["newFrameP95GapMs"]), (59.94, 25.125, 17.5))
                 self.assertEqual(cadence["sessionId"], MEASURED_ID)
+
+    def test_generated_tokens_with_inserted_code_points_agree_with_an_exact_oracle(self) -> None:
+        # r6 property test: real session ids with the five named characters plus a seeded sample of Unicode Cf / Mn / Zs code points inserted at random positions (some
+        # cases also carry the measured session's real records first). The oracle: a record is session N iff its session field is exactly the ASCII decimal string N.
+        rng = random.Random(94906)
+        pool = [cp for cp in range(0x80, 0xE0080) if unicodedata.category(chr(cp)) in ("Cf", "Mn", "Zs")]
+        inserts = list(IGNORABLE_CHARACTERS) + [chr(cp) for cp in rng.sample(pool, 60)]
+        cases, truths = [], []
+        for _ in range(180):
+            measured = str(rng.choice([1, 2, 7, 12, 305, 4096]))
+            roll = rng.random()
+            if roll < 0.15:
+                token = measured
+            elif roll < 0.25:
+                token = str(int(measured) + rng.choice([1, 10, 100]))
+            else:
+                token = measured
+                for _ in range(rng.choice([1, 1, 2])):
+                    at = rng.randint(0, len(token))
+                    token = token[:at] + rng.choice(inserts) + token[at:]
+            new_frame = rng.randint(1, 500)
+            records = [f"playback_smoke.gpu_window_swaps session={token} telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps={new_frame} new_frame_swap_fps=59.940",
+                       FOREGROUND_RECORD.replace("session=2", "session=" + token), f"playback_smoke.gate session={token} frames_presented={new_frame + 1000}"]
+            rng.shuffle(records)
+            real = None
+            if token != measured and rng.random() < 0.3:
+                real = rng.randint(1, 500)
+                records = [f"playback_smoke.gpu_window_swaps session={measured} telemetry_enabled=1 window_active=1 swaps=240 new_frame_swaps={real} new_frame_swap_fps=59.940",
+                           FOREGROUND_RECORD.replace("session=2", "session=" + measured), f"playback_smoke.gate session={measured} frames_presented={real + 1000}"] + records
+            lead = rng.choice(["", PREFIX])
+            cases.append({"log": "\n".join(lead + record for record in records), "session": measured})
+            exact = token.isascii() and token.isdigit() and token == measured
+            truths.append({"token": token, "count": new_frame if exact else real})
+        self.assertGreater(sum(1 for t in truths if t["count"] is None), 60, "the generator must produce many tainted-only cases")
+        for case, truth, got in zip(cases, truths, run_module_reads(cases)):
+            label = ascii(truth["token"]) + " measured=" + case["session"]
+            with self.subTest(token=label):
+                if truth["count"] is None:
+                    self.assertEqual((got["swapText"], got["gateText"], got["foregroundText"]), ("", "", ""), label)
+                    self.assertEqual((got["swaps"]["source"], got["swaps"]["swapCount"], got["swaps"]["sessionLinePresent"]), (None, None, False), label)
+                    self.assertEqual((got["foreground"]["verified"], got["foreground"]["sessionLinePresent"]), (False, False), label)
+                    continue
+                for text in (got["swapText"], got["gateText"], got["foregroundText"]):
+                    for kept in text.split("\n"):
+                        self.assertEqual(kept.split(" ")[1], "session=" + case["session"], label)
+                self.assertEqual((got["swaps"]["source"], got["swaps"]["newFrameSwapCount"], got["swaps"]["sessionLinePresent"]), ("gpu_window_swaps", truth["count"], True), label)
+                self.assertEqual(got["gateText"], f"playback_smoke.gate session={case['session']} frames_presented={truth['count'] + 1000}", label)
+                self.assertEqual(got["swaps"]["appCadence"]["newFrameSwapFps"], 59.94, label)
+                self.assertEqual((got["foreground"]["verified"], got["foreground"]["sessionLinePresent"]), (True, True), label)
 
 
 if __name__ == "__main__":
