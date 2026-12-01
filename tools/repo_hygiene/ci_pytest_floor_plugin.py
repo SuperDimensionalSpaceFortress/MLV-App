@@ -322,8 +322,10 @@ class _Bodies:
     adversary r4b A1: keyed by ``id(code)``, 43 equivalent ``code.replace()`` copies of one test were
     43 tests). A body is a function of the file's text, so its identity is read from the source code
     object it matches, never from the object itself: the file's dotted module (resolved against the
-    invocation directory), the matched function's qualified name and first line, its ordinal among
-    the file's functions of that name at that line, and the digest of its plain compile. The plain
+    invocation directory), the matched function's qualified name and first line, the source span of
+    the node that defines it (``_spans``) and its ordinal among the file's functions of that name,
+    line and span, and the digest of its plain compile (of its own compile when the plain compile has
+    no function from that node, as for a lambda inside ``assert True or ...``). The plain
     compile and pytest's assert-rewritten compile of one function are one body, and so is every
     equivalent copy of either."""
 
@@ -334,6 +336,7 @@ class _Bodies:
         # id(code object of a file's own compile) -> its ``_walk``; those objects live in _sources for
         # the recorder's life, so an id is never reused for another object while it is a key here.
         self._walks: dict[int, tuple[list[str], bool]] = {}
+        self._span_maps: dict[int, dict[int, str]] = {}  # id(module code in _sources) -> ``_spans``
 
     def _own_walk(self, own) -> tuple[list[str], bool]:  # noqa: ANN001
         walked = self._walks.get(id(own))
@@ -356,17 +359,53 @@ class _Bodies:
         compiles = self._sources[code.co_filename]
         mine, exact = _walk(code)
         for module_code in compiles if exact else ():
+            spans = self._spans(module_code)
             here = [own for own in _codes_in(module_code)
                     if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
-            for ordinal, own in enumerate(here):
+            for own in here:
                 if type(own) is types.CodeType and self._own_walk(own) == (mine, True):
-                    plain = [own for own in _codes_in(compiles[0])
-                             if own.co_name == code.co_name and own.co_firstlineno == code.co_firstlineno]
+                    # The plain counterpart is the plain compile's function defined by the SAME source
+                    # node: same name, first line and source span (adversary r7 pass 19 A1: pytest's
+                    # rewrite keeps a lambda inside `assert True or ...` that the plain compile folds
+                    # away, so an ordinal at a line paired it with the lambda beside it). The ordinal
+                    # only orders functions that share a span; a function with no plain counterpart
+                    # is its own body.
+                    span = spans.get(id(own))
+                    ordinal = next(n for n, same in enumerate(c for c in here if spans.get(id(c)) == span)
+                                   if same is own)
+                    plain_spans = self._spans(compiles[0])
+                    plain = [p for p in _codes_in(compiles[0]) if p.co_name == code.co_name
+                             and p.co_firstlineno == code.co_firstlineno and plain_spans.get(id(p)) == span]
                     body = plain[ordinal] if ordinal < len(plain) else own
                     qualname = getattr(body, "co_qualname", body.co_name)
                     return dotted, (f"body:{os.path.normcase(dotted)}:{qualname}:{body.co_firstlineno}:"
-                                    f"{ordinal}:{_digest_of(self._own_walk(body)[0])}")
+                                    f"{ordinal}:{span}:{_digest_of(self._own_walk(body)[0])}")
         return f"!source-mismatch={dotted}", f"foreign:{_digest_of(mine)}"
+
+    def _spans(self, module_code) -> dict[int, str]:  # noqa: ANN001
+        """id(function of a file's own compile) -> the source span of the node that defines it: the
+        position (line, end line, column, end column) of the instruction of its enclosing code that
+        loads it. Assert rewriting keeps the positions of the nodes it moves, so the plain and the
+        rewritten compile of one def or lambda share a span, and two lambdas on one line never do.
+        The bytecode is read unit by unit, never through ``dis.get_instructions``, which repr()s every
+        constant and raises on an int past the str digit limit (the r6 B2 class)."""
+        import dis
+
+        load_const, extended = dis.opmap["LOAD_CONST"], dis.opmap["EXTENDED_ARG"]
+        spans = self._span_maps.get(id(module_code))
+        if spans is None:
+            spans = self._span_maps[id(module_code)] = {}
+            for parent in _codes_in(module_code):
+                raw, consts = parent.co_code, parent.co_consts
+                positions = list(parent.co_positions())  # one per 2-byte code unit, caches included
+                prefix = 0
+                for unit in range(len(raw) // 2):
+                    op, arg = raw[2 * unit], raw[2 * unit + 1] | prefix
+                    prefix = arg << 8 if op == extended else 0
+                    if (op == load_const and arg < len(consts) and type(consts[arg]) is types.CodeType
+                            and unit < len(positions)):
+                        spans.setdefault(id(consts[arg]), "%s-%s.%s-%s" % tuple(positions[unit]))
+        return spans
 
 
 def _key(item, module: str, body: str) -> str:  # noqa: ANN001
