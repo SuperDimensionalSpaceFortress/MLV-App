@@ -431,6 +431,10 @@ function New-EvidencePacket {
 
     $runRootResolved = (Resolve-Path -LiteralPath $RunRoot).Path
     $packetFullPath = Resolve-RepoPath -Root $Repo -Path $PacketPath
+    # Compress-Archive appends .zip when GetExtension is empty; name the file it will really write.
+    if (-not [System.IO.Path]::GetExtension($packetFullPath)) {
+        $packetFullPath += ".zip"
+    }
     $packetParent = Split-Path -Parent $packetFullPath
     if ($packetParent) {
         New-Item -ItemType Directory -Force -Path $packetParent | Out-Null

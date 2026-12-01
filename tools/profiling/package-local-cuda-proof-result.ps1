@@ -139,7 +139,7 @@ function Invoke-ProofSummarizer {
 # CUDA-PROOF-PACKAGER-PATH-ALIAS-1: the summary and the four outputs must be distinct PHYSICAL
 # files. A SUBST, mapped-drive, 8.3 or junction spelling of one directory is the same directory,
 # so identity comes from the volume serial and file index of the file (when it exists) and of its
-# nearest existing directory, never from the spelling. Whether two names that differ only in case
+# parent directory (created first), never from the spelling. Whether two names that differ only in case
 # collide is asked of THAT directory itself; an unknown answer folds case (fails closed).
 function Initialize-PathIdentityType {
     if ('MlvProofPathIdentity' -as [type]) {
@@ -206,16 +206,11 @@ function Get-OutputPathKeys {
         $keys += "file:$fileId"
     }
     $dir = Split-Path -Parent $full
-    $rest = @(Split-Path -Leaf $full)
-    while ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
-        $rest = @(Split-Path -Leaf $dir) + $rest
-        $dir = Split-Path -Parent $dir
-    }
-    $dirId = if ($dir) { [MlvProofPathIdentity]::Identity($dir) } else { $null }
+    $dirId = if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) { [MlvProofPathIdentity]::Identity($dir) } else { $null }
     if (-not $dirId) {
         throw "Refusing to package: cannot read the physical identity of the directory holding $full."
     }
-    $tail = $rest -join '\'
+    $tail = Split-Path -Leaf $full
     if ((Get-DirectoryCaseSensitivity -Path $dir) -ne $true) {
         $tail = $tail.ToUpperInvariant()
     }
@@ -225,6 +220,14 @@ function Get-OutputPathKeys {
 
 function Assert-DistinctProofPaths {
     param([Parameter(Mandatory = $true)][System.Collections.Specialized.OrderedDictionary]$Paths)
+    # Every parent exists before the first key is taken, so no key depends on which directories
+    # happened to exist (or another process created) while the keys were being read.
+    foreach ($name in $Paths.Keys) {
+        $parent = Split-Path -Parent ([System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Paths[$name])))
+        if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+    }
     $seen = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     foreach ($name in $Paths.Keys) {
         $label = "$name ($($Paths[$name]))"
@@ -299,6 +302,10 @@ else {
     $PacketPath = Resolve-RepoPath -Root $root -Path $PacketPath
 }
 $packetFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PacketPath)
+# Compress-Archive appends .zip when GetExtension is empty; name the file it will really write.
+if (-not [System.IO.Path]::GetExtension($packetFullPath)) {
+    $packetFullPath += ".zip"
+}
 
 $manifestPath = Join-Path $runRootResolved "local-cuda-proof-packet-manifest.json"
 Assert-DistinctProofPaths -Paths ([ordered]@{

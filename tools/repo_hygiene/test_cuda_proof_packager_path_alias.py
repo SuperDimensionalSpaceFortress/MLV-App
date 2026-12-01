@@ -136,6 +136,31 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
                             "-PacketPath", str(out / "REPORT.JSON"))
         self.assert_refused_and_report_intact(proc, out / "report.json")
 
+    # ---- r1 adversary 8b385e21 A1: Compress-Archive names an extensionless packet X.zip ---------
+
+    def test_r1_a1_extensionless_packet_path_is_judged_as_the_zip_it_becomes(self) -> None:
+        run = self.tmp / "run"
+        run.mkdir()
+        source = self.tmp / "source.zip"
+        source.write_text(json.dumps(SUMMARY), encoding="utf-8")
+        proc = self.package("-RunRoot", str(run), "-SummaryPath", str(source),
+                            "-PacketPath", str(self.tmp / "source"))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertEqual(json.loads(source.read_text(encoding="utf-8-sig"))["schema"], SUMMARY["schema"])
+
+    def test_r1_a1_every_compress_archive_site_names_the_zip_it_really_writes(self) -> None:
+        for rel, var in (
+            ("tools/profiling/package-local-cuda-proof-result.ps1", "$packetFullPath"),
+            ("tools/profiling/run-ultramagnus-p3-validation.ps1", "$packetFullPath"),
+            ("tools/profiling/invoke-ultramagnus-cdng-export-evidence.ps1", "$RemotePacketPath"),
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(rel=rel):
+                self.assertIn(f"if (-not [System.IO.Path]::GetExtension({var})) {{", text)
+                self.assertIn(f"{var} += \".zip\"", text)
+
     def test_distinct_destinations_still_package(self) -> None:
         run = self.make_run("proof-run")
         packet = self.tmp / "packet.zip"
@@ -194,6 +219,29 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
 
     def test_a3_seam_unknown_output_dir_sensitivity_fails_closed(self) -> None:
         proc = self.seam_verdict(out_mode="$null", summary_mode="$true")
+        self.assertIn("REFUSED", proc.stdout, proc.stdout + proc.stderr)
+
+    def test_r1_a2_a_directory_created_mid_check_does_not_split_one_path_into_two_keys(self) -> None:
+        # adversary 8b385e21 A2: another process creates out\new after the JSON report's keys are
+        # read and before the packet's. The stub plays that process on its first call.
+        run = self.tmp / "run"
+        odir = self.tmp / "out"
+        run.mkdir()
+        odir.mkdir()
+        new = odir / "new"
+        body = (
+            "$global:raced = $false\n"
+            "function Get-DirectoryCaseSensitivity { param([string]$Path)\n"
+            f"  if (-not $global:raced) {{ $global:raced = $true; New-Item -ItemType Directory -Force -Path {_ps_quote(str(new))} | Out-Null }}\n"
+            "  return $false }\n"
+            f"$r = {_ps_quote(str(run))}; $n = {_ps_quote(str(new))}\n"
+            "try {\n"
+            "  Assert-DistinctProofPaths -Paths ([ordered]@{ jsonReport = \"$n\\report.json\"; packet = \"$n\\report.json\";"
+            " manifest = \"$r\\local-cuda-proof-packet-manifest.json\" })\n"
+            "  Write-Output 'DISTINCT'\n"
+            "} catch { Write-Output \"REFUSED $($_.Exception.Message)\" }\n"
+        )
+        proc = self.run_seam(body)
         self.assertIn("REFUSED", proc.stdout, proc.stdout + proc.stderr)
 
     def test_a3_seam_real_probe_answers_for_an_ordinary_ntfs_dir(self) -> None:
