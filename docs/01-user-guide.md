@@ -1241,6 +1241,13 @@ never takes the window down.
   stays, with its receipt. Two jobs that would write the same output into one folder
   are refused (a relative destination means the folder next to
   MLVApp).
+- **GPU**: each job's process gets MLV App's own environment, so the
+  CLI's GPU switches apply unchanged. Start MLV App with
+  `MLVAPP_GPU_EXPORT=1` (plus `MLVAPP_GPU_EXPORT_TRUSTED=1` where you
+  use it with the CLI) and the queue exports CinemaDNG the way
+  `MLVApp --batch` does with those variables (Dual ISO clips reconstruct
+  on the GPU when they are eligible). The panel has no GPU switch of its
+  own.
 - **Rendered video** presets (ProRes, H.264) stay greyed out until the
   receipt parity check (`MLVApp --receipt-parity`) has passed on a real
   machine. Until then, use **File → Export** for rendered video. The

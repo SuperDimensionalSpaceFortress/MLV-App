@@ -34,6 +34,10 @@ public:
 
     /* The child arguments for a job file (public for tests and for the log). */
     static QStringList childArguments( const QString &jobFile );
+    /* INAPP-BATCH-SPLIT-C-GUI-1: the child's environment is this process's, whole and unchanged, so the switches the
+     * CLI reads from its environment (MLVAPP_GPU_EXPORT, MLVAPP_GPU_EXPORT_TRUSTED, MLVAPP_CDNG_EXPORT_ASYNC_WRITER,
+     * ...) reach an in-app job exactly as they reach a typed `MLVApp --batch` run. No eligibility rule of its own. */
+    static QProcessEnvironment childEnvironment();
 
     bool start( const QString &jobId, const QString &jobFile, QString *error );
     /* Kill the job's child. jobFinished follows with stopped = true. */

@@ -506,3 +506,30 @@ TEST(BatchJobStore, AClipThatFailsBeforeItsFileLeavesEarlierClipsTheirFrames)
     ASSERT_TRUE(BatchJobStore::applyEvent(q, failC));
     ASSERT_EQ(13, (int)q->framesDone);
 }
+
+/* INAPP-BATCH-SPLIT-C-GUI-1: an in-app job honours the GPU export switches exactly as the CLI does. The child is
+ * `MLVApp --batch --job ... --progress-json` with this process's environment, so MLVAPP_GPU_EXPORT and
+ * MLVAPP_GPU_EXPORT_TRUSTED set for MLV App reach llrawproc in the child unchanged, and unset stays unset. */
+TEST(BatchWorkerPool, TheChildGetsTheGpuExportSwitchesOfTheApp)
+{
+    const QByteArray names[] = { QByteArrayLiteral("MLVAPP_GPU_EXPORT"), QByteArrayLiteral("MLVAPP_GPU_EXPORT_TRUSTED") };
+    QList<QPair<bool, QByteArray>> saved;
+    for( const QByteArray &name : names ) saved << qMakePair(qEnvironmentVariableIsSet(name.constData()), qgetenv(name.constData()));
+
+    for( const QByteArray &name : names ) qputenv(name.constData(), QByteArrayLiteral("1"));
+    QProcessEnvironment env = BatchWorkerPool::childEnvironment();
+    for( const QByteArray &name : names ) ASSERT_TRUE(env.value(QString::fromLatin1(name)) == QStringLiteral("1"));
+
+    for( const QByteArray &name : names ) qunsetenv(name.constData());
+    env = BatchWorkerPool::childEnvironment();
+    for( const QByteArray &name : names ) ASSERT_TRUE(!env.contains(QString::fromLatin1(name)));
+
+    for( int i = 0; i < 2; ++i )
+    {
+        if( saved.at(i).first ) qputenv(names[i].constData(), saved.at(i).second);
+        else qunsetenv(names[i].constData());
+    }
+    ASSERT_TRUE(BatchWorkerPool::childArguments(QStringLiteral("C:/q/job.json"))
+                == (QStringList() << QStringLiteral("--batch") << QStringLiteral("--job") << QStringLiteral("C:/q/job.json")
+                                  << QStringLiteral("--progress-json")));
+}

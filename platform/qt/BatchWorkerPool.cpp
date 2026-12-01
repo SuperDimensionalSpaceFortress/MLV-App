@@ -32,6 +32,11 @@ QStringList BatchWorkerPool::childArguments( const QString &jobFile )
                          << QStringLiteral("--progress-json");
 }
 
+QProcessEnvironment BatchWorkerPool::childEnvironment()
+{
+    return QProcessEnvironment::systemEnvironment();
+}
+
 bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QString *error )
 {
     if( m_children.contains( jobId ) )
@@ -48,6 +53,7 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     QProcess *process = new QProcess( this );
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
+    process->setProcessEnvironment( childEnvironment() ); /* the GPU export switches included, as the CLI reads them */
     process->setProcessChannelMode( QProcess::SeparateChannels );
     process->setWorkingDirectory( QFileInfo( m_program ).absolutePath() );
 #ifdef Q_OS_WIN
