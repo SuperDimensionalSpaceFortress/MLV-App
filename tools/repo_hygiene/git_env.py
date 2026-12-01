@@ -47,7 +47,8 @@ OWNERSHIP_EXIT_CODE = 75
 
 
 class GitOwnershipRefusal(OSError):
-    """git refused ``repo_root`` as "dubious ownership": the checkout belongs to another account (a sandbox user, an administrator).
+    """git's probes indicate that ``repo_root`` was refused as "dubious ownership": the checkout may belong to another account (a sandbox user,
+    an administrator). The text is a conditional, not a claim: see ``_ownership_refusal``.
 
     An ``OSError`` so every caller that already turns a git that cannot run into its own refusal (and the CLI's ``except OSError``) reports
     it with this text; the message starts with the stable token and names the remedy. The CLI turns it into ``OWNERSHIP_EXIT_CODE``.
@@ -168,8 +169,13 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     if _config_witness(repo_root) != witness:
         return None
     return GitOwnershipRefusal(
-        f'{OWNERSHIP_TOKEN}: git will not read {path} because it is owned by another account ("dubious ownership"); nothing was admitted. '
-        f'Remedy: run `git config --global safe.directory "{path}"` as the account that runs this tool, then retry.'
+        # r5 (hub ruling on a8a89550-A1 / A2): a CONDITIONAL, not a claim. The probes ran at different moments, and no finite probe set or stat
+        # witness shows that a config the checkout's own writer can change held still between them, so the text says what the probes
+        # indicate and what it means when the remedy does not help. The token, the exit code and the type are unchanged (callers key on them).
+        f'{OWNERSHIP_TOKEN}: git\'s probes indicate an ownership refusal for {path} ("dubious ownership"); nothing was admitted. '
+        f'Remedy: run `git config --global safe.directory "{path}"` as the account that runs this tool, then retry; '
+        f'if adding safe.directory does not help, the cause is something else (for example a config that changed during the probes); '
+        f'the failure still refuses and nothing is admitted.'
     )
 
 

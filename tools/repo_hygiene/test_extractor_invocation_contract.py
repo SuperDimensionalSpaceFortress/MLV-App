@@ -482,6 +482,32 @@ class OwnershipRefusalTests(unittest.TestCase):
                         self.assertTrue(Path(resolved).is_absolute(), "git reads a safe.directory value only when it is an absolute path")
                         self.assertNotIn("safe.directory=*", [str(a) for c in calls for a in c])
 
+    def test_the_refusal_text_is_a_conditional_not_a_claim_about_the_owner(self) -> None:
+        # r5 (hub ruling on a8a89550-A1 / A2): the refusal is built from probes run at different moments, and no finite probe set or stat witness
+        # shows that a checkout's own config held still between them (a writer with access to that config can flap a value, or restore a file
+        # and its mtime). So the text says what the probes INDICATE, names the remedy, and says what it means when the remedy does not help,
+        # instead of asserting "owned by another account". Token, exit code and type stay as callers key on them.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="pec-cond-") as checkout_name:
+            checkout = Path(checkout_name)
+            resolved = checkout.resolve().as_posix()
+            fake_run, _calls = _scripted_git(128, plain_probe=128, safe_probe=0)
+            with mock.patch.object(git_env.subprocess, "run", fake_run):
+                with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
+                    git_env.run_git(checkout, "ls-files")
+            message = str(caught.exception)
+            self.assertTrue(message.startswith(f"{TOKEN_OWNERSHIP}: "), "the stable token still leads the text")
+            self.assertIn(f"probes indicate an ownership refusal for {resolved}", message, "a conditional: what the probes indicate, for this exact path")
+            self.assertIn(f'{REMEDY} "{resolved}"', message, "the remedy is still named")
+            self.assertIn("if adding safe.directory does not help", message, "the text says what it means when the remedy fails")
+            self.assertIn("changed during the probes", message, "and names the other cause it cannot rule out")
+            self.assertIn("nothing was admitted", message)
+            for claim in ("because it is owned by another account", "is owned by another account", "git will not read"):
+                self.assertNotIn(claim, message, f"no definite claim about the owner: {claim!r}")
+
     def test_a_git_failure_that_is_not_an_ownership_refusal_keeps_its_return_code(self) -> None:
         # r3 (a9b9404e-A1): text that QUOTES git's ownership line, however it got there, relabels nothing while the checkout is readable.
         from unittest import mock  # noqa: PLC0415
@@ -844,9 +870,10 @@ class OldExtractorRefusalTests(unittest.TestCase):
         # stable `refusal` token, whatever stderr says (a localized message, a different spelling); `reason` keeps the remedy line.
         from tools.repo_hygiene import git_env  # noqa: PLC0415
 
-        line = (f'vendored native payload extraction: FAIL: platform/qt/FFmpeg/ffmpegWin64.zip cannot verify Git tracking: {TOKEN_OWNERSHIP}: git will not '
-                f'read C:/other/checkout because it is owned by another account ("dubious ownership"); nothing was admitted. Remedy: run '
-                f'`{REMEDY} "C:/other/checkout"` as the account that runs this tool, then retry.')
+        line = (f'vendored native payload extraction: FAIL: platform/qt/FFmpeg/ffmpegWin64.zip cannot verify Git tracking: {TOKEN_OWNERSHIP}: git\'s '
+                f'probes indicate an ownership refusal for C:/other/checkout ("dubious ownership"); nothing was admitted. Remedy: run '
+                f'`{REMEDY} "C:/other/checkout"` as the account that runs this tool, then retry; if adding safe.directory does not help, the cause '
+                f'is something else (for example a config that changed during the probes); the failure still refuses and nothing is admitted.')
         result = self._exit_with(git_env.OWNERSHIP_EXIT_CODE, line)
         self.assertFalse(result["ok"], result)
         self.assertEqual(result["refusal"], TOKEN_OWNERSHIP)
