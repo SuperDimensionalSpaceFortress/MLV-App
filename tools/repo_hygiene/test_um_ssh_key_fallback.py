@@ -329,6 +329,23 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         self.assertEqual(offenders, [], "non-ASCII bytes in um-ssh.ps1")
         self.assertIn(r"\u2028\u2029", data.decode("ascii"))
 
+    def test_R2P2A1_an_explicit_empty_key_path_is_never_replaced_by_a_fallback(self):
+        """r2 pass 2 A1: `-KeyPath ''` (or $null) was read as "not given", so a fallback key was chosen."""
+        for path in (self.vm_key, self.fleet_key, self.env_key):
+            self._place(path)
+        for spelled in ("''", "$null"):
+            with self.subTest(key_path=spelled):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath %s; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), spelled)
+                env = dict(os.environ, USERPROFILE=str(self.profile), MLV_UM_SSH_KEY=str(self.env_key))
+                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+                text = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, text)
+                self.assertEqual(result.stdout.strip(), "", text)
+                self.assertIn("-KeyPath (empty)", text)
+
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
         self.assertNotIn("# RUN ON THE VM.", text)
