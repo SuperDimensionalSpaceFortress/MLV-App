@@ -1104,9 +1104,10 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertEqual(floor_module().floor_problems(
             "shard8-demote-factory-bridge", report.replace(foreign, demote + ".DemoteTests"), data, own), [])
 
-    def run_demote(self, test_text: str, conftest: str) -> tuple[list[str], tuple[int, int]]:
+    def run_demote(self, test_text: str, conftest: str, env: dict | None = None) -> tuple[list[str], tuple[int, int]]:
         """Run real pytest with the real recorder on a workspace whose tools/coordination/
-        test_demote_factory_bridge.py is ``test_text``, and check it against the COMMITTED floor."""
+        test_demote_factory_bridge.py is ``test_text``, and check it against the COMMITTED floor
+        (``env`` adds to the step's environment)."""
         with tempfile.TemporaryDirectory() as tmp:
             work, temp = Path(tmp, "work"), Path(tmp, "runner temp")
             home = work / "tools" / "coordination"
@@ -1117,7 +1118,8 @@ class CommittedBaselineTests(unittest.TestCase):
             Path(work, "conftest.py").write_text(conftest, encoding="utf-8")
             subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider",
                             "tools/coordination/test_demote_factory_bridge.py", "-q"],
-                           cwd=work, env=CountFloorAgainstRealPytestTests.step_env(temp), capture_output=True,
+                           cwd=work, env={**CountFloorAgainstRealPytestTests.step_env(temp), **(env or {})},
+                           capture_output=True,
                            text=True, timeout=300)
             text = (temp / "pytest-floor-s.xml").read_text(encoding="utf-8")
             record = (temp / "pytest-floor-s.floor.json").read_text(encoding="utf-8")
@@ -1448,6 +1450,82 @@ class CommittedBaselineTests(unittest.TestCase):
         problems, counts = self.run_demote(tests, "")
         self.assertEqual(counts, (43, 43), problems)
         self.assertEqual(problems, [])
+
+    def test_a_lambda_only_the_assert_rewrite_keeps_is_its_own_body_without_column_positions(self) -> None:
+        # Adversary r7 pass 20 A1 on 76d85fe7 (literal input): under -X no_debug_ranges a code object
+        # carries no columns, so the assertion lambda and the visible lambda beside it share a span,
+        # and span pairing gave the assertion lambda the visible one's identity (43 bodies read as 22).
+        tests = "".join(f"assert True or (lambda: 1)(); _visible_{i} = lambda: 2\n" for i in range(21))
+        tests += "_last = lambda: 3\n" + textwrap.dedent(
+            """
+            import sys as _sys
+            import types as _types
+
+            _n = 0
+            for _c in _sys._getframe().f_code.co_consts:
+                if type(_c) is _types.CodeType:
+                    globals()["test_%d" % _n] = _types.FunctionType(_c, globals())
+                    _n += 1
+            """
+        )
+        problems, counts = self.run_demote(tests, "", env={"PYTHONNODEBUGRANGES": "1"})
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+
+    def test_an_empty_parametrize_id_is_another_test_than_no_parametrization(self) -> None:
+        # Adversary r7 pass 20 A2 on 76d85fe7 (literal input): 22 distinct bodies taking a `value`
+        # fixture, and for 21 of them a copy parametrized with ids=[""] (node id `test_copy_i[]`);
+        # an absent and an empty parametrize id encoded the same, so 43 tests read as 22.
+        tests = textwrap.dedent(
+            """
+            import types
+
+            import pytest
+
+            @pytest.fixture
+            def value():
+                return 1
+            """
+        ) + "".join(f"\ndef test_{i}(value):\n    assert value == 1, {i}\n" for i in range(22)) + textwrap.dedent(
+            """
+            for _i in range(21):
+                _o = globals()["test_%d" % _i]
+                globals()["test_copy_%d" % _i] = pytest.mark.parametrize("value", [1], ids=[""])(
+                    types.FunctionType(_o.__code__, _o.__globals__, "test_copy_%d" % _i))
+            """
+        )
+        problems, counts = self.run_demote(tests, "")
+        self.assertEqual(counts, (43, 43), problems)
+        self.assertEqual(problems, [])
+
+    def test_the_key_encodes_its_parts_one_to_one(self) -> None:
+        # Adversary r7 pass 20 A3 on 76d85fe7: the key joined class qualname, body and parametrize id
+        # with "|" unescaped, so ('TestA', B, 'pair|B|end') and ('TestA|B|pair', B, 'end') were one key.
+        # Property, against the exact oracle of tuple equality: generated parts over an alphabet of the
+        # separators themselves, an absent class or callspec and an empty id, never share a key unless
+        # every part is equal.
+        import random
+        import types
+
+        plugin = importlib.import_module(PLUGIN)
+
+        def item(cls, spec):
+            return types.SimpleNamespace(cls=None if cls is None else type("C", (), {"__qualname__": cls}),
+                                         callspec=None if spec is None else types.SimpleNamespace(id=spec))
+
+        body = "body:m:test_x:1:abc"
+        self.assertNotEqual(plugin._key(item("TestA", f"pair0|{body}|end"), "m", body),
+                            plugin._key(item(f"TestA|{body}|pair0", "end"), "m", body))
+        self.assertNotEqual(plugin._key(item(None, None), "m", body), plugin._key(item(None, ""), "m", body))
+        self.assertNotEqual(plugin._key(item(None, None), "m", body), plugin._key(item("", None), "m", body))
+        rng = random.Random(20261201)
+        parts = (None, "", "|", "a", "a|", "|a", '"', "\\", "[", ",", "a|b")
+        seen: dict[str, tuple] = {}
+        for _ in range(3000):
+            spelled = (rng.choice(parts[1:]), rng.choice(parts), rng.choice(parts[1:]), rng.choice(parts))
+            module, cls, body_, spec = spelled
+            key = plugin._key(item(cls, spec), module, body_)
+            self.assertEqual(seen.setdefault(key, spelled), spelled, key)
 
     def test_a_pyc_whose_class_name_is_one_object_with_its_qualname_constant_is_the_files_code(self) -> None:
         # The other side of the string walk (the r6 real-tree false red, collect-r6-iter3.txt: 18 rows of
