@@ -2051,8 +2051,12 @@ TEST(LookLabelWiring, BothSurfacesPlaceTheLabelAboveTheShownBar)
     // A show or hide repaints once even while playing, and widens to the whole viewport while a frame paint is pending.
     const QString lift = functionBody(zoom, QStringLiteral("void GraphicsZoomView::setLookLabelBarShown(bool shown)"));
     ASSERT_TRUE(lift.contains(QStringLiteral("if( m_lookLabelBarShown == shown ) return;")));
-    ASSERT_TRUE(lift.contains(QStringLiteral("playback_info_label::cpuLabelPaint( true,")));
-    ASSERT_TRUE(lift.contains(QStringLiteral("m_pixmapPendingSerial != m_pixmapPaintedSerial")));
+    // The full argument list (fast-suites POLICY_MUTANT_SURVIVED on 8de2567a: each argument flipped survived a prefix pin).
+    ASSERT_EQ(1, int(lift.count(QStringLiteral(
+        "switch( playback_info_label::cpuLabelPaint( true, m_pixmapPendingSerial != m_pixmapPaintedSerial, dirty.isEmpty() ) )"))));
+    ASSERT_EQ(1, int(lift.count(QStringLiteral("cpuLabelPaint("))));
+    ASSERT_TRUE(lift.contains(QStringLiteral("case playback_info_label::CpuLabelPaint::LabelRects: viewport()->update( dirty ); break;")));
+    ASSERT_TRUE(lift.contains(QStringLiteral("case playback_info_label::CpuLabelPaint::WholeViewport: viewport()->update(); break;")));
     const int oldRectAt = lift.indexOf(QStringLiteral("QRect dirty = m_lookLabelOwedRect.united( refreshLookLabelPixmap() );"));
     const int flipAt = lift.indexOf(QStringLiteral("m_lookLabelBarShown = shown;"));
     const int newRectAt = lift.indexOf(QStringLiteral("dirty = dirty.united( refreshLookLabelPixmap() );"));
