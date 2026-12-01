@@ -391,3 +391,39 @@ TEST(BatchManager, AQueueWhoseJobsAreNotAListIsNeverOverwritten)
         ASSERT_TRUE(n.readOnly());
     }
 }
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A3, the json's input with placeholder clip paths): queue order b Queued, then a
+ * Paused with framesDone 10 of 20; both write output name "same" into D:/out, and a's first ten DNGs exist. With the
+ * queue stopped, Resume a, then Start queue: b launches first and must be refused, because a has written that output
+ * and still owns it (a resumed job is Queued again, but its frames are on disk). Sibling: Retry of a Failed or
+ * Cancelled job that had exported frames clears its run progress, and must not clear its claim either. No child
+ * starts: the program does not exist. */
+TEST(BatchManager, AResumedOrRetriedJobKeepsItsClaimOnTheOutputItWrote)
+{
+    IsolatedSettings settings;
+    for( const char *previous : { "paused", "failed", "cancelled" } )
+    {
+        QTemporaryDir store;
+        writeQueue( store.path(), QByteArray(
+            "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+            "{\"state\":\"queued\",\"job\":{\"id\":\"b\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+            "{\"state\":\"" ) + QByteArray( previous ) + QByteArray( "\",\"framesDone\":10,\"framesTotal\":20,"
+            "\"job\":{\"id\":\"a\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"same\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}]}") );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_EQ(2, m.store().jobs().size());
+        if( QByteArray( previous ) == "paused" ) m.resumeJob( QStringLiteral("a") );
+        else m.retryJob( QStringLiteral("a") );
+        const QueuedJob *a = findJob( m, QStringLiteral("a") );
+        ASSERT_TRUE(a != nullptr);
+        ASSERT_TRUE(a->state == QueuedJobState::Queued);
+        m.startQueue();
+        const QueuedJob *b = findJob( m, QStringLiteral("b") );
+        ASSERT_TRUE(b != nullptr);
+        ASSERT_TRUE(b->state == QueuedJobState::Failed);
+        ASSERT_TRUE(b->message.contains( QStringLiteral("also the output") ));
+        ASSERT_EQ(0, m.pool().runningCount());
+    }
+}

@@ -443,3 +443,66 @@ TEST(BatchJobStore, AnUnreadableEntrySurvivesASave)
     ASSERT_TRUE(twice.open(QIODevice::ReadOnly));
     ASSERT_TRUE(twice.readAll().contains("keepme"));
 }
+/* INAPP-BATCH-SPLIT-C-GUI-1 (sol r8b A1, the json's input with placeholder clip paths): a job of clips A and B, ten
+ * frames each; B's receipt is missing, so B fails in its setup, before any FILE event. Events: file A, frame A 10/10,
+ * done A exported=10, fail B exported=0. A's ten DNGs exist, so the failed job shows 10 frames done, not 0: a FAIL
+ * with no FILE of its own settles a new clip, never the previous one. Sibling (skip-errors): a third clip C after
+ * that keeps its own count too, and B failing after its FILE settles B alone. */
+TEST(BatchJobStore, AClipThatFailsBeforeItsFileLeavesEarlierClipsTheirFrames)
+{
+    auto event = [](const char *kind, double exported) {
+        QJsonObject o;
+        o.insert(QStringLiteral("event"), QString::fromLatin1(kind));
+        o.insert(QStringLiteral("clip"), QStringLiteral("A"));
+        o.insert(QStringLiteral("exported"), exported);
+        o.insert(QStringLiteral("skipped"), 0.0);
+        return o;
+    };
+    QJsonObject fileA;
+    fileA.insert(QStringLiteral("event"), QStringLiteral("file"));
+    fileA.insert(QStringLiteral("clip"), QStringLiteral("A"));
+    fileA.insert(QStringLiteral("frames"), 10.0);
+    QJsonObject failB = event("fail", 0.0);
+    failB.insert(QStringLiteral("clip"), QStringLiteral("B"));
+    failB.insert(QStringLiteral("error"), QStringLiteral("job clip setup failed (exit 5)"));
+
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("ab"), QStringLiteral("C:/clips/A"));
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/clips/B");
+    b.receiptPath = QStringLiteral("C:/receipts/missing");
+    job.clips << b;
+    ASSERT_TRUE(store.add(job, 20, &error));
+    QueuedJob *q = store.find(QStringLiteral("ab"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fileA));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(10, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, event("done", 10.0)));
+    ASSERT_EQ(10, (int)q->framesDone);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, failB));
+    ASSERT_EQ(10, (int)q->framesDone);
+    q->state = QueuedJobState::Failed;
+    ASSERT_EQ(10, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+
+    /* skip-errors: A done (10), B fails before its FILE (0), C exports 5 of 10 and fails after its FILE with 3 */
+    BatchJob abc = makeJob(QStringLiteral("abc"), QStringLiteral("C:/clips/A"));
+    abc.clips << b;
+    BatchJobClip c;
+    c.path = QStringLiteral("C:/clips/C");
+    abc.clips << c;
+    ASSERT_TRUE(store.add(abc, 30, &error));
+    q = store.find(QStringLiteral("abc"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fileA));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(10, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, event("done", 10.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, failB));
+    QJsonObject fileC = fileA;
+    fileC.insert(QStringLiteral("clip"), QStringLiteral("C"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fileC));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(5, 10, 2000)));
+    ASSERT_EQ(15, (int)q->framesDone);
+    QJsonObject failC = event("fail", 3.0);
+    failC.insert(QStringLiteral("clip"), QStringLiteral("C"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, failC));
+    ASSERT_EQ(13, (int)q->framesDone);
+}
