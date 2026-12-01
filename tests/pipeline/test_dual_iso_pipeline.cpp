@@ -1308,11 +1308,13 @@ static void assert_profiler_json_valid_for_raw_state(const QString & profile_pat
     ASSERT_TRUE(root.value(QStringLiteral("gpu_export_skip_reason_counts")).isObject());
     // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T1): dng.c lists every skip reason, zero
     // counts included, so the AMaZE reason is always a key, and no code is unnamed.
+    // The count itself depends on the caller's GPU-export environment (an AMaZE fixture
+    // with GPU export on counts its frames here), so only its type is pinned.
     const QJsonObject skip_reason_counts =
         root.value(QStringLiteral("gpu_export_skip_reason_counts")).toObject();
     ASSERT_TRUE(skip_reason_counts.contains(QStringLiteral("invalid_recon_state")));
     ASSERT_TRUE(skip_reason_counts.contains(QStringLiteral("unsupported_interpolation")));
-    ASSERT_EQ(0, skip_reason_counts.value(QStringLiteral("unsupported_interpolation")).toInt(-1));
+    ASSERT_TRUE(skip_reason_counts.value(QStringLiteral("unsupported_interpolation")).toInt(-1) >= 0);
     ASSERT_FALSE(skip_reason_counts.contains(QStringLiteral("unknown")));
     ASSERT_TRUE(root.contains(QStringLiteral("dng_compress_bytes_valid_frames")));
     ASSERT_TRUE(root.contains(QStringLiteral("dng_compress_input_bytes_total")));
