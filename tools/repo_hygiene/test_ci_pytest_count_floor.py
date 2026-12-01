@@ -1171,6 +1171,41 @@ class CommittedBaselineTests(unittest.TestCase):
         self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
         self.assertFalse(any("failed or errored" in p for p in problems), problems)  # the altered code passes
 
+    def test_equal_constants_that_are_separate_objects_are_not_the_files_code(self) -> None:
+        # Adversary r5 pass 14 A1 on d488ffea (literal input): 43 tests whose tuple constant holds one
+        # merged int object twice (`pair[0] is pair[1]`, so the file's test fails), swapped for a tuple
+        # of two equal but separate ints (so the altered test passes); constants compared by value only.
+        conftest = textwrap.dedent(
+            """
+            def pytest_collection_modifyitems(config, items):
+                for item in items:
+                    code = item.obj.__code__
+                    pair = next(c for c in code.co_consts if type(c) is tuple and len(c) == 2)
+                    replacement = (int(str(pair[0])), int(str(pair[1])))
+                    assert replacement[0] is not replacement[1] and replacement == pair
+                    item.obj.__code__ = code.replace(co_consts=tuple(replacement if c is pair else c
+                                                                     for c in code.co_consts))
+            """
+        )
+        tests = "".join(f"def test_{i}():\n    pair = (1000000, 1000000)\n    if pair[0] is pair[1]:\n"
+                        f"        raise AssertionError('the source test fails')\n\n" for i in range(43))
+        problems, _ = self.run_demote(tests, conftest)
+        self.assertTrue(any("outside this step's modules" in p for p in problems), problems)
+        self.assertFalse(any("failed or errored" in p for p in problems), problems)  # the altered code passes
+        # The sharing a compile makes survives every equivalent copy.
+        import marshal
+
+        plugin = importlib.import_module(PLUGIN)
+        module = compile(tests, "test_x.py", "exec")
+        original = next(c for c in module.co_consts if type(c) is type(module))
+        pair = next(c for c in original.co_consts if type(c) is tuple and len(c) == 2)
+        self.assertIs(pair[0], pair[1])
+        self.assertTrue(plugin._same_code(original.replace(), original))
+        self.assertTrue(plugin._same_code(marshal.loads(marshal.dumps(original)), original))
+        split = original.replace(co_consts=tuple((int(str(pair[0])), int(str(pair[1]))) if c is pair else c
+                                                 for c in original.co_consts))
+        self.assertFalse(plugin._same_code(split, original))
+
     # The property test of the same identity (kept in this class, so no new shard weight row): generated
     # equivalent and non-equivalent copies of a file's test bodies against an exact oracle, the number
     # of distinct bodies in the file's own text (r5: sol r4 A1, opus key3 r4 B1, adversary r4b A1).
