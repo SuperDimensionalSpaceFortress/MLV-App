@@ -17327,11 +17327,9 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistEnabled" ) )
         {
             optOutWatch.sawLookAssistEnabled( Rxml );
-            bool lookAssistOn = true;
             const QString lookAssistText = Rxml->readElementText();
-            if( optOutWatch.atDirectChild()
-             && ReceiptXmlWalk::lookAssistEnabledValue( lookAssistText, &lookAssistOn ) )
-                receipt->setLookAssistEnabled( lookAssistOn );
+            if( optOutWatch.atDirectChild() )
+                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistFlavor" ) )
@@ -17562,8 +17560,8 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         optOutWatch.endOfPass( Rxml );
     }
 
-    //The last plain direct lookAssistEnabled holding an integer wins, on or off, when the walk stepped past it or a
-    //namespaced extension overwrote it (EXPORT-PRORES-LOOK-ASSIST-1 r2 B1/B2, r3 A1-A3, r6 A1)
+    //The last plain direct lookAssistEnabled with a value wins, on or off, when the walk stepped past it or a namespaced
+    //extension overwrote it (EXPORT-PRORES-LOOK-ASSIST-1 r2 B1/B2, r3 A1-A3, r6 A1); one the walk read has base's value (r10)
     bool lookAssistDirect = true;
     if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
         receipt->setLookAssistEnabled( lookAssistDirect );

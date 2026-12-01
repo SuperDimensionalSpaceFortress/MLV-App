@@ -18,8 +18,9 @@
  * is never opened twice, so a file saved between the two reads cannot mix two versions: r2 adversary
  * A3). It looks only at the element's direct children in no namespace named lookAssistEnabled, so an
  * extension such as <x:lookAssistEnabled> neither hides a later plain opt-out nor overwrites an
- * earlier one (r2 B2), and answers the value of the last such child holding an integer (a child with
- * no integer in it is skipped, lookAssistEnabledValue: r4, sol r3 B1). The caller sets Look Assist to
+ * earlier one (r2 B2), and answers the value of the last such child that has a value: a child the walk
+ * read has base's value, toInt of its text (lookAssistEnabledBaseValue: r10, fable r5 B1); a child only the
+ * scan reaches holding no integer is skipped (lookAssistEnabledValue: r4, sol r3 B1). The caller sets Look Assist to
  * that answer, on or off: the last plain direct element wins in every layout, as it does when the walk
  * reads an indented receipt (r6 adversary A1 on 624f97d7: a direct 0, a nested 1 the walk stopped in,
  * then a direct 1, stayed off). With no such element the walk's value stands (an extension-only
@@ -33,10 +34,19 @@
 namespace ReceiptXmlWalk
 {
 
-/* The value of a lookAssistEnabled element, for the walk's handlers and the scan alike: true, with base's (bool)toInt()
- * in *on, when the text (surrounding whitespace aside) is an integer. An empty element, a child element or garbage text
- * is no value: the caller keeps what it had (the documented default is on), so a malformed field never reads as a
- * valid 0 and never switches Look Assist off (EXPORT-PRORES-LOOK-ASSIST-1 r4, sol r3 B1 on 875d5e40). */
+/* Base's value of a lookAssistEnabled element the walk reads itself, for both handlers (batch: CDNG and rendered
+ * export; GUI) and for the scan's re-read of such an element: base's expression, byte for byte. QString::toInt answers
+ * 0 for text with no integer in it, so false, garbage, an empty, a whitespace-only or a self-closing element reads OFF,
+ * as on base (EXPORT-PRORES-LOOK-ASSIST-1 r10, fable r5 B1, RECEIPT-LOOKASSIST-ENABLED-NONINTEGER-BASE-PARITY-1). */
+inline bool lookAssistEnabledBaseValue( const QString &text )
+{
+    return (bool)text.toInt();
+}
+
+/* The value of a lookAssistEnabled element only the scan reaches (one the base walk stepped past or never got to):
+ * true, with the integer's truth in *on, when the text (surrounding whitespace aside) is an integer. An empty element, a
+ * child element or garbage text is no value: the caller keeps what it had (the documented default is on), because base
+ * never read that element, so a malformed one never switches Look Assist off (r4, sol r3 B1 on 875d5e40). */
 inline bool lookAssistEnabledValue( const QString &text, bool *on )
 {
     bool ok = false;
@@ -66,7 +76,12 @@ public:
     // which a name comparison missed for a nested <receipt/>).
     void endOfPass( QXmlStreamReader *reader )
     {
-        if( reader->isStartElement() ) m_steppedPast = true;
+        if( reader->isStartElement() && !m_steppedPast )
+        {
+            m_steppedPast = true;
+            // The walk read every direct child that starts before this one, and none from it on (r10).
+            m_steppedPastOffset = reader->characterOffset();
+        }
     }
 
     /* In the lookAssistEnabled handler: true while the walk is on the element's direct children. Once a pass ends on a
@@ -117,8 +132,11 @@ public:
                     // Read token by token to the element's own end. A child element in it (mixed content
                     // such as 0<value/>, which the handlers' text read refuses) makes it no value; the scan
                     // goes on, so a malformed earlier one cannot hide a later scalar opt-out (r2 adversary
-                    // A2; r4 adversary A1 on 07462a6a). Its text is read with the handlers' rule: one with
-                    // no integer in it is no value and changes nothing (r4, sol r3 B1).
+                    // A2; r4 adversary A1 on 07462a6a). An element the walk's handler read (it starts before
+                    // the element the walk stepped past, or nothing was stepped past) keeps base's value, as the
+                    // handler set it (r10, fable r5 B1); one only the scan reaches needs an integer, else it is
+                    // no value and changes nothing (r4, sol r3 B1).
+                    const bool walkedElement = !m_steppedPast || scan.characterOffset() < m_steppedPastOffset;
                     QString text;
                     bool childElement = false;
                     int inner = 0;
@@ -140,8 +158,12 @@ public:
                             text += scan.text();
                     }
                     if( scan.hasError() ) break;
-                    bool on = true;
-                    if( !childElement && lookAssistEnabledValue( text, &on ) ) lastValue = on ? 1 : 0;
+                    if( !childElement )
+                    {
+                        bool on = true;
+                        if( walkedElement ) lastValue = lookAssistEnabledBaseValue( text ) ? 1 : 0;
+                        else if( lookAssistEnabledValue( text, &on ) ) lastValue = on ? 1 : 0;
+                    }
                     continue;
                 }
                 ++depth;
@@ -159,6 +181,7 @@ public:
 
 private:
     qint64 m_elementOffset = -1;
+    qint64 m_steppedPastOffset = -1;
     bool m_steppedPast = false;
     bool m_extensionSeen = false;
 };
