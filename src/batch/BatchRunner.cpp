@@ -387,7 +387,16 @@ QString BatchRunner::renderedPartialCandidate( const QString &finalPath, qint64 
                         + ( suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix );
     /* sol r6 A3: a final name the file system accepts must not fail because its partial name is longer than
      * the limit; the stem is shortened (never inside a surrogate pair), the token stays whole */
-    while( !stem.isEmpty() && renderedLeafUnits( stem + token ) > kRenderedNameMax )
+    /* adversary 4c5834af A2: on POSIX the whole path is limited too (PATH_MAX, 4096 bytes with its NUL); the token is
+     * longer than the base's marker, so a final that fits must not get a partial that does not */
+    auto tooLong = [&]( const QString &candidateStem ) {
+        if( renderedLeafUnits( candidateStem + token ) > kRenderedNameMax ) return true;
+#ifdef Q_OS_UNIX
+        if( ( dirPrefix + candidateStem + token ).toUtf8().size() > 4095 ) return true;
+#endif
+        return false;
+    };
+    while( !stem.isEmpty() && tooLong( stem ) )
     {
         stem.chop( 1 );
         if( !stem.isEmpty() && stem.at( stem.length() - 1 ).isHighSurrogate() ) stem.chop( 1 );
@@ -509,8 +518,12 @@ int BatchRunner::exportRenderedVideoFile(
 
     const uint32_t totalFrames = getMlvFrames( mlvObject );
     BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
+    /* adversary 4c5834af A1: every line that carries a clip name, path or message substitutes all of its
+     * values in ONE arg() call. A chained arg() rescans the text the previous one inserted, so a clip named
+     * "A%2" printed as "A<frames>": the F5 known string no longer matched and a line feed in the name could
+     * forge an event. */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n")
-        .arg( baseName ).arg( totalFrames ));
+        .arg( baseName, QString::number( totalFrames ) ));
 
     /* ---- Frame range, identical rules to the CDNG runner ---------------- */
     uint32_t cutIn  = receipt->cutIn();
@@ -533,8 +546,8 @@ int BatchRunner::exportRenderedVideoFile(
     if( cutOut != unclampedCutOut )
     {
         BatchLogger::out(QStringLiteral("[BATCH] MAX_FRAMES %1 max=%2 cutIn=%3 cutOut=%4 originalCutOut=%5\n")
-            .arg( baseName ).arg( BatchContext::maxFrames() )
-            .arg( cutIn ).arg( cutOut ).arg( unclampedCutOut ));
+            .arg( baseName, QString::number( BatchContext::maxFrames() ),
+                  QString::number( cutIn ), QString::number( cutOut ), QString::number( unclampedCutOut ) ));
     }
 
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
@@ -597,8 +610,7 @@ int BatchRunner::exportRenderedVideoFile(
     if( !plan.runnable )
     {
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video job is not runnable. clip=%1 %2.\n")
-            .arg(baseName)
-            .arg(batchRenderedVideoJobPlanSummary(plan)));
+            .arg(baseName, batchRenderedVideoJobPlanSummary(plan)));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return 2;
@@ -608,8 +620,7 @@ int BatchRunner::exportRenderedVideoFile(
      && sourceAudioPlan.sourceAudioPresent )
     {
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_AUDIO_DROPPED %1 reason=%2\n")
-            .arg(baseName)
-            .arg(plan.runnerPrerequisites.limitation));
+            .arg(baseName, plan.runnerPrerequisites.limitation));
     }
 
     /* ---- Atomic write target -------------------------------------------- */
@@ -641,21 +652,21 @@ int BatchRunner::exportRenderedVideoFile(
 
     knowProgressStrings( QStringList() << finalPath << partialPath ); /* F5 */
     BatchLogger::out(QStringLiteral("[BATCH] RENDER_START %1 codec=%2 container=%3 source=%4x%5 output=%6x%7 scaled=%8 fps=%9 frames=%10 cutIn=%11 cutOut=%12 out=%13\n")
-        .arg(baseName)
-        .arg(plan.outputVerificationPlan.expectedCodec)
-        .arg(plan.outputVerificationPlan.expectedContainer)
-        .arg(srcWidth).arg(srcHeight)
-        .arg(outWidth).arg(outHeight)
-        .arg(scaled ? QStringLiteral("true") : QStringLiteral("false"))
-        .arg(plan.ffmpegFramePlan.frameRateArgument)
-        .arg(framesToExport).arg(cutIn).arg(cutOut)
-        .arg(finalPath));
+        .arg(baseName,
+             plan.outputVerificationPlan.expectedCodec,
+             plan.outputVerificationPlan.expectedContainer,
+             QString::number(srcWidth), QString::number(srcHeight),
+             QString::number(outWidth), QString::number(outHeight),
+             scaled ? QStringLiteral("true") : QStringLiteral("false"),
+             plan.ffmpegFramePlan.frameRateArgument,
+             QString::number(framesToExport), QString::number(cutIn), QString::number(cutOut),
+             finalPath));
     if( BatchContext::isVerbose() )
     {
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_COMMAND %1 %2\n")
             .arg(batchRenderedVideoCommandExecutableForDisplay(
-                     plan.ffmpegCommandPlan.executable))
-            .arg(arguments));
+                     plan.ffmpegCommandPlan.executable),
+                 arguments));
     }
 
     /* ---- Encode ---------------------------------------------------------- */
@@ -691,7 +702,8 @@ int BatchRunner::exportRenderedVideoFile(
     if( frameBuffer == nullptr || ( scaled && scaledBuffer == nullptr ) )
     {
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not allocate rendered-video frame buffers. clip=%1 source=%2x%3 output=%4x%5.\n")
-            .arg(baseName).arg(srcWidth).arg(srcHeight).arg(outWidth).arg(outHeight));
+            .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
+                 QString::number(outWidth), QString::number(outHeight)));
         pipeline.cancel();
         free( frameBuffer );
         free( scaledBuffer );
@@ -759,8 +771,8 @@ int BatchRunner::exportRenderedVideoFile(
          || ( framesWritten % 25 ) == 0 )
         {
             BatchLogger::out(QStringLiteral("[BATCH] RENDER_PROGRESS %1 frames=%2/%3 elapsed=%4\n")
-                .arg(baseName).arg(framesWritten).arg(framesToExport)
-                .arg(clipTimer.elapsed() / 1000.0, 0, 'f', 1));
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     QString::number(clipTimer.elapsed() / 1000.0, 'f', 1)));
         }
     }
 
@@ -786,7 +798,7 @@ int BatchRunner::exportRenderedVideoFile(
     {
         QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName).arg(framesWritten).arg(framesToExport).arg(partialPath));
+            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport), partialPath));
         return 4;
     }
 
@@ -794,9 +806,9 @@ int BatchRunner::exportRenderedVideoFile(
     {
         QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
-            .arg(baseName).arg(framesWritten).arg(framesToExport)
-            .arg(writeFailed ? QStringLiteral("true") : QStringLiteral("false"))
-            .arg(diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                 writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
+                 diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
         return 4;
     }
 
@@ -804,7 +816,7 @@ int BatchRunner::exportRenderedVideoFile(
     {
         QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video wrote %1 of %2 frames. clip=%3\n")
-            .arg(framesWritten).arg(framesToExport).arg(baseName));
+            .arg(QString::number(framesWritten), QString::number(framesToExport), baseName));
         return 4;
     }
 
@@ -976,26 +988,26 @@ int BatchRunner::exportRenderedVideoFile(
 
     knowProgressStrings( QStringList() << probeExecutable << finalPath ); /* F5: container_probe */
     BatchLogger::out(QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
-        .arg(baseName)
-        .arg(decoded.frameCount)
-        .arg(decoded.durationSeconds, 0, 'f', 3)
-        .arg(decodedFrameBytes)
-        .arg(outWidth).arg(outHeight)
-        .arg(outputBytes)
-        .arg(facts.parsed ? probeExecutable : QStringLiteral("unavailable"))
-        .arg(facts.parsed ? facts.codecName : QStringLiteral("unchecked"))
-        .arg(facts.parsed ? facts.formatNames : QStringLiteral("unchecked"))
-        .arg(facts.parsed
+        .arg(baseName,
+             QString::number(decoded.frameCount),
+             QString::number(decoded.durationSeconds, 'f', 3),
+             QString::number(decodedFrameBytes),
+             QString::number(outWidth), QString::number(outHeight),
+             QString::number(outputBytes),
+             facts.parsed ? probeExecutable : QStringLiteral("unavailable"),
+             facts.parsed ? facts.codecName : QStringLiteral("unchecked"),
+             facts.parsed ? facts.formatNames : QStringLiteral("unchecked"),
+             facts.parsed
                 ? ( facts.sampleAspectRatio.isEmpty() ? QStringLiteral("unset") : facts.sampleAspectRatio )
-                : QStringLiteral("unchecked"))
-        .arg(facts.parsed
+                : QStringLiteral("unchecked"),
+             facts.parsed
                 ? ( facts.displayAspectRatio.isEmpty() ? QStringLiteral("unset") : facts.displayAspectRatio )
-                : QStringLiteral("unchecked"))
-        .arg(facts.parsed ? facts.source : QStringLiteral("none")));
+                : QStringLiteral("unchecked"),
+             facts.parsed ? facts.source : QStringLiteral("none")));
 
     BatchLogger::out(QStringLiteral("[BATCH] DONE %1 exported=%2 skipped=0 elapsed=%3\n")
-        .arg(baseName).arg(framesWritten)
-        .arg(clipTimer.elapsed() / 1000.0, 0, 'f', 1));
+        .arg(baseName, QString::number(framesWritten),
+             QString::number(clipTimer.elapsed() / 1000.0, 'f', 1)));
 
     return 0;
 }
@@ -1017,7 +1029,7 @@ static int prepareJobClip( const BatchJob &job,
         QString errMsg;
         if( !ReceiptLoader::loadFromFile( clip.receiptPath, &own, &errMsg ) )
         {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: clip %1 receipt: %2\n").arg( index + 1 ).arg( errMsg ));
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: clip %1 receipt: %2\n").arg( QString::number( index + 1 ), errMsg ));
             return 5;
         }
         knowReceiptStrings( &own, clip.receiptPath ); /* F5 */
@@ -1062,6 +1074,13 @@ int BatchRunner::expandJobArguments(QStringList *args)
     if( jobIndex < 0 ) return 0;
     for( const QString &a : *args )
     {
+        /* adversary 4c5834af A4: only the first --job is loaded, so a second one (either spelling) would be accepted by
+         * the parser and never read or validated; it is refused as the usage error it is. */
+        if( a == QStringLiteral("--job") || a.startsWith( QStringLiteral("--job=") ) )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --job may be given only once.\n"));
+            return 2;
+        }
         if( a == QStringLiteral("-i") || a == QStringLiteral("--input") || a.startsWith( QStringLiteral("--input=") )
          || a == QStringLiteral("-o") || a == QStringLiteral("--output") || a.startsWith( QStringLiteral("--output=") ) )
         {
@@ -1127,32 +1146,32 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         if( !renderedPlan.requestValid )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner invalid rendered-video request. %1. %2.\n")
-                .arg(batchExportFormatRequestSummary(renderedPlan.request))
-                .arg(batchRenderedVideoRequestShapeError(renderedPlan.request)));
+                .arg(batchExportFormatRequestSummary(renderedPlan.request),
+                     batchRenderedVideoRequestShapeError(renderedPlan.request)));
             return 2;
         }
         if( !renderedPlan.targetReady )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video target is incomplete. %1. %2. Choose a rendered codec or container before runner work.\n")
-                .arg(batchExportFormatRequestSummary(renderedPlan.request))
-                .arg(batchRenderedVideoTargetSummary(renderedPlan.target)));
+                .arg(batchExportFormatRequestSummary(renderedPlan.request),
+                     batchRenderedVideoTargetSummary(renderedPlan.target)));
             return 2;
         }
         if( !renderedPlan.encoderReady )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encoder preset is unavailable. %1. %2. %3.\n")
-                .arg(batchExportFormatRequestSummary(renderedPlan.request))
-                .arg(batchRenderedVideoTargetSummary(renderedPlan.target))
-                .arg(batchRenderedVideoEncoderPresetSummary(renderedPlan.encoderPreset)));
+                .arg(batchExportFormatRequestSummary(renderedPlan.request),
+                     batchRenderedVideoTargetSummary(renderedPlan.target),
+                     batchRenderedVideoEncoderPresetSummary(renderedPlan.encoderPreset)));
             return 2;
         }
         if( !renderedPlan.outputReady )
         {
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output path is invalid. %1. %2. %3. Choose an output directory or an explicit rendered file path ending in %4.\n")
-                .arg(batchExportFormatRequestSummary(renderedPlan.request))
-                .arg(batchRenderedVideoTargetSummary(renderedPlan.target))
-                .arg(batchRenderedVideoOutputPlanSummary(renderedPlan.outputPlan))
-                .arg(renderedPlan.target.extension));
+                .arg(batchExportFormatRequestSummary(renderedPlan.request),
+                     batchRenderedVideoTargetSummary(renderedPlan.target),
+                     batchRenderedVideoOutputPlanSummary(renderedPlan.outputPlan),
+                     renderedPlan.target.extension));
             return 2;
         }
     }
@@ -1381,9 +1400,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 if( !basePlan.preflightReady )
                 {
                     BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video input/output preflight failed. clip=%1 planned-clips=%2 %3.\n")
-                        .arg(baseName)
-                        .arg(clipCount)
-                        .arg(batchRenderedVideoJobPlanSummary(basePlan)));
+                        .arg(baseName, QString::number(clipCount),
+                             batchRenderedVideoJobPlanSummary(basePlan)));
                     if( !reportEachClip ) return 2;
                     clipExit = 2;
                 }
@@ -1412,12 +1430,12 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                                                   basePlan.outputPlan.outputPath,
                                                   ffmpegBinaryPlan.resolvedExecutable ); /* sol r4b A9 */
                 BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 export-format=%3 rendered-codec=%4 rendered-container=%5 ffmpeg=%6\n")
-                           .arg( clipCount == 1 ? inputPath : mlvPath )
-                           .arg( basePlan.outputPlan.outputPath )
-                           .arg( batchExportFormatName( exportRequest.format ) )
-                           .arg( batchRenderedVideoCodecName( exportRequest.renderedCodec ) )
-                           .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) )
-                           .arg( ffmpegBinaryPlan.resolvedExecutable ));
+                           .arg( clipCount == 1 ? inputPath : mlvPath,
+                                 basePlan.outputPlan.outputPath,
+                                 QString::fromLatin1( batchExportFormatName( exportRequest.format ) ),
+                                 QString::fromLatin1( batchRenderedVideoCodecName( exportRequest.renderedCodec ) ),
+                                 QString::fromLatin1( batchRenderedVideoContainerName( exportRequest.renderedContainer ) ),
+                                 ffmpegBinaryPlan.resolvedExecutable ));
 
                 clipExit = BatchRunner::exportRenderedVideoFile(
                     mlvPath, &clipReceipt, basePlan, renderSettings );
@@ -1428,8 +1446,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             {
                 BatchProgressJson::setCurrentClip( baseName );
                 BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=rendered export exit %2 exported=0 skipped=0 elapsed=%3\n")
-                           .arg( baseName ).arg( clipExit )
-                           .arg( clipTimer.elapsed() / 1000.0, 0, 'f', 1 ));
+                           .arg( baseName, QString::number( clipExit ),
+                                 QString::number( clipTimer.elapsed() / 1000.0, 'f', 1 ) ));
             }
 
             if( clipCount == 1 ) singleClipExit = clipExit;
@@ -1473,18 +1491,18 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         normalizedBatchCdngCodecOffset( BatchContext::cdngCodecOffset() );
     BatchProgressJson::setStartPaths( inputPath, outputPath, QString() ); /* sol r4b A9 */
     BatchLogger::out(QStringLiteral("[BATCH] START input=%1 output=%2 skip-errors=%3 resume=%4 max-frames=%5 cdng-codec=%6 export-format=%7 rendered-codec=%8 rendered-container=%9\n")
-               .arg( inputPath )
-               .arg( outputPath )
-               .arg( BatchContext::skipErrors() ? QStringLiteral("true")
-                                                 : QStringLiteral("false") )
-               .arg( BatchContext::resumeEnabled() ? QStringLiteral("true")
-                                                    : QStringLiteral("false") )
-               .arg( maxFrames > 0 ? QString::number( maxFrames )
-                                    : QStringLiteral("all") )
-               .arg( batchCdngCodecName( cdngCodecOffset ) )
-               .arg( batchExportFormatName( exportRequest.format ) )
-               .arg( batchRenderedVideoCodecName( exportRequest.renderedCodec ) )
-               .arg( batchRenderedVideoContainerName( exportRequest.renderedContainer ) ));
+               .arg( inputPath,
+                     outputPath,
+                     BatchContext::skipErrors() ? QStringLiteral("true")
+                                                : QStringLiteral("false"),
+                     BatchContext::resumeEnabled() ? QStringLiteral("true")
+                                                   : QStringLiteral("false"),
+                     maxFrames > 0 ? QString::number( maxFrames )
+                                   : QStringLiteral("all"),
+                     batchCdngCodecName( cdngCodecOffset ),
+                     QString::fromLatin1( batchExportFormatName( exportRequest.format ) ),
+                     QString::fromLatin1( batchRenderedVideoCodecName( exportRequest.renderedCodec ) ),
+                     QString::fromLatin1( batchRenderedVideoContainerName( exportRequest.renderedContainer ) ) ));
 
     int succeeded = 0;
     int failed = 0;
@@ -1519,20 +1537,20 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         if( res.success )
         {
             BatchLogger::out(QStringLiteral("[BATCH] DONE %1 exported=%2 skipped=%3 elapsed=%4\n")
-                       .arg( baseName )
-                       .arg( res.framesExported )
-                       .arg( res.framesSkipped )
-                       .arg( res.elapsedSeconds, 0, 'f', 1 ));
+                       .arg( baseName,
+                             QString::number( res.framesExported ),
+                             QString::number( res.framesSkipped ),
+                             QString::number( res.elapsedSeconds, 'f', 1 ) ));
             succeeded++;
         }
         else
         {
             BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=%2 exported=%3 skipped=%4 elapsed=%5\n")
                        .arg( baseName,
-                              res.errorMessage )
-                       .arg( res.framesExported )
-                       .arg( res.framesSkipped )
-                       .arg( res.elapsedSeconds, 0, 'f', 1 ));
+                             res.errorMessage,
+                             QString::number( res.framesExported ),
+                             QString::number( res.framesSkipped ),
+                             QString::number( res.elapsedSeconds, 'f', 1 ) ));
             failed++;
 
             /* Without --skip-errors, abort the entire batch on first failure */
@@ -1594,7 +1612,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
 
     uint32_t totalFrames = getMlvFrames( mlvObject );
     BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
-    BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName ).arg( totalFrames ));
+    BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName, QString::number( totalFrames ) )); /* A1 */
 
     /* ---- Derive export parameters from receipt ----
      * cutIn/cutOut: use receipt values if set, else export all frames.
@@ -1625,11 +1643,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     if( cutOut != unclampedCutOut )
     {
         BatchLogger::out(QStringLiteral("[BATCH] MAX_FRAMES %1 max=%2 cutIn=%3 cutOut=%4 originalCutOut=%5\n")
-                   .arg( baseName )
-                   .arg( BatchContext::maxFrames() )
-                   .arg( cutIn )
-                   .arg( cutOut )
-                   .arg( unclampedCutOut ));
+                   .arg( baseName,
+                         QString::number( BatchContext::maxFrames() ),
+                         QString::number( cutIn ),
+                         QString::number( cutOut ),
+                         QString::number( unclampedCutOut ) ));
     }
 
     uint32_t effectiveCutIn = cutIn;  /* may be adjusted by resume */
@@ -1679,8 +1697,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             for( uint32_t fi = cutIn - 1; fi < cutOut; fi++ )
             {
                 const QString frameName = QStringLiteral("%1_%2.dng")
-                    .arg( baseName )
-                    .arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') );
+                    .arg( baseName,
+                          QStringLiteral("%1").arg( getMlvFrameNumber( mlvObject, fi ), 6, 10, QChar('0') ) );
                 if( !QFileInfo( subDir.filePath( frameName ) ).isFile() )
                 {
                     firstMissing = fi + 1;
@@ -1693,7 +1711,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 /* F4: every frame of cutIn..cutOut is on disk under its final name. As master did, the clip is
                  * complete: nothing is written and no finished file changes (this clip's partials are swept above). */
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 already_complete existing=%2 highestSuffix=%3\n")
-                           .arg( baseName ).arg( complete ).arg( getMlvFrameNumber( mlvObject, cutOut - 1 ) ));
+                           .arg( baseName, QString::number( complete ),
+                                 QString::number( getMlvFrameNumber( mlvObject, cutOut - 1 ) ) ));
                 result.success = true;
                 result.framesExported = 0;
                 result.framesSkipped = cutOut - cutIn + 1;
@@ -1708,14 +1727,15 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                 effectiveCutIn = newCutIn;
                 /* sol r5 A3: credit = the frames this run does not export again, so the queue's progress counts them */
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 advancing cutIn=%2 (was %3) complete=%4 firstMissing=%5 partialsRemoved=%6 credit=%7\n")
-                           .arg( baseName ).arg( effectiveCutIn ).arg( cutIn )
-                           .arg( complete ).arg( firstMissing ).arg( partialsRemoved )
-                           .arg( effectiveCutIn - cutIn ));
+                           .arg( baseName, QString::number( effectiveCutIn ), QString::number( cutIn ),
+                                 QString::number( complete ), QString::number( firstMissing ),
+                                 QString::number( partialsRemoved ), QString::number( effectiveCutIn - cutIn ) ));
             }
             else
             {
                 BatchLogger::out(QStringLiteral("[BATCH] RESUME %1 no_advance firstMissing=%2 cutIn=%3 partialsRemoved=%4\n")
-                           .arg( baseName ).arg( firstMissing ).arg( cutIn ).arg( partialsRemoved ));
+                           .arg( baseName, QString::number( firstMissing ), QString::number( cutIn ),
+                                 QString::number( partialsRemoved ) ));
             }
         }
         else

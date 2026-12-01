@@ -4133,6 +4133,20 @@ BatchRenderedVideoOutputPlan batchRenderedVideoOutputPlanFromPaths(
         !explicitDirectory && !outputInfo.suffix().isEmpty();
     plan.explicitFileOutput = explicitFileOutput;
 
+    /* adversary 4c5834af A3: <stem>.mlvapp-partial-<pid>-<n>.<ext> is the name BatchRunner reserves for a writer's
+     * partial (renderedPartialCandidate). An output under such a name could be published over another writer's
+     * reserved partial, which that writer's ffmpeg (-y) then overwrites and renames away, so the name is refused for
+     * an explicit output file and for an output named after its clip alike. */
+    static const QRegularExpression reservedPartialToken(
+        QStringLiteral("\\.mlvapp-partial-[0-9]+-[0-9]+(\\.|$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QString plannedLeaf = explicitFileOutput ? outputInfo.fileName() : baseName + extension;
+    if( reservedPartialToken.match(plannedLeaf).hasMatch() )
+    {
+        plan.reason = QStringLiteral("output name holds the reserved .mlvapp-partial-<pid>-<n> partial-file marker");
+        return plan;
+    }
+
     if( !explicitFileOutput )
     {
         plan.outputPath = QDir::cleanPath(

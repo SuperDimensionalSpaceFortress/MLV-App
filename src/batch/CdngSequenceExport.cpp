@@ -20,6 +20,13 @@
 
 namespace
 {
+/* adversary 4c5834af A1: a zero-padded number for a one-pass arg(). A chained arg() after the clip name rescans the
+ * name, so a clip named "A%2" got the next value inside its frame file names and log lines. */
+static QString zeroPadded(uint32_t value, int width)
+{
+    return QStringLiteral("%1").arg( value, width, 10, QChar('0') );
+}
+
 static bool environmentFlagEnabled(const char *name)
 {
     const QByteArray value = qgetenv(name).trimmed().toLower();
@@ -145,10 +152,10 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     else
     {
         pathName = pathName + QStringLiteral("/%1_1_%2-%3-%4_0001_C0000")
-            .arg( clipBaseName )
-            .arg( getMlvTmYear( mlvObject ), 2, 10, QChar('0') )
-            .arg( getMlvTmMonth( mlvObject ), 2, 10, QChar('0') )
-            .arg( getMlvTmDay( mlvObject ), 2, 10, QChar('0') );
+            .arg( clipBaseName,
+                  zeroPadded( getMlvTmYear( mlvObject ), 2 ),
+                  zeroPadded( getMlvTmMonth( mlvObject ), 2 ),
+                  zeroPadded( getMlvTmDay( mlvObject ), 2 ) );
     }
 
     /* Create output subfolder */
@@ -169,10 +176,10 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
             wavFileName = wavFileName + QStringLiteral("/%1.wav").arg( clipBaseName );
         else
             wavFileName = wavFileName + QStringLiteral("/%1_1_%2-%3-%4_0001_C0000.wav")
-                .arg( clipBaseName )
-                .arg( getMlvTmYear( mlvObject ), 2, 10, QChar('0') )
-                .arg( getMlvTmMonth( mlvObject ), 2, 10, QChar('0') )
-                .arg( getMlvTmDay( mlvObject ), 2, 10, QChar('0') );
+                .arg( clipBaseName,
+                      zeroPadded( getMlvTmYear( mlvObject ), 2 ),
+                      zeroPadded( getMlvTmMonth( mlvObject ), 2 ),
+                      zeroPadded( getMlvTmDay( mlvObject ), 2 ) );
 #ifdef Q_OS_UNIX
         writeMlvAudioToWaveCut( mlvObject, wavFileName.toUtf8().data(), cutIn, cutOut );
 #else
@@ -268,17 +275,16 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         if( codecOption == CODEC_CNDG_DEFAULT )
         {
             dngName = QStringLiteral("%1_%2.dng")
-                .arg( clipBaseName )
-                .arg( getMlvFrameNumber( mlvObject, frame ), 6, 10, QChar('0') );
+                .arg( clipBaseName, zeroPadded( getMlvFrameNumber( mlvObject, frame ), 6 ) );
         }
         else
         {
             dngName = QStringLiteral("%1_1_%2-%3-%4_0001_C0000_%5.dng")
-                .arg( clipBaseName )
-                .arg( getMlvTmYear( mlvObject ), 2, 10, QChar('0') )
-                .arg( getMlvTmMonth( mlvObject ), 2, 10, QChar('0') )
-                .arg( getMlvTmDay( mlvObject ), 2, 10, QChar('0') )
-                .arg( getMlvFrameNumber( mlvObject, frame ), 6, 10, QChar('0') );
+                .arg( clipBaseName,
+                      zeroPadded( getMlvTmYear( mlvObject ), 2 ),
+                      zeroPadded( getMlvTmMonth( mlvObject ), 2 ),
+                      zeroPadded( getMlvTmDay( mlvObject ), 2 ),
+                      zeroPadded( getMlvFrameNumber( mlvObject, frame ), 6 ) );
         }
 
         QString filePathNr = pathName + QStringLiteral("/") + dngName;
@@ -352,11 +358,11 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
                     (double)gpuTelemetry.allocated_bytes / ( 1024.0 * 1024.0 );
                 BatchLogger::out(QStringLiteral(
                     "[BATCH] GPU %1 frame=%2 rc=%3 replaced=%4 vramAllocatedMB=%5\n")
-                    .arg( clipBaseName )
-                    .arg( frame )
-                    .arg( gpuTelemetry.rc )
-                    .arg( gpuTelemetry.replaced )
-                    .arg( allocatedMb, 0, 'f', 1 ));
+                    .arg( clipBaseName,
+                          QString::number( frame ),
+                          QString::number( gpuTelemetry.rc ),
+                          QString::number( gpuTelemetry.replaced ),
+                          QString::number( allocatedMb, 'f', 1 ) ));
                 lastReportedGpuVramBytes = gpuTelemetry.allocated_bytes;
                 hasReportedGpuVramBytes = true;
             }
@@ -388,9 +394,9 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         else if( BatchContext::isBatchMode() && ( verbose || BatchProgressJson::enabled() ) )
         {
             BatchLogger::out(QStringLiteral("[BATCH] FRAME %1 %2/%3\n")
-                       .arg( clipBaseName )
-                       .arg( result.framesExported + result.framesSkipped )
-                       .arg( totalFrames ));
+                       .arg( clipBaseName,
+                             QString::number( result.framesExported + result.framesSkipped ),
+                             QString::number( totalFrames ) ));
         }
 
         /* Let event loop breathe */

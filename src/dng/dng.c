@@ -3148,9 +3148,73 @@ static void dng_remove_partial(const char * partial)
     else remove(partial);
 }
 #else
+/* adversary 4c5834af A2: a partial's path is longer than its final's by the .<pid>-<n>.partial token, so a final whose
+ * path fits PATH_MAX can have a partial whose path does not (ENAMETOOLONG). The partial then is addressed relative to
+ * its folder (openat/renameat/unlinkat): the folder's path is shorter than the final's, and the leaf fits NAME_MAX
+ * (dngPartialFilenameFor). Returns 0 with *dirfd open (close with dng_close_dir) and *leaf pointing into path. */
+static int dng_open_dir_of(const char * path, int * dirfd, const char ** leaf)
+{
+    const char * slash = strrchr(path, '/');
+    if(!slash) { *dirfd = AT_FDCWD; *leaf = path; return 0; }
+    const size_t dir_len = (size_t)(slash - path);
+    char * dir = (char*)malloc(dir_len + 2);
+    if(!dir) return 1;
+    if(dir_len == 0) { dir[0] = '/'; dir[1] = '\0'; }
+    else { memcpy(dir, path, dir_len); dir[dir_len] = '\0'; }
+    const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    free(dir);
+    if(fd < 0) return 1;
+    *dirfd = fd;
+    *leaf = slash + 1;
+    return 0;
+}
+
+static void dng_close_dir(int dirfd)
+{
+    if(dirfd >= 0) close(dirfd);
+}
+
 static void dng_remove_partial(const char * partial)
 {
-    remove(partial);
+    if(remove(partial) == 0 || errno != ENAMETOOLONG) return;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) return;
+    unlinkat(dirfd, leaf, 0);
+    dng_close_dir(dirfd);
+}
+
+static int dng_open_partial_fd(const char * partial)
+{
+    const int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if(fd >= 0 || errno != ENAMETOOLONG) return fd;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) { errno = ENAMETOOLONG; return -1; }
+    const int at_fd = openat(dirfd, leaf, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    const int at_errno = errno;
+    dng_close_dir(dirfd);
+    errno = at_errno;
+    return at_fd;
+}
+
+/* rename(partial, final), or, when the partial's path is too long, renameat within their shared folder */
+static int dng_rename_partial(const char * partial, const char * final_name)
+{
+    if(rename(partial, final_name) == 0) return 0;
+    if(errno != ENAMETOOLONG) return 1;
+    int dirfd = -1;
+    const char * partial_leaf = NULL;
+    if(dng_open_dir_of(partial, &dirfd, &partial_leaf)) return 1;
+    const char * final_slash = strrchr(final_name, '/');
+    const char * final_leaf = final_slash ? final_slash + 1 : final_name;
+    const size_t partial_dir_len = (size_t)(partial_leaf - partial);
+    const size_t final_dir_len = (size_t)(final_leaf - final_name);
+    int ret = 1;
+    if(partial_dir_len == final_dir_len && strncmp(partial, final_name, partial_dir_len) == 0)
+        ret = renameat(dirfd, partial_leaf, dirfd, final_leaf) == 0 ? 0 : 1;
+    dng_close_dir(dirfd);
+    return ret;
 }
 #endif
 
@@ -3185,7 +3249,7 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 #else
         const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
         if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, partial, bytes)) break;
-        const int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        const int fd = dng_open_partial_fd(partial); /* adversary 4c5834af A2 */
 #endif
         if(fd < 0)
         {
@@ -3227,7 +3291,7 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
         free(from);
         free(to);
 #else
-        if(rename(partial_filename, dng_filename) != 0) ret = 1;
+        if(dng_rename_partial(partial_filename, dng_filename) != 0) ret = 1; /* adversary 4c5834af A2 */
 #endif
     }
     if(ret) dng_remove_partial(partial_filename);
