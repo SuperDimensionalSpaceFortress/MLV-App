@@ -724,6 +724,73 @@ class CountFloorAgainstRealPytestTests(unittest.TestCase):
         problems = self.run_pytest(conftest=conftest)
         self.assertTrue(any("reported 1" in p for p in problems), problems)
 
+    def test_equivalent_code_copies_of_one_test_count_once(self) -> None:
+        # Sol r4 A1 / opus key3 r4 B1 / adversary r4b A1 on b55712ed (literal shape, 6 copies for 43):
+        # uniquely named items, each a new function over original.__code__.replace(), an equivalent
+        # copy of the one test's code object that source validation accepts as the file's own.
+        conftest = textwrap.dedent(
+            """
+            import types
+            import pytest
+
+            def pytest_collection_modifyitems(config, items):
+                first = items[0]
+                config.hook.pytest_deselected(items=list(items))
+                items[:] = [pytest.Function.from_parent(first.parent, name=f"copy_{i}", callobj=types.FunctionType(
+                                first.obj.__code__.replace(), first.obj.__globals__, f"copy_{i}"))
+                            for i in range(6)]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest)
+        self.assertTrue(any("reported 1" in p for p in problems), problems)
+
+    def test_a_plain_compiled_copy_of_an_assert_rewritten_test_counts_once(self) -> None:
+        # The sibling of r4 B1 a body digest alone would miss: pytest imports a test module with its
+        # asserts rewritten, and the file's plain compile is another code object with other bytecode,
+        # which source validation accepts too; both are the same test body in the file's text.
+        suite = self.SUITE.replace("def test_one(): pass", "def test_one():\n    value = 1\n    assert value == 1")
+        conftest = textwrap.dedent(
+            """
+            import pytest
+
+            def pytest_collection_modifyitems(config, items):
+                first = items[0]
+                path = str(first.path)
+                plain = []
+                for i in range(5):
+                    namespace = {}
+                    with open(path, encoding="utf-8") as handle:
+                        exec(compile(handle.read(), path, "exec", dont_inherit=True), namespace)
+                    plain.append(namespace["test_one"])
+                config.hook.pytest_deselected(items=list(items[1:]))
+                items[:] = [first] + [pytest.Function.from_parent(first.parent, name=f"plain_{i}", callobj=f)
+                                      for i, f in enumerate(plain)]
+            """
+        )
+        problems = self.run_pytest(conftest=conftest, suite=suite)
+        self.assertTrue(any("reported 1" in p for p in problems), problems)
+
+    def test_equivalent_copies_of_distinct_tests_still_count_each(self) -> None:
+        # The control: every test re-collected as an equivalent copy of its own code is still that
+        # test, so five distinct bodies (one skipped) still meet the (5, 4) floor.
+        conftest = textwrap.dedent(
+            """
+            import types
+            import pytest
+
+            def pytest_collection_modifyitems(config, items):
+                home = items[0].parent
+                copies = []
+                for item in items:
+                    copy = types.FunctionType(item.obj.__code__.replace(), item.obj.__globals__, item.name)
+                    copy.pytestmark = list(getattr(item.obj, "pytestmark", []))
+                    copies.append(pytest.Function.from_parent(home, name=item.name, callobj=copy))
+                config.hook.pytest_deselected(items=list(items))
+                items[:] = copies
+            """
+        )
+        self.assertEqual(self.run_pytest(conftest=conftest), [])
+
     def test_constants_changed_without_changing_their_equality_are_another_body(self) -> None:
         # Adversary pass 11 A1 on a4790341 (literal input): a float constant replaced by NaN (or a
         # zero by a negative zero) after compile; NaN equals nothing, so a != comparison let it by.
@@ -906,6 +973,127 @@ class CommittedBaselineTests(unittest.TestCase):
         own = record.replace(foreign, demote)
         self.assertEqual(floor_module().floor_problems(
             "shard8-demote-factory-bridge", report.replace(foreign, demote + ".DemoteTests"), data, own), [])
+
+    def run_demote(self, test_text: str, conftest: str) -> tuple[list[str], tuple[int, int]]:
+        """Run real pytest with the real recorder on a workspace whose tools/coordination/
+        test_demote_factory_bridge.py is ``test_text``, and check it against the COMMITTED floor."""
+        with tempfile.TemporaryDirectory() as tmp:
+            work, temp = Path(tmp, "work"), Path(tmp, "runner temp")
+            home = work / "tools" / "coordination"
+            home.mkdir(parents=True)
+            temp.mkdir()
+            Path(work, "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            Path(home, "test_demote_factory_bridge.py").write_text(test_text, encoding="utf-8")
+            Path(work, "conftest.py").write_text(conftest, encoding="utf-8")
+            subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider",
+                            "tools/coordination/test_demote_factory_bridge.py", "-q"],
+                           cwd=work, env=CountFloorAgainstRealPytestTests.step_env(temp), capture_output=True,
+                           text=True, timeout=300)
+            text = (temp / "pytest-floor-s.xml").read_text(encoding="utf-8")
+            record = (temp / "pytest-floor-s.floor.json").read_text(encoding="utf-8")
+        step = "shard8-demote-factory-bridge"
+        return floor_module().floor_problems(step, text, self.load(), record), floor_module().report_counts(text, record)
+
+    COPIES = textwrap.dedent(
+        """
+        import types
+        import pytest
+
+        def pytest_collection_modifyitems(config, items):
+            home = items[0].parent
+            sources = [items[i % len(items)].obj for i in range(45)]
+            config.hook.pytest_deselected(items=list(items))
+            items[:] = [pytest.Function.from_parent(home, name=f"copy_{i}", callobj=types.FunctionType(
+                            f.__code__.replace(), f.__globals__, f"copy_{i}")) for i, f in enumerate(sources)]
+        """
+    )
+
+    def test_equivalent_code_copies_of_one_test_fail_the_committed_demote_floor(self) -> None:
+        # Sol r4 A1 (literal input, through the real recorder and checker against the committed
+        # shard8-demote-factory-bridge floor): 45 functions over equivalent original.__code__.replace()
+        # copies of ONE owned test body were (45, 45) with no problems at b55712ed.
+        problems, counts = self.run_demote("def test_one():\n    value = 1\n    assert value == 1\n", self.COPIES)
+        self.assertEqual(counts, (1, 1))
+        self.assertTrue(any("reported 1 tests" in p for p in problems), problems)
+        # The control: 45 distinct owned bodies, each re-collected as its own equivalent copy, still
+        # count 45 and meet the committed floor.
+        distinct = "".join(f"def test_{i}():\n    value = {i}\n    assert value == {i}\n\n" for i in range(45))
+        problems, counts = self.run_demote(distinct, self.COPIES)
+        self.assertEqual(counts, (45, 45))
+        self.assertEqual(problems, [])
+
+    # The property test of the same identity (kept in this class, so no new shard weight row): generated
+    # equivalent and non-equivalent copies of a file's test bodies against an exact oracle, the number
+    # of distinct bodies in the file's own text (r5: sol r4 A1, opus key3 r4 B1, adversary r4b A1).
+
+    SOURCE = textwrap.dedent(
+        """
+        def test_a():
+            value = 1
+            assert value == 1
+
+        def test_b():
+            value = 1
+            assert value == 1
+
+        class TestC:
+            def test_a(self):
+                assert [1] == [1]
+
+        test_l1, test_l2 = (lambda: 1), (lambda: 2)
+        test_l3, test_l4 = (lambda: 3), (lambda: 3)
+        """
+    )
+    # Source body -> its equivalence class: test_a and test_b share text but not a line, so they are
+    # two bodies; the two `lambda: 3` share file, line, name and code, so they are one body.
+    ORACLE = (0, 1, 2, 3, 4, 5, 5)
+
+    def test_generated_copies_count_exactly_the_distinct_bodies(self) -> None:
+        import ast
+        import marshal
+        import random
+
+        plugin = importlib.import_module(PLUGIN)
+        from _pytest.assertion.rewrite import rewrite_asserts
+
+        def bodies(module):
+            return [c for c in plugin._codes_in(module) if c.co_name.startswith("test_") or c.co_name == "<lambda>"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            path = base / "test_prop.py"
+            path.write_text(self.SOURCE, encoding="utf-8")
+            filename = str(Path(tmp, "test_prop.py"))
+            plain = bodies(compile(self.SOURCE, filename, "exec", dont_inherit=True))
+            tree = ast.parse(self.SOURCE, filename)
+            rewrite_asserts(tree, self.SOURCE.encode("utf-8"), filename, None)
+            rewritten = bodies(compile(tree, filename, "exec", dont_inherit=True))
+            self.assertEqual((len(plain), len(rewritten)), (len(self.ORACLE), len(self.ORACLE)))
+            self.assertNotEqual(plain[0].co_code, rewritten[0].co_code)  # the rewrite is another bytecode
+            equivalent = (
+                lambda c: c,
+                lambda c: c.replace(),
+                lambda c: marshal.loads(marshal.dumps(c)),
+                lambda c: c.replace(co_qualname="anything.else") if hasattr(c, "co_qualname") else c.replace(),
+            )
+            different = (
+                lambda c: c.replace(co_consts=c.co_consts + (12345,)),
+                lambda c: c.replace(co_name="test_zz"),
+                lambda c: c.replace(co_firstlineno=c.co_firstlineno + 100),
+            )
+            rng = random.Random(20261201)
+            for trial in range(300):
+                bodies_ = plugin._Bodies(base, None)
+                picks = [rng.randrange(len(self.ORACLE)) for _ in range(rng.randint(1, 12))]
+                idents = set()
+                for index in picks:
+                    form = rng.choice((plain, rewritten))
+                    field, ident = bodies_.identify(rng.choice(equivalent)(form[index]))
+                    self.assertEqual(field, "test_prop", (trial, index))
+                    idents.add(ident)
+                    field, _ = bodies_.identify(rng.choice(different)(form[index]))
+                    self.assertTrue(field.startswith("!"), (trial, index, field))
+                self.assertEqual(len(idents), len({self.ORACLE[i] for i in picks}), (trial, picks))
 
     def test_baseline_problems_refuses_a_floor_lowered_without_a_measurement(self) -> None:
         data = self.load()
