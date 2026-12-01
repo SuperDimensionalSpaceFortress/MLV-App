@@ -5,10 +5,13 @@
 
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/CrashForensics.h"
+#include "../../platform/qt/GpuDeviceLossBreaker.h"
+#include "../../platform/qt/GpuFieldTelemetry.h"
 #include "../../platform/qt/PlaybackBackend.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QDir>
 #include <QList>
 #include <QString>
@@ -115,9 +118,10 @@ void assertPresetOnly(bool set)
     for (const char *name : kPresetOnly) ASSERT_EQ(set, qEnvironmentVariableIsSet(name));
 }
 
-QString labelNow()
+// lostThisSession: what GpuDeviceLossBreaker::sessionLost() would say (these tests set the suppression flag directly)
+QString labelNow(bool lostThisSession = true)
 {
-    return playback_backend::sessionLabel(playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0);
+    return playback_backend::sessionLabel(playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, lostThisSession);
 }
 
 } // namespace
@@ -248,8 +252,8 @@ TEST(PlaybackBackendApply, ASafeStartWithThePresetOnReadsGpuSafeStart)
     CrashForensics::setCudaPlaybackProfilingSettingsEnabled(true);
     llrpSetGpuCudaSuppressed(1);
     playback_backend::applyAtStartup(false, false);
-    ASSERT_TRUE(playback_backend::sessionDecision().cudaSuppressedAtStart);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), labelNow());
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), labelNow(false));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), labelNow(true));
 }
 
 TEST(PlaybackBackendApply, AnAutomationRunNeverReadsAppliesOrProbes)
@@ -267,4 +271,52 @@ TEST(PlaybackBackendApply, AnAutomationRunNeverReadsAppliesOrProbes)
     ASSERT_EQ(0, llrpGpuExportBackendAttemptedForTesting());
     assertBackendRows(false);
     ASSERT_QSTR_EQ(QStringLiteral("Command line"), labelNow());
+}
+
+// pass-2 A1 (10a55068): the policy's "managed" and CrashForensics' unset agree for every marker value, so a CPU start never
+// logs applied=cleared while the bundle stays on: a marker of "0" / "false" / "off" / "no" makes the values the user's own
+// (an explicit request: unmanaged, untouched), any other non-empty marker makes them GUI-set (cleared).
+TEST(PlaybackBackendApply, TheManagedTestAndTheUnsetAgreeForEveryMarkerValue)
+{
+    for (const char *marker : {"1", "yes", "2", "0", "false", "off", "no", " "})
+    {
+        Scope scope;
+        playback_backend::writeSetting(playback_backend::Backend::Cpu);
+        for (const auto &row : kBackendRows)
+        {
+            qputenv(row[0], QByteArray(row[2]));
+            qputenv(row[1], QByteArray(marker));
+        }
+        const bool managed = playback_backend::managedGpuEnvPresent([](const char *name) { return qgetenv(name); });
+        ASSERT_EQ(!managed, playback_backend::externalGpuEnvPresent([](const char *name) { return qgetenv(name); }));
+        playback_backend::applyAtStartup(false, false);
+        for (const auto &row : kBackendRows) ASSERT_EQ(!managed, qEnvironmentVariableIsSet(row[0]));
+        ASSERT_EQ(managed, playback_backend::sessionDecision().managed);
+        ASSERT_QSTR_EQ(managed ? QStringLiteral("CPU") : QStringLiteral("Environment"), labelNow());
+    }
+}
+
+// pass-2 A2 (10a55068): the breaker's own record of a loss in this process.
+TEST(PlaybackBackendApply, TheBreakerReportsALossInThisSessionOnly)
+{
+    Scope scope;   // the queued loss handler writes its record into this run's own settings store
+    GpuDeviceLossBreaker::resetForTesting();
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+    GpuFieldTelemetry::CudaFault notLoss;
+    notLoss.rc = -1;
+    notLoss.cudaCode = 2;   // out of memory: not a device loss
+    GpuDeviceLossBreaker::onFault(notLoss);
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 702;
+    loss.cudaName = "cudaErrorLaunchTimeout";
+    loss.site = "playback backend test";
+    GpuDeviceLossBreaker::onFault(loss);
+    ASSERT_TRUE(GpuDeviceLossBreaker::sessionLost());
+    if (QCoreApplication::instance()) QCoreApplication::processEvents();   // drain the queued handler while isolated
+    GpuDeviceLossBreaker::resetForTesting();
+    ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
 }

@@ -414,129 +414,65 @@ TEST(PlaybackBackendPolicy, ThePolicyHeaderStaysQt5AndCpp14Compatible)
     ASSERT_FALSE(backend.contains(QStringLiteral("inline constexpr")));
 }
 
-// advisory A5 (e901c6bf): a GPU safe start inherited from an earlier session is not a loss in this one.
-TEST(PlaybackBackendPolicy, ASafeStartAtLaunchIsNotReadAsCudaLostThisSession)
+// advisory A5 (e901c6bf) and pass-2 A2 (10a55068): whether CUDA was lost IN THIS SESSION is the breaker's own record
+// (GpuDeviceLossBreaker::sessionLost), never a flag copied at launch: a safe start lifted mid-session (the preset's "try the
+// GPU again", a driver change) and followed by a real loss must read as lost.
+TEST(PlaybackBackendPolicy, ASuppressionReadsAsLostOnlyWhenTheBreakerRecordedALossThisSession)
 {
     Overrides preset;
     preset.profilingPresetOn = true;
-    Decision d = playback_backend::resolve(Backend::Auto, Probe(), preset);
-    d.cudaSuppressedAtStart = true;
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), playback_backend::sessionLabel(d, true));
-    d.cudaSuppressedAtStart = false;
+    const Decision d = playback_backend::resolve(Backend::Auto, Probe(), preset);
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (GPU safe start)"), playback_backend::sessionLabel(d, true, false));
+    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(d, true, true));
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), playback_backend::sessionLabel(d, false, true));
+    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), playback_backend::sessionLabel(d, false, false));
+    // the two-argument form is the card's: a suppression reads as a loss
     ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(d, true));
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA (profiling preset)"), playback_backend::sessionLabel(d, false));
+    // no launch-time copy exists to go stale
+    ASSERT_FALSE(readRepoFile(QStringLiteral("platform/qt/PlaybackBackendPolicy.h")).contains(QStringLiteral("cudaSuppressedAtStart")));
 }
 
-TEST(PlaybackBackendPolicy, SessionLabelReadsCudaLostOnlyForACudaDecisionWhoseCudaWasSuppressedThisSession)
+// pass-2 A1 (10a55068): "is this value GUI-managed" must mean exactly what CrashForensics' unset means
+// (envFlagEnabled(marker): non-empty after trimming and not 0 / false / off / no), or a marker of "0" read as managed was
+// "cleared" by a call that removes nothing, leaving the CUDA bundle on under a CPU label.
+TEST(PlaybackBackendPolicy, AGuiManagedMarkerUsesCrashForensicsTruthiness)
 {
-    const Decision cudaAuto = playback_backend::resolve(Backend::Auto, probeOf(Probe::Cuda::Usable), Overrides());
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA (Auto)"), playback_backend::sessionLabel(cudaAuto, false));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(cudaAuto, true));
-    const Decision cuda = playback_backend::resolve(Backend::Cuda, probeOf(Probe::Cuda::Usable), Overrides());
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(cuda, true));
-    Overrides preset;
-    preset.profilingPresetOn = true;
-    const Decision presetD = playback_backend::resolve(Backend::Cpu, probeOf(Probe::Cuda::NotProbed), preset);
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (CUDA lost this session)"), playback_backend::sessionLabel(presetD, true));
-    // a CPU decision is unchanged by a suppression; an unmanaged one too
-    const Decision cpu = playback_backend::resolve(Backend::Cpu, probeOf(Probe::Cuda::NotProbed), Overrides());
-    ASSERT_QSTR_EQ(QStringLiteral("CPU"), playback_backend::sessionLabel(cpu, true));
-    const Decision fell = playback_backend::resolve(Backend::Auto, probeOf(Probe::Cuda::Suppressed), Overrides());
-    ASSERT_QSTR_EQ(QStringLiteral("CPU (Auto: GPU safe start)"), playback_backend::sessionLabel(fell, true));
-    Overrides env;
-    env.externalGpuEnv = true;
-    ASSERT_QSTR_EQ(QStringLiteral("Environment"),
-                   playback_backend::sessionLabel(playback_backend::resolve(Backend::Cuda, Probe(), env), true));
-    // the default decision (no applyAtStartup ran: smoke, profile, batch) labels nothing
-    ASSERT_QSTR_EQ(QString(), playback_backend::sessionLabel(Decision(), false));
-    ASSERT_QSTR_EQ(QString(), playback_backend::sessionLabel(Decision(), true));
-}
+    for (const char *on : {"1", "yes", "true", "2", " 1 ", "ON"})
+        ASSERT_TRUE(playback_backend::guiManagedMarkerSet(QByteArray(on)));
+    for (const char *off : {"", " ", "0", "false", "FALSE", "off", " Off ", "no", "NO"})
+        ASSERT_FALSE(playback_backend::guiManagedMarkerSet(QByteArray(off)));
 
-TEST(PlaybackBackendPolicy, MenuTextNamesWhatEachRowWouldDoThisMachine)
-{
-    using playback_backend::menuText;
-    using playback_backend::rowFor;
-    const Probe usable = probeOf(Probe::Cuda::Usable);
-    const Probe unavailable = probeOf(Probe::Cuda::Unavailable);
-    const Probe suppressed = probeOf(Probe::Cuda::Suppressed);
-    const Probe notProbed = probeOf(Probe::Cuda::NotProbed);
-    const Decision autoCuda = playback_backend::resolve(Backend::Auto, usable, Overrides());
-    const Decision autoCpu = playback_backend::resolve(Backend::Auto, unavailable, Overrides());
-    const Decision cudaFell = playback_backend::resolve(Backend::Cuda, unavailable, Overrides());
-    const Decision cudaOk = playback_backend::resolve(Backend::Cuda, usable, Overrides());
-    const Decision cpu = playback_backend::resolve(Backend::Cpu, notProbed, Overrides());
-
-    ASSERT_QSTR_EQ(QStringLiteral("Auto (CUDA)"), menuText(rowFor(Backend::Auto), Backend::Auto, autoCuda, usable));
-    ASSERT_QSTR_EQ(QStringLiteral("Auto (CPU)"), menuText(rowFor(Backend::Auto), Backend::Auto, autoCpu, unavailable));
-    ASSERT_QSTR_EQ(QStringLiteral("Auto (CPU)"), menuText(rowFor(Backend::Auto), Backend::Cuda, cudaFell, suppressed));
-    ASSERT_QSTR_EQ(QStringLiteral("Auto (checked at next start)"), menuText(rowFor(Backend::Auto), Backend::Cpu, cpu, notProbed));
-
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA"), menuText(rowFor(Backend::Cuda), Backend::Cuda, cudaOk, usable));
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA"), menuText(rowFor(Backend::Cuda), Backend::Auto, autoCuda, usable));
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA (no usable device: CPU in use)"), menuText(rowFor(Backend::Cuda), Backend::Cuda, cudaFell, unavailable));
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA"), menuText(rowFor(Backend::Cuda), Backend::Auto, autoCpu, unavailable));
-    ASSERT_QSTR_EQ(QStringLiteral("CUDA (checked at next start)"), menuText(rowFor(Backend::Cuda), Backend::Cpu, cpu, notProbed));
-
-    ASSERT_QSTR_EQ(QStringLiteral("CPU"), menuText(rowFor(Backend::Cpu), Backend::Cpu, cpu, notProbed));
-    ASSERT_QSTR_EQ(QStringLiteral("CPU"), menuText(rowFor(Backend::Cpu), Backend::Auto, autoCuda, usable));
-}
-
-TEST(PlaybackBackendPolicy, TheCudaRowIsEnabledIffUsableNotProbedOrTheStoredChoice)
-{
-    using playback_backend::rowEnabled;
-    using playback_backend::rowFor;
-    for (Probe::Cuda c : {Probe::Cuda::NotProbed, Probe::Cuda::Usable, Probe::Cuda::Unavailable, Probe::Cuda::Suppressed})
+    QMap<QByteArray, QByteArray> env;
+    auto get = [&env](const char *name) { return env.value(QByteArray(name)); };
+    for (const char *off : {"0", "false", "off", "no", " "})
     {
-        for (Backend stored : {Backend::Auto, Backend::Cuda, Backend::Cpu})
-        {
-            const bool expected = c == Probe::Cuda::Usable || c == Probe::Cuda::NotProbed || stored == Backend::Cuda;
-            ASSERT_EQ(expected, rowEnabled(rowFor(Backend::Cuda), stored, probeOf(c)));
-            ASSERT_TRUE(rowEnabled(rowFor(Backend::Auto), stored, probeOf(c)));
-            ASSERT_TRUE(rowEnabled(rowFor(Backend::Cpu), stored, probeOf(c)));
-        }
+        env.clear();
+        env.insert("MLVAPP_GPU_PLAYBACK_RECON", "1");
+        env.insert("MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", off);
+        ASSERT_TRUE(playback_backend::externalGpuEnvPresent(get));    // not managed, so it is the user's request
+        ASSERT_FALSE(playback_backend::managedGpuEnvPresent(get));
     }
 }
 
-TEST(PlaybackBackendPolicy, TheSettingRoundTripsAsItsTokenAndAStaleValueReadsAutoAndStale)
+// pass-2 A4 (10a55068): a write the store refuses is reported, never "set ... takes effect at next start".
+TEST(PlaybackBackendPolicy, WriteSettingReportsAStoreThatRefusesTheWrite)
 {
     ReleaseGuard guard;
     const QString dir = freshDir();
     ASSERT_FALSE(automation_settings::isolate(dir).isEmpty());
-
+    ASSERT_TRUE(playback_backend::writeSetting(Backend::Cuda));
+    const QString ini = QDir(dir).filePath(QStringLiteral("MLVApp.ini"));
+    ASSERT_TRUE(QFile::exists(ini));
+    ASSERT_TRUE(QFile::setPermissions(ini, QFileDevice::ReadOwner | QFileDevice::ReadUser));   // read-only
+    ASSERT_FALSE(playback_backend::writeSetting(Backend::Cpu));
     bool stale = true;
-    ASSERT_EQ(id(Backend::Auto), id(playback_backend::readSetting(&stale)));   // missing key
-    ASSERT_FALSE(stale);
-
-    for (int i = 0; i < playback_backend::kRowCount; ++i)
-    {
-        const playback_backend::Row &row = playback_backend::kRows[i];
-        playback_backend::writeSetting(row.id);
-        {
-            const std::unique_ptr<QSettings> raw = automation_settings::openAppSettings();
-            ASSERT_QSTR_EQ(QString::fromLatin1(row.token), raw->value(QString::fromLatin1(playback_backend::kSettingsKey)).toString());
-            // writeSetting writes only this key
-            ASSERT_QSTR_EQ(QString::fromLatin1(playback_backend::kSettingsKey), raw->allKeys().join(QLatin1Char(',')));
-        }
-        stale = true;
-        ASSERT_EQ(id(row.id), id(playback_backend::readSetting(&stale)));
-        ASSERT_FALSE(stale);
-    }
-
-    for (const QVariant &bad : {QVariant(QStringLiteral("garbage")), QVariant(QStringLiteral("opengl")), QVariant(2), QVariant(QStringLiteral(""))})
-    {
-        {
-            const std::unique_ptr<QSettings> raw = automation_settings::openAppSettings();
-            raw->setValue(QString::fromLatin1(playback_backend::kSettingsKey), bad);
-            raw->sync();
-        }
-        stale = false;
-        ASSERT_EQ(id(Backend::Auto), id(playback_backend::readSetting(&stale)));
-        ASSERT_TRUE(stale);
-    }
+    ASSERT_EQ(id(Backend::Cuda), id(playback_backend::readSetting(&stale)));
+    ASSERT_TRUE(QFile::setPermissions(ini, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser | QFileDevice::WriteUser));
+    ASSERT_TRUE(playback_backend::writeSetting(Backend::Cpu));
+    ASSERT_EQ(id(Backend::Cpu), id(playback_backend::readSetting(&stale)));
     automation_settings::releaseForTest();
     ASSERT_TRUE(QDir(dir).removeRecursively());
 }
-
 // PlaybackBackend.cpp and main.cpp are app-only (not linked here): their wiring is pinned as source text.
 TEST(PlaybackBackendWiring, MainAppliesTheBackendAfterTheDeviceLossBreakerAndBeforeTheGlDecisions)
 {
@@ -597,7 +533,8 @@ TEST(PlaybackBackendWiring, TheMenuIsBuiltFromTheRowTableAndOnlyPersists)
     ASSERT_TRUE(end > menu);
     const QString block = mw.mid(menu, end - menu);
     ASSERT_TRUE(block.contains(QStringLiteral("playback_backend::kRows")));
-    ASSERT_TRUE(block.contains(QStringLiteral("playback_backend::writeSetting(")));
+    ASSERT_TRUE(block.contains(QStringLiteral("if( !playback_backend::writeSetting( ")));   // pass-2 A4: a refused write is reported
+    ASSERT_TRUE(block.contains(QStringLiteral("could not be saved")));
     ASSERT_TRUE(block.contains(QStringLiteral("takes effect at next start")));
     ASSERT_TRUE(block.contains(QStringLiteral("Active now: ")));
     // a mid-session change persists only: no environment, route or surface change

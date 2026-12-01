@@ -169,8 +169,32 @@ TEST(PlaybackInfoLabel, PlaybackInfoFactsReadsTheSessionBackendLabel)
     const int fn = mw.indexOf(QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts( void )"));
     ASSERT_TRUE(fn > 0);
     const int next = mw.indexOf(QStringLiteral("\n}\n"), fn);
-    ASSERT_TRUE(mw.mid(fn, next - fn).contains(QStringLiteral(
-        "facts.backend = playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0 );")));
+    ASSERT_TRUE(mw.mid(fn, next - fn).contains(QStringLiteral("facts.backend = playbackBackendSessionLabel();")));
+    // pass-2 A2 (10a55068): a loss in THIS session is the breaker's own record, not a launch-time copy
+    const int helper = mw.indexOf(QStringLiteral("static QString playbackBackendSessionLabel()"));
+    ASSERT_TRUE(helper > 0);
+    const QString helperBody = mw.mid(helper, mw.indexOf(QStringLiteral("\n}\n"), helper) - helper);
+    ASSERT_TRUE(helperBody.contains(QStringLiteral(
+        "playback_backend::sessionLabel( playback_backend::sessionDecision(), llrpGpuCudaSuppressed() != 0, GpuDeviceLossBreaker::sessionLost() )")));
+}
+
+// pass-2 A3 (10a55068): the relabel key carries the backend label, so a CUDA suppression that changes nothing else on the
+// presented frame (a CPU route already) still relabels both surfaces instead of returning on equal inputs.
+TEST(PlaybackInfoLabel, TheRelabelKeyCarriesTheBackendLabel)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const QString key = header.mid(structAt, header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt) - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("QString backend;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("&& backend == o.backend")));
+    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int fn = mw.indexOf(QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    ASSERT_TRUE(fn > 0);
+    const QString body = mw.mid(fn, mw.indexOf(QStringLiteral("\n}\n"), fn) - fn);
+    const int set = body.indexOf(QStringLiteral("inputs.backend = playbackBackendSessionLabel();"));
+    ASSERT_TRUE(set > 0);
+    ASSERT_TRUE(set < body.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;")));
 }
 
 TEST(PlaybackInfoLabel, PlayingShowsAchievedOverClip)
