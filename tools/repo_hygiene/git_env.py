@@ -137,6 +137,22 @@ def _config_witness(repo_root: Path) -> tuple:
     return tuple(rows)
 
 
+# Characters that no common shell (cmd, PowerShell, POSIX sh) reads specially inside double quotes. Anything else (``$``, a backtick, ``%``, ``!``,
+# a quote, ``&``, ``(``...) can make a pasted command append a different path than the one refused (adversary 74003aa4-A1).
+_QUOTE_SAFE_PUNCTUATION = frozenset(" ./:+=,@-_")
+
+
+def _remedy_text(path: str) -> str:
+    """The remedy sentence: a pasteable command only when ``path`` survives double quotes in every common shell, else the exact path on its own
+    with the instruction to quote it for the reader's shell (this text does not guess which shell that is)."""
+    if path and all(char.isalnum() or char in _QUOTE_SAFE_PUNCTUATION for char in path):
+        return f'Remedy: run `git config --global --add safe.directory "{path}"` as the account that runs this tool, then retry; '
+    return (
+        f"Remedy: as the account that runs this tool, append this exact path with `git config --global --add safe.directory <path>` (quote it for "
+        f"your shell; the path holds a character a shell reads specially, so it is not put in a command here): {path} then retry; "
+    )
+
+
 def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
     """The typed refusal when git ITSELF says ownership is the only thing standing between it and ``repo_root``, else ``None``.
 
@@ -174,7 +190,7 @@ def _ownership_refusal(repo_root: Path) -> GitOwnershipRefusal | None:
         # witness shows that a config the checkout's own writer can change held still between them, so the text says what the probes
         # indicate and what it means when the remedy does not help. The token, the exit code and the type are unchanged (callers key on them).
         f'{OWNERSHIP_TOKEN}: git\'s probes indicate an ownership refusal for {path} ("dubious ownership"); nothing was admitted. '
-        f'Remedy: run `git config --global --add safe.directory "{path}"` as the account that runs this tool, then retry; '
+        f'{_remedy_text(path)}'
         f'if adding safe.directory does not help, the cause is something else (for example a config that changed during the probes); '
         f'the failure still refuses and nothing is admitted.'
     )

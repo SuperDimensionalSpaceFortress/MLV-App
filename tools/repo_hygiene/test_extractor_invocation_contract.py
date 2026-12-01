@@ -511,6 +511,40 @@ class OwnershipRefusalTests(unittest.TestCase):
             for claim in ("because it is owned by another account", "is owned by another account", "git will not read"):
                 self.assertNotIn(claim, message, f"no definite claim about the owner: {claim!r}")
 
+    def test_a_path_a_shell_reads_specially_is_never_put_in_a_pasteable_command_line(self) -> None:
+        # r5 (adversary 74003aa4-A1): the remedy used to wrap every path in double quotes, which PowerShell and POSIX shells still expand
+        # (`$repo`, a backtick, `$(...)`, `%VAR%`), so the pasted command appended a different path and the checkout stayed refused. A path
+        # made only of characters no common shell reads specially keeps the command line; any other path is named on its own line, as the
+        # value to append, and the text says it is left unquoted on purpose. The path is never put inside quotes that would be wrong somewhere.
+        from unittest import mock  # noqa: PLC0415
+
+        from tools.repo_hygiene import git_env  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="pec-shell-") as base_name:
+            for leaf in ("plain dir-1", "has$repo", "has`tick", "has$(x)", "has%PATH%", "has'quote", "has!bang", "has&amp"):
+                checkout = Path(base_name) / leaf
+                try:
+                    checkout.mkdir()
+                except OSError:
+                    continue  # this platform cannot name a directory that way
+                resolved = checkout.resolve().as_posix()
+                with self.subTest(leaf=leaf):
+                    fake_run, _calls = _scripted_git(128, plain_probe=128, safe_probe=0)
+                    with mock.patch.object(git_env.subprocess, "run", fake_run):
+                        with self.assertRaises(git_env.GitOwnershipRefusal) as caught:
+                            git_env.run_git(checkout, "ls-files")
+                    message = str(caught.exception)
+                    self.assertIn(resolved, message, "the exact path is always named")
+                    self.assertTrue(message.startswith(f"{TOKEN_OWNERSHIP}: "))
+                    if leaf == "plain dir-1":
+                        self.assertIn(f'{REMEDY} "{resolved}"', message, "a path no shell reads specially keeps the command line")
+                    else:
+                        self.assertNotIn(f'"{resolved}"', message, "no quotes that expand or mangle this path in some shell")
+                        self.assertNotIn(f"'{resolved}'", message)
+                        self.assertNotIn(f"{REMEDY} {resolved}", message, "no pasteable command line carrying this path")
+                        self.assertIn(f"{REMEDY} <path>", message, "the command is named with a placeholder, never with this path inside it")
+                        self.assertIn("quote it for your shell", message)
+
     def test_a_git_failure_that_is_not_an_ownership_refusal_keeps_its_return_code(self) -> None:
         # r3 (a9b9404e-A1): text that QUOTES git's ownership line, however it got there, relabels nothing while the checkout is readable.
         from unittest import mock  # noqa: PLC0415
