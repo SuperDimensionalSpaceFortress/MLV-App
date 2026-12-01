@@ -35,6 +35,8 @@ Violations are returned as ``path:line: message`` strings; an empty list means t
 
 from __future__ import annotations
 
+import bisect
+import functools
 import re
 
 PLAY_SOURCES = ("platform/qt/MainWindow.cpp", "platform/qt/main.cpp")
@@ -640,18 +642,32 @@ _STOP_CALL = re.compile(r'programmaticStop\s*\(\s*"([^"]+)"')
 _DIGITS = "0123456789"
 # C++14 [lex.ppnumber]: pp-number: digit | . digit | pp-number (digit | identifier-nondigit | ' digit | ' nondigit | e+ | e- | p+ | p- | .)
 _PP_NUMBER = re.compile(r"\.?[0-9](?:[eEpP][+-]|'[0-9A-Za-z_]|[0-9A-Za-z_.])*")
+_PLAIN_RUN = re.compile(r"[^/\"'R0-9.]+")
 
 
+@functools.lru_cache(maxsize=24)
 def strip_cpp(text: str) -> tuple[str, str]:
     """(code with comments removed and string/char literals BLANKED, code with comments removed and literals kept).
 
     Both keep every newline so offsets map to line numbers. A tokenizer, not a regex: ``//`` inside a string is
     not a comment, ``/*`` inside a string is not a comment, escapes and raw strings are honoured.
+
+    r6 (sol r5 B2): a pure function of its text, memoised -- one full scan strips the same source 49 times (every sub-scan re-reads
+    MainWindow.cpp and the headers), which was most of the scan's 2.3 s and, times the ~250 scans of the regression file, the weight
+    that pushed the merged Ubuntu shard over its headroom. The result is a tuple of immutable strings, so sharing it is safe.
     """
     blank: list[str] = []
     keep: list[str] = []
     i, n = 0, len(text)
     while i < n:
+        # r6 (B2): a run of characters that no rule below treats specially (not `/`, a quote, `R`, a digit or `.`) is copied whole; each of
+        # them would have reached the final `blank.append(c); keep.append(c)` one at a time, so the result is the same, ~4x faster
+        run = _PLAIN_RUN.match(text, i)
+        if run:
+            blank.append(run.group(0))
+            keep.append(run.group(0))
+            i = run.end()
+            continue
         c = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if c == "/" and nxt == "/":
@@ -711,8 +727,15 @@ def strip_cpp(text: str) -> tuple[str, str]:
     return "".join(blank), "".join(keep)
 
 
+@functools.lru_cache(maxsize=24)
+def _newline_offsets(code: str) -> tuple[int, ...]:
+    return tuple(match.start() for match in re.finditer("\n", code))
+
+
 def _line_of(code: str, offset: int) -> int:
-    return code.count("\n", 0, offset) + 1
+    """The 1-based line of ``offset``. r6 (B2): a bisect over the cached newline offsets, not a count from the start of a 2 MB file for each of
+    the ~340 uses of one scan (the offset may exceed the text: every newline before it counts, as ``code.count("\\n", 0, offset)`` did)."""
+    return bisect.bisect_left(_newline_offsets(code), offset) + 1
 
 
 def _call_second_argument(keep: str, open_paren: int) -> str:
@@ -736,11 +759,19 @@ def _call_second_argument(keep: str, open_paren: int) -> str:
     return _normalise(keep[commas[0] + 1:end])
 
 
+_BRACE = re.compile(r"[{}]")
 _FUNCTION_START = re.compile(r"(?m)^(?:[A-Za-z_][^\n;{}()]*?\s)?(?:MainWindow)::(~?\w+)\s*\(")
 
 
 def function_spans(blank: str) -> list[tuple[int, int, str]]:
-    """(body start, body end, 'MainWindow::name') of every column-0 MainWindow:: definition in comment-stripped code."""
+    """(body start, body end, 'MainWindow::name') of every column-0 MainWindow:: definition in comment-stripped code.
+
+    r6 (sol r5 B2): memoised on the text (a scan asks five times for the same file); every caller gets its own list."""
+    return list(_function_spans_of(blank))
+
+
+@functools.lru_cache(maxsize=24)
+def _function_spans_of(blank: str) -> tuple[tuple[int, int, str], ...]:
     spans: list[tuple[int, int, str]] = []
     for match in _FUNCTION_START.finditer(blank):
         depth = 0
@@ -759,17 +790,14 @@ def function_spans(blank: str) -> list[tuple[int, int, str]]:
         if cursor >= len(blank) or blank[cursor] == ";":
             continue
         depth = 0
-        end = cursor
-        while end < len(blank):
-            if blank[end] == "{":
-                depth += 1
-            elif blank[end] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            end += 1
+        end = len(blank)
+        for brace in _BRACE.finditer(blank, cursor):   # r6 (B2): jump brace to brace, not character to character; no close -> end of text
+            depth += 1 if brace.group(0) == "{" else -1
+            if depth == 0:
+                end = brace.start()
+                break
         spans.append((cursor, end + 1, "MainWindow::" + match.group(1)))
-    return spans
+    return tuple(spans)
 
 
 def _enclosing(spans: list[tuple[int, int, str]], offset: int) -> str:
@@ -1105,12 +1133,16 @@ _REQ_ASSIGN_OK = re.compile(r"\s*=\s*verdict\.requiredFrames\s*;")
 # `&m`, `&alias = m`, `&alias{ m }`, `&alias( m )`, `auto &&alias = m`, `static_cast<T &>( m )`, `std::addressof( m )` / `std::tie( m )` / `ref( m )`.
 # The windows that feed this regex are 90 characters (the longest spelling is `const playback_frame_range::Foo &captureAlias{ (`).
 _REFERENCE_TYPE_WORD = r"(?:\bauto|\bconst|\bint|\bunsigned|\blong|\bshort|\bchar|\bbool|\bdouble|\bfloat|\bq\w*int\w*|\b\w+_t|>)"
+# r6 (sol r5 B1, the class: a binding spelled through the object): the operand may be QUALIFIED -- `this->m`, `( this )->m`, `( *this ).m`, `::m`,
+# `Class::m` -- and parenthesised (`( m )`), and a reference DECLARATOR may itself be parenthesised (`int ( &alias ) = m`, `int ( &&alias ){ m }`).
+# `_OPERAND_QUALIFIER` is everything that may sit between the binding token and the member name; every alternative below ends in it.
+_OPERAND_QUALIFIER = (r"(?:\(\s*)*(?:\*?\s*(?<!\w)this\s*(?:\)\s*)*(?:->|\.)\s*)?(?:\w+\s*::\s*)*(?:\(\s*)*")
 _ESCAPE_BEFORE = re.compile(
-    r"(?:(?<!&)&\s*(?:\w+\s*::\s*)*(?:\w+\s*[={(]\s*)?(?:\(\s*)*"
-    r"|" + _REFERENCE_TYPE_WORD + r"\s*&&\s*\w+\s*[={(]\s*(?:\(\s*)*"
-    r"|&\s*>\s*\(\s*(?:\(\s*)*"
-    r"|\b(?:swap|exchange|move|ref|addressof|tie|forward|qSwap|qExchange)\s*\(\s*(?:\(\s*)*"
-    r"|\+\+\s*(?:\(\s*)*|--\s*(?:\(\s*)*)$")
+    r"(?:(?<!&)&\s*(?:\w+\s*::\s*)*(?:(?:\(\s*)*\w+\s*(?:\)\s*)*[={(]\s*)?" + _OPERAND_QUALIFIER +
+    r"|" + _REFERENCE_TYPE_WORD + r"\s*(?:\(\s*)*&&\s*\w+\s*(?:\)\s*)*[={(]\s*" + _OPERAND_QUALIFIER +
+    r"|&\s*>\s*\(\s*" + _OPERAND_QUALIFIER +
+    r"|\b(?:swap|exchange|move|ref|addressof|tie|forward|qSwap|qExchange)\s*\(\s*" + _OPERAND_QUALIFIER +
+    r"|\+\+\s*" + _OPERAND_QUALIFIER + r"|--\s*" + _OPERAND_QUALIFIER + r")$")
 _ESCAPE_WINDOW = 90
 
 

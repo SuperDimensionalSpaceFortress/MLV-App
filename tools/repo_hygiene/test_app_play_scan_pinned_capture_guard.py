@@ -715,5 +715,87 @@ class PinnedCaptureBindingQualifierTests(_PinnedCaptureCase):
                 self.assertTrue(any(f"{member} escapes" in problem for problem in problems), problems)
 
 
+class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
+    """r6 (sol r5 B2): the scan was made faster so the regression file's weight leaves the merged Ubuntu shards their headroom. The faster
+    paths are checked against the exact per-character / count-from-zero oracles they replaced."""
+
+    @staticmethod
+    def _reference_strip(text: str) -> tuple[str, str]:
+        """strip_cpp with the whole-run fast path switched off: the original one-character-at-a-time tokenizer, which is the oracle."""
+        original = aps._PLAIN_RUN
+        aps._PLAIN_RUN = re.compile(r"(?!)")
+        try:
+            return aps.strip_cpp.__wrapped__(text)
+        finally:
+            aps._PLAIN_RUN = original
+
+    def test_r6_the_run_fast_path_of_strip_cpp_equals_the_per_character_tokenizer(self) -> None:
+        import random
+        rng = random.Random(881_006)
+        alphabet = ["/", "/", "*", "\"", "'", "\\", "R", "R\"x(", ")x\"", "(", ")", "0", "1", "9", ".", "e", "+", "-", "x", "u8", "L", "_",
+                    "a", "b", " ", " ", "\n", "\n", "\r\n", "//", "/*", "*/", "1'000", "0x1'0", "'a'", "\"s\"", "m_playbackSmokeActive", "{", "}", ";"]
+        for _ in range(400):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
+            self.assertEqual(aps.strip_cpp.__wrapped__(text), self._reference_strip(text), repr(text))
+        for path in (HDR, "platform/qt/main.cpp"):
+            with self.subTest(path):
+                self.assertEqual(aps.strip_cpp.__wrapped__(self.sources[path]), self._reference_strip(self.sources[path]))
+
+    def test_r6_line_of_equals_the_count_from_zero_oracle(self) -> None:
+        import random
+        rng = random.Random(881_007)
+        for _ in range(200):
+            text = "".join(rng.choice("ab \n\n;") for _ in range(rng.randint(0, 80)))
+            for offset in sorted({0, len(text), len(text) + 5, *(rng.randint(0, len(text) + 2) for _ in range(6))}):
+                self.assertEqual(aps._line_of(text, offset), text.count("\n", 0, offset) + 1, (text, offset))
+
+    @staticmethod
+    def _reference_spans(blank: str) -> list[tuple[int, int, str]]:
+        """function_spans as it was before r6: the body's closing brace found one character at a time."""
+        spans = []
+        for match in aps._FUNCTION_START.finditer(blank):
+            depth, index = 0, match.end() - 1
+            while index < len(blank):
+                if blank[index] == "(":
+                    depth += 1
+                elif blank[index] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                index += 1
+            cursor = index + 1
+            while cursor < len(blank) and blank[cursor] not in "{;":
+                cursor += 1
+            if cursor >= len(blank) or blank[cursor] == ";":
+                continue
+            depth, end = 0, cursor
+            while end < len(blank):
+                if blank[end] == "{":
+                    depth += 1
+                elif blank[end] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                end += 1
+            spans.append((cursor, end + 1, "MainWindow::" + match.group(1)))
+        return spans
+
+    def test_r6_function_spans_equal_the_character_walk_oracle(self) -> None:
+        import random
+        rng = random.Random(881_008)
+        pieces = ["void MainWindow::f( int a )\n", "int MainWindow::g()\n{", "{", "}", " x; ", "if( a ) {", "\n", "MainWindow::h( )", ";", "(", ")"]
+        for _ in range(300):
+            blank = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 25)))
+            self.assertEqual(aps.function_spans(blank), self._reference_spans(blank), repr(blank))
+        real = aps.strip_cpp(self.sources[MW])[0]
+        self.assertEqual(aps.function_spans(real), self._reference_spans(real))
+
+    def test_r6_a_shared_function_spans_list_is_never_the_cached_one(self) -> None:
+        blank = aps.strip_cpp(self.sources[MW])[0]
+        first = aps.function_spans(blank)
+        first.append((0, 0, "MainWindow::mutatedByACaller"))
+        self.assertNotIn("MainWindow::mutatedByACaller", [name for _, _, name in aps.function_spans(blank)])
+
+
 if __name__ == "__main__":
     unittest.main()
