@@ -7,6 +7,7 @@
 #include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchTypes.h"
+#include "../../src/dng/dng.h"
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
@@ -15,11 +16,15 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 #ifdef QT_WIDGETS_LIB
@@ -468,3 +473,155 @@ TEST(BatchRunnerCli, AMissingRenderedJobClipFailsAlone)
     ASSERT_TRUE(text.contains(QStringLiteral("could not start ffmpeg."))); /* A4's branch ran */
     ASSERT_EQ(0, partialMarkersUnder(out));
 }
+
+namespace {
+/* A copy of the fixture clip under another base name (same suffix), so the clip's NAME is the input under test. */
+QString fixtureCopyNamed(const QTemporaryDir &dir, const QString &baseName)
+{
+    const QString path = QDir(dir.path()).filePath(baseName + QStringLiteral(".") + QFileInfo(tinyClip()).suffix());
+    return QFile::copy(tinyClip(), path) ? path : QString();
+}
+
+bool writeJsonFile(const QString &path, const QJsonObject &o)
+{
+    QFile f(path);
+    if( !f.open(QIODevice::WriteOnly) ) return false;
+    f.write(QJsonDocument(o).toJson());
+    return true;
+}
+}
+
+/* adversary 4c5834af A1: a clip name holding "%2" is printed, named and announced as itself. A chained arg() after
+ * the name rescanned it, so "A%2_x" became "A<frames>_x" in the FILE and DONE lines (no known string matched, and
+ * on POSIX a line feed in the name then forged an event) and in its DNG file names. */
+TEST(BatchRunnerCli, AClipNameHoldingAPlaceholderIsPrintedAsItself)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString name = QStringLiteral("A%2_x");
+    const QString clip = fixtureCopyNamed(dir, name);
+    ASSERT_TRUE(!clip.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    {
+        BatchCliScope scope(logPath);
+        BatchLogger::setProgressSink(&captureEvents);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        ASSERT_EQ(0, BatchRunner::run(clip, out));
+    }
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] FILE A%2_x frames=")).size());
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] DONE A%2_x exported=")).size());
+    const QStringList dngs = QDir(QDir(out).filePath(name))
+        .entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files);
+    ASSERT_EQ(1, dngs.size());
+    ASSERT_TRUE(dngs.first().startsWith(QStringLiteral("A%2_x_")));
+    int doneEvents = 0;
+    for( const QJsonObject &o : s_events )
+        if( o.value(QStringLiteral("event")).toString() == QStringLiteral("done") )
+        {
+            ++doneEvents;
+            ASSERT_EQ(name.toStdString(), o.value(QStringLiteral("clip")).toString().toStdString());
+        }
+    ASSERT_EQ(1, doneEvents);
+
+#ifdef Q_OS_UNIX
+    /* the json's input: the name also holds a line feed and a whole COMPLETE record */
+    const QString forged = QStringLiteral("B%2\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0");
+    const QString clip2 = fixtureCopyNamed(dir, forged);
+    ASSERT_TRUE(!clip2.isEmpty());
+    {
+        BatchCliScope scope{QString()};
+        BatchLogger::setProgressSink(&captureEvents);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        ASSERT_EQ(0, BatchRunner::run(clip2, QDir(dir.path()).filePath(QStringLiteral("out2"))));
+    }
+    int completeEvents = 0;
+    ASSERT_EQ(0, forgedCompleteEvents(&completeEvents));
+    ASSERT_EQ(1, completeEvents);
+#endif
+}
+
+/* adversary 4c5834af A4: only the first --job is loaded, so a second one (either spelling) is refused with exit 2
+ * instead of being accepted and never read. One --job still expands. */
+TEST(BatchRunnerCli, ASecondJobIsRefused)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString good = QDir(dir.path()).filePath(QStringLiteral("good.json"));
+    QJsonObject o;
+    o.insert(QStringLiteral("schema"), QStringLiteral("mlvapp.batch-job/1"));
+    o.insert(QStringLiteral("clips"), QJsonArray{ tinyClip() });
+    o.insert(QStringLiteral("output"), QDir(dir.path()).filePath(QStringLiteral("out")));
+    o.insert(QStringLiteral("maxFrames"), 1);
+    ASSERT_TRUE(writeJsonFile(good, o));
+    const QString missing = QDir(dir.path()).filePath(QStringLiteral("missing.json"));
+    BatchCliScope scope{QString()};
+    QStringList twoJobs = { QStringLiteral("MLVApp"), QStringLiteral("--batch"), QStringLiteral("--job"), good,
+                            QStringLiteral("--job"), missing };
+    ASSERT_EQ(2, BatchRunner::expandJobArguments(&twoJobs));
+    BatchContext::setJob(BatchJob());
+    QStringList twoJobsEq = { QStringLiteral("MLVApp"), QStringLiteral("--batch"), QStringLiteral("--job=") + good,
+                              QStringLiteral("--job=") + missing };
+    ASSERT_EQ(2, BatchRunner::expandJobArguments(&twoJobsEq));
+    BatchContext::setJob(BatchJob());
+    QStringList oneJob = { QStringLiteral("MLVApp"), QStringLiteral("--batch"), QStringLiteral("--job"), good };
+    ASSERT_EQ(0, BatchRunner::expandJobArguments(&oneJob));
+    ASSERT_TRUE(BatchContext::hasJob());
+    ASSERT_TRUE(!oneJob.contains(QStringLiteral("--job")));
+}
+
+/* adversary 4c5834af A3: <stem>.mlvapp-partial-<pid>-<n>.<ext> is a writer's reserved partial name. An output planned
+ * under such a name (an explicit output file, or a clip with such a name exported to a folder) is refused, so no
+ * published output can be another writer's reserved partial. Ordinary names still plan. */
+TEST(BatchRunnerCli, AnOutputNamedLikeAReservedPartialIsRefused)
+{
+    const BatchRenderedVideoTarget target =
+        batchRenderedVideoTargetFromRequest(batchExportFormatRequestFromString(QStringLiteral("h264")));
+    const QString suffix = QFileInfo(tinyClip()).suffix();
+    const QString in = QStringLiteral("C:/in/take.") + suffix;
+    const QString reservedIn = QStringLiteral("C:/in/take.mlvapp-partial-4242-1.") + suffix;
+    ASSERT_TRUE(batchRenderedVideoOutputPlanFromPaths(in, QStringLiteral("C:/out/take.mp4"), target, 1).ready);
+    ASSERT_TRUE(batchRenderedVideoOutputPlanFromPaths(in, QStringLiteral("C:/out/"), target, 1).ready);
+    ASSERT_TRUE(!batchRenderedVideoOutputPlanFromPaths(
+        in, QStringLiteral("C:/out/take.mlvapp-partial-4242-1.mp4"), target, 1).ready);
+    ASSERT_TRUE(!batchRenderedVideoOutputPlanFromPaths(
+        in, QStringLiteral("C:/out/TAKE.MLVAPP-PARTIAL-7-12.mp4"), target, 1).ready);
+    ASSERT_TRUE(!batchRenderedVideoOutputPlanFromPaths(reservedIn, QStringLiteral("C:/out/"), target, 1).ready);
+}
+
+#ifdef Q_OS_UNIX
+/* adversary 4c5834af A2: a DNG final path that fits PATH_MAX (4096 with its NUL) is still written although its
+ * partial's path, longer by the .<pid>-<n>.partial token, does not; and a rendered partial's whole path fits. */
+TEST(BatchRunnerCli, AFinalPathThatFitsPathMaxIsWrittenThroughItsPartial)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QString deep = dir.path();
+    while( deep.toUtf8().size() + 251 < 4075 )
+        deep += QStringLiteral("/") + QString(250, QLatin1Char('d'));
+    deep += QStringLiteral("/") + QString(4075 - deep.toUtf8().size() - 1, QLatin1Char('e'));
+    ASSERT_EQ(4075, (int)deep.toUtf8().size());
+    ASSERT_TRUE(QDir().mkpath(deep));
+    const QByteArray finalName = (deep + QStringLiteral("/A_000000.dng")).toUtf8();
+    ASSERT_TRUE(finalName.size() < 4096);
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(finalName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    ASSERT_TRUE(strlen(partial) >= 4096); /* the partial's own path is past PATH_MAX */
+    fputs("frame", f);
+    ASSERT_EQ(0, dngCommitPartial(f, partial, finalName.constData(), 0));
+    ASSERT_TRUE(QFileInfo(QString::fromUtf8(finalName)).isFile());
+    ASSERT_EQ(5, (int)QFileInfo(QString::fromUtf8(finalName)).size());
+
+    /* the json's rendered input: a 4080-byte final, whose partial fit with the base's 15-byte marker */
+    const QString renderedFinal = deep.left(4060) + QStringLiteral("/") + QString(15, QLatin1Char('c'))
+                                + QStringLiteral(".mp4");
+    ASSERT_EQ(4080, (int)renderedFinal.toUtf8().size());
+    const QString renderedPartial = BatchRunner::renderedPartialCandidate(renderedFinal, 4242, 1);
+    ASSERT_TRUE(renderedPartial.toUtf8().size() <= 4095);
+    ASSERT_TRUE(renderedPartial.endsWith(QStringLiteral(".mp4")));
+}
+#endif
