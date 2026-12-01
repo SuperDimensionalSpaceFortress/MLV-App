@@ -65,7 +65,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             # Parameter names stay bare (a quoted '-Name' is a positional value under -Command); values are quoted.
             quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in script_args)
             inner = "$ErrorActionPreference = 'Stop'; & '%s' %s; exit $LASTEXITCODE" % (str(self.script).replace("'", "''"), quoted)
-            args = [self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner]
+            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner]
         else:
             args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script)] + script_args
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -301,6 +301,33 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                 rc, out, text = self._resolve(env_key="missing" + sep + "key")
                 self.assertEqual(rc, 1, text)
                 self.assertEqual(len([line for line in text.splitlines() if line.strip()]), 1, repr(text))
+
+    # ---- adversary r2 pass 1 (sol) on 054b9d5e ------------------------------------------------------
+
+    def test_R2P1A1_an_illegal_char_userprofile_never_blocks_an_existing_env_key(self):
+        """r2 pass 1 A1: on Windows PowerShell 5.1, Path.Combine threw on USERPROFILE='C:\\bad"profile' while the
+        candidate list was built, so the existing MLV_UM_SSH_KEY was never tried."""
+        self._place(self.env_key)
+        shells = [("pwsh", None)]
+        winps = shutil.which("powershell")
+        if winps:
+            shells.append(("powershell 5.1", winps))
+        for label, shell in shells:
+            for eap_stop in (False, True):
+                with self.subTest(shell=label, eap_stop=eap_stop):
+                    rc, out, text = self._resolve(env_key=self.env_key, profile='C:\\bad"profile', shell=shell,
+                                                  eap_stop=eap_stop)
+                    self.assertEqual(rc, 0, text)
+                    self.assertEqual(out, str(self.env_key), text)
+
+    def test_R2P1A2_the_script_is_pure_ascii(self):
+        """r2 pass 1 A2: the script has no BOM, so Windows PowerShell 5.1 decodes it as ANSI. Literal U+2028/U+2029
+        in the one-line formatter became three cp1252 characters each (letting U+2028 through and turning a euro
+        sign into '?'). An ASCII-only file reads the same on both hosts; the separators are regex escapes."""
+        data = UM_SSH.read_bytes()
+        offenders = [(i, b) for i, b in enumerate(data) if b > 127]
+        self.assertEqual(offenders, [], "non-ASCII bytes in um-ssh.ps1")
+        self.assertIn(r"\u2028\u2029", data.decode("ascii"))
 
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
