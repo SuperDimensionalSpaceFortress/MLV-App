@@ -5614,6 +5614,29 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
             with self.subTest(control=name):
                 self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"], g["metrics"]["dualIsoClassAgrees"]), ("PASS", [], 480, True), g)
 
+    def test_s2_adversary_ed274274_a1_the_header_reader_splices_and_skips_whitespace_as_the_c_preprocessor_does(self) -> None:
+        """adversary ed274274 A1: '#def' + backslash + space + newline + 'ine MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED ...' (GCC, which builds this repo, splices a
+        backslash and newline separated by blanks), and a form feed before '#define', read the live signal macro as absent: the build class was 'older' and conforming
+        marker evidence read EXPORT_PROFILE_FOREIGN with its class erased. Siblings (the class: C horizontal whitespace is space, tab, form feed and vertical tab, before
+        and after the '#' and inside a literal #if): a tab before the splice newline, a vertical tab after '#', and '#if (<ff>0<ff>)' hiding the define. Control: the plain
+        define emits."""
+        bs = "\\"
+        cases = {"splice_space": (f'#def{bs} \nine MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "x"\n', "emits"),
+                 "splice_tab": (f'#def{bs}\t\nine MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "x"\n', "emits"),
+                 "formfeed_before_hash": ('\f#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "x"\n', "emits"),
+                 "vtab_after_hash": ('#\vdefine MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "x"\n', "emits"),
+                 "formfeed_literal_if0": ('#if (\f0\f)\n#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "x"\n#endif\n', "older"),
+                 "control_plain": ('#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "x"\n', "emits")}
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            ids = {name: ExportRenderPipeTimingTests.header_commit(repo, text) for name, (text, _) in cases.items()}
+            script = "$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n" + "".join(
+                f"$o['{name}'] = & $m {{ param($r, $id) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro 'MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED' }} '{repo}' '{sha}'\n"
+                for name, sha in ids.items()) + "$o | ConvertTo-Json -Compress"
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {name: want for name, (_, want) in cases.items()})
+
 
 ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.

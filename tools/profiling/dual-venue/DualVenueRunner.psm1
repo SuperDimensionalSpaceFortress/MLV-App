@@ -6185,7 +6185,9 @@ function Get-DvRenderPipeMarkerState {
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: -Macro names another of the header's stage macros, read by the same model; the default is this card's)
     param([AllowNull()][AllowEmptyString()][string]$Text, [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
     if ([string]::IsNullOrEmpty($Text)) { return 'undefined' }
-    $code = [regex]::Replace($Text, '\\\r?\n', '')
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, adversary ed274274 A1: GCC, which builds this repo, splices a backslash and a newline separated by blanks too, and C's
+    # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
+    $code = [regex]::Replace($Text, '\\[ \t\f\v]*\r?\n', '')
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 2, adversary 22d1a0a7 A2: comments are lexed in ONE left-to-right pass, as the C preprocessor does: a '/*' inside a
     # line comment or a string opens nothing, so '// /*' and a later '// */' no longer erase the live define between them. A block comment becomes a space (newlines kept,
     # so directive lines stay lines), a line comment is dropped, a string or character literal is kept as it is.)
@@ -6198,10 +6200,10 @@ function Get-DvRenderPipeMarkerState {
     $directives = [System.Collections.Generic.List[object]]::new()
     foreach ($line in ($code -split '\r?\n')) {
         # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 1, adversary 25ae968d A5: '%:' is the C digraph of '#', so '%:define' is a directive too)
-        $m = [regex]::Match($line, '^[ \t]*(?:#|%:)[ \t]*([A-Za-z_]+)(.*)$')
+        $m = [regex]::Match($line, '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*([A-Za-z_]+)(.*)$')
         if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim())) }
     }
-    $literal = { param($arg) if ($arg -match '^\(?[ \t]*0+[ \t]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t]*[1-9][0-9]*[ \t]*\)?$') { 'on' } else { 'unknown' } }
+    $literal = { param($arg) if ($arg -match '^\(?[ \t\f\v]*0+[ \t\f\v]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t\f\v]*[1-9][0-9]*[ \t\f\v]*\)?$') { 'on' } else { 'unknown' } }
     $stack = [System.Collections.Generic.List[hashtable]]::new()
     $state = 'undefined'
     for ($i = 0; $i -lt $directives.Count; $i++) {
