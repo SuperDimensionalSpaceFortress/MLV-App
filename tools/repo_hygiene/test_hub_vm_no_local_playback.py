@@ -2729,16 +2729,31 @@ def _hub_host_census_read(path: Path, rel: str) -> str:
 _C_FAMILY_SUFFIXES = {".h", ".hpp", ".cpp", ".c"}
 
 
-def _c_line_scan(line: str, in_block: bool) -> tuple[bool, bool]:
-    """(has code, inside a block comment after the line) for one C-family line, read left to right: `/* ... */` (across lines), `//`
-    to the line end, and string / character literals (a comment opener inside one is text)."""
+_C_RAW_PREFIX = re.compile(r"(?:^|[^\w])(?:u8|[uUL])?R\Z")
+
+
+def _c_line_scan(line: str, state) -> tuple[bool, object]:
+    """(has code, state after the line) for one C-family line, read left to right: `/* ... */` (across lines), `//` to the line end,
+    string / character literals (a comment opener inside one is text), and C++ raw string literals R"d( ... )d" (across lines; r4
+    adversary pass 10 advisory A1: `R"(` + a `/*` line + `)"` was read as an open block comment and hid the live list after it).
+    STATE is False (code), True or "/*" (inside a block comment), or the closing `)d"` of an open raw string. A line inside a raw string
+    is string content, which the census counts like any quoted text."""
     i, n, has_code, quote = 0, len(line), False, ""
+    if state is True:
+        state = "/*"
     while i < n:
-        if in_block:
+        if state == "/*":
             end = line.find("*/", i)
             if end < 0:
-                return has_code, True
-            i, in_block = end + 2, False
+                return has_code, "/*"
+            i, state = end + 2, False
+            continue
+        if state:
+            has_code = True
+            end = line.find(state, i)
+            if end < 0:
+                return True, state
+            i, state = end + len(state), False
             continue
         ch = line[i]
         if quote:
@@ -2747,18 +2762,24 @@ def _c_line_scan(line: str, in_block: bool) -> tuple[bool, bool]:
                 continue
             if ch == quote:
                 quote = ""
+        elif ch == '"' and _C_RAW_PREFIX.search(line[:i]) and line.find("(", i + 1) >= 0:
+            has_code = True
+            opener = line.find("(", i + 1)
+            state = ")" + line[i + 1:opener] + '"'
+            i = opener + 1
+            continue
         elif ch in "\"'":
             quote, has_code = ch, True
         elif line.startswith("//", i):
             break
         elif line.startswith("/*", i):
-            in_block = True
+            state = "/*"
             i += 2
             continue
         elif not ch.isspace():
             has_code = True
         i += 1
-    return has_code, in_block
+    return has_code, state
 
 
 def _hub_host_census_comment_line(line: str, suffix: str, in_block: bool = False) -> bool:
@@ -2773,8 +2794,8 @@ def _hub_host_census_comment_line(line: str, suffix: str, in_block: bool = False
     return line.lstrip().startswith("#")
 
 
-def _hub_host_census_block_after(line: str, suffix: str, in_block: bool) -> bool:
-    """The block-comment state after LINE (C family only; other languages have no `/* */` comment)."""
+def _hub_host_census_block_after(line: str, suffix: str, in_block):
+    """The comment / raw-string state after LINE (C family only; other languages have no `/* */` comment)."""
     return suffix.lower() in _C_FAMILY_SUFFIXES and _c_line_scan(line, in_block)[1]
 
 
@@ -2962,9 +2983,13 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         root = self._census_tree({
             "tools/a.h": '/* hosts:\n * VIRTUAL-TEN is the old hub\n */\nvoid f(const char **out) {\n* out = "PC-MINI3";\n}\n',
             "tools/b.cpp": '/* one */ /* two\n * VIRTUAL-TEN\n */ static const char *h = "VIRTUAL-TEN";\n',
-            "tools/c.c": 'const char *s = "/*"; // opener inside a string\n* out = "VIRTUAL-TEN";\n'})
+            "tools/c.c": 'const char *s = "/*"; // opener inside a string\n* out = "VIRTUAL-TEN";\n',
+            # adversary pass 10 advisory A1 on 0fe8f114: a raw string holding `/*` is text, not an open comment
+            "tools/d.cpp": 'const char *note = R"(\n/*\n)";\nstatic const char *const otherHosts[] = { "VIRTUAL-TEN" };\n',
+            "tools/e.hpp": 'auto s = u8R"x(a )" b /*\nPC-MINI3 )x"; static const char *h = "VIRTUAL-TEN";\n/* R"( */\n'})
         with mock.patch.object(sys.modules[__name__], "ROOT", root):
-            self.assertEqual({"tools/a.h": {"PC-MINI3"}, "tools/b.cpp": {"VIRTUAL-TEN"}, "tools/c.c": {"VIRTUAL-TEN"}},
+            self.assertEqual({"tools/a.h": {"PC-MINI3"}, "tools/b.cpp": {"VIRTUAL-TEN"}, "tools/c.c": {"VIRTUAL-TEN"},
+                              "tools/d.cpp": {"VIRTUAL-TEN"}, "tools/e.hpp": {"PC-MINI3", "VIRTUAL-TEN"}},
                              _hub_host_code_mentions())
 
     def test_red_r4_an_unreadable_candidate_fails_the_census(self):
