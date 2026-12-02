@@ -1,0 +1,560 @@
+"""UM-SSH-FLEET-KEY-FALLBACK-1: um-ssh.ps1 finds a usable private key on any mesh host, not only the VM.
+
+Resolution order: explicit -KeyPath (never replaced) -> <repo>\\.claude-state\\ssh\\ultra-magnus_id (the VM key)
+-> $env:MLV_UM_SSH_KEY -> $env:USERPROFILE\\.ssh\\id_ed25519_fleet. The first existing file wins; with none, the
+call fails and the error names every candidate it tried.
+
+No host is contacted: every case runs `-ResolveKeyOnly`, which prints the chosen path and exits before ssh starts
+(and -SshPath points at a file that does not exist, so an ssh start would fail the call). No test seam is added to
+um-ssh.ps1 for the repo root: each case copies the script into <tmp>\\root\\tools\\profiling\\, so its own
+$PSScriptRoot-derived repo root is <tmp>\\root and the real repo's .claude-state is never read or written. The key
+files are placeholders written by the test, never real keys.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+UM_SSH = REPO / "tools" / "profiling" / "um-ssh.ps1"
+RUN_DEADLINE = 120  # seconds for one cold pwsh start plus the resolution (only the TEST-NET UNC cases touch the network)
+UNC_KEY = "\\\\192.0.2.1\\um-ssh-test\\id"  # TEST-NET-1 (RFC 5737): no host answers, so the SMB stat stalls or fails
+
+
+def _long_path(path):
+    """Expand 8.3 short names (C:\\Users\\RUNNER~1 on a hosted runner) the way .NET GetFullPath does.
+
+    um-ssh.ps1 prints the key through GetFullPath, which expands a short name to its long form; tempfile hands back
+    TEMP as the host spells it. Without this the expected and printed paths differ on a short-name TEMP (r4: hosted
+    CI shard 6/8, failures=38). GetLongPathNameW, not Path.resolve(): resolve() would also follow junctions, which
+    GetFullPath never does.
+    """
+    return Path(_path_name_call("GetLongPathNameW", path))
+
+
+def _short_path(path):
+    return Path(_path_name_call("GetShortPathNameW", path))
+
+
+def _path_name_call(api, path):
+    import ctypes
+    from ctypes import wintypes
+    fn = getattr(ctypes.WinDLL("kernel32", use_last_error=True), api)
+    fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    fn.restype = wintypes.DWORD
+    size = fn(str(path), None, 0)
+    if not size:
+        raise OSError(ctypes.get_last_error(), api + " failed", str(path))
+    buf = ctypes.create_unicode_buffer(size)
+    if not fn(str(path), buf, size):
+        raise OSError(ctypes.get_last_error(), api + " failed", str(path))
+    return buf.value
+
+
+@unittest.skipUnless(sys.platform == "win32", "um-ssh.ps1 is Windows-only")
+class UmSshKeyFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.pwsh = shutil.which("pwsh")
+        if not self.pwsh:
+            self.skipTest("pwsh not installed")
+        self.tmp = Path(tempfile.mkdtemp(prefix="um-ssh-keyfb-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = _long_path(self.tmp)  # a short-name TEMP must not leak into the expected paths
+        self.root = self.tmp / "root"
+        self.script = self.root / "tools" / "profiling" / "um-ssh.ps1"
+        self.script.parent.mkdir(parents=True)
+        shutil.copyfile(UM_SSH, self.script)
+        self.profile = self.tmp / "profile"
+        self.profile.mkdir()
+        self.vm_key = self.root / ".claude-state" / "ssh" / "ultra-magnus_id"
+        self.fleet_key = self.profile / ".ssh" / "id_ed25519_fleet"
+        self.env_key = self.tmp / "env-key" / "id_from_env"
+        self.explicit_key = self.tmp / "explicit dir" / "id_explicit"
+
+    @staticmethod
+    def _place(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("placeholder, not a key\n", encoding="ascii")
+        return path
+
+    def _resolve(self, env_key=None, key_path=None, profile=None, extra=(), eap_stop=False, shell=None,
+                 resolve_only=True, ssh_path=None):
+        env = dict(os.environ, USERPROFILE=str(profile if profile is not None else self.profile))
+        env.pop("MLV_UM_SSH_KEY", None)
+        if env_key is not None:
+            env["MLV_UM_SSH_KEY"] = str(env_key)
+        script_args = ["-Command", "x"] + (["-ResolveKeyOnly"] if resolve_only else [])
+        script_args += ["-SshPath", str(ssh_path or (self.tmp / "no-such-ssh.exe"))] + list(extra)
+        if key_path is not None:
+            script_args += ["-KeyPath", str(key_path)]
+        if eap_stop:
+            # A caller that runs um-ssh under ErrorActionPreference=Stop (adversary A1).
+            # Parameter names stay bare (a quoted '-Name' is a positional value under -Command); values are quoted.
+            quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in script_args)
+            inner = "$ErrorActionPreference = 'Stop'; & '%s' %s; exit $LASTEXITCODE" % (str(self.script).replace("'", "''"), quoted)
+            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner]
+        else:
+            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script)] + script_args
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+        return result.returncode, result.stdout.strip(), result.stdout + result.stderr
+
+    def _assert_chosen(self, expected, **kwargs):
+        rc, out, text = self._resolve(**kwargs)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(expected), text)
+
+    def test_a_explicit_key_path_wins_over_every_other_candidate(self):
+        for path in (self.vm_key, self.fleet_key, self.env_key, self.explicit_key):
+            self._place(path)
+        self._assert_chosen(self.explicit_key, env_key=self.env_key, key_path=self.explicit_key)
+
+    def test_a2_a_missing_explicit_key_path_is_never_replaced_by_a_fallback(self):
+        for path in (self.vm_key, self.fleet_key, self.env_key):
+            self._place(path)
+        rc, out, text = self._resolve(env_key=self.env_key, key_path=self.explicit_key)
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn(str(self.explicit_key), text)
+        self.assertNotIn(str(self.fleet_key), out)
+        self.assertNotIn(str(self.vm_key), out)
+
+    def test_b_env_key_is_chosen_without_a_key_path_or_a_vm_key(self):
+        self._place(self.env_key)
+        self._place(self.fleet_key)
+        self._assert_chosen(self.env_key, env_key=self.env_key)
+
+    def test_c_fleet_key_is_chosen_when_neither_vm_nor_env_key_exists(self):
+        self._place(self.fleet_key)
+        self._assert_chosen(self.fleet_key)
+
+    def test_c2_an_env_key_that_does_not_exist_falls_through_to_the_fleet_key(self):
+        self._place(self.fleet_key)
+        self._assert_chosen(self.fleet_key, env_key=self.env_key)
+
+    def test_d_with_no_key_anywhere_the_call_fails_and_names_every_candidate(self):
+        rc, out, text = self._resolve(env_key=self.env_key)
+        self.assertNotEqual(rc, 0, text)
+        for candidate in (self.vm_key, self.env_key, self.fleet_key):
+            self.assertIn(str(candidate), text)
+
+    def test_d2_an_unset_env_key_is_named_as_unset_in_the_error(self):
+        rc, out, text = self._resolve()
+        self.assertNotEqual(rc, 0, text)
+        self.assertIn("MLV_UM_SSH_KEY", text)
+        self.assertIn(str(self.vm_key), text)
+        self.assertIn(str(self.fleet_key), text)
+
+    def test_e_a_present_vm_key_still_wins_over_both_fallbacks(self):
+        for path in (self.vm_key, self.fleet_key, self.env_key):
+            self._place(path)
+        self._assert_chosen(self.vm_key, env_key=self.env_key)
+
+    # ---- adversary r1 (sol) A1-A4 -------------------------------------------------------------------
+
+    def test_A1_a_bad_userprofile_never_blocks_an_existing_env_key(self):
+        """A1: an eager Join-Path on USERPROFILE threw (DriveNotFound) before the env key was looked at."""
+        self._place(self.env_key)
+        bad_profile = "NO_SUCH_UM_DRIVE:\\profile"
+        for eap_stop in (False, True):
+            with self.subTest(eap_stop=eap_stop):
+                rc, out, text = self._resolve(env_key=self.env_key, profile=bad_profile, eap_stop=eap_stop)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(out, str(self.env_key), text)
+
+    def test_A1_a_bad_userprofile_with_no_key_fails_cleanly_and_names_it(self):
+        rc, out, text = self._resolve(profile="NO_SUCH_UM_DRIVE:\\profile", eap_stop=True)
+        self.assertEqual(rc, 1, text)
+        self.assertIn("private key not found", text)
+        self.assertIn("NO_SUCH_UM_DRIVE", text)
+
+    def test_A2_a_non_filesystem_provider_path_is_not_a_key_file(self):
+        """A2: Test-Path -PathType Leaf accepted Env:COMSPEC; only a real filesystem file may be chosen."""
+        self._place(self.fleet_key)
+        for provider_path in ("Env:COMSPEC", "Variable:PSHOME", "Function:prompt"):
+            with self.subTest(env_key=provider_path):
+                self._assert_chosen(self.fleet_key, env_key=provider_path)
+
+    def test_A2_a_directory_is_not_a_key_file(self):
+        self._place(self.fleet_key)
+        (self.tmp / "a-dir").mkdir()
+        self._assert_chosen(self.fleet_key, env_key=self.tmp / "a-dir")
+
+    def test_A2_a_relative_key_path_resolves_against_the_callers_location(self):
+        self._place(self.tmp / "rel" / "id_rel")
+        rc, out, text = self._resolve(key_path=Path("rel") / "id_rel")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(self.tmp / "rel" / "id_rel"), text)
+
+    def test_A3_key_resolution_counts_against_the_wall_clock_bound(self):
+        """A3: existence checks ran before the stopwatch, so a stalled UNC stat outlived -TimeoutSeconds.
+
+        \\\\192.0.2.1 is TEST-NET-1 (RFC 5737): no host answers, and on Windows the SMB stat stalls ~18 s before it
+        returns False. With a 3 s bound the call must end by the bound (exit 124 and a TIMEOUT reason). A host
+        whose stack fails that stat fast may instead resolve the fleet key (exit 0); either way it must be quick.
+        """
+        self._place(self.fleet_key)
+        bound = 3
+        started = time.monotonic()
+        rc, out, text = self._resolve(env_key="\\\\192.0.2.1\\um-ssh-test\\id", extra=["-TimeoutSeconds", str(bound)])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, bound + 9, "resolution took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
+        if rc == 0:
+            self.assertEqual(out, str(self.fleet_key), text)
+        else:
+            self.assertEqual(rc, 124, text)
+            self.assertIn("um-ssh TIMEOUT: wall-clock bound of %d s" % bound, text)
+            self.assertIn("resolving the private key", text)
+
+    def test_A4_a_control_character_in_a_candidate_keeps_the_error_one_line(self):
+        rc, out, text = self._resolve(env_key="missing\nkey\rmore")
+        self.assertEqual(rc, 1, text)
+        error_lines = [line for line in text.splitlines() if line.strip()]
+        self.assertEqual(len(error_lines), 1, text)
+        self.assertIn("private key not found", error_lines[0])
+
+    # ---- adversary r1 pass 2 (sol) A1-A3 ------------------------------------------------------------
+
+    def test_P2A1_a_home_relative_key_path_still_expands_tilde(self):
+        """P2 A1: the base Test-Path expanded ~; GetFullPath alone treated it as a literal folder name."""
+        self._place(self.fleet_key)
+        for spelled in ("~/.ssh/id_ed25519_fleet", "~\\.ssh\\id_ed25519_fleet"):
+            with self.subTest(key_path=spelled):
+                self._assert_chosen(self.fleet_key, key_path=spelled)
+        self._place(self.env_key)
+        with self.subTest(env_key="~ form"):
+            self._assert_chosen(self.fleet_key, env_key="~/.ssh/id_ed25519_fleet")
+
+    def test_P2A2_a_stalled_receipt_path_cannot_hold_the_call_past_the_bound(self):
+        """P2 A2: after a resolution timeout the receipt write to an unreachable UNC ran unbounded.
+
+        r2 A5: a fleet key is placed, so a host that fails the TEST-NET stat fast resolves it (exit 0) instead of
+        failing with exit 1 for want of any key.
+        """
+        self._place(self.fleet_key)
+        bound = 3
+        started = time.monotonic()
+        rc, out, text = self._resolve(env_key=UNC_KEY,
+                                      extra=["-TimeoutSeconds", str(bound), "-ReceiptPath", "\\\\192.0.2.1\\um-ssh-test\\receipt.json"])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, bound + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
+        if rc == 0:
+            self.assertEqual(out, str(self.fleet_key), text)
+        else:
+            self.assertEqual(rc, 124, text)
+            self.assertIn("um-ssh TIMEOUT: wall-clock bound of %d s" % bound, text)
+
+    # ---- adversary r1 pass 3 (sol), fixed in r2 -------------------------------------------------------
+
+    def test_R2A1_windows_powershell_51_resolves_every_candidate_kind(self):
+        """r2 A1: the two-argument GetFullPath is .NET Core only, so Windows PowerShell 5.1 read every key as missing."""
+        winps = shutil.which("powershell")
+        if not winps:
+            self.skipTest("Windows PowerShell 5.1 (powershell.exe) not installed")
+        self._place(self.fleet_key)
+        self._place(self.env_key)
+        self._place(self.explicit_key)
+        self._place(self.tmp / "rel" / "id_rel")
+        cases = [
+            ("explicit absolute -KeyPath", dict(key_path=self.explicit_key), self.explicit_key),
+            ("relative -KeyPath", dict(key_path=Path("rel") / "id_rel"), self.tmp / "rel" / "id_rel"),
+            ("~ -KeyPath", dict(key_path="~\\.ssh\\id_ed25519_fleet"), self.fleet_key),
+            ("MLV_UM_SSH_KEY", dict(env_key=self.env_key), self.env_key),
+            ("fleet key fallback", dict(), self.fleet_key),
+            ("provider path is not a key", dict(env_key="Env:COMSPEC"), self.fleet_key),
+        ]
+        for name, kwargs, expected in cases:
+            with self.subTest(case=name):
+                self._assert_chosen(expected, shell=winps, **kwargs)
+        self._place(self.vm_key)
+        with self.subTest(case="VM key wins"):
+            self._assert_chosen(self.vm_key, shell=winps, env_key=self.env_key)
+
+    def test_R2A2_every_step_after_a_bounded_wait_rechecks_the_deadline(self):
+        """r2 A2: the remaining budget went stale between a Wait and the next step, so expired work could still
+        print a key (exit 0) or start ssh. The deadline is re-read after each bounded existence check, before the
+        -ResolveKeyOnly print and immediately before ssh starts.
+
+        A source pin: no local file operation is slow enough to land a check across the bound deterministically.
+        """
+        lines = UM_SSH.read_text(encoding="utf-8").splitlines()
+        code = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+
+        def previous_code_line(predicate):
+            idx = next(i for i, l in enumerate(code) if predicate(l))
+            return code[idx - 1]
+
+        wait_lines = [l for l in code if ".Wait(" in l and "$check" in l]
+        self.assertEqual(len(wait_lines), 1, wait_lines)
+        self.assertIn("Test-UmSshExpired", wait_lines[0], "the existence check must re-read the clock after its Wait")
+        self.assertIn("Test-UmSshExpired", previous_code_line(lambda l: l.startswith("if ($ResolveKeyOnly)")))
+        self.assertIn("Test-UmSshExpired", previous_code_line(lambda l: "[System.Diagnostics.Process]::Start(" in l))
+
+    def test_R2A3_a_resolution_timeout_writes_no_receipt_and_ends_by_the_bound(self):
+        """r2 A3/A4: the resolution-timeout receipt (an r1 addition) brought unbounded UNC I/O and a literal ~ with
+        it. r2 drops it: a resolution timeout started no ssh process, so it reports on stderr only and exits 124."""
+        self._place(self.fleet_key)
+        receipt = self.tmp / "receipt.json"
+        bound = 2
+        started = time.monotonic()
+        rc, out, text = self._resolve(env_key=UNC_KEY, extra=["-TimeoutSeconds", str(bound), "-ReceiptPath", str(receipt)])
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, bound + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
+        if rc == 0:
+            self.assertEqual(out, str(self.fleet_key), text)
+            self.skipTest("this host failed the TEST-NET UNC stat fast; no resolution timeout happened")
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertFalse(receipt.exists(), "a resolution timeout must not write a receipt\n" + text)
+
+    def test_R2A4_an_ssh_timeout_receipt_still_expands_tilde(self):
+        """r2 A4: r1's receipt writer used GetFullPath, which treats ~ literally; the base Set-Content expanded it."""
+        self._place(self.fleet_key)
+        fake_ssh = self.tmp / "hung-ssh.cmd"
+        fake_ssh.write_text("@ping -n 120 127.0.0.1 >nul\r\n", encoding="ascii")
+        started = time.monotonic()
+        rc, out, text = self._resolve(resolve_only=False, ssh_path=fake_ssh,
+                                      extra=["-TimeoutSeconds", "2", "-ReceiptPath", "~\\um-timeout.json"])
+        elapsed = time.monotonic() - started
+        self.assertEqual(rc, 124, text)
+        self.assertLess(elapsed, 60, text)
+        receipt = self.profile / "um-timeout.json"
+        self.assertTrue(receipt.is_file(), "no receipt under the home folder\n" + text)
+        self.assertFalse((self.tmp / "~").exists(), "~ was taken as a literal folder name")
+        self.assertIn("ssh still running", receipt.read_text(encoding="ascii"))
+
+    def test_P2A3_unicode_line_separators_keep_the_error_one_line(self):
+        for sep in (" ", " ", "\u0085"):
+            with self.subTest(sep=repr(sep)):
+                rc, out, text = self._resolve(env_key="missing" + sep + "key")
+                self.assertEqual(rc, 1, text)
+                self.assertEqual(len([line for line in text.splitlines() if line.strip()]), 1, repr(text))
+
+    # ---- adversary r2 pass 1 (sol) on 054b9d5e ------------------------------------------------------
+
+    def test_R2P1A1_an_illegal_char_userprofile_never_blocks_an_existing_env_key(self):
+        """r2 pass 1 A1: on Windows PowerShell 5.1, Path.Combine threw on USERPROFILE='C:\\bad"profile' while the
+        candidate list was built, so the existing MLV_UM_SSH_KEY was never tried."""
+        self._place(self.env_key)
+        shells = [("pwsh", None)]
+        winps = shutil.which("powershell")
+        if winps:
+            shells.append(("powershell 5.1", winps))
+        for label, shell in shells:
+            for eap_stop in (False, True):
+                with self.subTest(shell=label, eap_stop=eap_stop):
+                    rc, out, text = self._resolve(env_key=self.env_key, profile='C:\\bad"profile', shell=shell,
+                                                  eap_stop=eap_stop)
+                    self.assertEqual(rc, 0, text)
+                    self.assertEqual(out, str(self.env_key), text)
+
+    def test_R2P1A2_the_script_is_pure_ascii(self):
+        """r2 pass 1 A2: the script has no BOM, so Windows PowerShell 5.1 decodes it as ANSI. Literal U+2028/U+2029
+        in the one-line formatter became three cp1252 characters each (letting U+2028 through and turning a euro
+        sign into '?'). An ASCII-only file reads the same on both hosts; the separators are regex escapes."""
+        data = UM_SSH.read_bytes()
+        offenders = [(i, b) for i, b in enumerate(data) if b > 127]
+        self.assertEqual(offenders, [], "non-ASCII bytes in um-ssh.ps1")
+        self.assertIn(r"\u2028\u2029", data.decode("ascii"))
+
+    def test_R2P2A1_an_explicit_empty_key_path_is_never_replaced_by_a_fallback(self):
+        """r2 pass 2 A1: `-KeyPath ''` (or $null) was read as "not given", so a fallback key was chosen."""
+        for path in (self.vm_key, self.fleet_key, self.env_key):
+            self._place(path)
+        for spelled in ("''", "$null"):
+            with self.subTest(key_path=spelled):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath %s; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), spelled)
+                env = dict(os.environ, USERPROFILE=str(self.profile), MLV_UM_SSH_KEY=str(self.env_key))
+                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+                text = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, text)
+                self.assertEqual(result.stdout.strip(), "", text)
+                self.assertIn("-KeyPath (empty)", text)
+
+    # ---- adversary r2 pass on 56023fc1 (sol) A1 + advisory A2, fixed in r3 ------------------------------
+
+    @staticmethod
+    def _unmapped_letter():
+        for letter in "QRSTUVWXYJKLMNOP":
+            if not os.path.exists(letter + ":\\"):
+                return letter
+        return None
+
+    def _traced(self, script_args, env_extra=None):
+        """Run um-ssh.ps1 under Trace-Command (PathResolution, LocationGlobber), the session path API's own
+        tracer, and return (rc, stdout+stderr, trace text). A recording seam with no change to the script."""
+        trace = self.tmp / ("trace-%d.txt" % len(list(self.tmp.glob("trace-*.txt"))))
+        quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in script_args)
+        inner = ("Trace-Command -Name PathResolution,LocationGlobber -FilePath '%s' -Expression { & '%s' %s }; "
+                 "exit $LASTEXITCODE") % (str(trace).replace("'", "''"), str(self.script).replace("'", "''"), quoted)
+        env = dict(os.environ, USERPROFILE=str(self.profile))
+        env.pop("MLV_UM_SSH_KEY", None)
+        env.update(env_extra or {})
+        result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+        text = result.stdout + result.stderr
+        self.assertTrue(trace.is_file(), "Trace-Command wrote no trace file\n" + text)
+        return result.returncode, text, trace.read_text(encoding="utf-8", errors="replace")
+
+    def test_R3A1_control_the_trace_records_the_session_path_api(self):
+        """Control for the R3A1 negatives: a relative key still goes through the session path API, and the trace
+        shows it. Without this, an empty trace would pass the negatives vacuously."""
+        rc, text, trace = self._traced(["-Command", "x", "-ResolveKeyOnly", "-SshPath", "none.exe",
+                                        "-KeyPath", "rel\\um_r3_control_marker"])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("um_r3_control_marker", trace)
+
+    def test_R3A1_a_rooted_drive_letter_or_unc_key_never_reaches_the_session_path_api(self):
+        """r2 pass 6 A1: GetUnresolvedProviderPathFromPSPath ran before the bounded File.Exists wait. For a drive
+        letter that is not a PSDrive it auto-mounts the drive (a volume lookup that a stalled share holds past
+        -TimeoutSeconds). A rooted drive-letter path, a drive-relative path on such a letter and a UNC path are
+        resolved as strings only; the trace must not show the session API looking at them."""
+        letter = self._unmapped_letter()
+        if not letter:
+            self.skipTest("no unmapped drive letter on this host")
+        unc = "\\\\localhost\\um_r3_no_share\\um_r3_unc_marker_id"
+        cases = [
+            ("env rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":\\um_r3_env_marker\\id"}),
+            ("explicit rooted", ["-Command", "x", "-KeyPath", letter + ":\\um_r3_kp_marker\\id"], {}),
+            ("explicit drive-relative", ["-Command", "x", "-KeyPath", letter + ":um_r3_drel_marker_id"], {}),
+            ("env forward-slash rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":/um_r3_fwd_marker/id"}),
+            ("explicit UNC", ["-Command", "x", "-KeyPath", unc], {}),
+            ("env UNC", ["-Command", "x"], {"MLV_UM_SSH_KEY": unc}),
+        ]
+        for name, args, env_extra in cases:
+            with self.subTest(case=name):
+                rc, text, trace = self._traced(args + ["-ResolveKeyOnly", "-SshPath", "none.exe",
+                                                       "-TimeoutSeconds", "30"], env_extra)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("private key not found", text)
+                hits = [l for l in trace.splitlines()
+                        if "um_r3_" in l or l.rstrip().endswith("Drive Name: " + letter)]
+                self.assertEqual(hits, [], "the session path API looked at the key path\n" + text)
+
+    def test_R3A1_sibling_the_temp_folder_is_joined_as_a_string(self):
+        """Sibling sweep: line 44 joined the known_hosts folder onto GetTempPath() with Join-Path, which looks up
+        the drive (and auto-mounts it) before the key is resolved under the bound."""
+        letter = self._unmapped_letter()
+        if not letter:
+            self.skipTest("no unmapped drive letter on this host")
+        self._place(self.fleet_key)
+        temp = letter + ":\\um_r3_temp_marker\\"
+        rc, text, trace = self._traced(["-Command", "x", "-ResolveKeyOnly", "-SshPath", "none.exe"],
+                                       {"TMP": temp, "TEMP": temp})
+        self.assertEqual(rc, 0, text)
+        hits = [l for l in trace.splitlines() if "um_r3_" in l or l.rstrip().endswith("Drive Name: " + letter)]
+        self.assertEqual(hits, [], "the temp folder path went through the session path API\n" + text)
+
+    def test_R3A2_a_provider_qualified_relative_key_path_is_made_absolute(self):
+        """r2 advisory A2 (pass on 61fad817): -KeyPath 'FileSystem::rel\\id' came back as the relative payload."""
+        self._place(self.tmp / "rel" / "id_rel")
+        for spelled in ("FileSystem::rel\\id_rel", "Microsoft.PowerShell.Core\\FileSystem::.\\rel\\id_rel"):
+            with self.subTest(key_path=spelled):
+                self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=spelled)
+
+    def test_R3A1_rooted_keys_still_resolve_on_both_hosts(self):
+        """The string-only route still finds a rooted key, on PowerShell 7 and Windows PowerShell 5.1."""
+        self._place(self.env_key)
+        self._place(self.explicit_key)
+        shells = [("pwsh", None)]
+        winps = shutil.which("powershell")
+        if winps:
+            shells.append(("powershell 5.1", winps))
+        dotted = str(self.tmp / "explicit dir" / ".." / "explicit dir" / "id_explicit")
+        for label, shell in shells:
+            with self.subTest(shell=label, case="env"):
+                self._assert_chosen(self.env_key, shell=shell, env_key=self.env_key)
+            with self.subTest(shell=label, case="dotted explicit"):
+                self._assert_chosen(self.explicit_key, shell=shell, key_path=dotted)
+            with self.subTest(shell=label, case="forward slashes"):
+                self._assert_chosen(self.explicit_key, shell=shell, key_path=str(self.explicit_key).replace("\\", "/"))
+
+    def test_R3P1A1_key_resolution_takes_no_drive_census(self):
+        """r3 pass on d0b41456 A1: reading the session's drive table (Drive.GetAllForProvider) can enumerate the
+        system drives and auto-mount a letter mapped after startup, a volume lookup before the bounded wait. The
+        script must take no drive census at all: no Drive.* intrinsic and no Get-PSDrive.
+
+        A source pin: a drive mapped after PowerShell starts, onto a stalled share, cannot be built in a test
+        without changing the host's drive map."""
+        code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
+        offenders = [l.strip() for l in code
+                     if ".Drive." in l or "Get-PSDrive" in l or "GetAllForProvider" in l or "DriveInfo" in l]
+        self.assertEqual(offenders, [], "um-ssh.ps1 takes a drive census")
+
+    def test_R3P1A1_a_drive_relative_key_on_the_current_drive_resolves_against_the_location(self):
+        """With no drive census, a drive-relative key on the current drive (C:rel\\id) is still anchored to the
+        PowerShell location, as the base Test-Path resolved it."""
+        self._place(self.tmp / "rel" / "id_rel")
+        letter = str(self.tmp)[0]
+        self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=letter + ":rel\\id_rel")
+
+    def test_R3P2A1_path_normalization_runs_inside_the_bound(self):
+        """r3 pass on f04f839c A1: the one-argument GetFullPath expands an 8.3 name ('ID_RSA~1') through
+        GetLongPathNameW, which touches the disk, and it ran synchronously before the bounded wait. Every
+        GetFullPath must run as a bounded task (bound through a MethodInfo, never called inline), and the temp
+        folder (GetTempPath, which normalizes the same way) is computed only after the key is resolved.
+
+        A source pin: a stalled SMB short-name lookup cannot be built in a test."""
+        code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
+        inline = [l.strip() for l in code if "GetFullPath(" in l or "GetPathRoot(" in l]
+        self.assertEqual(inline, [], "path normalization called inline, outside the bounded wait")
+        self.assertTrue(any("'GetFullPath'" in l for l in code), "GetFullPath is not bound as a task")
+        resolve_only = next(i for i, l in enumerate(code) if l.strip().startswith("if ($ResolveKeyOnly)"))
+        temp_lines = [i for i, l in enumerate(code) if "GetTempPath(" in l]
+        self.assertTrue(temp_lines and all(i > resolve_only for i in temp_lines), temp_lines)
+
+    def test_R3P2A1_a_dotted_forward_slash_spelling_still_normalizes(self):
+        """GetFullPath still normalizes inside the bound: '..' and '/' collapse in the printed path."""
+        self._place(self.explicit_key)
+        dotted = str(self.tmp).replace("\\", "/") + "/x/../explicit dir/id_explicit"
+        self._assert_chosen(self.explicit_key, key_path=dotted)
+
+    def test_R4_a_short_name_spelling_prints_the_long_path(self):
+        """r4 (hosted CI shard 6/8, failures=38): the runner's TEMP is C:\\Users\\RUNNER~1\\..., and GetFullPath
+        expands an 8.3 name, so the printed key is the long spelling of the same file. Pin that contract here
+        instead of leaving it to whatever TEMP a host has."""
+        self._place(self.explicit_key)
+        self._place(self.env_key)
+        short_explicit = _short_path(self.explicit_key)
+        if str(short_explicit) == str(self.explicit_key):
+            self.skipTest("8.3 short names are not generated on this volume")
+        with self.subTest(case="-KeyPath"):
+            self._assert_chosen(self.explicit_key, key_path=short_explicit)
+        with self.subTest(case="MLV_UM_SSH_KEY"):
+            self._assert_chosen(self.env_key, env_key=_short_path(self.env_key))
+
+    def test_R4A3_a_provider_qualified_drive_relative_key_is_anchored_to_the_location(self):
+        """r4 pass on beeba7e6 A3: 'FileSystem::C:rel\\id' came back from the session API as the drive-relative
+        'C:rel\\id' and went straight to GetFullPath, which anchors it to the PROCESS directory, not the
+        PowerShell location. The process directory here is <tmp>\\root; the location is <tmp>."""
+        self._place(self.tmp / "rel" / "id_rel")
+        letter = str(self.tmp)[0]
+        for spelled in ("FileSystem::%s:rel\\id_rel" % letter,
+                        "Microsoft.PowerShell.Core\\FileSystem::%s:rel\\id_rel" % letter):
+            with self.subTest(key_path=spelled):
+                inner = "Set-Location -LiteralPath '%s'; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.tmp).replace("'", "''"), str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                env = dict(os.environ, USERPROFILE=str(self.profile))
+                env.pop("MLV_UM_SSH_KEY", None)
+                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=RUN_DEADLINE, env=env, cwd=str(self.root))
+                text = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, text)
+                self.assertEqual(result.stdout.strip(), str(self.tmp / "rel" / "id_rel"), text)
+
+    def test_header_no_longer_says_vm_only(self):
+        text = UM_SSH.read_text(encoding="utf-8")
+        self.assertNotIn("# RUN ON THE VM.", text)
+        self.assertIn("id_ed25519_fleet", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
