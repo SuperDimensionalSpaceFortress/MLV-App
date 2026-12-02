@@ -83,12 +83,33 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         # os.rmdir drops the junction itself and never walks into its target.
         self.addCleanup(lambda: os.path.isdir(link) and os.rmdir(link))
 
-    def package(self, *args: str) -> subprocess.CompletedProcess:
+    def package(self, *args: str, repo: Path = ROOT) -> subprocess.CompletedProcess:
         return subprocess.run(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(PACKAGER),
-             "-RepoRoot", str(ROOT), *args],
+             "-RepoRoot", str(repo), *args],
             capture_output=True, text=True, timeout=600,
         )
+
+    def make_stub_repo(self, race: str) -> Path:
+        """A repo whose proof summarizer plays ANOTHER process: it runs `race` (PowerShell) after
+        the packager's identity check has passed, then writes a minimal report to -Output."""
+        repo = self.tmp / "stub-repo"
+        (repo / "tools" / "profiling").mkdir(parents=True)
+        (repo / "tools" / "profiling" / "summarize-local-cuda-proof.ps1").write_text(
+            "param([string]$RepoRoot, [string]$SummaryPath, [string]$Output, [switch]$Json)\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            + race + "\n"
+            "if ($Json) { '{\"status\":\"NOT_QUOTABLE\",\"blockers\":[],\"warnings\":[]}' | Set-Content -LiteralPath $Output -Encoding UTF8 }\n"
+            "else { '# stub report' | Set-Content -LiteralPath $Output -Encoding UTF8 }\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        return repo
+
+    def assert_summary_intact(self, summary: Path, proc: subprocess.CompletedProcess) -> None:
+        out = proc.stdout + proc.stderr
+        self.assertTrue(summary.exists(), "the summary input was deleted\n" + out)
+        self.assertEqual(json.loads(summary.read_text(encoding="utf-8-sig")), SUMMARY, out)
 
     def assert_refused_and_report_intact(self, proc: subprocess.CompletedProcess, report_json: Path) -> None:
         out = proc.stdout + proc.stderr
@@ -185,14 +206,114 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
     def test_r1b_a1_every_compress_archive_destination_refuses_wildcards(self) -> None:
         for rel, var in (
             ("tools/profiling/package-local-cuda-proof-result.ps1", "$archivePath"),
-            ("tools/profiling/run-ultramagnus-p3-validation.ps1", "$packetFullPath"),
+            ("tools/profiling/run-ultramagnus-p3-validation.ps1", "$archivePath"),
             ("tools/profiling/invoke-ultramagnus-cdng-export-evidence.ps1", "$RemotePacketPath"),
-            ("tools/profiling/export-release-cuda-dogfood-kit.ps1", "$zipPath"),
-            ("tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1", "$stagedPkgPath"),
+            ("tools/profiling/export-release-cuda-dogfood-kit.ps1", "$archivePath"),
+            ("tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1", "$archivePath"),
         ):
             text = (ROOT / rel).read_text(encoding="utf-8")
             with self.subTest(rel=rel):
+                # r2 (adversary 29340af9 A3): the -Path side (the directory archived) is checked
+                # with the destination wherever this card owns the site.
+                sources = {
+                    "run-ultramagnus-p3-validation.ps1": "@($packetFullPath, $runRootResolved)",
+                    "package-local-cuda-proof-result.ps1": "@($packetFullPath, $runRootResolved)",
+                    "export-release-cuda-dogfood-kit.ps1": "@($zipPath, $kitRoot)",
+                    "playback-attr-3-cuda-assemble.ps1": "@($stagedPkgPath, $releaseDir)",
+                }
+                if Path(rel).name in sources:
+                    self.assertIn(f"foreach ($archivePath in {sources[Path(rel).name]})", text)
                 self.assertIn(f"[System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters({var})", text)
+                # r2 (key3 opus B2): the predicate skips the character after a backtick, while
+                # Compress-Archive -Path unescapes it, so the backtick itself is refused too.
+                self.assertIn(f"ContainsWildcardCharacters({var}) -or {var}.Contains('`')", text)
+
+    # ---- r2 key3 opus B2: a backtick-escaped bracket in the run root -------------------------------
+
+    def test_r2_backtick_escaped_wildcard_run_root_is_refused(self) -> None:
+        run = self.make_run("run`[a")
+        (self.tmp / "run[a").mkdir()
+        (self.tmp / "run[a" / "decoy.txt").write_text("WRONG RUN", encoding="utf-8")
+        packet = self.tmp / "packet.zip"
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertFalse(packet.exists())
+
+    # ---- r2 keys fable B1 / opus B1: an 8.3 name of an output that does not exist yet ---------
+
+    def test_r2_short_name_of_a_not_yet_written_output_as_packet_path_is_refused(self) -> None:
+        probe = self.tmp / "probe-long-file-name.json"
+        probe.write_text("{}", encoding="utf-8")
+        if _short_path(probe).lower() == str(probe).lower():
+            self.skipTest("8.3 short names are disabled on this volume")
+        for created_later, short in (("proof-report.json", "PROOF-~1.JSO"),
+                                     ("local-cuda-proof-packet-manifest.json", "LOCAL-~1.JSO")):
+            with self.subTest(created_later=created_later):
+                run = self.make_run(f"fresh-{short[:5]}")
+                proc = self.package("-RunRoot", str(run), "-PacketPath", str(run / short))
+                out = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, out)
+                self.assertIn("Refusing to package", out)
+                target = run / created_later
+                self.assertTrue(target.exists(), f"{created_later} was deleted by the packet step\n{out}")
+                self.assertFalse(target.read_bytes().startswith(b"PK"), out)
+                json.loads(target.read_text(encoding="utf-8-sig"))
+
+    # ---- r2 adversary 29340af9 A1 / sol B1: an NTFS stream spelling of an output --------------
+
+    def test_r2_stream_spelling_of_the_json_report_as_report_path_is_refused(self) -> None:
+        for leaf in ("report.json::$DATA", "report.json:$DATA", "report.md:alt"):
+            with self.subTest(leaf=leaf):
+                run = self.make_run(f"stream-run-{len(leaf)}-{leaf[-3:].strip(':$')}")
+                out_dir = self.tmp / f"out-{run.name}"
+                out_dir.mkdir()
+                proc = self.package("-RunRoot", str(run), "-ReportPath", str(out_dir) + "\\" + leaf,
+                                    "-PacketPath", str(self.tmp / f"{run.name}.zip"))
+                out = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, out)
+                self.assertIn("Refusing to package", out)
+                self.assertEqual(list(out_dir.iterdir()), [], out)
+
+    # ---- r2 adversary 29340af9 A2 / sol B2: an alias created AFTER the identity check ----------
+
+    def test_r2_hard_link_to_the_summary_created_after_the_check_cannot_overwrite_it(self) -> None:
+        run = self.make_run("race-run")
+        out_dir = self.tmp / "out"
+        out_dir.mkdir()
+        repo = self.make_stub_repo(
+            "if (-not $Json) { New-Item -ItemType HardLink -Path $Output -Target $SummaryPath | Out-Null }")
+        proc = self.package("-RunRoot", str(run), "-ReportPath", str(out_dir / "report.md"),
+                            "-PacketPath", str(self.tmp / "packet.zip"), repo=repo)
+        self.assert_summary_intact(run / "summary.json", proc)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse((self.tmp / "packet.zip").exists())
+
+    def test_r2_packet_dir_junction_retargeted_after_the_check_cannot_delete_the_summary(self) -> None:
+        run = self.make_run("race-run")
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        pdir = self.tmp / "pdir"
+        self.make_junction(pdir, elsewhere)
+        repo = self.make_stub_repo(
+            "if ($Json) { [System.IO.Directory]::Delete(" + _ps_quote(str(pdir)) + ", $false);"
+            " New-Item -ItemType Junction -Path " + _ps_quote(str(pdir)) + " -Target " + _ps_quote(str(run))
+            + " | Out-Null }")
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(pdir / "summary.json"), repo=repo)
+        self.assert_summary_intact(run / "summary.json", proc)
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+
+    def test_r2_stub_summarizer_without_a_race_still_packages(self) -> None:
+        run = self.make_run("plain-run")
+        repo = self.make_stub_repo("")
+        packet = self.tmp / "packet.zip"
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet), repo=repo)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(packet.read_bytes().startswith(b"PK"))
+        self.assert_summary_intact(run / "summary.json", proc)
 
     def test_distinct_destinations_still_package(self) -> None:
         run = self.make_run("proof-run")

@@ -197,6 +197,11 @@ function Get-OutputPathKeys {
     param([Parameter(Mandatory = $true)][string]$Path)
     Initialize-PathIdentityType
     $full = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+    # r2 (adversary 29340af9 A1): past the volume root a ':' only names an NTFS stream, and
+    # report.json::$DATA IS report.json; no spelling of that kind gets a key of its own.
+    if ($full.Substring([System.IO.Path]::GetPathRoot($full).Length).Contains(':')) {
+        throw "Refusing to package: $full names an NTFS stream (':' after the volume root)."
+    }
     $keys = @()
     if (Test-Path -LiteralPath $full) {
         $fileId = [MlvProofPathIdentity]::Identity($full)
@@ -238,6 +243,23 @@ function Assert-DistinctProofPaths {
             $seen[$key] = $label
         }
     }
+}
+
+# r2 (adversary 29340af9 A2): a name checked once can be re-pointed afterwards (a hard link or a
+# junction made by another process). Each protected file is held open for reading with
+# FileShare.Read only, so no later write, truncate, rename-over or delete reaches its bytes
+# through ANY name until this run ends; readers (the summarizer, Get-FileHash, Compress-Archive)
+# still open it.
+$script:proofHolds = [System.Collections.Generic.List[System.IDisposable]]::new()
+function Add-ProofHold {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $script:proofHolds.Add([System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read))
+    }
+}
+function Close-ProofHolds {
+    foreach ($hold in $script:proofHolds) { $hold.Dispose() }
+    $script:proofHolds.Clear()
 }
 
 function Convert-ToInt64 {
@@ -306,27 +328,35 @@ $packetFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathF
 if (-not [System.IO.Path]::GetExtension($packetFullPath)) {
     $packetFullPath += ".zip"
 }
-# Compress-Archive has no literal form: [ ] * ? in either path select some OTHER directory.
+# Compress-Archive has no literal form: [ ] * ? in either path select some OTHER directory, and
+# the predicate skips a character escaped by a backtick that -Path then unescapes (r2 key3 B2).
 foreach ($archivePath in @($packetFullPath, $runRootResolved)) {
-    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($archivePath)) {
+    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($archivePath) -or $archivePath.Contains('`')) {
         throw "Refusing to package: Compress-Archive would expand the wildcard characters in $archivePath."
     }
 }
 
 $manifestPath = Join-Path $runRootResolved "local-cuda-proof-packet-manifest.json"
-Assert-DistinctProofPaths -Paths ([ordered]@{
-        summary = $summaryFullPath
-        markdownReport = $ReportPath
-        jsonReport = $jsonReportPath
-        manifest = $manifestPath
-        packet = $packetFullPath
-    })
+$proofPaths = [ordered]@{
+    summary = $summaryFullPath
+    markdownReport = $ReportPath
+    jsonReport = $jsonReportPath
+    manifest = $manifestPath
+    packet = $packetFullPath
+}
+Add-ProofHold -Path $summaryFullPath
+Assert-DistinctProofPaths -Paths $proofPaths
 
 $summarizerResult = Invoke-ProofSummarizer `
     -Repo $root `
     -Summary $summaryFullPath `
     -MarkdownReport $ReportPath `
     -JsonReport $jsonReportPath
+# r2 (keys fable B1, opus B1): a name of a file that did not exist yet (an 8.3 short name of the
+# JSON report) had only a spelling key above; now the reports exist, so check again by file id.
+Assert-DistinctProofPaths -Paths $proofPaths
+Add-ProofHold -Path $ReportPath
+Add-ProofHold -Path $jsonReportPath
 $proofReport = Get-Content -LiteralPath $jsonReportPath -Raw | ConvertFrom-Json -Depth 100
 
 if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
@@ -435,12 +465,15 @@ if ($DryRun) {
     $manifest["status"] = "planned"
     Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
     $manifest | ConvertTo-Json -Depth 16
+    Close-ProofHolds
     if ($StrictQuotable -and [string]$proofReport.status -ne "QUOTABLE_PASS") {
         exit 1
     }
     exit 0
 }
 
+# The manifest exists now too: the packet may not be any spelling of it or of the reports.
+Assert-DistinctProofPaths -Paths $proofPaths
 $packetParent = Split-Path -Parent $packetFullPath
 if ($packetParent) {
     New-Item -ItemType Directory -Force -Path $packetParent | Out-Null
@@ -451,13 +484,20 @@ if (Test-Path -LiteralPath $packetFullPath -PathType Leaf) {
 $manifest["status"] = "created"
 $manifest["outputs"]["packet"] = $packetFullPath
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
-Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetFullPath -Force
+$manifestHold = [System.IO.File]::Open($manifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+try {
+    Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetFullPath -Force
+}
+finally {
+    $manifestHold.Dispose()
+}
 $packetArtifact = Get-FileArtifact -Path $packetFullPath
 $manifest["outputs"]["packet"] = $packetArtifact.path
 $manifest["packet"] = $packetArtifact
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
 
 $manifest | ConvertTo-Json -Depth 16
+Close-ProofHolds
 if ($StrictQuotable -and [string]$proofReport.status -ne "QUOTABLE_PASS") {
     exit 1
 }

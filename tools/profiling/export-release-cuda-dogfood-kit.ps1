@@ -557,8 +557,10 @@ $manifest["status"] = if ($DryRun) { "planned" } else { "created" }
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
 
 if ($CreateZip -and -not $DryRun) {
-    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($zipPath)) {
-        throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $zipPath."
+    foreach ($archivePath in @($zipPath, $kitRoot)) {
+        if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($archivePath) -or $archivePath.Contains('`')) {
+            throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $archivePath."
+        }
     }
     Compress-Archive -Path (Join-Path $kitRoot "*") -DestinationPath $zipPath -Force
     $zipArtifact = Get-FileArtifact -Path $zipPath

@@ -435,8 +435,12 @@ function New-EvidencePacket {
     if (-not [System.IO.Path]::GetExtension($packetFullPath)) {
         $packetFullPath += ".zip"
     }
-    if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($packetFullPath)) {
-        throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $packetFullPath."
+    # The run root is the -Path side of Compress-Archive below (r2, adversary 29340af9 A3), and a
+    # backtick escape is unescaped by -Path although the predicate skips it (r2 key3 B2).
+    foreach ($archivePath in @($packetFullPath, $runRootResolved)) {
+        if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($archivePath) -or $archivePath.Contains('`')) {
+            throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $archivePath."
+        }
     }
     $packetParent = Split-Path -Parent $packetFullPath
     if ($packetParent) {

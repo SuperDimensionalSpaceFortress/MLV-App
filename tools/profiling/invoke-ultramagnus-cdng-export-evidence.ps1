@@ -279,7 +279,7 @@ if ([string]::IsNullOrWhiteSpace($RemotePacketPath)) {
 if (-not [System.IO.Path]::GetExtension($RemotePacketPath)) {
     $RemotePacketPath += ".zip"
 }
-if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($RemotePacketPath)) {
+if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($RemotePacketPath) -or $RemotePacketPath.Contains('`')) {
     throw "Refusing to archive: Compress-Archive would expand the wildcard characters in $RemotePacketPath."
 }
 $remoteRepoShare = Convert-RemoteLocalPathToSharePath `
