@@ -36,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -2739,25 +2740,37 @@ def _machine_shaped_names(names) -> list[str]:
     return [n.lower() for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n, re.IGNORECASE)]
 
 
-# r3 (adversary pass 6 A1): the marks a hub name may be wrapped in, for the generated oracle table (PromptLintTests).
-_OPEN_MARKS = ("`", "'", '"', "(", "[", "*", "_", "<", "~", "-")
-_CLOSE_OF = {"(": ")", "[": "]", "<": ">"}
-_CLOSE_RUNS = ("", "`", "``", "'", '"', ")", "]*", "_", "__", "-", "--", "`'", "_`", "**", "~)")
-_LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2")
+# r3 (adversary pass 6 A1, pass 7 A1): the marks a hub name may be wrapped in, for the generated oracle table (PromptLintTests). Pass 7:
+# non-ASCII marks too -- U+203F (connector punctuation, a .NET \w character), curly quotes, guillemets -- and non-ASCII words: U+2163
+# (a letter number) and U+00B2 (a superscript digit) are word characters, never marks.
+_OPEN_MARKS = ("`", "'", '"', "(", "[", "*", "_", "<", "~", "-", "‿", "“", "«")
+_CLOSE_OF = {"(": ")", "[": "]", "<": ">", "“": "”", "«": "»"}
+_CLOSE_RUNS = ("", "`", "``", "'", '"', ")", "]*", "_", "__", "-", "--", "`'", "_`", "**", "~)", "‿", "‿‿", "”", "»`")
+_LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2", "Ⅳ", "²", "‿x", "-‿x", "_Ⅳ")
+_WORD_INSERTS = ("x", "7", "Ⅳ", "²")
+
+
+def _is_glue(ch: str) -> bool:
+    return unicodedata.category(ch) in ("Pc", "Mn")
 
 
 def _oracle_names_hub(opening: str, closing: str) -> bool:
-    """Does 'on <opening><hub name><closing>.' name the hub? Read with str methods, no regex. The opening must be marks only (no letter,
-    digit or space; '_' is a mark). The closing loses its leading '_' run; what is left may not start a word, and when there was no '_'
-    run it may not be a run of hyphens into a word ('-2', '--2', '-_x': another machine, PC-MINI3-2). Every other tail ends the name."""
+    """Does 'on <opening><hub name><closing>.' name the hub? Read with str methods and unicodedata, no regex. A WORD character is a
+    letter or number (str.isalnum: every L and N category). The opening must be marks only (no word character, no space). The closing
+    loses its leading glue run (Pc connector punctuation such as '_' or U+203F, Mn combining marks); what is left may not start a word,
+    and when there was no glue run it may not be a run of hyphens into a word or glue ('-2', '--2', '-_x': another machine, PC-MINI3-2).
+    Every other tail ends the name."""
     if any(ch.isalnum() or ch.isspace() for ch in opening):
         return False
-    rest = closing.lstrip("_")
+    i = 0
+    while i < len(closing) and _is_glue(closing[i]):
+        i += 1
+    rest = closing[i:]
     if rest[:1].isalnum():
         return False
-    if rest == closing:
+    if i == 0:
         after = rest.lstrip("-")
-        if after != rest and (after[:1].isalnum() or after[:1] == "_"):
+        if after != rest and after[:1] and (after[0].isalnum() or unicodedata.category(after[0]) == "Pc"):
             return False
     return True
 
@@ -2813,8 +2826,8 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
-        # r3: the opening-mark run is the interpolated ${hostNameOpen} (a quote-mark class before it, r2)
-        named = re.search(r"on\\s\+(?:\$\{hostNameOpen\}|\[[^\]]*\]\?)?\(\?:([^)]*)\)", marker.group(1))
+        # r3: the opening-mark run and name start are interpolated (${hostMarkRun}${hostNameStart}); r2 had a quote-mark class there
+        named = re.search(r"on\\s\+(?:\$\{\w+\}|\[[^\]]*\]\?)*\(\?:([^)]*)\)", marker.group(1))
         self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
         for host in _config()["hubHosts"]:
             with self.subTest(host=host):
@@ -4256,8 +4269,12 @@ class PromptLintTests(unittest.TestCase):
         # ($hostRef) and the launch-line locus defeater ($hostLocusRef). A name inside a longer word is still not the hub.
         smoke = "tools/profiling/" + SMOKE_SCRIPT
         wraps = ("``{}``", "```{}```", "'``{}``'", "`'{}'`", "\"`{}`\"", "**{}**", "_{}_", "__{}__", "(`{}`)", "[``{}``]", "-{}", "*`_{}_`*",
-                 "````{}````")
-        longer = ("``x{}``", "``{}x``", "``{}-2``", "``foo_{}``", "``{}_x``", "``lab-{}``", "_{}__2", "``{}--2``")
+                 "````{}````",
+                 # pass 7 A1 on b1f4d936: non-ASCII marks (U+203F connector punctuation is a .NET \w character), curly quotes, guillemets
+                 "‿{}‿", "“{}”", "«`{}`»", "‿‿{}‿‿")
+        longer = ("``x{}``", "``{}x``", "``{}-2``", "``foo_{}``", "``{}_x``", "``lab-{}``", "_{}__2", "``{}--2``",
+                  # pass 7 A1: a letter number or superscript digit is a word character, so these are longer names
+                  "Ⅳ{}", "{}Ⅳ", "²{}", "x‿{}", "{}‿x", "``{}-‿x``")
         refuse, keep = [], []
         for host in _config()["hubHosts"]:
             for name in (host, host.lower()):
@@ -4271,6 +4288,9 @@ class PromptLintTests(unittest.TestCase):
                     other = w.format(name)
                     keep += [f"Run playback on {other}.", f"{smoke} -Seconds 24 on Bachelor and copy the log to {other}.",
                              f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {other}."]
+        # pass 7 sweep: the noun branch of the same marker takes the same opening run ("on the ``hub``"); a longer noun is no marker
+        for wrap in ("``{}``", "`{}`", "**{}**", "‿{}‿", "_{}_"):
+            refuse += [f"Run playback on the {wrap.format('hub')}.", f"Run playback on this {wrap.format('host')}."]
         # the allow rows the mention defeater is measured against (no hub name: they pass)
         keep += [f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet).", f"{smoke} -Seconds 24 on Bachelor."]
         counts = dict(zip(refuse + keep, _batch_counts(LINT_PS1, refuse + keep, self.tmp, "hub-mark-run")))
@@ -4293,7 +4313,7 @@ class PromptLintTests(unittest.TestCase):
             cases.append((run, name, mirrored))
             cases.append((run, name, rng.choice(_CLOSE_RUNS)))
             cut = rng.randrange(len(run) + 1)
-            cases.append((run[:cut] + rng.choice("x7") + run[cut:], name, mirrored))
+            cases.append((run[:cut] + rng.choice(_WORD_INSERTS) + run[cut:], name, mirrored))
             cases.append((run, name, rng.choice(_LONGER_TAILS) + mirrored))
         texts = [f"Run playback on {o}{n}{c}." for o, n, c in cases]
         counts = _batch_counts(LINT_PS1, texts, self.tmp, "hub-mark-oracle")
@@ -4306,7 +4326,10 @@ class PromptLintTests(unittest.TestCase):
         for opening, closing, hub in (("", "", True), ("``", "``", True), ("_", "_", True), ("-", "", True), ("*`_", "_`*", True),
                                       ("`x", "`", False), ("", "x", False), ("", "-2", False), ("", "--2", False), ("", "-_x", False),
                                       ("", "-", True), ("", "--", True), ("", "_x", False), ("", "__2", False), ("", "__-2", True),
-                                      (" ", "", False), ("x", "", False), ("", "2", False)):
+                                      (" ", "", False), ("x", "", False), ("", "2", False),
+                                      # pass 7 A1: Unicode categories, not .NET \w
+                                      ("‿", "‿", True), ("Ⅳ", "", False), ("", "Ⅳ", False), ("²", "", False),
+                                      ("", "‿x", False), ("", "-‿x", False), ("“", "”", True), ("", "_Ⅳ", False)):
             with self.subTest(opening=opening, closing=closing):
                 self.assertEqual(hub, _oracle_names_hub(opening, closing))
 

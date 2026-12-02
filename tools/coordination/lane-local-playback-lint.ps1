@@ -635,11 +635,22 @@ function Get-LintPatternSet {
     # already end the name. After a '_' run the hyphen-run check finds no name right behind it, so "PC-MINI3_-2" reads as the hub (fail
     # safe). Every site that reads a host name uses the pair: $hostMarker (rule 3 trigger, mention and venue defeaters), $hostRef and
     # $hostLocusRef. Pinned by test_property_marks_around_a_hub_name_match_the_python_oracle.
-    $hostNameOpen = '(?<![\w\-])(?:[^\w\s]|_)*'
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "_*(?!\w)(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+\w)" } else { '_*(?!\w)' }
+    # r3 (adversary pass 7 A1 on b1f4d936): the first cut read "mark" and "word" as .NET \w, which is not "letter or digit": a connector
+    # punctuation (U+203F) is \w, so "on <U+203F>PC-MINI3<U+203F>" escaped, and a letter number (U+2163) is not, so it was eaten as a
+    # mark. Marks and words are now Unicode CATEGORIES: a WORD character is a letter or number (\p{L}\p{N}); a MARK is anything else that
+    # is not a space; GLUE (\p{Pc} connector punctuation such as '_', \p{Mn} combining marks, '-') joins a name to a word next to it.
+    # $hostMarkRun: the opening run. $hostNameStart: the name does not follow a word through glue only (foo_PC-MINI3, lab-PC-MINI3,
+    # x<U+203F>PC-MINI3 and <U+2163>PC-MINI3 are longer names). $hostNameEnd: an atomic closing glue run, then no word; with no glue run,
+    # a hyphen run into a word or glue is another machine (PC-MINI3-2, PC-MINI3-_x).
+    $hostMarkRun = '[^\p{L}\p{N}\s]*'
+    $hostNameStart = '(?<![\p{L}\p{N}][\p{Pc}\p{Mn}\-]*)'
+    $hostNameOpen = $hostNameStart
+    $hostGlueEnd = '(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}])'
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+[\p{L}\p{N}\p{Pc}])" } else { $hostGlueEnd }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
-    # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks.
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+${hostNameOpen}(?:virtual-ten|pc-mini3)${hostNameEnd}"
+    # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks, at
+    # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}\-])|${b}on\s+${hostMarkRun}${hostNameStart}(?:virtual-ten|pc-mini3)${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"
