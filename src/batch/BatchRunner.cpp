@@ -32,8 +32,16 @@
 #include <cstdlib>
 #include <climits>
 
+#include <cstdio>
+#include <cwchar>
+#include <string>
 #ifdef Q_OS_UNIX
 #include <unistd.h> /* r4 B2: pathconf */
+#endif
+#ifdef Q_OS_WIN
+/* adversary 86382f40 A4: the one kernel32 call publishRenderedOutput needs, declared exactly as <windows.h> does
+ * (BOOL, LPCWSTR, DWORD) so this file does not take in that header's macros */
+extern "C" __declspec(dllimport) int __stdcall MoveFileExW( const wchar_t *from, const wchar_t *to, unsigned long flags );
 #endif
 
 #include "../../platform/qt/ExportCodecIds.h"
@@ -498,6 +506,42 @@ bool BatchRunner::resumePartialWriterIsAlive( const QString &leaf )
     return dngPartialWriterIsAlive( static_cast<unsigned long>( pid ) ) != 0;
 }
 
+void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res )
+{
+    /* adversary 86382f40 A1: the error text can name a path in a form nobody registered (the absolute clip path the
+     * open error prints, an output path built from parts); it is registered whole before it is printed (F5) */
+    knowProgressStrings( QStringList() << res.errorMessage );
+    BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=%2 exported=%3 skipped=%4 elapsed=%5\n")
+               .arg( clip,
+                     res.errorMessage,
+                     QString::number( res.framesExported ),
+                     QString::number( res.framesSkipped ),
+                     QString::number( res.elapsedSeconds, 'f', 1 ) ));
+}
+
+bool BatchRunner::publishRenderedOutput( const QString &partialPath, const QString &finalPath )
+{
+    /* adversary 86382f40 A4: one replacing rename, never remove-then-rename: a stop between the two, or a rename that
+     * fails, lost the good final. MoveFileExW(REPLACE_EXISTING) on Windows (through \\?\ paths, as dngCommitPartial
+     * addresses its final), rename(2) elsewhere; both replace the final in one step. */
+    if( partialPath.isEmpty() || finalPath.isEmpty() ) return false;
+#ifdef Q_OS_WIN
+    auto longPath = []( const QString &path ) {
+        const std::wstring full = QDir::toNativeSeparators( QFileInfo( path ).absoluteFilePath() ).toStdWString();
+        std::wstring out( full.size() + 16, L'\0' );
+        if( dngLongPathFromFullPathW( full.c_str(), &out[0], out.size() ) != 0 ) return std::wstring();
+        out.resize( wcslen( out.c_str() ) );
+        return out;
+    };
+    const std::wstring from = longPath( partialPath );
+    const std::wstring to = longPath( finalPath );
+    if( from.empty() || to.empty() ) return false;
+    return MoveFileExW( from.c_str(), to.c_str(), 0x1ul /* MOVEFILE_REPLACE_EXISTING */ | 0x8ul /* WRITE_THROUGH */ ) != 0;
+#else
+    return std::rename( QFile::encodeName( partialPath ).constData(), QFile::encodeName( finalPath ).constData() ) == 0;
+#endif
+}
+
 QString BatchRunner::renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter )
 {
     /* sol r6 A1: a name is only this writer's once it has created the file. A candidate that already exists
@@ -679,7 +723,10 @@ int BatchRunner::exportRenderedVideoFile(
             .arg(baseName, finalPath));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        return 2;
+        /* adversary 86382f40 A2: a partial that cannot be created (a read-only or missing folder, a full disk) is a
+         * runtime export failure, exit 4, the class the base's ffmpeg creation failure had; only an invocation that
+         * cannot be built is the usage class 2 */
+        return partialPath.isEmpty() ? 4 : 2;
     }
 
     const uint32_t framesToExport = cutOut - cutIn + 1;
@@ -1016,8 +1063,7 @@ int BatchRunner::exportRenderedVideoFile(
     }
 
     /* ---- Publish atomically, now that the output has passed every check ---- */
-    QFile::remove( finalPath ); /* rename() will not overwrite on Windows */
-    if( !QFile::rename( partialPath, finalPath ) )
+    if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
         QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not publish the rendered-video output. clip=%1 from=%2 to=%3\n")
@@ -1476,6 +1522,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: Input path does not exist: %1\n").arg(inputPath));
         return 3;
     }
+    /* adversary 86382f40 A1: the clip paths as the run uses them (absolute and clean; a job or a relative --input
+     * named them in another form) are registered before any line can carry one (F5) */
+    knowProgressStrings( mlvFiles );
 
     if( renderedVideoRequested )
     {
@@ -1682,12 +1731,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         }
         else
         {
-            BatchLogger::out(QStringLiteral("[BATCH] FAIL %1 error=%2 exported=%3 skipped=%4 elapsed=%5\n")
-                       .arg( baseName,
-                             res.errorMessage,
-                             QString::number( res.framesExported ),
-                             QString::number( res.framesSkipped ),
-                             QString::number( res.elapsedSeconds, 'f', 1 ) ));
+            BatchRunner::logClipFailure( baseName, res );
             failed++;
 
             /* Without --skip-errors, abort the entire batch on first failure */

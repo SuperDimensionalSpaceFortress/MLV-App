@@ -4,6 +4,7 @@
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/dng/dng.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -630,6 +631,27 @@ TEST(CdngSequenceExport, APartialsWriterIsAliveOnlyWhileItsProcessRuns)
     ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.999999999-3.partial")));
     ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.partial")));
     ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.99999999999-3.partial")));
+}
+
+/* adversary 86382f40 A3: a liveness query that FAILS cannot see the writer, so it counts as alive; only an answer that
+ * the process is gone (Windows: OpenProcess ERROR_INVALID_PARAMETER, or a signalled handle; POSIX: kill ESRCH) lets a
+ * resume sweep delete its partial. Every query answer in the generated ranges is checked against that rule. */
+TEST(CdngSequenceExport, APartialsWriterIsDeadOnlyWhenTheQuerySaysItIsGone)
+{
+    const unsigned long kInvalidParameter = 87ul; /* ERROR_INVALID_PARAMETER */
+    const unsigned long kWaitObject0 = 0ul;       /* WAIT_OBJECT_0 */
+    QList<unsigned long> openErrors;
+    for( unsigned long e = 0; e <= 1500ul; ++e ) openErrors << e; /* covers 5 ACCESS_DENIED, 1450 NO_SYSTEM_RESOURCES */
+    openErrors << 0x8007000Eul << 0xFFFFFFFFul;
+    for( const unsigned long e : openErrors )
+        ASSERT_EQ(e == kInvalidParameter ? 0 : 1, dngPartialWriterAliveFromWin32Query(0, e, 0ul));
+    QList<unsigned long> waits;
+    waits << 0ul << 0x80ul << 0x102ul << 0xC0ul << 0xFFFFFFFFul; /* OBJECT_0, ABANDONED, TIMEOUT, IO_COMPLETION, FAILED */
+    for( const unsigned long w : waits )
+        ASSERT_EQ(w == kWaitObject0 ? 0 : 1, dngPartialWriterAliveFromWin32Query(1, 0ul, w));
+    ASSERT_EQ(1, dngPartialWriterAliveFromKill(0, 0));
+    for( int err = 0; err <= 200; ++err )
+        ASSERT_EQ(err == ESRCH ? 0 : 1, dngPartialWriterAliveFromKill(-1, err));
 }
 
 /* adversary b8c1326a A3: a clip name may hold a line feed (a legal POSIX file-name byte). The partial of its long frame

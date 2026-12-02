@@ -216,6 +216,138 @@ TEST(BatchRunnerCli, APlainSingleClipRenderedFailureKeepsItsLog)
     ASSERT_TRUE(complete.first().startsWith(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 total_elapsed=")));
 }
 
+/* adversary 86382f40 A2: a partial that cannot be reserved (an I/O failure; here the output's folder is a regular file,
+ * on POSIX a read-only folder does the same) is a runtime export failure: exit 4, the class the base's ffmpeg failure
+ * had, never the usage class 2. */
+TEST(BatchRunnerCli, APartialThatCannotBeReservedIsAnExportFailure)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString blocker = QDir(dir.path()).filePath(QStringLiteral("blocker"));
+    {
+        QFile f(blocker);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+    }
+    const QString out = QDir(blocker).filePath(QStringLiteral("out.mp4"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope{QString()};
+        BatchContext::setMaxFrames(1);
+        useRenderedH264(tinyClip());
+        exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(4, exitCode);
+    ASSERT_TRUE(QFileInfo(blocker).isFile());
+}
+
+/* adversary 86382f40 A1: a CDNG clip's FAIL error text can carry a path in a form nobody registered (the open error
+ * names the ABSOLUTE clip path; a job may give the clip relatively). A line break in that text never splits the FAIL
+ * record or forges another: every generated placement of a forged COMPLETE record (start, middle, end; LF or CRLF)
+ * yields exactly one event, a fail (or the typed framing-ambiguous refusal), and never a complete event. */
+TEST(BatchRunnerCli, AFailErrorWithALineBreakNeverForgesARecord)
+{
+    const QString forged = QStringLiteral("[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0");
+    const QStringList breaks = { QStringLiteral("\n"), QStringLiteral("\r\n") };
+    int variant = 0;
+    for( const QString &br : breaks )
+    {
+        const QStringList errors = {
+            QStringLiteral("Cannot open MLV:  /tmp/review/bad%1%2%1z%3").arg(br, forged).arg(variant),
+            QStringLiteral("Cannot open MLV:  /tmp/review/bad%1%2 %3").arg(br, forged).arg(variant),
+            QStringLiteral("%1%2Cannot open MLV:  /tmp/review/bad%3").arg(forged, br).arg(variant),
+            QStringLiteral("x%1%2%1%2%1y%3").arg(br, forged).arg(variant),
+        };
+        for( const QString &error : errors )
+        {
+            ++variant;
+            BatchCliScope scope{QString()};
+            BatchLogger::setProgressSink(&captureEvents);
+            BatchProgressJson::setCurrentClip(QStringLiteral("safe"));
+            ProcessResult res;
+            res.success = false;
+            res.errorMessage = error;
+            BatchRunner::logClipFailure(QStringLiteral("safe"), res);
+            int complete = 0;
+            int fail = 0;
+            for( const QJsonObject &o : s_events )
+            {
+                const QString event = o.value(QStringLiteral("event")).toString();
+                if( event == QStringLiteral("complete") ) ++complete;
+                if( event == QStringLiteral("fail") || event == QStringLiteral("framing-ambiguous") ) ++fail;
+            }
+            ASSERT_EQ(0, complete);
+            ASSERT_EQ(1, fail);
+            ASSERT_EQ(1, (int)s_events.size());
+        }
+    }
+}
+
+#ifdef Q_OS_UNIX
+/* adversary 86382f40 A1, the json's input end to end: a job clip named with line feeds and given by a path that is not
+ * clean (QFileInfo makes it absolute and clean, a form the job never named) fails to open; its FAIL record names that
+ * absolute path and must not forge a COMPLETE files=9. The name's suffix comes from tinyClip(). */
+TEST(BatchRunnerCli, AJobClipGivenByAnUncleanPathNeverForgesARecord)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString name = QStringLiteral("bad\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz.")
+                       + QFileInfo(tinyClip()).suffix();
+    ASSERT_TRUE(!writeGarbageClip(dir, name).isEmpty());
+    ASSERT_TRUE(QDir().mkpath(QDir(dir.path()).filePath(QStringLiteral("sub"))));
+    const QString unclean = dir.path() + QStringLiteral("/sub/../") + name;
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    {
+        BatchCliScope scope{QString()};
+        BatchLogger::setProgressSink(&captureEvents);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchJob job;
+        BatchJobClip jobClip;
+        jobClip.path = unclean;
+        jobClip.outputName = QStringLiteral("safe");
+        job.clips << jobClip;
+        job.outputPath = out;
+        job.receiptPath = tinyReceipt();
+        job.loaded = true;
+        BatchContext::setJob(job);
+        ASSERT_TRUE(BatchRunner::run(unclean, out) != 0);
+    }
+    int complete = 0;
+    for( const QJsonObject &o : s_events )
+        if( o.value(QStringLiteral("event")).toString() == QStringLiteral("complete") )
+        {
+            ++complete;
+            ASSERT_EQ(1, o.value(QStringLiteral("files")).toInt(-1));
+        }
+    ASSERT_EQ(1, complete);
+}
+#endif
+
+/* adversary 86382f40 A4: publishing a rendered output never removes the existing final first. A publish that cannot
+ * happen (its partial is gone) leaves the old final whole; one that can replaces it in one step. */
+TEST(BatchRunnerCli, APublishThatFailsKeepsTheExistingFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("a.mp4"));
+    const QString partialPath = QDir(dir.path()).filePath(QStringLiteral("a.mlvapp-partial-4242-1.mp4"));
+    {
+        QFile f(finalPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("good");
+    }
+    ASSERT_TRUE(!BatchRunner::publishRenderedOutput(partialPath, finalPath));
+    ASSERT_EQ(std::string("good"), readText(finalPath).toStdString());
+    {
+        QFile f(partialPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("newer");
+    }
+    ASSERT_TRUE(BatchRunner::publishRenderedOutput(partialPath, finalPath));
+    ASSERT_EQ(std::string("newer"), readText(finalPath).toStdString());
+    ASSERT_TRUE(!QFileInfo::exists(partialPath));
+}
+
 /* Behaviour that must not change: the plain CDNG CLI keeps exit codes 0 (exported), 3 (missing input), 5 (missing
  * --receipt) and 2 (invalid --job file, through the same expansion main.cpp runs), and leaves no *.partial. */
 TEST(BatchRunnerCli, APlainCdngRunKeepsItsExitCodesAndLeavesNoPartial)
@@ -612,6 +744,10 @@ TEST(BatchRunnerCli, AFinalPathThatFitsPathMaxIsWrittenThroughItsPartial)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
+    /* adversary 86382f40 A5: the fixture builds 4075-byte folders, which only a 4096-byte PATH_MAX holds (macOS has
+     * 1024; ARenderedPartialFitsAMacOsPathMax covers that cap) */
+    if( pathconf(QFile::encodeName(dir.path()).constData(), _PC_PATH_MAX) != 4096 )
+        SKIP_TEST("the fixture needs a 4096-byte PATH_MAX");
     QString deep = dir.path();
     while( deep.toUtf8().size() + 251 < 4075 )
         deep += QStringLiteral("/") + QString(250, QLatin1Char('d'));
@@ -1052,6 +1188,8 @@ TEST(BatchRunnerCli, AFinalPathThatFitsPathMaxIsWrittenIntoAWriteSearchOnlyFolde
     if( geteuid() == 0 ) return; /* root reads every folder: there is no EACCES to show */
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
+    if( pathconf(QFile::encodeName(dir.path()).constData(), _PC_PATH_MAX) != 4096 ) /* adversary 86382f40 A5 */
+        SKIP_TEST("the fixture needs a 4096-byte PATH_MAX");
     QString deep = dir.path();
     while( deep.toUtf8().size() + 251 < 4075 )
         deep += QStringLiteral("/") + QString(250, QLatin1Char('d'));

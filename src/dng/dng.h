@@ -139,6 +139,13 @@ int dngLongPathFromFullPathW(const wchar_t * full_path, wchar_t * out, size_t ou
 /* adversary b8c1326a A1: 1 when the process `pid` (a partial's .<pid>-<n>.partial token) may still be writing: this
  * process, a running process, or one that cannot be queried. 0 only for a pid known not to be running. */
 int dngPartialWriterIsAlive(unsigned long pid);
+/* adversary 86382f40 A3: the two answers dngPartialWriterIsAlive reads, as pure rules any host can test. Windows:
+ * `opened` is whether OpenProcess gave a handle, `open_error` its GetLastError, `wait_result` WaitForSingleObject(h, 0).
+ * Only ERROR_INVALID_PARAMETER (87, no such process) or a signalled handle (WAIT_OBJECT_0, it exited) is dead; any
+ * other failure (ERROR_NO_SYSTEM_RESOURCES, WAIT_FAILED, ...) cannot see the writer and counts as alive. POSIX:
+ * `kill_rc` and `kill_errno` of kill(pid, 0); only ESRCH (no such process) is dead. */
+int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, unsigned long wait_result);
+int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);

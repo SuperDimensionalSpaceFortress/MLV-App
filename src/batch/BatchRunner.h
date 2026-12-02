@@ -68,6 +68,12 @@ public:
     /* adversary b8c1326a A1: true when leaf carries a .<pid>-<n>.partial token whose process may still be writing it
      * (dngPartialWriterIsAlive); a resume sweep leaves such a partial alone. */
     static bool resumePartialWriterIsAlive( const QString &leaf );
+    /* adversary 86382f40 A1: a CDNG clip's FAIL record. Its error text can carry a path in another form than the one
+     * registered (the absolute clip path inside an open error), so the text is registered (F5) before it is printed. */
+    static void logClipFailure( const QString &clip, const ProcessResult &res );
+    /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
+     * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
+    static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)

@@ -3035,22 +3035,36 @@ static volatile long dng_partial_counter = 0;
 /* adversary b8c1326a A1: whether the process whose id a partial's .<pid>-<n>.partial token names may still be
  * writing it. A resume sweep must not delete a partial another running export owns. This process counts as alive, a
  * process the caller may not query counts as alive, and only a pid known gone counts as dead. */
+/* adversary 86382f40 A3: a query that FAILS (ERROR_NO_SYSTEM_RESOURCES, WAIT_FAILED, EAGAIN, ...) cannot see the
+ * writer, so it counts as alive; only an answer that the process is gone is dead. */
+int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, unsigned long wait_result)
+{
+    if(!opened) return open_error == 87ul ? 0 : 1; /* ERROR_INVALID_PARAMETER: no process has that id */
+    return wait_result == 0ul ? 0 : 1;             /* WAIT_OBJECT_0: the process handle is signalled, it exited */
+}
+
+int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno)
+{
+    if(kill_rc == 0) return 1;
+    return kill_errno == ESRCH ? 0 : 1; /* only "no such process" is dead */
+}
+
 int dngPartialWriterIsAlive(unsigned long pid)
 {
     if(pid == 0) return 0;
 #if defined(_WIN32) || defined(__WIN32)
     if(pid == (unsigned long)GetCurrentProcessId()) return 1;
     HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
-    if(!h) return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
+    if(!h) return dngPartialWriterAliveFromWin32Query(0, (unsigned long)GetLastError(), 0ul);
     const DWORD wait = WaitForSingleObject(h, 0);
     CloseHandle(h);
-    return wait == WAIT_TIMEOUT ? 1 : 0;
+    return dngPartialWriterAliveFromWin32Query(1, 0ul, (unsigned long)wait);
 #else
     if(pid == (unsigned long)getpid()) return 1;
     const pid_t p = (pid_t)pid;
     if(p <= 0 || (unsigned long)p != pid) return 0;
-    if(kill(p, 0) == 0) return 1;
-    return errno == EPERM ? 1 : 0;
+    const int rc = kill(p, 0);
+    return dngPartialWriterAliveFromKill(rc, rc == 0 ? 0 : errno);
 #endif
 }
 
