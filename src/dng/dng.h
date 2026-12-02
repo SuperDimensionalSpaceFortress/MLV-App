@@ -151,6 +151,10 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
  * is not, the group bits are cleared, so a group the final never named gains no access. */
 unsigned dngPartialModeForReplace(unsigned final_mode, int group_matches);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
+ * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
+ * 2 = a write into the existing final fails. */
+void dngSetReplaceFailureForTesting(int stage);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
 

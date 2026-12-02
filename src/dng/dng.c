@@ -3049,6 +3049,14 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno)
     return kill_errno == ESRCH ? 0 : 1; /* only "no such process" is dead */
 }
 
+/* r7 (adversary c5d51302 A2): the test-only failure seam (dng.h). */
+static volatile int dng_replace_failure_stage = 0;
+
+void dngSetReplaceFailureForTesting(int stage)
+{
+    dng_replace_failure_stage = stage;
+}
+
 unsigned dngPartialModeForReplace(unsigned final_mode, int group_matches)
 {
     unsigned mode = final_mode & 0777u; /* the rwx bits only: never a set-id or sticky bit */
