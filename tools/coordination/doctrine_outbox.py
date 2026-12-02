@@ -2479,6 +2479,22 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
     return problems
 
 
+def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
+    """True when `sha` MODIFIES `item` and the item is the branch's own: absent from the target (`default_ref`) at its
+    tip and at its merge-base with `sha`. Decided from git objects only, so a lane's range that starts at the pushed
+    branch (and no longer holds the commit that added the item) judges the edit the same as `<target>..HEAD` does.
+    No target, no merge-base, or the item on the target: False, and the caller's refusal stands."""
+    if item not in git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha):
+        return False
+    rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
+    if not DEFAULT_REF or rc != 0:
+        return False
+    rc, base, _err = git_try(repo, "merge-base", DEFAULT_REF, sha)
+    if rc != 0 or not base:
+        return False
+    return all(git_try(repo, "cat-file", "-e", f"{rev}:{item}")[0] != 0 for rev in (DEFAULT_REF, base))
+
+
 def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
                  deny_terms: list[tuple[str, str]]) -> list[str]:
     """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes."""
@@ -2506,7 +2522,7 @@ def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
         if not OUTBOX_REF_RE.match(norm) or "@" in norm:
             problems.append(f"DOCTRINE_EXPORT_OUTBOX_NEEDS_ITEM_FILE: {first!r}")
             continue
-        if norm not in added_items:
+        if norm not in added_items and not edits_branch_item(repo, sha, norm):
             problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {norm}")
             continue
         rc, text, _err, lone_cr = git_show_item_text(repo, f"{sha}:{norm}")

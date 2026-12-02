@@ -1059,6 +1059,87 @@ def test_outbox_trailer_needs_an_item_added_in_the_range_that_passes_validation(
                        "DOCTRINE_EXPORT_OUTBOX_NEEDS_ITEM_FILE"]
 
 
+EDIT_ITEM = "doctrine-outbox/20261202-edited-on-the-branch.md"
+EDIT_TRAILER = "Doctrine-Export: outbox 20261202-edited-on-the-branch.md"
+
+
+def _pushed_branch_repo(tmp_path, target_at_base: bool = True):
+    """DOCTRINE-EXPORT-TRAILER-EDIT-OF-ADDED-ITEM-1: a PR branch off the target (`ob.DEFAULT_REF`) whose first commit
+    ADDED an outbox item and was pushed (refs/remotes/fork/feature), so a lane's later range no longer holds the add."""
+    src, base = _range_repo(tmp_path)
+    if target_at_base:
+        git(src, "update-ref", ob.DEFAULT_REF, base)
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {"agents/a.md": "a\n", EDIT_ITEM: item_text()}, f"add the item\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", "refs/remotes/fork/feature", "HEAD")
+    return src, base
+
+
+def _reasons(failures: dict) -> list[str]:
+    return sorted(p.split(":")[0] for ps in failures.values() for p in ps)
+
+
+@pytest.mark.parametrize("rng", ["refs/remotes/fork/feature..HEAD", "BASE..HEAD"])
+def test_an_outbox_trailer_on_an_edit_of_an_item_this_branch_added_passes(tmp_path, rng):
+    """#835/#887/#895: the lane guard judged `refs/remotes/fork/<branch>..HEAD`, which no longer holds the commit that
+    ADDED the item, so an edit under the same trailer read DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n", EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")},
+            f"edit the item\n\n{EDIT_TRAILER}")
+    assert ob.check_commits(src, rng.replace("BASE", base), []) == {}
+
+
+def test_an_edit_of_an_item_this_branch_added_is_still_screened(tmp_path):
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### h\nmail x@example.com\n")}, f"leaky edit\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
+
+
+def test_an_outbox_trailer_on_a_commit_that_does_not_touch_the_branch_item_is_still_refused(tmp_path):
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n"}, f"does not touch the item\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_outbox_trailer_naming_an_item_absent_from_the_branch_is_still_refused(tmp_path):
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n"}, "cites nothing\n\nDoctrine-Export: outbox 20261202-not-on-the-branch.md")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_outbox_trailer_on_an_edit_of_an_item_already_on_the_target_is_still_refused(tmp_path):
+    """Editing published doctrine is not an edit of the PR's own item: the item is present at the merge-base."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text()}, f"landed earlier\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    landed = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit published\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, f"{landed}..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_outbox_trailer_on_an_edit_of_an_item_the_target_also_holds_is_still_refused(tmp_path):
+    """The branch added the item, but the target (moved on since the branch left it) holds the same path too."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "checkout", "-b", "target-side", base)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nLanded elsewhere.\n")}, f"landed on the target\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "feature")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_the_target_cannot_be_resolved(tmp_path):
+    """No target ref, no merge-base to prove the item is the branch's own: today's refusal stands."""
+    src, base = _pushed_branch_repo(tmp_path, target_at_base=False)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
 def test_a_garbled_trailer_fails_even_on_a_non_finding_path(tmp_path):
     src, base = _range_repo(tmp_path)
     _commit(src, {"src/a.cpp": "a\n"}, "garbled\n\nDoctrine-Export: maybe later")
