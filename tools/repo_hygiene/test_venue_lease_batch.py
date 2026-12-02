@@ -11121,9 +11121,13 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             "[Console]::Out.WriteLine(\"PIDS $PID $($gc.Id)\"); [Console]::Out.Flush()\n"
             "Start-Sleep -Seconds 150\n", encoding="utf-8")
 
-    def bounded(self, seam: str = "") -> dict:
+    # the runner starts the job type's background compile when it loads (Invoke-VenueLeaseBatch.ps1, after the VenueChain import) and its first leg comes seconds later: the same here
+    WARM = ("[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }); $wsw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "while (-not (& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }) -and $wsw.ElapsedMilliseconds -lt 60000) { Start-Sleep -Milliseconds 50 }\n")
+
+    def bounded(self, seam: str = "", module: Path = MODULE) -> dict:
         script = (
-            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+            f"Import-Module '{psq(module)}' -Force -DisableNameChecking\n"
             f"{seam}\n"
             "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
             f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-File', '{psq(self.fixture)}') -TimeoutSec 8\n"
@@ -11140,7 +11144,7 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
 
     def test_a_healthy_hang_fixture_on_a_busy_host_is_killed_and_confirmed_inside_its_budget(self) -> None:
         with HostProcessChurn():
-            got = self.bounded()
+            got = self.bounded(self.WARM)
         self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
         self.assertIs(got["killConfirmed"], True, f"a healthy kill reads confirmed (fork/master: False after the whole cleanup budget): {got}")
         self.assertLess(got["ms"], 8000 + 15000, got)
@@ -11149,9 +11153,25 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
 
     def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
         # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill
-        got = self.bounded("& (Get-Module VenueChain) { Set-Item function:script:Wait-VenueBoundedJobEmpty -Value { $false } }")
+        got = self.bounded(self.WARM + "& (Get-Module VenueChain) { Set-Item function:script:Wait-VenueBoundedJobEmpty -Value { $false } }")
         self.assertEqual(got["timedOut"], True, got)
         self.assertIs(got["killConfirmed"], False, got)
+
+    def test_r1_fix1_adversary_a2_a_slow_job_type_compile_never_holds_a_call_past_its_bound(self) -> None:
+        # adversary A2 on 5feffadf: the compile (Add-Type, synchronous, no bound) ran on the call's path, so a cold compile of 7 s held a 5 s call (-CleanupWaitMs 100) past its
+        # 5.1 s allowance. The compile is made 7 s slow both ways it can be reached (a module-scope Add-Type, and the background body); the call must still end inside its bound.
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+            "& (Get-Module VenueChain) { function script:Add-Type { Start-Sleep -Seconds 7; Microsoft.PowerShell.Utility\\Add-Type @args }\n"
+            "  if ($null -ne (Get-Variable -Name VenueBoundedJobCompileScript -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueBoundedJobCompileScript = 'Start-Sleep -Seconds 7; ' + $script:VenueBoundedJobCompileScript } }\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5 -CleanupWaitMs 100\n"
+            "[ordered]@{ timedOut = $r.timedOut; exit = $r.exit; ms = [int]$sw.Elapsed.TotalMilliseconds } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertLessEqual(got["ms"], 5100, f"the call outlived its -TimeoutSec 5 plus -CleanupWaitMs 100: {got}")
+        self.assertEqual((got["timedOut"], got["exit"]), (False, 0), got)
 
 
 @requires_windows_pwsh

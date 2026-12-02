@@ -2613,16 +2613,16 @@ function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Paramete
 # in the job (no breakaway limit is set, so none can leave it), so "the job has no active process" proves the whole tree gone, orphans included, with no ancestry guess. The process-listing
 # proof (Wait-AttrCudaProcessTreeGone) could not tell an orphaned descendant from an unrelated process started on the host after its listing (a grandchild of a new process is unproven), so
 # on a busy host every healthy kill read UNCONFIRMED after spending the whole cleanup budget (measured: survivors were other lanes' cmd->pwsh->pwsh and node->codex chains). The type is
-# compiled once per process, lazily, only by a call granted 5 s or more (the census's own gate), and on its clock; a compile, a CreateJobObject or an AssignProcessToJobObject that fails
+# compiled once per process on a background runspace (r1 fix 1, below), and only a call granted 5 s or more (the census's own gate) uses it; a compile, a CreateJobObject or an AssignProcessToJobObject that fails
 # leaves the job unused and the call falls back to the listing proof, exactly as before. The root could have started a child before it was assigned: right after the assignment, every
 # direct child of the root must be in the job, or the job proves nothing for this call (the listing proof decides). The one exception is the root's own console host (System32\conhost.exe,
 # which Windows starts while the root initializes; measured outside the job on a first call): it is held by handle and must be seen exit inside the same budget, never adopted. Nothing changes for a child that exits inside its bound.
-$script:VenueBoundedJobType = $null   # $null: not tried yet; $true: compiled; $false: the compile failed (never retried in this process)
-function Initialize-VenueBoundedJobType {
-    if ($null -ne $script:VenueBoundedJobType) { return [bool]$script:VenueBoundedJobType }
-    try {
-        if (-not ('MlvVenueBoundedJob' -as [type])) {
-            Add-Type -ErrorAction Stop -TypeDefinition @'
+# r1 fix 1 (adversary A2 on 5feffadf): the compile is NEVER on a call's path. Add-Type is synchronous and has no bound (cold, it can outlast a whole -TimeoutSec), so it runs on a background
+# runspace of this process, started by Initialize-VenueBoundedJobType (the runner starts it once when it loads, long before its first leg); a call only asks whether the type is loaded
+# NOW and, until it is, uses the listing proof as before. $script:VenueBoundedJobType = $false turns the job off for this process (a start that threw; tests pin the listing path with it).
+$script:VenueBoundedJobType = $null
+$script:VenueBoundedJobCompile = $null
+$script:VenueBoundedJobSource = @'
 using System; using System.Runtime.InteropServices;
 public static class MlvVenueBoundedJob {
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
@@ -2675,12 +2675,17 @@ public static class MlvVenueBoundedJob {
     public static void Close(IntPtr job) { if (job != IntPtr.Zero) { CloseHandle(job); } }
 }
 '@
-        }
-        # warmed once here (JIT), so the first call's assignment follows its start as closely as a later call's does
-        $warm = [MlvVenueBoundedJob]::Create(); $warmForeign = 0; [MlvVenueBoundedJob]::CloseAll([MlvVenueBoundedJob]::OutsideChildren($warm, 0, [ref]$warmForeign)); [void][MlvVenueBoundedJob]::Active($warm); [MlvVenueBoundedJob]::Close($warm)
-        $script:VenueBoundedJobType = $true
-    } catch { $script:VenueBoundedJobType = $false }
-    return [bool]$script:VenueBoundedJobType
+# the background body: compile, then warm the methods once (JIT), so the first call's assignment follows its start as closely as a later call's does
+$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob]::Create(); $f = 0; [MlvVenueBoundedJob]::CloseAll([MlvVenueBoundedJob]::OutsideChildren($w, 0, [ref]$f)); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w)'
+function Initialize-VenueBoundedJobType {
+    # Non-blocking and idempotent: starts the background compile once per process (a start that throws turns the job off), and returns whether the type is loaded NOW.
+    if ($script:VenueBoundedJobType -eq $false) { return $false }
+    if ('MlvVenueBoundedJob' -as [type]) { return $true }
+    if ($null -eq $script:VenueBoundedJobCompile) {
+        try { $ps = [PowerShell]::Create(); [void]$ps.AddScript($script:VenueBoundedJobCompileScript).AddArgument($script:VenueBoundedJobSource); $script:VenueBoundedJobCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } }
+        catch { $script:VenueBoundedJobType = $false; return $false }
+    }
+    return [bool]('MlvVenueBoundedJob' -as [type])
 }
 # Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
 # Production: poll the job's active count (and the held console hosts, OutsideChildren) every 25 ms until the job is empty and every held one exited, never past -BoundMs on -Clock (the
@@ -2736,7 +2741,7 @@ function Invoke-VenueBoundedProcess {
     }
     # sol r2-b A2: a listing that returned after the caller's whole allowance starts no child (nothing was started, so nothing is left behind)
     # R2-RESIDUE-2 r1 (sol B3 = key3 H5): the typed refusal stays (timedOut), but nothing was launched, so no kill is claimed: started=$false and killConfirmed=$false (callers read started first)
-    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the job type is compiled (once per process) under the census's gate and on this call's clock, before the allowance check below
+    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job type is loaded NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace)
     $jobReady = ($TimeoutSec -ge 5) -and (Initialize-VenueBoundedJobType)
     if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
     $p = [Diagnostics.Process]::Start($psi)
