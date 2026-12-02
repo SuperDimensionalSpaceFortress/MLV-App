@@ -6425,9 +6425,16 @@ function Test-DvExportStageLogRecords {
     $noRenderDecode = @($decodedBeforeP16.Keys | Where-Object { -not $renderDecodeLine.ContainsKey($_) } | Sort-Object { [int64]$_ })
     foreach ($f in $noRenderDecode) { $renderDecodeLine[$f] = $p16Line[$f] }   # every decode record before the total is then an earlier decode's (the earlierEnd rule below)
     if ($noRenderDecode.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($noRenderDecode.Count) frame(s) carry no decode of their own render: every raw_uint16 of the frame comes before the pipe write that precedes its processed16_total, and the one frame loop decodes a frame only after it wrote the one before (first: frame $($noRenderDecode[0]))") }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r2, adversary 1d41caaa A1, hub ruling 20261202T1848Z option (a): an earlier decode is SET ASIDE -- kept out of the sums,
+    # out of the order rule as a start-up frame, and typed when a render record lies in its span -- only in a log that carries the applied signal (an outcome marker
+    # or a render-decode mark). A marker-free log is a build's from before that signal, which the base reader summed whole: raw_uint16 9 + 9 and llrawproc 1 + 31 of
+    # one frame stored 18 and 32, and Test-DvExportReceiptValid replays such a base-written receipt over its unchanged hashed log, so the marker-free sums stay the
+    # base's exactly (no METRICS_NOT_FROM_EVIDENCE). The earlier decode's place is still known there, so the per-frame containment and window rules still read the
+    # render decode alone.)
+    $appliedSignal = $outcomeRecs.Count -gt 0 -or $renderMarkRecs.Count -gt 0
     $writtenFrames = @($seq | Where-Object { $_.stage -ceq 'export_pipe_write' } | ForEach-Object { [int64]$_.frame })
     $startupOnly = [hashtable]::new([StringComparer]::Ordinal)
-    if ($writtenFrames.Count -gt 0) {
+    if ($appliedSignal -and $writtenFrames.Count -gt 0) {
         $wLo = ($writtenFrames | Measure-Object -Minimum).Minimum; $wHi = ($writtenFrames | Measure-Object -Maximum).Maximum
         $nonDecode = [hashtable]::new([StringComparer]::Ordinal); $hasRaw = [hashtable]::new([StringComparer]::Ordinal)
         foreach ($r in $seq) { if (-not (& $isDecodeStage $r.stage)) { $nonDecode[$r.frame] = $true } elseif ($r.stage -ceq 'raw_uint16') { $hasRaw[$r.frame] = $true } }
@@ -6487,7 +6494,16 @@ function Test-DvExportStageLogRecords {
         # and still summed into its stage, never dropped)
         # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, eb3ca0bd A1: the refusal itself is the pass over EVERY foreground record below, tabled or not -- it iterated only
         # this table, and the untabled processed16_cache_store before a cache run read PASS with the applied class; a tabled render record here is still summed)
-        if ((& $isEarlierDecode $t.frame $t.line) -and (& $isDecodeStage $t.stage)) {
+        $inEarlier = (& $isEarlierDecode $t.frame $t.line) -and (& $isDecodeStage $t.stage)
+        if ($inEarlier -and -not $appliedSignal) {
+            # (r2, adversary 1d41caaa A1: a marker-free log's earlier decode is summed into its stage and counted, as the base reader did, and is still no record of the
+            # render decode: it never enters the window, leaves or per-frame decode containment below, which hold the render's own work)
+            $perStage[$t.stage][$t.frame] = $(if ($perStage[$t.stage].ContainsKey($t.frame)) { $perStage[$t.stage][$t.frame] + $t.ms } else { $t.ms })
+            $perStageD[$t.stage][$t.frame] = $(if ($perStageD[$t.stage].ContainsKey($t.frame)) { $perStageD[$t.stage][$t.frame] + $t.msD } else { $t.msD })
+            $recCount[$t.stage][$t.frame] = 1 + $(if ($recCount[$t.stage].ContainsKey($t.frame)) { $recCount[$t.stage][$t.frame] } else { 0 })
+            continue
+        }
+        if ($inEarlier) {
             $earlierDecodeRecords++
             # (r9, sol r8 OPEN c1825be5-A1, folds EXPORT-RENDER-DUALISO-OTHER-RUN-SPAN-AMBIGUOUS-1: a decode notes ONE read of each raw stage, a cache thread's included,
             # so a render frame whose set-aside records -- an unmarked other-run span, or the earlier decode before its render-decode raw_uint16 -- hold MORE than one of
@@ -6536,7 +6552,8 @@ function Test-DvExportStageLogRecords {
         $recCount[$s][$f] = 1 + $(if ($recCount[$s].ContainsKey($f)) { $recCount[$s][$f] } else { 0 })
     }
     foreach ($r in $seq) {
-        if ($script:ExportRenderForegroundStages -ccontains $r.stage -and (& $isEarlierDecode $r.frame $r.line)) { $renderInEarlier.Add("line $($r.line) records $($r.stage) for frame $($r.frame)") }
+        # (r2, adversary 1d41caaa A1: only where the earlier decode is set aside, in a log that carries the applied signal; a marker-free log sums every record whole)
+        if ($appliedSignal -and $script:ExportRenderForegroundStages -ccontains $r.stage -and (& $isEarlierDecode $r.frame $r.line)) { $renderInEarlier.Add("line $($r.line) records $($r.stage) for frame $($r.frame)") }
     }
     foreach ($lb in $leafBeforeWindow) { if (-not ($renderDecodeSum.ContainsKey($lb.frame) -and $renderDecodeSum[$lb.frame].ContainsKey('raw_uint16'))) { $beforeWindow.Add($lb.text) } }
     if ($renderInEarlier.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($renderInEarlier.Count) render record(s) lie inside an earlier decode's span of their frame (before the frame's render decode), and a cache thread's decode writes no render record, so no producer wrote them there (first: $($renderInEarlier[0]))") }
