@@ -552,8 +552,11 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
                   f"bus read could lazy-fetch from its promisor remote; use git {required}+ or a full clone of the bus")
 
 def _run_git(repo: pathlib.Path, args: list[str], input_text: str | None = None,
-             extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+             extra_env: dict[str, str] | None = None,
+             drop_env: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    for name in drop_env:
+        env.pop(name, None)
     if extra_env:
         env.update(extra_env)
     # This tool decides line-ending fidelity for the bytes it appends, byte-prefix-verified
@@ -2491,42 +2494,57 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
     return problems
 
 
-def history_is_complete(repo: pathlib.Path) -> bool:
-    """True only when git reads the repository's whole history as committed: not shallow, no `info/grafts`, no replace ref.
-    Each of those makes `merge-base` answer from a truncated or rewritten graph (a base that is not the real one), so an
-    ancestry-derived admission cannot be proved. GIT_REPLACE_REF_BASE moves the replace namespace off refs/replace/, where
-    the census below would see nothing, so a set value reads as incomplete (GIT_GRAFT_FILE and GIT_SHALLOW_FILE need no
-    check: `--git-path` and `--is-shallow-repository` follow them). A probe that fails reads as incomplete."""
-    if os.environ.get("GIT_REPLACE_REF_BASE"):
-        return False
-    rc, out, _err = git_try(repo, "rev-parse", "--is-shallow-repository")
-    if rc != 0 or out != "false":
-        return False
-    rc, out, _err = git_try(repo, "rev-parse", "--git-path", "info/grafts")
-    if rc != 0 or not out or pathlib.Path(repo, out).exists():
-        return False
-    rc, out, _err = git_try(repo, "for-each-ref", "--count=1", "refs/replace/")
-    return rc == 0 and not out
+# THE HISTORY AS COMMITTED (adversary A1, A2 of adversary-d5579425.json). A replace ref (in whatever namespace
+# GIT_REPLACE_REF_BASE names, an EMPTY one included, which makes every ref a replacement), a graft file and a shallow file
+# each make git read a rewritten or truncated graph, so `merge-base` can answer a base that is not the real one and an
+# ancestry-derived admission proves nothing. Three rounds DETECTED those (env checks, then separate probes) and each left a
+# route: a value the check skipped, and a writer that rewrites the history between the probe process and the read process.
+# The admission's reads now IGNORE all of them, inside each read's own git process, so nothing written before or during the
+# check changes what it reads: `--no-replace-objects` (no replacement at all, whatever GIT_REPLACE_REF_BASE says);
+# `--shallow-file ""` (git's own "use no shallow file", which outranks GIT_SHALLOW_FILE); GIT_GRAFT_FILE set to the null
+# device (an empty graft list); core.commitGraph=false (parents read from the commit objects, not from a cache file); and
+# no lazy fetch. A genuinely shallow or partial repository then lacks the parent objects a read walks, and the read FAILS,
+# which refuses (no merge-base, no tree): it never answers from the truncated graph (measured: a depth-2 clone whose base
+# lies at depth 3 exits 255 here). Opening the empty graft list prints git's graft-deprecation hint, silenced by config.
+AS_COMMITTED_ARGS = ("--no-replace-objects", "--shallow-file", "", "-c", "core.commitGraph=false",
+                     "-c", "advice.graftFileDeprecated=false")
+AS_COMMITTED_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, **NO_LAZY_FETCH_ENV}
+AS_COMMITTED_DROP_ENV = ("GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE")
+
+
+def git_as_committed(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """`git <args>` reading the history exactly as committed (AS_COMMITTED_ARGS above), in this one process."""
+    return _run_git(repo, [*AS_COMMITTED_ARGS, *args], extra_env=AS_COMMITTED_ENV, drop_env=AS_COMMITTED_DROP_ENV)
 
 
 def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     """True when `sha` MODIFIES `item` and the item is the branch's own: absent from the target (`default_ref`) at its
     tip and at EVERY best merge-base with `sha` (a criss-cross history has two). Decided from git objects only, so a lane's range that starts at the pushed
     branch (and no longer holds the commit that added the item) judges the edit the same as `<target>..HEAD` does.
-    No target, no merge-base, a shallow or grafted or replaced history, the item on the target, or a tree that cannot be read: False, and the caller's refusal stands."""
-    if item not in git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha):
+    Every read here reads the history as committed (git_as_committed): a replace ref, graft or shallow file, set up before
+    the check or while it runs, changes nothing. No target, no merge-base, the item on the target, or a read that fails
+    (a parent or tree object the repository lacks): False, and the caller's refusal stands."""
+    proc = git_as_committed(repo, "diff-tree", "-z", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha)
+    if proc.returncode != 0 or item not in proc.stdout.split("\0"):
         return False
-    if not DEFAULT_REF or not history_is_complete(repo):
+    if not DEFAULT_REF:
         return False
-    rc, target, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
-    if rc != 0 or not target:
+    proc = git_as_committed(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
+    target = proc.stdout.strip()
+    if proc.returncode != 0 or not target:
         return False
     # ONE resolved commit id for the merge-base and both reads: a target that advances between them must not mix answers.
     # EVERY best merge-base: a criss-cross history has two, and the one plain `merge-base` names may be the one without the item.
-    rc, bases, _err = git_try(repo, "merge-base", "--all", target, sha)
-    if rc != 0 or not bases.split():
+    proc = git_as_committed(repo, "merge-base", "--all", target, sha)
+    bases = proc.stdout.split()
+    if proc.returncode != 0 or not bases:
         return False
-    return all(path_at(repo, rev, item) is False for rev in (target, *bases.split()))
+    for rev in (target, *bases):
+        # True or False only from a tree git READ (as path_at); a failed read is not absence.
+        proc = git_as_committed(repo, "ls-tree", "-z", "--full-tree", "--name-only", rev, "--", item)
+        if proc.returncode != 0 or item in proc.stdout.split("\0"):
+            return False
+    return True
 
 
 def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],

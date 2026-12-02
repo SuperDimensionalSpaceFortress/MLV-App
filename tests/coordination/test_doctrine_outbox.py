@@ -1161,17 +1161,20 @@ def test_an_edit_of_a_branch_item_judges_one_target_commit_even_when_the_target_
     git(src, "commit", "-m", "the target later deletes the item")
     later = git(src, "rev-parse", "HEAD")
     git(src, "checkout", "feature")
-    real = ob.git_try
+    real = ob._run_git   # every git read goes through it (git_try, path_at, git_as_committed), so the ref moves whichever one reads
+    moved: list[str] = []
 
-    def moving_git_try(repo, *args, **kwargs):
-        result = real(repo, *args, **kwargs)
-        if args and args[0] == "merge-base":
+    def moving_run_git(repo, args, *rest, **kwargs):
+        result = real(repo, args, *rest, **kwargs)
+        if "merge-base" in args and not moved:
             git(src, "update-ref", ob.DEFAULT_REF, later)
+            moved.append(later)
         return result
 
-    monkeypatch.setattr(ob, "git_try", moving_git_try)
+    monkeypatch.setattr(ob, "_run_git", moving_run_git)
     assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert moved, "no merge-base read ran, so the target never moved mid-check"
 
 
 def test_an_edit_of_a_branch_item_is_refused_when_any_best_merge_base_holds_it(tmp_path):
@@ -1259,6 +1262,89 @@ def test_an_edit_of_a_branch_item_is_refused_when_the_history_is_truncated_or_re
         monkeypatch.setenv("GIT_SHALLOW_FILE", str(tmp_path / "shallow-elsewhere"))
     assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [base]
     assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+
+def _rewritable_history_repo(tmp_path: Path) -> tuple[Path, str, str, str]:
+    """The graph of the truncated-or-rewritten test above, as (src, O, A, C): O lacks the item, A (parent O) adds it, C
+    (parent A) deletes it, B (parent O) is unrelated, the target T merges C and B, the pushed branch is A, and HEAD S
+    (parent A) edits the item. With the history as committed, A is the only best merge-base of T and S and holds the item."""
+    src, base = _range_repo(tmp_path)
+    git(src, "checkout", "-q", "-b", "a", base)
+    (src / EDIT_ITEM).parent.mkdir(parents=True, exist_ok=True)
+    (src / EDIT_ITEM).write_text(item_text(), encoding="utf-8")
+    git(src, "add", EDIT_ITEM)
+    git(src, "commit", "-m", "a: adds the item", env=dated(300))
+    a = git(src, "rev-parse", "HEAD")
+    git(src, "rm", "-q", "-f", EDIT_ITEM)
+    git(src, "commit", "-m", "c: deletes the item", env=dated(200))
+    c = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "-q", "-b", "b", base)
+    (src / "docs").mkdir(exist_ok=True)
+    (src / "docs" / "side.md").write_text("side\n", encoding="utf-8")
+    git(src, "add", "docs/side.md")
+    git(src, "commit", "-m", "b", env=dated(100))
+    git(src, "merge", "--no-commit", "--no-ff", c)
+    git(src, "commit", "-m", "t: merges c and b", env=dated(60))
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "update-ref", "refs/remotes/fork/feature", a)
+    git(src, "checkout", "-q", "-b", "s", a)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [a]
+    return src, base, a, c
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_an_empty_replace_ref_base_reads_replacements_from_any_ref(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-d5579425.json): an explicitly EMPTY GIT_REPLACE_REF_BASE was skipped as unset, while git
+    reads every ref as a replacement (named by its last path component), so refs/adversary/<C> -> R (C's tree, no parent)
+    hid A, merge-base answered O and the edit was admitted. The ancestry reads ignore replacements altogether now."""
+    src, base, a, c = _rewritable_history_repo(tmp_path)
+    refusal = ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+    root = git(src, "commit-tree", f"{c}^{{tree}}", "-m", "r: c's tree with no parent")
+    git(src, "update-ref", f"refs/adversary/{c}", root)
+    assert git(src, "for-each-ref", "refs/replace/") == ""
+    monkeypatch.setenv("GIT_REPLACE_REF_BASE", "")
+    # git honours the empty base. The env is passed explicitly: on Windows an empty os.environ value may not reach the
+    # inherited block, while ob builds its env dict from os.environ, which holds it.
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD", env={"GIT_REPLACE_REF_BASE": ""}).split() == [base]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+
+@pytest.mark.parametrize("before", ["merge-base", "ls-tree"])
+@pytest.mark.parametrize("rewrite", ["replace", "grafts", "shallow"])
+def test_an_edit_of_a_branch_item_is_refused_when_history_is_rewritten_while_the_check_runs(tmp_path, monkeypatch, rewrite, before):
+    """Adversary A2 (adversary-d5579425.json): the completeness probes and the ancestry reads were separate git processes,
+    so a writer that rewrote the history after the probes (a replace ref, a graft file, a shallow file) got an admission.
+    The rewrite here lands right before the first `merge-base` or the first `ls-tree` git runs. Before the merge-base, a
+    boundary at C hides A and the base reads O; before the tree read, `replace A C` gives A C's item-less tree. Each
+    ancestry read now reads the history as committed in its own process, so nothing written meanwhile changes the answer."""
+    src, base, a, c = _rewritable_history_repo(tmp_path)
+    refusal = ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+    def install() -> None:   # a graft or shallow boundary cannot change A's own tree, so before ls-tree those two are controls
+        if before == "ls-tree" and rewrite == "replace":
+            git(src, "replace", a, c)
+        elif rewrite == "replace":
+            git(src, "replace", "--graft", c)
+        elif rewrite == "grafts":
+            (src / ".git" / "info").mkdir(exist_ok=True)
+            (src / ".git" / "info" / "grafts").write_text(c + "\n", encoding="utf-8")
+        else:
+            (src / ".git" / "shallow").write_text(c + "\n", encoding="utf-8")
+
+    real = ob._run_git
+    fired: list[list[str]] = []
+
+    def racing_run_git(repo, args, *rest, **kwargs):
+        if not fired and before in args:
+            fired.append(list(args))
+            install()
+        return real(repo, args, *rest, **kwargs)
+
+    monkeypatch.setattr(ob, "_run_git", racing_run_git)
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+    assert fired, f"no `{before}` git call ran, so the rewrite never landed mid-check"
 
 
 def _make_tree_unreadable(repo: Path, rev: str, subdir: str) -> None:
