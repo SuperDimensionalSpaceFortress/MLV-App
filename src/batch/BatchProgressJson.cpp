@@ -139,8 +139,9 @@ static const QRegularExpression *recordGrammar( const QString &tag )
         { QStringLiteral("RENDER_PROGRESS"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+) elapsed=(\\S+)$"), dot ) },
         /* r5 (fable r4 B1): partial_removed is the partial file's path, <output dir>/<clip>.mlvapp-partial.<ext>
          * (BatchRunner.cpp:614, BatchRenderedVideoPlan.cpp:3173-3188), last on the line: it runs to the end, spaces and
-         * all; the counts are the runner's two integers */
-        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.+) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot ) },
+         * all; the counts are the runner's two integers. r10 (adversary 7a8cdc46 A1): the clip may be empty (a job clip
+         * whose source base name is empty), and that record is genuine too */
+        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.*) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot ) },
         /* r3 (adversary 07b6b322 A1): container_probe is the probe executable's path (BatchRunner.cpp:810), spaces and all */
         { QStringLiteral("RENDER_VERIFIED"), QRegularExpression( QStringLiteral(
               "^(.+) decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ "
@@ -576,7 +577,8 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             for( QRegularExpressionMatchIterator it = fixedFields.globalMatch( rest ); it.hasNext(); )
             {
                 const QRegularExpressionMatch m = it.next();
-                if( m.capturedStart( 0 ) > 0 ) places.append( qMakePair( m.capturedStart( 0 ), m.capturedEnd( 0 ) ) );
+                /* r10 (adversary 7a8cdc46 A1): a place at 0 is an empty clip's fixed fields, a real reading too */
+                places.append( qMakePair( m.capturedStart( 0 ), m.capturedEnd( 0 ) ) );
             }
             if( !places.isEmpty() )
             {
