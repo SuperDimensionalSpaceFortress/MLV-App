@@ -190,6 +190,9 @@
             float v;
         };
 
+        // Set once the tile share (debayer.h) runs a tile; an empty share fails below.
+        int tile_share_ran = 0;
+
     //~ #pragma omp parallel
     {
         //position of top/left corner of the tile
@@ -311,14 +314,20 @@
         // Tile share (debayer.h): with tile_stride > 1 this call runs only the tiles
         // tile_first, tile_first + tile_stride, ... of the window's row-major tile grid,
         // so the workers of one window compute exactly the tiles one call would.
+        // A tile is in the share iff tile_index >= tile_first and their difference is a
+        // multiple of tile_stride (64-bit, so any int tile_first is safe); the old
+        // tile_index % tile_stride == tile_first test selected nothing for
+        // tile_first >= tile_stride (sol r5 AMAZE-TILE-SHARE-FIRST-RANGE-REFUSE-1).
         const int tile_stride = inputdata->tile_stride > 1 ? inputdata->tile_stride : 1;
         const int tile_first = tile_stride > 1 ? inputdata->tile_first : 0;
         int tile_index = -1;
         for (top=winy-16; top < winy+height; top += TS-32)
             for (left=winx-16; left < winx+width; left += TS-32) {
                 tile_index++;
-                if (tile_index % tile_stride != tile_first)
+                if (tile_index < tile_first
+                    || ((long long)tile_index - (long long)tile_first) % tile_stride != 0)
                     continue;
+                tile_share_ran = 1;
                 memset(nyquist, 0, sizeof(char)*TS*TSH);
                 memset(rbint, 0, sizeof(float)*TS*TSH);
                 //location of tile bottom edge
@@ -1512,5 +1521,9 @@
     t2 = clock() - t1;
     //printf("Amaze took %.2f s\n", (double)t2 / CLOCKS_PER_SEC);
 
+    // A tile share that names no tile of the grid wrote nothing: report failure, never
+    // success over untouched output (debayer.h). tile_stride <= 1 always runs a tile.
+    if (inputdata->tile_stride > 1 && !tile_share_ran)
+        return 0;
     return 1;
     }

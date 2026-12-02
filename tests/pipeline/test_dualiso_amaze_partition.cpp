@@ -25,6 +25,9 @@
 
 #include "../../src/mlv/llrawproc/llrawproc.h"
 #include "../../src/mlv/llrawproc/dualiso.h"
+extern "C" {
+#include "../../src/debayer/debayer.h"
+}
 
 #include <algorithm>
 #include <chrono>
@@ -174,7 +177,203 @@ void amaze_partition_assert_independent(int w, int h, const int * partitions, in
     ASSERT_EQ(static_cast<size_t>(0), total_differing);
 }
 
+// r6 (sol r5 AMAZE-TILE-SHARE-FIRST-RANGE-REFUSE-1): direct demosaic() calls with
+// output planes preset to -1, so a tile the selector skipped stays visibly -1.
+struct AmazeTilePlanes
+{
+    int w;
+    int h;
+    std::vector<float> raw;
+    std::vector<float> red;
+    std::vector<float> green;
+    std::vector<float> blue;
+    std::vector<float *> raw_rows;
+    std::vector<float *> red_rows;
+    std::vector<float *> green_rows;
+    std::vector<float *> blue_rows;
+
+    AmazeTilePlanes(int width, int height)
+        : w(width), h(height),
+          raw(static_cast<size_t>(width) * static_cast<size_t>(height)),
+          red(raw.size(), -1.0f), green(raw.size(), -1.0f), blue(raw.size(), -1.0f),
+          raw_rows(height), red_rows(height), green_rows(height), blue_rows(height)
+    {
+        const double pi = 3.14159265358979323846;
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                const double s = 0.5 + 0.3 * std::sin(x * (2.0 * pi / 37.0) + y * (2.0 * pi / 53.0))
+                               + (((x / 3 + y / 5) & 1) ? 0.05 : -0.05);
+                const double cfa_gain = ((y & 1) == 0 && (x & 1) == 0) ? 0.7 : (((y & 1) && (x & 1)) ? 0.5 : 1.0);
+                raw[static_cast<size_t>(y) * w + x] = static_cast<float>(std::floor(1000.0 + 50000.0 * s * cfa_gain));
+            }
+            raw_rows[y] = &raw[static_cast<size_t>(y) * w];
+            red_rows[y] = &red[static_cast<size_t>(y) * w];
+            green_rows[y] = &green[static_cast<size_t>(y) * w];
+            blue_rows[y] = &blue[static_cast<size_t>(y) * w];
+        }
+    }
+
+    int run(int tile_first, int tile_stride)
+    {
+        amazeinfo_t info = {};
+        info.rawData = raw_rows.data();
+        info.red = red_rows.data();
+        info.green = green_rows.data();
+        info.blue = blue_rows.data();
+        info.winx = 0;
+        info.winy = 0;
+        info.winw = w;
+        info.winh = h;
+        info.cfa = 0;
+        info.blacklevel = 0;
+        info.tile_first = tile_first;
+        info.tile_stride = tile_stride;
+        return demosaic(&info);
+    }
+
+    void reset_outputs()
+    {
+        std::fill(red.begin(), red.end(), -1.0f);
+        std::fill(green.begin(), green.end(), -1.0f);
+        std::fill(blue.begin(), blue.end(), -1.0f);
+    }
+
+    size_t untouched() const
+    {
+        size_t n = 0;
+        for (size_t i = 0; i < red.size(); i++)
+            if (red[i] == -1.0f && green[i] == -1.0f && blue[i] == -1.0f) n++;
+        return n;
+    }
+
+    bool same_bytes(const AmazeTilePlanes & o) const
+    {
+        const size_t bytes = red.size() * sizeof(float);
+        return std::memcmp(red.data(), o.red.data(), bytes) == 0
+            && std::memcmp(green.data(), o.green.data(), bytes) == 0
+            && std::memcmp(blue.data(), o.blue.data(), bytes) == 0;
+    }
+};
+
 } // namespace
+
+// debayer.h documents tile_first=F, tile_stride=S as tiles F, F+S, F+2S, ... The 512x512
+// window has a 5x5 = 25 tile grid. F >= S used to select no tile (tile_index % S == F
+// never holds) and still return success with the output untouched. Each F >= S share
+// must compute its tiles, and together with shares that cover the rest the bytes must
+// equal one select-all call.
+TEST(DualIsoAmazePartition, TileShareFirstAtOrBeyondStrideComputesDocumentedTiles)
+{
+    const int w = 512;
+    const int h = 512;
+    AmazeTilePlanes reference(w, h);
+    ASSERT_EQ(1, reference.run(0, 0));
+    std::fprintf(stderr, "[amaze-tile-share] reference untouched=%zu of %zu\n",
+                 reference.untouched(), reference.red.size());
+    ASSERT_EQ(static_cast<size_t>(0), reference.untouched());
+
+    // {F >= S share, cover}: F=2,S=2 is tiles 2,4,..,24; tile 0 (F=0,S=25) and the odd
+    // tiles (F=1,S=2) complete the grid. F=3,S=2 is tiles 3,5,..,23; tile 1 (F=1,S=25)
+    // and the even tiles (F=0,S=2) complete it.
+    struct Case { int first; int stride; int cover_a_first; int cover_a_stride; int cover_b_first; int cover_b_stride; };
+    static const Case kCases[] = { { 2, 2, 0, 25, 1, 2 }, { 3, 2, 1, 25, 0, 2 } };
+    for (const Case & c : kCases)
+    {
+        AmazeTilePlanes share(w, h);
+        const size_t before = share.untouched();
+        ASSERT_EQ(1, share.run(c.first, c.stride));
+        const size_t after_share = share.untouched();
+        std::fprintf(stderr, "[amaze-tile-share] F=%d S=%d computed=%zu untouched=%zu\n",
+                     c.first, c.stride, before - after_share, after_share);
+        ASSERT_TRUE(after_share < before);
+        ASSERT_EQ(1, share.run(c.cover_a_first, c.cover_a_stride));
+        ASSERT_EQ(1, share.run(c.cover_b_first, c.cover_b_stride));
+        std::fprintf(stderr, "[amaze-tile-share] F=%d S=%d + covers untouched=%zu same_as_select_all=%d\n",
+                     c.first, c.stride, share.untouched(), share.same_bytes(reference) ? 1 : 0);
+        ASSERT_EQ(static_cast<size_t>(0), share.untouched());
+        ASSERT_TRUE(share.same_bytes(reference));
+    }
+
+    // A share that names no tile of the 25-tile grid writes nothing and must fail, never
+    // report success over the untouched output.
+    static const int kEmpty[][2] = { { 25, 2 }, { 100, 3 }, { 2147483647, 2 } };
+    for (const auto & e : kEmpty)
+    {
+        AmazeTilePlanes empty(w, h);
+        const int rc = empty.run(e[0], e[1]);
+        std::fprintf(stderr, "[amaze-tile-share] empty F=%d S=%d rc=%d untouched=%zu\n",
+                     e[0], e[1], rc, empty.untouched());
+        ASSERT_EQ(0, rc);
+        ASSERT_EQ(empty.red.size(), empty.untouched());
+    }
+}
+
+// Differential oracle: over generated (tile_first, tile_stride) pairs, including
+// negative and INT_MIN/INT_MAX values, the tiles demosaic computes are exactly the
+// documented sequence F, F+S, F+2S, ... enumerated independently (S <= 1: every tile),
+// and the return value is 1 iff that sequence names a tile of the grid. A 400x400
+// window has a 4x4 grid whose every tile writes a 128x128 (last row/col 16) region.
+TEST(DualIsoAmazePartition, TileShareSelectionMatchesDocumentedSequenceOracle)
+{
+    const int w = 400;
+    const int h = 400;
+    const int grid = 4;
+    const int tile_count = grid * grid;
+    static const int kFirsts[] = { -2147483647 - 1, -40, -17, -16, -15, -3, -2, -1, 0, 1, 2, 3, 4, 5, 7,
+                                   8, 14, 15, 16, 17, 30, 40, 2147483647 };
+    static const int kStrides[] = { -5, 0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 40, 2147483647 };
+    AmazeTilePlanes planes(w, h);
+    size_t cases = 0;
+    size_t mismatches = 0;
+    for (int first : kFirsts)
+    {
+        for (int stride : kStrides)
+        {
+            bool expect[16] = {};
+            bool expect_any = false;
+            if (stride <= 1)
+            {
+                for (int i = 0; i < tile_count; i++) expect[i] = true;
+                expect_any = true;
+            }
+            else
+            {
+                // First k with F + k*S >= 0, then walk the sequence over the grid.
+                long long k = 0;
+                if (first < 0)
+                    k = (-static_cast<long long>(first) + stride - 1) / stride;
+                for (long long t = first + k * static_cast<long long>(stride); t < tile_count; t += stride)
+                {
+                    expect[t] = true;
+                    expect_any = true;
+                }
+            }
+            planes.reset_outputs();
+            const int rc = planes.run(first, stride);
+            cases++;
+            bool ok = rc == (expect_any ? 1 : 0);
+            for (int i = 0; i < tile_count; i++)
+            {
+                const int r = i / grid;
+                const int c = i % grid;
+                const int y = std::min(h - 1, 128 * r + 8);
+                const int x = std::min(w - 1, 128 * c + 8);
+                const bool written = planes.green[static_cast<size_t>(y) * w + x] != -1.0f;
+                if (written != expect[i]) ok = false;
+            }
+            if (!ok)
+            {
+                mismatches++;
+                std::fprintf(stderr, "[amaze-tile-oracle] MISMATCH F=%d S=%d rc=%d expect_any=%d\n",
+                             first, stride, rc, expect_any ? 1 : 0);
+            }
+        }
+    }
+    std::fprintf(stderr, "[amaze-tile-oracle] cases=%zu mismatches=%zu\n", cases, mismatches);
+    ASSERT_EQ(static_cast<size_t>(0), mismatches);
+}
 
 // Every AMaZE chunk partition gives the threads=1 bytes (OpenMP team pinned to 1, so
 // only the AMaZE pthread partition varies).
