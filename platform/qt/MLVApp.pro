@@ -596,6 +596,7 @@ HEADERS += MainWindow.h \
     ../../src/batch/ReceiptApplier.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
+    ../../src/batch/ReceiptXmlWalk.h \
     ../../src/batch/LookAssistAnalysis.h \
     FullscreenControlBarPolicy.h \
     FullscreenControlBar.h

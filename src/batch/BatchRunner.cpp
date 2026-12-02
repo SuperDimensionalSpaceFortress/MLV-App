@@ -137,6 +137,84 @@ private:
     void (*m_previousTerm)(int) = SIG_ERR;
 };
 
+/* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
+ * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that is
+ * still there (held open elsewhere) is named in a WARNING line instead. When nothing is left to remove and this run
+ * already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
+ * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). Its answer describes
+ * the moment it ran, so it is called right where the receipt line is written, never earlier (r15). */
+QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
+{
+    if( partialPath.isEmpty() ) return QString();
+    if( QFile::remove( partialPath ) ) return partialPath;
+    if( QFileInfo::exists( partialPath ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
+            .arg(partialPath));
+        return QString();
+    }
+    return stalePartialRemoved ? partialPath : QString();
+}
+
+/* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
+ * wrote nothing at the partial path after its stale-partial removal, so a file there now is not this run's and is never
+ * deleted (r15, adversary A1 on 828afe38: it may be another accepted export's finished output). It is named in the
+ * kept-file warning instead; nothing there answers the earlier removal, checked now (r15, adversary A1 on fed5367a). */
+QString checkRenderedPartial(const QString &partialPath, bool stalePartialRemoved)
+{
+    if( partialPath.isEmpty() ) return QString();
+    if( QFileInfo::exists( partialPath ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (not written by this run; left in place)\n")
+            .arg(partialPath));
+        return QString();
+    }
+    return stalePartialRemoved ? partialPath : QString();
+}
+
+/* A cancel seen before the first frame is written (during the Look Assist analysis, or any time up to the
+ * frame loop) is the same typed cancellation the frame loop reports, never the failure of a later step
+ * such as a plan that is not runnable or an encoder that does not start (EXPORT-PRORES-LOOK-ASSIST-1 r2
+ * B3, sol r1 on ed129ee1). The caller has already freed what it holds.
+ * The partial is removed HERE, right before the receipt line (r15, adversary A1 on fed5367a and on 8ce2e6ee): a removal
+ * result taken earlier (the stale-partial removal, or one taken before a failure line that can block) is a stale read,
+ * because another writer may have recreated the partial since. An exit before the stale-partial removal passes no path
+ * and removes nothing; an exit whose encoder never ran (encoderRan false) only checks the path (checkRenderedPartial). */
+int renderedCancelledBeforeEncode(const QString &baseName, uint32_t framesToExport,
+                                  const QString &partialPath, bool stalePartialRemoved = false,
+                                  bool encoderRan = false)
+{
+    const QString partialRemoved = encoderRan ? removeRenderedPartial( partialPath, stalePartialRemoved )
+                                              : checkRenderedPartial( partialPath, stalePartialRemoved );
+    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=0/%2 partial_removed=%3\n")
+        .arg(baseName, QString::number(framesToExport),
+             partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+    return 4;
+}
+
+/* Every failure exit between the analysis and the frame loop (r3, r2 adversary A8 on 40efaff7). The flag is sampled
+ * before the failure line and again after it, so a cancel recorded before the line or while it is written (a blocked
+ * stderr) is the typed cancellation, exit 4, not the failure. The one window left is between the second sample and the
+ * return: the failure's own cleanup (the partial's removal, no pipe and no receipt line) after the job had already
+ * failed and stopped; a signal landing there is reported as the failure it raced (DISTINGUISH in the PR), and the
+ * partial is still removed or named in the kept-file warning. The caller has already freed what it holds.
+ * It takes the partial's path, never a removal result: the cancelled exits remove it as their line is written, and the
+ * failure removes it after its line (r15, adversary A1 on 8ce2e6ee: a removal answered before a blocked failure line
+ * named a partial recreated during the block as removed). Only an exit whose encoder ran (encoderRan) removes on a
+ * failure; one whose encoder never started deletes nothing (r15, adversary A1 on 828afe38). */
+int renderedPreEncodeExit(int failureCode, const QString &failureLine, const QString &baseName,
+                          uint32_t framesToExport, const QString &partialPath, bool stalePartialRemoved = false,
+                          bool encoderRan = false)
+{
+    if( BatchRenderCancelScope::cancelled() )
+        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
+    BatchLogger::err( failureLine );
+    if( BatchRenderCancelScope::cancelled() )
+        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, stalePartialRemoved, encoderRan );
+    if( encoderRan ) removeRenderedPartial( partialPath, stalePartialRemoved );
+    return failureCode;
+}
+
 /* -------- Output verification --------------------------------------------
  *
  * Verification runs on the ffmpeg binary the export ALREADY REQUIRES, not on ffprobe.
@@ -425,7 +503,7 @@ QString BatchRunner::renderedPartialCandidateWithin( const QString &finalPath, q
     const QString dirPrefix = trimmed.left( trimmed.length() - leaf.length() );
     const QString fullStem = suffix.isEmpty() ? leaf : leaf.left( leaf.length() - suffix.length() - 1 );
     const QString ext = suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix;
-    const QString token = QStringLiteral(".mlvapp-partial-%1-%2").arg( pid ).arg( n ) + ext;
+    const QString token = QStringLiteral(".mlvapp-partial-%1-%2").arg( QString::number( pid ), QString::number( n ) ) + ext;
     /* sol r6 A3: a final name the file system accepts must not fail because its partial name is longer than
      * the limit; the stem is shortened (never inside a surrogate pair), the token stays whole */
     /* adversary 4c5834af A2: on POSIX the whole path is limited too (PATH_MAX, 4096 bytes with its NUL); the token is
@@ -449,7 +527,7 @@ QString BatchRunner::renderedPartialCandidateWithin( const QString &finalPath, q
     /* adversary e542ecc0 A2: within 15 bytes of PATH_MAX the long token cannot fit even with the whole stem removed,
      * where the base's 15-byte marker did. The short token .~<pid>-<n> (still this writer's pid and counter, and
      * reserved: batchRenderedVideoOutputPlanFromPaths refuses an output named with it) is used then. */
-    const QString shortToken = QStringLiteral(".~%1-%2").arg( pid ).arg( n ) + ext;
+    const QString shortToken = QStringLiteral(".~%1-%2").arg( QString::number( pid ), QString::number( n ) ) + ext;
     const QString shortStem = shortenFor( shortToken );
     if( !tooLong( shortStem, shortToken ) ) return dirPrefix + shortStem + shortToken;
     return dirPrefix + stem + token; /* nothing fits: reserving it fails, as before */
@@ -661,7 +739,7 @@ int BatchRunner::exportRenderedVideoFile(
     if( cutIn > totalFrames || cutIn > cutOut )
     {
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: Receipt cut-in %1 is past clip end (frames=%2, cut-out=%3)\n")
-            .arg( cutIn ).arg( totalFrames ).arg( cutOut ));
+            .arg( QString::number( cutIn ), QString::number( totalFrames ), QString::number( cutOut ) ));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return 4;
@@ -676,29 +754,71 @@ int BatchRunner::exportRenderedVideoFile(
             .arg( baseName, QString::number( BatchContext::maxFrames() ),
                   QString::number( cutIn ), QString::number( cutOut ), QString::number( unclampedCutOut ) ));
     }
+    const uint32_t framesToExport = cutOut - cutIn + 1;
 
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
 
-    /* Look Assist rewrites grade fields of the receipt (exposure, white balance, curve), as the GUI's
-     * setSliders does before export, so it runs before the grade half is applied. */
-    ReceiptApplier::applyHeadlessLookAssist( receipt, mlvObject, processingObject,
-                                             CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+    /* Look Assist, in the same state and on the same clip-wide anchor frame CDNG analyses
+     * (exportSingleFile), so both routes reach the same verdict. Look Assist writes its
+     * grade into the receipt and pushes only white balance and raw levels; a rendered
+     * frame shows only processing-object state, so the rest of the grade is pushed into
+     * the processing object too. Off (receipt or MLVAPP_NO_LOOK_ASSIST) or a skipped
+     * analysis returns false and nothing more is pushed. The cancel scope is installed
+     * first, so Ctrl+C during the analysis is the typed cancellation below, not a kill
+     * (adversary A9 on 16d54744). */
+    BatchRenderCancelScope cancelScope;
+    bool lookAssistApplied = false;
+    try
+    {
+        lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
+            receipt, mlvObject, processingObject,
+            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+    }
+    catch( ... )
+    {
+        /* An exception out of the analysis (std::bad_alloc in a curve decision) is a failure exit of this job, with
+         * its cleanup, never an exception out of the runner (r6 adversary A3 on 624f97d7). */
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return renderedPreEncodeExit( 4,
+            QStringLiteral("[BATCH] ERROR: Look Assist analysis failed (out of memory or internal error). clip=%1\n").arg(baseName),
+            baseName, framesToExport, QString() );
+    }
+    if( lookAssistApplied )
+    {
+        ReceiptApplier::applyLookAssistGradeToProcessing( receipt, processingObject );
+        resetMlvCache( mlvObject );
+        resetMlvCachedFrame( mlvObject );
+        BatchLogger::out(QStringLiteral("[BATCH] RENDER_LOOK applied=true exposure=%1 contrast=%2\n")
+            .arg( QString::number( receipt->exposure() ), QString::number( receipt->contrast() ) ));
+    }
+
+    /* A Ctrl+C during the analysis is the typed cancellation before the plan is checked or the
+     * encoder spawned; every exit from here to the frame loop checks the flag first (r2 B3). */
+    if( BatchRenderCancelScope::cancelled() )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, QString() );
+    }
 
     /* BATCH-RECEIPT-ENGINE-UNIFY-1: the grade half of the receipt (contrast, saturation, curves, LUT,
-     * filters, sharpening, vignette, CA, ...) through the engine the GUI handlers share. A grade stage the
-     * headless path cannot honour refuses the job (exit 5) rather than exporting a different picture. */
+     * filters, sharpening, vignette, CA, ...) through the engine the GUI handlers share; Look Assist above
+     * already wrote its grade into the receipt, so this pushes that grade too. A grade stage the headless
+     * path cannot honour refuses the job (exit 5) rather than exporting a different picture; a cancel seen
+     * around that refusal is the typed cancellation (renderedPreEncodeExit). */
     const ReceiptGradeResult grade = ReceiptGradeApplier::applyGrade( receipt, mlvObject, processingObject );
     for( const QString &warning : grade.warnings )
         BatchLogger::err( QStringLiteral("[BATCH] WARNING %1: %2\n").arg( baseName, warning ) );
     if( !grade.unsupported.isEmpty() )
     {
-        BatchLogger::err( QStringLiteral("[BATCH] ERROR: RECEIPT_UNSUPPORTED %1 stages=%2. The headless rendered export cannot reproduce these receipt stages; export this clip from the GUI or remove them from the receipt.\n")
-            .arg( baseName, grade.unsupported.join( QLatin1Char(',') ) ) );
+        const QString unsupportedLine = QStringLiteral("[BATCH] ERROR: RECEIPT_UNSUPPORTED %1 stages=%2. The headless rendered export cannot reproduce these receipt stages; export this clip from the GUI or remove them from the receipt.\n")
+            .arg( baseName, grade.unsupported.join( QLatin1Char(',') ) );
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        return 5;
+        return renderedPreEncodeExit( 5, unsupportedLine, baseName, framesToExport, QString() );
     }
 
     /* Debayer. ReceiptApplier does not set it because CDNG writes Bayer data and never
@@ -736,11 +856,12 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( !plan.runnable )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video job is not runnable. clip=%1 %2.\n")
-            .arg(baseName, batchRenderedVideoJobPlanSummary(plan)));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        return 2;
+        return renderedPreEncodeExit( 2,
+            QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video job is not runnable. clip=%1 %2.\n")
+                .arg(baseName, batchRenderedVideoJobPlanSummary(plan)),
+            baseName, framesToExport, QString() );
     }
 
     if( !plan.runnerPrerequisites.limitation.isEmpty()
@@ -755,25 +876,41 @@ int BatchRunner::exportRenderedVideoFile(
     /* sol r5 A1: the partial name carries this process's id and a counter, so it can never be another clip's
      * output (a clip named "take.mlvapp-partial" exports to the plain marker name).
      * sol r6 A1: and it is created here, before ffmpeg starts, skipping any name that already exists, so no
-     * file another clip published is ever taken or deleted as this clip's partial. */
+     * file another clip published is ever taken or deleted as this clip's partial. So there is no stale partial to
+     * remove (master's stale-partial removal does not apply), and from the reservation on, the file at partialPath is
+     * this run's own: every exit after it removes it and names only what it removed (exit helpers, ownFile).
+     * A cancel already seen creates nothing; the mkpath can block on a share, so a cancel that landed while it waited
+     * creates nothing either (EXPORT-PRORES-LOOK-ASSIST-1 r6 A2 on 624f97d7, r8 A1 on 9221e0ac). */
+    if( BatchRenderCancelScope::cancelled() )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, QString() );
+    }
     if( !finalPath.trimmed().isEmpty() ) QDir().mkpath( QFileInfo( finalPath ).absolutePath() );
+    if( BatchRenderCancelScope::cancelled() )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return renderedCancelledBeforeEncode( baseName, framesToExport, QString() );
+    }
     const QString partialPath = BatchRunner::renderedPartialPathFor( finalPath );
+    const bool ownFile = true; /* the reserved partial is this run's file: the exits after here remove it */
     const QString arguments = partialPath.isEmpty() ? QString()
         : batchRenderedVideoFfmpegArgumentsWithOutputPath( plan.ffmpegCommandPlan, partialPath );
     if( partialPath.isEmpty() || arguments.isEmpty() )
     {
-        if( !partialPath.isEmpty() ) QFile::remove( partialPath ); /* this writer's own reserved file */
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not reserve a partial file or build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
-            .arg(baseName, finalPath));
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         /* adversary 86382f40 A2: a partial that cannot be created (a read-only or missing folder, a full disk) is a
          * runtime export failure, exit 4, the class the base's ffmpeg creation failure had; only an invocation that
-         * cannot be built is the usage class 2 */
-        return partialPath.isEmpty() ? 4 : 2;
+         * cannot be built is the usage class 2. The reserved file, when there is one, is removed after the line. */
+        return renderedPreEncodeExit( partialPath.isEmpty() ? 4 : 2,
+            QStringLiteral("[BATCH] ERROR: BatchRunner could not reserve a partial file or build the rendered-video ffmpeg invocation. clip=%1 output=%2.\n")
+                .arg(baseName, finalPath),
+            baseName, framesToExport, partialPath, false, ownFile );
     }
 
-    const uint32_t framesToExport = cutOut - cutIn + 1;
     const int srcWidth  = static_cast<int>(getMlvWidth( mlvObject ));
     const int srcHeight = static_cast<int>(getMlvHeight( mlvObject ));
     const int outWidth  = plan.ffmpegFramePlan.outputWidth;
@@ -800,7 +937,14 @@ int BatchRunner::exportRenderedVideoFile(
     }
 
     /* ---- Encode ---------------------------------------------------------- */
-    BatchRenderCancelScope cancelScope;
+    if( BatchRenderCancelScope::cancelled() )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        /* The exit removes this run's reserved partial as its line is written and names it only when that removal
+         * answered (r15, adversary A1 on fed5367a). */
+        return renderedCancelledBeforeEncode( baseName, framesToExport, partialPath, false, ownFile );
+    }
 
     export_process::StreamingPipeline pipeline;
     const export_process::Invocation invocation =
@@ -809,13 +953,15 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( !pipeline.start( QVector<export_process::Invocation>{ invocation } ) )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
-            .arg(baseName, plan.ffmpegCommandPlan.executable,
-                 pipeline.diagnostics().trimmed()));
-        QFile::remove( partialPath ); /* adversary b8c1326a A4: this writer's own reserved (empty) partial */
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        return 4;
+        /* adversary b8c1326a A4: the encoder never started, but the file at partialPath is this writer's own reserved
+         * (empty) partial, so the exit removes it after its line (or as its cancelled line is written). */
+        return renderedPreEncodeExit( 4,
+            QStringLiteral("[BATCH] ERROR: BatchRunner could not start ffmpeg. clip=%1 executable=%2. %3\n")
+                .arg(baseName, plan.ffmpegCommandPlan.executable,
+                     pipeline.diagnostics().trimmed()),
+            baseName, framesToExport, partialPath, false, ownFile );
     }
 
     const size_t sourcePixels = static_cast<size_t>(srcWidth)
@@ -831,16 +977,18 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( frameBuffer == nullptr || ( scaled && scaledBuffer == nullptr ) )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not allocate rendered-video frame buffers. clip=%1 source=%2x%3 output=%4x%5.\n")
-            .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
-                 QString::number(outWidth), QString::number(outHeight)));
         pipeline.cancel();
         free( frameBuffer );
         free( scaledBuffer );
-        QFile::remove( partialPath );
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
-        return 4;
+        /* The encoder ran and is stopped; the exit removes its partial after the failure line, or as the cancelled line
+         * is written, never from a removal answered before a line that can block (r15, adversary A1 on 8ce2e6ee). */
+        return renderedPreEncodeExit( 4,
+            QStringLiteral("[BATCH] ERROR: BatchRunner could not allocate rendered-video frame buffers. clip=%1 source=%2x%3 output=%4x%5.\n")
+                .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
+                     QString::number(outWidth), QString::number(outHeight)),
+            baseName, framesToExport, partialPath, false, ownFile );
     }
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
@@ -926,9 +1074,10 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( cancelled )
     {
-        QFile::remove( partialPath );
+        const QString partialRemoved = removeRenderedPartial( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport), partialPath));
+            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                 partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
         return 4;
     }
 
@@ -989,7 +1138,7 @@ int BatchRunner::exportRenderedVideoFile(
         if( decoded.frameCount != static_cast<int>(framesToExport) )
         {
             failures << QStringLiteral("frame-count expected=%1 decoded=%2")
-                .arg(framesToExport).arg(decoded.frameCount);
+                .arg(QString::number(framesToExport), QString::number(decoded.frameCount));
         }
 
         const double expectedDuration =
@@ -1005,9 +1154,9 @@ int BatchRunner::exportRenderedVideoFile(
          && qAbs( decoded.durationSeconds - expectedDuration ) > durationTolerance )
         {
             failures << QStringLiteral("duration expected=%1s decoded=%2s tolerance=%3s")
-                .arg(expectedDuration, 0, 'f', 3)
-                .arg(decoded.durationSeconds, 0, 'f', 3)
-                .arg(durationTolerance, 0, 'f', 3);
+                .arg(QString::number(expectedDuration, 'f', 3),
+                     QString::number(decoded.durationSeconds, 'f', 3),
+                     QString::number(durationTolerance, 'f', 3));
         }
     }
 
@@ -1019,8 +1168,8 @@ int BatchRunner::exportRenderedVideoFile(
                                       outWidth, outHeight, &decodedFrameBytes ) )
     {
         failures << QStringLiteral("decoded-frame-bytes expected=%1 (%2x%3 rgb24) actual=%4")
-            .arg(static_cast<qint64>(outWidth) * outHeight * 3)
-            .arg(outWidth).arg(outHeight).arg(decodedFrameBytes);
+            .arg(QString::number(static_cast<qint64>(outWidth) * outHeight * 3),
+                 QString::number(outWidth), QString::number(outHeight), QString::number(decodedFrameBytes));
     }
 
     /* (c) Codec / container / aspect. ffprobe is preferred when it is resolvable because
@@ -1080,7 +1229,8 @@ int BatchRunner::exportRenderedVideoFile(
         if( facts.width != outWidth || facts.height != outHeight )
         {
             failures << QStringLiteral("coded-dimensions expected=%1x%2 actual=%3x%4")
-                .arg(outWidth).arg(outHeight).arg(facts.width).arg(facts.height);
+                .arg(QString::number(outWidth), QString::number(outHeight),
+                     QString::number(facts.width), QString::number(facts.height));
         }
         /* A non-1:1 SAR would silently re-stretch the image on playback, undoing the
          * receipt's stretch. This is exactly the aspect defect the check exists for.
@@ -1695,10 +1845,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 
         const double totalElapsedRendered = totalTimer.elapsed() / 1000.0;
         BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
-                   .arg( clipCount )
-                   .arg( succeeded )
-                   .arg( failed )
-                   .arg( totalElapsedRendered, 0, 'f', 1 ));
+                   .arg( QString::number( clipCount ), QString::number( succeeded ),
+                         QString::number( failed ), QString::number( totalElapsedRendered, 'f', 1 ) ));
         if( clipCount == 1 ) return singleClipExit;
         if( failed == 0 ) return 0;
         if( !BatchContext::skipErrors() ) return lastFailureExit;
@@ -1782,8 +1930,9 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             if( !BatchContext::skipErrors() )
             {
                 BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
-                           .arg( mlvFiles.size() ).arg( succeeded ).arg( failed )
-                           .arg( totalTimer.elapsed() / 1000.0, 0, 'f', 1 ));
+                           .arg( QString::number( mlvFiles.size() ), QString::number( succeeded ),
+                                 QString::number( failed ),
+                                 QString::number( totalTimer.elapsed() / 1000.0, 'f', 1 ) ));
                 /* A job clip that could not be set up keeps its own class (5 receipt, 2 naming), as the
                  * same receipt given by --receipt would. */
                 return prepExit != 0 ? prepExit : 4;
@@ -1793,8 +1942,8 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
 
     double totalElapsed = totalTimer.elapsed() / 1000.0;
     BatchLogger::out(QStringLiteral("[BATCH] COMPLETE files=%1 succeeded=%2 failed=%3 total_elapsed=%4\n")
-               .arg( mlvFiles.size() ).arg( succeeded ).arg( failed )
-               .arg( totalElapsed, 0, 'f', 1 ));
+               .arg( QString::number( mlvFiles.size() ), QString::number( succeeded ),
+                     QString::number( failed ), QString::number( totalElapsed, 'f', 1 ) ));
 
     if( failed > 0 ) return 1;
     return 0;
@@ -1856,7 +2005,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     {
         result.success = false;
         result.errorMessage = QStringLiteral("Receipt cut-in %1 is past clip end (frames=%2, cut-out=%3)")
-                    .arg( cutIn ).arg( totalFrames ).arg( cutOut );
+                    .arg( QString::number( cutIn ), QString::number( totalFrames ), QString::number( cutOut ) );
         freeMlvObject( mlvObject );
         freeProcessingObject( processingObject );
         return result;
