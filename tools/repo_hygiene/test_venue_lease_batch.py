@@ -586,6 +586,42 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     return not _pid_alive(pid)
 
 
+class OwnedProcess:
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 (adversary A3 on 5feffadf): a fixture process held by HANDLE. It is opened only when its creation time equals the one the fixture
+    printed (StartTime.ToFileTimeUtc()), so neither the liveness read nor the cleanup kill can reach a later holder of its pid: a pid already reused, or a process already gone, holds
+    no handle and reads gone. The kill is TerminateProcess on that handle, never `taskkill /PID`."""
+
+    def __init__(self, pid: int, creation_filetime: int) -> None:
+        from ctypes import wintypes
+        self.pid, self.handle = pid, None
+        k = self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype, k.OpenProcess.argtypes = wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+        k.WaitForSingleObject.restype, k.WaitForSingleObject.argtypes = wintypes.DWORD, [wintypes.HANDLE, wintypes.DWORD]
+        k.TerminateProcess.argtypes, k.CloseHandle.argtypes = [wintypes.HANDLE, wintypes.UINT], [wintypes.HANDLE]
+        h = k.OpenProcess(0x00100000 | 0x0001 | 0x1000, False, pid)   # SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]) and times[0].value == int(creation_filetime):
+            self.handle = h
+        else:
+            k.CloseHandle(h)
+
+    def alive(self) -> bool:
+        return self.handle is not None and self._k.WaitForSingleObject(self.handle, 0) == 0x102   # WAIT_TIMEOUT: still running
+
+    def wait_gone(self, timeout_s: float) -> bool:
+        return self.handle is None or self._k.WaitForSingleObject(self.handle, int(timeout_s * 1000)) == 0   # WAIT_OBJECT_0: exited
+
+    def close(self) -> None:
+        if self.handle is not None:
+            if self.alive():
+                self._k.TerminateProcess(self.handle, 1)
+            self._k.CloseHandle(self.handle)
+            self.handle = None
+
+
 class HostProcessChurn:
     """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: a busy host at test scale. Every `period_s` this (long-lived) test process starts `cmd /c ping` (a child that lives
     `life_s` and itself starts ping.exe), so for as long as the context is open there are UNRELATED processes started after any listing a bounded call takes, each the grandchild
@@ -11116,10 +11152,16 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="bounded-kill-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.fixture = self.tmp / "hang.ps1"
+        # r2 (adversary A3): each pid is printed with its creation time, so the test holds the processes by handle (OwnedProcess) and never reads or kills a bare pid
         self.fixture.write_text(
             "$gc = Start-Process -FilePath ([Environment]::ProcessPath) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 300' -PassThru -NoNewWindow\n"
-            "[Console]::Out.WriteLine(\"PIDS $PID $($gc.Id)\"); [Console]::Out.Flush()\n"
+            "[Console]::Out.WriteLine(\"PIDS $PID $((Get-Process -Id $PID).StartTime.ToFileTimeUtc()) $($gc.Id) $($gc.StartTime.ToFileTimeUtc())\"); [Console]::Out.Flush()\n"
             "Start-Sleep -Seconds 150\n", encoding="utf-8")
+
+    def own(self, pid: int, creation: int) -> OwnedProcess:
+        owned = OwnedProcess(pid, creation)
+        self.addCleanup(owned.close)
+        return owned
 
     # the runner starts the job type's background compile when it loads (Invoke-VenueLeaseBatch.ps1, after the VenueChain import) and its first leg comes seconds later: the same here
     WARM = ("[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }); $wsw = [Diagnostics.Stopwatch]::StartNew()\n"
@@ -11135,11 +11177,9 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = json.loads(p.stdout.strip().splitlines()[-1])
-        m = re.search(r"PIDS (\d+) (\d+)", got["stdout"])
+        m = re.search(r"PIDS (\d+) (\d+) (\d+) (\d+)", got["stdout"])
         self.assertIsNotNone(m, got)
-        for pid in (int(m.group(1)), int(m.group(2))):
-            self.addCleanup(lambda q=pid: subprocess.run(["taskkill", "/F", "/PID", str(q)], capture_output=True))
-        got["pids"] = (int(m.group(1)), int(m.group(2)))
+        got["owned"] = (self.own(int(m.group(1)), int(m.group(2))), self.own(int(m.group(3)), int(m.group(4))))
         return got
 
     def test_a_healthy_hang_fixture_on_a_busy_host_is_killed_and_confirmed_inside_its_budget(self) -> None:
@@ -11148,8 +11188,67 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
         self.assertIs(got["killConfirmed"], True, f"a healthy kill reads confirmed (fork/master: False after the whole cleanup budget): {got}")
         self.assertLess(got["ms"], 8000 + 15000, got)
-        for pid in got["pids"]:
-            self.assertTrue(_wait_pid_gone(pid, 5), f"pid {pid} of the killed tree is still alive")
+        for owned in got["owned"]:
+            self.assertTrue(owned.wait_gone(5), f"pid {owned.pid} of the killed tree is still alive")
+
+    # r2 (adversary A1 on 5feffadf), the json's input: the root starts `cmd /c start /b ping`, cmd exits, and the root sleeps. ping is then an orphan that names a dead parent.
+    ORPHAN_ROOT = (
+        "$c = Start-Process \"$env:WINDIR\\System32\\cmd.exe\" -ArgumentList '/d /c start \"\" /b ping.exe -n 301 127.0.0.1 >nul 2>&1' -NoNewWindow -PassThru\n"
+        "$c.WaitForExit()\n"
+        "$q = $null; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "while ($null -eq $q -and $sw.ElapsedMilliseconds -lt 30000) { $q = Get-CimInstance Win32_Process -Filter \"Name='ping.exe' AND ParentProcessId=$($c.Id)\" | Select-Object -First 1; if ($null -eq $q) { Start-Sleep -Milliseconds 50 } }\n"
+        "Set-Content -LiteralPath '{pid_file}' -Value ('' + $q.ProcessId + ' ' + (Get-Process -Id $q.ProcessId).StartTime.ToFileTimeUtc())\n"
+        "Set-Content -LiteralPath '{ready_file}' -Value 'ready'\n"
+        "Start-Sleep -Seconds 300\n")
+
+    def test_r2_adversary_a1_an_orphan_started_before_the_job_assignment_dies_with_the_job_never_a_false_confirmation(self) -> None:
+        # r1 put the root in its job right AFTER Process.Start and checked only its direct children. The window is opened with a SEAM, not a sleep: the job type is replaced by the
+        # module's own source with a gate in Create() (r1 calls it after Process.Start, inside the window; r2 calls it before the root exists), and the same gate is DualVenueRunner's
+        # DvStartGate (r2 runs it between the root's creation and its assignment). The gate waits for the orphan only while the root is RUNNING: a suspended root (r2) cannot start one, so
+        # the gate records that and returns at once. On 0f47e9d1b the orphan is outside the job, the job reads empty, and killConfirmed=True while ping lives; here the root was created
+        # suspended, ping is in the job, the job's terminate kills it, and the kill is confirmed.
+        pid_file, ready_file = self.tmp / "orphan.pid", self.tmp / "orphan.ready"
+        root = self.tmp / "orphan-root.ps1"
+        root.write_text(self.ORPHAN_ROOT.replace("{pid_file}", psq(pid_file)).replace("{ready_file}", psq(ready_file)), encoding="utf-8")
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$anchor = 'public static IntPtr Create() { return CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); }'\n"
+            "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Create() this seam gates' }\n"
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<bool> Gate; ' + $anchor.Replace('{ return', '{ if (Gate != null) { Gate(); } return'))\n"
+            "$global:gateSaw = [Collections.Generic.List[string]]::new()\n"
+            "$gate = {\n"
+            "  $r = @(Get-Process -Name pwsh -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.Parent -and $_.Parent.Id -eq $PID }) | Select-Object -First 1\n"
+            "  if ($null -eq $r) { $global:gateSaw.Add('no-root'); return $true }\n"
+            "  if (@($r.Threads | Where-Object { $_.ThreadState -ne 'Wait' -or $_.WaitReason -ne 'Suspended' }).Count -eq 0) { $global:gateSaw.Add('root-suspended'); return $true }\n"
+            "  $w = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"  while (-not (Test-Path -LiteralPath '{psq(ready_file)}') -and $w.ElapsedMilliseconds -lt 60000) {{ Start-Sleep -Milliseconds 20 }}\n"
+            f"  $global:gateSaw.Add($(if (Test-Path -LiteralPath '{psq(ready_file)}') {{ 'orphan-ready-before-assignment' }} else {{ 'orphan-not-ready' }})); $true\n"
+            "}\n"
+            "[MlvVenueBoundedJob]::Gate = [Func[bool]]$gate\n"
+            "[void](& $m { Initialize-VenueBoundedJobType })\n"
+            "$dvr = & $m { if ($null -ne (Get-Variable -Name VenueDvRunner -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueDvRunner } }\n"
+            "if ($null -ne $dvr) { & $dvr { param($g) $script:DvStartGate = $g } $gate }\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-File', '{psq(root)}') -TimeoutSec 8 -CleanupWaitMs 3000\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; gate = ($global:gateSaw -join ',') } | ConvertTo-Json -Compress\n")
+        # The harness writes to FILES, not pipes: an orphan that escaped the job inherits the harness's standard handles (Process.Start passes every inheritable handle on), and a
+        # pipe would then hold this test until ping's own 300 s end instead of failing on the assertion below.
+        out_path, err_path = self.tmp / "harness.out.txt", self.tmp / "harness.err.txt"
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            rc = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=180).returncode
+        stdout, stderr = out_path.read_text(encoding="utf-8", errors="replace"), err_path.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual(rc, 0, stdout + stderr)
+        got = json.loads(stdout.strip().splitlines()[-1])
+        self.assertTrue(pid_file.exists(), f"the root never started its orphan: {got}")
+        ping_pid, ping_created = (int(x) for x in pid_file.read_text(encoding="utf-8").split())
+        ping = self.own(ping_pid, ping_created)
+        self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
+        orphan_alive = not ping.wait_gone(3)
+        self.assertFalse(got["killConfirmed"] is True and orphan_alive, f"the kill was CONFIRMED while the orphan ping {ping_pid} still runs (adversary A1): {got}")
+        self.assertFalse(orphan_alive, f"the orphan ping {ping_pid} outlived the kill: it was outside the job: {got}")
+        self.assertIs(got["killConfirmed"], True, got)
+        self.assertIn("root-suspended", got["gate"].split(","), f"the gate never saw the root suspended between its creation and its job assignment: {got}")
 
     def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
         # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill

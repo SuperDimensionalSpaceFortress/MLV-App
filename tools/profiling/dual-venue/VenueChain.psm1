@@ -2609,75 +2609,44 @@ function New-VenueBoundedClock { [Diagnostics.Stopwatch]::StartNew() }
 # earlier read and this call hands the wait nothing stale: the grant is the whole milliseconds left NOW, rounded up (nothing left grants no wait).
 function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs) $leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
 
-# VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill of a timed-out child is confirmed from a Windows JOB OBJECT the root is put in right after its start. Every process a member starts is
+# VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill of a timed-out child is confirmed from a Windows JOB OBJECT the root is in before it runs. Every process a member starts is
 # in the job (no breakaway limit is set, so none can leave it), so "the job has no active process" proves the whole tree gone, orphans included, with no ancestry guess. The process-listing
 # proof (Wait-AttrCudaProcessTreeGone) could not tell an orphaned descendant from an unrelated process started on the host after its listing (a grandchild of a new process is unproven), so
 # on a busy host every healthy kill read UNCONFIRMED after spending the whole cleanup budget (measured: survivors were other lanes' cmd->pwsh->pwsh and node->codex chains). The type is
-# compiled once per process on a background runspace (r1 fix 1, below), and only a call granted 5 s or more (the census's own gate) uses it; a compile, a CreateJobObject or an AssignProcessToJobObject that fails
-# leaves the job unused and the call falls back to the listing proof, exactly as before. The root could have started a child before it was assigned: right after the assignment, every
-# direct child of the root must be in the job, or the job proves nothing for this call (the listing proof decides). The one exception is the root's own console host (System32\conhost.exe,
-# which Windows starts while the root initializes; measured outside the job on a first call): it is held by handle and must be seen exit inside the same budget, never adopted. Nothing changes for a child that exits inside its bound.
+# compiled once per process on a background runspace (r1 fix 1, below), and only a call granted 5 s or more (the census's own gate) uses it; a compile, a CreateJobObject or a suspended start that fails
+# leaves the job unused and the call falls back to the listing proof, exactly as before. Nothing changes for a child that exits inside its bound.
+# r2 (adversary A1 on 5feffadf): r1 put the root in the job right AFTER Process.Start, and checked only the root's direct children: a grandchild started in that window whose parent then
+# exited (root -> cmd `start /b ping`, cmd exits) was outside the job and named no live parent, so the job read empty while it ran and the kill was "confirmed". The root is now created
+# SUSPENDED, assigned, and only then resumed (DualVenueRunner.psm1 Start-DvGitInJob, the one implementation of that start), so no process of its tree can predate the assignment. The r1
+# direct-children check and its held console host are gone with the window: the root's conhost.exe is started by the root itself as it initializes, so after the resume it is in the job
+# too (measured: 8 of 8 starts, the first one cold, read root + conhost + cmd + ping active in the job and 0 after the terminate; r2 run dir measure\probe-suspended-conhost.txt).
 # r1 fix 1 (adversary A2 on 5feffadf): the compile is NEVER on a call's path. Add-Type is synchronous and has no bound (cold, it can outlast a whole -TimeoutSec), so it runs on a background
 # runspace of this process, started by Initialize-VenueBoundedJobType (the runner starts it once when it loads, long before its first leg); a call only asks whether the type is loaded
-# NOW and, until it is, uses the listing proof as before. $script:VenueBoundedJobType = $false turns the job off for this process (a start that threw; tests pin the listing path with it).
+# NOW and, until it is, uses the listing proof as before (r2: the same holds for the DualVenueRunner module, Test-VenueBoundedJobReady). $script:VenueBoundedJobType = $false turns the
+# job off for this process (a start that threw; tests pin the listing path with it).
 $script:VenueBoundedJobType = $null
 $script:VenueBoundedJobCompile = $null
 $script:VenueBoundedJobSource = @'
 using System; using System.Runtime.InteropServices;
 public static class MlvVenueBoundedJob {
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attributes, IntPtr name);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out Accounting info, int length, IntPtr returned);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snapshot, ref Entry entry);
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref Entry entry);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
     [StructLayout(LayoutKind.Sequential)] struct Accounting { public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime; public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses; }
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Entry { public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile; }
     public static IntPtr Create() { return CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); }
-    public static bool Assign(IntPtr job, IntPtr process) { return AssignProcessToJobObject(job, process); }
     public static bool Terminate(IntPtr job) { return TerminateJobObject(job, 1); }
     // the processes of the job still running; -1 when the job cannot be read (the caller then confirms nothing)
     public static long Active(IntPtr job) { Accounting a; if (!QueryInformationJobObject(job, 1, out a, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) { return -1; } return a.ActiveProcesses; }
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, System.Text.StringBuilder name, ref int size);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
-    // The direct children of the root NOT in the job. Windows starts the root's console host (System32\conhost.exe) while the root initializes, so it can be created before the
-    // assignment: such a child is returned as a HELD handle (SYNCHRONIZE: the process object cannot be confused with a later holder of its number) that the caller must see exit. It is
-    // never adopted into the job, so a process that only names the root's number as its parent is never killed by the job. Any other child outside the job, or one that cannot be
-    // opened or named, is counted in `foreign` (the job then proves nothing); foreign is -1 when the process list cannot be read.
-    public static IntPtr[] OutsideChildren(IntPtr job, int rootId, out int foreign) {
-        foreign = 0; var held = new System.Collections.Generic.List<IntPtr>();
-        string conhost = System.IO.Path.Combine(Environment.SystemDirectory, "conhost.exe");
-        IntPtr s = CreateToolhelp32Snapshot(2, 0);
-        if (s == IntPtr.Zero || s == new IntPtr(-1)) { foreign = -1; return held.ToArray(); }
-        try {
-            Entry e = new Entry(); e.dwSize = (uint)Marshal.SizeOf(typeof(Entry));
-            if (!Process32FirstW(s, ref e)) { foreign = -1; return held.ToArray(); }
-            do {
-                if (e.th32ParentProcessID != (uint)rootId || e.th32ProcessID == (uint)rootId) { continue; }
-                IntPtr h = OpenProcess(0x00100000 | 0x1000, false, e.th32ProcessID);
-                if (h == IntPtr.Zero) { foreign++; continue; }
-                bool inJob; bool keep = false;
-                if (IsProcessInJob(h, job, out inJob) && inJob) { CloseHandle(h); continue; }
-                var name = new System.Text.StringBuilder(1024); int size = name.Capacity;
-                if (QueryFullProcessImageNameW(h, 0, name, ref size) && string.Equals(name.ToString(), conhost, StringComparison.OrdinalIgnoreCase)) { held.Add(h); keep = true; }
-                if (!keep) { foreign++; CloseHandle(h); }
-            } while (Process32NextW(s, ref e));
-            return held.ToArray();
-        } finally { CloseHandle(s); }
-    }
-    // true when every held process has exited (WAIT_OBJECT_0 on a zero wait); an empty set is true
-    public static bool AllExited(IntPtr[] held) { foreach (IntPtr h in held) { if (WaitForSingleObject(h, 0) != 0) { return false; } } return true; }
-    public static void CloseAll(IntPtr[] held) { if (held != null) { foreach (IntPtr h in held) { CloseHandle(h); } } }
     public static void Close(IntPtr job) { if (job != IntPtr.Zero) { CloseHandle(job); } }
 }
 '@
-# the background body: compile, then warm the methods once (JIT), so the first call's assignment follows its start as closely as a later call's does
-$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob]::Create(); $f = 0; [MlvVenueBoundedJob]::CloseAll([MlvVenueBoundedJob]::OutsideChildren($w, 0, [ref]$f)); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w)'
-function Initialize-VenueBoundedJobType {
+# the background body: compile, then warm the methods once (JIT)
+$script:VenueBoundedJobCompileScript = 'param($Source) if (-not (''MlvVenueBoundedJob'' -as [type])) { Add-Type -ErrorAction Stop -TypeDefinition $Source }; $w = [MlvVenueBoundedJob]::Create(); [void][MlvVenueBoundedJob]::Active($w); [MlvVenueBoundedJob]::Close($w)'
+# r2: the DualVenueRunner module whose Start-DvGitInJob creates the root suspended in its job. Taken by Initialize-VenueBoundedJobType only (never on a call's path); $null until then,
+# and a call with none uses the listing proof.
+$script:VenueDvRunner = $null
+function Start-VenueBoundedJobCompile {
     # Non-blocking and idempotent: starts the background compile once per process (a start that throws turns the job off), and returns whether the type is loaded NOW.
     if ($script:VenueBoundedJobType -eq $false) { return $false }
     if ('MlvVenueBoundedJob' -as [type]) { return $true }
@@ -2687,14 +2656,30 @@ function Initialize-VenueBoundedJobType {
     }
     return [bool]('MlvVenueBoundedJob' -as [type])
 }
+function Initialize-VenueBoundedJobType {
+    # The warm-up a caller runs once when it loads, never on a call's path (the runner after its DualVenueRunner import, Invoke-VenueChain.ps1 after its VenueChain import): takes hold of
+    # the sibling DualVenueRunner.psm1 (the one already imported from that path, or imports it: about 0.4 s cold) and starts the compile. Idempotent; returns whether the job proof is
+    # usable NOW. A runner module that cannot be had turns the job off for this process (the listing proof decides, as before).
+    if ($script:VenueBoundedJobType -eq $false) { return $false }
+    if ($null -eq $script:VenueDvRunner) {
+        $path = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
+        try {
+            $held = @(Get-Module -Name DualVenueRunner | Where-Object { $_.Path -ieq $path }) | Select-Object -First 1
+            if ($null -eq $held) { $held = Import-Module -Name $path -PassThru -DisableNameChecking -ErrorAction Stop }
+            $script:VenueDvRunner = $held
+        } catch { $script:VenueBoundedJobType = $false; return $false }
+    }
+    Start-VenueBoundedJobCompile
+}
+# On a call's path: never imports and never waits; starts the compile if nothing has (a later call can use it), and is true only when the type is loaded and the runner module is held.
+function Test-VenueBoundedJobReady { (Start-VenueBoundedJobCompile) -and ($null -ne $script:VenueDvRunner) }
 # Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
-# Production: poll the job's active count (and the held console hosts, OutsideChildren) every 25 ms until the job is empty and every held one exited, never past -BoundMs on -Clock (the
-# call's one cleanup budget); $true only for such a read inside the bound.
+# Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
 function Wait-VenueBoundedJobEmpty {
-    param([Parameter(Mandatory)][IntPtr]$Job, [AllowEmptyCollection()][IntPtr[]]$Held = @(), [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs)
+    param([Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs)
     while ($true) {
         $active = [MlvVenueBoundedJob]::Active($Job)
-        if ($active -eq 0 -and [MlvVenueBoundedJob]::AllExited([IntPtr[]]@($Held))) { return ([double](& $Clock) -le $BoundMs) }
+        if ($active -eq 0) { return ([double](& $Clock) -le $BoundMs) }
         if ($active -lt 0) { return $false }
         $leftMs = $BoundMs - [double](& $Clock)
         if ($leftMs -le 0.0) { return $false }
@@ -2709,7 +2694,7 @@ function Invoke-VenueBoundedProcess {
     .OUTPUTS
     [pscustomobject]@{ exit; timedOut; started; killConfirmed; stdout; stderr }. started is $false only when the process listing before the launch used the whole allowance: nothing was launched, timedOut is
     $true (the typed refusal) and killConfirmed is $false (no kill happened; a caller words it as not started). killConfirmed (EXPORT-VENUE-LEG-1 r11) is $true when the child exited on its own, or was killed and HasExited read true after the 15 s wait and every descendant recorded before the kill was seen gone (EXPORT-KILL-DESCENDANT-CONFIRM-1); a caller that
-    must not leave a child behind reads it. VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: when the root was put in its job object (Initialize-VenueBoundedJobType), "every descendant gone" is
+    must not leave a child behind reads it. VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: when the root was started suspended in its job object (r2; after Initialize-VenueBoundedJobType), "every descendant gone" is
     the job reading no active process inside the same cleanup budget (the job is also terminated after Kill($true), which reaches orphans the tree kill cannot).
     #>
     param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList, [Parameter(Mandatory)][ValidateRange(1, 86400)][int]$TimeoutSec,
@@ -2741,16 +2726,36 @@ function Invoke-VenueBoundedProcess {
     }
     # sol r2-b A2: a listing that returned after the caller's whole allowance starts no child (nothing was started, so nothing is left behind)
     # R2-RESIDUE-2 r1 (sol B3 = key3 H5): the typed refusal stays (timedOut), but nothing was launched, so no kill is claimed: started=$false and killConfirmed=$false (callers read started first)
-    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job type is loaded NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace)
-    $jobReady = ($TimeoutSec -ge 5) -and (Initialize-VenueBoundedJobType)
+    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job proof is usable NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace; r2: never
+    # imports the runner module either, Test-VenueBoundedJobReady)
+    $jobReady = ($TimeoutSec -ge 5) -and (Test-VenueBoundedJobReady)
     if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
-    $p = [Diagnostics.Process]::Start($psi)
-    # the root goes in its job at once; the job proves the tree only when the assignment held and no direct child of the root was started outside it
-    # (a System32 conhost.exe the root started before the assignment is held by handle and must be seen exit too; see OutsideChildren)
-    $job = [IntPtr]::Zero; $jobProof = $false; $jobHeld = [IntPtr[]]@()
-    if ($jobReady) { try { $job = [MlvVenueBoundedJob]::Create(); if ($job -ne [IntPtr]::Zero -and [MlvVenueBoundedJob]::Assign($job, $p.Handle)) { $jobForeign = -1; $jobHeld = [MlvVenueBoundedJob]::OutsideChildren($job, $p.Id, [ref]$jobForeign); $jobProof = ($jobForeign -eq 0) } } catch { $jobProof = $false } }
-    $p.StandardInput.Close()
-    $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    # r2 (adversary A1 on 5feffadf): the root is created SUSPENDED, put in its job, and only then resumed (Start-DvGitInJob), so every process of its tree is in the job from its first
+    # instruction and the job proves the tree. No child created (Start-DvGitInJob's $null), no native type, or no job: Process.Start and the listing proof, as before. A child that was
+    # created but not started cleanly is already terminated with its job: one that failed before its resume (DV_GIT_START_FAILED, DV_GIT_JOB_ASSIGN_FAILED, DV_GIT_RESUME_FAILED) never
+    # ran a single instruction, so the Process.Start fallback starts it once; one that failed after it (DV_GIT_STREAM_FAILED) did run, and the call throws rather than run it twice.
+    $job = [IntPtr]::Zero; $jobProof = $false; $started = $null
+    if ($jobReady) {
+        try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
+        if ($job -ne [IntPtr]::Zero) {
+            try { $started = & $script:VenueDvRunner { param($j, $s) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s } } $job $psi } catch { $started = $null }
+            if ($null -ne $started -and $null -ne $started.Failure) {
+                if ($started.Failure -ceq 'DV_GIT_STREAM_FAILED') { [MlvVenueBoundedJob]::Close($job); throw "VENUE_BOUNDED_START_FAILED the root ran but its output could not be read; it was terminated with its job ($($started.Detail))" }
+                $started = $null
+            }
+            if ($null -eq $started) { [MlvVenueBoundedJob]::Close($job); $job = [IntPtr]::Zero } else { $jobProof = $true }
+        }
+    }
+    if ($jobProof) {
+        # Start-DvGitInJob closed the child's stdin (it reads EOF at once, as the Close() below gives it). Both streams are decoded as Process.Start decodes them: the console's output code page.
+        $p = $started.Process
+        $outReader = [IO.StreamReader]::new($started.Out, [Console]::OutputEncoding, $true); $errReader = [IO.StreamReader]::new($started.Err.BaseStream, [Console]::OutputEncoding, $true)
+        $outTask = $outReader.ReadToEndAsync(); $errTask = $errReader.ReadToEndAsync()
+    } else {
+        $p = [Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+        $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    }
     # r2 (sol r2 A3 on b428e461): the descendants must be recorded while their parents live, but the kill belongs at the bound, not after a scan that can take seconds. The tree is recorded
     # ONE LEAD (2 s) BEFORE the bound (a 1 s CIM timeout), the child keeps running for the rest of its allowance, and the kill follows at the bound itself. A child that exits first costs
     # nothing; a descendant it starts after the record is found by the wait (a child of a recorded member, or an unproven row). A call granted under 5 s records the tree at its timeout instead (below).
@@ -2793,16 +2798,25 @@ function Invoke-VenueBoundedProcess {
         try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
         # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: with the job proof, the job is terminated too (an orphan the tree kill cannot reach dies with it) and the tree is gone only when the job
         # reads no active process inside the same budget; without it, the listing proof decides, as before
-        if ($jobProof) { try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { }; $treeGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Held $jobHeld -Clock $cleanupMs -BoundMs $CleanupWaitMs) }
+        if ($jobProof) { try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { }; $treeGone = [bool](Wait-VenueBoundedJobEmpty -Job $job -Clock $cleanupMs -BoundMs $CleanupWaitMs) }
         else { $treeGone = $(if ($null -eq $tree) { $false } else { [bool](Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs).confirmed }) }
         # r7b (adversary A3 on 1413e30f): the wait's own clock starts after its -WaitMs was read from this one, so its bound can end past this allowance; a confirmation
         # that returns past the one cleanup allowance is late evidence and confirms nothing.
         if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }
     }
     [void]$outTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds))); [void]$errTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
-    if ($job -ne [IntPtr]::Zero) { try { [MlvVenueBoundedJob]::CloseAll($jobHeld); [MlvVenueBoundedJob]::Close($job) } catch { } }   # no kill-on-close limit: closing the handle leaves a child that exited in time, and its tree, as they are
-    [pscustomobject]@{ exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; started = $true; killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })
+    # r2: a root Start-DvGitInJob started was opened by id, whose Process.ExitCode does not read: its exit code is GetExitCodeProcess on the handle the start kept (Get-DvExitCode; $null
+    # when that read fails, never a guessed 0)
+    $exitCode = $(if ($timedOut) { $null } elseif ($jobProof) { & $script:VenueDvRunner { param($pp, $s) Get-DvExitCode -Proc $pp -Started $s -Native (Get-DvJobNative) } $p $started } else { $p.ExitCode })
+    $result = [pscustomobject]@{ exit = $exitCode; timedOut = $timedOut; started = $true; killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })
         stdout = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); stderr = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' }) }
+    if ($job -ne [IntPtr]::Zero) { try { [MlvVenueBoundedJob]::Close($job) } catch { } }   # no kill-on-close limit: closing the handle leaves a child that exited in time, and its tree, as they are
+    if ($jobProof) {
+        # the process handle the start kept, read last (HasExited and the exit code above); the pipe readers only once both reads are done (closing a pipe under a blocked read can block)
+        try { $native = & $script:VenueDvRunner { Get-DvJobNative }; [void]$native::CloseHandle($started.Handle) } catch { }
+        if ($outTask.IsCompleted -and $errTask.IsCompleted) { try { $outReader.Dispose(); $errReader.Dispose() } catch { } }
+    }
+    $result
 }
 
 function Get-VenueDriverScriptMissing {
