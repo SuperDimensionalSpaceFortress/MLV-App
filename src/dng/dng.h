@@ -146,6 +146,10 @@ int dngPartialWriterIsAlive(unsigned long pid);
  * `kill_rc` and `kill_errno` of kill(pid, 0); only ESRCH (no such process) is dead. */
 int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, unsigned long wait_result);
 int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
+/* adversary 6689da93 A2: the permission bits (0777 only) a partial takes when it replaces an existing final of mode
+ * `final_mode`. `group_matches` is whether the partial's group is the final's (it was, or fchown made it so); when it
+ * is not, the group bits are cleared, so a group the final never named gains no access. */
+unsigned dngPartialModeForReplace(unsigned final_mode, int group_matches);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);

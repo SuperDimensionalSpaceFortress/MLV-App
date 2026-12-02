@@ -3049,6 +3049,13 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno)
     return kill_errno == ESRCH ? 0 : 1; /* only "no such process" is dead */
 }
 
+unsigned dngPartialModeForReplace(unsigned final_mode, int group_matches)
+{
+    unsigned mode = final_mode & 0777u; /* the rwx bits only: never a set-id or sticky bit */
+    if(!group_matches) mode &= ~070u;   /* the partial's group is not the final's: it gets no access */
+    return mode;
+}
+
 int dngPartialWriterIsAlive(unsigned long pid)
 {
     if(pid == 0) return 0;
@@ -3308,7 +3315,14 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
         {
             struct stat final_st;
             if(stat(dng_filename, &final_st) == 0 && S_ISREG(final_st.st_mode))
-                (void)fchmod(fd, final_st.st_mode & 0777); /* the rwx bits only: never a set-id bit */
+            {
+                /* adversary 6689da93 A2: the partial takes the final's group too (fchown succeeds for a group this
+                 * process belongs to); where it cannot, its group bits are cleared, so no group gains access */
+                struct stat partial_st;
+                int group_matches = fstat(fd, &partial_st) == 0 && partial_st.st_gid == final_st.st_gid;
+                if(!group_matches) group_matches = fchown(fd, (uid_t)-1, final_st.st_gid) == 0;
+                (void)fchmod(fd, (mode_t)dngPartialModeForReplace((unsigned)final_st.st_mode, group_matches));
+            }
         }
         FILE * dngf = fdopen(fd, "wb");
         if(!dngf) close(fd);

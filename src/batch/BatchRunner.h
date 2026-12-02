@@ -2,6 +2,7 @@
 #define BATCHRUNNER_H
 
 #include <QAtomicInt>
+#include <QByteArray>
 #include <QString>
 #include <QStringList>
 #include "BatchRenderedVideoPlan.h"
@@ -68,6 +69,14 @@ public:
     /* adversary b8c1326a A1: true when leaf carries a .<pid>-<n>.partial token whose process may still be writing it
      * (dngPartialWriterIsAlive); a resume sweep leaves such a partial alone. */
     static bool resumePartialWriterIsAlive( const QString &leaf );
+    /* adversary 6689da93 A1: a partial's .<pid>-<n> token names a process on the host that wrote it. On network storage
+     * another host may be that writer, and this host's process table cannot see it, so a resume sweep there removes no
+     * tokened partial. True for a UNC path (\\server\share, \\?\UNC\...), a drive Windows reports as remote, or a
+     * network file system type (nfs*, cifs, smb*, afpfs, webdav, 9p, ceph, fuse.*, ...). Pure; the sweep passes
+     * QStorageInfo's type and the drive answer. */
+    static bool resumeFolderIsNetworkStorage( const QString &folder, const QByteArray &fileSystemType, bool remoteDrive );
+    /* adversary 6689da93 A1: true when leaf carries a writer's .<pid>-<n>.partial token (any pid). */
+    static bool resumePartialHasWriterToken( const QString &leaf );
     /* adversary 86382f40 A1: a CDNG clip's FAIL record. Its error text can carry a path in another form than the one
      * registered (the absolute clip path inside an open error), so the text is registered (F5) before it is printed. */
     static void logClipFailure( const QString &clip, const ProcessResult &res );

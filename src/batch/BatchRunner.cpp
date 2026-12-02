@@ -27,6 +27,8 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QStorageInfo>
+#include <QList>
 
 #include <csignal>
 #include <cstdlib>
@@ -42,6 +44,8 @@
 /* adversary 86382f40 A4: the one kernel32 call publishRenderedOutput needs, declared exactly as <windows.h> does
  * (BOOL, LPCWSTR, DWORD) so this file does not take in that header's macros */
 extern "C" __declspec(dllimport) int __stdcall MoveFileExW( const wchar_t *from, const wchar_t *to, unsigned long flags );
+/* adversary 6689da93 A1: and the one the resume sweep asks whether a drive is a network drive (UINT GetDriveTypeW(LPCWSTR)) */
+extern "C" __declspec(dllimport) unsigned int __stdcall GetDriveTypeW( const wchar_t *root );
 #endif
 
 #include "../../platform/qt/ExportCodecIds.h"
@@ -490,6 +494,13 @@ bool BatchRunner::isResumePartialOf( const QString &leaf, const QString &baseNam
     return keptBytes.size() == keep;
 }
 
+bool BatchRunner::resumePartialHasWriterToken( const QString &leaf )
+{
+    static const QRegularExpression token( QStringLiteral("\\.[0-9]+-[0-9]+\\.partial$"),
+                                           QRegularExpression::CaseInsensitiveOption );
+    return token.match( leaf ).hasMatch();
+}
+
 bool BatchRunner::resumePartialWriterIsAlive( const QString &leaf )
 {
     /* adversary b8c1326a A1: dngOpenPartial names a partial <name>.<pid>-<n>.partial. A resume run of the same clip
@@ -504,6 +515,39 @@ bool BatchRunner::resumePartialWriterIsAlive( const QString &leaf )
     const qulonglong pid = m.captured( 1 ).toULongLong( &ok );
     if( !ok || pid > 0xFFFFFFFFull ) return false;
     return dngPartialWriterIsAlive( static_cast<unsigned long>( pid ) ) != 0;
+}
+
+bool BatchRunner::resumeFolderIsNetworkStorage( const QString &folder, const QByteArray &fileSystemType, bool remoteDrive )
+{
+    if( remoteDrive ) return true;
+    QString p = folder;
+    p.replace( QLatin1Char('\\'), QLatin1Char('/') );
+    /* \\?\UNC\server\share is a share; \\?\C:\ and \\.\ are local device paths */
+    if( p.startsWith( QStringLiteral("//?/UNC/"), Qt::CaseInsensitive ) ) return true;
+    if( p.startsWith( QStringLiteral("//") ) && !p.startsWith( QStringLiteral("//?/") ) && !p.startsWith( QStringLiteral("//./") ) )
+        return true;
+    const QByteArray t = fileSystemType.toLower();
+    if( t.startsWith( "nfs" ) || t.startsWith( "smb" ) || t.startsWith( "fuse." ) ) return true;
+    static const QList<QByteArray> network = { "cifs", "afpfs", "webdav", "davfs", "ncpfs", "9p", "afs", "ceph",
+                                               "glusterfs", "lustre", "gpfs", "beegfs", "ocfs2", "gfs2", "coda",
+                                               "orangefs", "pvfs2", "fhgfs", "vboxsf", "prl_fs", "virtiofs" };
+    return network.contains( t );
+}
+
+/* adversary 6689da93 A1: whether the folder a resume sweep runs in is on network storage (see the header) */
+static bool resumeSweepFolderIsShared( const QString &folder )
+{
+    bool remoteDrive = false;
+#ifdef Q_OS_WIN
+    const QString abs = QDir::toNativeSeparators( QFileInfo( folder ).absoluteFilePath() );
+    if( abs.length() >= 2 && abs.at( 1 ) == QLatin1Char(':') )
+    {
+        const std::wstring root = abs.left( 2 ).toStdWString() + L"\\";
+        remoteDrive = GetDriveTypeW( root.c_str() ) == 4u; /* DRIVE_REMOTE */
+    }
+#endif
+    return BatchRunner::resumeFolderIsNetworkStorage( QFileInfo( folder ).absoluteFilePath(),
+                                                      QStorageInfo( folder ).fileSystemType(), remoteDrive );
 }
 
 void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res )
@@ -1870,8 +1914,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             /* adversary e542ecc0 A3: a clip named ".A" writes hidden partials (.A_<frame>.dng.<pid>-<n>.partial) */
             const QStringList candidates = subDir.entryList( QStringList() << QStringLiteral("*.partial"),
                                                              QDir::Files | QDir::Hidden );
+            /* adversary 6689da93 A1: on network storage another host may own a tokened partial; none is removed there */
+            const bool sharedFolder = resumeSweepFolderIsShared( subFolder );
             for( const QString &partial : candidates )
                 if( BatchRunner::isResumePartialOf( partial, baseName )
+                    && !( sharedFolder && BatchRunner::resumePartialHasWriterToken( partial ) )
                     && !BatchRunner::resumePartialWriterIsAlive( partial ) /* adversary b8c1326a A1 */
                     && subDir.remove( partial ) ) partialsRemoved++;
 

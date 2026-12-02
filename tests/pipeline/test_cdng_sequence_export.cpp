@@ -654,6 +654,44 @@ TEST(CdngSequenceExport, APartialsWriterIsDeadOnlyWhenTheQuerySaysItIsGone)
         ASSERT_EQ(err == ESRCH ? 0 : 1, dngPartialWriterAliveFromKill(-1, err));
 }
 
+/* adversary 6689da93 A2: a partial that replaces an existing final takes the final's rwx bits, and its group bits only
+ * when its group is the final's; otherwise a group the final never named would gain access. Every mode 0..07777 and
+ * both group answers are checked against that rule. */
+TEST(CdngSequenceExport, AReplacingPartialGrantsNoGroupTheFinalDidNotName)
+{
+    for( unsigned mode = 0; mode <= 07777u; ++mode )
+    {
+        ASSERT_EQ(mode & 0777u, dngPartialModeForReplace(mode, 1));
+        ASSERT_EQ(mode & 0707u, dngPartialModeForReplace(mode, 0));
+    }
+}
+
+/* adversary 6689da93 A1: on network storage a partial's pid may be another host's process, which this host cannot see,
+ * so the resume sweep removes no tokened partial there. Local paths and file systems stay swept as before. */
+TEST(CdngSequenceExport, NetworkStorageIsRecognisedForTheResumeSweep)
+{
+    const QStringList remoteTypes = { QStringLiteral("nfs"), QStringLiteral("nfs4"), QStringLiteral("NFS"),
+                                      QStringLiteral("cifs"), QStringLiteral("smb3"), QStringLiteral("smbfs"),
+                                      QStringLiteral("afpfs"), QStringLiteral("webdav"), QStringLiteral("9p"),
+                                      QStringLiteral("ceph"), QStringLiteral("glusterfs"), QStringLiteral("lustre"),
+                                      QStringLiteral("fuse.sshfs"), QStringLiteral("afs"), QStringLiteral("davfs") };
+    for( const QString &t : remoteTypes )
+        ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("/mnt/export/A"), t.toLatin1(), false));
+    const QStringList localTypes = { QStringLiteral("ext4"), QStringLiteral("xfs"), QStringLiteral("btrfs"),
+                                     QStringLiteral("apfs"), QStringLiteral("hfs"), QStringLiteral("NTFS"),
+                                     QStringLiteral("ReFS"), QStringLiteral("tmpfs"), QStringLiteral("zfs"),
+                                     QStringLiteral("fuseblk"), QString() };
+    for( const QString &t : localTypes )
+        ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("/data/export/A"), t.toLatin1(), false));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("C:/out/A"), QByteArray("NTFS"), true));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("//server/share/A"), QByteArray("NTFS"), false));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("\\\\server\\share\\A"), QByteArray(), false));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("\\\\?\\UNC\\server\\share\\A"), QByteArray(), false));
+    ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("\\\\?\\C:\\out\\A"), QByteArray("NTFS"), false));
+    ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("//?/C:/out/A"), QByteArray("NTFS"), false));
+    ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("C:/out/A"), QByteArray("NTFS"), false));
+}
+
 /* adversary b8c1326a A3: a clip name may hold a line feed (a legal POSIX file-name byte). The partial of its long frame
  * name, shortened to 255 by dngPartialFilenameFor, is still found by the resume sweep. */
 TEST(CdngSequenceExport, ResumeFindsAShortenedPartialOfAClipNameWithALineFeed)
