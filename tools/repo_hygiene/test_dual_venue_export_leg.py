@@ -4560,7 +4560,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
 
     def test_the_job_records_the_tree_before_the_kill_and_confirms_it_after_the_root_wait(self) -> None:
         text = EXPORT_JOB.read_text(encoding="utf-8")
-        snap = text.index("$exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -OperationTimeoutSec 5 } catch { $null }")
+        snap = text.index("$exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5 } catch { $null }")
         self.assertLess(text.index("try { $exportBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly"), text.index("$app = [Diagnostics.Process]::Start($psi)"),
                         "the listing of the processes alive before the root is taken BEFORE the root starts")
         kill = text.index("try { $app.Kill($true) }")
@@ -4848,7 +4848,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         after the helper source loaded. Here the source takes 1600 ms to load under a 1500 ms budget: no scan may start, and the kill is unconfirmed. With 5000 ms
         and a 1200 ms load, the scan gets at most the remaining whole seconds (3), never the original 5."""
         module = DV / "VenueChain.psm1"
-        fake = ("function Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; $global:snapCalls++; $global:snapTimeout = $OperationTimeoutSec; "
+        fake = ("function Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; $global:snapCalls++; $global:snapTimeout = $OperationTimeoutSec; "
                 "[pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); error = $null } }\n"
                 "function Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } }")
         got = json.loads(run_pwsh(["-Command",
@@ -4932,7 +4932,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         child starts. Behavior: a 1600 ms load under 1500 ms still gets its snapshot scan and the kill. A load that throws leaves the tree unknown (unconfirmed)
         and the child is still killed inside the bound. Source: the load precedes Process.Start, and nothing reads the source after the timeout."""
         module = DV / "VenueChain.psm1"
-        fake = ("function Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; $global:snapCalls++; $global:snapTimeout = $OperationTimeoutSec; "
+        fake = ("function Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; $global:snapCalls++; $global:snapTimeout = $OperationTimeoutSec; "
                 "[pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); error = $null } }\n"
                 "function Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } }")
         # r7b (adversary A2 on 1413e30f): r7 loaded the source before Process.Start, which delayed a start its caller had timed against an absolute deadline. The
@@ -5159,7 +5159,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
             "  function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $left = $BoundMs - [double](& $Clock); $global:ev.Add(('exit-wait left=' + [int][Math]::Round($left)))\n"
             "    if ($global:waitJumps.Count -gt 0) { $global:fakeMs = [double]$global:waitJumps[0]; $global:waitJumps.RemoveAt(0) } elseif ($left -gt 0.0) { $global:fakeMs = [double]$global:fakeMs + $left }; $false }\n"
-            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
             "    if ($BaselineOnly) { return @{ ([int64]4) = [int64[]]@(1) } }\n"
             "    $global:ev.Add('snapshot'); & $script:realSnap @PSBoundParameters }\n"
             "  function script:Get-CimInstance { [CmdletBinding()] param($ClassName, $Property, $OperationTimeoutSec) $global:ev.Add(('cim timeout=' + $OperationTimeoutSec)); if ($global:lateSleepMs -gt 0) { Start-Sleep -Milliseconds $global:lateSleepMs } else { $global:fakeMs = 5400.0 }; @() }\n"
@@ -5230,6 +5230,267 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             self.assertEqual(c["handSurvivors"], [600], got)
             self.assertNotIn(700, c["parentOthers"], got)
             self.assertFalse(c["parentConfirmed"], f"{name}: a child of a baseline process not older than the root is unproven: {got}")
+
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863). A test seam for Open-AttrCudaProcessBaselinePins: pid 600 and 500 are 'pinned' with a probe that reads
+    # $global:p600 / $global:p500 (alive | exited); the kernel pids 0 and 4 never reach the seam.
+    PIN_SEAM = (
+        "$sys0 = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
+        "$tree = @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1)))\n"
+        "$old = $t.AddSeconds(-30)\n"
+        "$global:p600 = 'alive'; $global:p500 = 'alive'\n"
+        "$seam = { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = $(if ($Id -eq 600) { { $global:p600 } } else { { $global:p500 } }); reopen = $null; handle = $null } }\n")
+
+    def test_pin_sol_r4_b1_literal_a_reused_pid_under_the_listed_identity_never_confirms(self) -> None:
+        """sol r4 B1 literal: the baseline holds 600/(T-30s)/999 and a late row repeats that whole tuple. On the row alone it is indistinguishable from the genuine process (csrss with
+        its parent gone). The pin held since the listing tells them apart: while it probes 'exited' the row cannot be the listed process (Windows hands no pid to a new process while a
+        handle on the old object is open), so the kill is UNCONFIRMED (self match, the .others match and the direct-parent match). Controls: the same literal with the pin 'alive' (the
+        genuine csrss case) confirms, and the legacy row-only call (no -Pins) is unchanged."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM +
+            "$bl = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $seam\n"
+            "$s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 600 999 $old))) -Baseline $bl -Pins $pins\n"
+            "$scan = { @($sys0 + @((Row 600 999 $old))) }\n"
+            "$ctl = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan $scan\n"
+            "$global:p600 = 'exited'\n"
+            "$w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan $scan\n"
+            "$hand = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; members = @(); others = @{ 600 = [int64[]]@($old.Ticks, 999) }; baseline = $bl; pins = $pins }\n"
+            "$hw = Wait-AttrCudaProcessTreeGone -Snapshot $hand -WaitMs 1200 -Scan $scan\n"
+            # the .others path in isolation: the baseline names another parent, so only the .others record matches the row
+            "$handKnown = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; members = @(); others = @{ 600 = [int64[]]@($old.Ticks, 999) }; baseline = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 998) }; pins = $pins }\n"
+            "$hk = Wait-AttrCudaProcessTreeGone -Snapshot $handKnown -WaitMs 1200 -Scan $scan\n"
+            "$handKnownLegacy = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; members = @(); others = @{ 600 = [int64[]]@($old.Ticks, 999) }; baseline = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 998) } }\n"
+            "$hkl = Wait-AttrCudaProcessTreeGone -Snapshot $handKnownLegacy -WaitMs 1200 -Scan $scan\n"
+            # the direct-parent path: baseline 500 (parent 4) exits on its pin while its row shows, and 700 (parent 500) started after the snapshot
+            "$bl2 = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 500 = [int64[]]@($old.Ticks, 4) }\n"
+            "$pins2 = Open-AttrCudaProcessBaselinePins -Baseline $bl2 -OpenPin $seam\n"
+            "$s2 = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 500 4 $old))) -Baseline $bl2 -Pins $pins2\n"
+            "$scan2 = { @($sys0 + @((Row 500 4 $old), (Row 700 500 $t.AddSeconds(5)))) }\n"
+            "$ctl2 = Wait-AttrCudaProcessTreeGone -Snapshot $s2 -WaitMs 1200 -Scan $scan2\n"
+            "$global:p500 = 'exited'\n"
+            "$w2 = Wait-AttrCudaProcessTreeGone -Snapshot $s2 -WaitMs 1200 -Scan $scan2\n"
+            "$legacy = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 600 999 $old))) -Baseline $bl\n"
+            "$lw = Wait-AttrCudaProcessTreeGone -Snapshot $legacy -WaitMs 1200 -Scan $scan\n"
+            "[ordered]@{ census = $pins.census; others = @($s.others.Keys | Sort-Object); ctl = $ctl.confirmed; confirmed = $w.confirmed; survivors = @($w.survivors); pinFailed = $w.pinFailed;\n"
+            "            hand = $hw.confirmed; handSurvivors = @($hw.survivors); handKnown = $hk.confirmed; handKnownPinFailed = $hk.pinFailed; handKnownLegacy = $hkl.confirmed;\n"
+            "            ctl2 = $ctl2.confirmed; parent = $w2.confirmed; parentSurvivors = @($w2.survivors); parentPinFailed = $w2.pinFailed; legacy = $lw.confirmed; legacyPins = ($null -eq $legacy.pins) } | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertEqual(got["census"], {"pinned": 1, "refused": 0, "kernel": 2, "gone": 0, "mismatch": 0, "unverified": 0}, got)
+        self.assertIn(600, got["others"], f"the listed process, pinned and alive, is an outsider at the snapshot: {got}")
+        self.assertTrue(got["ctl"], f"control: the genuine process (pin alive) confirms, the csrss case: {got}")
+        self.assertFalse(got["confirmed"], f"the literal: a row repeating the tuple while the pin reads exited never confirms: {got}")
+        self.assertEqual(got["survivors"], [600], got)
+        self.assertEqual(got["pinFailed"], {"600": "exited"}, got)
+        self.assertFalse(got["hand"], f"the hand-made snapshot (pins plus .others) gives the same: {got}")
+        self.assertEqual(got["handSurvivors"], [600], got)
+        self.assertFalse(got["handKnown"], f"a .others match whose pid is in the baseline needs the pin proof too: {got}")
+        self.assertEqual(got["handKnownPinFailed"], {"600": "exited"}, got)
+        self.assertTrue(got["handKnownLegacy"], f"(the same .others snapshot without pins is the legacy row-only match: {got})")
+        self.assertTrue(got["ctl2"], f"control: a new child of a baseline process whose pin is alive is an outsider: {got}")
+        self.assertFalse(got["parent"], f"the direct-parent path: an exited pinned parent proves nothing for its 'child': {got}")
+        self.assertIn(700, got["parentSurvivors"], got)
+        self.assertEqual(got["parentPinFailed"].get("500"), "exited", got)
+        self.assertTrue(got["legacy"], f"the legacy row-only call (no -Pins) is unchanged: {got}")
+        self.assertTrue(got["legacyPins"], got)
+
+    def test_pin_a_process_gone_at_the_listing_is_dropped_without_a_false_unconfirmed(self) -> None:
+        """A listed process that exited before its pin opened (ERROR_INVALID_PARAMETER: 'gone') leaves the baseline: a scan without it confirms, and an impostor repeating its tuple
+        is unproven (a member), never an outsider."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM +
+            "$gone = { param($Id, $Ticks) [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = $null } }\n"
+            "$bl = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $gone\n"
+            "$s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree) -Baseline $bl -Pins $pins\n"
+            "$clean = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0) }\n"
+            "$imp = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @((Row 600 999 $old))) }\n"
+            "[ordered]@{ census = $pins.census; ok = $s.ok; baseline = @($s.baseline.Keys | Sort-Object); clean = $clean.confirmed; imp = $imp.confirmed; impSurvivors = @($imp.survivors) } | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertEqual(got["census"]["gone"], 1, got)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["baseline"], [0, 4], f"a gone entry has no record and leaves the baseline: {got}")
+        self.assertTrue(got["clean"], f"a process gone at the listing is no false unconfirmed: {got}")
+        self.assertFalse(got["imp"], f"an impostor on a gone pid is unproven: {got}")
+        self.assertEqual(got["impSurvivors"], [600], got)
+
+    def test_pin_a_refused_pin_proves_only_while_this_token_is_still_refused(self) -> None:
+        """A pid this token could not open is kept as 'refused' with its code. It proves the listed process only while a reopen is refused with that same code; a reopen that now
+        succeeds ('refused-now-open': another process holds the number) or reads gone ('refused-gone') is no proof, and the kill is unconfirmed."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM +
+            "$global:r600 = 'denied'\n"
+            "$ref = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { $global:r600 }; handle = $null } }\n"
+            "$bl = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref\n"
+            "$s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((Row 600 999 $old))) -Baseline $bl -Pins $pins\n"
+            "$scan = { @($sys0 + @((Row 600 999 $old))) }\n"
+            "$o = [ordered]@{ census = $pins.census }\n"
+            "foreach ($r in 'denied', 'opened', 'gone') { $global:r600 = $r; $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan $scan; $o[$r] = [ordered]@{ confirmed = $w.confirmed; survivors = @($w.survivors); pinFailed = $w.pinFailed } }\n"
+            "$o | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertEqual(got["census"]["refused"], 1, got)
+        self.assertTrue(got["denied"]["confirmed"], f"still refused with the listing's code: the listed process: {got}")
+        self.assertFalse(got["opened"]["confirmed"], got)
+        self.assertEqual(got["opened"]["pinFailed"], {"600": "refused-now-open"}, got)
+        self.assertFalse(got["gone"]["confirmed"], got)
+        self.assertEqual(got["gone"]["pinFailed"], {"600": "refused-gone"}, got)
+
+    def test_pin_unavailable_or_closed_pins_make_the_tree_unknown(self) -> None:
+        """A pin set that is not ok, a closed set, or -Pins $null bound is no proof: the snapshot is the typed unknown 'baseline-pins-unavailable' (before any scan) and the wait
+        cannot confirm. Malformed pins in a snapshot are an unreadable identity, never a throw."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM +
+            "$bl = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$rows = @($sys0 + $tree + @((Row 600 999 $old)))\n"
+            "$notOk = [pscustomobject]@{ ok = $false; error = 'pin-open-failed: x'; closed = $false; pins = @{}; census = [ordered]@{} }\n"
+            "$closed = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $seam; Close-AttrCudaProcessBaselinePins -Pins $closed\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($c in @(@('notOk', $notOk), @('closed', $closed), @('null', $null))) { $s = & $realSnapshot -RootProcessId 100 -Processes $rows -Baseline $bl -Pins $c[1]; $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0) }; $o[$c[0]] = [ordered]@{ ok = $s.ok; error = $s.error; confirmed = $w.confirmed } }\n"
+            "$bad = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; members = @(); others = @{}; baseline = $bl; pins = 'not a pin set' }\n"
+            "$bw = Wait-AttrCudaProcessTreeGone -Snapshot $bad -WaitMs 1200 -Scan { @($sys0) }\n"
+            "$o['malformed'] = [ordered]@{ confirmed = $bw.confirmed; error = $bw.error }\n"
+            "$o | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        for name in ("notOk", "closed", "null"):
+            self.assertFalse(got[name]["ok"], f"{name}: {got}")
+            self.assertEqual(got[name]["error"], "baseline-pins-unavailable", f"{name}: {got}")
+            self.assertFalse(got[name]["confirmed"], f"{name}: {got}")
+        self.assertFalse(got["malformed"]["confirmed"], got)
+        self.assertEqual(got["malformed"]["error"], "tree-unknown: unreadable snapshot identity", got)
+
+    def test_pin_lifecycle_never_leaks_and_never_double_closes(self) -> None:
+        """A throw mid-open disposes every handle opened so far (ok=$false, typed); Close disposes each handle once and a second Close is a no-op; a real probe after Close reads
+        'unreadable' (an ObjectDisposedException never escapes) and the closed set proves nothing ('pins-closed')."""
+        got = self.snapshot_and_wait(
+            "$global:disposed = [System.Collections.Generic.List[int64]]::new(); $global:calls = 0\n"
+            "$mkH = { param($Id) $h = [pscustomobject]@{ id = [int64]$Id }; $h | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $global:disposed.Add($this.id) }; $h }\n"
+            "$throwing = { param($Id, $Ticks) $global:calls++; if ($global:calls -eq 3) { throw 'native open blew up' }; [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "$bl = @{ 600 = [int64[]]@(1); 601 = [int64[]]@(1); 602 = [int64[]]@(1); 603 = [int64[]]@(1) }\n"
+            "$failed = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $throwing\n"
+            "$afterFail = @($global:disposed | Sort-Object)\n"
+            "$global:disposed.Clear(); $global:calls = 0\n"
+            "$ok = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1); 601 = [int64[]]@(1); 4 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "Close-AttrCudaProcessBaselinePins -Pins $ok; Close-AttrCudaProcessBaselinePins -Pins $ok; Close-AttrCudaProcessBaselinePins -Pins $null; Close-AttrCudaProcessBaselinePins -Pins 'junk'\n"
+            "$afterClose = @($global:disposed | Sort-Object)\n"
+            "$me = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$PID\"\n"
+            "$real = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]$PID) = [int64[]]@(([datetime]$me.CreationDate).ToUniversalTime().Ticks, [int64]$me.ParentProcessId) }\n"
+            "$before = (Test-AttrCudaBaselinePin -Pins $real -ProcessId $PID).reason\n"
+            "Close-AttrCudaProcessBaselinePins -Pins $real; Close-AttrCudaProcessBaselinePins -Pins $real\n"
+            "$probeAfter = & $real.pins[[int64]$PID].probe\n"
+            "[ordered]@{ failedOk = $failed.ok; failedError = $failed.error; afterFail = $afterFail; closedFlag = $ok.closed; afterClose = $afterClose; realState = $real.pins[[int64]$PID].state;\n"
+            "            before = $before; probeAfter = $probeAfter; testAfter = (Test-AttrCudaBaselinePin -Pins $real -ProcessId $PID).reason } | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertFalse(got["failedOk"], got)
+        self.assertTrue(got["failedError"].startswith("pin-open-failed"), got)
+        self.assertEqual(len(got["afterFail"]), 2, f"the two handles opened before the throw are disposed, once each: {got}")
+        self.assertEqual(len(set(got["afterFail"])), 2, got)
+        self.assertTrue(got["closedFlag"], got)
+        self.assertEqual(got["afterClose"], [600, 601], f"Close disposes each handle exactly once, and a second Close is a no-op: {got}")
+        self.assertEqual(got["realState"], "pinned", got)
+        self.assertEqual(got["before"], "pinned-alive", got)
+        self.assertEqual(got["probeAfter"], "unreadable", got)
+        self.assertEqual(got["testAfter"], "pins-closed", got)
+
+    def test_pin_real_host_own_process_and_a_killed_child(self) -> None:
+        """Real handles (PowerShell 7). The listing's own $PID is 'pinned' (the microsecond and local-time comparison holds against CIM's CreationDate) and probes 'alive'. A child
+        listed and pinned, then stopped, probes 'exited' within 5 s (the handle keeps its pid from reuse). The census is printed for the PR body."""
+        got = self.snapshot_and_wait(
+            "$b = Get-AttrCudaProcessTreeSnapshot -BaselineOnly\n"
+            "$p = Open-AttrCudaProcessBaselinePins -Baseline $b\n"
+            "$self = $p.pins[[int64]$PID]\n"
+            "$selfState = $(if ($null -ne $self) { $self.state } else { 'absent' }); $selfProbe = $(if ($null -ne $self -and $null -ne $self.probe) { & $self.probe } else { 'none' })\n"
+            "$c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -NoNewWindow -PassThru\n"
+            "try {\n"
+            "  $b2 = $null; $p2 = $null; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "  while ($sw.Elapsed.TotalSeconds -lt 15) { $b2 = Get-AttrCudaProcessTreeSnapshot -BaselineOnly; if ($null -ne $b2 -and $b2.ContainsKey([int64]$c.Id)) { break }; Start-Sleep -Milliseconds 200 }\n"
+            "  $p2 = Open-AttrCudaProcessBaselinePins -Baseline $b2\n"
+            "  $child = $p2.pins[[int64]$c.Id]; $childState = $(if ($null -ne $child) { $child.state } else { 'absent' }); $childBefore = $(if ($null -ne $child) { & $child.probe } else { 'none' })\n"
+            "  Stop-Process -Id $c.Id -Force\n"
+            "  $childAfter = 'none'; $sw.Restart(); while ($null -ne $child -and $sw.Elapsed.TotalSeconds -lt 5) { $childAfter = & $child.probe; if ($childAfter -eq 'exited') { break }; Start-Sleep -Milliseconds 100 }\n"
+            "  $proof = Test-AttrCudaBaselinePin -Pins $p2 -ProcessId $c.Id\n"
+            "} finally { if (-not $c.HasExited) { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue }; Close-AttrCudaProcessBaselinePins -Pins $p2; Close-AttrCudaProcessBaselinePins -Pins $p }\n"
+            "[ordered]@{ ok = $p.ok; census = $p.census; selfState = $selfState; selfProbe = $selfProbe; childState = $childState; childBefore = $childBefore; childAfter = $childAfter;\n"
+            "            proof = $proof.proof; reason = $proof.reason; closed = ($p.closed -and $p2.closed) } | ConvertTo-Json -Compress -Depth 5",
+            timeout=60)
+        print(f"\nPIN_CENSUS_REAL_HOST {json.dumps(got['census'])}")
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["selfState"], "pinned", f"own pid pinned: the microsecond/time-zone comparison matches CIM: {got}")
+        self.assertEqual(got["selfProbe"], "alive", got)
+        self.assertEqual(got["census"]["mismatch"], 0, f"no listed process reads another creation time: {got}")
+        self.assertEqual((got["childState"], got["childBefore"]), ("pinned", "alive"), got)
+        self.assertEqual(got["childAfter"], "exited", got)
+        self.assertEqual((got["proof"], got["reason"]), (False, "exited"), got)
+        self.assertTrue(got["closed"], got)
+
+    def test_pin_native_compiles_and_pins_under_windows_powershell_5_1(self) -> None:
+        """The four helpers, extracted by the column-0 contract VenueChain uses, compile (C# 5 under csc) and pin the process's own pid in Windows PowerShell 5.1."""
+        exe = shutil.which("powershell.exe")
+        if exe is None:
+            self.skipTest("powershell.exe is absent")
+        src = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        parts = []
+        for name in ("Initialize-AttrCudaProcessPinNative", "Open-AttrCudaProcessBaselinePins", "Close-AttrCudaProcessBaselinePins", "Test-AttrCudaBaselinePin"):
+            m = re.search(r"(?ms)^function\s+" + re.escape(name) + r"\s*\{.*?^\}", src)
+            self.assertIsNotNone(m, name)
+            parts.append(m.group(0))
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "pin51.ps1"
+            script.write_text("$ErrorActionPreference = 'Stop'\n" + "\n\n".join(parts) + "\n"
+                              "$me = Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId=$PID\"\n"
+                              "$bl = @{ ([int64]$PID) = [int64[]]@(([datetime]$me.CreationDate).ToUniversalTime().Ticks, [int64]$me.ParentProcessId); ([int64]4) = [int64[]]@(1) }\n"
+                              "$p = Open-AttrCudaProcessBaselinePins -Baseline $bl\n"
+                              "$r = Test-AttrCudaBaselinePin -Pins $p -ProcessId $PID\n"
+                              "$state = $p.pins[[int64]$PID].state\n"
+                              "Close-AttrCudaProcessBaselinePins -Pins $p; Close-AttrCudaProcessBaselinePins -Pins $p\n"
+                              "New-Object psobject -Property @{ ok = $p.ok; error = $p.error; state = $state; proof = $r.proof; reason = $r.reason; closed = $p.closed; version = $PSVersionTable.PSVersion.Major } | ConvertTo-Json -Compress\n",
+                              encoding="ascii")
+            proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["version"], 5, got)
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["state"], "pinned", got)
+        self.assertEqual((got["proof"], got["reason"]), (True, "pinned-alive"), got)
+        self.assertTrue(got["closed"], got)
+
+    def test_pin_both_call_sites_pin_after_the_listing_and_close_after_the_wait(self) -> None:
+        """Static. The job opens its pins after the listing and before Process.Start, passes them to the snapshot, closes them after the tree wait and again in the outer finally.
+        VenueChain passes -Pins at both snapshot calls, opens them inside the listing refresh, and closes them on refresh, on the short-grant expiry and on module removal. Every helper
+        name list carries the four new functions."""
+        job = EXPORT_JOB.read_text(encoding="utf-8")
+        listing = job.index("try { $exportBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly")
+        opened = job.index("try { $exportPins = Open-AttrCudaProcessBaselinePins -Baseline $exportBaseline }")
+        start = job.index("$app = [Diagnostics.Process]::Start($psi)")
+        self.assertLess(listing, opened)
+        self.assertLess(opened, start)
+        self.assertIn("Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5", job)
+        tree_wait = job.index("$exportTreeGone = try { Wait-AttrCudaProcessTreeGone -Snapshot $exportTree")
+        close = job.index("try { Close-AttrCudaProcessBaselinePins -Pins $exportPins } catch { }")
+        self.assertLess(tree_wait, close)
+        self.assertLess(close, job.index("$exportWatch.Stop()"))
+        fin = job.index("} finally {", close)
+        self.assertEqual(job[fin:].count("Close-AttrCudaProcessBaselinePins -Pins $exportPins"), 1, "closed again in the outer finally")
+        self.assertIn("step export baseline pins ok=", job)
+        self.assertIn("pinFailed=", job)
+        venue = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
+        body = venue[venue.index("function Invoke-VenueBoundedProcess"):venue.index("function Get-VenueDriverScriptMissing")]
+        self.assertEqual(body.count("-Baseline $script:VenueBaseline -Pins $script:VenueBaselinePins"), 2, "both snapshot calls pass the pins")
+        refresh = body.index("Get-AttrCudaProcessTreeSnapshot -BaselineOnly")
+        self.assertLess(body.rindex("Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins", 0, refresh), refresh, "the old set is closed before the new listing")
+        self.assertLess(refresh, body.index("$script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline"))
+        expiry = body.index("} elseif ($TimeoutSec -lt 5")
+        self.assertIn("Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins", body[expiry:body.index("if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0)")])
+        self.assertLess(body.index("$script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins"), body.index("[Diagnostics.Process]::Start($psi)"))
+        self.assertIn("$ExecutionContext.SessionState.Module.OnRemove = { try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { } }", venue)
+        self.assertIn("$script:VenueBaselinePins = $null", venue)
+        names = ("Initialize-AttrCudaProcessPinNative", "Open-AttrCudaProcessBaselinePins", "Close-AttrCudaProcessBaselinePins", "Test-AttrCudaBaselinePin")
+        helper = venue[venue.index("function Get-VenueProcessTreeHelperSource"):venue.index("$script:VenueProcessTreeHelpersLoaded = $false")]
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        attr3 = runner[runner.index("Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot'"):]
+        attr3 = attr3[:attr3.index("}")]
+        for n in names:
+            self.assertIn(f"'{n}'", helper, n)
+            self.assertIn(f"'{n}'", attr3, n)
 
     def test_r5_sol_r4_b2_a_clock_that_reads_nothing_or_stands_still_never_holds_the_wait_open(self) -> None:
         """r5 (sol r4 B2 on eb70c475). `-Clock {}` returns nothing, which [double] turns into 0 on every read: with a survivor that never goes, the loop test kept the whole 1200 ms bound, every
@@ -5342,7 +5603,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
-            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { Start-Sleep -Milliseconds 4850; return @{ ([int64]4) = [int64]1 } }; "
+            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { Start-Sleep -Milliseconds 4850; return @{ ([int64]4) = [int64]1 } }; "
             "$global:rootScans++; [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); error = $null } } }\n"
             "$global:rootScans = 0; $exe = (Get-Process -Id $PID).Path\n"
             "$r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 5 -CleanupWaitMs 1500\n"
@@ -5432,7 +5693,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n" + self.FAKE_BOUNDED_SEAMS +
-            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; "
+            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; "
             "$global:budgetSeen = $BudgetMs; $global:fakeMs = 6044.0; [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); error = $null } } }\n"
             "& $m { function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } } }\n"
             "$global:waitGrants = [System.Collections.Generic.List[int]]::new(); $global:fakeMs = 0.0; $global:stepMs = 0.0; $global:exitAtMs = 1e9; $global:slackMs = 0.0; $global:budgetSeen = $null\n"
@@ -5454,7 +5715,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n" + self.FAKE_BOUNDED_SEAMS +
-            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; $null } }\n"
+            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; $null } }\n"
             "$global:waitGrants = [System.Collections.Generic.List[int]]::new(); $global:fakeMs = 5100.0; $global:stepMs = 0.0; $global:exitAtMs = 0.0; $global:slackMs = 0.0\n"
             "$r = Invoke-VenueBoundedProcess -FilePath (Join-Path (Get-Location).Path 'no-such-child.exe') -ArgumentList @('x') -TimeoutSec 5 -CleanupWaitMs 1500\n"
             "$global:fakeMs = 0.0; $exe = (Get-Process -Id $PID).Path\n"
@@ -5530,7 +5791,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         stubs = (
             "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
             "  function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $global:waitGrants.Add([int]$BoundMs); if ($global:waitGrants.Count -eq 1) { $global:fakeMs = 3899.0; return $false }; $left = $BoundMs - [double](& $Clock); if ($left -gt 0.0) { $global:fakeMs = [double]$global:fakeMs + $left }; $false }\n"
-            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
             "    if ($BaselineOnly) { return @{ ([int64]4) = [int64[]]@(1) } }\n"
             "    $global:seen = [ordered]@{ grant = $OperationTimeoutSec; budget = $BudgetMs; clock = ($null -ne $Clock) }\n"
             "    if ($global:suspend) { $global:fakeMs = 5001.0 }\n"
@@ -5561,9 +5822,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         bound -CleanupWaitMs) at the dispatch and dispatches nothing. Control: with no suspension the query is dispatched."""
         module = DV / "VenueChain.psm1"
         stubs = (
-            "& $m { $script:VenueBaseline = @{ ([int64]4) = [int64[]]@(1) }; $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "& $m { $script:VenueBaseline = @{ ([int64]4) = [int64[]]@(1) }; $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline; $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()\n"
             "  function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $global:waitGrants.Add([int]$BoundMs); $false }\n"
-            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
             "    if ($BaselineOnly) { return @{ ([int64]4) = [int64[]]@(1) } }\n"
             "    $global:seen = [ordered]@{ grant = $OperationTimeoutSec; budget = $BudgetMs; clock = ($null -ne $Clock) }\n"
             "    if ($global:suspend) { Start-Sleep -Milliseconds 2600 }\n"
@@ -5594,9 +5855,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         spent, and scans nothing (confirmed False). Control: with no suspension it scans (and, on an empty tree, confirms)."""
         module = DV / "VenueChain.psm1"
         stubs = (
-            "& $m { $script:VenueBaseline = @{ ([int64]4) = [int64[]]@(1) }; $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "& $m { $script:VenueBaseline = @{ ([int64]4) = [int64[]]@(1) }; $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline; $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()\n"
             "  function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $global:waitGrants.Add([int]$BoundMs); $false }\n"
-            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
             "    if ($BaselineOnly) { return @{ ([int64]4) = [int64[]]@(1) } }\n"
             "    [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); others = @{}; baseline = @{ ([int64]4) = [int64[]]@(1) }; error = $null } }\n"
             "  function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock)\n"
@@ -5741,7 +6002,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
             f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
-            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; "
+            "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, $BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; "
             "$global:snapAt = $global:sw.Elapsed.TotalMilliseconds; [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); error = $null } } }\n"
             "$exe = (Get-Process -Id $PID).Path; $out = [ordered]@{}\n"
             "foreach ($sec in @(6, 2)) {\n"
