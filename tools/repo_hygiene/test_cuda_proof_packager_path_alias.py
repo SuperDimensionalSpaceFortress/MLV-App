@@ -306,6 +306,51 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, out)
         self.assertIn("Refusing to package", out)
 
+    # ---- r2 adversary ba6c72f4 A1: a destination used as another one's parent directory --------
+
+    def test_r2_packet_under_the_markdown_report_path_is_refused_not_packaged_without_it(self) -> None:
+        run = self.make_run("nested-run")
+        out_dir = self.tmp / "out"
+        out_dir.mkdir()
+        proc = self.package("-RunRoot", str(run), "-ReportPath", str(out_dir / "report.md"),
+                            "-PacketPath", str(out_dir / "report.md" / "packet.zip"))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertFalse((out_dir / "report.md" / "packet.zip").exists(), out)
+
+    # ---- r2 adversary ba6c72f4 A2: the dry run plans a packet that IS the manifest ------------
+
+    def test_r2_dry_run_short_name_of_the_manifest_as_packet_path_is_refused(self) -> None:
+        probe = self.tmp / "probe-long-file-name.json"
+        probe.write_text("{}", encoding="utf-8")
+        if _short_path(probe).lower() == str(probe).lower():
+            self.skipTest("8.3 short names are disabled on this volume")
+        run = self.make_run("dry-run")
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(run / "LOCAL-~1.JSO"), "-DryRun")
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+
+    # ---- r2 adversary ba6c72f4 A3 (advisory): a failed run releases what it holds -------------
+
+    def test_r2_a_failed_dot_sourced_run_releases_its_holds(self) -> None:
+        run = self.make_run("dot-run")
+        summary = run / "summary.json"
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"try {{ . {_ps_quote(str(PACKAGER))} -RepoRoot {_ps_quote(str(ROOT))} -RunRoot {_ps_quote(str(run))}"
+            f" -PacketPath {_ps_quote(str(summary))} }} catch {{ Write-Output 'PACKAGER_FAILED' }}\n"
+            f"[System.IO.File]::WriteAllText({_ps_quote(str(summary))}, 'released')\n"
+            "Write-Output 'WROTE'\n"
+        )
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, text=True, timeout=600)
+        out = proc.stdout + proc.stderr
+        self.assertIn("PACKAGER_FAILED", out)
+        self.assertIn("WROTE", out)
+        self.assertEqual(summary.read_text(encoding="utf-8"), "released", out)
+
     def test_r2_stub_summarizer_without_a_race_still_packages(self) -> None:
         run = self.make_run("plain-run")
         repo = self.make_stub_repo("")

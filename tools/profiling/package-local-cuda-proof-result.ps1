@@ -261,6 +261,8 @@ function Close-ProofHolds {
     foreach ($hold in $script:proofHolds) { $hold.Dispose() }
     $script:proofHolds.Clear()
 }
+# A failed run releases its holds too, also when a caller dot-sources it and survives the throw.
+trap { Close-ProofHolds; break }
 
 function Convert-ToInt64 {
     param([object]$Value)
@@ -355,6 +357,12 @@ $summarizerResult = Invoke-ProofSummarizer `
 # r2 (keys fable B1, opus B1): a name of a file that did not exist yet (an 8.3 short name of the
 # JSON report) had only a spelling key above; now the reports exist, so check again by file id.
 Assert-DistinctProofPaths -Paths $proofPaths
+# A destination made into another's parent directory (adversary ba6c72f4 A1) leaves a report unwritten.
+foreach ($reportFile in @($ReportPath, $jsonReportPath)) {
+    if (-not (Test-Path -LiteralPath $reportFile -PathType Leaf)) {
+        throw "Refusing to package: the summarizer did not write the report file $reportFile."
+    }
+}
 Add-ProofHold -Path $ReportPath
 Add-ProofHold -Path $jsonReportPath
 $proofReport = Get-Content -LiteralPath $jsonReportPath -Raw | ConvertFrom-Json -Depth 100
@@ -460,6 +468,9 @@ $manifest["files"] = @(Get-ArtifactFileEntries -Root $runRootResolved | Where-Ob
     $_.relativePath -ne "local-cuda-proof-packet-manifest.json"
 })
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
+# The manifest exists now too: the packet (planned or written) may not be any spelling of it or
+# of the reports (adversary ba6c72f4 A2: a dry run plans one too).
+Assert-DistinctProofPaths -Paths $proofPaths
 
 if ($DryRun) {
     $manifest["status"] = "planned"
@@ -472,8 +483,6 @@ if ($DryRun) {
     exit 0
 }
 
-# The manifest exists now too: the packet may not be any spelling of it or of the reports.
-Assert-DistinctProofPaths -Paths $proofPaths
 $packetParent = Split-Path -Parent $packetFullPath
 if ($packetParent) {
     New-Item -ItemType Directory -Force -Path $packetParent | Out-Null
@@ -491,6 +500,8 @@ try {
 finally {
     $manifestHold.Dispose()
 }
+# The final manifest write may not reach the packet through a name made meanwhile (ba6c72f4 A4).
+Add-ProofHold -Path $packetFullPath
 $packetArtifact = Get-FileArtifact -Path $packetFullPath
 $manifest["outputs"]["packet"] = $packetArtifact.path
 $manifest["packet"] = $packetArtifact
