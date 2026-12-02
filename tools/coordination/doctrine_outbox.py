@@ -2498,13 +2498,16 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     No target, no merge-base, the item on the target, or a tree that cannot be read: False, and the caller's refusal stands."""
     if item not in git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha):
         return False
-    rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
-    if not DEFAULT_REF or rc != 0:
+    if not DEFAULT_REF:
         return False
-    rc, base, _err = git_try(repo, "merge-base", DEFAULT_REF, sha)
+    rc, target, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
+    if rc != 0 or not target:
+        return False
+    # ONE resolved commit id for the merge-base and both reads: a target that advances between them must not mix answers.
+    rc, base, _err = git_try(repo, "merge-base", target, sha)
     if rc != 0 or not base:
         return False
-    return all(path_at(repo, rev, item) is False for rev in (DEFAULT_REF, base))
+    return all(path_at(repo, rev, item) is False for rev in (target, base))
 
 
 def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],

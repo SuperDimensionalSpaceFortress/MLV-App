@@ -1145,6 +1145,35 @@ def test_an_outbox_trailer_on_an_edit_of_an_item_the_target_also_holds_is_still_
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 
 
+def test_an_edit_of_a_branch_item_judges_one_target_commit_even_when_the_target_moves_mid_check(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-b76eaa00.json): the exception resolved `default_ref` three times (tip check, merge-base,
+    path read), so a target that advanced between the reads mixed two commits' answers. T1 holds the item (refuse); T2,
+    a child of a merge that kept it and then deleted it, does not. The ref moves T1 -> T2 right after the merge-base
+    call. A single resolved commit id reads T1 throughout and refuses; a re-read of the ref reads T2 and admits."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "checkout", "-b", "target-side", base)
+    _commit(src, {EDIT_ITEM: item_text()}, f"landed on the target\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "-b", "merged")
+    git(src, "merge", "--no-edit", "refs/remotes/fork/feature")
+    git(src, "rm", "-q", EDIT_ITEM)
+    git(src, "commit", "-m", "the target later deletes the item")
+    later = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "feature")
+    real = ob.git_try
+
+    def moving_git_try(repo, *args, **kwargs):
+        result = real(repo, *args, **kwargs)
+        if args and args[0] == "merge-base":
+            git(src, "update-ref", ob.DEFAULT_REF, later)
+        return result
+
+    monkeypatch.setattr(ob, "git_try", moving_git_try)
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
 def _make_tree_unreadable(repo: Path, rev: str, subdir: str) -> None:
     """Remove the loose object of `rev:subdir`, so a read of any path under it fails (git exits 128)."""
     tree = git(repo, "rev-parse", f"{rev}:{subdir}")
