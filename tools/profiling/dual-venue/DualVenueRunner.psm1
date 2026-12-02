@@ -2820,10 +2820,15 @@ function Get-DvLookAssistEvidence {
     PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2 (D4b): did a leg whose spec says Look Assist ON (a LOOK leg, or generatorArgs.forceLookAssist = true) actually
     run with it on? Read from the app's own LAST `gui_smoke.visual_state` line in the run log (look_assist_enabled), never from the spec or the job's
     summary. FAIL CLOSED: `blocks` is true when the leg asked for it and the line is absent, carries no look_assist_enabled, or says anything but 1.
-    A leg that does not ask for it never blocks.
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 (#950 fable key3 r2 hardening 2): an OFF leg (generatorArgs.disableLookAssist true, offRequested) is judged
+    from the same record: it counts only when look_assist_enabled is PRESENT, named once and exactly 0; anything else is the typed
+    LOOK_ASSIST_OFF_UNOBSERVED reason (an absent field is never a silent off). A leg that asks for neither never blocks.
     #>
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $requested = ($null -ne (Get-DvProp $Spec 'look')) -or ((Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'forceLookAssist') -eq $true)
+    # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: a real boolean only (Test-DvLegSpec refuses any other disableLookAssist), as Invoke-VenueLeg forwards it
+    $disableRaw = Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'disableLookAssist'
+    $offRequested = ($disableRaw -is [bool]) -and $disableRaw
     # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r2 (adversary pass 4 A3): `asked` is what Invoke-VenueLeg actually FORWARDS -- a look leg, or a speed leg with generatorArgs.forceLookAssist true.
     # An inert `look` object on a speed spec trips the gate's older `requested` predicate (left as it was) but forwards nothing, so it never backs the lookAssistOn claim.
     $legTypeRaw = Get-DvProp $Spec 'legType'; $forceRaw = Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'forceLookAssist'
@@ -2833,7 +2838,7 @@ function Get-DvLookAssistEvidence {
     $flavorReason = $null
     $verdict = 'NOT_REQUESTED'
     $reason = $null
-    if ($requested) {
+    if ($requested -or $offRequested) {
         $found = $null
         # r27 (sol r26 B1 on af784b7b): whether the answering record's DISCARDED text (Get-DvLogRecordDiscardedText) mentions look_assist_enabled
         $foundEnabledDiscarded = $false
@@ -2889,7 +2894,27 @@ function Get-DvLookAssistEvidence {
             }
         }
         $verdict = 'NOT_HONOURED'
-        if ($null -eq $found) { $reason = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist on' }
+        if ($requested -and $offRequested) { $reason = 'LOOK_ASSIST_OFF_UNOBSERVED: the leg asks for Look Assist both on and off, so no run log shows the arm it names' }
+        elseif ($offRequested) {
+            # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: the OFF arm, read from the same answering record and unreadable on the same cuts as the ON arm (r24 / r27)
+            $offWhy = $null
+            if ($null -eq $found) { $offWhy = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist off' }
+            elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
+            elseif ($foundEnabledDiscarded) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
+            else {
+                $m = [regex]::Match($found, '(^|\s)look_assist_enabled=(?<v>\S+)')
+                if (-not $m.Success) { $offWhy = 'the app''s gui_smoke.visual_state line carries no look_assist_enabled, so nothing shows the app ran with Look Assist off' }
+                else {
+                    $reported = $m.Groups['v'].Value
+                    # every bounded mention of the key, plain or masked, any case (Get-DvLookKeyTokens): a second one may say 1, so one token only
+                    if (@(Get-DvLookKeyTokens -Body $found -Key 'look_assist_enabled').Count -ne 1) { $offWhy = 'the app''s gui_smoke.visual_state line names look_assist_enabled more than once, so whether Look Assist was off is ambiguous' }
+                    elseif (-not [string]::Equals($reported, '0', [StringComparison]::Ordinal)) { $offWhy = "the app's gui_smoke.visual_state line says look_assist_enabled=$reported (the leg asks for Look Assist off)" }
+                    else { $verdict = 'HONOURED' }
+                }
+            }
+            if ($null -ne $offWhy) { $reason = "LOOK_ASSIST_OFF_UNOBSERVED: $offWhy" }
+        }
+        elseif ($null -eq $found) { $reason = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist on' }
         # r24 (r24 adversary pass 2 A1 sibling): a visual_state record that lost its tail to the LOCATION_UNREADABLE sentinel may have said
         # look_assist_enabled=0 there, so it is unreadable whole, never read from the fields before the cut
         elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $reason = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was on is unreadable" }
@@ -2934,7 +2959,7 @@ function Get-DvLookAssistEvidence {
             }
         }
     }
-    [ordered]@{ requested = $requested; asked = $asked; reported = $reported; flavor = $flavor; flavorReason = $flavorReason; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
+    [ordered]@{ requested = $requested; offRequested = $offRequested; asked = $asked; reported = $reported; flavor = $flavor; flavorReason = $flavorReason; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
 # --- leg sets and the display matrix (DUAL-VENUE-DISPLAY-MATRIX-1) -------------------------------------------------------
@@ -7988,6 +8013,13 @@ function Test-DvCriteria {
             continue
         }
         $actual = $prop.Value; $want = $c.value; $ok = $false
+        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 items 2 + 3 (#950 fable key3 r2 hardening 3, adversary A1): a boolean on ONE side only is no comparison
+        # (`$true -eq 'false'` casts the string to true, so a "false" criterion passed a forced-on leg), and an ordering op never casts a boolean to [double]
+        $boolSides = [int]($actual -is [bool]) + [int]($want -is [bool])
+        if (($boolSides -eq 1) -or ($boolSides -gt 0 -and [string]$c.op -in @('gt', 'ge', 'lt', 'le'))) {   # -in: the switch below matches ops case-insensitively too
+            $failures.Add("$($c.metric): CRITERION_TYPE_MISMATCH: $($c.op) $want judged against a $(if ($null -eq $actual) { 'null' } else { $actual.GetType().Name }) metric (actual $actual); a boolean compares only eq/ne with a boolean")
+            continue
+        }
         switch ([string]$c.op) {
             # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
             # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every

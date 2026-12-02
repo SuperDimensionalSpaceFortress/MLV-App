@@ -6524,15 +6524,105 @@ class LookAssistEvidenceTests(unittest.TestCase):
         self.assertFalse(self.verdict(spec, self.log("look_assist_enabled=0", "look_assist_enabled=1"))["blocks"])
 
     def test_a_leg_that_does_not_ask_never_blocks(self) -> None:
-        for spec in ({}, {"generatorArgs": {"forceLookAssist": False}}, {"generatorArgs": {"disableLookAssist": True}}):
+        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: a disableLookAssist leg ASKS (for off), so it left this table; disableLookAssist false asks for nothing
+        for spec in ({}, {"generatorArgs": {"forceLookAssist": False}}, {"generatorArgs": {"disableLookAssist": False}}):
             v = self.verdict(spec, self.log("look_assist_enabled=0"))
-            self.assertEqual((v["requested"], v["verdict"], v["blocks"]), (False, "NOT_REQUESTED", False), spec)
+            self.assertEqual((v["requested"], v["offRequested"], v["verdict"], v["blocks"]), (False, False, "NOT_REQUESTED", False), spec)
+
+    def test_an_off_leg_counts_only_when_its_run_log_says_look_assist_enabled_0(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 item 1 (#950 fable key3 r2 hardening 2): an OFF leg (generatorArgs.disableLookAssist true, the isolation arm
+        beside an ON arm, D4b) had no runner-side evidence: Get-DvLookAssistEvidence judged ON legs only, and the job's lookAssistForced false is the generator's
+        own literal. Now the app's LAST gui_smoke.visual_state record must carry look_assist_enabled PRESENT and exactly 0; absent, 1, unreadable or ambiguous is
+        the typed LOOK_ASSIST_OFF_UNOBSERVED refusal, never a silent off. The ON rows pin the D4b ON gate exactly as it was."""
+        off = {"generatorArgs": {"disableLookAssist": True}}
+        on = {"generatorArgs": {"forceLookAssist": True}}
+        cases = [
+            (off, self.log("look_assist_enabled=0 look_assist_diagnostics_valid=1 look_assist_flavor=none"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=1", "look_assist_enabled=0 look_assist_flavor=none"), "HONOURED", None),
+            (off, self.log("look_assist_diagnostics_valid=1 look_assist_flavor=none"), "NOT_HONOURED", "carries no look_assist_enabled"),
+            (off, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "NOT_HONOURED", "look_assist_enabled=1"),
+            (off, self.log("look_assist_enabled=0", "look_assist_enabled=1 look_assist_flavor=classic"), "NOT_HONOURED", "look_assist_enabled=1"),
+            (off, self.log("look_assist_enabled=00 look_assist_flavor=none"), "NOT_HONOURED", "look_assist_enabled=00"),
+            (off, self.log("look_assist_enabled=0 look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            (off, self.log(), "NOT_HONOURED", "no gui_smoke.visual_state line"),
+            (off, "", "NOT_HONOURED", "no gui_smoke.visual_state line"),
+            # a spec that asks for both on and off is no single arm
+            ({"generatorArgs": {"forceLookAssist": True, "disableLookAssist": True}}, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "NOT_HONOURED", "both on and off"),
+            # the ON gate is unchanged: 0 or absent blocks, 1 is honoured
+            (on, self.log("look_assist_enabled=0 look_assist_flavor=none"), "NOT_HONOURED", "the leg asks for Look Assist on"),
+            (on, self.log("look_assist_diagnostics_valid=1"), "NOT_HONOURED", "carries no look_assist_enabled"),
+            (on, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "HONOURED", None),
+        ]
+        proc, out = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(spec, log) for spec, log, _, _ in cases])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (spec, log, verdict, needle), v in zip(cases, out):
+            with self.subTest(spec=spec, log=log):
+                self.assertEqual((v["verdict"], v["blocks"]), (verdict, verdict == "NOT_HONOURED"))
+                if needle is None:
+                    self.assertIsNone(v["reason"])
+                else:
+                    self.assertIn(needle, v["reason"])
+                is_off = spec["generatorArgs"].get("disableLookAssist") is True
+                self.assertEqual(v["offRequested"], is_off)
+                if is_off and verdict == "NOT_HONOURED":
+                    self.assertTrue(v["reason"].startswith("LOOK_ASSIST_OFF_UNOBSERVED: "), v["reason"])
 
     def test_the_runner_gates_on_it(self) -> None:
         runner = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         self.assertIn("$lookAssistVerdict = Get-DvLookAssistEvidence -Spec $spec -LogText $runLogText", runner)
         self.assertIn("if ($outcome -in @('PASS', 'FAIL') -and $lookAssistVerdict.blocks) {", runner)
         self.assertIn("LOOK_ASSIST_NOT_HONOURED", runner)
+
+    def test_the_gui_smoke_off_gate_reads_an_absent_field_as_not_off(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 item 1: run-release-gui-smoke.ps1's -DisableLookAssist gate cast the field with [int], so an ABSENT
+        look_assist_enabled read as 0 and passed as off (and a non-numeric value threw). It now requires the parsed value present and exactly the integer 0."""
+        smoke = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        self.assertNotIn('[int](Get-ObjectPropertyValue $visualState "look_assist_enabled") -ne 0', smoke)
+        self.assertIn('$laOffValue = Get-ObjectPropertyValue $visualState "look_assist_enabled"', smoke)
+        self.assertIn("if (-not (($laOffValue -is [long]) -and $laOffValue -eq 0L)) {", smoke)
+
+
+@requires_windows_pwsh
+class CriteriaBooleanTypeTests(unittest.TestCase):
+    """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 items 2 and 3 (#950 fable key3 r2 hardening 3, adversary A1): Test-DvCriteria compared a BOOLEAN metric against a
+    non-boolean criterion value coercively (`$true -eq 'false'` is true, so a string "false" criterion passed a forced-on leg), and the ordering ops cast a
+    boolean to [double] (`[double]$true -gt 0`). Both are now the typed CRITERION_TYPE_MISMATCH failure. Boolean criteria on booleans, numeric and string
+    criteria on numbers and strings judge as before."""
+
+    def judge(self, cases: list[tuple[dict, dict]]) -> list[dict]:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"c": c, "m": m} for c, m in cases]), encoding="utf-8")
+            proc, out = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($cases | ForEach-Object { $v = Test-DvCriteria -Criteria @($_.c) -Metrics $_.m; "
+                                      "[pscustomobject]@{ pass = [bool]$v.pass; failures = @($v.failures) } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                      DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_a_boolean_metric_against_a_non_boolean_value_and_ordering_on_booleans_are_refused(self) -> None:
+        refused = [({"metric": "m", "op": "eq", "value": "false"}, {"m": True}), ({"metric": "m", "op": "eq", "value": "true"}, {"m": True}),
+                   ({"metric": "m", "op": "ne", "value": "true"}, {"m": True}), ({"metric": "m", "op": "eq", "value": 1}, {"m": True}),
+                   ({"metric": "m", "op": "eq", "value": 0}, {"m": False}), ({"metric": "m", "op": "ne", "value": 0}, {"m": True}),
+                   # the reverse direction (a boolean value, a non-boolean metric) already failed; it now fails with the same typed reason
+                   ({"metric": "m", "op": "eq", "value": True}, {"m": "True"}), ({"metric": "m", "op": "eq", "value": False}, {"m": 0})]
+        refused += [({"metric": "m", "op": op, "value": value}, {"m": actual})
+                    for op in ("gt", "ge", "lt", "le") for value, actual in ((0, True), (1, False), (True, 1), (False, 0), (True, True), (False, False))]
+        kept = [({"metric": "m", "op": "eq", "value": True}, {"m": True}, True), ({"metric": "m", "op": "eq", "value": False}, {"m": False}, True),
+                ({"metric": "m", "op": "ne", "value": True}, {"m": False}, True), ({"metric": "m", "op": "ne", "value": False}, {"m": False}, False),
+                ({"metric": "m", "op": "eq", "value": "cinematic"}, {"m": "cinematic"}, True), ({"metric": "m", "op": "eq", "value": 0}, {"m": 0}, True),
+                ({"metric": "m", "op": "ge", "value": 20}, {"m": 24.5}, True), ({"metric": "m", "op": "lt", "value": 5}, {"m": 7}, False),
+                ({"metric": "m", "op": "le", "value": 0}, {"m": 0}, True), ({"metric": "m", "op": "gt", "value": 0}, {"m": 3}, True)]
+        out = self.judge([(c, m) for c, m in refused] + [(c, m) for c, m, _ in kept])
+        for (c, m), v in zip(refused, out[:len(refused)]):
+            with self.subTest(criterion=c, metrics=m):
+                self.assertFalse(v["pass"])
+                self.assertEqual(len(v["failures"]), 1, v["failures"])
+                self.assertIn("CRITERION_TYPE_MISMATCH", v["failures"][0])
+        for (c, m, expected), v in zip(kept, out[len(refused):]):
+            with self.subTest(criterion=c, metrics=m):
+                self.assertEqual(v["pass"], expected, v["failures"])
+                self.assertFalse(any("CRITERION_TYPE_MISMATCH" in f for f in v["failures"]), v["failures"])
 
 
 @requires_windows_pwsh

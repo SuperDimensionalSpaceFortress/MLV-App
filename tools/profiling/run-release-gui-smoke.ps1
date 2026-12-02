@@ -2615,10 +2615,13 @@ if ($RequireLookAssist -and
      [int](Get-ObjectPropertyValue $visualState "look_assist_diagnostics_valid") -ne 1)) {
     $validationFailures += "GUI visual state did not have settled Look Assist enabled."
 }
-if ($DisableLookAssist -and
-    $null -ne $visualState -and
-    [int](Get-ObjectPropertyValue $visualState "look_assist_enabled") -ne 0) {
-    $validationFailures += "GUI visual state did not have Look Assist disabled."
+if ($DisableLookAssist -and $null -ne $visualState) {
+    # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: [int] of an ABSENT field is 0, so a record that never reported look_assist_enabled passed as off (and a
+    # non-numeric value threw). The parsed value must be present and exactly the integer 0.
+    $laOffValue = Get-ObjectPropertyValue $visualState "look_assist_enabled"
+    if (-not (($laOffValue -is [long]) -and $laOffValue -eq 0L)) {
+        $validationFailures += "GUI visual state did not have Look Assist disabled."
+    }
 }
 if ($RequireCpuSettled -and -not $cpuSettled) {
     $validationFailures += "CPU did not settle before playback."
