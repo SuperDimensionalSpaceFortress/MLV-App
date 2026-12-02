@@ -41,7 +41,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from tools.repo_hygiene.venue_fixture_modules import copy_cross_tree_modules
+from tools.repo_hygiene.venue_fixture_modules import copy_cross_tree_modules, offline_tmp_root
+from tools.repo_hygiene.venue_orphan_fixture import grandchild_pid, kill_tree, pid_is_alive, write_orphan_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
@@ -64,6 +65,87 @@ ABSENT = object()   # a staged build manifest field left out (stage(): dllPairMa
 # depend on the host. RtlIsDosDeviceName_U is host-dependent (Windows Server 2025 10.0.26100 returned 0 for every COM/LPT name inside `C:\x\.claude-state\<name>`, where
 # 10.0.19045 returns non-zero), so the native classifier is only a corroborating check, in its own test method.
 DOCUMENTED_DOS_DEVICE_STEMS = frozenset(["CON", "PRN", "AUX", "NUL"] + [f"{p}{d}" for p in ("COM", "LPT") for d in "123456789\u00b9\u00b2\u00b3"])
+
+# r19 (hosted run 46251780162 heavy 10/14: the g10 export-budget late-start kill read UNCONFIRMED under the injected listing). The preflights' ONE 1500 ms cleanup budget
+# (ExportBudgetPreflightCleanupMs) holds the tree record, the kill and the gone-wait, and the gone-wait starts a scan only with 1100 ms left, so a CONFIRMED late-start kill needs the
+# record + kill done inside 400 ms. The shared fixture (test_dual_venue_export_leg.PROCESS_LISTING_FIXTURE) still runs the real host-wide census and returns every baseline row, so the
+# module decodes ~375 rows and the outcome is decided by host load (145-275 ms of the 400 here, idle). This listing answers Win32_Process from ONE Toolhelp32 snapshot and returns only
+# the harness (the batch's own process), its live descendants (a child adopted only when its creation stamp is not older than its parent's) and any descendant already seen with the
+# same pid AND stamp (an orphan stays in the fixture's world, as in the shared fixture): a handful of rows in milliseconds, so the confirmation is decided by what the listing shows.
+# A row is shown only while its process is still active (GetExitCodeProcess = STILL_ACTIVE). $global:fixtureGhost = $true keeps showing every process the listing has seen, gone or not:
+# the same kill then reads UNCONFIRMED, which is how a row proves the listing (not the host) decides. Other CIM classes go to the real cmdlet. The module and the runner are unchanged.
+BATCH_PROCESS_LISTING_FIXTURE = r"""$global:fixtureHarnessPid = $PID; $global:fixtureKept = @{}; if ($null -eq $global:fixtureGhost) { $global:fixtureGhost = $false }
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class MlvBatchListingFixture {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint cntThreads; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile; }
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+    // the creation stamp (FILETIME, UTC) of a process that is still active; 0 when it cannot be opened or has exited
+    private static long Stamp(long pid) {
+        IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+        if (h == IntPtr.Zero) { return 0; }
+        try { uint code; if (!GetExitCodeProcess(h, out code) || code != 259) { return 0; } long c, x, k, u; return GetProcessTimes(h, out c, out x, out k, out u) ? c : 0; } finally { CloseHandle(h); }
+    }
+    // flattened (pid, parent pid, creation stamp) rows: the harness, every kept pid whose stamp still matches, and every live descendant of either
+    public static long[] Rows(long harness, long[] keptPids, long[] keptStamps) {
+        var kids = new Dictionary<long, List<long>>(); var parentOf = new Dictionary<long, long>();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) { throw new InvalidOperationException("CreateToolhelp32Snapshot failed: " + Marshal.GetLastWin32Error()); }
+        try {
+            var e = new PROCESSENTRY32W(); e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (Process32FirstW(snap, ref e)) { do { long id = e.th32ProcessID, pp = e.th32ParentProcessID; parentOf[id] = pp; List<long> l; if (!kids.TryGetValue(pp, out l)) { l = new List<long>(); kids[pp] = l; } l.Add(id); } while (Process32NextW(snap, ref e)); }
+        } finally { CloseHandle(snap); }
+        var rows = new List<long>(); var stampOf = new Dictionary<long, long>(); var queue = new Queue<long>();
+        long hs = parentOf.ContainsKey(harness) ? Stamp(harness) : 0;
+        if (hs != 0) { stampOf[harness] = hs; rows.Add(harness); rows.Add(parentOf[harness]); rows.Add(hs); queue.Enqueue(harness); }
+        for (int i = 0; i < keptPids.Length; i++) {
+            long k = keptPids[i];
+            if (stampOf.ContainsKey(k) || !parentOf.ContainsKey(k)) { continue; }
+            long s = Stamp(k);
+            if (s == 0 || s != keptStamps[i]) { continue; }
+            stampOf[k] = s; rows.Add(k); rows.Add(parentOf[k]); rows.Add(s); queue.Enqueue(k);
+        }
+        while (queue.Count > 0) {
+            long p = queue.Dequeue(); List<long> l;
+            if (!kids.TryGetValue(p, out l)) { continue; }
+            foreach (long c in l) {
+                if (c == p || stampOf.ContainsKey(c)) { continue; }
+                long s = Stamp(c);
+                if (s == 0 || s < stampOf[p]) { continue; }
+                stampOf[c] = s; rows.Add(c); rows.Add(p); rows.Add(s); queue.Enqueue(c);
+            }
+        }
+        return rows.ToArray();
+    }
+}
+'@
+function global:Get-CimInstance {
+    [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)
+    if ($ClassName -ne 'Win32_Process') { return @(CimCmdlets\Get-CimInstance @PSBoundParameters) }
+    $keptPids = [int64[]]@($global:fixtureKept.Keys)
+    $keptStamps = [int64[]]@(foreach ($k in $keptPids) { $global:fixtureKept[$k][0] })
+    $flat = [MlvBatchListingFixture]::Rows([int64]$global:fixtureHarnessPid, $keptPids, $keptStamps)
+    $shown = @{}
+    for ($i = 0; $i -lt $flat.Length; $i += 3) {
+        $id = [int64]$flat[$i]; $parent = [int64]$flat[$i + 1]; $stamp = [int64]$flat[$i + 2]
+        if ($id -ne [int64]$global:fixtureHarnessPid) { $global:fixtureKept[$id] = [int64[]]@($stamp, $parent) }
+        $shown[$id] = $true
+        [pscustomobject]@{ ProcessId = [uint32]$id; ParentProcessId = [uint32]$parent; CreationDate = [DateTime]::FromFileTimeUtc($stamp) }
+    }
+    if ($global:fixtureGhost) {
+        foreach ($k in @($global:fixtureKept.Keys)) { if (-not $shown.ContainsKey([int64]$k)) { [pscustomobject]@{ ProcessId = [uint32]$k; ParentProcessId = [uint32]$global:fixtureKept[$k][1]; CreationDate = [DateTime]::FromFileTimeUtc($global:fixtureKept[$k][0]) } } }
+    }
+}
+"""
 
 
 # r9 (Grok G14 prevention on #817): the mixed wall/monotonic clock lint. Three findings on this card (cc90eef2-A1, 5fc3bf72-A2, G14) were one class: a [DateTime]::UtcNow
@@ -274,6 +356,10 @@ switch ($mode) {
         "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=301"; exit 0
     }
     'UNKNOWN' { "VENUE_QUIET_UNKNOWN mean=UNKNOWN threshold=$ThresholdPercent% waitedSec=1 reason=probe-failed"; exit 6 }
+    # r7 (Grok G11 prevention): the probe's other documented exits (Wait-VenueQuiet.ps1: 2 usage, 4 gate unreadable, 5 host mismatch), each a typed stop of the batch
+    'PROBEUSAGE' { "fake probe: usage"; exit 2 }
+    'PROBEGATEUNREADABLE' { "fake probe: gate unreadable"; exit 4 }
+    'PROBEHOSTMISMATCH' { "fake probe: host mismatch"; exit 5 }
     'STEAL' {
         # r5b (Grok G1): another owner's claim replaces the run's mid-batch (another nonce; its owner pid is dead, so the next batch may break it). The probe
         # itself reads QUIET; it waits long enough for a 1 s claim keeper to see the claim NOT_OURS.
@@ -321,7 +407,8 @@ if ($JobId -like 'lease-batch-open-*') {
     if ($env:FAKE_OPEN_LEASE_ID) { $lid = $env:FAKE_OPEN_LEASE_ID }
     # r5 pass 2 (adversary r5 A1): FAKE_OPEN_LEASE_ID_NUM answers with a JSON NUMBER lease id (VenueRawJson then clears every identity in the reading)
     if ($env:FAKE_OPEN_LEASE_ID_NUM) { $lid = [int]$env:FAKE_OPEN_LEASE_ID_NUM }
-    $adm = [ordered]@{ gate = 'fake'; mode = 'lease'; label = 'clear'; heavySlotHeld = "1:$(1001 + $n)"; slot = 'C:\t\.heavy-slots\1'; leaseMinutes = 45; waitedSec = 7; leaseRequests = 2
+    # PREFLIGHT-2 r1: FAKE_LEASE_MINUTES answers with that leaseMinutes (a double: 1e300 / -1e300 put the lease's start past the DateTime range)
+    $adm = [ordered]@{ gate = 'fake'; mode = 'lease'; label = 'clear'; heavySlotHeld = "1:$(1001 + $n)"; slot = 'C:\t\.heavy-slots\1'; leaseMinutes = $(if ($env:FAKE_LEASE_MINUTES) { [double]$env:FAKE_LEASE_MINUTES } else { 45 }); waitedSec = 7; leaseRequests = 2
         leaseRefusals = @([ordered]@{ reason = 'refused'; rc = 75; why = 'quiet lease cooldown' }) }
     # r12 (adversary A2): FAKE_OPEN_TOKEN_SHY=1 answers with the batch's token plus a soft hyphen (U+00AD): culture-aware equality says it is the same token, ordinal says it is not
     $tokOut = $(if ($env:FAKE_OPEN_TOKEN_SHY -eq '1') { $token + [string][char]0x00AD } else { $token })
@@ -429,7 +516,9 @@ $leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec)
 $held = [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} LEG {1} leaseBatch={2} claimHeld={3}" -f [DateTime]::UtcNow.Ticks, $leaf, $LeaseBatch, $held)
 $jobId = "dve-$leaf-$Venue-cpu-2026102300000$k$(if ($LeaseBatch) { "-lb$LeaseBatch" })"
-[Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobId"); [Console]::Out.Flush()
+# r12 (Grok G21): FAKE_LEG_PRINT_IDS = both (default: the health probe's id, then the leg job's) | health (the health probe's id only, which the batch never cancels) | none (the child names no agent job at all)
+$printIds = [string]$env:FAKE_LEG_PRINT_IDS
+if ($printIds -ne 'none') { [Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); if ($printIds -ne 'health') { [Console]::Out.WriteLine("DVE_JOB_ID=$jobId") }; [Console]::Out.Flush() }
 # r3: FAKE_LEG_MODES per call: ok | exit3 (died without a receipt) | hang (still running at lease end: it starts a grandchild, records both pids, and sleeps)
 $legMode = Pick $env:FAKE_LEG_MODES $k 'ok'
 if ($legMode -eq 'exit3') { exit 3 }
@@ -595,7 +684,8 @@ def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
     sol r1 B-03 (5715604a): this is a ceiling on wall time, NOT a refusal of every over-budget kill. A kill that runs `slack` seconds past its cleanup budget (legSec 79 for a
     62 s bound and a 15 s budget, Kill($true) taking 17 s, both processes gone) reads inside the ceiling and passes. It cannot be refused from legSec alone: the module's
     killConfirmed is the signal that would, but on the real hang fixture it reads False even on a run that is not over budget (legSec 75, the cleanup budget fully spent, measured
-    on this head), so asserting it would turn a healthy run red; and the runner does not read it when it types LEASE_EXPIRED (Invoke-VenueLeaseBatch.ps1, the timedOut branch). The
+    on this head), so asserting it would turn a healthy run red; and the runner types LEASE_EXPIRED without it (Invoke-VenueLeaseBatch.ps1, the timedOut branch: it reads killConfirmed
+    there only to stop the run on an unconfirmed kill, LEG_KILL_UNCONFIRMED, VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r6, and in its log text; PREFLIGHT-2 r4 merge). The
     slack is the headroom the module's own comments name (each CIM scan has a 1 s floor; the tree wait's clock starts after its -WaitMs was read) plus legSec's int truncation."""
     return int(bound_sec) + int(cleanup_sec) + LEASE_END_LEG_SLACK_SEC
 
@@ -607,6 +697,13 @@ def psq(value: object) -> str:
     """`value` for the inside of a PowerShell single-quoted literal: every embedded single-quote character (the ASCII one and the four typographic ones PowerShell also accepts) is
     doubled, so a temp dir or a message that carries an apostrophe cannot end the literal."""
     return "".join(c * 2 if c in PS_SINGLE_QUOTES else c for c in str(value))
+
+
+def _long_path_key(value: object) -> str:
+    """PREFLIGHT-2 r1: one spelling of a full Windows path for an equality test: 8.3 short components expanded to their long names (os.path.realpath asks the file system for the final
+    name of the part that exists and keeps the rest as spelled), then case-folded (os.path.normcase). Both sides of a path compare go through it, so a short %TEMP% on one side and
+    PowerShell's long location on the other are the same file, and two different files still differ."""
+    return os.path.normcase(os.path.realpath(str(value)))
 
 
 _WALL_CLOCK_READ = re.compile(r"UtcNow|Get-Date|\[DateTime\]::Now|\[datetime\]::Now", re.IGNORECASE)
@@ -631,6 +728,34 @@ def leg_receipt_root_guard_ps(leg: Path, root: str, offline: bool = False) -> st
         f"$ReceiptRoot = '{psq(root)}'; $OfflineTestMode = ${'true' if offline else 'false'}\n"
         "try { . ([scriptblock]::Create($m.Value)); 'ACCEPTED ' + $ReceiptRoot } catch { 'REFUSED ' + $_.Exception.Message }\n"
     )
+
+
+# A digest no other process shares: the cases that can reach the REAL leg hand it this as -BuildManifestSha256 (a leg's receipt records it as subject.buildManifestSha256), so a receipt that
+# carries it was written by THIS test process (adversary r2 passes 4-5 A2: the shared MANIFEST constant was not distinctive enough).
+THIS_PROCESS_MANIFEST = uuid.uuid4().hex * 2
+
+
+def receipt_state_written_by_this_harness(base: Path) -> dict[str, tuple[int, int]]:
+    """Every file under `base` that carries THIS_PROCESS_MANIFEST, as name -> (size, mtime_ns). A file another process wrote there (whatever manifest it carries) is not counted."""
+    if not base.exists():
+        return {}
+    state: dict[str, tuple[int, int]] = {}
+    for p in base.rglob("*"):
+        try:
+            if p.is_file() and THIS_PROCESS_MANIFEST.encode("ascii") in p.read_bytes():
+                state[str(p.relative_to(base))] = (p.stat().st_size, p.stat().st_mtime_ns)
+        except OSError:
+            continue   # (a receipt another process holds open for write, or removes between the listing and the read, is not this harness's)
+    return state
+
+
+def canonical_receipt_state_for(spec: Path) -> dict[str, tuple[int, int]]:
+    """VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r2: the files this harness wrote under the CANONICAL receipt root's directory for `spec`'s card/legId.
+    The canonical root is the one Invoke-VenueLeg resolves for itself when it is given no -ReceiptRoot (the main checkout's .claude-state\\dual-venue\\receipts, found from the git common dir)."""
+    doc = json.loads(spec.read_text(encoding="utf-8"))
+    common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, timeout=60)
+    main_root = Path(common.stdout.strip()).parent if common.returncode == 0 and common.stdout.strip() else ROOT
+    return receipt_state_written_by_this_harness(main_root / ".claude-state" / "dual-venue" / "receipts" / str(doc["card"]) / str(doc["legId"]))
 
 
 def utc_iso(dt: datetime) -> str:
@@ -706,6 +831,70 @@ def batch_result(stdout: str) -> dict:
     if not lines:
         raise AssertionError("no LEASE_BATCH_RESULT line in:\n" + stdout)
     return json.loads(lines[-1][len("LEASE_BATCH_RESULT="):])
+
+
+# r7 (Grok G11 prevention): a plain text scan of the batch script's typed ends. A STOP pair is a `Set-Stop '<reason>' <code>` call (the code of an `$(if (...) { 7 } else { 3 })` expression is both codes); an END pair
+# is a `$b.endReason = '<reason>'` assignment. The scan asks of every pair whether some batch test names it (_g11_named_pairs), so a NEW branch cannot ship with only its sibling tested.
+# The pair is the unit (a second site that reuses a reason and code is not told apart from the first: the scan cannot see a site, only what it ends the run with).
+def _g11_pairs(runner_text: str) -> tuple[set, set, list]:
+    """(stop pairs, end reasons, odd). PowerShell is case-insensitive and takes either quote, so both are read. `odd` lists every Set-Stop call and every `.endReason =` assignment the two recognisers could not read
+    (a reason held in a variable, a stop with no literal code, another variable than $b): a form the scan cannot read is a failure of the test that asks, never a branch it silently skips (adversary r7 pass 17 A3)."""
+    code = "\n".join(l for l in runner_text.splitlines() if not l.lstrip().startswith("#"))
+    stops, read_stops = set(), 0
+    for m in re.finditer(r"""set-stop\s+(['"])([A-Z][A-Z0-9_]+)\1\s+(?:(\d+)\b|\$\(if .*?\{ (\d+) \} else \{ (\d+) \}\))""", code, flags=re.IGNORECASE):
+        read_stops += 1
+        for c in m.groups()[2:]:
+            if c is not None:
+                stops.add((m.group(2), int(c)))
+    end_re = r"""\$b\.endReason\s*=\s*(['"])([A-Z][A-Z0-9_]+)\1"""
+    stop_re = r"""set-stop\s+(['"])([A-Z][A-Z0-9_]+)\1\s+(?:(\d+)\b|\$\(if .*?\{ (\d+) \} else \{ (\d+) \}\))"""
+    ends = {m.group(2) for m in re.finditer(end_re, code, flags=re.IGNORECASE)}
+    odd = []
+    for call in re.findall(r"(?<!function )\bset-stop\b[^\n]*", code, flags=re.IGNORECASE):
+        if not re.match(stop_re, call, flags=re.IGNORECASE):
+            odd.append(re.split(r";|\s\}", call)[0].strip())
+    # (r8, adversary r8 pass 18 A4: also a scoped variable ($script:b.endReason) and an indexed one ($b['endReason'] =): every spelling of the assignment is either read or reported)
+    # (r9, adversary r9 pass 19 A3: and the quoted member names PowerShell takes the same way, $b."endReason" / $b.'endReason' / $b.('endReason'), and any computed member name on the batch variable, $b.("end" + "Reason"))
+    for assign in re.findall(r"""\$[\w:]+(?:\.endReason|\.\s*['"]endReason['"]|\.\(\s*['"]endReason['"]\s*\)|\[\s*['"]endReason['"]\s*\])\s*=(?!=)[^\n]*|\$(?:\w+:)?b\.\([^\n]*?\)\s*=(?!=)[^\n]*""", code, flags=re.IGNORECASE):
+        if not re.match(end_re, assign, flags=re.IGNORECASE):
+            odd.append(re.split(r";|\s\}", assign)[0].strip())
+    return stops, ends, sorted(set(odd))
+
+
+def _g11_named_pairs(test_text: str, stops: set, ends: set) -> tuple[set, set]:
+    """The stop pairs and end reasons that some test method names: the reason as a string literal, on a line a negative assertion does not own, in a method that reads the run's end (endReason, stopReason or returncode);
+    and for a stop pair, the code too: on a returncode line of that method, or as the `<code>, "<REASON>"` pair of a tuple (the end-state assertions and the table-driven cases use it)."""
+    named_stops, named_ends = set(), set()
+    for method in re.split(r"\n    def test", test_text)[1:]:
+        lines = [l for l in method.splitlines() if not re.search(r"assertNot(?:In|Equal|Regex)|assertFalse|assertIsNone", l)]
+        body = "\n".join(lines)
+        if not re.search(r"endReason|stopReason|returncode", body):
+            continue
+        for reason, c in stops:
+            if re.search(r"""["']""" + re.escape(reason) + r"""["']""", body) and (
+                    any("returncode" in l and re.search(r"(?<![\w.])" + str(c) + r"(?![\w.])", l) for l in lines)
+                    or re.search(r"(?<![\w.])" + str(c) + r"""\s*,\s*["']""" + re.escape(reason) + r"""["']""", body)):
+                named_stops.add((reason, c))
+        for reason in ends:
+            if re.search(r"""["']""" + re.escape(reason) + r"""["']""", body):
+                named_ends.add(reason)
+    return named_stops, named_ends
+
+
+# Pairs no batch test names yet, each with the card that owes the test (a row leaves this list when a test names it: the scan fails on a stale row too). Module level on purpose: the scan reads the test METHODS only.
+_G11_UNNAMED_STOPS: dict = {}
+_G11_UNNAMED_ENDS: dict = {}
+# Typed stops whose reason the scan cannot read as a literal (the reason is the typed refusal an input guard returned, exit 2: Get-HitRefusal / Get-OutputRefusalCode). Each is driven by the refusal tests of those guards,
+# not by name; a test that names every refusal reason these carry is owed (the scan reads them by their exact call text, so a NEW dynamic form fails the scan).
+_G11_DYNAMIC_FORMS: dict = {
+    "Set-Stop $hr[0] 2": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",
+    "Set-Stop (Get-HitRefusal $hit)[0] 2": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",
+    "Set-Stop $rf.reason $rf.code": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",
+    "$B.endReason = $hr[0]": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",
+    "$b.endReason = $hr[0]": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",
+    "$b.endReason = $rf.reason": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",
+    "$b.endReason = $leaseClass": "VENUE-LEASE-BATCH-TYPED-END-COVERAGE-1",   # LEASE_EXPIRED | LEASE_DEMOTED | LEASE_LOST | LEASE_IDLE_ENDED, read from the agent's own end line
+}
 
 
 # LEASE-BATCH-PLAN-ARTIFACT-PREFLIGHT-1 r10: numeric-contract scanners for the dual-venue PowerShell. Both are tested on their own spellings below, so a pin cannot go blind
@@ -821,11 +1010,75 @@ def ps_float_validaterange_params(text: str) -> list[tuple[int, str, bool]]:
     return found
 
 
+def offline_switch_args(extra: tuple, omit: list) -> list[str]:
+    """VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r2: the committed-spec preflight is on in every mode and a stand-in leg lives in no repo, so every offline case turns it off with the
+    explicit switch -- unless the case passes the switch itself, names a repo for the preflight (-CommittedSpecRepoRoot), or asks for the default (OMIT_DEFAULTS=-SkipCommittedSpecPreflight).
+    PREFLIGHT-2 r3 (fable/opus r22 INV-M): a module-level function, not a method, so batch_cmd / plan_cmd read nothing a borrowing class has to bind: master's
+    UnpacedCpuStartHeatRunnerTests (test_venue_thermal_gate_unpaced_cpu.py) binds batch_cmd alone, and the method form raised AttributeError in every one of its run_batch cases."""
+    if "-SkipCommittedSpecPreflight" in omit or "-SkipCommittedSpecPreflight" in extra or "-CommittedSpecRepoRoot" in extra:
+        return []
+    return ["-SkipCommittedSpecPreflight"]
+
+
+# PREFLIGHT-2 r3 (INV-M): the classes whose helpers other TestCase classes borrow by attribute binding (batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd), not by inheritance.
+BORROWED_HELPER_SOURCE_CLASSES = ("VenueLeaseBatchRunnerTests", "VenueLeaseBatchLegPlanTests")
+
+
+def borrowed_helper_binding_gaps(source_file: Path, borrower_files: tuple[Path, ...]) -> tuple[int, list[str]]:
+    """(borrowed helpers checked, one line per gap). A gap is a helper a class borrows from BORROWED_HELPER_SOURCE_CLASSES by attribute binding whose body calls a method of those
+    classes on self (self.<method>(...)) that the borrowing class neither binds nor defines: on that class the call raises AttributeError. A borrower that subclasses a source class
+    inherits every method and is skipped; a borrower's in-file bases contribute their bindings."""
+    src_tree = ast.parse(source_file.read_text(encoding="utf-8"))
+    methods: dict[str, ast.FunctionDef] = {}
+    for node in src_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in BORROWED_HELPER_SOURCE_CLASSES:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    methods.setdefault(item.name, item)
+
+    def self_method_calls(func: ast.FunctionDef) -> set[str]:
+        return {sub.func.attr for sub in ast.walk(func) if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "self" and sub.func.attr in methods}
+
+    checked, gaps = 0, []
+    for path in borrower_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+
+        def bound(cls: ast.ClassDef, seen: frozenset = frozenset()) -> set[str]:
+            names: set[str] = set()
+            for item in cls.body:
+                if isinstance(item, ast.Assign):
+                    names |= {t.id for t in item.targets if isinstance(t, ast.Name)}
+                elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    names.add(item.name)
+            for base in cls.bases:
+                if isinstance(base, ast.Name) and base.id in classes and base.id not in seen:
+                    names |= bound(classes[base.id], seen | {cls.name})
+            return names
+
+        for cls in classes.values():
+            if any((isinstance(b, ast.Name) and b.id in BORROWED_HELPER_SOURCE_CLASSES) or (isinstance(b, ast.Attribute) and b.attr in BORROWED_HELPER_SOURCE_CLASSES) for b in cls.bases):
+                continue
+            have = bound(cls)
+            for item in cls.body:
+                if not (isinstance(item, ast.Assign) and isinstance(item.value, ast.Attribute) and item.value.attr in methods):
+                    continue
+                owner = item.value.value
+                owner_name = owner.attr if isinstance(owner, ast.Attribute) else owner.id if isinstance(owner, ast.Name) else None
+                if owner_name not in BORROWED_HELPER_SOURCE_CLASSES:
+                    continue
+                checked += 1
+                for need in sorted(self_method_calls(methods[item.value.attr]) - have):
+                    gaps.append(f"{path.name}:{item.lineno} {cls.name} borrows {item.value.attr}, which calls self.{need}(), and the class neither binds nor defines {need}")
+    return checked, gaps
+
+
 @requires_windows_pwsh
 class VenueLeaseBatchRunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.tmp = Path(tempfile.mkdtemp(prefix="venue-lease-batch-"))
+        cls.tmp = Path(tempfile.mkdtemp(prefix="venue-lease-batch-", dir=offline_tmp_root()))   # (r3: the stand-in um-run / leg live outside every git work tree, which -SkipCommittedSpecPreflight requires)
         for name, text in (("fake-quiet.ps1", FAKE_QUIET), ("fake-umrun.ps1", FAKE_UMRUN), ("fake-leg.ps1", FAKE_LEG)):
             (cls.tmp / name).write_text(text, encoding="utf-8")
         cls.specs = []
@@ -865,18 +1118,35 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         e.update({"FAKE_EVENTS": str(self.events), "FAKE_SHARE": str(self.share), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "FAKE_CAPS_EVENTS": str(self.caps_events)})
         omit = [x for x in env.pop("OMIT_DEFAULTS", "").split(",") if x]
+        inject_listing = env.pop("INJECT_PROCESS_LISTING", "")   # r18 (sol/fable r17 B1): a case that asserts a CONFIRMED kill injects the process listing (below); r19: "ghost" = the same listing, shown every process it has seen
+        if inject_listing not in ("", "1", "ghost"):
+            raise ValueError(f"INJECT_PROCESS_LISTING is '', '1' or 'ghost', not {inject_listing!r}")
         e.update(env)
         # Bachelor's 30 min cooldown is waited out between batches; the offline cases (a stub um-run) relax it unless they test it. A case may override any default
         # (in extra) or drop one (OMIT_DEFAULTS=-LeaseCooldownSec), which is how a case reads the caps the runner takes from the live probe.
         defaults = {"-LegBudgetSec": "60", "-LeaseMarginSec": "0", "-ClaimPollSec": "1", "-RecheckSec": "1",
                     "-DeadlineUtc": utc_iso(datetime.now(timezone.utc) + timedelta(seconds=240)), "-LeaseCooldownSec": "0"}
         for k in omit:
-            defaults.pop(k)
+            defaults.pop(k, None)   # (r2: an OMIT_DEFAULTS name that is not a valued default, as -SkipCommittedSpecPreflight, is read by offline_switch_args)
         args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(self.runner), "-LegSpec", ",".join(str(s) for s in (specs or self.specs[:2])),
                 "-RunDir", str(self.run_dir), "-SourceCommit", SHA, "-BuildManifestSha256", MANIFEST, "-ClaimDir", str(self.claims),
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
-                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *extra]
+                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *offline_switch_args(extra, omit), *extra]   # r3 INV-M: module-level
+        if inject_listing:
+            # r18 (sol/fable r17 B1): a kill is confirmed only when the process tree was recorded and seen gone, and the real host census cannot promise that on a loaded host (the chain-runner row read
+            # killConfirmed=False there). The wrapper defines the same injected Get-CimInstance listing the chain-runner and export-leg rows use (test_dual_venue_export_leg.PROCESS_LISTING_FIXTURE) in the SAME
+            # session, then runs the unchanged runner with the same arguments: the module's proof is not widened and the production script is not touched.
+            # r19 (hosted run 46251780162 heavy 10/14): the listing is BATCH_PROCESS_LISTING_FIXTURE (a few rows from one Toolhelp32 snapshot), not the shared host-wide census, so a preflight's
+            # 1500 ms cleanup budget is not spent decoding the host: the outcome is the listing's. "ghost" keeps showing every process the listing has seen (the kill then reads UNCONFIRMED).
+            wrapper = self.tmp / f"listing-wrapper-{inject_listing}.ps1"
+            wrapper.write_text(("$global:fixtureGhost = $true\n" if inject_listing == "ghost" else "") + BATCH_PROCESS_LISTING_FIXTURE + f"& '{self.runner}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+            at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
+            args = [*args[:at], str(wrapper), *args[at + 1:]]
         return args, e
+
+    # PREFLIGHT-2 r3 (fable/opus r22 INV-M): offline_switch_args was a method here until r3. It is now the module-level offline_switch_args above, so batch_cmd and plan_cmd
+    # call it without self and a class that borrows either helper by attribute binding (test_venue_thermal_gate.py, test_venue_thermal_gate_unpaced_cpu.py, the receipt-root class
+    # below) binds nothing extra. SourcePinLiteralSweepTests' borrowed-helper row fails the day a borrowed helper calls a self method its borrower does not bind.
 
     def kinds(self) -> list[str]:
         """The event order: OPEN / CLOSE (um-run), QUIET:<mode>, LEG:<leaf>:<leaseBatch>."""
@@ -2316,7 +2586,21 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual([x.split(":")[0] for x in k], ["OPEN", "QUIET", "CLOSE"], k)
         [b] = self.batches()
         self.assertEqual(b["endReason"], "PROBE_VENUE_QUIET_UNKNOWN")
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "VENUE_QUIET_UNKNOWN")   # r7 (G11 prevention): the stop's typed reason and its exit code 6 are named together
         self.assertFalse(self.claim_path.exists())
+
+    def test_r7_g11_each_documented_probe_exit_is_a_typed_stop_with_its_own_code_and_the_lease_is_still_closed(self) -> None:
+        for mode, code, stop, end in (("PROBEUSAGE", 2, "USAGE", "PROBE_USAGE"), ("PROBEGATEUNREADABLE", 4, "GATE_UNREADABLE", "PROBE_GATE_UNREADABLE"), ("PROBEHOSTMISMATCH", 5, "HOST_MISMATCH", "PROBE_HOST_MISMATCH")):
+            with self.subTest(probe_exit=code):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))   # a fresh share, claim dir and event log per probe exit
+                r = self.run_batch(self.specs[:2], FAKE_QUIET_MODES=mode)
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, code, out)
+                self.assertEqual(batch_result(r.stdout)["stopReason"], stop, out)
+                self.assertEqual([x.split(":")[0] for x in self.kinds()], ["OPEN", "QUIET", "CLOSE"], self.kinds())
+                [b] = self.batches()
+                self.assertEqual((b["endReason"], b["legsAttempted"]), (end, 0), out)
+                self.assertFalse(self.claim_path.exists())
 
     def test_a_leg_budget_no_fresh_lease_can_hold_stops_instead_of_opening_lease_after_lease(self) -> None:
         r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="30")
@@ -3605,6 +3889,19 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         super().setUpClass()
         (cls.tmp / "fake-leg-args.ps1").write_text(FAKE_LEG_ARGS, encoding="utf-8")
         cls.commit_a, cls.commit_b = "1" * 40, "2" * 40
+        # VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r2: this class lets the REAL Invoke-VenueLeg.ps1 run in a few cases (and would on a regression); its default receipt root is the CANONICAL one
+        cls.canonical_receipts_before = canonical_receipt_state_for(DV / "legs" / "m16-1243-chainattr-l-fullscreen-s1.json")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            after = canonical_receipt_state_for(DV / "legs" / "m16-1243-chainattr-l-fullscreen-s1.json")
+            if after != cls.canonical_receipts_before:
+                added = sorted(set(after) - set(cls.canonical_receipts_before))
+                changed = sorted(k for k in after if k in cls.canonical_receipts_before and after[k] != cls.canonical_receipts_before[k])
+                raise AssertionError(f"the CANONICAL receipt root was written by this class (the real leg ran with its default -ReceiptRoot): added={added} changed={changed}")
+        finally:
+            super().tearDownClass()
 
     def setUp(self) -> None:
         super().setUp()
@@ -3651,14 +3948,17 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         e = dict(os.environ)
         e.update({"FAKE_EVENTS": str(self.events), "FAKE_SHARE": str(self.share), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "FAKE_LEG_ARGS": str(self.leg_args)})
+        omit = [x for x in env.pop("OMIT_DEFAULTS", "").split(",") if x]
         e.update(env)
         defaults = {"-LegBudgetSec": "60", "-LeaseMarginSec": "0", "-ClaimPollSec": "1", "-RecheckSec": "1",
                     "-DeadlineUtc": utc_iso(datetime.now(timezone.utc) + timedelta(seconds=240)), "-LeaseCooldownSec": "0"}
+        for k in omit:
+            defaults.pop(k, None)
         # plan_runner: a case that runs a patched mirror of the runner (_mirror_with_bad_sidecar) names it here; unset, it is the runner under test
         args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(getattr(self, "plan_runner", RUNNER)), "-LegPlan", str(plan),
                 "-RunDir", str(self.run_dir), "-ClaimDir", str(self.claims),
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg-args.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
-                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *extra]
+                "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *offline_switch_args(extra, omit), *extra]   # r3 INV-M: module-level
         return args, e
 
     def run_plan(self, plan: Path, *extra: str, **env: str) -> subprocess.CompletedProcess:
@@ -3805,6 +4105,20 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         [bt] = self.batches()
         self.assertEqual([l["arm"] for l in bt["legs"]], ["A", "B", "A", "B"])
         self.assertEqual(batch_result(r.stdout)["legPlan"]["order"], "Interleave", "the receipt names the canonical order, not the spelling typed")
+
+    def test_r7_a6_a_thermal_spread_order_in_any_letter_case_is_the_canonical_order_and_reads_heat_from(self) -> None:
+        # adversary r6 pass 15 A6 (pre-existing, carried OPEN by r6): the sibling spelling of test_r3_a1. $PlanOrder is canonicalised once at the top (Invoke-VenueLeaseBatch.ps1, "-PlanOrder binds case-insensitively"), so
+        # 'thermalspread' is the ThermalSpread order (the receipt names it) and -HeatFrom is accepted with it, while -HeatFrom with another order is still the usage refusal.
+        for spelling in ("thermalspread", "THERMALSPREAD"):
+            with self.subTest(spelling=spelling):
+                r = self.run_plan(self.ab_block_plan(), "-PlanOrder", spelling)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(batch_result(r.stdout)["legPlan"]["order"], "ThermalSpread", "the receipt names the canonical order, not the spelling typed")
+        r = self.run_plan(self.ab_block_plan(), "-PlanOrder", "interleave", "-HeatFrom", str(self.case))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-HeatFrom is read only by -PlanOrder ThermalSpread", r.stderr)
+        r = self.run_plan(self.ab_block_plan(), "-PlanOrder", "thermalspread", "-HeatFrom", str(self.case))
+        self.assertNotIn("-HeatFrom is read only by -PlanOrder ThermalSpread", r.stderr, "a lower-case thermalspread is the ThermalSpread order, so -HeatFrom is read")
 
     def test_r3_a2_arms_that_differ_only_in_case_are_separate_arms(self) -> None:
         # sol r3 A2: the arm label is validated case-sensitively (A and a are both legal) but the interleave keyed its queues case-insensitively, merging them.
@@ -5212,7 +5526,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     _R7_WRITERS = {
         "batch.log (L)": ('                L "LEG $($leg.name) RUN batch=',
                           "[IO.File]::Delete((Join-Path $RunDir 'batch.log')); New-Item -ItemType HardLink -Path (Join-Path $RunDir 'batch.log') -Value '{b}' | Out-Null"),
-        "leg output": ("                try { $lp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $lArgs -TimeoutSec $legBoundSec } catch {\n",
+        "leg output": ("                try { $lp = Invoke-BatchBoundedChild -FilePath $pwshExe -ArgumentList $lArgs -Clock $legClock -EndSec $legBoundSec -StartBeforeUtc $deadline } catch {\n",
                        "New-Item -ItemType HardLink -Path $out -Value '{b}' | Out-Null"),
         "probe output": ("    $qArgs = @('-NoProfile', '-NonInteractive', '-File', $QuietScript,", "New-Item -ItemType HardLink -Path $out -Value '{b}' | Out-Null"),
         "leg-plan.json": ('        L "CLAIM_TAKEN batch=$batchNo',
@@ -5717,8 +6031,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # process creation and the leg that never started was recorded LEG_FAILED. A launch that throws a Win32Exception started nothing: the leg stays NOT_RUN.
         # The 40000-character -SheetCopyDir cannot be fed to the runner itself (its own command line is past the limit), so the launch is made to fail the same way:
         # Process.Start on a file that does not exist throws the same Win32Exception, before any child exists.
-        anchor = "Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $lArgs"
-        runner = self._patched_runner(anchor, "Invoke-VenueBoundedProcess -FilePath (Join-Path $RunDir 'no-such-pwsh.exe') -ArgumentList $lArgs")
+        anchor = "Invoke-BatchBoundedChild -FilePath $pwshExe -ArgumentList $lArgs"
+        runner = self._patched_runner(anchor, "Invoke-BatchBoundedChild -FilePath (Join-Path $RunDir 'no-such-pwsh.exe') -ArgumentList $lArgs")
         args, e = self.plan_cmd(self.write_plan([self.item(self.specs[0], "A", self.commit_a)]))
         args[args.index("-File") + 1] = str(runner)
         r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
@@ -5843,6 +6157,1523 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertIn("BATCH_USAGE LEG_SPEC_INVALID", r.stderr)
                 self.assertEqual(self.kinds(), [], "nothing is submitted: no open, no probe, no leg")
                 self.assertFalse(self.claim_path.exists(), "no claim was written")
+
+    # VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1: the leg refuses a spec that is not COMMITTED (LEG_SPEC_NOT_COMMITTED, Invoke-VenueLeg.ps1 via Find-DvCommittedLegSpec) only
+    # after the lease is open: on 2026-11-27T19:11:55Z an untracked swap0 spec spent about 2 min of Bachelor lease and a quiet probe before that refusal. The batch preflight now
+    # asks the SAME function before any claim, open or lease. -CommittedSpecRepoRoot is the offline seam that turns the preflight on against a repo's HEAD while the stubs stand in
+    # for the leg (the check is on by default only when the leg script is the real Invoke-VenueLeg.ps1, as the leg's own check is on outside -OfflineTestMode).
+    _COMMITTED_SPEC = DV / "legs" / "m16-1243-chainattr-l-fullscreen-s1.json"
+
+    def _untracked_copy_of_a_committed_spec(self) -> Path:
+        doc = json.loads(self._COMMITTED_SPEC.read_text(encoding="utf-8"))
+        doc["playSeconds"] = 26   # one field changed: the bytes are no committed blob's bytes
+        p = self.case / "untracked-swap0.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        return p
+
+    def _hermetic_receipt_root(self) -> tuple[str, str]:
+        """r2: this case's own receipt root (under a .claude-state directory of its temp dir, as the batch's guard requires), never the canonical one a real leg defaults to."""
+        return ("-ReceiptRoot", str(self.case / ".claude-state" / "dual-venue" / "receipts"))
+
+    def _reset_committed_case(self) -> None:
+        for p in (self.events, self.leg_args, self.claim_path):
+            p.unlink(missing_ok=True)
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+
+    def _assert_nothing_claimed_or_leased(self, mode: str, r: subprocess.CompletedProcess) -> None:
+        out = f"{mode}: " + r.stdout[-3000:] + r.stderr[-3000:]
+        self.assertEqual(r.returncode, 2, out)
+        self.assertEqual(self.kinds(), [], f"{mode}: nothing is submitted: no open, no probe, no leg. " + out)
+        self.assertEqual(self.leg_calls(), [], f"{mode}: no leg ran. " + out)
+        self.assertFalse(self.claim_path.exists(), f"{mode}: a claim was written for a spec the leg refuses. " + out)
+        self.assertFalse((self.run_dir / "batches.jsonl").exists(), f"{mode}: a lease was opened. " + out)
+
+    def test_legspec_committed_an_uncommitted_spec_is_refused_before_any_claim_in_every_mode(self) -> None:
+        untracked = self._untracked_copy_of_a_committed_spec()
+        seam = ("-CommittedSpecRepoRoot", str(ROOT), *self._hermetic_receipt_root())
+        self._reset_committed_case()
+        r = self.run_batch([untracked], *seam)
+        self._assert_nothing_claimed_or_leased("-LegSpec", r)
+        self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+        # the plan form: the whole plan is refused at the item (item 2: item 1 is a committed spec and is fine), naming the index
+        committed_item = self.item(self._COMMITTED_SPEC, "A", self.commit_a)
+        self._reset_committed_case()
+        r = self.run_plan(self.write_plan([committed_item, self.item(untracked, "B", self.commit_a)]), *seam)
+        self._assert_nothing_claimed_or_leased("-LegPlan", r)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=2 ", r.stderr)
+        # -LegSet: a set under legsets/ naming an untracked copy beside the committed legs (both removed in the finally)
+        name = f"zz-legspec-committed-{uuid.uuid4().hex[:8]}"
+        legset_path = DV / "legsets" / f"{name}.json"
+        spec_in_legs = DV / "legs" / f"{name}.json"
+        doc = json.loads(untracked.read_text(encoding="utf-8"))
+        spec_in_legs.write_text(json.dumps(dict(doc, legId=name)), encoding="utf-8")
+        legset_path.write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": name, "card": doc["card"], "clipId": doc["clipId"],
+                                           "description": "legspec-committed test stand-in, removed by the test", "legs": [f"legs/{name}.json"]}), encoding="utf-8")
+        try:
+            self._reset_committed_case()
+            args, e = self.batch_cmd([untracked], *seam)
+            args[args.index("-LegSpec"):args.index("-LegSpec") + 2] = ["-LegSet", name]
+            r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+            self._assert_nothing_claimed_or_leased("-LegSet", r)
+            self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+        finally:
+            legset_path.unlink(missing_ok=True)
+            spec_in_legs.unlink(missing_ok=True)
+
+    def test_legspec_committed_the_real_leg_script_turns_the_preflight_on_without_the_seam(self) -> None:
+        # production: the batch runs the real Invoke-VenueLeg.ps1, whose own check refuses an uncommitted spec, so the preflight is on with no seam at all
+        self._reset_committed_case()
+        # (r2 hermetic: a regression here lets the real leg run, and it writes its refusal receipt under -ReceiptRoot; this case's own temp dir keeps that out of the canonical root)
+        args, e = self.batch_cmd([self._untracked_copy_of_a_committed_spec()], *self._hermetic_receipt_root(), OMIT_DEFAULTS="-SkipCommittedSpecPreflight")
+        args[args.index("-LegScript") + 1] = str(LEG)
+        args[args.index("-BuildManifestSha256") + 1] = THIS_PROCESS_MANIFEST   # (a receipt this case's real leg writes anywhere is then recognisably ours: the class teardown check)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self._assert_nothing_claimed_or_leased("real leg script", r)
+        self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+
+    def test_legspec_committed_a_committed_spec_still_passes_the_preflight(self) -> None:
+        seam = ("-CommittedSpecRepoRoot", str(ROOT), *self._hermetic_receipt_root())
+        self._reset_committed_case()
+        r = self.run_batch([self._COMMITTED_SPEC], *seam)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self._reset_committed_case()
+        r = self.run_plan(self.write_plan([self.item(self._COMMITTED_SPEC, "A", self.commit_a, "cpu")]), *seam)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_legspec_committed_the_seams_are_refused_with_the_real_um_run(self) -> None:
+        stand_in = self.case / "stand-in-committed.ps1"
+        stand_in.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\nWrite-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head= root=x'\nexit 0\n", encoding="utf-8")
+        for flag, value in (("-CommittedSpecRepoRoot", str(ROOT)), ("-CommittedSpecScript", str(stand_in))):
+            with self.subTest(seam=flag):
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self._COMMITTED_SPEC], flag, value, *self._hermetic_receipt_root())
+                args[args.index("-UmRunScript") + 1] = str(RUNNER.parent.parent / "um-run.ps1")
+                r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"{flag} is an offline test seam", r.stderr)
+                self.assertEqual(self.kinds(), [])
+
+    # r2/r3 (adversary A1, pass 2 A1/A2): production is the real um-run.ps1, and the preflight is on there whatever the leg script's own bytes are (a copy with other line endings is still the leg that
+    # runs; the classification used to compare raw bytes, and to read the file unbounded before -DeadlineUtc), and the repo is the one THAT leg resolves for itself (its own ..\..\..)
+    def test_legspec_committed_the_real_um_run_turns_the_preflight_on_for_any_leg_script_in_that_legs_own_repo(self) -> None:
+        leg_copy_root = self.case / "legcopy"
+        leg_copy_dir = leg_copy_root / "tools" / "profiling" / "dual-venue"
+        leg_copy_dir.mkdir(parents=True)
+        original = LEG.read_bytes()
+        lf = original.replace(b"\r\n", b"\n")
+        converted = lf.replace(b"\n", b"\r\n") if lf == original else lf   # the other line ending: never byte-identical to the shipped leg
+        self.assertNotEqual(converted, original)
+        (leg_copy_dir / "Invoke-VenueLeg.ps1").write_bytes(converted)
+        self._reset_committed_case()
+        # the spec IS committed in this repo, but the copy's own repo (its ..\..\.. : a plain directory, no HEAD) holds nothing: the leg that runs would refuse it, so the batch does first.
+        # (the real um-run.ps1 is never reached: the refusal is before any claim; the short deadline bounds the run if a regression let it through)
+        # (OMIT_DEFAULTS: the real um-run.ps1 refuses the stub's -LeaseCooldownSec 0 as LEASE_CAP_RELAXED, which would end the run before the preflight is reached)
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=60)), *self._hermetic_receipt_root(), OMIT_DEFAULTS="-LeaseCooldownSec," + self._SKIP)
+        args[args.index("-LegScript") + 1] = str(leg_copy_dir / "Invoke-VenueLeg.ps1")
+        args[args.index("-UmRunScript") + 1] = str(RUNNER.parent.parent / "um-run.ps1")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        self._assert_nothing_claimed_or_leased("real um-run, converted copy of the leg", r)
+        self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+        self.assertIn("legcopy", r.stderr)   # the message names the repo the check ran in: the copy's own tree, not this checkout
+
+    # r2 (adversary A2, A4): an inherited GIT_DIR / GIT_TRACE must neither choose the commit nor make git write: every git call is the module's hardened one, in a child
+    def test_legspec_committed_an_inherited_git_environment_changes_neither_the_commit_nor_writes_a_file(self) -> None:
+        trace = self.case / "git-trace.log"
+        self._reset_committed_case()
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", str(ROOT), *self._hermetic_receipt_root(), GIT_DIR=str(self.case / "no-such-override.git"), GIT_TRACE=str(trace), GIT_TRACE2_EVENT=str(trace))
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr, r.stdout + r.stderr)
+        self.assertNotIn("COMMITTED_SPEC_PREFLIGHT", r.stdout + r.stderr, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(trace.exists(), "git wrote the trace file its environment named")
+
+    # r2 (adversary A3): the lookup is bounded by the room left before -DeadlineUtc, and a child that gives no answer is a typed refusal, never "no refusal"
+    def test_legspec_committed_a_lookup_that_overruns_the_deadline_is_killed_and_refused_before_any_claim(self) -> None:
+        slow = self.case / "slow-committed.ps1"
+        slow.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\nStart-Sleep -Seconds 120\nWrite-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head= root=x'\nexit 0\n", encoding="utf-8")
+        silent = self.case / "silent-committed.ps1"
+        silent.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\nexit 0\n", encoding="utf-8")
+        for name, script, code, limit_s in (("slow", slow, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT", 40), ("silent", silent, "COMMITTED_SPEC_PREFLIGHT_FAILED", 40)):
+            with self.subTest(child=name):
+                self._reset_committed_case()
+                deadline = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=30))
+                t0 = time.monotonic()
+                r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", str(ROOT), "-CommittedSpecScript", str(script), "-DeadlineUtc", deadline, *self._hermetic_receipt_root())
+                elapsed = time.monotonic() - t0
+                self._assert_nothing_claimed_or_leased(name, r)
+                self.assertIn(f"BATCH_USAGE {code}", r.stderr)
+                self.assertLess(elapsed, limit_s, f"{name}: the run outlived the child's bound ({elapsed:.1f} s): " + r.stderr[-1500:])
+
+    # ---- r2 (adversary r1 pass 3: A1, A2) ----
+    # A1: "production" was decided by inference (the real um-run.ps1 by path or bytes, or the real leg script's path), and an inference a line-ending change defeats leaves the gate OFF in a complete
+    # second checkout. The preflight is now ON in every mode, and off only by the explicit offline switch -SkipCommittedSpecPreflight (refused with the real um-run.ps1).
+    # A2: the repo root is resolved by the bounded child from the LEG SCRIPT PATH it is handed (and so is the offline seam's value), never by the parent before -DeadlineUtc exists.
+    _SKIP = "-SkipCommittedSpecPreflight"
+
+    def test_legspec_committed_r2_the_preflight_is_on_by_default_for_a_stand_in_leg_and_um_run_in_every_mode(self) -> None:
+        untracked = self._untracked_copy_of_a_committed_spec()
+        hermetic = self._hermetic_receipt_root()
+        self._reset_committed_case()
+        r = self.run_batch([untracked], *hermetic, OMIT_DEFAULTS=self._SKIP)
+        self._assert_nothing_claimed_or_leased("-LegSpec, no switch, no seam", r)
+        self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+        self._reset_committed_case()
+        r = self.run_plan(self.write_plan([self.item(untracked, "A", self.commit_a)]), *hermetic, OMIT_DEFAULTS=self._SKIP)
+        self._assert_nothing_claimed_or_leased("-LegPlan, no switch, no seam", r)
+        self.assertIn("LEG_PLAN_REFUSED reason=LEG_SPEC_NOT_COMMITTED item=1 ", r.stderr)
+
+    def test_legspec_committed_r2_a_second_checkout_whose_leg_and_um_run_differ_by_line_endings_is_still_preflighted_in_its_own_repo(self) -> None:
+        # the second checkout: its real leg script differs from this checkout's only by line endings, and so would its um-run.ps1. Both then classify as "not the real one" by path AND by bytes,
+        # exactly like the harness's stand-in um-run below, so no classification may decide whether the gate is on.
+        leg_copy_dir = self.case / "checkout2" / "tools" / "profiling" / "dual-venue"
+        leg_copy_dir.mkdir(parents=True)
+        original = LEG.read_bytes()
+        lf = original.replace(b"\r\n", b"\n")
+        converted = lf.replace(b"\n", b"\r\n") if lf == original else lf
+        self.assertNotEqual(converted, original)
+        (leg_copy_dir / "Invoke-VenueLeg.ps1").write_bytes(converted)
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        args[args.index("-LegScript") + 1] = str(leg_copy_dir / "Invoke-VenueLeg.ps1")
+        args[args.index("-BuildManifestSha256") + 1] = THIS_PROCESS_MANIFEST
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        self._assert_nothing_claimed_or_leased("second checkout, line-ending copy of the leg, stand-in um-run", r)
+        self.assertIn("BATCH_USAGE LEG_SPEC_NOT_COMMITTED", r.stderr)
+        self.assertIn("checkout2", r.stderr)   # the repo it asked is the second checkout's own tree
+
+    def test_legspec_committed_r2_the_explicit_offline_switch_turns_the_preflight_off(self) -> None:
+        untracked = self._untracked_copy_of_a_committed_spec()
+        self._reset_committed_case()
+        r = self.run_batch([untracked], self._SKIP, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr)
+        self.assertTrue(self.leg_calls() or self.kinds(), "the legs ran")
+        self._reset_committed_case()
+        r = self.run_plan(self.write_plan([self.item(untracked, "A", self.commit_a)]), self._SKIP, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("LEG_SPEC_NOT_COMMITTED", r.stdout + r.stderr)
+
+    def test_legspec_committed_r2_the_offline_switch_is_refused_with_the_real_um_run_and_with_the_seam_that_turns_the_preflight_on(self) -> None:
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], self._SKIP, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        args[args.index("-UmRunScript") + 1] = str(RUNNER.parent.parent / "um-run.ps1")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"{self._SKIP} is an offline test seam", r.stderr)
+        self.assertEqual(self.kinds(), [])
+        self._reset_committed_case()
+        r = self.run_batch([self._COMMITTED_SPEC], self._SKIP, "-CommittedSpecRepoRoot", str(ROOT), *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"{self._SKIP} contradicts -CommittedSpecRepoRoot", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    def test_legspec_committed_r2_the_child_is_handed_the_leg_script_path_and_the_seam_unresolved(self) -> None:
+        # A2: the parent does NO file-system work on the root before the bounded child: it hands over the leg script's path (the child resolves ..\..\..) and the seam value as spelled
+        child = self.case / "recording-committed.ps1"
+        child.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\n"
+                         "Add-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT 'child-args.log') -Value ('LegScript={0}|RepoRoot={1}|Sha={2}' -f $LegScript, $RepoRoot, $LegSpecSha256)\n"
+                         "Write-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n", encoding="utf-8")
+        log = self.case / "child-args.log"
+        hermetic = self._hermetic_receipt_root()
+        self._reset_committed_case()
+        log.unlink(missing_ok=True)
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), *hermetic, OMIT_DEFAULTS=self._SKIP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        self.assertTrue(rows, "the preflight child ran (the gate is on with no seam and no switch): " + r.stdout[-1500:] + r.stderr[-1500:])
+        first = dict(kv.split("=", 1) for kv in rows[0].split("|"))
+        self.assertEqual(os.path.normcase(os.path.realpath(first["LegScript"])), os.path.normcase(os.path.realpath(self.tmp / "fake-leg.ps1")), rows[0])   # r11 sweep: one file, compared as canonical paths (an 8.3 spelling is the same file)
+        self.assertEqual(first["RepoRoot"], "", "no seam: the child resolves the root itself: " + rows[0])
+        self.assertRegex(first["Sha"], r"^[0-9a-f]{64}$")
+        spelled = str(ROOT) + "\\tools\\.."   # a spelling Resolve-Path would normalise: the child must get it as written
+        self._reset_committed_case()
+        log.unlink(missing_ok=True)
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", spelled, "-CommittedSpecScript", str(child), *hermetic)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        first = dict(kv.split("=", 1) for kv in log.read_text(encoding="utf-8").splitlines()[0].split("|"))
+        self.assertEqual(first["RepoRoot"], spelled, "the seam value reaches the child as spelled, unresolved by the parent")
+        self.assertEqual(os.path.normcase(os.path.realpath(first["LegScript"])), os.path.normcase(os.path.realpath(self.tmp / "fake-leg.ps1")))   # r11 sweep: canonical paths
+
+    # adversary r2 pass 4 A1: the "real um-run.ps1" classification must not be defeated by line endings either, or the offline seams (the new skip switch among them) are accepted from a second
+    # checkout's production um-run. (Hermetic: the spec does not exist, so the run ends at its usage checks and never reaches a um-run.)
+    def test_legspec_committed_r2_a_um_run_that_differs_from_the_real_one_only_by_line_endings_is_still_the_real_one(self) -> None:
+        real_bytes = (RUNNER.parent.parent / "um-run.ps1").read_bytes()
+        lf = real_bytes.replace(b"\r\n", b"\n")
+        converted = lf.replace(b"\n", b"\r\n") if lf == real_bytes else lf
+        self.assertNotEqual(converted, real_bytes)
+        copy_dir = self.case / "checkout2" / "tools" / "profiling"
+        copy_dir.mkdir(parents=True)
+        (copy_dir / "um-run.ps1").write_bytes(converted)
+        for flag, needle in ((["-SkipCommittedSpecPreflight"], "-SkipCommittedSpecPreflight is an offline test seam"),
+                             (["-LeaseBudgetWindowSec", "3600"], "LEASE_CAP_RELAXED"),
+                             (["-CommittedSpecRepoRoot", str(ROOT)], "-CommittedSpecRepoRoot is an offline test seam")):
+            with self.subTest(flag=flag[0]):
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self.case / "no-such-spec.json"], *flag, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+                args[args.index("-UmRunScript") + 1] = str(copy_dir / "um-run.ps1")
+                r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(needle, r.stderr)
+                self.assertEqual(self.kinds(), [])
+
+    # adversary r2 pass 5 A1: a RELATIVE -UmRunScript is the file Test-Path accepts under PowerShell's location; reading it for the content test through .NET (its own current directory, which
+    # Set-Location does not move) threw before any preflight. Both the path test and the content test judge the path PowerShell resolved.
+    def test_legspec_committed_r2_a_relative_um_run_path_is_judged_from_powershells_location_not_the_process_directory(self) -> None:
+        child = self.case / "recording-relative.ps1"
+        child.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\n"
+                         "Add-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT 'child-args-relative.log') -Value ('LegScript={0}' -f $LegScript)\n"
+                         "Write-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n", encoding="utf-8")
+        log = self.case / "child-args-relative.log"
+        self._reset_committed_case()
+        log.unlink(missing_ok=True)
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        args[args.index("-UmRunScript") + 1] = ".\\fake-umrun.ps1"   # (the leg stays absolute: a relative leg is launched in a child process that does not share this location, which this card does not touch)
+        runner_at = args.index("-File") + 1
+        command = f"Set-Location -LiteralPath '{psq(self.tmp)}'; & '{psq(args[runner_at])}' " + " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else f"'{psq(a)}'" for a in args[runner_at + 1:]) + "; exit $LASTEXITCODE"   # (parameter names bare, values quoted)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, timeout=300, env=e, cwd=str(ROOT))
+        self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertNotIn("Could not find file", r.stdout + r.stderr)
+        self.assertNotIn("Invoke-VenueLeaseBatch.ps1:", r.stderr, r.stderr[-1500:])   # (no PowerShell error from the script itself)
+        self.assertTrue(self.kinds(), "the batch ran its lease and legs through the relative um-run: " + r.stdout[-2500:] + r.stderr[-1500:])
+        # the preflight child ran (the gate is on) and was handed the leg script PowerShell resolved
+        self.assertEqual(os.path.normcase(os.path.realpath(log.read_text(encoding="utf-8").splitlines()[0].split("=", 1)[1])), os.path.normcase(os.path.realpath(self.tmp / "fake-leg.ps1")))   # r11 sweep: canonical paths
+
+    # ---- r3 (adversary r2 pass 6 A1, the 4th run of one class: raw bytes -> line-ending-normalised hash -> BOM -> ...) ----
+    # ANY byte test of "is this the real um-run" is defeated by one more byte-level change, so -SkipCommittedSpecPreflight is no longer decided by bytes: it is accepted only when the stand-in is a
+    # stand-in by LOCATION, both -UmRunScript and -LegScript resolving to a directory outside every git work tree (git rev-parse --is-inside-work-tree), and refused when git cannot say.
+    _SEAM_NEEDLE = "-SkipCommittedSpecPreflight is an offline test seam"
+
+    def _git_work_tree(self, name: str) -> Path:
+        d = self.case / name
+        d.mkdir(parents=True)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "-C", str(d), "init", "-q"], check=True, capture_output=True, timeout=120, env=clean)
+        return d
+
+    def _assert_switch_refused_by_location(self, label: str, args: list, e: dict, needle: str = "is inside a git work tree") -> None:   # (the reason, not the refusal's own generic wording)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+        self.assertEqual(r.returncode, 2, f"{label}: {r.stdout}{r.stderr}")
+        self.assertIn(self._SEAM_NEEDLE, r.stderr, label)
+        self.assertIn(needle, r.stderr, label)
+        self.assertEqual(self.kinds(), [], label)   # nothing claimed, leased, opened or run
+
+    def test_legspec_committed_r3_the_switch_is_refused_for_a_bom_copy_of_the_real_um_run_in_a_second_checkout(self) -> None:
+        # adversary r2 pass 6 A1: a complete second checkout whose um-run.ps1 is EF BB BF + the unchanged production bytes (a hash of any normalisation differs by the BOM), with its own leg script
+        wt = self._git_work_tree("checkout-bom")
+        prof = wt / "tools" / "profiling"
+        (prof / "dual-venue").mkdir(parents=True)
+        (prof / "um-run.ps1").write_bytes(b"\xef\xbb\xbf" + (RUNNER.parent.parent / "um-run.ps1").read_bytes())
+        (prof / "dual-venue" / "Invoke-VenueLeg.ps1").write_bytes(LEG.read_bytes())
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())   # (the harness adds the switch)
+        self.assertIn(self._SKIP, args)
+        args[args.index("-UmRunScript") + 1] = str(prof / "um-run.ps1")
+        args[args.index("-LegScript") + 1] = str(prof / "dual-venue" / "Invoke-VenueLeg.ps1")
+        self._assert_switch_refused_by_location("BOM um-run + leg in a second checkout", args, e)
+
+    def test_legspec_committed_r3_the_switch_is_refused_when_either_stand_in_sits_in_a_git_work_tree(self) -> None:
+        for which in ("um-run", "leg"):
+            with self.subTest(in_work_tree=which):
+                wt = self._git_work_tree(f"wt-{which}")
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+                name, flag = ("fake-umrun.ps1", "-UmRunScript") if which == "um-run" else ("fake-leg.ps1", "-LegScript")
+                (wt / name).write_bytes((self.tmp / name).read_bytes())
+                args[args.index(flag) + 1] = str(wt / name)   # the other stand-in stays in the temp directory
+                self._assert_switch_refused_by_location(f"{which} in a work tree", args, e)
+
+    def test_legspec_committed_r3_a_relative_stand_in_is_judged_where_powershell_resolves_it(self) -> None:
+        wt = self._git_work_tree("wt-relative")
+        (wt / "fake-umrun.ps1").write_bytes((self.tmp / "fake-umrun.ps1").read_bytes())
+        for location, expect_refused in ((wt, True), (self.tmp, False)):
+            with self.subTest(location="work tree" if expect_refused else "temp dir"):
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+                args[args.index("-UmRunScript") + 1] = ".\\fake-umrun.ps1"
+                runner_at = args.index("-File") + 1
+                command = f"Set-Location -LiteralPath '{psq(location)}'; & '{psq(args[runner_at])}' " + " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else f"'{psq(a)}'" for a in args[runner_at + 1:]) + "; exit $LASTEXITCODE"
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, timeout=300, env=e, cwd=str(ROOT))
+                if expect_refused:
+                    self.assertEqual(r.returncode, 2, r.stdout[-1500:] + r.stderr[-1500:])
+                    self.assertIn(self._SEAM_NEEDLE, r.stderr)
+                    self.assertIn("is inside a git work tree", r.stderr)
+                    self.assertEqual(self.kinds(), [])
+                else:   # the control: the process directory is this git work tree (ROOT) but PowerShell's location is the temp directory, so the switch is accepted and the run completes
+                    self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+                    self.assertNotIn(self._SEAM_NEEDLE, r.stderr)
+                    self.assertTrue(self.kinds(), "the batch ran")
+
+    def test_legspec_committed_r3_the_switch_is_accepted_for_stand_ins_in_a_temp_directory_outside_every_work_tree(self) -> None:
+        # the control: every offline caller is this shape
+        untracked = self._untracked_copy_of_a_committed_spec()
+        self._reset_committed_case()
+        r = self.run_batch([untracked], self._SKIP, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(self._SEAM_NEEDLE, r.stderr)
+        self.assertTrue(self.kinds(), "the batch ran")
+
+    def test_legspec_committed_r3_a_link_into_a_git_work_tree_does_not_hide_the_location(self) -> None:
+        # a junction in the temp directory whose target is a work tree: the stand-in's spelled path is outside every work tree, the directory it lives in is not
+        wt = self._git_work_tree("wt-target")
+        (wt / "fake-umrun.ps1").write_bytes((self.tmp / "fake-umrun.ps1").read_bytes())
+        link = self.case / "junction-to-wt"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(wt)], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest("cannot create a directory junction here: " + made.stdout + made.stderr)
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+        args[args.index("-UmRunScript") + 1] = str(link / "fake-umrun.ps1")
+        self._assert_switch_refused_by_location("stand-in reached through a junction into a work tree", args, e)
+
+    def _bom_second_checkout(self, name: str) -> tuple[Path, Path]:
+        wt = self._git_work_tree(name)
+        prof = wt / "tools" / "profiling"
+        (prof / "dual-venue").mkdir(parents=True)
+        (prof / "um-run.ps1").write_bytes(b"\xef\xbb\xbf" + (RUNNER.parent.parent / "um-run.ps1").read_bytes())
+        (prof / "dual-venue" / "Invoke-VenueLeg.ps1").write_bytes(LEG.read_bytes())
+        return wt, prof
+
+    # adversary r3 pass 7 A1: git's own discovery is steerable (GIT_CEILING_DIRECTORIES makes it answer "not a git repository" for a directory inside a checkout), so "outside" is not taken from git alone
+    def test_legspec_committed_r3_an_inherited_git_ceiling_does_not_hide_a_work_tree(self) -> None:
+        wt, prof = self._bom_second_checkout("checkout-ceiling")
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+        e = dict(e)
+        e["GIT_CEILING_DIRECTORIES"] = str(wt)
+        e["GIT_DISCOVERY_ACROSS_FILESYSTEM"] = "0"
+        args[args.index("-UmRunScript") + 1] = str(prof / "um-run.ps1")
+        args[args.index("-LegScript") + 1] = str(prof / "dual-venue" / "Invoke-VenueLeg.ps1")
+        self._assert_switch_refused_by_location("GIT_CEILING_DIRECTORIES names the checkout", args, e)
+
+    # adversary r3 pass 7 A2: the other seams this card added (-CommittedSpecScript, -CommittedSpecRepoRoot) and every older seam were refused only for a um-run classified REAL by bytes or path, and the
+    # same BOM defeats it with no switch at all. "Real" now also means: either script is in a git work tree, or git cannot say it is not.
+    def test_legspec_committed_r3_every_offline_seam_is_refused_for_a_bom_um_run_in_a_second_checkout_with_no_switch(self) -> None:
+        _wt, prof = self._bom_second_checkout("checkout-seams")
+        stand_in = self.case / "stand-in-committed.ps1"
+        stand_in.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\nWrite-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n", encoding="utf-8")
+        budget = self.case / "fake-budget.ps1"
+        budget.write_text("[pscustomobject]@{ jobTimeoutSec = 1 }\n", encoding="utf-8")
+        for flag, needle in ((["-CommittedSpecScript", str(stand_in)], "-CommittedSpecScript is an offline test seam"),
+                             (["-CommittedSpecRepoRoot", str(ROOT)], "-CommittedSpecRepoRoot is an offline test seam"),
+                             (["-LeaseBudgetWindowSec", "3600"], "LEASE_CAP_RELAXED"),
+                             (["-ExportBudgetScript", str(budget)], "-ExportBudgetScript is an offline test seam")):
+            with self.subTest(seam=flag[0]):
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self.case / "no-such-spec.json"], *flag, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+                args[args.index("-UmRunScript") + 1] = str(prof / "um-run.ps1")
+                args[args.index("-LegScript") + 1] = str(prof / "dual-venue" / "Invoke-VenueLeg.ps1")
+                r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(needle, r.stderr)
+                self.assertEqual(self.kinds(), [])
+
+    # adversary r3 pass 7 A3: a host with no temp directory outside every work tree fails loudly at setup, not as a refusal of every stand-in
+    def test_legspec_committed_r3_a_host_with_no_temp_directory_outside_a_work_tree_fails_loudly(self) -> None:
+        ws = self.case / "ws"
+        for sub in (".git", "tmp", "AppData/Local/Temp", "Windows/Temp", "home/AppData/Local/Temp"):
+            (ws / sub).mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(ws / "tmp")), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(ws / "AppData" / "Local"), "SystemRoot": str(ws / "Windows")}), \
+                mock.patch.object(Path, "home", return_value=ws / "home"):
+            with self.assertRaises(RuntimeError):
+                offline_tmp_root()
+
+    def _run_from_ps_location(self, args: list, e: dict, location: Path, native_cwd: Path) -> subprocess.CompletedProcess:
+        """Run the runner from PowerShell location `location` while the PROCESS directory (what a child process inherits) is `native_cwd`."""
+        runner_at = args.index("-File") + 1
+        command = f"Set-Location -LiteralPath '{psq(location)}'; & '{psq(args[runner_at])}' " + " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else f"'{psq(a)}'" for a in args[runner_at + 1:]) + "; exit $LASTEXITCODE"
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, timeout=300, env=e, cwd=str(native_cwd))
+
+    # adversary r3 pass 8 A1: the preflight bound the leg PowerShell resolved (relative to the PowerShell location), but the leg was dispatched as the spelled relative path in a child process that
+    # inherits the PROCESS directory: another leg ran, after the claim and the lease. The same file now is checked and run (and so is the quiet probe).
+    def test_legspec_committed_r3_a_relative_leg_script_runs_the_file_the_preflight_checked(self) -> None:
+        other = self.case / "process-dir"
+        other.mkdir()
+        marker = self.case / "ran-in-process-dir.txt"
+        for name in ("fake-leg.ps1", "fake-quiet.ps1"):
+            (other / name).write_text("Set-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT 'ran-in-process-dir.txt') -Value '" + name + "'\nexit 0\n", encoding="utf-8")
+        self._reset_committed_case()
+        marker.unlink(missing_ok=True)
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+        args[args.index("-LegScript") + 1] = ".\\fake-leg.ps1"
+        args[args.index("-QuietScript") + 1] = ".\\fake-quiet.ps1"
+        r = self._run_from_ps_location(args, e, self.tmp, other)
+        self.assertFalse(marker.exists(), "a script of the PROCESS directory ran, not the one PowerShell resolved: " + (marker.read_text(encoding="utf-8") if marker.exists() else ""))
+        self.assertTrue(any(k.startswith("LEG:") for k in self.kinds()), "the leg PowerShell resolved ran: " + r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+
+    # adversary r3 pass 8 A2: a relative -CommittedSpecRepoRoot was handed on as spelled, and the child resolves it in the PROCESS directory, not where PowerShell resolved it
+    def test_legspec_committed_r3_a_relative_seam_root_reaches_the_child_as_the_path_powershell_resolves(self) -> None:
+        child = self.case / "recording-root.ps1"
+        child.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\n"
+                         "Add-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT 'child-root.log') -Value ('RepoRoot=' + $RepoRoot)\n"
+                         "Write-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n", encoding="utf-8")
+        log = self.case / "child-root.log"
+        self._reset_committed_case()
+        log.unlink(missing_ok=True)
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", ".", "-CommittedSpecScript", str(child), *self._hermetic_receipt_root())
+        r = self._run_from_ps_location(args, e, self.tmp, ROOT)
+        self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertTrue(log.exists(), "the preflight child ran")
+        # (r4, hosted CI: TEMP may be spelled with an 8.3 short name -- C:\Users\RUNNER~1 -- which .NET's GetFullPath keeps and PowerShell's location may give long: the same directory either way, so compare what each names)
+        spelled = log.read_text(encoding="utf-8").splitlines()[0].split("=", 1)[1].rstrip("\\")
+        self.assertEqual(os.path.normcase(os.path.realpath(spelled)), os.path.normcase(os.path.realpath(self.tmp)))
+
+    def test_legspec_committed_r3_a_git_that_cannot_answer_refuses_the_switch(self) -> None:
+        # fail CLOSED: with no git on PATH the location is unknown, which is not "outside"
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+        e = dict(e)
+        e["PATH"] = str(Path(PWSH).parent) + os.pathsep + str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32")
+        self._assert_switch_refused_by_location("no git on PATH", args, e, needle="git could not show that")
+
+    # ---- r4 (adversary r3 pass 9 A1, A2; Grok CoS 7232347897 G2, G4) ----
+    # A2: git's "not a git repository" was read as a substring of its stderr, from a git that still honoured the caller's GIT_CONFIG_* variables, so a forged config key printed that text with exit 128 and
+    # a link into a checkout was taken for "outside"; a link's TARGET was only asked of git, never walked for a .git entry the way the stand-in's own path is.
+    _FORGED_CONFIG_ENV = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "not a git repository", "GIT_CONFIG_VALUE_0": "true"}
+
+    def _junction(self, link: Path, target: Path) -> None:
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest("cannot create a directory junction here: " + made.stdout + made.stderr)
+
+    def test_legspec_committed_r4_a2_a_junction_into_a_checkout_is_refused_whatever_git_is_made_to_say(self) -> None:
+        for label, forged in (("clean environment", {}), ("forged GIT_CONFIG_COUNT/KEY_0/VALUE_0", self._FORGED_CONFIG_ENV)):
+            for target_kind in ("checkout root", "a directory inside the checkout"):
+                with self.subTest(env=label, target=target_kind):
+                    wt = self._git_work_tree(f"wt-r4-{abs(hash((label, target_kind)))}")
+                    target = wt if target_kind == "checkout root" else wt / "inner"
+                    target.mkdir(exist_ok=True)
+                    (target / "fake-umrun.ps1").write_bytes((self.tmp / "fake-umrun.ps1").read_bytes())
+                    link = self.case / f"junction-r4-{abs(hash((label, target_kind)))}"
+                    self._junction(link, target)
+                    self._reset_committed_case()
+                    args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+                    e = {**e, **forged}
+                    args[args.index("-UmRunScript") + 1] = str(link / "fake-umrun.ps1")
+                    # the .git walk on the link's target is what names it (git's own answer is the second opinion, and a forged one)
+                    self._assert_switch_refused_by_location("stand-in reached through a junction into a checkout", args, e, needle="holds a .git entry")
+
+    def test_legspec_committed_r4_a2_invoke_dvgit_gives_git_none_of_the_callers_git_config_variables(self) -> None:
+        broken = self.case / "broken.gitconfig"
+        broken.write_text("[unterminated\n", encoding="utf-8")
+        cases = {"count-key-value": self._FORGED_CONFIG_ENV, "parameters": {"GIT_CONFIG_PARAMETERS": "'not a git repository'='true'"},
+                 "global": {"GIT_CONFIG_GLOBAL": str(broken)}, "system": {"GIT_CONFIG_SYSTEM": str(broken)}, "nosystem": {"GIT_CONFIG_NOSYSTEM": "1"}}
+        script = (f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                  f"$g = & (Get-Module DualVenueRunner) {{ Invoke-DvGit -RepoRoot '{psq(ROOT)}' -GitArgs @('rev-parse', '--is-inside-work-tree') }}\n"
+                  "'{0}|{1}' -f $g.exitCode, [Text.Encoding]::UTF8.GetString([byte[]]$g.bytes).Trim()")
+        for label, extra in cases.items():
+            with self.subTest(variable=label):
+                e = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **extra}
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180, env=e)
+                self.assertEqual(r.stdout.strip(), "0|true", r.stdout + r.stderr)
+
+    def test_legspec_committed_r4_a2_only_a_line_that_starts_with_the_fatal_text_is_git_saying_it_is_outside(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("(?m)^fatal: not a git repository", text)
+        self.assertNotRegex(text, r"(?i)-c?match\s+'not a git repository'")
+
+    # A1: the preflight and the leg that runs must name ONE repo for one leg script: a directory whose name holds a wildcard character (repo[1]) was literal in the preflight and a pattern in the leg (repo1)
+    def test_legspec_committed_r4_a1_the_preflight_and_the_leg_resolve_the_same_repo_for_a_bracketed_directory(self) -> None:
+        plain, bracketed = self.case / "repo1", self.case / "repo[1]"
+        for repo in (plain, bracketed):
+            (repo / "tools" / "profiling" / "dual-venue").mkdir(parents=True)
+        leg_dir = bracketed / "tools" / "profiling" / "dual-venue"
+        pre = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(DV / "Test-LegSpecCommitted.ps1"), "-LegSpecSha256", "0" * 64,
+                              "-LegScript", str(leg_dir / "Invoke-VenueLeg.ps1")], capture_output=True, text=True, timeout=180)
+        found = re.search(r"root=(.*)$", pre.stdout.strip(), re.M)
+        self.assertIsNotNone(found, pre.stdout + pre.stderr)
+        # the leg's own line, evaluated as the leg evaluates it (-RepoRoot not given, $here = the leg script's directory)
+        line = next(x for x in LEG.read_text(encoding="utf-8").splitlines() if x.startswith("if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = "))
+        leg = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                              f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking; $here = '{psq(leg_dir)}'; $RepoRoot = ''\n{line}\n$RepoRoot"],
+                             capture_output=True, text=True, timeout=180)
+        self.assertEqual(leg.returncode, 0, leg.stdout + leg.stderr)
+        # r11 (hosted CI on b11b1e7a, windows heavy 3/14): the test's own spelling of the directory (str(bracketed), which on the hosted runner is reached through RUNNER~1) is one spelling and the preflight's printed
+        # root another; both name ONE directory. The contract is the canonical path (every 8.3 component expanded), so that is what the test compares, and the next row holds the product to it (the 8.3 row below).
+        canonical = os.path.realpath(bracketed)
+        self.assertEqual(found.group(1).strip().lower(), canonical.lower(), pre.stdout)
+        self.assertEqual(leg.stdout.strip().lower(), found.group(1).strip().lower(), "the leg ran in another repo than the one the preflight read")
+
+    # r11 item 4 (DEFECT_CLASS: one directory, two spellings): a directory reached through its 8.3 alias. The preflight takes the leg script through [IO.Path]::GetFullPath, which expands every 8.3 component, while the leg took
+    # its own directory as spelled, so for one leg script the two named the SAME directory in two spellings (the hosted runner's RUNNER~1 against runneradmin). Both are now the one canonical long path.
+    def test_legspec_committed_r11_the_preflight_and_the_leg_name_one_canonical_path_for_a_directory_reached_through_its_8dot3_alias(self) -> None:
+        if os.name != "nt":
+            self.skipTest("8.3 short names are a Windows file-system feature")
+        import ctypes
+        long_dir = self.case / "r11-a-directory-with-a-long-name"
+        long_repo = long_dir / "repo[1]"
+        (long_repo / "tools" / "profiling" / "dual-venue").mkdir(parents=True)
+        buf = ctypes.create_unicode_buffer(32768)
+        wrote = ctypes.windll.kernel32.GetShortPathNameW(str(long_dir), buf, len(buf))
+        short_dir = Path(buf.value) if wrote else long_dir
+        if short_dir.name.lower() == long_dir.name.lower():
+            self.skipTest("this volume has no 8.3 alias for the directory (short-name generation is off)")
+        leg_dir = short_dir / "repo[1]" / "tools" / "profiling" / "dual-venue"
+        self.assertNotIn("r11-a-directory-with-a-long-name", str(leg_dir).lower(), "the case did not build an 8.3 spelling")
+        pre = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(DV / "Test-LegSpecCommitted.ps1"), "-LegSpecSha256", "0" * 64,
+                              "-LegScript", str(leg_dir / "Invoke-VenueLeg.ps1")], capture_output=True, text=True, timeout=180)
+        found = re.search(r"root=(.*)$", pre.stdout.strip(), re.M)
+        self.assertIsNotNone(found, pre.stdout + pre.stderr)
+        line = next(x for x in LEG.read_text(encoding="utf-8").splitlines() if x.startswith("if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = "))
+        leg = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                              f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking; $here = '{psq(leg_dir)}'; $RepoRoot = ''\n{line}\n$RepoRoot"],
+                             capture_output=True, text=True, timeout=180)
+        self.assertEqual(leg.returncode, 0, leg.stdout + leg.stderr)
+        canonical = os.path.realpath(long_repo)
+        self.assertNotIn("~", canonical, "the reference spelling is itself not canonical")
+        self.assertEqual(found.group(1).strip().lower(), canonical.lower(), "the preflight must print the canonical long path")
+        self.assertEqual(leg.stdout.strip().lower(), canonical.lower(), "the leg must resolve the canonical long path too, not the 8.3 spelling it was reached through")
+        # the resolver itself (the one both callers share) is canonical for a short spelling and unchanged for a long one
+        direct = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                 f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking; Resolve-DvLegRepoRoot -ScriptDirectory '{psq(leg_dir)}'; Resolve-DvLegRepoRoot -ScriptDirectory '{psq(long_repo / 'tools' / 'profiling' / 'dual-venue')}'"],
+                                capture_output=True, text=True, timeout=180)
+        self.assertEqual([x.strip().lower() for x in direct.stdout.strip().splitlines()], [canonical.lower(), canonical.lower()], direct.stdout + direct.stderr)
+
+    # G4: a seam path is judged as the PowerShell the batch runs in resolves it, and some spellings resolve elsewhere in the bounded child: a drive-relative C:rel (that drive's own current directory), ~
+    # (the PowerShell home, a literal directory name to .NET), a PSDrive (Env:\x, Temp:\x) or a provider-qualified path. Each is refused with its own typed reason, before anything is claimed.
+    def test_legspec_committed_r4_g4_a_seam_path_in_a_spelling_that_resolves_elsewhere_is_refused_with_a_typed_reason(self) -> None:
+        spellings = {"drive-relative": ("C:rel\\x", "SEAM_PATH_DRIVE_RELATIVE"), "drive-only": ("C:", "SEAM_PATH_DRIVE_RELATIVE"), "tilde": ("~\\x", "SEAM_PATH_TILDE"), "tilde-alone": ("~", "SEAM_PATH_TILDE"),
+                     "tilde-forward": ("~/x", "SEAM_PATH_TILDE"), "env-psdrive": ("Env:\\x", "SEAM_PATH_PSDRIVE"), "registry-psdrive": ("HKLM:\\Software", "SEAM_PATH_PSDRIVE"),
+                     "named-psdrive": ("Temp:\\x", "SEAM_PATH_PSDRIVE"), "provider-qualified": ("Microsoft.PowerShell.Core\\FileSystem::" + str(ROOT), "SEAM_PATH_PSDRIVE")}
+        for flag in ("-CommittedSpecRepoRoot", "-CommittedSpecScript"):
+            for label, (spelled, code) in spellings.items():
+                with self.subTest(seam=flag, spelling=label):
+                    self._reset_committed_case()
+                    args, e = self.batch_cmd([self._COMMITTED_SPEC], flag, spelled, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+                    r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
+                    self._assert_nothing_claimed_or_leased(f"{flag} {spelled}", r)
+                    self.assertIn(f"BATCH_USAGE {code}", r.stderr)
+                    self.assertIn(flag, r.stderr)
+
+    def test_legspec_committed_r4_g4_a_single_letter_psdrive_that_dotnet_does_not_know_is_refused(self) -> None:
+        letter = next(c for c in "QPXYWVU" if not Path(f"{c}:\\").exists())
+        for flag in ("-CommittedSpecRepoRoot", "-CommittedSpecScript"):
+            with self.subTest(seam=flag):
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self._COMMITTED_SPEC], flag, f"{letter}:\\x", *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+                runner_at = args.index("-File") + 1
+                command = (f"New-PSDrive -Name {letter} -PSProvider FileSystem -Root '{psq(self.tmp)}' | Out-Null; & '{psq(args[runner_at])}' "
+                           + " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else f"'{psq(a)}'" for a in args[runner_at + 1:]) + "; exit $LASTEXITCODE")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, timeout=300, env=e, cwd=str(ROOT))
+                self._assert_nothing_claimed_or_leased(f"{flag} {letter}:\\x", r)
+                self.assertIn("BATCH_USAGE SEAM_PATH_PSDRIVE", r.stderr)
+
+    def test_legspec_committed_r4_g4_plain_absolute_and_relative_seam_paths_are_still_accepted(self) -> None:
+        self._reset_committed_case()
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", str(ROOT), *self._hermetic_receipt_root())
+        self.assertNotIn("BATCH_USAGE SEAM_PATH_", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+
+    # ---- r4 fix (adversary r4 pass 10: A1, A2, advisory A3) ----
+    # A1: the location walk's visited set and the directory de-duplication folded case, so on a case-sensitive directory (C:\cs\A and C:\cs\a are two trees) the second stand-in's .git check was skipped
+    # and git was asked about one of the two. Ordinal everywhere a directory is compared there. (A case-sensitive directory needs `fsutil file setCaseSensitiveInfo`, which wants an elevated token, so the
+    # contract is pinned on the source text: a walk that compares directories by ordinal name and a de-duplication that keeps both spellings.)
+    def test_legspec_committed_r4b_a1_the_location_walk_never_folds_the_case_of_a_directory(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.index("function Get-OfflineSeamLocationRefusal")
+        walk = text[start:text.index("$umRunIsReal = ($umRunFull", start)]
+        self.assertRegex(walk, r"HashSet\[string\]\]::new\(\[StringComparer\]::Ordinal\)")
+        self.assertNotRegex(walk, r"OrdinalIgnoreCase")
+        # (r4 fix 2: Sort-Object -Unique, with or without -CaseSensitive, compares by CULTURE and ignores a zero-width character: the directories are de-duplicated by an ORDINAL set)
+        self.assertNotRegex(walk, r"Sort-Object")
+        self.assertRegex(walk, r"SortedSet\[string\]\]::new\(\$dirs, \[StringComparer\]::Ordinal\)")
+
+    # A2: the walk is file-system work (a .git probe on every ancestor, a link target) that runs BEFORE -DeadlineUtc is read, so a stalled share held the batch. It runs on a bounded worker, capped at 30 s and at
+    # the room left before -DeadlineUtc; a probe that does not answer is "not shown to be outside" (fail closed), as a git that does not answer is. -LocationProbeDelaySec stalls the worker for the test.
+    def test_legspec_committed_r4b_a2_a_location_probe_that_stalls_is_cut_off_at_the_deadline_and_refuses_the_switch(self) -> None:
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], "-LocationProbeDelaySec", "90", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=14)), *self._hermetic_receipt_root())
+        t0 = time.monotonic()
+        r = subprocess.run(args, capture_output=True, text=True, timeout=150, env=e)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(self._SEAM_NEEDLE, r.stderr)
+        self.assertIn("could not be established", r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing claimed, leased, opened or run")
+        self.assertLess(elapsed, 40, f"the run outlived the deadline's room by far ({elapsed:.1f} s): the stalled probe held the batch")
+
+    def test_legspec_committed_r4b_a2_a_probe_that_answers_in_time_still_accepts_a_stand_in_outside_every_work_tree(self) -> None:
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._untracked_copy_of_a_committed_spec()], "-LocationProbeDelaySec", "1", *self._hermetic_receipt_root())
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertNotIn(self._SEAM_NEEDLE, r.stderr)
+
+    # A3 (advisory): a rooted path with no drive (\repo, /repo) passed IsPathRooted and was handed to the child as spelled, which resolves it on the PROCESS directory's drive, not PowerShell's
+    def test_legspec_committed_r4b_a3_a_drive_less_rooted_seam_root_reaches_the_child_fully_qualified(self) -> None:
+        child = self.case / "recording-root-a3.ps1"
+        child.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\n"
+                         "Add-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT 'child-root-a3.log') -Value ('RepoRoot=' + $RepoRoot)\n"
+                         "Write-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n", encoding="utf-8")
+        log = self.case / "child-root-a3.log"
+        for spelled in ("\\repo", "/repo"):
+            with self.subTest(spelled=spelled):
+                self._reset_committed_case()
+                log.unlink(missing_ok=True)
+                args, e = self.batch_cmd([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", spelled, "-CommittedSpecScript", str(child), *self._hermetic_receipt_root())
+                r = self._run_from_ps_location(args, e, self.tmp, ROOT)
+                self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-1500:])
+                self.assertTrue(log.exists(), "the preflight child ran")
+                got = log.read_text(encoding="utf-8").splitlines()[0].split("=", 1)[1]
+                self.assertRegex(got, r"^[A-Za-z]:\\", f"the child was handed {got!r}, which is resolved on the process directory's drive")
+                self.assertEqual(got.lower(), (Path(str(self.tmp)).drive + "\\repo").lower())
+
+    # ---- r4 fix 2 (adversary r4 pass 11: A1, A2, advisory A3) ----
+    # A2: Sort-Object -Unique -CaseSensitive still compares by CULTURE, which ignores a zero-width character, so C:\offline\A and C:\offline\A<U+200B> (two directories) collapsed to one and git was never asked about the second.
+    def test_legspec_committed_r4c_a2_two_directories_that_differ_by_a_zero_width_character_are_both_asked_of_git(self) -> None:
+        plain = self.case / "ZWA"
+        odd = self.case / "ZWA\u200b"
+        plain.mkdir()
+        odd.mkdir()
+        (plain / "fake-umrun.ps1").write_bytes((self.tmp / "fake-umrun.ps1").read_bytes())
+        (odd / "fake-leg.ps1").write_bytes((self.tmp / "fake-leg.ps1").read_bytes())
+        # a directory that looks like a bare repository whose config git cannot read: git answers with a failure that is NOT "not a git repository"
+        (odd / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (odd / "objects").mkdir()
+        (odd / "refs").mkdir()
+        (odd / "config").write_text("[unterminated\n", encoding="utf-8")
+        self._reset_committed_case()
+        args, e = self.batch_cmd([self._COMMITTED_SPEC], *self._hermetic_receipt_root())
+        args[args.index("-UmRunScript") + 1] = str(plain / "fake-umrun.ps1")
+        args[args.index("-LegScript") + 1] = str(odd / "fake-leg.ps1")
+        self._assert_switch_refused_by_location("two directories one zero-width character apart", args, e, needle="git could not show that")
+
+    # A1: with no room before -DeadlineUtc nothing can start (every later gate refuses on the deadline), so the probe is not started either -- it used to be started with a one-second floor, after the deadline
+    def test_legspec_committed_r4c_a1_a_probe_is_not_started_when_no_room_is_left_before_the_deadline(self) -> None:
+        for label, deadline in (("a second ago", utc_iso(datetime.now(timezone.utc) - timedelta(seconds=1))), ("year 1", "0001-01-01T00:00:00Z")):
+            with self.subTest(deadline=label):
+                self._reset_committed_case()
+                args, e = self.batch_cmd([self._COMMITTED_SPEC], "-LocationProbeDelaySec", "600", "-DeadlineUtc", deadline, *self._hermetic_receipt_root())
+                t0 = time.monotonic()
+                r = subprocess.run(args, capture_output=True, text=True, timeout=150, env=e)
+                self.assertLess(time.monotonic() - t0, 60, r.stderr[-800:])
+                self.assertNotIn("could not be established", r.stderr, "a probe was started (and given up on) with no room left")
+                self.assertEqual(self.kinds(), [], "nothing claimed, leased, opened or run")
+                self.assertNotEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+
+    def test_legspec_committed_r4c_a1_the_probe_wait_ends_at_the_sampled_end_of_the_room(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        probe = text[text.index("$locationCapSec = "):text.index("$locationRefusal = $(if")]
+        for needle in ("-Clock", "-EndSec", "-EndIsBoundEnd"):
+            self.assertIn(needle, probe, f"the bounded read is not handed the caller's clock and end ({needle})")
+
+    # A3 (advisory): a PSDrive that shadows a real drive's letter (D: mapped to another directory) passed the "is this a drive of the host" test; the child would read the physical D:
+    def test_legspec_committed_r4c_a3_a_psdrive_shadowing_a_real_drive_letter_is_refused(self) -> None:
+        letter = next((c for c in "QPXYWVU" if not Path(f"{c}:\\").exists()), None)
+        if letter is None:
+            self.skipTest("no free drive letter for subst")
+        made = subprocess.run(["subst", f"{letter}:", str(self.tmp)], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest("cannot create a substituted drive here: " + made.stdout + made.stderr)
+        try:
+            for flag in ("-CommittedSpecRepoRoot", "-CommittedSpecScript"):
+                with self.subTest(seam=flag):
+                    self._reset_committed_case()
+                    args, e = self.batch_cmd([self._COMMITTED_SPEC], flag, f"{letter}:\\x", *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+                    runner_at = args.index("-File") + 1
+                    command = (f"& {{ New-PSDrive -Name {letter} -PSProvider FileSystem -Root '{psq(self.case)}' -Scope Local | Out-Null; & '{psq(args[runner_at])}' "
+                               + " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else f"'{psq(a)}'" for a in args[runner_at + 1:]) + " }; exit $LASTEXITCODE")
+                    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, timeout=300, env=e, cwd=str(ROOT))
+                    self._assert_nothing_claimed_or_leased(f"{flag} {letter}:\\x", r)
+                    self.assertIn("BATCH_USAGE SEAM_PATH_PSDRIVE", r.stderr)
+        finally:
+            subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True, text=True, timeout=60)
+
+    # ---- r5 (adversary r4 pass 12 A1 = Grok G5; G6 fail-closed) ----
+    # G5 (major, introduced): the committed-spec child was handed -TimeoutSec from a room sampled BEFORE the launch, and its FOUND answer was accepted with no look at -DeadlineUtc, so a parent descheduled between
+    # the sample and the launch started a child after the deadline and gave it a fresh wait. Every bounded child of the batch now goes through ONE helper that is handed the sampled stopwatch and end, starts nothing
+    # with no room left on it, and every preflight answer is refused (typed) when -DeadlineUtc has passed by the time it is judged.
+    def _g5_found_child(self, name: str) -> tuple[Path, Path]:
+        child = self.case / name
+        pid = self.case / (name + ".pid")
+        pid.unlink(missing_ok=True)
+        child.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\n"
+                         f"Set-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT '{pid.name}') -Value $PID\n"
+                         "Write-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n", encoding="utf-8")
+        return child, pid
+
+    def _assert_g5_refused(self, label: str, r: subprocess.CompletedProcess, code: str) -> None:
+        out = f"{label}: " + r.stdout[-1500:] + r.stderr[-1500:]
+        self.assertEqual(r.returncode, 2, out)
+        self.assertIn(f"BATCH_USAGE {code}", r.stderr, out)
+        self.assertEqual(self.kinds(), [], out)
+        self.assertFalse(self.claim_path.exists(), out)
+        self.assertFalse((self.run_dir / "batches.jsonl").exists(), out)
+
+    def test_legspec_committed_r5_g5_a_child_that_would_start_past_the_deadline_is_not_started(self) -> None:
+        child, pid = self._g5_found_child("g5-launch.ps1")
+        self._reset_committed_case()
+        deadline = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=16))
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), "-BoundedChildLaunchDelaySec", "20", "-DeadlineUtc", deadline, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self._assert_g5_refused("launch past the deadline", r, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT")
+        self.assertFalse(pid.exists(), "the committed-spec child was started after -DeadlineUtc")
+
+    def test_legspec_committed_r5_g5_a_found_answer_seen_after_the_deadline_is_refused(self) -> None:
+        child, pid = self._g5_found_child("g5-return.ps1")
+        self._reset_committed_case()
+        deadline = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=24))
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), "-BoundedChildReturnDelaySec", "28", "-DeadlineUtc", deadline, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self._assert_g5_refused("FOUND after the deadline", r, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT")
+        self.assertIn("after -DeadlineUtc", r.stderr)
+
+    def test_legspec_committed_r8_a2_a_found_answer_seen_after_the_sampled_end_is_a_timeout_with_the_run_deadline_still_ahead(self) -> None:
+        """r8 (adversary r8 pass 18 A2): the helper judged an answer late only against -NotAfterUtc (the run deadline), so a child answer in hand after the SAMPLED END (here the 120 s cap) with the deadline still ten minutes
+        ahead was accepted: FOUND passed the preflight. An answer seen after the end it was sampled for is a timeout, whatever the deadline says."""
+        child, pid = self._g5_found_child("r8-a2-return.ps1")
+        self._reset_committed_case()
+        deadline = utc_iso(datetime.now(timezone.utc) + timedelta(minutes=10))
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), "-BoundedChildReturnDelaySec", "122", "-DeadlineUtc", deadline, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self._assert_g5_refused("FOUND after the sampled end, deadline ahead", r, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT")
+        self.assertIn("did not answer", r.stderr)
+        self.assertNotIn("after -DeadlineUtc", r.stderr)
+
+    # r9 (Grok G13 = adversary r9 pass 19 A2): the helper turned an answer seen after the sampled end into a timeout and killed nothing, passing the module's killConfirmed=$true through, so a descendant of the answered
+    # root outlived a timeout reported as a confirmed kill. The child here starts a hidden descendant (through ShellExecute, so it inherits no handle and holds none of the test's pipes) and then answers FOUND.
+    def _g13_child_with_descendant(self, name: str) -> tuple[Path, Path]:
+        child = self.case / name
+        desc = self.case / (name + ".desc.pid")
+        desc.unlink(missing_ok=True)
+        child.write_text("param([string]$LegScript, [string]$RepoRoot, [string]$LegSpecSha256)\n"
+                         "$d = Join-Path $env:FAKE_LEG_ROOT 'DESCPID'\n"
+                         "Remove-Item -LiteralPath $d -ErrorAction SilentlyContinue\n"
+                         "$psi = [Diagnostics.ProcessStartInfo]::new('pwsh'); $psi.UseShellExecute = $true; $psi.WindowStyle = 'Hidden'\n"
+                         "$psi.Arguments = '-NoProfile -Command \"Set-Content -LiteralPath ''' + $d + ''' -Value $PID; Start-Sleep 600\"'\n"
+                         "[void][Diagnostics.Process]::Start($psi)\n"
+                         "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                         "while (-not (Test-Path -LiteralPath $d) -and $sw.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }\n"
+                         "Write-Output 'DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x'\nexit 0\n".replace("DESCPID", desc.name), encoding="utf-8")
+        return child, desc
+
+    @staticmethod
+    def _pid_is_alive(pid: int) -> bool:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+        return f'"{pid}"' in out
+
+    def _descendant_pid(self, desc: Path) -> int:
+        self.assertTrue(desc.exists(), "the descendant never started: the test proves nothing")
+        pid = int(desc.read_text(encoding="utf-8-sig").strip())
+        self.addCleanup(lambda: subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True))
+        return pid
+
+    def test_legspec_committed_r9_a2_g13_an_answer_seen_after_the_sampled_end_kills_the_tree_of_the_answered_root(self) -> None:
+        child, desc = self._g13_child_with_descendant("r9-g13-kill.ps1")
+        self._reset_committed_case()
+        deadline = utc_iso(datetime.now(timezone.utc) + timedelta(minutes=10))
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), "-BoundedChildReturnDelaySec", "122", "-DeadlineUtc", deadline, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self._assert_g5_refused("FOUND after the sampled end, descendant alive", r, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT")
+        pid = self._descendant_pid(desc)
+        # r10 (Grok G14): the root had already exited when the helper made this kill, so it is root-only: the descendant of the root is still swept (below), but the kill is never reported confirmed from the root alone
+        self.assertIn("kill UNCONFIRMED", r.stderr)
+        self.assertNotIn("kill confirmed", r.stderr)
+        for _ in range(50):
+            if not self._pid_is_alive(pid):
+                break
+            time.sleep(0.2)
+        self.assertFalse(self._pid_is_alive(pid), "the kill of the answered root's tree left a direct descendant of the root running (pid %d)" % pid)
+        text = RUNNER.read_text(encoding="utf-8")
+        helper = text[text.index("function Invoke-BatchBoundedChild"):text.index("function Get-UnconfirmedKillText")]
+        self.assertNotIn("killConfirmed = $r.killConfirmed;", helper, "the helper copies the module's confirmation into a timeout it made itself")
+        self.assertIn(".Kill($true)", helper, "the branch that turns an answer into a timeout kills the tree itself")
+
+    def test_legspec_committed_r9_a2_g13_an_answer_after_the_sampled_end_whose_kill_cannot_be_made_is_reported_unconfirmed(self) -> None:
+        child, desc = self._g13_child_with_descendant("r9-g13-unconfirmed.ps1")
+        self._reset_committed_case()
+        deadline = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=26))
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), "-BoundedChildReturnDelaySec", "30", "-BoundedChildKillFails", "-DeadlineUtc", deadline, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self._assert_g5_refused("FOUND after the sampled end, the kill fails", r, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT")
+        pid = self._descendant_pid(desc)
+        self.assertIn("kill UNCONFIRMED", r.stderr)
+        self.assertNotIn("kill confirmed", r.stderr)
+        self.assertTrue(self._pid_is_alive(pid), "the seam made the kill fail, so the descendant must still be there (the test proves the report, not a kill)")
+
+    def test_legspec_committed_r10_g14_a_late_answer_whose_root_and_intermediate_parent_exited_is_root_only_and_never_a_confirmed_kill(self) -> None:
+        """r10 (Grok G14 = adversary r9 pass 20/21 A1): the helper's late-answer branch killed an already-exited root and read killConfirmed from the root's HasExited, so an orphaned grandchild ran on under "kill confirmed".
+        The same fixture the module test builds (root exited, intermediate exited, grandchild orphaned and alive) must read kill UNCONFIRMED here, and the helper records the root's state BEFORE the kill (killScope root-only)."""
+        d = self.case / "r10-g14-orphan"
+        pid_file = d / "grandchild.pid"
+        root = write_orphan_fixture(d, pid_file, answer="DV_LEGSPEC_COMMITTED FOUND path=x head=0 root=x")
+        self.addCleanup(lambda: pid_file.exists() and kill_tree(grandchild_pid(pid_file)))
+        self._reset_committed_case()
+        deadline = utc_iso(datetime.now(timezone.utc) + timedelta(minutes=10))
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecScript", str(root), "-BoundedChildReturnDelaySec", "122", "-DeadlineUtc", deadline, *self._hermetic_receipt_root(), OMIT_DEFAULTS=self._SKIP)
+        self._assert_g5_refused("FOUND after the sampled end, orphaned grandchild alive", r, "COMMITTED_SPEC_PREFLIGHT_TIMEOUT")
+        self.assertTrue(pid_file.exists(), "the fixture's grandchild never started: the test proves nothing")
+        self.assertTrue(pid_is_alive(grandchild_pid(pid_file)), "the fixture's orphaned grandchild is gone, so the case under test was not built")
+        self.assertIn("kill UNCONFIRMED", r.stderr, "a kill made after the root had exited was reported confirmed from the root alone while a grandchild ran on")
+        self.assertNotIn("kill confirmed", r.stderr)
+        text = RUNNER.read_text(encoding="utf-8")
+        helper = text[text.index("function Invoke-BatchBoundedChild"):text.index("function Get-UnconfirmedKillText")]
+        code = "\n".join(l for l in helper.splitlines() if not l.lstrip().startswith("#"))
+        self.assertLess(code.index("$rootExitedBeforeKill = [bool]($r.process -and $r.process.HasExited)"), code.index("$r.process.Kill($true)"), "the root's state is read before the helper's kill")
+        self.assertIn("-not $rootExitedBeforeKill) { [void]$r.process.WaitForExit(", code, "a root that had exited before the kill is never confirmed from its own HasExited")
+        self.assertIn("'root-only'", code)
+        unconfirmed = text[text.index("function Get-UnconfirmedKillText"):text.index("function Get-KilledAtStartText")]
+        self.assertIn("root-only", unconfirmed, "the unconfirmed-kill wording says the root alone was checked")
+
+    def test_legspec_committed_r5_g5_the_export_budget_siblings_are_bounded_by_the_same_sampled_end(self) -> None:
+        pid = self.case / "g5-budget.pid"
+        pid.unlink(missing_ok=True)
+        fake = self.case / "g5-budget.ps1"
+        fake.write_text("param([switch]$PreflightBudgetOnly, [string]$ClipId, [string]$Format, [int]$MaxFrames)\n"
+                        f"Set-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT '{pid.name}') -Value $PID\n[pscustomobject]@{{ jobTimeoutSec = 1 }}\n", encoding="utf-8")
+        spec = self.case / "g5-export.json"
+        spec.write_text((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"), encoding="utf-8")
+        self._reset_committed_case()
+        r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-BoundedChildLaunchDelaySec", "20", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=16)))
+        self._assert_g5_refused("export budget child past the deadline", r, "EXPORT_BUDGET_PREFLIGHT_TIMEOUT")
+        self.assertFalse(pid.exists(), "the export budget child was started after -DeadlineUtc")
+        self._reset_committed_case()
+        r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-BoundedChildReturnDelaySec", "28", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=24)))
+        self._assert_g5_refused("export budget answer after the deadline", r, "EXPORT_BUDGET_PREFLIGHT_TIMEOUT")
+        self.assertIn("after -DeadlineUtc", r.stderr)
+
+    def test_legspec_committed_r5_g5_no_bounded_child_in_the_batch_is_started_outside_the_one_helper(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.index("function Invoke-BatchBoundedChild")
+        end = text.index("\nfunction ", start + 10)
+        rest = text[:start] + text[end:]
+        code = "\n".join(l for l in rest.splitlines() if not l.lstrip().startswith("#"))
+        bare = re.findall(r"Invoke-VenueBoundedProcess\b[^\n]*", code)
+        self.assertEqual(bare, [], "a bounded child is started without the one helper that re-samples its end: " + "; ".join(bare)[:600])
+        helper = text[start:end]
+        for needle in ("$EndSec - $Clock.Elapsed.TotalSeconds", "-TimeoutSec $boundSec", "Invoke-VenueBoundedProcess"):
+            self.assertIn(needle, helper)
+        self.assertGreaterEqual(len(re.findall(r"Invoke-BatchBoundedChild -FilePath", code)), 4, "the three preflight children and the leg all go through the helper")
+        self.assertEqual(len(re.findall(r"\$(?:bp|fp)\.late\b", code)), 3, "each of the three preflight answers is refused when it is late")
+
+    # r5 fix (adversary r5 pass 13 A1, A2). A1: the helper's -AtLeastOneSec turned an expired sampled end back into a 1 s bound, and a caller that did not pass it inherited it from PSDefaultParameterValues: no caller can ask for
+    # a child past the end it sampled. A2: the leg launch was handed no deadline, so a parent delayed after the launch guard started a leg after -DeadlineUtc; every caller now hands the run deadline as -StartBeforeUtc.
+    def test_legspec_committed_r5_a1_the_helper_never_restores_a_bound_the_sampled_end_has_used_up(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.index("function Invoke-BatchBoundedChild")
+        helper = text[start:text.index("\nfunction ", start + 10)]
+        self.assertNotIn("AtLeastOneSec", text)
+        self.assertNotRegex(helper, r"\$boundSec\s*=\s*1\b")
+        for call in re.findall(r"Invoke-BatchBoundedChild -FilePath[^\n]*", "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))):
+            self.assertIn("-StartBeforeUtc $deadline", call, "every bounded child is handed the run deadline it may not be started after: " + call[:200])
+
+    def test_legspec_committed_r5_a2_a_leg_is_not_started_when_the_run_deadline_passed_after_the_launch_guard(self) -> None:
+        self._reset_committed_case()
+        r = self.run_batch([self.specs[0]], "-BoundedChildLaunchDelaySec", "50", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45)))
+        out = r.stdout[-1500:] + r.stderr[-1500:]
+        self.assertEqual([k for k in self.kinds() if k.startswith("LEG:")], [], "a leg was started after -DeadlineUtc: " + out)
+        self.assertEqual(r.returncode, 3, out)
+        self.assertIn("DEADLINE", r.stdout, out)
+
+    # r6 (Grok G8, defect): the ROOM branch at the leg launch (under 1 s of the lease left when the helper samples it) set endReason LEASE_REMAINING_SHORT but not $launchShort, so on a FRESH lease (legsAttempted 0,
+    # no probe retry, no thermal wait) the batch-end retype read it as "a leg budget no lease can hold" and stopped LEG_BUDGET_EXCEEDS_LEASE with exit 2. The launch delay (the descheduled parent) uses the lease up
+    # between the launch guard and the helper's sample: the batch ends room-short, the leg goes to the next batch (a fresh lease), and nothing is retyped.
+    def test_legspec_committed_r6_g8_a_room_return_at_the_leg_launch_on_a_fresh_lease_is_a_short_end_not_a_leg_budget_stop(self) -> None:
+        self._reset_committed_case()
+        r = self.run_batch([self.specs[0]], "-BoundedChildLaunchDelaySec", "66", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=420)), FAKE_LEASE_REMAIN="66,2700")
+        out = r.stdout[-2500:] + r.stderr[-2500:]
+        self.assertNotIn("LEG_BUDGET_EXCEEDS_LEASE", r.stdout + r.stderr + (self.run_dir / "batch.log").read_text(encoding="utf-8"), out)
+        self.assertEqual(r.returncode, 0, out)
+        b1, b2 = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsAttempted"], b1["probeRetries"], b1["thermalWaits"], b2["endReason"], b2["legsCounted"]), ("LEASE_REMAINING_SHORT", 0, 0, 0, "ALL_LEGS_DONE", 1), out)
+        self.assertIn("s of the lease were left after the launch guard", b1["endDetail"])
+
+    # r6 (Grok G10): a child that came to life after -StartBeforeUtc (the parent descheduled just before Process.Start) WAS started and is killed at once. It was reported notStarted with reason DEADLINE, and killConfirmed
+    # could be $false, so the leg went back in the queue and logged "no leg launched" with a child possibly still running. It is KILLED_AT_START now (the pid and killConfirmed travel with it).
+    def _g10_leg_run(self, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, str]:
+        self._reset_committed_case()
+        r = self.run_batch([self.specs[0]], "-BoundedChildStartDelaySec", "50", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45)), *extra, **env)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
+        return r, log
+
+    def test_legspec_committed_r6_g10_a_leg_killed_at_start_with_an_unconfirmed_kill_is_a_launched_leg_that_stops_the_run(self) -> None:
+        r, log = self._g10_leg_run("-BoundedChildKillFails")
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (3, "LEG_KILL_UNCONFIRMED"), out)
+        [leg] = res["legs"]
+        self.assertEqual((leg["status"], leg["class"], leg["killConfirmed"]), ("LEG_FAILED", "KILL_UNCONFIRMED", False), out)
+        self.assertGreater(int(leg["childPid"]), 0, out)
+        [b] = self.batches()
+        self.assertEqual(b["legsAttempted"], 1, "the leg was started: it is never un-counted\n" + out)
+        self.assertEqual(b["endReason"], "LEG_KILL_UNCONFIRMED", out)
+        line = [l for l in log.splitlines() if "KILLED_AT_START" in l or "kill UNCONFIRMED" in l]
+        self.assertTrue(line and all("no leg launched" not in l for l in line), out)
+        self.assertEqual([x for x in res["legs"] if x["status"] == "NOT_RUN"], [], "the leg is not put back in the queue\n" + out)
+
+    def test_legspec_committed_r6_g10_a_leg_killed_at_start_with_a_confirmed_kill_stops_on_the_deadline_and_says_the_child_was_started(self) -> None:
+        r, log = self._g10_leg_run(INJECT_PROCESS_LISTING="1")   # r18 (sol/fable r17 B1): a CONFIRMED kill needs the tree seen gone, so the process listing is injected
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (3, "DEADLINE"), out)
+        # r6 fix (adversary r6 pass 15 A3): a child that was started and killed is a launched leg even when the kill is confirmed: a LEG_FAILED row (class KILLED_AT_START), counted as attempted, never NOT_RUN
+        [leg] = res["legs"]
+        self.assertEqual((leg["status"], leg["class"], leg["killConfirmed"], leg["lateKind"]), ("LEG_FAILED", "KILLED_AT_START", True, "DEADLINE"), out)
+        [b] = self.batches()
+        self.assertEqual((b["legsAttempted"], b["endReason"]), (1, "DEADLINE"), out)
+        self.assertEqual((res["notRun"], res["failed"]), (0, 1), out)
+        dl = [l for l in log.splitlines() if " DEADLINE batch=" in l and "phase=launch" in l]
+        self.assertEqual(len(dl), 1, out)
+        self.assertIn("was started", dl[0])
+        self.assertIn("killed", dl[0])
+        self.assertIn("kill confirmed", dl[0])
+        self.assertNotIn("no leg launched", dl[0])
+
+    # r12 (Grok G21 = behavioral rows for adversary r11 pass 23 A1): a leg killed at its start keeps what it printed, and the agent job it named is asked to cancel. The child is held at the launch past the run deadline
+    # (-BoundedChildStartDelaySec), started late and "killed" with -BoundedChildKillFails (the kill is not made, so the fake leg runs on to the end and its stdout is whole: a kill that lands within milliseconds of Process.Start
+    # races the child's own startup and could not prove a printed id deterministically). The row is KILL_UNCONFIRMED through the same KILLED_AT_START branch; the batch's own text for the killed leg is checked too.
+    def _g21a_job_id(self) -> str:
+        return f"dve-fx-a-bachelor-cpu-2026102300000{0}-lb{self.batches()[0]['token']}"   # the id FAKE_LEG prints for its first call ($k = 0)
+
+    def test_legspec_committed_r12_g21a_a_leg_killed_at_start_that_printed_its_job_id_keeps_the_id_and_the_fake_share_gets_the_cancel_request(self) -> None:
+        r, log = self._g10_leg_run("-BoundedChildKillFails")
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (3, "LEG_KILL_UNCONFIRMED"), out)
+        [row] = self.batches()[0]["legs"]
+        job = self._g21a_job_id()
+        self.assertEqual((row["status"], row["class"], row["lateKind"]), ("LEG_FAILED", "KILL_UNCONFIRMED", "DEADLINE"), out)
+        self.assertEqual(row["jobId"], job, "the row must carry the job id the killed leg printed (its health probe's id is never the one)\n" + out)
+        self.assertEqual(row["cancel"], "REQUESTED", "cancel is the state the share returned for the request\n" + out)
+        self.assertTrue((self.share / "cancel" / f"{job}.cancel").exists(), "no cancel request file exists for the killed leg's agent job\n" + out)
+        self.assertEqual(sorted(p.name for p in (self.share / "cancel").glob("*-health.cancel")), [], "the health probe's job is never asked to cancel")
+
+    def test_legspec_committed_r12_g21a_the_cancel_state_is_the_one_the_share_returns_not_a_constant(self) -> None:
+        shutil.rmtree(self.share / "cancel")   # the agent creates the cancel folder; without it Request-VenueJobCancel answers UNKNOWN ('the agent share has no cancel folder')
+        r, log = self._g10_leg_run("-BoundedChildKillFails")
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        [row] = self.batches()[0]["legs"]
+        self.assertEqual((row["jobId"], row["cancel"]), (self._g21a_job_id(), "UNKNOWN"), out)
+        self.assertFalse((self.share / "cancel").exists(), "the cancel folder is the agent's: it is never created by the batch\n" + out)
+
+    def test_legspec_committed_r12_g21a_a_killed_leg_that_printed_no_job_id_gives_unknown_and_asks_nothing_to_cancel(self) -> None:
+        for mode in ("none", "health"):   # nothing printed, and only the health probe's id (which the batch never cancels)
+            with self.subTest(printed=mode):
+                r, log = self._g10_leg_run("-BoundedChildKillFails", FAKE_LEG_PRINT_IDS=mode)
+                out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+                [row] = self.batches()[0]["legs"]
+                self.assertEqual((row["class"], row["cancel"]), ("KILL_UNCONFIRMED", "UNKNOWN"), out)
+                self.assertFalse(row["jobId"], f"a job id was invented for a leg that named none ({mode}): {row['jobId']!r}\n" + out)
+                self.assertEqual(sorted(p.name for p in (self.share / "cancel").glob("*.cancel")), [], "a cancel request was written although the leg named no agent job\n" + out)
+
+    # r7 (Grok G11): the ROOM-late KILLED_AT_START branches at the leg launch (lateKind ROOM: the LEASE's sampled end, not the run deadline, was spent between the helper's check and Process.Start). The start-delay seam
+    # holds the parent just before Process.Start for as long as the 66 s lease lasts (the run deadline is 10 min away, so lateKind is ROOM and never DEADLINE): the child is started, then killed at once.
+    def _g11_room_late_run(self, specs: list[Path], *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, str]:
+        self._reset_committed_case()
+        r = self.run_batch(specs, "-BoundedChildStartDelaySec", "66", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=600)), *extra, FAKE_LEASE_REMAIN="66,2700", **env)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8") if (self.run_dir / "batch.log").exists() else ""
+        return r, log
+
+    def test_legspec_committed_r7_g11_a_leg_killed_at_start_for_the_leases_room_with_an_unconfirmed_kill_stops_the_run_with_exit_7(self) -> None:
+        r, log = self._g11_room_late_run([self.specs[0]], "-BoundedChildKillFails")
+        out = r.stdout[-2500:] + r.stderr[-2500:] + log[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (7, "LEG_KILL_UNCONFIRMED"), out)
+        [leg] = res["legs"]
+        self.assertEqual((leg["status"], leg["class"], leg["killConfirmed"], leg["lateKind"]), ("LEG_FAILED", "KILL_UNCONFIRMED", False, "ROOM"), out)
+        self.assertGreater(int(leg["childPid"]), 0, out)
+        [b] = self.batches()
+        self.assertEqual((b["legsAttempted"], b["endReason"]), (1, "LEG_KILL_UNCONFIRMED"), "the leg was started: it is never un-counted\n" + out)
+        self.assertIn("with the lease's sampled end already used up", b["endDetail"], out)
+        self.assertIn("kill UNCONFIRMED", b["endDetail"], out)
+        self.assertEqual((res["notRun"], res["failed"]), (0, 1), "the killed leg is not put back in the queue\n" + out)
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "no second lease is opened while a child may still be running\n" + out)
+        self.assertTrue([l for l in log.splitlines() if "KILL_UNCONFIRMED" in l and "reason=KILLED_AT_START" in l and "no leg launched" not in l], out)
+
+    def test_legspec_committed_r7_g11_a_leg_killed_at_start_for_the_leases_room_with_a_confirmed_kill_ends_the_batch_short_and_the_next_batch_runs_the_rest(self) -> None:
+        r, log = self._g11_room_late_run(self.specs[:2], INJECT_PROCESS_LISTING="1")   # r18 (sol/fable r17 B1): a CONFIRMED kill needs the tree seen gone, so the process listing is injected
+        out = r.stdout[-3000:] + r.stderr[-2500:] + log[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual(r.returncode, 7, out)
+        self.assertIsNone(res["stopReason"], "no stop: the run goes on\n" + out)
+        b1, b2 = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("LEASE_REMAINING_SHORT", 1), "the leg was started: it is never un-counted\n" + out)
+        [row] = b1["legs"]
+        self.assertEqual((row["status"], row["class"], row["killConfirmed"], row["lateKind"]), ("LEG_FAILED", "KILLED_AT_START", True, "ROOM"), out)
+        self.assertGreater(int(row["childPid"]), 0, out)
+        self.assertIn("with the lease's sampled end already used up", b1["endDetail"], out)
+        self.assertIn("kill confirmed", b1["endDetail"], out)
+        self.assertEqual((b2["endReason"], b2["legsCounted"], b2["legsAttempted"]), ("ALL_LEGS_DONE", 1, 1), "the next batch runs the remaining leg\n" + out)
+        self.assertEqual([x["status"] for x in res["legs"]], ["LEG_FAILED", "RAN"], out)
+        self.assertEqual((res["notRun"], res["failed"], res["counted"]), (0, 1, 1), out)
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 2, out)
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:fx-b:")]), 1, "the remaining leg ran once, in the second lease\n" + out)
+        self.assertTrue([l for l in log.splitlines() if "LEG_FAILED" in l and "class=KILLED_AT_START" in l and "kill confirmed" in l], out)
+
+    # r7 (Grok G11 prevention): every typed end of the batch script is named by at least one batch test, or is on the module-level allowlist with the card that owes its test.
+    def test_legspec_committed_r7_g11_every_stop_and_end_pair_of_the_batch_script_is_named_by_a_batch_test_or_is_on_the_allowlist(self) -> None:
+        stops, ends, odd = _g11_pairs(RUNNER.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(set(odd) - set(_G11_DYNAMIC_FORMS)), [], "the scan cannot read a typed end of the batch script: teach _g11_pairs the form, write the end in a form it reads, or add its exact call text to _G11_DYNAMIC_FORMS with the card that owes its test")
+        self.assertEqual(sorted(set(_G11_DYNAMIC_FORMS) - set(odd)), [], "a dynamic form on the allowlist is no longer in the script: remove its row")
+        named_stops, named_ends = _g11_named_pairs(Path(__file__).read_text(encoding="utf-8"), stops, ends)
+        self.assertGreaterEqual((len(stops), len(ends)), (15, 19), "the scan went blind: " + repr((sorted(stops), sorted(ends))))
+        new_stops = sorted(stops - named_stops - set(_G11_UNNAMED_STOPS))
+        new_ends = sorted(ends - named_ends - set(_G11_UNNAMED_ENDS))
+        self.assertEqual((new_stops, new_ends), ([], []), "a branch of Invoke-VenueLeaseBatch.ps1 has no batch test naming it: write one (a test that asserts the run's end reason or stop reason and, for a stop, its exit code), "
+                         "or add it to _G11_UNNAMED_* with the card that owes the test")
+        self.assertEqual((sorted((stops & named_stops) & set(_G11_UNNAMED_STOPS)), sorted((ends & named_ends) & set(_G11_UNNAMED_ENDS))), ([], []), "an allowlisted pair is named by a test now: remove its row")
+        self.assertEqual((sorted(set(_G11_UNNAMED_STOPS) - stops), sorted(set(_G11_UNNAMED_ENDS) - ends)), ([], []), "an allowlisted pair is no longer in the script: remove its row")
+        for card in (*_G11_UNNAMED_STOPS.values(), *_G11_UNNAMED_ENDS.values(), *_G11_DYNAMIC_FORMS.values()):
+            self.assertRegex(card, r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+-\d+$", "each allowlist row names a successor card id")
+
+    def test_legspec_committed_r7_g11_the_pair_scan_sees_a_new_branch_and_a_test_that_only_names_its_sibling(self) -> None:
+        script = ("function Set-Stop([string]$Reason, [int]$Code) { $script:stopReason = $Reason }\n"
+                  "$b.endReason = 'SIBLING_END'; Set-Stop 'SIBLING_STOP' 3\n"
+                  "$B.EndReason  =  \"NEW_END\"\n"
+                  "set-stop \"SIBLING_STOP\" 9\n"
+                  "Set-Stop 'DYNAMIC_STOP' $(if ($x -ceq 'ROOM') { 7 } else { 3 })\n"
+                  "# Set-Stop 'COMMENTED_STOP' 5\n")
+        stops, ends, odd = _g11_pairs(script)
+        self.assertEqual((stops, ends, odd), ({("SIBLING_STOP", 3), ("SIBLING_STOP", 9), ("DYNAMIC_STOP", 7), ("DYNAMIC_STOP", 3)}, {"SIBLING_END", "NEW_END"}, []),
+                         "a double-quoted reason and a lower-case Set-Stop are read like the usual spelling")
+        _s, _e, odd = _g11_pairs(script + "Set-Stop $reason 4\n$b.endReason = $why\n$batch.endReason = 'OTHER_VARIABLE'\n$script:b.endReason = 'SCOPED'\n$b['endReason'] = 'INDEXED'\n")
+        self.assertEqual(odd, ["$b.endReason = $why", "$b['endReason'] = 'INDEXED'", "$batch.endReason = 'OTHER_VARIABLE'", "$script:b.endReason = 'SCOPED'", "Set-Stop $reason 4"], "a form the recognisers cannot read is reported, never skipped: " + repr(odd))
+        tests = ("\n    def test_sibling(self):\n"
+                 "        self.assertEqual((r.returncode, res[\"stopReason\"]), (3, \"SIBLING_STOP\"))\n"
+                 "        self.assertEqual(b[\"endReason\"], \"SIBLING_END\")\n"
+                 "        self.assertNotIn(\"NEW_END\", b[\"endReason\"])\n"
+                 "\n    def test_dynamic(self):\n"
+                 "        self.assertEqual(r.returncode, 7)\n"
+                 "        self.assertEqual(res[\"stopReason\"], \"DYNAMIC_STOP\")\n"
+                 "\n    def test_no_end_read(self):\n"
+                 "        self.assertEqual(x, \"NEW_END\")\n")
+        named_stops, named_ends = _g11_named_pairs(tests, stops, ends)
+        self.assertEqual(named_stops, {("SIBLING_STOP", 3), ("DYNAMIC_STOP", 7)}, "the (SIBLING_STOP, 9) branch and the (DYNAMIC_STOP, 3) branch are named by no test")
+        self.assertEqual(named_ends, {"SIBLING_END"}, "a negative assertion, or a method that reads no end, does not name a branch")
+
+    def test_legspec_committed_r9_a3_a_quoted_or_parenthesised_member_name_of_the_end_is_read_or_reported(self) -> None:
+        """r9 (adversary r9 pass 19 A3): PowerShell takes `$b."endReason" = ...`, `$b.'endReason' = ...` and `$b.('endReason') = ...` as the same assignment as `$b.endReason = ...`; the end recogniser read only the plain
+        spelling and the odd-form recogniser only `.endReason` and `['endReason']`, so the three above were in neither list and a typed end written that way was silently skipped by the coverage gate."""
+        script = ("$b.endReason = 'PLAIN_END'\n$b.\"endReason\" = 'QUOTED_END'\n$b.'endReason' = 'SINGLE_END'\n$b.('endReason') = 'PAREN_END'\n$b.(\"end\" + \"Reason\") = 'BUILT_END'\n$script:b.(\"endReason\") = 'SCOPED_END'\n"
+                  "if ($b.endReason -eq 'X') { }\n$other.('endReason') = 'NOT_THE_BATCH'\n")
+        _stops, ends, odd = _g11_pairs(script)
+        self.assertEqual(ends, {"PLAIN_END"})
+        self.assertEqual(odd, sorted(["$b.\"endReason\" = 'QUOTED_END'", "$b.'endReason' = 'SINGLE_END'", "$b.('endReason') = 'PAREN_END'", "$b.(\"end\" + \"Reason\") = 'BUILT_END'",
+                                      "$script:b.(\"endReason\") = 'SCOPED_END'", "$other.('endReason') = 'NOT_THE_BATCH'"]), "every spelling of the assignment is read or reported: " + repr(odd))
+
+    def test_legspec_committed_r6_g10_a_preflight_child_killed_at_start_is_a_started_and_killed_refusal_never_a_not_started_one(self) -> None:
+        child, _pid = self._g5_found_child("g10-committed.ps1")
+        spec = self.case / "g10-export.json"
+        spec.write_text((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"), encoding="utf-8")
+        fake = self.case / "g10-budget.ps1"
+        fake.write_text("param([switch]$PreflightBudgetOnly, [string]$ClipId, [string]$Format, [int]$MaxFrames)\n[pscustomobject]@{ jobTimeoutSec = 1 }\n", encoding="utf-8")
+        # r19 (hosted run 46251780162 heavy 10/14): three cases. "1": the listing shows the child gone, so the kill is confirmed (the batch's own listing, so the 1500 ms preflight cleanup is not
+        # spent on a host-wide census). "ghost": the SAME run on the same hold and room, but the listing keeps showing the child it saw: the kill reads UNCONFIRMED, so the listing, not host speed,
+        # decides the outcome. "" with -BoundedChildKillFails: the kill is not made, unconfirmed whatever the census (kept from r6).
+        # PREFLIGHT-2 r3 (sol r22 B1, catalogue F-03): a late-start child has no early record, so its tree is recorded at the kill under the preflight's ONE cleanup budget
+        # ($script:ExportBudgetPreflightCleanupMs, 1500 ms), and VenueChain.psm1 grants that scan floor((1500 - elapsed - 100) / 1000) whole seconds: a parent descheduled 400 ms or more after
+        # the cleanup starts gets a 0 s grant, no tree, killConfirmed False, and the correct "kill UNCONFIRMED" failed the confirmed row on a loaded runner. The confirmed row and its ghost
+        # twin (the two differ only in the listing) run a copy of the runner whose preflight cleanup is 8000 ms, the confirm floor plus the margin r2 gave the chain-runner rows (a 7 s grant
+        # after a 450 ms pause). The product's 1500 ms is unchanged: under it a late-start confirmation is load-dependent BY DESIGN and reads UNCONFIRMED when the grant is lost (honest, typed).
+        # The kill-fails row keeps the real runner: it is unconfirmed whatever the grant, and its 16 s room cannot spare 8 s of cleanup. The kill is still made at the start bound (KILLED_AT_START).
+        wide = self._patched_runner("$script:ExportBudgetPreflightCleanupMs = 1500", "$script:ExportBudgetPreflightCleanupMs = 8000")
+        for fails, listing in ((False, "1"), (False, "ghost"), (True, "")):
+            tail = "kill confirmed" if listing == "1" else "kill UNCONFIRMED"
+            self.runner = RUNNER if fails else wide
+            for label, args, code in (("committed-spec", ([self._COMMITTED_SPEC], "-CommittedSpecScript", str(child), *self._hermetic_receipt_root()), "COMMITTED_SPEC_PREFLIGHT_TIMEOUT"),
+                                      ("export budget", ([spec], "-ExportBudgetScript", str(fake)), "EXPORT_BUDGET_PREFLIGHT_TIMEOUT")):
+                with self.subTest(preflight=label, killFails=fails, listing=listing):
+                    self._reset_committed_case()
+                    # r18 (sol/fable r17 B1, found by the loaded-host rerun): a confirmed kill needs 5 s or more GRANTED (a grant under 5 s records no tree, so its kill is never confirmed), and the grant is what the 16 s room
+                    # leaves after the batch's own start-up, which a loaded host eats. The confirmed-kill case takes the same 50 s hold / 45 s room as _g10_leg_run; a kill that fails is unconfirmed whatever the grant.
+                    # (r19: the ghost case takes the confirmed case's hold and room too, so the two differ only in the listing)
+                    hold, room = ("20", 16) if fails else ("50", 45)
+                    extra = ("-BoundedChildStartDelaySec", hold, "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=room)), *(["-BoundedChildKillFails"] if fails else []))
+                    r = self.run_batch(*args[:1], *args[1:], *extra, OMIT_DEFAULTS=self._SKIP if label == "committed-spec" else "", INJECT_PROCESS_LISTING=listing)   # r18 (sol/fable r17 B1): the confirmed-kill case injects the process listing; a kill that fails is unconfirmed whatever the census
+                    self._assert_g5_refused(label, r, code)
+                    self.assertIn("was started", r.stderr)
+                    self.assertIn("killed", r.stderr)
+                    self.assertIn(tail, r.stderr)
+                    self.assertNotIn("was not started", r.stderr)
+
+    def _run_with_resolve_path_stub(self, stub_body: str, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, float]:
+        """r19 (adversary r19 pass 29 A1, A2): the unchanged runner, run in a session whose Resolve-Path is a stub (stub_body runs first; a path it lets through is resolved by the real cmdlet)."""
+        args, e = self.batch_cmd(None, *extra, **env)
+        wrapper = self.case / "resolve-path-stub.ps1"
+        wrapper.write_text("function global:Resolve-Path {\n    [CmdletBinding()] param([string]$LiteralPath)\n" + stub_body
+                           + "    Microsoft.PowerShell.Management\\Resolve-Path -LiteralPath $LiteralPath\n}\n" + f"& '{self.runner}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
+        args = [*args[:at], str(wrapper), *args[at + 1:]]
+        t0 = time.monotonic()
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        return r, time.monotonic() - t0
+
+    def test_legspec_committed_r19_a1_a_script_path_on_a_share_that_holds_its_resolution_never_holds_the_batch(self) -> None:
+        """r19 (adversary r19 pass 29 A1): -UmRunScript / -QuietScript / -LegScript were made full with Resolve-Path, which asks the file system, before any bound or -DeadlineUtc governs the run: a share
+        that held the request held the batch past the deadline. The startup resolution is lexical now, so a file system that would hold it is never asked; the existence check stays Test-Path."""
+        self._reset_committed_case()
+        marker = self.case / "resolve-held.txt"
+        stub = (f"    if ($LiteralPath -like '*fake-leg.ps1' -or $LiteralPath -like '*fake-quiet.ps1' -or $LiteralPath -like '*fake-umrun.ps1') {{ [IO.File]::WriteAllText('{marker}', $LiteralPath); [Threading.Thread]::Sleep(75000) }}\n")
+        r, sec = self._run_with_resolve_path_stub(stub, "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=30)))
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertFalse(marker.exists(), "a script path was resolved through the file system at start-up: " + (marker.read_text(encoding="utf-8") if marker.exists() else "") + "\n" + out)
+        self.assertLess(sec, 60.0, "the run was held past its 30 s -DeadlineUtc by a start-up path resolution\n" + out)
+
+    def test_legspec_committed_r19_a2_a_script_path_whose_resolution_fails_is_never_an_untyped_start_up_crash(self) -> None:
+        """r19 (adversary r19 pass 29 A2): a script that Test-Path accepted and that is gone (or unreadable) by the time it was resolved made Resolve-Path throw outside any catch: exit 1 with a raw error, not the
+        typed BATCH_USAGE exit 2. The resolution no longer asks the file system, so it cannot fail that way; a spelling that names no file-system path is the typed BATCH_USAGE."""
+        self._reset_committed_case()
+        r, _sec = self._run_with_resolve_path_stub("    if ($LiteralPath -like '*fake-leg.ps1') { throw [IO.FileNotFoundException]::new('r19 stub: the leg script is gone') }\n")
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertNotIn("r19 stub", out, "the start-up resolution threw outside any catch")
+        self.assertEqual(r.returncode, 0, "the run goes on: nothing at start-up asks the file system to resolve the leg script\n" + out)
+        # a spelling Test-Path calls a leaf but that names no file: an environment variable (the Environment provider's items are leaves)
+        self._reset_committed_case()
+        args, e = self.batch_cmd(None, MLV_R19_NOT_A_SCRIPT="x")
+        args[args.index("-QuietScript") + 1] = "Env:\\MLV_R19_NOT_A_SCRIPT"   # (batch_cmd always names the stand-in quiet script: its value is replaced, not given twice)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertIn("BATCH_USAGE no script at 'Env:\\MLV_R19_NOT_A_SCRIPT': it names no file-system path", r.stderr)
+
+    def test_legspec_committed_r19_pass30_a2_a_stand_in_um_run_that_cannot_be_read_is_the_typed_usage_refusal(self) -> None:
+        """r19 fix 2 (adversary r19 pass 30 A2): the um-run script's hash read (real or stand-in) ran outside any catch, so a script locked or gone after the Test-Path check was exit 1 with a raw error."""
+        self._reset_committed_case()
+        um = self.case / "locked-umrun.ps1"
+        um.write_text(FAKE_UMRUN, encoding="utf-8")
+        args, e = self.batch_cmd(None)
+        args[args.index("-UmRunScript") + 1] = str(um)
+        wrapper = self.case / "lock-wrapper.ps1"
+        wrapper.write_text(f"$lock = [IO.File]::Open('{um}', 'Open', 'Read', 'None')\n& '{self.runner}' @args\n$code = $LASTEXITCODE; $lock.Dispose(); exit $code\n", encoding="utf-8")
+        at = args.index(str(self.runner))   # args[at - 1] is the runner's own -File
+        args = [*args[:at], str(wrapper), *args[at + 1:]]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertIn(f"BATCH_USAGE no script at '{um}': it could not be read to tell the real um-run.ps1 from a stand-in", r.stderr)
+
+    def test_legspec_committed_r19_pass30_a3_a_start_before_instant_given_with_an_offset_is_read_in_utc(self) -> None:
+        """r19 fix 2 (adversary r19 pass 30 A3): -StartBeforeUtc given with an offset binds as a local-kind DateTime and was compared with [DateTime]::UtcNow as it stood, so on a host west of UTC an instant
+        10 minutes ahead read as hours past (DEADLINE: nothing started). It is read in UTC. (On a host whose zone is UTC the two readings agree, so the row is RED only west or east of UTC.)"""
+        body = (f"$env:MLV_VENUE_BOUNDED_TEST_SEAMS = $null; Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+                "$at = [DateTimeOffset]::UtcNow.AddMinutes(10).ToOffset([TimeSpan]::FromHours(-6)).ToString('o')\n"
+                f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','exit 0') -TimeoutSec 60 -StartBeforeUtc $at\n"
+                "'{0}|{1}|{2}' -f $r.started, $r.reason, $r.exit\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.stdout.strip().splitlines()[-1:], ["True||0"], r.stdout[-1500:] + r.stderr[-1500:])
+
+    # ---- r20 (hosted CI 46263710900 heavy 4/14; adversary r19 pass 31 A1) ----
+    def test_legspec_committed_r20_a1_a_um_run_read_that_stalls_never_holds_the_batch_past_its_deadline(self) -> None:
+        """r20 (adversary r19 pass 31 A1, introduced): the content test read -UmRunScript (and the real um-run.ps1) with ReadAllBytes on the main thread before -DeadlineUtc governed anything, so a stand-in on a
+        share that answered Test-Path and then held the read 75 s held the batch past a 30 s deadline. The read runs on a bounded worker: it is cut at the room before the deadline, the typed BATCH_USAGE exit 2."""
+        self._reset_committed_case()
+        r, sec = self._run_with_resolve_path_stub("", "-UmRunHashReadDelaySec", "75", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=30)))
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertLess(sec, 60.0, "the run was held past its 30 s -DeadlineUtc by the um-run content read\n" + out)
+        self.assertEqual(r.returncode, 2, out)
+        self.assertIn("it could not be read to tell the real um-run.ps1 from a stand-in within", r.stderr)
+        self.assertEqual(self.kinds(), [], "nothing claimed, leased, opened or run")
+        # the source: no hash of either script is read on the main thread (the helper that did is gone; the one read is the bounded worker's text)
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("Get-NormalisedFileSha256 $", text)
+        start = text.index("$umRunFull = Resolve-ScriptPathLexically")
+        section = text[start:text.index("if ($umRunIsReal -and $LeaseBudgetWindowSec", start)]
+        for line in section.splitlines():
+            if "ReadAllBytes" in line and not line.strip().startswith("#"):   # (a comment that names the read is not a read)
+                self.assertRegex(line.strip(), r"^'", f"a ReadAllBytes outside the bounded worker's script text: {line.strip()}")
+        self.assertRegex(section, r"Invoke-VenueBoundedRead -ScriptText \$t -Argument \$a -TimeoutSec \$s -Clock \$c -EndSec \$s -EndIsBoundEnd \} \$hashText")
+
+    def test_legspec_committed_r20_a1_a_um_run_read_with_no_room_left_is_not_started_and_fails_closed(self) -> None:
+        """r20: with under 3 s before -DeadlineUtc the um-run read is not started (no I/O after the room is gone); the run is "not shown to be a stand-in", so the offline switch is refused with that reason."""
+        self._reset_committed_case()
+        r, sec = self._run_with_resolve_path_stub("", "-UmRunHashReadDelaySec", "600", "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) - timedelta(seconds=1)))
+        out = r.stdout[-2000:] + r.stderr[-2000:]
+        self.assertLess(sec, 60.0, out)
+        self.assertEqual(r.returncode, 2, out)
+        self.assertIn(self._SEAM_NEEDLE, r.stderr)
+        self.assertIn("its content was not examined", r.stderr)
+        self.assertEqual(self.kinds(), [])
+
+    _R20_RESOLVE_PS = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('{runner}', [ref]$null, [ref]$null)\n"
+                       "foreach ($n in 'Join-ScriptPathSegments', 'Resolve-ScriptPathLexically') {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}\n"
+                       "function Stop-Usage([string]$Message) {{ throw ('USAGE ' + $Message) }}\n")
+
+    def test_legspec_committed_r20_the_start_up_script_paths_are_resolved_by_string_alone(self) -> None:
+        """r20 (hosted CI 46263710900, test_venue_lease_batch.py:11909): r19 resolved the three script paths through PowerShell's provider-path resolver, a call this file must not name. The resolution is a raw-spelling
+        check and string work: a full path or a plain relative path (against PowerShell's FileSystem location, a PSDrive location read as its real root) is folded by string, a short name keeps its tilde (no
+        GetLongPathNameW), and every spelling a child process would read another way is the typed BATCH_USAGE."""
+        # PREFLIGHT-2 r1: the fixture root is the LONG spelling of the temp dir. On a runner whose %TEMP% is an 8.3 spelling (C:\Users\RUNNER~1\...), a FileSystem PSDrive rooted at the short form
+        # leaves Set-Location 'R20D:\' at a CurrentLocation of '..\..\' with no ProviderPath (PowerShell's own drive-relative bookkeeping, probe-psdrive.ps1 in the PREFLIGHT-2 r1 run dir), so
+        # the on-psdrive row measured that quirk (a typed refusal) instead of the fold. The compares below still fold both sides (_long_path_key).
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix="r20-resolve-")))
+        self.addCleanup(shutil.rmtree, base, True)
+        letter = next((c for c in "QPXYWVU" if not Path(f"{c}:\\").exists()), "Q")
+        cases = {
+            "short-name": "C:\\PROGRA~1\\nope\\..\\x.ps1", "unc": "\\\\server\\share\\a\\.\\b\\..\\x.ps1", "forward": "C:/a/./b/../x.ps1",
+            "env": "Env:\\x", "provider": "Microsoft.PowerShell.Core\\FileSystem::C:\\x.ps1", "drive-relative": "C:x.ps1", "rooted-no-drive": "\\x.ps1",
+            "tilde": "~\\x.ps1", "device-q": "\\\\?\\C:\\x.ps1", "device-dot": "\\\\.\\C:\\x.ps1", "nt": "\\??\\C:\\x.ps1", "shadow": f"{letter}:\\x.ps1",
+            "relative": "a\\..\\b.ps1", "on-psdrive": "PSD:REL",
+        }
+        body = (self._R20_RESOLVE_PS.format(runner=psq(RUNNER))
+                + f"New-PSDrive -Name {letter} -PSProvider FileSystem -Root '{psq(base)}' -Scope Global | Out-Null\n"
+                + f"New-PSDrive -Name R20D -PSProvider FileSystem -Root '{psq(base)}' -Scope Global | Out-Null\n"
+                + "$cases = [ordered]@{" + "; ".join(f"'{k}' = '{psq(v)}'" for k, v in cases.items()) + "}\n"
+                + "foreach ($k in $cases.Keys) {\n"
+                + f"    if ($k -eq 'relative') {{ Set-Location -LiteralPath '{psq(base)}' }} elseif ($k -eq 'on-psdrive') {{ Set-Location -LiteralPath 'R20D:\\' }}\n"
+                + "    $p = $(if ($k -eq 'on-psdrive') { 'sub\\.\\y.ps1' } else { $cases[$k] })\n"
+                + "    try { $v = Resolve-ScriptPathLexically $p; \"$k|OK|$v\" } catch { \"$k|$($_.Exception.Message)\" }\n"
+                + "}\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = dict(line.split("|", 1) for line in r.stdout.splitlines() if "|" in line)
+        self.assertEqual(set(got), set(cases), r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertEqual(got["short-name"], "OK|C:\\PROGRA~1\\x.ps1", "a short name is kept as spelled: nothing asked the file system to expand it")
+        self.assertEqual(got["unc"], "OK|\\\\server\\share\\a\\x.ps1")
+        self.assertEqual(got["forward"], "OK|C:\\a\\x.ps1")
+        # PREFLIGHT-2 r1 (hosted CI 46277352872 heavy 11/14): the runner's %TEMP% is an 8.3 spelling (C:\Users\RUNNER~1\...), so mkdtemp's path was the short form while PowerShell's location
+        # (Set-Location reports the long one) gave the long form: the same file, two spellings. Both sides are folded to one long, case-folded form before the compare; a different file still differs.
+        for k, want in (("relative", base / "b.ps1"), ("on-psdrive", base / "sub" / "y.ps1")):
+            self.assertTrue(got[k].startswith("OK|"), f"{k}: {got[k]}")
+            self.assertEqual(_long_path_key(got[k][3:]), _long_path_key(want),
+                             {"relative": "a relative path is PowerShell's location's, not the process directory's", "on-psdrive": "a location on a PSDrive is read as its real root"}[k])
+        for k in ("env", "provider", "drive-relative", "rooted-no-drive", "tilde", "device-q", "device-dot", "nt", "shadow"):
+            self.assertTrue(got[k].startswith(f"USAGE no script at '{cases[k]}': "), f"{k}: {got[k]}")
+        for k in ("env", "provider", "shadow"):
+            self.assertIn("it names no file-system path", got[k], k)
+
+    def test_legspec_committed_r20_fix_a1_the_string_resolution_compares_ordinally_and_refuses_what_windows_rewrites(self) -> None:
+        """r20 fix (adversary r20 pass 32 A1, introduced): -ceq / -ine compare by CULTURE, which ignores a zero-width character, so the fold treated '.<U+200B>' (a legal directory name) as '.', '..<U+200B>' as a
+        parent step, and a PSDrive rooted at 'T:\\<U+200B>' as the host's T:\\: the path handed on named another file than the one Test-Path accepted. Every comparison is ordinal; a component Windows itself
+        rewrites (a trailing dot or space: '. ' is '.' to Win32, so a string fold would pop the wrong parent) is the typed BATCH_USAGE, never folded."""
+        zw = "\u200b"
+        cases = {"dot-zw": f"C:\\case\\.{zw}\\quiet.ps1", "dotdot-zw": f"C:\\case\\keep\\..{zw}\\quiet.ps1", "dot-space": "C:\\a\\. \\..\\q.ps1", "trailing-dot": "C:\\a\\b.\\q.ps1",
+                 "trailing-space": "C:\\a\\b \\q.ps1", "unc-dot-server": "\\\\srv\\..\\x.ps1", "shadow-zw": "T:\\quiet.ps1"}
+        body = ("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + self._R20_RESOLVE_PS.format(runner=psq(RUNNER))
+                + "$cases = [ordered]@{" + "; ".join(f"'{k}' = '{psq(v)}'" for k, v in cases.items()) + "}\n"
+                + "foreach ($k in $cases.Keys) {\n"
+                # (the shadow row: a FileSystem PSDrive T: whose root is 'T:\' + U+200B, stood in for by a Get-PSDrive the resolver finds first)
+                + "    if ($k -eq 'shadow-zw') { function Get-PSDrive { [pscustomobject]@{ Root = ('T:\\' + [char]0x200B); Provider = [pscustomobject]@{ Name = 'FileSystem' } } } }\n"
+                + "    try { $v = Resolve-ScriptPathLexically $cases[$k]; \"$k|OK|$v\" } catch { \"$k|$($_.Exception.Message)\" }\n"
+                + "}\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300, encoding="utf-8")
+        got = dict(line.split("|", 1) for line in r.stdout.splitlines() if "|" in line)
+        self.assertEqual(set(got), set(cases), r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertEqual(got["dot-zw"], f"OK|C:\\case\\.{zw}\\quiet.ps1", "a directory named '.' + U+200B is a directory, not the current one")
+        self.assertEqual(got["dotdot-zw"], f"OK|C:\\case\\keep\\..{zw}\\quiet.ps1", "a directory named '..' + U+200B is a directory, not a parent step")
+        for k in ("dot-space", "trailing-dot", "trailing-space", "unc-dot-server", "shadow-zw"):
+            self.assertTrue(got[k].startswith(f"USAGE no script at '{cases[k]}': "), f"{k}: {got[k]}")
+        self.assertIn("it names no file-system path of this host", got["shadow-zw"])
+        text = RUNNER.read_text(encoding="utf-8")
+        for fn in ("Join-ScriptPathSegments", "Resolve-ScriptPathLexically", "Get-SeamPathSpellingRefusal"):
+            start = text.index(f"function {fn}")
+            code = "\n".join(line for line in text[start:text.index("\n}\n", start)].splitlines() if not line.strip().startswith("#"))   # (a comment that names an operator is not one)
+            self.assertNotRegex(code, r"\s-(?:[ic]?eq|[ic]?ne|match|notmatch)\s", f"{fn}: a culture-dependent or case-folding comparison")
+
+    def test_legspec_committed_r20_fix2_a1_a_spec_read_handed_a_stale_bound_starts_nothing_past_the_deadline(self) -> None:
+        """r20 fix 2 (adversary r20 pass 33 A1, introduced): Read-SpecBytesWithin was handed a RELATIVE bound its caller computed earlier (Get-SpecReadBoundSec), so a parent descheduled between that and the read
+        started the read with the stale allowance after -DeadlineUtc and waited it out. It reads the absolute end ($script:deadline less 2 s) and the C# side re-reads the clock right before Task.Run."""
+        spec = Path(tempfile.mkdtemp(prefix="r20-f2-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                # the input: a 30 s bound sampled while room was left, and a deadline that passed before the read (the descheduled parent); then the control, a deadline far away
+                "$deadline = [DateTime]::UtcNow.AddSeconds(-1); $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '" + psq(spec) + "' 30 1500; \"past|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\"\n"
+                "$deadline = [DateTime]::UtcNow.AddSeconds(600); $r = Read-SpecBytesWithin '" + psq(spec) + "' 30; \"far|$($r.state)\"\n"
+                "$deadline = [DateTime]::UtcNow.AddSeconds(3.5); $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '" + psq(spec) + "' 30 10000; \"near|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\"\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = {line.split("|")[0]: line.split("|")[1:] for line in r.stdout.splitlines() if "|" in line}
+        self.assertEqual(set(got), {"past", "far", "near"}, r.stdout[-1500:] + r.stderr[-1500:])
+        self.assertEqual(got["past"][0], "TIMEOUT", "a read was started after -DeadlineUtc on a bound sampled before it")
+        self.assertLess(int(got["past"][1]), 1000, "the stale bound was waited out")
+        self.assertEqual(got["far"][0], "OK")
+        self.assertEqual(got["near"][0], "TIMEOUT")
+        self.assertLess(int(got["near"][1]), 3500, "the wait ended at the absolute end less the 2 s reserve, not at the 30 s bound")
+
+    def test_preflight2_r1_a_deadline_at_the_datetime_edge_saturates_and_never_throws(self) -> None:
+        """PREFLIGHT-2 r1 (hosted CI 46277352872 heavy 11/14): Read-SpecBytesWithin took its absolute end as $script:deadline.AddSeconds(-2.0), which THROWS when the result is before DateTime.MinValue,
+        so a -DeadlineUtc of 0001-01-01 was a raw exit 1 instead of the typed no-room refusal. The end saturates. Edge rows: MinValue itself, MinValue + 1 s, MinValue + 2 s exactly (the subtraction
+        lands on tick 0, which the C# side reads as "no end": it must still read as past), and MaxValue (a far end: the read runs)."""
+        spec = Path(tempfile.mkdtemp(prefix="pf2-edge-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        rows = {"min": "[DateTime]::MinValue", "min1": "[DateTime]::MinValue.AddSeconds(1)", "min2": "[DateTime]::MinValue.AddSeconds(2)",
+                "min3": "[DateTime]::MinValue.AddSeconds(3)", "max": "[DateTime]::MaxValue"}
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                + "".join(f"$deadline = {v}; try {{ $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Read-SpecBytesWithin '{psq(spec)}' 30 1500; \"{k}|$($r.state)|$([int]$sw.Elapsed.TotalMilliseconds)\" }} "
+                          f"catch {{ \"{k}|THREW|$($_.Exception.Message -replace '\\|', '/')\" }}\n" for k, v in rows.items()))
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = {line.split("|")[0]: line.split("|")[1:] for line in r.stdout.splitlines() if "|" in line}
+        self.assertEqual(set(got), set(rows), r.stdout[-1500:] + r.stderr[-1500:])
+        for k in ("min", "min1", "min2", "min3"):
+            self.assertEqual(got[k][0], "TIMEOUT", f"{k}: a deadline long gone is the typed TIMEOUT (no read started), never a throw or an unbounded read: {got[k]}")
+            self.assertLess(int(got[k][1]), 1000, f"{k}: the 1.5 s read was started: {got[k]}")
+        self.assertEqual(got["max"][0], "OK", got["max"])
+
+    def test_preflight2_r1_the_deadline_end_agrees_with_an_integer_oracle_across_the_datetime_range(self) -> None:
+        """PREFLIGHT-2 r1 (FIX-ROUND-CLASS-SWEEP-1 item 4): generated -DeadlineUtc ticks across the WHOLE DateTime range (both edges, the 2 s band above MinValue, random points; never within
+        60 s of now, where the answer is a race) against an exact integer oracle: the end is max(1, ticks - 2 s), so the read is TIMEOUT when that end is already past and OK otherwise. No row throws."""
+        import random
+        spec = Path(tempfile.mkdtemp(prefix="pf2-oracle-")) / "leg.json"
+        self.addCleanup(shutil.rmtree, spec.parent, True)
+        spec.write_text("{}", encoding="utf-8")
+        tps, max_ticks = 10_000_000, 3_155_378_975_999_999_999
+        now = int((datetime.now(timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).total_seconds()) * tps
+        rng = random.Random(20261129)
+        ticks = {0, 1, tps, 2 * tps - 1, 2 * tps, 2 * tps + 1, 3 * tps, max_ticks, max_ticks - 1, max_ticks - 2 * tps, now - 600 * tps, now + 600 * tps}
+        ticks |= {rng.randrange(0, now - 60 * tps) for _ in range(40)} | {rng.randrange(now + 60 * tps, max_ticks) for _ in range(40)}
+        rows = sorted(ticks)
+        body = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-SpecBytesWithin' }, $true).Extent.Text))\n"
+                "foreach ($t in @(" + ",".join(str(t) for t in rows) + ")) { $deadline = [DateTime]::new([long]$t, [DateTimeKind]::Utc); "
+                "try { $r = Read-SpecBytesWithin '" + psq(spec) + "' 30; \"$t|$($r.state)\" } catch { \"$t|THREW\" } }\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = dict(line.split("|", 1) for line in r.stdout.splitlines() if "|" in line)
+        self.assertEqual(len(got), len(rows), r.stdout[-1500:] + r.stderr[-1500:])
+        for t in rows:
+            want = "TIMEOUT" if max(1, t - 2 * tps) <= now else "OK"
+            self.assertEqual(got[str(t)], want, f"deadline ticks {t}: the oracle end is {max(1, t - 2 * tps)} (now ~{now})")
+
+    def test_preflight2_r1_an_agent_lease_minutes_past_the_datetime_range_saturates_the_ledger_start(self) -> None:
+        """PREFLIGHT-2 r1 (sibling sweep of the deadline edge, :3201): the lease's ledger start was $leaseEnd.AddMinutes(-leaseMinutes) on the AGENT's number, which throws past the DateTime range;
+        the start is clamped to [the open's submit, the open's read] anyway, so it saturates to that edge. 1e300 minutes is a start before MinValue (-> the open's submit), -1e300 one past MaxValue
+        (-> the open's read). Both runs finish their leg (exit 0) and charge a ledger row whose start lies inside the run."""
+        for minutes in ("1e300", "-1e300"):
+            with self.subTest(minutes=minutes):
+                for p in (self.events, self.leg_args, self.claim_path):
+                    p.unlink(missing_ok=True)
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                t0 = datetime.now(timezone.utc) - timedelta(seconds=1)
+                r = self.run_batch([self.specs[0]], FAKE_LEASE_MINUTES=minutes)
+                t1 = datetime.now(timezone.utc) + timedelta(seconds=1)
+                self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+                [b] = self.batches()
+                start = datetime.fromisoformat(b["ledger"]["startUtc"].replace("Z", "+00:00"))
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=timezone.utc)
+                self.assertTrue(t0 <= start <= t1, (minutes, b["ledger"]))
+
+    def test_legspec_committed_r20_fix2_a2_the_root_state_is_read_again_after_the_census_and_before_the_kill(self) -> None:
+        """r20 fix 2 (adversary r20 pass 33 A2, introduced): Invoke-VenueBoundedProcess read "the root had exited before the kill" once, before the cleanup census that can block for seconds, so a root that exited
+        during the census was killed as an exited root and still reported killScope 'tree', confirmed. It is read again as the last statement before the kill."""
+        text = MODULE.read_text(encoding="utf-8")
+        start = text.index("function Invoke-VenueBoundedProcess")
+        code = text[start:text.index("\nfunction ", start + 10)]
+        census = code.index("$tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id")
+        reread = code.index("$rootExitedBeforeKill = $rootExitedBeforeKill -or [bool]$p.HasExited")
+        kill = code.index("try { $p.Kill($true) }")
+        self.assertLess(census, reread)
+        self.assertLess(reread, kill)
+        self.assertNotRegex(code[reread:kill].split("\n", 1)[1], r"(?m)^\s*[^#\s].*Get-AttrCuda", "no census runs between the second reading and the kill")
+
+    def test_legspec_committed_r20_the_string_fold_agrees_with_an_exact_oracle(self) -> None:
+        """r20 (FIX-ROUND-CLASS-SWEEP-1 item 4): Join-ScriptPathSegments, the string fold of . and .. that replaced the provider resolver, checked against ntpath.normpath on generated full paths."""
+        import ntpath
+        import random
+        rng = random.Random(20261129)
+        roots = ["C:\\", "d:/", "\\\\srv\\share\\", "//srv/share/"]
+        segs = ["a", "b", "..", ".", "", "long name", "x.ps1", "PROGRA~1"]
+        inputs = [rng.choice(roots) + rng.choice(["\\", "/"]).join(rng.choice(segs) for _ in range(rng.randint(0, 7))) for _ in range(300)]
+        body = (self._R20_RESOLVE_PS.format(runner=psq(RUNNER))
+                + "$in = @(" + ", ".join(f"'{psq(p)}'" for p in inputs) + ")\n"
+                + "foreach ($p in $in) { Join-ScriptPathSegments $p }\n")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=300)
+        got = r.stdout.splitlines()
+        self.assertEqual(len(got), len(inputs), r.stderr[-2000:])
+        for p, g in zip(inputs, got):
+            self.assertEqual(g, ntpath.normpath(p), f"input {p!r}")
+
+    def test_legspec_committed_r6_g10_sweep_a_leg_killed_at_the_lease_end_with_an_unconfirmed_kill_stops_the_run(self) -> None:
+        # FIELD_SWEEP: the leg's killConfirmed was never read, so a tree kill that could not be confirmed ended the batch LEASE_EXPIRED and the next batch opened a lease with the child possibly still running
+        self.addCleanup(self._kill_fake_leg_pids)
+        self._reset_committed_case()
+        r = self.run_batch(self.specs[:2], "-BoundedChildKillFails", FAKE_LEASE_REMAIN="63,2700", FAKE_LEG_MODES="hang")
+        out = r.stdout[-2500:] + r.stderr[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (7, "LEG_KILL_UNCONFIRMED"), out)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["legsAttempted"], b["legs"][0]["status"], b["legs"][0]["killConfirmed"]), ("LEASE_EXPIRED", 1, "LEASE_EXPIRED", False), out)
+        self.assertIn("kill UNCONFIRMED", b["endDetail"])
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "no second lease is opened while a child may still be running\n" + out)
+        self.assertEqual([x["status"] for x in res["legs"]], ["LEASE_EXPIRED", "NOT_RUN"], out)
+
+    # r16 (Grok G23(c)): the KNOWN GAP row. A leg that printed and flushed its job id (the fake leg does, before it sleeps) and is STILL RUNNING when the one cleanup budget is spent (-BoundedChildKillFails: the kill is
+    # not made; the fake leg's `hang` mode keeps its stdout open) loses that id: the module's stdout read is incomplete, stdout comes back '', and the cancel is UNKNOWN (no request is written). The cleanup budget is
+    # shortened to 2 s in a copy of the runner so the row does not spend the 15 s default. TODAY'S behaviour is pinned; the successor VENUE-BOUNDED-CHILD-KILLFAIL-RUNNING-LEG-JOBID-1 flips this row (the id is kept and the cancel is REQUESTED).
+    def test_legspec_committed_r16_g23c_known_gap_a_leg_still_running_after_the_cleanup_budget_loses_its_printed_job_id_and_the_cancel_is_unknown(self) -> None:
+        """KNOWN GAP row (Grok G23(c)): asserts today's UNKNOWN cancel outcome for a leg that printed its job id and is still running when the cleanup budget ends. The successor
+        VENUE-BOUNDED-CHILD-KILLFAIL-RUNNING-LEG-JOBID-1 flips it: the row then carries the printed id and the cancel is REQUESTED."""
+        self.addCleanup(self._kill_fake_leg_pids)
+        self._reset_committed_case()
+        self.runner = self._patched_runner("[int]$CleanupWaitMs = 15000, [double]$CapSec = 86400", "[int]$CleanupWaitMs = 2000, [double]$CapSec = 86400")
+        r = self.run_batch(self.specs[:1], "-BoundedChildKillFails", FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        out = r.stdout[-2500:] + r.stderr[-2500:]
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, res["stopReason"]), (7, "LEG_KILL_UNCONFIRMED"), out)
+        [row] = self.batches()[0]["legs"]
+        self.assertEqual((row["status"], row["killConfirmed"] if "killConfirmed" in row else False), ("LEASE_EXPIRED", False), out)
+        self.assertFalse(row["jobId"], "KNOWN GAP: the printed id is lost today (stdout read incomplete -> ''); if this now holds an id the successor landed: flip this row\n" + out)
+        self.assertEqual(row["cancel"], "UNKNOWN", "KNOWN GAP: no job id, so the cancel is UNKNOWN today\n" + out)
+        self.assertEqual(sorted(p.name for p in (self.share / "cancel").glob("*.cancel")), [], "a cancel request was written although no job id was read\n" + out)
+
+    def test_legspec_committed_r6_g10_every_not_started_caller_reads_killed_at_start_and_the_module_returns_it(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual(len(re.findall(r"if \(-not \$(?:bp|fp|lp)\.started\)", code)), 4, "the leg and the three preflights are the callers that read started")
+        self.assertEqual(len(re.findall(r"if \(-not \$(bp|fp)\.started -and \$\1\.reason -ceq 'KILLED_AT_START'\) \{ return '[A-Z_]+', ", code)), 3, "each preflight types KILLED_AT_START before its not-started wording")
+        leg = code[code.index("if (-not $lp.started) {"):]
+        leg = leg[:leg.index("                    break\n                }")]
+        self.assertLess(leg.index("if ($lp.reason -ceq 'KILLED_AT_START') {"), leg.index("$b.legsAttempted--"), "a child that was started is decided before the leg is un-counted")
+        started = leg[:leg.index("$inFlightLeg = $null; $b.legsAttempted--")]
+        self.assertNotIn("legsAttempted--", started)
+        self.assertNotIn("$pending.Add", started)
+        self.assertNotIn("no leg launched", started)
+        self.assertIn("Add-Result $leg 'LEG_FAILED' $row", started, "a started-and-killed leg has a result row, confirmed or not (never NOT_RUN)")
+        self.assertEqual(len(re.findall(r"if \(\$(?:bp|fp)\.late\) \{ return '[A-Z_]+', [^\n]*\$\(Get-UnconfirmedKillText \$(?:bp|fp)\)", code)), 3, "r6 fix A5: a late answer whose child was also killed unconfirmed says so, at all three preflights")
+        chain = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
+        body = chain[chain.index("function Invoke-VenueBoundedProcess"):chain.index("function Get-VenueDriverScriptMissing")]
+        self.assertNotRegex(body, r"\$EndSec - \$Clock\.Elapsed\.TotalSeconds\) -(?:lt|le) ", "r6 fix A4: every end comparison is written so that a NaN end is no room")
+        self.assertIn("-not ($leftMs -gt 0)", body, "r13 (adversary r13 pass 24 A1): the wait loop's room test is spelled -not ($leftMs -gt 0) since r8 (a NaN end is no room); this assert still read the old $waitMs name")
+        self.assertIn("'KILLED_AT_START'", body)
+        self.assertNotRegex(body, r"\$lateStart\) \{ 'DEADLINE' \}")
+        self.assertIn("childPid = $p.Id", body)
+
+    # G6 (improvement): a probe that is not started for lack of room (under 1 s) used to leave the stand-in accepted on the comment "every later gate refuses on the deadline". It fails closed: production-shaped, every seam refused.
+    def test_legspec_committed_r5_g6_no_room_for_the_location_probe_refuses_every_stand_in_seam(self) -> None:
+        child, pid = self._g5_found_child("g6-child.ps1")
+        for label, extra, omit, needle in (("the skip switch", (), "", self._SEAM_NEEDLE),
+                                           ("the committed-spec seam script", ("-CommittedSpecScript", str(child)), self._SKIP, "-CommittedSpecScript is an offline test seam")):
+            with self.subTest(seam=label):
+                self._reset_committed_case()
+                soon = (datetime.now(timezone.utc) + timedelta(seconds=2.5)).isoformat().replace("+00:00", "Z")
+                r = self.run_batch([self._COMMITTED_SPEC], *extra, "-DeadlineUtc", soon, *self._hermetic_receipt_root(), OMIT_DEFAULTS=omit)
+                out = r.stdout[-1200:] + r.stderr[-1200:]
+                self.assertNotEqual(r.returncode, 0, out)
+                self.assertIn(needle, r.stderr, out)
+                self.assertEqual(self.kinds(), [], "nothing claimed, leased, opened or run")
+                self.assertFalse(self.claim_path.exists(), out)
+                self.assertFalse((self.run_dir / "batches.jsonl").exists(), out)
+                self.assertFalse(pid.exists(), out)
+
+    def test_legspec_committed_r5_g6_the_probe_gate_no_longer_rests_on_a_comment_about_later_gates(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("every later gate refuses on the deadline", text)
+        gate = text[text.index("$locationCapSec = 30.0"):text.index("if ($umRunIsReal -and $LeaseBudgetWindowSec")]
+        self.assertRegex(gate, r"else \{[^}]*\$umRunIsReal = \$true")
+
+    # adversary r2 pass 4 A2: the canonical-receipt teardown check counts only what this harness wrote, so another process's receipt in the same directory is not a false failure
+    def test_legspec_committed_r2_the_receipt_state_check_ignores_files_another_process_wrote(self) -> None:
+        base = self.case / "receipts-under-watch"
+        (base / "bachelor").mkdir(parents=True)
+        (base / "bachelor" / "parallel.json").write_text("{}\n", encoding="utf-8")
+        (base / "bachelor" / "parallel-shared-digest.json").write_text(json.dumps({"subject": {"buildManifestSha256": MANIFEST}}), encoding="utf-8")   # the digest every harness process shares
+        self.assertEqual(receipt_state_written_by_this_harness(base), {})
+        (base / "bachelor" / "ours.json").write_text(json.dumps({"subject": {"buildManifestSha256": THIS_PROCESS_MANIFEST}}), encoding="utf-8")
+        self.assertEqual(list(receipt_state_written_by_this_harness(base)), [str(Path("bachelor") / "ours.json")])
+        self.assertEqual(receipt_state_written_by_this_harness(self.case / "no-such-dir"), {})
+        # pass 6 A2: a receipt another process holds open for write (Write-DvReceipt's FileShare.None) or removes between the listing and the read is not ours and must not fail the check
+        (base / "bachelor" / "locked.json").write_text("{}\n", encoding="utf-8")
+        original = Path.read_bytes
+
+        def read_bytes_with_a_held_file(path: Path) -> bytes:
+            if path.name == "locked.json":
+                raise PermissionError("held by its writer")
+            return original(path)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes_with_a_held_file):
+            self.assertEqual(list(receipt_state_written_by_this_harness(base)), [str(Path("bachelor") / "ours.json")])
+
+    def test_legspec_committed_r2_a_seam_root_that_does_not_resolve_is_the_childs_typed_refusal_not_a_synchronous_usage_stop(self) -> None:
+        self._reset_committed_case()
+        r = self.run_batch([self._COMMITTED_SPEC], "-CommittedSpecRepoRoot", str(self.case / "no-such-repo"), *self._hermetic_receipt_root())
+        self._assert_nothing_claimed_or_leased("seam root that does not exist", r)
+        self.assertIn("BATCH_USAGE COMMITTED_SPEC_PREFLIGHT_FAILED", r.stderr)
+        self.assertNotIn("is not a directory", r.stderr)
 
     def test_r8_export_a_window_the_agent_job_cap_refuses_is_refused_before_the_claim_in_every_mode(self) -> None:
         # EXPORT-VENUE-LEG-1 r8 (adversary r7 A3): maxFrames=20000 on the shipped 3.4 GB ProRes leg is a job the agent refuses (submitted timeout past 86400 s), but only the
@@ -6369,9 +8200,19 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                         "Set-Content -LiteralPath $env:FAKE_BUDGET_PID_FILE -Value $PID\n[pscustomobject]@{ jobTimeoutSec = 1 }\n", encoding="utf-8")
         spec = self.case / "export-noroom.json"
         spec.write_text((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"), encoding="utf-8")
+        # r5 (Grok G6, forced companion): with no room for the location probe a stand-in is no longer accepted (the run is production-shaped and every offline seam, -ExportBudgetScript among them, is refused), so this
+        # case runs as a REAL run is shaped: the real um-run.ps1, no seam. It still proves the typed no-room refusal before any claim or lease; "no child was started" for a stand-in budget script is proved by
+        # test_legspec_committed_r5_g5_the_export_budget_siblings_are_bounded_by_the_same_sampled_end (a pid file) and, for the helper itself, by the source test beside it.
+        real_um_run = str(RUNNER.parent.parent / "um-run.ps1")
+
+        def real_shaped(args: list[str]) -> list[str]:
+            args[args.index("-UmRunScript") + 1] = real_um_run
+            return args
+
         for p in (self.events, self.claim_path, pid_file):
             p.unlink(missing_ok=True)
-        r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=1)), FAKE_BUDGET_PID_FILE=str(pid_file))
+        args, e = self.batch_cmd([spec], "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=1)), OMIT_DEFAULTS="-LeaseCooldownSec," + self._SKIP)
+        r = subprocess.run(real_shaped(args), capture_output=True, text=True, timeout=300, env=e)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # r19 (adversary pass 22 A1): with no room left no spec read starts either, so the refusal can now come at the first read (SPEC_READ_TIMEOUT), before the budget's own
         noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT) "
@@ -6383,7 +8224,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # lost the typed refusal and the plan form reported a generic LEG_PLAN_INVALID. The room is compared as a double first.
         for p in (self.events, self.claim_path, pid_file):
             p.unlink(missing_ok=True)
-        r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-DeadlineUtc", "0001-01-01T00:00:00Z", FAKE_BUDGET_PID_FILE=str(pid_file))
+        args, e = self.batch_cmd([spec], "-DeadlineUtc", "0001-01-01T00:00:00Z", OMIT_DEFAULTS="-LeaseCooldownSec," + self._SKIP)
+        r = subprocess.run(real_shaped(args), capture_output=True, text=True, timeout=300, env=e)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # adversary pass 22 A1: a deadline long gone starts NO read (a 1 s floor read the spec anyway and refused only at the budget): the first read is the typed refusal
         self.assertIn("BATCH_USAGE SPEC_READ_TIMEOUT ", r.stderr)
@@ -6391,7 +8233,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         for p in (self.events, self.leg_args, self.claim_path):
             p.unlink(missing_ok=True)
         shutil.rmtree(self.run_dir, ignore_errors=True)
-        r = self.run_plan(self.write_plan([self.item(spec, "A", self.commit_a)]), "-ExportBudgetScript", str(fake), "-DeadlineUtc", "0001-01-01T00:00:00Z", FAKE_BUDGET_PID_FILE=str(pid_file))
+        args, e = self.plan_cmd(self.write_plan([self.item(spec, "A", self.commit_a)]), "-DeadlineUtc", "0001-01-01T00:00:00Z", OMIT_DEFAULTS="-LeaseCooldownSec," + self._SKIP)
+        r = subprocess.run(real_shaped(args), capture_output=True, text=True, timeout=300, env=e)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # (r19: the plan file's own bounded read refuses first with no room: LEG_PLAN_UNREADABLE, still typed and never LEG_PLAN_INVALID)
         self.assertRegex(r.stderr, r"LEG_PLAN_REFUSED reason=(EXPORT_BUDGET_PREFLIGHT_TIMEOUT item=1 |SPEC_READ_TIMEOUT item=1 |LEG_PLAN_UNREADABLE )")
@@ -9671,7 +11514,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # adversary r5 pass 2 A2: the marker was set before the "LEG .. RUN" log line, so a throw while that line was appended recorded a leg whose child never started as
         # LEG_FAILED. It is set on the line before the child is launched, after everything that can throw without having started it.
         text = RUNNER.read_text(encoding="utf-8")
-        run_line, launch = text.index('L "LEG $($leg.name) RUN batch='), text.index("$lp = Invoke-VenueBoundedProcess -FilePath $pwshExe")
+        run_line, launch = text.index('L "LEG $($leg.name) RUN batch='), text.index("$lp = Invoke-BatchBoundedChild -FilePath $pwshExe")
         marks = [i for i in range(len(text)) if text.startswith("$inFlightLeg = $leg", i)]
         self.assertEqual(len(marks), 1, marks)
         self.assertTrue(run_line < marks[0] < launch, (run_line, marks, launch))
@@ -9806,19 +11649,201 @@ class VenueLeaseBatchLegPlanEarlyRoundTests(VenueLeaseBatchLegPlanTests):
     """The LegPlan cases named test_r1_* through test_r8_* (letter suffixes included)."""
 
 
+# VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r16 (hosted CI on b6d5fa62, heavy 3/14 job 141082819068, CANCELLED at the 50 min job cap): the PR's own rows made VenueLeaseBatchLegPlanTests
+# the long pole of that part. Its 113 completed tests had spent 2546 s of the 3000 s cap and the class had not finished (the weight table said 634 s); the test_legspec_committed_* rows alone
+# were about 2000 s of that (r6 653 s, r9 286 s, r12 226 s, r7 213 s, no-round 168 s, r5 166 s ...) and a whole class is never split by the partitioner. So they move, unchanged, into four more sibling
+# classes on the same fixtures (each case still runs once), and the test_r9_* .. test_r11_* cases into a fifth; ci_unittest_shard_weights.json and ci_unittest_heavy_set.json carry the new classes.
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR1ToR5Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_* with no round number, or r2 through r5 (letter suffixes included)."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR6Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_r6_*."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR7ToR9Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_r7_* through test_legspec_committed_r9_*."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegSpecCommittedR10PlusTests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_legspec_committed_r10_* and later."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegPlanR9ToR11Tests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases named test_r9_* through test_r11_* (letter suffixes included)."""
+
+
+_LEG_PLAN_CLASSES = (VenueLeaseBatchLegPlanTests, VenueLeaseBatchLegPlanOddTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchArtifactPreflightOddTests,
+                     VenueLeaseBatchLegPlanEarlyRoundTests, VenueLeaseBatchLegSpecCommittedR1ToR5Tests, VenueLeaseBatchLegSpecCommittedR6Tests,
+                     VenueLeaseBatchLegSpecCommittedR7ToR9Tests, VenueLeaseBatchLegSpecCommittedR10PlusTests, VenueLeaseBatchLegPlanR9ToR11Tests)
+
+
 def _leg_plan_home(name: str) -> type:
     if name.startswith("test_artifact_preflight_"):
         return VenueLeaseBatchArtifactPreflightOddTests if _odd_name(name) else VenueLeaseBatchArtifactPreflightTests
     lettered = re.match(r"test_r(\d+)", name)
     if lettered and int(lettered.group(1)) <= 8:
         return VenueLeaseBatchLegPlanEarlyRoundTests
+    committed = re.match(r"test_legspec_committed(?:_r(\d+))?", name)
+    if committed:
+        rnd = None if committed.group(1) is None else int(committed.group(1))
+        if rnd is None or rnd <= 5:
+            return VenueLeaseBatchLegSpecCommittedR1ToR5Tests
+        if rnd == 6:
+            return VenueLeaseBatchLegSpecCommittedR6Tests
+        return VenueLeaseBatchLegSpecCommittedR7ToR9Tests if rnd <= 9 else VenueLeaseBatchLegSpecCommittedR10PlusTests
+    if lettered and int(lettered.group(1)) <= 11:
+        return VenueLeaseBatchLegPlanR9ToR11Tests
     return VenueLeaseBatchLegPlanOddTests if _odd_name(name) else VenueLeaseBatchLegPlanTests
 
 
 for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchLegPlanTests).items() if n.startswith("test_") and callable(f)]:
-    for _cls in (VenueLeaseBatchLegPlanTests, VenueLeaseBatchLegPlanOddTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchArtifactPreflightOddTests, VenueLeaseBatchLegPlanEarlyRoundTests):
+    for _cls in _LEG_PLAN_CLASSES:
         setattr(_cls, _name, _case if _cls is _leg_plan_home(_name) else None)
 del _name, _case, _cls
+
+
+# VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r16 (Grok G24; the class behind hosted CI shard 5/8 on b6d5fa62 and two earlier rounds): a source-pin test names a literal, the module's source is edited, and the
+# pin goes stale -- found only by the hosted run. g24_sweep reads every `self.assertIn("<literal>", <text>)` in the given test files whose <text> is traced (through the function's own plain assignments, up to
+# four deep) to a .ps1/.psm1 file named by a module-level Path constant or a `<constant> / "<leaf>"` expression, and reports each literal that no longer occurs in ANY file it is checked against (raw text, or
+# with every run of whitespace collapsed, since some pins read a whitespace-normalised copy). assertNotIn literals are counted as checked but never stale (an absent literal is what they ask for). A second
+# argument that cannot be traced to a source file (a subprocess result, a parsed JSON) is not checked: the sweep is a floor, not an oracle for those.
+G24_SOURCE_SUFFIXES = (".ps1", ".psm1")
+G24_TEST_FILES = tuple(Path(__file__).resolve().with_name(n) for n in ("test_venue_lease_batch.py", "test_venue_bounded_child_r11_findings.py", "test_dual_venue_export_leg.py"))
+
+
+def _g24_constants(tree: ast.Module, test_file: Path, depth: int = 0) -> dict[str, Path]:
+    consts: dict[str, Path] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("tools.repo_hygiene.") and depth < 2:
+            # (test_dual_venue_export_leg.py takes DV and ROOT from test_dual_venue_evidence: read the Path constants of the module a name is imported from)
+            sibling = test_file.with_name(node.module.rsplit(".", 1)[-1] + ".py")
+            if sibling.is_file():
+                imported = _g24_constants(ast.parse(sibling.read_text(encoding="utf-8")), sibling, depth + 1)
+                for alias in node.names:
+                    if alias.name in imported:
+                        consts[alias.asname or alias.name] = imported[alias.name]
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            try:
+                value = eval(compile(ast.Expression(node.value), str(test_file), "eval"), {"__builtins__": {}, "Path": Path, "__file__": str(test_file), **consts})   # noqa: S307 (module-level Path arithmetic of this repo's own test files)
+            except Exception:
+                continue
+            if isinstance(value, Path):
+                consts[node.targets[0].id] = value
+    return consts
+
+
+def _g24_files(node: ast.AST, assigns: dict[str, list[ast.AST]], consts: dict[str, Path], depth: int = 0) -> set[Path]:
+    """The source files an expression's TEXT comes from: a `<path expression>.read_text(...)` / `.read_bytes(...)` call, reached through the function's own plain assignments (a Name that merely appears
+    inside a subprocess call, an f-string or a Path argument is not a read of that file, so the output of a script that imports the module is never traced to it)."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "read_bytes"):
+        try:
+            value = eval(compile(ast.Expression(node.func.value), "<g24>", "eval"), {"__builtins__": {}, "Path": Path, **consts})   # noqa: S307 (Path arithmetic over this repo's own constants)
+        except Exception:
+            return set()
+        return {value} if isinstance(value, Path) and value.is_file() and value.suffix in G24_SOURCE_SUFFIXES else set()
+    if isinstance(node, ast.Name):
+        found: set[Path] = set()
+        if depth < 4 and node.id in assigns:
+            rest = {k: v for k, v in assigns.items() if k != node.id}
+            for value in assigns[node.id]:
+                found |= _g24_files(value, rest, consts, depth + 1)
+        return found
+    found = set()
+    for child in ast.iter_child_nodes(node):
+        found |= _g24_files(child, assigns, consts, depth)
+    return found
+
+
+def g24_pins(test_file: Path) -> list[tuple[str, int, str, tuple[Path, ...]]]:
+    """Every assertIn / assertNotIn in `test_file` whose first argument is a string literal and whose second traces to a PowerShell source file: (method, line, literal, files)."""
+    tree = ast.parse(test_file.read_text(encoding="utf-8"))
+    consts = _g24_constants(tree, test_file)
+    pins: list[tuple[str, int, str, tuple[Path, ...]]] = []
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        assigns: dict[str, list[ast.AST]] = {}
+        for sub in ast.walk(func):
+            if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                assigns.setdefault(sub.targets[0].id, []).append(sub.value)
+        for sub in ast.walk(func):
+            if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in ("assertIn", "assertNotIn") and len(sub.args) >= 2
+                    and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str)):
+                files = _g24_files(sub.args[1], assigns, consts)
+                if files:
+                    pins.append((sub.func.attr, sub.lineno, sub.args[0].value, tuple(sorted(files))))
+    return sorted(set(pins), key=lambda p: (p[1], p[0], p[2]))
+
+
+def g24_sweep(test_files: tuple[Path, ...] = G24_TEST_FILES) -> tuple[int, list[str]]:
+    """(pins checked, one line per assertIn literal that occurs in none of the source files it is checked against)."""
+    texts: dict[Path, tuple[str, str]] = {}
+    checked, stale = 0, []
+    for test_file in test_files:
+        for method, line, literal, files in g24_pins(test_file):
+            checked += 1
+            if method != "assertIn":
+                continue
+            for f in files:
+                if f not in texts:
+                    raw = f.read_text(encoding="utf-8")
+                    texts[f] = (raw, " ".join(raw.split()))
+            if not any(literal in texts[f][0] or " ".join(literal.split()) in texts[f][1] for f in files):
+                stale.append(f"{test_file.name}:{line} {literal!r} is in none of {[f.name for f in files]}")
+    return checked, stale
+
+
+class SourcePinLiteralSweepTests(unittest.TestCase):
+    """VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r16 (Grok G24): no assertIn literal pinned against a PowerShell source file is absent from it (the meta-row), and the sweep itself sees one that is."""
+
+    def test_no_pinned_source_literal_is_absent_from_the_module_it_is_checked_against(self) -> None:
+        checked, stale = g24_sweep()
+        self.assertGreater(checked, 100, "the sweep found no pins: the tracing broke, not the pins")
+        self.assertEqual(stale, [], "G24_SWEEP: a pinned literal no longer occurs in its module (rename or reword it in the pin, keeping the behaviour the pin protects):\n" + "\n".join(stale))
+
+    def test_the_sweep_reports_a_literal_that_a_renamed_source_variable_left_behind(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "m.psm1"
+            src.write_text("function F { $scanBudgetMs = 1 }\n", encoding="utf-8")
+            pin = Path(d) / "test_pin.py"
+            pin.write_text("import unittest\nfrom pathlib import Path\nMOD = Path(__file__).with_name('m.psm1')\nclass T(unittest.TestCase):\n    def test_a(self):\n"
+                           "        text = MOD.read_text(encoding='utf-8')\n        self.assertIn('$scanBudgetMs = 1', text)\n        self.assertIn('$censusBudgetMs = 1', text)\n        self.assertNotIn('$gone', text)\n", encoding="utf-8")
+            checked, stale = g24_sweep((pin,))
+            self.assertEqual(checked, 3)
+            self.assertEqual(len(stale), 1, stale)
+            self.assertIn("$censusBudgetMs = 1", stale[0])
+
+    def test_no_class_borrows_a_batch_helper_that_calls_a_self_method_it_does_not_bind(self) -> None:
+        """PREFLIGHT-2 r3 (fable/opus r22 INV-M, catalogue DC-05): master's UnpacedCpuStartHeatRunnerTests bound batch_cmd alone while this PR's batch_cmd called
+        self.offline_switch_args, so every run_batch case in the merged tree raised AttributeError. Every borrower in tools/repo_hygiene is checked, including a class master adds later."""
+        here = Path(__file__).resolve().parent
+        borrowers = tuple(p for p in sorted(here.glob("test_*.py")) if "VenueLeaseBatchRunnerTests." in p.read_text(encoding="utf-8") or "VenueLeaseBatchLegPlanTests." in p.read_text(encoding="utf-8"))
+        self.assertIn(here / "test_venue_thermal_gate_unpaced_cpu.py", borrowers)
+        checked, gaps = borrowed_helper_binding_gaps(Path(__file__).resolve(), borrowers)
+        self.assertGreater(checked, 20, "the sweep found no borrowed helpers: the tracing broke, not the bindings")
+        self.assertEqual(gaps, [], "a borrowed helper calls a self method its borrowing class does not bind (bind it, or make the helper call a module-level function):\n" + "\n".join(gaps))
+
+    def test_the_borrower_sweep_reports_the_r22_inv_m_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "test_src.py"
+            src.write_text("import unittest\nclass VenueLeaseBatchRunnerTests(unittest.TestCase):\n    def batch_cmd(self):\n        return [*self.offline_switch_args()]\n"
+                           "    def offline_switch_args(self):\n        return []\n    def kinds(self):\n        return self.assertTrue(1)\n", encoding="utf-8")
+            borrower = Path(d) / "test_borrower.py"
+            borrower.write_text("import unittest\nimport test_src as tvlb\nclass Bound(unittest.TestCase):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n"
+                                "    offline_switch_args = tvlb.VenueLeaseBatchRunnerTests.offline_switch_args\n"
+                                "class Unbound(unittest.TestCase):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n    kinds = tvlb.VenueLeaseBatchRunnerTests.kinds\n"
+                                "class Base(unittest.TestCase):\n    offline_switch_args = tvlb.VenueLeaseBatchRunnerTests.offline_switch_args\n"
+                                "class ViaBase(Base):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n"
+                                "class Sub(tvlb.VenueLeaseBatchRunnerTests):\n    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd\n", encoding="utf-8")
+            checked, gaps = borrowed_helper_binding_gaps(src, (borrower,))
+            self.assertEqual(checked, 6)   # Bound 2 + Unbound 2 + Base 1 + ViaBase 1; Sub subclasses the source class, so it inherits every method and is not a borrower (ViaBase reads Base's binding)
+            self.assertEqual(gaps, ["test_borrower.py:7 Unbound borrows batch_cmd, which calls self.offline_switch_args(), and the class neither binds nor defines offline_switch_args"])
 
 
 # 2026-10-25 LEASE-BATCH-LEASE-END-TZ-1: the agent's result reaches the runner through ConvertFrom-Json, which on PowerShell 7 turns "endedUtc": "...Z" into a
@@ -9836,6 +11861,7 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
     _init_case = VenueLeaseBatchRunnerTests._init_case
     run_batch = VenueLeaseBatchRunnerTests.run_batch
     batch_cmd = VenueLeaseBatchRunnerTests.batch_cmd
+    # (r3 INV-M: no offline_switch_args binding; batch_cmd calls the module-level offline_switch_args, so this borrower needs nothing extra for it)
     kinds = VenueLeaseBatchRunnerTests.kinds
     batches = VenueLeaseBatchRunnerTests.batches
 
@@ -11025,12 +13051,21 @@ class LeaseEndLegSecCeilingTests(unittest.TestCase):
     def test_an_over_budget_kill_inside_the_slack_is_a_known_gap_not_a_claimed_refusal(self) -> None:
         # Kill($true) taking 16 s or 17 s against a 15 s budget (legSec 78 and 79) reads inside the ceiling: the check cannot refuse it, and its comment and docstring must not say it does.
         self.assertLessEqual(62 + 17, lease_end_leg_sec_ceiling(62, 15))
-        # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not read it, the gap stays open and this pin says so; the day the runner
-        # reads it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not type the leg by it, the gap stays open and this pin says so; the day the
+        # runner types the leg by it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        # PREFLIGHT-2 r4 (merge of this pin from fork/master): this branch's runner already reads killConfirmed in that branch (PREFLIGHT-1 r6, Grok G10), but only to stop the run on an
+        # unconfirmed kill (Set-Stop LEG_KILL_UNCONFIRMED) and in its log text; the row is LEASE_EXPIRED, uncounted, either way. So the pin holds that exact shape: the LEASE_EXPIRED row
+        # does not read it, and every other read is the stop or the log text that names an unconfirmed kill.
         text = RUNNER.read_text(encoding="utf-8")
         start = text.index("if ($lp.timedOut) {")
         branch = text[start:text.index("# Did it run on THIS batch's lease?", start)]
-        self.assertNotIn("killConfirmed", branch, "the runner's timedOut branch reads killConfirmed now: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        reads = [ln.strip() for ln in branch.splitlines() if "killConfirmed" in ln and not ln.strip().startswith("#")]
+        [row] = [ln for ln in branch.splitlines() if "status = 'LEASE_EXPIRED'" in ln]
+        self.assertNotIn("killConfirmed", row, "the runner's LEASE_EXPIRED row reads killConfirmed now: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertTrue(any("Set-Stop 'LEG_KILL_UNCONFIRMED' 7" in ln for ln in reads), "the runner no longer stops on an unconfirmed lease-end kill: re-derive this pin")
+        for ln in reads:
+            with self.subTest(read=ln[:80]):
+                self.assertTrue("LEG_KILL_UNCONFIRMED" in ln or "kill UNCONFIRMED" in ln, "the runner's timedOut branch reads killConfirmed for something other than the stop or its log text: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
 
 
 @requires_windows_pwsh

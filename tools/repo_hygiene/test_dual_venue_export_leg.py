@@ -4859,7 +4859,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "& $m { " + fake.replace("function Get-", "function script:Get-").replace("function Wait-", "function script:Wait-") + " }\n"
             "& $m { function script:Get-VenueProcessTreeHelperSource { Start-Sleep -Milliseconds $global:srcDelay; throw 'no call reads the source' } }\n"
             "$exe = (Get-Process -Id $PID).Path; $out = [ordered]@{}\n"
-            "foreach ($case in @(@('spent', 1600, 1500), @('left', 1200, 5000))) {\n"
+            # PREFLIGHT-2 r3 (sol r22 B1 sibling sweep, catalogue F-03): 'spent' asserts a CONFIRMED kill, and with -TimeoutSec 1 there is no early record, so the record is made at the kill under
+            # the cleanup budget, granted floor((budget - elapsed - 100) / 1000) s BEFORE the fake snapshot is called: under 1500 ms a parent paused 400 ms read snapCalls 0, unconfirmed. It takes
+            # 8000 ms (the floor plus r2's margin) and a load slower than it (8600 ms), so the row still proves a load longer than the allowance costs it nothing (the load is never run now).
+            "foreach ($case in @(@('spent', 8600, 8000), @('left', 1200, 5000))) {\n"
             "    $global:snapCalls = 0; $global:snapTimeout = $null; $global:srcDelay = $case[1]\n"
             "    $r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 1 -CleanupWaitMs $case[2]\n"
             "    $out[$case[0]] = [ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; snapCalls = $global:snapCalls; snapTimeout = $global:snapTimeout }\n"
@@ -4946,16 +4949,19 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$loadedAtImport = & $m { $script:VenueProcessTreeHelpersLoaded }\n"
             "& $m { " + fake.replace("function Get-", "function script:Get-").split("\n")[0] + " }\n"
             "& $m { " + late_wait + " }\n"
-            "& $m { function script:Get-VenueProcessTreeHelperSource { Start-Sleep -Milliseconds 3000; throw 'no call reads the source' } }\n"
+            "& $m { function script:Get-VenueProcessTreeHelperSource { Start-Sleep -Milliseconds 9000; throw 'no call reads the source' } }\n"   # PREFLIGHT-2 r3: slower than the 'slow' row's 8000 ms allowance (below)
             "$exe = (Get-Process -Id $PID).Path; $out = [ordered]@{ loadedAtImport = $loadedAtImport }\n"
             "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
             "$q = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 30 -CleanupWaitMs 1500\n"
             "$out['quick'] = [ordered]@{ timedOut = $q.timedOut; exit = $q.exit; ms = $sw.ElapsedMilliseconds }\n"
-            "foreach ($case in @(@('slow', $true, $false), @('late', $true, $true), @('broken', $false, $false))) {\n"
+            # PREFLIGHT-2 r3 (sol r22 B1 sibling sweep, catalogue F-03): 'slow' asserts a CONFIRMED kill whose record is made at the kill (-TimeoutSec 2: no early record), granted
+            # floor((budget - elapsed - 100) / 1000) s before the fake snapshot is called, so under 1500 ms a parent paused 400 ms read snapCalls 0, unconfirmed. It takes 8000 ms (the floor
+            # plus r2's margin). 'late' and 'broken' assert an UNCONFIRMED kill, which a lost grant cannot flip, and keep 1500 ms and the 'broken' elapsed bound.
+            "foreach ($case in @(@('slow', $true, $false, 8000), @('late', $true, $true, 1500), @('broken', $false, $false, 1500))) {\n"
             "    $global:snapCalls = 0; $global:snapTimeout = $null; $global:lateWait = $case[2]; $flag = $case[1]\n"
             "    & $m { param($f) $script:VenueProcessTreeHelpersLoaded = $f } $flag\n"
             "    $sw = [Diagnostics.Stopwatch]::StartNew()\n"
-            "    $r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs 1500\n"
+            "    $r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -TimeoutSec 2 -CleanupWaitMs $case[3]\n"
             "    $out[$case[0]] = [ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; snapCalls = $global:snapCalls; snapTimeout = $global:snapTimeout; ms = $sw.ElapsedMilliseconds }\n"
             "}\n"
             "$out | ConvertTo-Json -Compress -Depth 4"], timeout=300).stdout.strip().splitlines()[-1])
@@ -4964,7 +4970,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertLess(got["quick"]["ms"], 2500, f"no call reads the helper source before its child starts: {got}")
         self.assertTrue(got["slow"]["timedOut"], got)
         self.assertEqual(got["slow"]["snapCalls"], 1, f"a slow helper-source read never spends the cleanup allowance: {got}")
-        self.assertEqual(got["slow"]["snapTimeout"], 1, got)
+        self.assertIn(got["slow"]["snapTimeout"], range(1, 8), f"the scan gets the whole seconds left of the 8000 ms allowance less 100 ms (7 unpaused), at least the 1 s floor: {got}")   # (r3: was == 1 under 1500 ms)
         self.assertTrue(got["slow"]["killConfirmed"], got)
         self.assertTrue(got["late"]["timedOut"], got)
         self.assertFalse(got["late"]["killConfirmed"], f"a confirmation returned past the cleanup allowance confirms nothing: {got}")
@@ -5467,15 +5473,18 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertIs(got["killConfirmed"], False, f"nothing was launched, so no kill is claimed: {got}")
         self.assertIs(got["ranStarted"], True, got)
         lease = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        # r11 (merge with VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1): the batch no longer calls the module raw. Every bounded child goes through Invoke-BatchBoundedChild, which hands the module's
+        # notStarted result back as started=$false (the module returns it, reason ROOM, for a listing that used the whole allowance), and the callers word `-not $x.started` BEFORE any kill claim.
         for var in ("$bp", "$fp"):
-            line = next(ln for ln in lease.splitlines() if ln.lstrip().startswith(f"if ({var}.timedOut) {{ return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT'"))
-            self.assertIn(f"if ({var}.started -eq $false)", line, f"{var}: the not-launched case is worded before any kill claim")
-            self.assertLess(line.index(f"{var}.started -eq $false"), line.index("kill confirmed"), line)
+            started_at = lease.index(f"if (-not {var}.started) {{ return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT'")
+            timeout_at = lease.index(f"if ({var}.timedOut) {{ return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT'")
+            self.assertLess(started_at, timeout_at, f"{var}: the not-launched case is worded before any kill claim")
+            self.assertNotIn("kill confirmed", lease[started_at:lease.index("\n", started_at)], f"{var}: a call that launched nothing claims no kill")
         # adversary A2 on 36c22ed2: the two LEG callers read started too. A leg whose listing used the whole allowance launched nothing: it is not consumed (no LEASE_EXPIRED row, nothing removed from
         # pending) and goes to the next batch; a supplementary offer arms no unresolved-job guard and is skipped.
-        leg_at = lease.index("$lp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $lArgs -TimeoutSec $legBoundSec")
-        not_launched = lease.index("if ($lp.started -eq $false) {", leg_at)
-        self.assertLess(not_launched, lease.index("if ($lp.timedOut) {", leg_at), "the not-launched case is judged before the lease-expired row")
+        leg_at = lease.index("$lp = Invoke-BatchBoundedChild -FilePath $pwshExe -ArgumentList $lArgs")
+        not_launched = lease.index("$inFlightLeg = $null; $b.legsAttempted--", leg_at)
+        self.assertLess(lease.index("if (-not $lp.started) {", leg_at), lease.index("if ($lp.timedOut) {", leg_at), "the not-launched case is judged before the lease-expired row")
         block = lease[not_launched:lease.index("break", not_launched) + 5]
         self.assertIn("$b.legsAttempted--", block)
         self.assertIn("$inFlightLeg = $null", block)
@@ -5727,7 +5736,12 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertNotIn("-BudgetMs ([Math]::Max(", body, "no relative allowance is handed to the snapshot")
         self.assertNotIn("-WaitMs ([int][Math]::Floor(", body, "no relative allowance is handed to the wait")
         # the late-result rejections stay as defence in depth
-        self.assertIn("if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null }", body)
+        # r15 (CI shard 5/8 on b6d5fa62; G24 stale-pin class): r12 (Grok G22) made the late-evidence discard read the SAME bound the scan was dispatched under, $scanBudgetMs, instead of the bare -TimeoutSec * 1000.0.
+        # The behaviour this pin protects is kept: with no -Clock $scanBudgetMs IS -TimeoutSec * 1000.0 (pinned on the next line), with a -Clock it is the nearer of that and the caller's end, so the discard is never looser than before.
+        # (was: "if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null }")
+        self.assertIn("if ($censusClock.Elapsed.TotalMilliseconds -gt $scanBudgetMs) { $tree = $null }", body)
+        self.assertIn("$scanBudgetMs = $TimeoutSec * 1000.0\n", body)
+        self.assertIn("$scanBudgetMs = [Math]::Min([double]$scanBudgetMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0)", body)
         self.assertIn("if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }", body)
         # the other callers in the tree carry no outer bound (the job's own waits): they pass no budget, so no stale allowance can cross
         job = (ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1").read_text(encoding="utf-8")

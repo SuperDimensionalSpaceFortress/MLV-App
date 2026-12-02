@@ -120,6 +120,10 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+# r16 (adversary r16 pass 26 A1): this production entry point passes none of Invoke-VenueBoundedProcess's offline seams and never arms them. The module honours them when the process says it is an offline test
+# (MLV_VENUE_BOUNDED_TEST_SEAMS=1), so a switch inherited from the parent shell is dropped here, before any bounded child is launched, as the lease batch drops one it did not ask for itself.
+# r17: the variable is cleared by assignment ($null removes it from the process environment), not by a Remove-Item, because the owner-footage gate lists every delete primitive on the owner leg route (test_dual_venue_owner_footage_gate) and an env clear is not a file delete.
+$env:MLV_VENUE_BOUNDED_TEST_SEAMS = $null
 
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
 

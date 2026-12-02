@@ -2614,17 +2614,52 @@ function Invoke-VenueBoundedProcess {
     .SYNOPSIS
     Run one child process and give up on it after -TimeoutSec (the child and its tree are killed). .exit is $null when it timed out.
     .OUTPUTS
-    [pscustomobject]@{ exit; timedOut; started; killConfirmed; stdout; stderr }. started is $false only when the process listing before the launch used the whole allowance: nothing was launched, timedOut is
-    $true (the typed refusal) and killConfirmed is $false (no kill happened; a caller words it as not started). killConfirmed (EXPORT-VENUE-LEG-1 r11) is $true when the child exited on its own, or was killed and HasExited read true after the 15 s wait and every descendant recorded before the kill was seen gone (EXPORT-KILL-DESCENDANT-CONFIRM-1); a caller that
-    must not leave a child behind reads it.
+    [pscustomobject]@{ exit; timedOut; started; killConfirmed; stdout; stderr; notStarted; reason (DEADLINE | ROOM: nothing was started; KILLED_AT_START: started after -StartBeforeUtc and killed at once; '' otherwise); childPid }.
+    started is $false only when nothing was launched: the process listing before the launch used the whole allowance (timedOut is then $true, the typed refusal, killConfirmed $false: no kill happened, a caller words it as not started; reason ROOM),
+    or the caller's end/-StartBeforeUtc was already used up (notStarted, reason ROOM or DEADLINE). killConfirmed (EXPORT-VENUE-LEG-1 r11) is $true when the child exited on its own, or was killed while it was still running and HasExited read true after the 15 s wait and
+    every descendant recorded before the kill was seen gone (EXPORT-KILL-DESCENDANT-CONFIRM-1); a caller that must not leave a child behind reads it. r10 (Grok G14): a timeout whose root had ALREADY exited before the kill is killScope 'root-only' and killConfirmed $false
+    (a descendant may still be running; the tree was not checked); killScope is 'tree' for a kill of a running root and 'none' when nothing timed out.
+    r12 (Grok G17), exactly what the code checks after the merge: on a timeout killConfirmed is $true only when ALL hold: no kill error; the root was still running when the kill was made (killScope 'tree'); the root's HasExited reads true after the kill wait; and
+    $treeGone, i.e. Wait-AttrCudaProcessTreeGone saw, inside the ONE -CleanupWaitMs budget, every member of the snapshot taken BEFORE the kill gone (the root, the descendants found by walking ParentProcessId links, and every live row whose ancestry the snapshot could not prove
+    to be outside the tree) and no later survivor. No snapshot ($null: the grant was under 5 s with no cached baseline, the scan was skipped for the caller's budget or came back late, or -CleanupWaitMs was under 1000) is $treeGone $false: an unconfirmed kill, never a root-only inference.
+    What it does NOT say is that the KILL reached every descendant: Kill($true) walks live parent links, a grandchild whose parent has exited is orphaned and survives it (adversary pass 22 A1), and it is then only REPORTED (killConfirmed $false), never killed.
+    KNOWN GAP: VENUE-BOUNDED-CHILD-JOB-OBJECT-TREE-KILL-1 (a job object that holds the whole tree, so the orphan dies with it).
     #>
     param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList, [Parameter(Mandatory)][ValidateRange(1, 86400)][int]$TimeoutSec,
-          [ValidateRange(100, 60000)][int]$CleanupWaitMs = 15000)
+          [ValidateRange(100, 60000)][int]$CleanupWaitMs = 15000,
+          [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0, [Nullable[DateTime]]$StartBeforeUtc = $null,
+          [ValidateRange(0, 600000)][int]$TestStartDelayMs = 0, [switch]$TestKillThrows, [ValidateRange(0, 600000)][int]$TestAfterStartDelayMs = 0, [ValidateRange(0, 600000)][int]$TestBeforeWaitDelayMs = 0, [ValidateRange(0, 600000)][int]$TestBeforeDrainDelayMs = 0)
+    # r7 (adversary r7 pass 17 A1): the four offline seams above are inert unless the process says it is an offline test (MLV_VENUE_BOUNDED_TEST_SEAMS=1, set by the batch script only when one of its own seam switches is
+    # asked for, and by the module tests). A value a caller never typed, one that $PSDefaultParameterValues (a profile, a wrapper) binds to the parameter, is indistinguishable from one it typed (both read as bound), so the
+    # production guard cannot sit on the parameter: no caller of this function, in this repo or outside it, can inherit a delay or a failing kill into a production child.
+    if ($env:MLV_VENUE_BOUNDED_TEST_SEAMS -cne '1') { $TestStartDelayMs = 0; $TestKillThrows = [switch]::new($false); $TestAfterStartDelayMs = 0; $TestBeforeWaitDelayMs = 0; $TestBeforeDrainDelayMs = 0 }
+    # r19 (adversary r19 pass 30 A3): a -StartBeforeUtc given with an offset ('2026-11-29T14:00:00-06:00') binds as a LOCAL-kind DateTime, and comparing it with [DateTime]::UtcNow compares two clock faces, an
+    # offset's worth of hours apart. Every comparison below reads the instant in UTC (a Utc-kind value is unchanged; an Unspecified one is read as local, as .NET does).
+    if ($null -ne $StartBeforeUtc) { $StartBeforeUtc = ([DateTime]$StartBeforeUtc).ToUniversalTime() }   # (PowerShell unwraps a Nullable: the variable holds the DateTime itself, it has no .Value)
+    # r6 fix (adversary r6 pass 15 A1, A2): right after Process.Start the child is also late when the caller's SAMPLED END is already used up (lateKind ROOM, as a passed -StartBeforeUtc is lateKind DEADLINE): it is killed at
+    # once and reported KILLED_AT_START, so nothing runs on with no room. And a child that exited on its own is no answer when the wait began with no room left (WaitForExit(0) is true for an exited child): it is timedOut,
+    # exit $null, never accepted. -TestAfterStartDelayMs (held right after Process.Start's late check) stands in for a parent descheduled between the launch and the wait.
+    # r6 (Grok G10): a child that came to life only after -StartBeforeUtc WAS started and is killed at once: it is reported notStarted with reason KILLED_AT_START (not DEADLINE, which means nothing was started),
+    # with killConfirmed and childPid (the pid of the process that was started; $null in every return where none was). A caller never reads an unconfirmed KILLED_AT_START as "no child".
+    # -TestStartDelayMs (held after the checks, just before Process.Start) and -TestKillThrows (the tree kill throws) are offline seams for the batch's tests; a caller that passes neither is unchanged.
+    # r5 (adversary r5 pass 14 A2): -Clock / -EndSec / -StartBeforeUtc are optional (a caller that passes none is unchanged). With them, the wait is NOT a fresh relative -TimeoutSec: it is what is left of the caller's
+    # sampled end on its stopwatch AT the wait, so a caller descheduled between the launch and the wait gets no extra time; nothing is started with under 1 s left of that end or at or after -StartBeforeUtc (notStarted, with
+    # the reason); and a child that came to life only after -StartBeforeUtc (a caller descheduled in the gap just before Process.Start) is killed at once and reported notStarted.
     # r11 (adversary r11 A5, A6): after the bound, the kill wait and both stream waits share ONE budget ($CleanupWaitMs: they used to add up to 3 x 15 s past a caller's deadline), and a tree kill
     # that threw is never "confirmed" because the root happened to exit: killConfirmed needs no kill error AND the root gone.
     $psi = [Diagnostics.ProcessStartInfo]::new($FilePath)
     foreach ($a in $ArgumentList) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    # r11 (merge of fork/master's EXPORT-KILL-DESCENDANT-CONFIRM-1 into this card's bounded-child contract): the caller's -Clock/-EndSec/-StartBeforeUtc guards run BEFORE the process census and again right
+    # after it (the census costs time), so nothing is started with no room or past the deadline; the census, the early tree record and the descendant confirmation are fork/master's and are unchanged.
+    $notStartedResult = { param([string]$Why) [pscustomobject]@{ exit = $null; timedOut = $false; started = $false; killScope = 'none'; killConfirmed = $true; stdout = ''; stderr = ''; notStarted = $true; reason = $Why; lateKind = ''; childPid = $null } }
+    $refuseStart = {
+        if ($null -ne $StartBeforeUtc -and [DateTime]::UtcNow -ge $StartBeforeUtc) { return 'DEADLINE' }
+        if ($null -ne $Clock -and -not (($EndSec - $Clock.Elapsed.TotalSeconds) -ge 1)) { return 'ROOM' }
+        ''
+    }
+    $why0 = & $refuseStart
+    if ($why0) { return (& $notStartedResult $why0) }
     # A1-CLOCK-FREE-ANCESTRY-1 r1: ancestry is proved from a listing of the identities (pid + creation stamp) taken BEFORE the root starts, never from comparing creation stamps. One listing is
     # reused for 30 s (a process in it was alive before ANY later root started, so reuse stays sound; a process started since is simply not an outsider: an unconfirmed kill, never a
     # false confirmation), so a quick child pays no scan. A listing that cannot be read is cached as unknown for the same 30 s: the tree is then unknown.
@@ -2637,9 +2672,13 @@ function Invoke-VenueBoundedProcess {
     # a caller suspended between reading the allowance and the helper's first statement would otherwise hand over a figure that is already stale, and the helper's own stopwatch would read
     # the suspension as free time. Each helper decides at the moment of dispatch against this clock.
     $callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()
+    # (adversary r11 pass 23 A3: with a caller's -Clock the budget a process scan is held to is the NEARER of -TimeoutSec and the caller's sampled end, as an ABSOLUTE bound on this call's clock: a bound is not made
+    # stale by a suspension, so the scan's own dispatch guard refuses a scan that would run past the caller's end. A NaN end is no budget. No clock: unchanged.)
+    $scanBudgetMs = $TimeoutSec * 1000.0
+    if ($null -ne $Clock) { $scanBudgetMs = [Math]::Min([double]$scanBudgetMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0); if ([double]::IsNaN($scanBudgetMs)) { $scanBudgetMs = 0.0 } }
     if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
         $script:VenueBaseline = $null
-        try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
+        try { if ($null -eq $Clock) { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } else { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs $scanBudgetMs -Clock $callMs } } catch { $script:VenueBaseline = $null }
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
     } elseif ($TimeoutSec -lt 5 -and $null -ne $script:VenueBaselineClock -and $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30) {
         # sol r2-b A4 on ac0d5b6d: a short grant refreshes nothing, but it never reuses a listing older than 30 s either (none: an unknown tree on a timeout)
@@ -2647,36 +2686,95 @@ function Invoke-VenueBoundedProcess {
     }
     # sol r2-b A2: a listing that returned after the caller's whole allowance starts no child (nothing was started, so nothing is left behind)
     # R2-RESIDUE-2 r1 (sol B3 = key3 H5): the typed refusal stays (timedOut), but nothing was launched, so no kill is claimed: started=$false and killConfirmed=$false (callers read started first)
-    if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
+    # (r11: also notStarted with reason ROOM, so the batch's bounded-child helper reads it as a launch the room no longer held)
+    if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killScope = 'none'; killConfirmed = $false; stdout = ''; stderr = ''; notStarted = $true; reason = 'ROOM'; lateKind = ''; childPid = $null } }
+    $why1 = & $refuseStart
+    if ($why1) { return (& $notStartedResult $why1) }
+    if ($TestStartDelayMs -gt 0) { [Threading.Thread]::Sleep($TestStartDelayMs) }
     $p = [Diagnostics.Process]::Start($psi)
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync(); $errTask = $p.StandardError.ReadToEndAsync()
+    $lateKind = $(if ($null -ne $StartBeforeUtc -and [DateTime]::UtcNow -ge $StartBeforeUtc) { 'DEADLINE' } elseif ($null -ne $Clock -and -not (($EndSec - $Clock.Elapsed.TotalSeconds) -gt 0)) { 'ROOM' } else { '' })   # (r6 fix A4: written as "not greater", so a NaN end is no room, never a start)
+    $lateStart = [bool]$lateKind
+    if ($TestAfterStartDelayMs -gt 0) { [Threading.Thread]::Sleep($TestAfterStartDelayMs) }
+    if ($TestBeforeWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($TestBeforeWaitDelayMs) }   # (offline seam: a parent descheduled after the wait was computed and before ANY wait of the call begins, the lead wait of the early record included)
     # r2 (sol r2 A3 on b428e461): the descendants must be recorded while their parents live, but the kill belongs at the bound, not after a scan that can take seconds. The tree is recorded
     # ONE LEAD (2 s) BEFORE the bound (a 1 s CIM timeout), the child keeps running for the rest of its allowance, and the kill follows at the bound itself. A child that exits first costs
     # nothing; a descendant it starts after the record is found by the wait (a child of a recorded member, or an unproven row). A call granted under 5 s records the tree at its timeout instead (below).
+    # (r11: a child started late is killed at once, so it has no lead wait and its tree is recorded at the kill, below)
     $tree = $null
     $exitedEarly = $false
-    $earlyRecord = $script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5
+    $clockSkippedRecord = $false   # (r11: the early record was never made because the CALLER's sampled end left no room for its scan: the record is then made at the kill, under the cleanup budget, as for a short grant)
+    $earlyRecord =$script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and -not $lateStart
     if ($earlyRecord) {
-        $leadWaitMs = $TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds - 2000.0
-        if ($leadWaitMs -ge 1.0) { $exitedEarly = Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0 - 2000.0) }
+        # (r11: with a caller's -Clock the bound the lead is taken from is the NEARER of -TimeoutSec and the caller's sampled end, so a short sampled end is never waited past on a long -TimeoutSec)
+        $leadBoundMs = $TimeoutSec * 1000.0 - 2000.0
+        if ($null -ne $Clock) { $leadBoundMs = [Math]::Min([double]$leadBoundMs, $censusClock.Elapsed.TotalMilliseconds + ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0 - 2000.0) }
+        $leadWaitMs = $leadBoundMs - $censusClock.Elapsed.TotalMilliseconds
+        if ($leadWaitMs -ge 1.0) { $exitedEarly = Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs $leadBoundMs }
         # R2-RESIDUE r1 (sol A3 on 96cbe079): the record is a scan like the others: it starts only when its 1 s CIM timeout (and 100 ms of slack) still fits what is left of the allowance, read at the
         # moment it is granted; a caller resumed at or past the bound launches no scan (the tree is then unknown, an unconfirmed kill, never a scan that delays the kill past the deadline).
         # R2-RESIDUE-2 r1 (sol B2): the snapshot decodes its rows under -BudgetMs (what is left of the allowance at the dispatch; past it the tree is unknown), and a snapshot that came back past the bound is
         # never used, so a record dispatched in time cannot hold the kill past the deadline and then feed late evidence to the cleanup.
-        if (-not $exitedEarly) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs; if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null } } } catch { $tree = $null } }
+        # (r11: with a caller's -Clock the scan also needs the caller's sampled end to hold its 1 s timeout and slack: a scan that would run past that end is not made)
+        if (-not $exitedEarly) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds - 100.0) / 1000.0)); if ($null -ne $Clock -and -not ((($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0) -ge 1100.0)) { $earlyGrantSec = 0; $clockSkippedRecord = $true }; if ($earlyGrantSec -ge 1) { $tree = $(if ($null -eq $Clock) { Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } else { Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs $scanBudgetMs -Clock $callMs }); if ($censusClock.Elapsed.TotalMilliseconds -gt $scanBudgetMs) { $tree = $null } } } catch { $tree = $null } }   # (r12, Grok G22: the late-evidence discard reads the SAME bound the scan was dispatched under, $scanBudgetMs = the nearer of -TimeoutSec and the caller's sampled end; with no -Clock it IS -TimeoutSec * 1000, unchanged)
     }
     # sol r2-b A2: a root seen exiting only after the call's allowance ran out is not a success: with no time left the run counts as timed out (the kill then reaches an exited root, or its tree)
     # R2-RESIDUE-2 r1 (sol B1 = key3 B1, refiled A2): ONE clock read fixes the grant (the whole milliseconds left, rounded UP, so a child due inside the allowance is waited for: the old floor polled
     # for 0 ms with 0.65 ms left and rejected an exit 0.55 ms away; nothing left grants no wait), and the clock is read AGAIN when the wait returns: a root seen exiting past the bound (the wait's
     # timer-tick slack, or a poll between two reads that straddled it) is a timeout whatever the wait said. A root that exited during the lead wait above is judged by the same second read.
     # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): that one read is now taken INSIDE the wait seam, at the dispatch, from the caller's clock and the absolute bound; no figure read here crosses the call.
-    $exited = $exitedEarly -or (Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0))
+    # r8 (adversary r8 pass 18 A1): a wait sized once and begun later is stale by whatever happened between. With a caller's -Clock the wait is taken in slices of at most 250 ms (through the same wait seam), each
+    # sized from what is left of the sampled end AND of the call's own -TimeoutSec AT THAT MOMENT (a NaN is no room); a child started late (reason KILLED_AT_START) is not waited for at all; a caller with no clock is unchanged.
+    $exited = $false
+    if ($lateStart) { $exited = $false }
+    elseif ($null -eq $Clock) { $exited = $exitedEarly -or (Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)) }
+    else {
+        $exited = $exitedEarly
+        while (-not $exited) {
+            $leftMs = [Math]::Min([double]$TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds, ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0)
+            if (-not ($leftMs -gt 0)) { break }
+            if (Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($censusClock.Elapsed.TotalMilliseconds + [Math]::Min(250.0, $leftMs))) { $exited = $true }
+        }
+    }
     $timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0)
+    # r7 (adversary r7 pass 17 A2): WaitForExit is true for a child that had already exited, whenever the parent got to ask: an answer observed only after the sampled end is a timeout, never an answer (exit $null, as the
+    # no-room-at-the-wait case above). The child needs no kill (it is gone), so killConfirmed reads from HasExited as for any timeout.
+    if (-not $timedOut -and $null -ne $Clock -and -not (($EndSec - $Clock.Elapsed.TotalSeconds) -gt 0)) { $timedOut = $true }
     $killErrored = $false
     $treeGone = $true
     $cleanup = [Diagnostics.Stopwatch]::StartNew()
     $cleanupMs = { $cleanup.Elapsed.TotalMilliseconds }.GetNewClosure()
+    # r8 (adversary r8 pass 18 A2, module sibling): the streams of a child that answered inside its end are still drained for up to -CleanupWaitMs (a descendant that holds the stdout keeps them open), which can run past the end:
+    # the drain is bounded by the end too, and an answer that is only in hand after the end is a timeout (its tree is killed below).
+    if (-not $timedOut) {
+        # r9 (adversary r9 pass 19 A1): a drain sized once and begun later is as stale as the wait was: a parent descheduled between the sample and Task.Wait got the whole stale size past the end. Each stream is drained in slices of at most
+        # 250 ms, each sized from what is left of the end and of the cleanup budget AT THAT MOMENT (a NaN is no room). -TestBeforeDrainDelayMs (once, after a slice is sized and before it waits) stands in for that parent.
+        $drainPaused = $false
+        foreach ($stream in @($outTask, $errTask)) {
+            while (-not $stream.IsCompleted) {
+                $m = [double]($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)
+                # (r16, adversary r16 pass 26 A2: the call's own -TimeoutSec binds the drain too: a root that answered at 2 s with a descendant holding the pipe past a 5 s bound is a TIMEOUT, not an exit 0 read after the bound)
+                $m = [Math]::Min([double]$m, $TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds)
+                if ($null -ne $Clock) { $m = [Math]::Min([double]$m, ($EndSec - $Clock.Elapsed.TotalSeconds) * 1000.0) }
+                if (-not ($m -gt 0)) { break }
+                if ($TestBeforeDrainDelayMs -gt 0 -and -not $drainPaused) { $drainPaused = $true; [Threading.Thread]::Sleep($TestBeforeDrainDelayMs) }
+                [void]$stream.Wait([int][Math]::Ceiling([Math]::Min(250.0, $m)))
+            }
+        }
+        if ($null -ne $Clock -and -not (($EndSec - $Clock.Elapsed.TotalSeconds) -gt 0)) { $timedOut = $true }
+        if (-not (($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds) -gt 0)) { $timedOut = $true }   # (r16 A2: an answer whose streams were only in hand after the call's own bound is a timeout, written as "not greater" so a NaN is no room)
+    }
+    # r8 (adversary r8 pass 18 A3): the tree is killed on EVERY timeout, also when the root had already exited (a descendant that outlived it keeps running: Kill($true) of an exited root takes its surviving descendants and does not
+    # throw, measured), so killConfirmed never reads a root that merely exited as a tree that is gone. (-TestKillThrows: the kill is not made and reads as failed.)
+    # r10 (Grok G14 = adversary r9 pass 20/21 A1): "confirmed" means the RECORDED tree was CHECKED after the kill ($treeGone, below), never inferred from the root alone. Whether the root had already exited is read BEFORE the kill: Kill($true) of an exited root is a best-effort
+    # sweep of whatever it can still reach, and the root's HasExited afterwards says nothing about a grandchild whose parent exited first (the chain the kill walks is gone). Such a kill is killScope 'root-only' and killConfirmed $false;
+    # a kill made on a root that was still running is killScope 'tree' (confirmed when it did not throw, the root is gone and $treeGone: every member the snapshot recorded BEFORE the kill, plus any live row the snapshot could not prove outside the tree, was seen gone;
+    # no snapshot is $treeGone $false); no timeout is killScope 'none'.
+    # r12 (Grok G17): "tree" names the kill's SCOPE (Kill($true) of a running root), not a checked-to-the-last-process guarantee. It walks live parent links only, so a grandchild whose parent exited first is orphaned and SURVIVES the kill; the confirmation then reads
+    # $false (the orphan is an unproven row, or no snapshot was taken: grant under 5 s with no baseline, cleanup under 1000 ms, a scan skipped for the caller's budget). Pinned by test_r12_g19_... in test_venue_chain_runner.py.
+    # KNOWN GAP: VENUE-BOUNDED-CHILD-JOB-OBJECT-TREE-KILL-1 -- the orphan is reported (killConfirmed $false), never killed; a job object around the child would take the whole tree with it.
+    $rootExitedBeforeKill = ($timedOut -and [bool]$p.HasExited)
     if ($timedOut) {
         # EXPORT-KILL-DESCENDANT-CONFIRM-1 (adversary pass 26 A1 sibling): the root's exit alone confirmed the tree, while Kill($true) may return with a descendant alive. The
         # descendants are recorded before the kill and each must be seen gone inside the same -CleanupWaitMs budget; a survivor or an unreadable tree is an unconfirmed kill.
@@ -2687,18 +2785,24 @@ function Invoke-VenueBoundedProcess {
         # 1 s floor is left no scan starts and the tree is unknown. r7b: the helpers were defined when this module loaded, above; the clock is read to the fraction of
         # a millisecond (adversary A3 on 1413e30f: a truncated 500.6 ms granted a 1 s scan with 999.4 ms left))
         # (r6, adversary pass 7 A2 sibling: the whole seconds left are read at the moment the scan's timeout is granted, not from a value taken earlier, and under the 1 s floor no scan starts)
-        if (-not $earlyRecord -and $script:VenueProcessTreeHelpersLoaded -and $CleanupWaitMs -ge 1000) { try { $grantSec = [int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0); if ($grantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec ([int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0)) -BudgetMs $CleanupWaitMs -Clock $cleanupMs } } catch { $tree = $null } }
+        # (r11: a child started late has no early record, so its tree is recorded here, before the kill)
+        if ((-not $earlyRecord -or $clockSkippedRecord) -and $script:VenueProcessTreeHelpersLoaded -and $CleanupWaitMs -ge 1000) { try { $grantSec = [int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0); if ($grantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec ([int][Math]::Floor(($CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds - 100.0) / 1000.0)) -BudgetMs $CleanupWaitMs -Clock $cleanupMs } } catch { $tree = $null } }
         if ($cleanup.Elapsed.TotalMilliseconds -ge $CleanupWaitMs) { $tree = $null }
+        # VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r20 fix 2 (adversary r20 pass 33 A2, introduced): "exited before the kill" was read ONCE, before the census above, which can block for seconds; a root that
+        # exited during it was killed as an exited root (a best-effort sweep) yet reported killScope 'tree' and confirmed. It is read again here, the last statement before the kill, and either reading makes it root-only.
+        $rootExitedBeforeKill = $rootExitedBeforeKill -or [bool]$p.HasExited
         # r2 (sol r1 A2): every grant below is the whole milliseconds of the exact remaining time (a double); a truncated ElapsedMilliseconds read granted up to a millisecond too much.
-        try { $p.Kill($true) } catch { $killErrored = $true }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
+        if ($TestKillThrows) { $killErrored = $true } else { try { $p.Kill($true) } catch { $killErrored = $true } }; [void]$p.WaitForExit([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))   # (adversary r11 pass 23 A2: the exact time left of the ONE cleanup budget, no fresh floor: a floor restored time the drain had already spent, past the caller's end)
         $treeGone = $(if ($null -eq $tree) { $false } else { [bool](Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs).confirmed })
         # r7b (adversary A3 on 1413e30f): the wait's own clock starts after its -WaitMs was read from this one, so its bound can end past this allowance; a confirmation
         # that returns past the one cleanup allowance is late evidence and confirms nothing.
         if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }
     }
+    # KNOWN GAP (r16, Grok G23(b); successor VENUE-BOUNDED-CHILD-KILLFAIL-RUNNING-LEG-JOBID-1): a leg still running after the cleanup budget loses its printed job id (stdout read incomplete -> '' -> cancel UNKNOWN);
+    # the two Wait calls below are bounded by what is left of the ONE cleanup budget, so a still-running leg (a kill that failed, -BoundedChildKillFails) leaves $outTask incomplete and stdout comes back ''.
     [void]$outTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds))); [void]$errTask.Wait([int][Math]::Floor([Math]::Max(0.0, $CleanupWaitMs - $cleanup.Elapsed.TotalMilliseconds)))
-    [pscustomobject]@{ exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; started = $true; killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })
-        stdout = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); stderr = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' }) }
+    [pscustomobject]@{ exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; started = $true; killScope = $(if (-not $timedOut) { 'none' } elseif ($rootExitedBeforeKill) { 'root-only' } else { 'tree' }); killConfirmed = $(if ($timedOut) { (-not $killErrored) -and (-not $rootExitedBeforeKill) -and [bool]$p.HasExited -and $treeGone } else { $true })
+        stdout = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); stderr = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' }); notStarted = $lateStart; reason = $(if ($lateStart) { 'KILLED_AT_START' } else { '' }); lateKind = $lateKind; childPid = $p.Id; process = $p }   # (r9 G13: the Process, so a caller that judges the answer late AFTER this return can kill the tree of a root that answered)
 }
 
 function Get-VenueDriverScriptMissing {

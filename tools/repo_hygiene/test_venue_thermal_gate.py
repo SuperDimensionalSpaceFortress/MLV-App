@@ -966,6 +966,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
     setUp = tvlb.VenueLeaseBatchRunnerTests.setUp
     _init_case = tvlb.VenueLeaseBatchRunnerTests._init_case   # the shared setUp builds each case through it (#704)
     batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd
+    # (no offline_switch_args binding: batch_cmd calls the module-level tvlb.offline_switch_args, so a borrower needs nothing extra; VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-2 r3 INV-M)
     kinds = tvlb.VenueLeaseBatchRunnerTests.kinds
     batches = tvlb.VenueLeaseBatchRunnerTests.batches
     events_raw = tvlb.VenueLeaseBatchRunnerTests.events_raw
@@ -1208,6 +1209,7 @@ class ThermalDeadlineAdmissionTests(unittest.TestCase):
     setUp = tvlb.VenueLeaseBatchRunnerTests.setUp
     _init_case = tvlb.VenueLeaseBatchRunnerTests._init_case   # the shared setUp builds each case through it (#704)
     batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd
+    # (no offline_switch_args binding: batch_cmd calls the module-level tvlb.offline_switch_args, so a borrower needs nothing extra; VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-2 r3 INV-M)
     kinds = tvlb.VenueLeaseBatchRunnerTests.kinds
     batches = tvlb.VenueLeaseBatchRunnerTests.batches
     events_raw = tvlb.VenueLeaseBatchRunnerTests.events_raw
@@ -1407,6 +1409,7 @@ class ThermalSpreadPlanTests(unittest.TestCase):
     item = tvlb.VenueLeaseBatchLegPlanTests.item
     write_plan = tvlb.VenueLeaseBatchLegPlanTests.write_plan
     plan_cmd = tvlb.VenueLeaseBatchLegPlanTests.plan_cmd
+    # (no offline_switch_args binding: plan_cmd calls the module-level tvlb.offline_switch_args, so a borrower needs nothing extra; VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-2 r3 INV-M)
     run_plan = tvlb.VenueLeaseBatchLegPlanTests.run_plan
     leg_calls = tvlb.VenueLeaseBatchLegPlanTests.leg_calls
     kinds = tvlb.VenueLeaseBatchRunnerTests.kinds
