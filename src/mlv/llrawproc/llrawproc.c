@@ -4267,22 +4267,6 @@ int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * s
     return llrawproc_gpu_export_try_trusted(&private_state, raw_input_bayer14, output_bayer16, raw_image_size);
 }
 #else
-int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
-                                           const uint16_t * raw_input_bayer14,
-                                           size_t raw_image_size,
-                                           uint16_t * output_bayer16);
-int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
-                                           const uint16_t * raw_input_bayer14,
-                                           size_t raw_image_size,
-                                           uint16_t * output_bayer16)
-{
-    (void)state;
-    (void)raw_input_bayer14;
-    (void)raw_image_size;
-    (void)output_bayer16;
-    return 0;
-}
-
 static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
 {
     (void)prefer_playback_dll;
@@ -4489,6 +4473,22 @@ int llrpGpuPlaybackReconRunCpu16Probe(const llrpGpuPlaybackReconState_t * state,
     (void)output_bayer16;
     if(rc_out) *rc_out = -1;
     if(timing_out) memset(timing_out, 0, sizeof(*timing_out));
+    return 0;
+}
+
+int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                           const uint16_t * raw_input_bayer14,
+                                           size_t raw_image_size,
+                                           uint16_t * output_bayer16);
+int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                           const uint16_t * raw_input_bayer14,
+                                           size_t raw_image_size,
+                                           uint16_t * output_bayer16)
+{
+    (void)state;
+    (void)raw_input_bayer14;
+    (void)raw_image_size;
+    (void)output_bayer16;
     return 0;
 }
 
