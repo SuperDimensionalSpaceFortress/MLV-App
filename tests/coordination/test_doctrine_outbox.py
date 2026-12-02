@@ -1207,6 +1207,51 @@ def test_an_edit_of_a_branch_item_is_refused_when_any_best_merge_base_holds_it(t
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 
 
+@pytest.mark.parametrize("hide", ["shallow", "replace", "grafts"])
+def test_an_edit_of_a_branch_item_is_refused_when_the_history_is_truncated_or_rewritten(tmp_path, hide):
+    """Adversary A1 (adversary-c8bc4279.json): O lacks the item, A adds it, C (parent A) deletes it, B (parent O) is
+    unrelated, the target T merges C and B, the pushed branch is A, and S (parent A) edits the item. With the whole history
+    A is the best merge-base of T and S and holds the item. A shallow boundary at C, a replace ref or a graft that gives C no
+    parent hides A, so merge-base answers O (item absent) and the edit was admitted. A history git does not read in
+    full proves nothing: the refusal stands. The control asserts the full history refuses first."""
+    src, base = _range_repo(tmp_path)
+
+    def commit_on(branch: str, parent: str, files: dict[str, str], age: int) -> str:
+        git(src, "checkout", "-q", "-b", branch, parent)
+        for rel, content in files.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(content, encoding="utf-8")
+            git(src, "add", rel)
+        git(src, "commit", "-m", branch, env=dated(age))
+        return git(src, "rev-parse", "HEAD")
+
+    a = commit_on("a", base, {EDIT_ITEM: item_text()}, 300)
+    git(src, "checkout", "-q", "-b", "c", a)
+    git(src, "rm", "-q", "-f", EDIT_ITEM)
+    git(src, "commit", "-m", "c: deletes the item", env=dated(200))
+    c = git(src, "rev-parse", "HEAD")
+    commit_on("b", base, {"docs/side.md": "side\n"}, 100)
+    git(src, "checkout", "-q", "-b", "t", "b")
+    git(src, "merge", "--no-commit", "--no-ff", "c")
+    git(src, "commit", "-m", "t: merges c and b", env=dated(60))
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "update-ref", "refs/remotes/fork/feature", a)
+    git(src, "checkout", "-q", "-b", "s", a)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    refusal = ["DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [a]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+    if hide == "shallow":
+        (src / ".git" / "shallow").write_text(c + "\n", encoding="utf-8")
+    elif hide == "replace":
+        git(src, "replace", "--graft", c)
+    else:
+        (src / ".git" / "info").mkdir(exist_ok=True)
+        (src / ".git" / "info" / "grafts").write_text(c + "\n", encoding="utf-8")
+    assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [base]
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
+
+
 def _make_tree_unreadable(repo: Path, rev: str, subdir: str) -> None:
     """Remove the loose object of `rev:subdir`, so a read of any path under it fails (git exits 128)."""
     tree = git(repo, "rev-parse", f"{rev}:{subdir}")

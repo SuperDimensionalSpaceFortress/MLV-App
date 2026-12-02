@@ -2491,14 +2491,28 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
     return problems
 
 
+def history_is_complete(repo: pathlib.Path) -> bool:
+    """True only when git reads the repository's whole history as committed: not shallow, no `info/grafts`, no replace ref.
+    Each of those makes `merge-base` answer from a truncated or rewritten graph (a base that is not the real one), so an
+    ancestry-derived admission cannot be proved. A probe that fails reads as incomplete."""
+    rc, out, _err = git_try(repo, "rev-parse", "--is-shallow-repository")
+    if rc != 0 or out != "false":
+        return False
+    rc, out, _err = git_try(repo, "rev-parse", "--git-path", "info/grafts")
+    if rc != 0 or not out or pathlib.Path(repo, out).exists():
+        return False
+    rc, out, _err = git_try(repo, "for-each-ref", "--count=1", "refs/replace/")
+    return rc == 0 and not out
+
+
 def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     """True when `sha` MODIFIES `item` and the item is the branch's own: absent from the target (`default_ref`) at its
     tip and at EVERY best merge-base with `sha` (a criss-cross history has two). Decided from git objects only, so a lane's range that starts at the pushed
     branch (and no longer holds the commit that added the item) judges the edit the same as `<target>..HEAD` does.
-    No target, no merge-base, the item on the target, or a tree that cannot be read: False, and the caller's refusal stands."""
+    No target, no merge-base, a shallow or grafted or replaced history, the item on the target, or a tree that cannot be read: False, and the caller's refusal stands."""
     if item not in git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha):
         return False
-    if not DEFAULT_REF:
+    if not DEFAULT_REF or not history_is_complete(repo):
         return False
     rc, target, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
     if rc != 0 or not target:
