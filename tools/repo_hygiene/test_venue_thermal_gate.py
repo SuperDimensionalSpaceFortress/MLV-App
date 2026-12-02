@@ -55,7 +55,7 @@ if ($heatSpec.Count -gt 0) {
         $hv = $(if ((Test-Path -LiteralPath $bl) -and (Select-String -LiteralPath $bl -SimpleMatch 'THERMAL_HOT_SKIPPED' -Quiet)) { '0' } else { '9' })
     }
     if ($hv -ceq 'NA') { '  tele heat source=unavailable age=n/a hottest=n/a max15=n/a mean=n/a throttled=n/a/n/a W=n/a' }
-    else { "  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=50.0C max15=64.0C mean=70.0C throttled=$hv/60 W=12.3" }
+    else { "  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=50.0C max15=64.0C mean=60.0C throttled=$hv/60 W=12.3" }
 }
 """
 FAKE_QUIET_HEAT = tvlb.FAKE_QUIET.replace("switch ($mode) {", HEAT_STUB + "switch ($mode) {", 1)
@@ -1000,7 +1000,7 @@ class ThermalGateRunnerTests(unittest.TestCase):
         self.assertEqual(row["thermalWaitOvershootSec"], 0, "a wait that ends inside the cap records no overshoot")
         self.assertEqual((b["thermalWaits"], b["thermalSkips"]), (2, 0))
         self.assertEqual(self.log().count(" THERMAL_WAIT leg=01-fx-a-spec "), 2)
-        self.assertIn("heat=hot (throttled 9/60, mean 70.0 C)", self.log())
+        self.assertIn("heat=hot (throttled 9/60, mean 60.0 C)", self.log())
 
     def test_lease_batch_idle_end_r5_adv_p2_a2_the_thermal_poll_sleep_never_runs_past_the_idle_allowance(self) -> None:
         # LEASE-BATCH-IDLE-END-UNSEEN-1 r5 pass 2 (adversary-ff81d798.json A2): the in-lease poll sleep was -ThermalPollSec, bounded by the thermal cap and the room only, so
@@ -1164,21 +1164,35 @@ class ThermalGateRunnerTests(unittest.TestCase):
         # sol r8 B1 on fc0412d8 (its repro): one lease, fx-a runs (clear); fx-b's first probe reads unknown, it launches and returns VENUE_NOT_QUIESCENT (it never played), its
         # retry's probe reads hot, it waits, then runs clear. firstHeat was fixed at that unknown, so fx-b's RAN row said heatAtProbe=unknown, the history fell back to the clear
         # grant and fx-a was never measured heavy. The first KNOWN heat is kept across the retry; the RETRY row keeps the reading it was written with.
-        r = self.run_batch(self.specs[:2], "-ThermalWaitCapSec", "120", FAKE_HEAT="0,NA,9,0", FAKE_LEG_OUTCOMES="PASS,VENUE_NOT_QUIESCENT,PASS")
+        # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2: with the gate on, a leg whose reading is unknown is waited on and never launched on it (sol r1 B1), so the launch on an unknown
+        # first reading this case needs exists only with the gate off (-ThermalWaitCapSec 0): the first-KNOWN-heat bookkeeping it pins runs either way, and no thermal wait happens
+        r = self.run_batch(self.specs[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0,NA,9,0", FAKE_LEG_OUTCOMES="PASS,VENUE_NOT_QUIESCENT,PASS")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         got = [(l["status"], l.get("heatAtProbe")) for l in b["legs"]]
         self.assertEqual(got, [("RAN", "clear"), ("RETRY", "unknown"), ("RAN", "hot")], b["legs"])
-        self.assertEqual(b["thermalWaits"], 1, b)
+        self.assertEqual(b["thermalWaits"], 0, b)
         # the spread reads fx-a as heavy from these rows (the scalar rows carry no leg name, so they are keyed here by their place in the run)
         rows = ", ".join(f"[pscustomobject]@{{ batch = '1'; key = '{k}|cpu'; status = '{l['status']}'; heat = '{l['heatAtProbe']}' }}" for k, l in zip("abb", b["legs"]))
         self.assertEqual(ps_json(f"[pscustomobject](Get-VenueHeavyLegKeys -Rows @({rows}))"), {"a|cpu": 1})
 
-    def test_unknown_heat_is_not_gated(self) -> None:
-        r = self.run_batch([self.specs[0]], FAKE_HEAT="NA")
+    def test_unknown_heat_is_waited_on_and_never_counted(self) -> None:
+        # BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2 (hub ruling on sol r1 B1): this test pinned item 10's "unknown heat runs" (RAN, no wait). While the gate is on, an unreadable
+        # reading has not established cooling: the leg waits and, at the cap, runs tagged CAP_HIT_UNKNOWN, uncounted (fx-a: a paced leg)
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "3", FAKE_HEAT="NA")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
-        self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtProbe"], b["legs"][0]["thermalWaitSec"], b["thermalWaits"]), ("RAN", "unknown", 0, 0))
+        row = b["legs"][0]
+        self.assertEqual((row["status"], row["heatAtProbe"], row["class"], row["counted"], row["startHeatGate"]), ("RAN", "unknown", "THERMAL_WARM_UNMET", False, "CAP_HIT_UNKNOWN"), row)
+        self.assertGreaterEqual(b["thermalWaits"], 1, b)
+        self.assertEqual(b["legsCounted"], 0, b)
+
+    def test_unknown_heat_with_the_gate_off_still_runs_counted(self) -> None:
+        # -ThermalWaitCapSec 0 is the off switch: the leg runs on the agent's rule alone, unknown heat included
+        r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="NA")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["legs"][0]["status"], b["legs"][0]["heatAtProbe"], b["legs"][0]["thermalWaitSec"], b["thermalWaits"], b["legs"][0]["counted"]), ("RAN", "unknown", 0, 0, True))
 
     def test_cap_zero_turns_the_gate_off(self) -> None:
         r = self.run_batch([self.specs[0]], "-ThermalWaitCapSec", "0", FAKE_HEAT="9")

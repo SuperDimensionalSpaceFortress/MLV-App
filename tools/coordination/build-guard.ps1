@@ -15,8 +15,10 @@
 #      when it has expired. A slot still held at the deadline prints  BUILD_SLOT_BUSY ...  and exits 3.
 #      The slot is held ONLY around the build command, is released in finally, and must never be held
 #      across a venue leg (Bachelor / Ultra-Magnus jobs are not gated by this script).
-#   3. Job count: -j4 by default; -j2 when another live cc1plus or mingw32-make process exists on this
-#      host. Peers are identified by pid + start time (reported as pid@startUtc).
+#   3. Job count (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): scaled to the host, min(logical processors, floor(free physical GB / 2.5)),
+#      clamped to [2, 16] (the old fixed -j4 came from a much smaller host); halved (never below 2) when another live cc1plus or
+#      mingw32-make process exists on this host. The inputs and the binding one are on the "admitted" log line. See
+#      Get-BuildGuardJobChoice for the per-job budget's source. Peers are identified by pid + start time (reported as pid@startUtc).
 #   4. -ExemptReason "<text>" (or env MLV_BUILD_GUARD_EXEMPT) skips ONLY the memory floor, for a hub
 #      ruling, mirroring HOST_COMMIT_EXEMPT. The reason is written to stderr and appended to the
 #      exemption log. The slot and the job count still apply. An empty, whitespace or false-y value
@@ -180,6 +182,8 @@
 #   -MemoryProbeFile   JSON array of {"freePhysGB":n,"freeCommitGB":n}, one sample per poll, last repeats
 #   -ProcessTableFile  JSON array of {"ProcessId":n,"Name":"cc1plus.exe","CreationDate":"<iso>"}
 #   -LockPath / -MutexName / -PollSeconds / -DeadlineMinutes / -LockExpiryMinutes / -ExemptLogPath
+#   -HostLogicalProcessors / -PerJobPeakGB: they LOOSEN the job count only when env MLV_BUILD_GUARD_TEST_SEAM=1 (never inferred from a probe
+#   file); otherwise they can only tighten (processors never above the host's, per-job budget never below 2.5 GB). The 16-job cap always holds.
 #   -HeavySlotCmd / env MLV_HEAVY_SLOT_CMD (a stub heavy-slot.cmd) and -HeavySlotSha256 (that stub's sha)
 # Exit codes: 3 = refused (memory, slot, heavy-slot REQUEUE or pin mismatch), 2 = usage (BUILD_GUARD_PATH_REFUSED included), 1 = the
 # guard itself failed (BUILD_GUARD_ERROR) or the command fragment failed without a non-zero
@@ -203,6 +207,9 @@ param(
     [string]$ExemptLogPath = 'C:\mlvtmp\locks\build-guard-exempt.log',
     [string]$MemoryProbeFile = '',
     [string]$ProcessTableFile = '',
+    # Test seams for the job count (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): 0 = read the live host / use the measured per-job budget.
+    [int]$HostLogicalProcessors = 0,
+    [double]$PerJobPeakGB = 0,
     [string]$HeavySlotCmd = '',
     [string]$HeavySlotSha256 = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534',
     # [double], never [int]: an [int] parameter binds 15.49 as 15 and 0.5 as 0 before any check can see the figure (adversary e6b3762c-A2/A3),
@@ -225,6 +232,8 @@ $script:BuildGuardDefaults = @{
     ExemptLogPath     = 'C:\mlvtmp\locks\build-guard-exempt.log'
     MemoryProbeFile   = ''
     ProcessTableFile  = ''
+    HostLogicalProcessors = 0
+    PerJobPeakGB      = 0
     HeavySlotCmd         = ''
     HeavySlotSha256      = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534'
     HeavySlotEtaMinutes  = 20
@@ -498,19 +507,170 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         # A sample without a field reads 0 (fail closed), in a strict-mode host too (r6 sol B2 sweep).
         return @{ PhysGB = [double](Get-BuildGuardJsonField $samples[$i] 'freePhysGB'); CommitGB = [double](Get-BuildGuardJsonField $samples[$i] 'freeCommitGB') }
     }
-    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue
+    # ONE clock read, the last thing before the probe call, gives both the timeout and the go/no-go (adversary c8a3bc0d-A1).
+    $cimSec = Get-BuildGuardCimTimeoutSec $Options
+    if ($cimSec -lt 1) {
+        Write-BuildGuardLog 'memory probe skipped (the admission deadline has passed): reads 0 (fail closed)'
+        return @{ PhysGB = 0.0; CommitGB = 0.0 }
+    }
+    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
     if (-not $os) {
         Write-BuildGuardLog 'memory probe unreadable (Win32_OperatingSystem returned nothing): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
     }
+    return ConvertTo-BuildGuardMemory -FreePhysicalKiB $os.FreePhysicalMemory -FreeVirtualKiB $os.FreeVirtualMemory
+}
+
+function ConvertTo-BuildGuardMemory {
+    # PhysGB / CommitGB are rounded to 2 decimals: they are the floor check and the display, as before. RawPhysGB is the same figure
+    # unrounded, which the job count scales to: 19.999999 GiB rounds to 20 and bought one job more than 2.5 GB each allows
+    # (adversary 34f0c9c4-A1). The floor check keeps its rounded compare (a base behaviour, advisory A3, out of this card).
+    param([double]$FreePhysicalKiB, [double]$FreeVirtualKiB)
     return @{
-        PhysGB   = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
-        CommitGB = [math]::Round($os.FreeVirtualMemory / 1MB, 2)
+        PhysGB    = [math]::Round($FreePhysicalKiB / 1MB, 2)
+        CommitGB  = [math]::Round($FreeVirtualKiB / 1MB, 2)
+        RawPhysGB = [double]($FreePhysicalKiB / 1MB)
     }
 }
 
+function Get-BuildGuardJobsFreeGB($Mem) {
+    # The free physical GB the job count scales to: the unrounded sample when the probe gave one (the live path), else PhysGB (a seam file).
+    if ($Mem -is [hashtable] -and $Mem.ContainsKey('RawPhysGB') -and $null -ne $Mem['RawPhysGB']) { return [double]$Mem['RawPhysGB'] }
+    return [double]$Mem.PhysGB
+}
+
+function Resolve-BuildGuardCimTimeoutSec {
+    # Pure. A CIM probe's timeout is what is left of the admission deadline, whole seconds rounded up: the probe cmdlet takes whole
+    # seconds, and 0 would mean the default. At least 1, at most the fixed 30 s ($script:BuildGuardCimTimeoutSec, the bound a
+    # call with no positive deadline keeps). adversary e4fa3319-A1: a fixed 30 s let one slow probe outlast a 0.6 s deadline.
+    # (The cmdlet's own timeout is in whole seconds, so a deadline with less than a second left still gives it 1 s: the gate refuses after.)
+    # 0 means the deadline has PASSED and the probe must not start (adversary 95501547-A1, 5f29e404-A1): the check and the timeout come from
+    # this one clock read, so a probe never starts after a read that saw expiry. The caller reads the probe as unreadable (fails closed).
+    param($DeadlineUtc, [DateTime]$NowUtc)
+    $max = [int]$script:BuildGuardCimTimeoutSec
+    if ($null -eq $DeadlineUtc) { return $max }
+    $leftMs = ([DateTime]$DeadlineUtc - $NowUtc).TotalMilliseconds
+    if ([double]::IsNaN($leftMs)) { return $max }
+    if ($leftMs -le 0) { return 0 }
+    $sec = [math]::Ceiling($leftMs / 1000.0)
+    if ($sec -lt 1) { return 1 }
+    if ($sec -gt $max) { return $max }
+    return [int]$sec
+}
+
+function Get-BuildGuardUtcNow {
+    # The one clock the CIM probe gate reads (a test seam: a test redefines it to pause or jump the clock between two reads).
+    return [DateTime]::UtcNow
+}
+
+function Get-BuildGuardCimDeadline($Options) {
+    if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { return $Options['DeadlineUtc'] }
+    return $null
+}
+
+function Get-BuildGuardCimTimeoutSec($Options) {
+    # ONE clock read decides both the timeout and whether the probe may start (0 = it may not): see Resolve-BuildGuardCimTimeoutSec.
+    return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc (Get-BuildGuardCimDeadline $Options) -NowUtc (Get-BuildGuardUtcNow)
+}
+
+function Resolve-BuildGuardActualProcessors {
+    # Pure. [Environment]::ProcessorCount honours DOTNET_PROCESSOR_COUNT, so an inherited variable can read 64 on a 4 processor host
+    # (adversary ff409d9f-A1). The host count is the LOWER of it and the OS's own figure; $OsCount = $null means the OS figure could
+    # not be read, which fails closed to the old default of 4 (or fewer, when the environment's count is lower).
+    param([int]$EnvironmentCount, $OsCount)
+    $n = [math]::Max(1, $EnvironmentCount)
+    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, [int]$script:BuildGuardUnknownMemoryJobs) }
+    return [int][math]::Min($n, [int]$OsCount)
+}
+
+function Get-BuildGuardActualProcessors([hashtable]$Options) {
+    # Stop-scoped like the other probes that run under both slots: a figure that cannot be read is $null, never an error record.
+    $ErrorActionPreference = 'Stop'
+    $os = $null
+    try {
+        $cimSec = Get-BuildGuardCimTimeoutSec $Options
+        if ($cimSec -ge 1) {
+            $cs =Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
+            if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
+        }
+    } catch { $os = $null }
+    return Resolve-BuildGuardActualProcessors -EnvironmentCount ([Environment]::ProcessorCount) -OsCount $os
+}
+
+function Test-BuildGuardJobSeam {
+    # adversary 656d1dde-A1: the job-input seam is ONE explicit test-only switch, the environment variable MLV_BUILD_GUARD_TEST_SEAM=1
+    # (tests/coordination/test_build_guard.py sets it for every guard it starts). A command-line file parameter (-MemoryProbeFile,
+    # -ProcessTableFile) is NOT the switch: a caller on the public path could pass any non-empty file and so turn the tightening off.
+    return ([string][Environment]::GetEnvironmentVariable('MLV_BUILD_GUARD_TEST_SEAM') -eq '1')
+}
+
+function Resolve-BuildGuardJobInputs {
+    # A2 (adversary 34f0c9c4, 656d1dde-A1): -HostLogicalProcessors and -PerJobPeakGB are test seams. Beside the explicit test-only switch
+    # (Test-BuildGuardJobSeam) they are taken as given. Everywhere else, the public path included, whatever probe files it passes, they can
+    # only TIGHTEN: processors never above the host's own count, the per-job budget never below the measured 2.5 GB. A zero or negative
+    # value is "not given".
+    param([hashtable]$Options, [int]$ActualProcessors)
+    $seam = Test-BuildGuardJobSeam
+    $procs = $ActualProcessors
+    if ($Options.ContainsKey('HostLogicalProcessors') -and $null -ne $Options['HostLogicalProcessors']) {
+        $given = [int]$Options['HostLogicalProcessors']
+        if ($given -gt 0) { $procs = if ($seam) { $given } else { [math]::Min($given, $ActualProcessors) } }
+    }
+    $perJob = [double]$script:BuildGuardPerJobGB
+    if ($Options.ContainsKey('PerJobPeakGB') -and $null -ne $Options['PerJobPeakGB']) {
+        $given = [double]$Options['PerJobPeakGB']
+        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, $script:BuildGuardPerJobGB) } }
+    }
+    return @{ Procs = [int]$procs; PerJobGB = [double]$perJob }
+}
+
+# BUILD-GUARD-JOBS-SCALE-TO-HOST-1: the make job count scales to the host instead of a fixed 4 (2 beside another compiler).
+#   jobs = clamp(min(logical processors, floor(free physical GB / per-job GB)), 2, cap)    no other compiler live
+#   jobs = max(2, floor(that / 2))                                                         another cc1plus / mingw32-make live
+# PER-JOB BUDGET 2.5 GB. The measured part is 1.5 GB: the largest cc1plus on the 2026-10-12 VIRTUAL-TEN incident, System Event 2004 at
+# 16:54:14Z, which listed cc1plus 1.5 GB + 1.0 GB (subject-ledger.md 2026-10-12 hub-chat swarm finding), and two live samples of one cc1plus
+# at 1.45 and 1.4 GiB (SESSION-HANDOFF.md). That is the biggest SEEN, not a sampled whole-build peak, so a conservative 1.0 GB goes on top for
+# the as/ld/cmd children that run beside it and for a heavier translation unit. OPEN measure-cc1plus-peak card=owed: replace the constant with
+# a sampled peak (PeakWorkingSet over a whole -j build) and drop the headroom.
+# CAP 16: this host has 16 physical cores (32 SMT threads, which add far less than 2x for compiler work), and a build at the cap still leaves
+# the other half of the threads to the lanes that run tests and agents on the same machine.
+# A caller's -RequestedJobs still only LOWERS the result (see Invoke-BuildGuard); the memory floor, both slots and -ExemptReason are untouched.
+$script:BuildGuardPerJobGB = 2.5
+$script:BuildGuardJobsCap = 16
+$script:BuildGuardJobsMin = 2
+# Free memory the caller could not give (a standalone Get-BuildGuardJobs call): the old fixed default.
+$script:BuildGuardUnknownMemoryJobs = 4
+
+function Get-BuildGuardJobChoice {
+    # A pure function of (logical processors, free physical GB, another compiler live, per-job GB, cap): no host read, no I/O.
+    # $FreePhysGB = $null means "unknown" and bounds the count at the old default of 4. Returns Jobs, Bound (threads | memory | cap | min)
+    # and the inputs, so a receipt shows why.
+    param([int]$LogicalProcessors, $FreePhysGB, [bool]$PeersLive, [double]$PerJobGB = 2.5, [int]$Cap = 16)
+    $ErrorActionPreference = 'Stop'
+    $min = $script:BuildGuardJobsMin
+    if (-not ($PerJobGB -gt 0)) { $PerJobGB = $script:BuildGuardPerJobGB }
+    if ($Cap -lt $min) { $Cap = $min }
+    $procs = [math]::Max(1, $LogicalProcessors)
+    if ($null -eq $FreePhysGB) {
+        $memJobs = [int]$script:BuildGuardUnknownMemoryJobs
+    } else {
+        $free = [double]$FreePhysGB
+        if ([double]::IsNaN($free) -or $free -lt 0) { $free = 0.0 }
+        $memJobs = [int][math]::Min([double]([int]::MaxValue), [math]::Floor($free / $PerJobGB))
+    }
+    $jobs = [math]::Min($procs, $memJobs)
+    $bound = if ($procs -le $memJobs) { 'threads' } else { 'memory' }
+    if ($jobs -gt $Cap) { $jobs = $Cap; $bound = 'cap' }
+    if ($jobs -lt $min) { $jobs = $min; $bound = 'min' }
+    if ($PeersLive) {
+        $jobs = [int][math]::Floor($jobs / 2)
+        if ($jobs -lt $min) { $jobs = $min; $bound = 'min' }
+    }
+    return @{ Jobs = [int]$jobs; Bound = $bound; Procs = $procs; PerJobGB = $PerJobGB; Cap = $Cap; PeersLive = $PeersLive }
+}
+
 function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
-    # 4 by default; 2 when another live cc1plus / mingw32-make exists. Peers are pid@startUtc.
+    # Scaled to the host (see Get-BuildGuardJobChoice); halved when another live cc1plus / mingw32-make exists. Peers are pid@startUtc.
     # It runs while both slots are held: Stop-scoped, and a table that cannot be read is logged (r7, a34e2098-A1).
     $ErrorActionPreference = 'Stop'
     if ($Options.ProcessTableFile) {
@@ -526,9 +686,15 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
                     Name = Get-BuildGuardJsonField $r 'Name'; CreationDate = Get-BuildGuardJsonField $r 'CreationDate' }
             })
     } else {
-        $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue |
-            Select-Object ProcessId, ParentProcessId, Name, CreationDate)
-        if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
+        $cimSec = Get-BuildGuardCimTimeoutSec $Options
+        if ($cimSec -lt 1) {
+            $table = @()
+            Write-BuildGuardLog 'process table skipped (the admission deadline has passed): no peers counted'
+        } else {
+            $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue |
+                Select-Object ProcessId, ParentProcessId, Name, CreationDate)
+            if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
+        }
     }
     # This process and its ancestors are not peers (a guard launched from make must not downgrade itself).
     $ancestors = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -543,8 +709,21 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
     $peers = @($table | Where-Object {
             $_.Name -match '^(cc1plus|mingw32-make)(\.exe)?$' -and -not $ancestors.Contains([int]$_.ProcessId)
         } | ForEach-Object { '{0}@{1}' -f [int]$_.ProcessId, (ConvertTo-BuildGuardUtc $_.CreationDate) })
-    if ($peers.Count -gt 0) { return @{ Jobs = 2; Reason = 'peer-build'; Peers = $peers } }
-    return @{ Jobs = 4; Reason = 'default'; Peers = @() }
+    # The inputs: the seam (a positive -HostLogicalProcessors / -PerJobPeakGB) or the live host. [Environment]::ProcessorCount is a plain
+    # property read (no cmdlet, so no error record can reach stderr while both slots are held).
+    # The OS is asked for its processor count only when the answer can matter: a test seam that also gives the count is taken as given.
+    $seamGiven = (Test-BuildGuardJobSeam) -and [int]$Options['HostLogicalProcessors'] -gt 0
+    $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors $Options }
+    $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors $actual
+    $procs = $inputs.Procs
+    $perJob = $inputs.PerJobGB
+    # Free memory is the admission sample Invoke-BuildGuard just took; a caller that gave none leaves it unknown.
+    $free = $null
+    if ($Options.ContainsKey('JobsFreePhysGB') -and $null -ne $Options['JobsFreePhysGB']) { $free = [double]$Options['JobsFreePhysGB'] }
+    $c = Get-BuildGuardJobChoice -LogicalProcessors $procs -FreePhysGB $free -PeersLive ($peers.Count -gt 0) -PerJobGB $perJob -Cap $script:BuildGuardJobsCap
+    $c.Reason = if ($peers.Count -gt 0) { 'peer-build' } else { 'default' }
+    $c.Peers = @($peers)
+    return $c
 }
 
 function Test-BuildGuardOwnerAlive([int]$OwnerPid, [long]$StartTicks) {
@@ -1606,6 +1785,8 @@ function Invoke-BuildGuard {
         # r12 (sol r11 B2): a positive deadline bounds the whole admission, the last look included. A deadline of 0 or less
         # is one look, admitted or refused, as before.
         $bounded = [double]$o.DeadlineMinutes -gt 0
+        # The CIM probes (memory, processes, the OS processor count) take their timeout from what is left of it (adversary e4fa3319-A1).
+        $o['DeadlineUtc'] = if ($bounded) { $deadline } else { $null }
         $ticket = $null
         $mem = @{ PhysGB = 0.0; CommitGB = 0.0 }
         while ($true) {
@@ -1648,6 +1829,8 @@ function Invoke-BuildGuard {
             Start-Sleep -Milliseconds ([int][math]::Min($sleepMs, [int]::MaxValue))
         }
         try {
+            # The admission sample is the memory the job count scales to (BUILD-GUARD-JOBS-SCALE-TO-HOST-1).
+            $o['JobsFreePhysGB'] = Get-BuildGuardJobsFreeGB $mem
             $choice = Get-BuildGuardJobs -Options $o -SelfPid $PID
             $jobs = $choice.Jobs
             if ($RequestedJobs -gt 0) { $jobs = [math]::Min($jobs, $RequestedJobs) }
@@ -1677,7 +1860,7 @@ function Invoke-BuildGuard {
                     exit 3
                 }
                 if ($check -eq 1) {
-                    Write-BuildGuardLog ('admitted label={0} jobs={1} reason={2} peers=[{3}] freePhysGB={4} freeCommitGB={5} slot={6}' -f $Label, $jobs, $choice.Reason, ($choice.Peers -join ','), $mem.PhysGB, $mem.CommitGB, $(if ($ticket) { 'held' } else { 'none' }))
+                    Write-BuildGuardLog ('admitted label={0} jobs={1} reason={2} peers=[{3}] freePhysGB={4} freeCommitGB={5} slot={6} hostProcs={7} perJobGB={8} jobsCap={9} bound={10} requested={11}' -f $Label, $jobs, $choice.Reason, ($choice.Peers -join ','), $mem.PhysGB, $mem.CommitGB, $(if ($ticket) { 'held' } else { 'none' }), ($choice.Procs ?? 'na'), [string]($choice.PerJobGB ?? 'na'), ($choice.Cap ?? 'na'), ($choice.Bound ?? 'na'), $RequestedJobs)
                 }
             }
             $actionStarted = $true
@@ -1730,6 +1913,8 @@ $guardOptions = @{
     ExemptLogPath     = $ExemptLogPath
     MemoryProbeFile   = $MemoryProbeFile
     ProcessTableFile  = $ProcessTableFile
+    HostLogicalProcessors = $HostLogicalProcessors
+    PerJobPeakGB      = $PerJobPeakGB
     HeavySlotCmd         = $HeavySlotCmd
     HeavySlotSha256      = $HeavySlotSha256
     HeavySlotEtaMinutes  = $HeavySlotEtaMinutes

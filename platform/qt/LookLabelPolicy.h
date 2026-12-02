@@ -13,27 +13,39 @@
 #define LOOKLABELPOLICY_H
 
 #include "AutomationSettings.h"
+#include "FullscreenControlBarPolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 
 #include <QRect>
 #include <QSize>
 #include <QString>
+#include <QVariant>
 #include <QtGlobal>
+#include <QtMath>
+
+#include <cmath>
 
 namespace look_label
 {
 
-/*! \brief The persisted "Show Look Label in Fullscreen" setting. Shown by default. */
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: the "Fullscreen Label Size" preset, a scale of the 1/54 surface height (fontPixels). */
+enum class SizePreset { Small = 0, Medium, Large };
+
+/*! \brief The persisted "Show Look Label in Fullscreen" setting. Shown by default.
+ *  LOOK-LABEL-FONT-SETTINGS-1: and the label size preset, Medium (today's size) by default. */
 namespace Settings
 {
     inline constexpr const char * kKeyShowInFullscreen() { return "Playback/ShowLookLabelInFullscreen"; }
     inline constexpr bool kDefaultShowInFullscreen() { return true; }
+    inline constexpr const char * kKeyLabelSize() { return "Playback/LookLabelSize"; }
+    inline constexpr SizePreset kDefaultLabelSize() { return SizePreset::Medium; }
 }
 
 /*! \brief The flavor's name as the user reads it, from its machine spelling (lookAssistFlavorName:
  *  "classic" / "cinematic" / "film"). The Film item's GUI label is "Film grade"; "vision50d" is the
  *  Kodak Vision3 50D flavor (owner-ruled label, 2026-10-15), listed here so its label is right the
- *  day that flavor lands. A spelling this table does not know is shown as it is. */
+ *  day that flavor lands; "alexa" is the ARRI Alexa flavor (owner-ruled label, 2026-11-29,
+ *  LOOK-ASSIST-FLAVOR-DISTINCT-1). A spelling this table does not know is shown as it is. */
 inline QString flavorDisplayName( const QString &flavorName )
 {
     const QString name = flavorName.trimmed().toLower();
@@ -41,6 +53,7 @@ inline QString flavorDisplayName( const QString &flavorName )
     if( name == QLatin1String( "cinematic" ) ) return QStringLiteral( "Cinematic" );
     if( name == QLatin1String( "film" ) ) return QStringLiteral( "Film grade" );
     if( name == QLatin1String( "vision50d" ) ) return QStringLiteral( "Kodak Vision3 50D" );
+    if( name == QLatin1String( "alexa" ) ) return QStringLiteral( "ARRI Alexa" );
     return flavorName.trimmed();
 }
 
@@ -284,11 +297,80 @@ inline bool fullscreenOverlayShown( bool fullscreen, bool showInFullscreenSettin
     return fullscreen && showInFullscreenSetting;
 }
 
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: Small 0.75x, Medium 1x, Large 1.5x. */
+inline double sizePresetScale( SizePreset preset )
+{
+    switch( preset )
+    {
+    case SizePreset::Small: return 0.75;
+    case SizePreset::Medium: return 1.0;
+    case SizePreset::Large: return 1.5;
+    }
+    return 1.0;
+}
+
+/*! \brief Text height in device pixels for a surface of this device-pixel height at a size preset: about 1/54 of it
+ *  times the preset's scale, scaled first and then clamped to 14..64, so no preset draws a label larger than the 64 px
+ *  that was always the most. Medium is exactly the one-argument size (h * 1.0 is exact in double). */
+inline int fontPixels( int surfaceHeightPx, SizePreset preset )
+{
+    return qBound( 14, qRound( surfaceHeightPx * sizePresetScale( preset ) / 54.0 ), 64 );
+}
+
 /*! \brief Text height in device pixels for a surface of this device-pixel height: about 1/54 of it
- *  (40 px on a 2160-line panel, 20 px on 1080), never under 14 or over 64. Small and readable from a sofa. */
+ *  (40 px on a 2160-line panel, 20 px on 1080), never under 14 or over 64. Small and readable from a sofa.
+ *  LOOK-LABEL-FONT-SETTINGS-1: the Medium preset. */
 inline int fontPixels( int surfaceHeightPx )
 {
-    return qBound( 14, qRound( surfaceHeightPx / 54.0 ), 64 );
+    return fontPixels( surfaceHeightPx, SizePreset::Medium );
+}
+
+/*! \brief "small" | "medium" | "large", the persisted spelling of a preset. */
+inline const char *sizePresetToken( SizePreset preset )
+{
+    switch( preset )
+    {
+    case SizePreset::Small: return "small";
+    case SizePreset::Medium: return "medium";
+    case SizePreset::Large: return "large";
+    }
+    return "medium";
+}
+
+/*! \brief A token (case and surrounding space ignored) is its preset's index; anything else is -1, no preset. */
+inline int sizePresetFromToken( const QString &value )
+{
+    const QString token = value.trimmed().toLower();
+    if( token == QLatin1String( "small" ) ) return static_cast<int>( SizePreset::Small );
+    if( token == QLatin1String( "medium" ) ) return static_cast<int>( SizePreset::Medium );
+    if( token == QLatin1String( "large" ) ) return static_cast<int>( SizePreset::Large );
+    return -1;
+}
+
+/*! \brief A preset index from sizePresetFromToken; -1 (or anything out of range) is the default, Medium. */
+inline SizePreset sizePresetResolve( int value )
+{
+    if( value >= static_cast<int>( SizePreset::Small ) && value <= static_cast<int>( SizePreset::Large ) )
+        return static_cast<SizePreset>( value );
+    return Settings::kDefaultLabelSize();
+}
+
+/*! \brief The one process-wide preset both fullscreen surfaces read (GraphicsZoomView, GpuDisplayWindow). GUI thread only:
+ *  both surfaces draw on it, and MainWindow sets it at the settings read and from the menu. */
+inline SizePreset &activeSizePresetStorage()
+{
+    static SizePreset preset = SizePreset::Medium;
+    return preset;
+}
+
+inline SizePreset activeSizePreset()
+{
+    return activeSizePresetStorage();
+}
+
+inline void setActiveSizePreset( SizePreset preset )
+{
+    activeSizePresetStorage() = preset;
 }
 
 /*! \brief Gap between the label and the surface's right and bottom edges, in device pixels. */
@@ -297,17 +379,65 @@ inline int marginPixels( int fontPx )
     return qMax( 8, fontPx );
 }
 
+/*! PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: the device rows the shown fullscreen control bar covers at the bottom of a
+ *  surface this many device pixels high (fullscreen_bar::layoutFor's bar height); 0 while the bar is hidden. For any int it is
+ *  within [0, max(0, surfaceHeightPx)] and at most 120, with no addition or subtraction to overflow (r2 class sweep). */
+inline int barInsetPixels( bool barShown, int surfaceHeightPx )
+{
+    if( !barShown || surfaceHeightPx <= 0 ) return 0;
+    return qMin( fullscreen_bar::barHeightPixels( surfaceHeightPx ), surfaceHeightPx );
+}
+
+/*! r2 (adversary r2 A1 on 1d21359a): the device rows at the bottom of the CPU viewport that the shown bar WIDGET covers.
+ *  FullscreenControlBarWidget::followView sizes that widget in whole logical pixels at the bottom of the VIEW (its parent):
+ *  qMin( view height, qCeil( device bar height / dpr ) ), the device bar being layoutFor's for the view's device size. At a
+ *  dpr above 1 it covers up to one dpr more device rows than the device bar (QT_SCALE_FACTOR=100 on an 11-row view: 100
+ *  rows for a 61-row bar), so the lift reserves the rows it really covers: from the floor of its device top in viewport
+ *  coordinates to the viewport's bottom. viewportInView is the viewport's geometry in the view (the frame), logical pixels.
+ *  Never less than barInsetPixels for the viewport (the GPU window's lift), never more than the viewport; 0 while hidden or
+ *  for an empty view, viewport or dpr. */
+inline int barWidgetInsetPixels( bool barShown, int viewHeightLogical, const QRect &viewportInView, qreal dpr,
+                                 int viewportDeviceHeight )
+{
+    if( !barShown || viewportDeviceHeight <= 0 ) return 0;
+    const int floorRows = barInsetPixels( true, viewportDeviceHeight );
+    if( viewHeightLogical <= 0 || viewportInView.isEmpty() || !( dpr > 0.0 ) ) return floorRows;
+    const int viewDeviceHeight = qRound( viewHeightLogical * dpr );
+    const int barDevice = barInsetPixels( true, viewDeviceHeight );
+    const int widgetLogical = qMin( viewHeightLogical, qCeil( barDevice / dpr ) );
+    const qint64 widgetTopInViewport = qint64( viewHeightLogical ) - widgetLogical - viewportInView.y();
+    const qint64 widgetTopDevice = qint64( std::floor( widgetTopInViewport * dpr ) );
+    const qint64 rows = qint64( viewportDeviceHeight ) - widgetTopDevice;
+    return static_cast<int>( qMin<qint64>( qMax<qint64>( rows, floorRows ), viewportDeviceHeight ) );
+}
+
+/*! The label lifted by bottomInsetPx: bottom-right, margin in from the right edge and margin above the inset. Empty when the
+ *  surface or the label is empty. Inset 0 is overlayRect exactly.
+ *  Guaranteed for EVERY QSize and every int margin and inset (r2, sol r1 B1): a negative margin or inset counts as 0, an inset
+ *  past the surface's height as that height, a label larger than the surface as the surface; the rect then lies wholly on the
+ *  surface (0 <= x, x + w <= width, 0 <= y, y + h <= height). No step overflows: x and y are computed in 64 bits, where each
+ *  operand is within [0, 2^31) and so every intermediate within (-2^33, 2^31); the clamped result lies in [0, side - label side],
+ *  which fits an int, and is only then narrowed. */
+inline QRect overlayRectAbove( const QSize &surface, const QSize &label, int margin, int bottomInsetPx )
+{
+    if( surface.isEmpty() || label.isEmpty() ) return QRect();
+    const qint64 sw = surface.width();
+    const qint64 sh = surface.height();
+    const qint64 inset = qMin( qMax<qint64>( 0, bottomInsetPx ), sh );
+    const qint64 gap = qMax<qint64>( 0, margin );
+    const int w = qMin( label.width(), surface.width() );
+    const int h = qMin( label.height(), surface.height() );
+    const int x = static_cast<int>( qMax<qint64>( 0, sw - gap - w ) );
+    const int y = static_cast<int>( qMax<qint64>( 0, sh - inset - gap - h ) );
+    return QRect( x, y, w, h );
+}
+
 /*! \brief Where a label of size `label` sits on a surface of size `surface` (both device pixels,
  *  top-left origin): the bottom-right corner, `margin` in from both edges. Clamped so it never
  *  leaves the surface; empty when the surface or the label is empty. */
 inline QRect overlayRect( const QSize &surface, const QSize &label, int margin )
 {
-    if( surface.isEmpty() || label.isEmpty() ) return QRect();
-    const int w = qMin( label.width(), surface.width() );
-    const int h = qMin( label.height(), surface.height() );
-    const int x = qMax( 0, surface.width() - margin - w );
-    const int y = qMax( 0, surface.height() - margin - h );
-    return QRect( x, y, w, h );
+    return overlayRectAbove( surface, label, margin, 0 );
 }
 
 inline bool showInFullscreenFromSettings()
@@ -320,6 +450,23 @@ inline void showInFullscreenWriteToSettings( bool show )
 {
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( Settings::kKeyShowInFullscreen(), show );
+}
+
+/*! \brief LOOK-LABEL-FONT-SETTINGS-1: the persisted size preset. Only a string token is read: absent, an unknown word,
+ *  a number or a list is Medium. */
+inline SizePreset labelSizeFromSettings()
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    const QVariant value = set.value( Settings::kKeyLabelSize() );
+    // userType(), not the Qt 6 only typeId(): the Intel macOS release still builds with Qt 5 (adversary r1 A1).
+    if( value.userType() != QMetaType::QString ) return Settings::kDefaultLabelSize();
+    return sizePresetResolve( sizePresetFromToken( value.toString() ) );
+}
+
+inline void labelSizeWriteToSettings( SizePreset preset )
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    set.setValue( Settings::kKeyLabelSize(), QString::fromLatin1( sizePresetToken( preset ) ) );
 }
 
 } // namespace look_label

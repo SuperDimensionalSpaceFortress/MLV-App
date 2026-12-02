@@ -157,6 +157,18 @@ void processingSetGammaGradient(processingObject_t * processing, double gammaVal
 
 /* Set one of default image profiles */
 void processingSetImageProfile(processingObject_t * processing, int imageProfile);
+/* INAPP-BATCH-SPLIT-A-ENGINE-1 (sol r8b A4): the row counts of default_image_profiles and colour_gamuts, so the
+ * valid arguments are 0..count-1. processingSetImageProfile and processingSetGamut index those tables without a
+ * check; a caller holding an index from outside the program (a receipt) checks it against these first.
+ * Explicit C linkage: C++ files include this header both with and without an extern "C" wrap. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+int processingGetImageProfileCount(void);
+int processingGetGamutCount(void);
+#ifdef __cplusplus
+}
+#endif
 /* imageProfile argument options: */
 #define PROFILE_STANDARD    0   /* Gamma Corrected */
 #define PROFILE_TONEMAPPED  1   /* Gamma Corrected + Tonemapped */
@@ -521,8 +533,9 @@ void processingSetVibrance(processingObject_t * processing, double vibranceFacto
 /* Set transformation */
 void processingSetTransformation(processingObject_t * processing, int transformation);
 
-/* Set gradation curve */
-void processingSetGCurve(processingObject_t * processing, int num, float * pXin, float * pYin, uint8_t channel);
+/* Set gradation curve. Returns 0 when the table was written (num < 2 writes the identity), nonzero when it was left as
+ * it is: a knot the spline cannot use, a failed allocation or a spline error (EXPORT-PRORES-LOOK-ASSIST-1 r3). */
+int processingSetGCurve(processingObject_t * processing, int num, float * pXin, float * pYin, uint8_t channel);
 
 /* Set Hue vs. Luma curve */
 void processingSetHueVsCurves(processingObject_t * processing, int num, float * pXin, float * pYin, uint8_t channel);

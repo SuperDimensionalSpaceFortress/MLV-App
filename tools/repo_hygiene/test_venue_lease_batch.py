@@ -36,6 +36,7 @@ import threading
 import time
 import unittest
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -306,6 +307,9 @@ $mode = $modes[[Math]::Min($n, $modes.Count - 1)]
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} QUIET {1} until={3} maxWait={2}" -f [DateTime]::UtcNow.Ticks, $mode, $MaxWaitSec, $(if ($WaitUntilUtc) { $WaitUntilUtc } else { '-' }))
 # r4 pass 2 (adversary A1): FAKE_QUIET_SLOW_SEC = the probe child's own time around its agent jobs (a slow gate-log append), which the runner cannot see
 if ($env:FAKE_QUIET_SLOW_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_QUIET_SLOW_SEC) }
+# BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2: every probe prints a CLEAR heat reading (50 C, 0 throttled rows: under the 66 C / 0-row start ceiling), as Wait-VenueQuiet prints the
+# agent's feed. While the gate is on, an unreadable reading is never counted on ANY leg, so a case that is not about heat gets a clear one; a heat case owns its reading (FAKE_HEAT).
+if (-not $env:FAKE_HEAT) { '  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=45.0C max15=55.0C mean=50.0C throttled=0/60 W=12.3' }
 switch ($mode) {
     'QUIET' { "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
     'COOLDOWN' { "COOLDOWN_UNMET mean=32.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
@@ -669,6 +673,21 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     while _pid_alive(pid) and time.monotonic() < end:
         time.sleep(0.1)
     return not _pid_alive(pid)
+
+
+LEASE_END_LEG_SLACK_SEC = 5 # what legSec may read past the leg's bound plus its cleanup budget; see lease_end_leg_sec_ceiling
+
+
+def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
+    """The most legSec a leg killed at its lease's end may read: its bound, ONE cleanup budget, and a fixed slack for the things legSec cannot separate from the kill itself.
+
+    sol r1 B-03 (5715604a): this is a ceiling on wall time, NOT a refusal of every over-budget kill. A kill that runs `slack` seconds past its cleanup budget (legSec 79 for a
+    62 s bound and a 15 s budget, Kill($true) taking 17 s, both processes gone) reads inside the ceiling and passes. It cannot be refused from legSec alone: the module's
+    killConfirmed is the signal that would, but on the real hang fixture it reads False even on a run that is not over budget (legSec 75, the cleanup budget fully spent, measured
+    on this head), so asserting it would turn a healthy run red; and the runner types LEASE_EXPIRED without it (Invoke-VenueLeaseBatch.ps1, the timedOut branch: it reads killConfirmed
+    there only to stop the run on an unconfirmed kill, LEG_KILL_UNCONFIRMED, VENUE-LEASE-BATCH-LEGSPEC-COMMITTED-PREFLIGHT-1 r6, and in its log text; PREFLIGHT-2 r4 merge). The
+    slack is the headroom the module's own comments name (each CIM scan has a 1 s floor; the tree wait's clock starts after its -WaitMs was read) plus legSec's int truncation."""
+    return int(bound_sec) + int(cleanup_sec) + LEASE_END_LEG_SLACK_SEC
 
 
 PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenizer treats as a single quote
@@ -2972,9 +2991,21 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
-        # r11 (merge of EXPORT-KILL-DESCENDANT-CONFIRM-1): the kill is made AT the lease's end (63 s), and the descendant confirmation that master added then runs inside the leg's own 15 s CleanupWaitMs, so the leg's
-        # wall time is the lease's end plus that one budget at most; a leg that was not killed at the lease's end (it hangs far longer) still fails this bound.
-        self.assertLessEqual(leg["legSec"], 66 + 15, "the leg ran past the lease's end and its one cleanup budget")
+        # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
+        # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
+        # and job 142214376715). Its terms, each read from the runner and the module:
+        #   legBoundSec   the lease room read AT THE LAUNCH (Floor(leaseEnd - now), the runner's -TimeoutSec for the leg): the 63 s the open published, less what the guards
+        #                 between the open and the launch spent. The receipt records it, so the test reads the bound the run used, not a figure that guard time moves.
+        #   kill + reap   after the bound, ONE -CleanupWaitMs budget (15 s default, read from the module below) is shared by Kill($true), the process-tree wait and both stream waits.
+        #   slack         int truncation of legSec, and the child's clock starting after tLeg (process listing, Process.Start): 5 s.
+        # So legSec <= legBoundSec + CleanupWaitMs + 5 (lease_end_leg_sec_ceiling). A kill that does not come (the leg hangs 150 s) or comes more than the slack past its cleanup budget fails this and
+        # the checks below. A kill up to the slack past the budget is ACCEPTED (sol r1 B-03: legSec alone cannot tell it from legitimate overshoot; the helper's docstring says why and what stays open).
+        bound = leg["legBoundSec"]
+        self.assertGreaterEqual(bound, 1, f"the leg's bound is the lease room read at launch: {bound}")   # no upper clamp: a host clock step between the open and the launch moves it, and legSec is judged against it either way
+        cleanup = re.search(r"\[int\]\$CleanupWaitMs = (\d+)", MODULE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(cleanup, "Invoke-VenueBoundedProcess no longer declares its [int]$CleanupWaitMs default: re-derive this bound")
+        cleanup_sec = int(cleanup.group(1)) // 1000
+        self.assertLessEqual(leg["legSec"], lease_end_leg_sec_ceiling(bound, cleanup_sec), f"the leg ran past the lease's end ({bound} s) plus its kill budget ({cleanup_sec} s) plus {LEASE_END_LEG_SLACK_SEC} s of slack")
         self.assertEqual((b["legsAttempted"], b["legsRan"], b["legsCounted"]), (1, 0, 0))
         leg_pid, gc_pid, job = (self.share / "fake-leg-pids.txt").read_text(encoding="utf-8").split()
         for pid in (int(leg_pid), int(gc_pid)):
@@ -3271,8 +3302,10 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # CI-FLAKE-LEASE-BATCH-CLAIM-READ-RACE-HARDEN-1 (b): read_claim_json is only a fix while the flaky test calls it. Reverting its c0/c1 reads to
         # json.loads(path.read_text()) stayed green, so pin the call site by source: c0 and c1 are assigned from read_claim_json and the method has no raw read_text.
         name = "test_a_long_foreign_refusal_wait_does_not_let_the_live_claim_expire"
+        # The class whose body holds the method in source: the crc32 split (_odd_name) moves cases onto an empty *OddTests subclass at import.
+        home = getattr(type(self), self._testMethodName).__qualname__.split(".")[0]
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == type(self).__name__ for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == home for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
         self.assertEqual(len(fns), 1, f"{name} was renamed or removed: re-point this pin at the test that reads the live claim")
         fn = fns[0]
         via_helper = {t.id for a in ast.walk(fn) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and isinstance(a.value.func, ast.Name) and a.value.func.id == "read_claim_json"
@@ -11572,6 +11605,25 @@ for _name in [n for n in vars(VenueLeaseBatchRunnerTests) if n.startswith("test_
 del _name
 
 
+# CI-TESTS-WALL-TIME-1: re-derived from hosted windows logs (runs 46321472619, 46316249390, 46322725183) VenueLeaseBatchRunnerTests weighs about 1375 s and
+# VenueLeaseBatchArtifactPreflightTests about 1600 s, each past the 1074 s one windows shard or heavy part holds under ShardDurationBudgetTests, so no part count
+# could place them and the part that held each ran 30-45 min. Each splits in two the way LegPlan already does: a case's home is chosen by the CRC-32 of its name
+# (stable as cases are added, no reorder of the file), every case runs once, in one class, on the same fixtures.
+def _odd_name(name: str) -> bool:
+    return zlib.crc32(name.encode("utf-8")) % 2 == 1
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchRunnerOddTests(VenueLeaseBatchRunnerTests):
+    """The VenueLeaseBatchRunnerTests cases whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1)."""
+
+
+for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchRunnerTests).items() if n.startswith("test_") and callable(f)]:
+    setattr(VenueLeaseBatchRunnerOddTests, _name, _case if _odd_name(_name) else None)
+    setattr(VenueLeaseBatchRunnerTests, _name, None if _odd_name(_name) else _case)
+del _name, _case
+
+
 # CI-WINDOWS-UNITTEST-HEAVY-PARTS-3-1: ci_unittest_shard places whole classes, and VenueLeaseBatchLegPlanTests measured 1039-1121 s on hosted windows (master
 # runs 40858861385, 40864893269, 40871917397, 40878296653), past the 1074 s one windows shard or heavy part holds under ShardDurationBudgetTests. Its test_r1_* ..
 # test_r8_* cases move, unchanged, into a sibling class on the same fixtures (the split #705 r13 staged), so no class is too heavy to place. Each case runs once.
@@ -11580,6 +11632,16 @@ del _name
 @requires_windows_pwsh
 class VenueLeaseBatchArtifactPreflightTests(VenueLeaseBatchLegPlanTests):
     """The LegPlan cases named test_artifact_preflight_* (LEASE-BATCH-PLAN-ARTIFACT-PREFLIGHT-1)."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchArtifactPreflightOddTests(VenueLeaseBatchLegPlanTests):
+    """The test_artifact_preflight_* cases whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1)."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegPlanOddTests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases left in VenueLeaseBatchLegPlanTests whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1: about 1037 s, near the 1074 s a part holds)."""
 
 
 @requires_windows_pwsh
@@ -11616,13 +11678,14 @@ class VenueLeaseBatchLegPlanR9ToR11Tests(VenueLeaseBatchLegPlanTests):
     """The LegPlan cases named test_r9_* through test_r11_* (letter suffixes included)."""
 
 
-_LEG_PLAN_CLASSES = (VenueLeaseBatchLegPlanTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchLegPlanEarlyRoundTests, VenueLeaseBatchLegSpecCommittedR1ToR5Tests,
-                     VenueLeaseBatchLegSpecCommittedR6Tests, VenueLeaseBatchLegSpecCommittedR7ToR9Tests, VenueLeaseBatchLegSpecCommittedR10PlusTests, VenueLeaseBatchLegPlanR9ToR11Tests)
+_LEG_PLAN_CLASSES = (VenueLeaseBatchLegPlanTests, VenueLeaseBatchLegPlanOddTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchArtifactPreflightOddTests,
+                     VenueLeaseBatchLegPlanEarlyRoundTests, VenueLeaseBatchLegSpecCommittedR1ToR5Tests, VenueLeaseBatchLegSpecCommittedR6Tests,
+                     VenueLeaseBatchLegSpecCommittedR7ToR9Tests, VenueLeaseBatchLegSpecCommittedR10PlusTests, VenueLeaseBatchLegPlanR9ToR11Tests)
 
 
 def _leg_plan_home(name: str) -> type:
     if name.startswith("test_artifact_preflight_"):
-        return VenueLeaseBatchArtifactPreflightTests
+        return VenueLeaseBatchArtifactPreflightOddTests if _odd_name(name) else VenueLeaseBatchArtifactPreflightTests
     lettered = re.match(r"test_r(\d+)", name)
     if lettered and int(lettered.group(1)) <= 8:
         return VenueLeaseBatchLegPlanEarlyRoundTests
@@ -11636,7 +11699,7 @@ def _leg_plan_home(name: str) -> type:
         return VenueLeaseBatchLegSpecCommittedR7ToR9Tests if rnd <= 9 else VenueLeaseBatchLegSpecCommittedR10PlusTests
     if lettered and int(lettered.group(1)) <= 11:
         return VenueLeaseBatchLegPlanR9ToR11Tests
-    return VenueLeaseBatchLegPlanTests
+    return VenueLeaseBatchLegPlanOddTests if _odd_name(name) else VenueLeaseBatchLegPlanTests
 
 
 for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchLegPlanTests).items() if n.startswith("test_") and callable(f)]:
@@ -12970,6 +13033,39 @@ class ScalarSpecGuardSeamTests(unittest.TestCase):
         for seam in ("claim", "open"):
             with self.subTest(seam=seam):
                 self.assertEqual(self._guard(seam, 30.0)["code"], "SPEC_CHANGED_AFTER_PREFLIGHT")
+
+
+class LeaseEndLegSecCeilingTests(unittest.TestCase):
+    """sol r1 B-03 on 5715604a: the lease-end timing check is a ceiling, and these rows say exactly what it takes and what it leaves to other checks."""
+
+    def test_the_ceiling_takes_the_measured_runs_and_refuses_a_kill_past_the_slack(self) -> None:
+        bound, cleanup = 62, 15
+        self.assertEqual(lease_end_leg_sec_ceiling(bound, cleanup), 82)
+        for legsec in (75, 76, 77, 82):   # 75 and 76: the two hosted-runner reads of #955 head 0433ce51; 77 = bound + budget; 82 = the ceiling
+            with self.subTest(legSec=legsec):
+                self.assertLessEqual(legsec, lease_end_leg_sec_ceiling(bound, cleanup))
+        for legsec in (83, 100, 150):   # a Kill($true) of 21 s (bound + 21 = 83), and a leg that was never killed (150 s hang)
+            with self.subTest(legSec=legsec):
+                self.assertGreater(legsec, lease_end_leg_sec_ceiling(bound, cleanup))
+
+    def test_an_over_budget_kill_inside_the_slack_is_a_known_gap_not_a_claimed_refusal(self) -> None:
+        # Kill($true) taking 16 s or 17 s against a 15 s budget (legSec 78 and 79) reads inside the ceiling: the check cannot refuse it, and its comment and docstring must not say it does.
+        self.assertLessEqual(62 + 17, lease_end_leg_sec_ceiling(62, 15))
+        # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not type the leg by it, the gap stays open and this pin says so; the day the
+        # runner types the leg by it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        # PREFLIGHT-2 r4 (merge of this pin from fork/master): this branch's runner already reads killConfirmed in that branch (PREFLIGHT-1 r6, Grok G10), but only to stop the run on an
+        # unconfirmed kill (Set-Stop LEG_KILL_UNCONFIRMED) and in its log text; the row is LEASE_EXPIRED, uncounted, either way. So the pin holds that exact shape: the LEASE_EXPIRED row
+        # does not read it, and every other read is the stop or the log text that names an unconfirmed kill.
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.index("if ($lp.timedOut) {")
+        branch = text[start:text.index("# Did it run on THIS batch's lease?", start)]
+        reads = [ln.strip() for ln in branch.splitlines() if "killConfirmed" in ln and not ln.strip().startswith("#")]
+        [row] = [ln for ln in branch.splitlines() if "status = 'LEASE_EXPIRED'" in ln]
+        self.assertNotIn("killConfirmed", row, "the runner's LEASE_EXPIRED row reads killConfirmed now: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertTrue(any("Set-Stop 'LEG_KILL_UNCONFIRMED' 7" in ln for ln in reads), "the runner no longer stops on an unconfirmed lease-end kill: re-derive this pin")
+        for ln in reads:
+            with self.subTest(read=ln[:80]):
+                self.assertTrue("LEG_KILL_UNCONFIRMED" in ln or "kill UNCONFIRMED" in ln, "the runner's timedOut branch reads killConfirmed for something other than the stop or its log text: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
 
 
 @requires_windows_pwsh

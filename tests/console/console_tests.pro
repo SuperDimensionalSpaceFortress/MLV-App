@@ -23,6 +23,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.cpp \
     $$REPO_ROOT/src/batch/BatchLogger.cpp \
+    $$REPO_ROOT/src/batch/BatchProgressJson.cpp \
+    $$REPO_ROOT/src/batch/BatchJob.cpp \
     $$REPO_ROOT/src/batch/ReceiptLoader.cpp \
     $$REPO_ROOT/src/batch/LookAssistAnalysis.cpp \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
@@ -91,6 +93,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_conform_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_conform_wiring.cpp \
     $$REPO_ROOT/tests/console/test_export_receipt_debayer_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_export_rendered_look_assist_wiring.cpp \
     $$REPO_ROOT/tests/console/test_bayer_border_bounds.cpp \
     $$REPO_ROOT/src/librtprocess/src/demosaic/border.cc \
     $$REPO_ROOT/tests/console/test_playback_conform_env_override.cpp \
@@ -128,13 +131,16 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_present_trace.cpp \
     $$REPO_ROOT/tests/console/test_playback_scopes_during_playback.cpp \
     $$REPO_ROOT/tests/console/test_playback_scale_label.cpp \
+    $$REPO_ROOT/tests/console/test_playback_info_label.cpp \
     $$REPO_ROOT/tests/console/test_visual_capture_source_difference.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_wiring.cpp \
     $$REPO_ROOT/tests/console/test_viewer_idle_policy.cpp \
     $$REPO_ROOT/tests/console/test_fullscreen_control_bar_policy.cpp \
-    $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp
+    $$REPO_ROOT/tests/console/test_fullscreen_control_bar_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_batch_job_progress.cpp
 
 HEADERS += \
+    $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/platform/qt/FpmNameValidator.h \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
@@ -175,6 +181,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackSourceAdvanceTracker.h \
     $$REPO_ROOT/platform/qt/PlaybackAchievedScalePolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackScaleLabel.h \
+    $$REPO_ROOT/platform/qt/PlaybackInfoLabelPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackLookaheadLoopPositionPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackFpsMeterPolicy.h \
     $$REPO_ROOT/platform/qt/PlaybackDecodeRenderOverlap.h \

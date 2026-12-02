@@ -423,8 +423,21 @@ TEST(FullscreenControlBarWiring, LookLabelAndToolbarOwnedFunctionsUntouched)
         ASSERT_FALSE(mentionsBar(body));
     }
     const QString gpu = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
-    ASSERT_FALSE(mentionsBar(functionBodyToBrace(gpu, QStringLiteral("bool GpuDisplayWindow::setLookLabelIfActive(const QString &text)"))));
-    ASSERT_FALSE(mentionsBar(functionBodyToBrace(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"))));
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: this line named setLookLabelIfActive's old one-argument signature, so the
+    // body was "" and the assertion tested nothing. It now names the current signature and requires the body first.
+    const QString setLabel = functionBodyToBrace(gpu,
+        QStringLiteral("bool GpuDisplayWindow::setLookLabelIfActive(const QString &text, bool repaintNow)"));
+    ASSERT_FALSE(setLabel.isEmpty());
+    ASSERT_FALSE(mentionsBar(setLabel));
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1 (a deliberate change of #834's fence, now merged): drawLookLabel lifts the label
+    // above the shown bar, so it names the bar exactly once, as the inset's key, and never draws or lays the bar out itself.
+    const QString drawLabel = functionBodyToBrace(gpu, QStringLiteral("void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)"));
+    ASSERT_FALSE(drawLabel.isEmpty());
+    ASSERT_TRUE(drawLabel.contains(QStringLiteral("look_label::barInsetPixels(m_controlBar.shown(), fbh)")));
+    ASSERT_EQ(1, int(drawLabel.count(QStringLiteral("controlBar"))));
+    ASSERT_EQ(0, int(drawLabel.count(QStringLiteral("ControlBar"))));
+    ASSERT_EQ(0, int(drawLabel.count(QStringLiteral("fullscreenBar"))));
+    ASSERT_EQ(0, int(drawLabel.count(QStringLiteral("fullscreen_bar::"))));
     ASSERT_FALSE(mentionsBar(readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.cpp"))));
     ASSERT_FALSE(mentionsBar(readRepoFile(QStringLiteral("platform/qt/GraphicsZoomView.h"))));
     ASSERT_FALSE(mentionsBar(readRepoFile(QStringLiteral("platform/qt/LookLabelOverlay.cpp"))));

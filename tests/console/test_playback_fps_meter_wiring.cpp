@@ -46,18 +46,28 @@ TEST(PlaybackFpsMeterWiring, FpsMeterMeasuresDrawToDrawAndIdleTicksDoNotRestartI
     const QString body = timerFrameEventBody();
     ASSERT_FALSE(body.isEmpty());
     ASSERT_TRUE(body.contains(QStringLiteral("static QElapsedTimer lastDrawTime;")));
+    // LOOK-LABEL-PLAYBACK-INFO-1 r12 (adversary pass 13 A2): the draw-to-draw interval, none for a new Play's first draw
+    // INFO-2 r2 (adversary pass 1 A2): between successful PRESENTATIONS (the stamps recordPresentedFrame took at each handoff),
+    // never between the ticks that observe them; lastDrawTime stays the stall clock. r22 (master merge): the age between the two
+    // presentation stamps is PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1's stampAgeMs on monotonic stamps, never msecsTo.
     ASSERT_TRUE(body.contains(QStringLiteral(
-        "const int measuredFrameMs = playback_fps_meter::stampAgeMs( lastDrawTime, nowTime );")));
+        "const int measuredFrameMs = playback_fps_meter::meterIntervalMs(\n"
+        "            firstDrawOfPlay, hasPreviousPresentation,\n"
+        "            hasPreviousPresentation\n"
+        "                ? playback_fps_meter::presentedIntervalMs( playback_fps_meter::stampAgeMs( m_playbackFpsMeterPrevPresentedStamp, presentedStamp ),\n"
+        "                                                           presentedFramesSinceStep )\n"
+        "                : 0 );")));
+    ASSERT_EQ(1, body.count(QStringLiteral("const int measuredFrameMs =")));
     ASSERT_TRUE(body.contains(QStringLiteral("playback_fps_meter::smoothedFrameMs(")));
     // the old measurement off the idle-re-armed lastTime is gone
     ASSERT_FALSE(body.contains(QStringLiteral("const int measuredFrameMs = lastTime.msecsTo( nowTime );")));
     // the reset policy lives in one pure function, called with the real play state and draw age
     // (exact text: a `true ||` or dropped operand cannot slip through)
-    const int lambdaAt = body.indexOf(QStringLiteral("const auto resetFpsMeterIfIdle = [this]( const QElapsedTimer & now )"));
+    const int lambdaAt = body.indexOf(QStringLiteral("const auto resetFpsMeterIfIdle = [this]( const QElapsedTimer & now, bool presentationAgeWrapped = false )"));
     ASSERT_TRUE(lambdaAt >= 0);
     const QString lambda = body.mid(lambdaAt);
     const int policyAt = lambda.indexOf(QStringLiteral(
-        "playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,\n"
+        "|| playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,\n"
         "                                                     hasDraw ? playback_fps_meter::stampAgeMs( lastDrawTime, now ) : 0 )"));
     const int zeroAt = lambda.indexOf(QStringLiteral("m_playbackFpsEmaFrameMs = 0.0;"));
     ASSERT_TRUE(policyAt >= 0);
@@ -66,6 +76,13 @@ TEST(PlaybackFpsMeterWiring, FpsMeterMeasuresDrawToDrawAndIdleTicksDoNotRestartI
     const int lambdaEnd = lambda.indexOf(QStringLiteral("if( m_frameStillDrawing )"));
     ASSERT_TRUE(lambdaEnd > zeroAt);
     ASSERT_FALSE(lambda.left(lambdaEnd).contains(QStringLiteral("lastTime =")));
+    // LOOK-LABEL-PLAYBACK-INFO-1 r7 (adversary pass 9 A1): the 250 ms fps-text gate goes through the policy, which
+    // treats a wall-clock wrap as due; the raw `>= 250` held the status fps and the corner rate across midnight.
+    // r22 (master merge): on master's monotonic age (stampAgeMs), still through the policy, never a raw comparison
+    ASSERT_TRUE(body.contains(QStringLiteral(
+        "|| playback_fps_meter::fpsTextUpdateDue( playback_fps_meter::stampAgeMs( m_lastPlaybackFpsStatusUpdateTime, nowTime ) );")));
+    ASSERT_FALSE(body.contains(QStringLiteral("m_lastPlaybackFpsStatusUpdateTime, nowTime ) >=")));
+    ASSERT_FALSE(body.contains(QStringLiteral("m_lastPlaybackFpsStatusUpdateTime.msecsTo(")));
 }
 
 // sol r1 BLOCKER: each 8 ms tick used to return through the m_frameStillDrawing branch before the
@@ -104,10 +121,13 @@ TEST(PlaybackFpsMeterWiring, MeterAndTickClocksAreMonotonic)
     ASSERT_TRUE(body.contains(QStringLiteral("static QElapsedTimer lastDrawTime;")));
     ASSERT_FALSE(body.contains(QStringLiteral(".msecsTo(")));
     ASSERT_TRUE(body.contains(QStringLiteral("playback_fps_meter::stampAgeMs( lastTime, nowTime )")));
-    ASSERT_TRUE(body.contains(QStringLiteral("playback_fps_meter::stampAgeMs( lastDrawTime, nowTime )")));
+    // LOOK-LABEL-PLAYBACK-INFO-1 r22 (master merge): the meter interval is between presentation stamps (INFO-2 r2 pass 1 A2),
+    // so the draw-to-draw age master read off lastDrawTime is the age between the two monotonic presentation stamps here
+    ASSERT_TRUE(body.contains(QStringLiteral("playback_fps_meter::stampAgeMs( m_playbackFpsMeterPrevPresentedStamp, presentedStamp )")));
     ASSERT_TRUE(body.contains(QStringLiteral("playback_fps_meter::stampAgeMs( lastDrawTime, now )")));
+    // ...and the 250 ms text gate reads the same age through the policy (fpsTextUpdateDue, r7 A1)
     ASSERT_TRUE(body.contains(QStringLiteral(
-        "playback_fps_meter::stampAgeMs( m_lastPlaybackFpsStatusUpdateTime, nowTime ) >= 250")));
+        "playback_fps_meter::fpsTextUpdateDue( playback_fps_meter::stampAgeMs( m_lastPlaybackFpsStatusUpdateTime, nowTime ) )")));
     // the tick and the busy-path reset read the monotonic clock, never the time of day
     ASSERT_TRUE(body.contains(QStringLiteral("QElapsedTimer nowTime = mlvappMonotonicNow();")));
     // r4 iteration 2 (pass 7 A3): lastTime only ever takes a tick's own stamp (never a fresh re-arm), so ages telescope
@@ -117,6 +137,10 @@ TEST(PlaybackFpsMeterWiring, MeterAndTickClocksAreMonotonic)
     const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("QElapsedTimer m_lastPlaybackFpsStatusUpdateTime;")));
     ASSERT_FALSE(header.contains(QStringLiteral("QTime m_lastPlaybackFpsStatusUpdateTime;")));
+    // r22: the presentation stamps the interval reads are monotonic too
+    ASSERT_TRUE(header.contains(QStringLiteral("QElapsedTimer m_playbackFpsMeterPresentedStamp;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("QElapsedTimer m_playbackFpsMeterPrevPresentedStamp;")));
+    ASSERT_FALSE(header.contains(QRegularExpression(QStringLiteral("\\bQTime m_playbackFpsMeter"))));
 }
 
 // adversary r1 A6 (c7c88bf8): the pins above passed a mlvappMonotonicNow() that never starts its timer (every
@@ -155,8 +179,10 @@ TEST(PlaybackFpsMeterWiring, MonotonicClockAndResetWiringRejectTheirMutations)
         "    QElapsedTimer nowTime = mlvappMonotonicNow();\n"
         "    timeDiff = playback_fps_meter::stampAgeMs( lastTime, nowTime );\n")));
     // the reset is guarded by the policy itself (no `true ||` in front of it)
+    // (r22 merge: the INFO-2 r2 pass 1 A2 wrap guard is the only operand in front of it)
     ASSERT_TRUE(body.contains(QStringLiteral(
-        "        if( playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,\n")));
+        "        if( presentationAgeWrapped\n"
+        "         || playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,\n")));
     // the busy-path reset is a plain statement right after the trace block, not behind a dead condition
     ASSERT_TRUE(body.contains(QStringLiteral(
         "                    true );\n"
@@ -203,9 +229,10 @@ bool frameCapIsLive(const QString & body)
 
 bool fpsResetIsConditional(const QString & body)
 {
+    // r22 (master merge): the reset's condition is this PR's wrap guard OR the policy, contiguous to the block's first statement
     return body.contains(QStringLiteral(
-        "        const bool hasDraw = lastDrawTime.isValid();\n"
-        "        if( playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,\n")
+        "        if( presentationAgeWrapped\n"
+        "         || playback_fps_meter::fpsMeterShouldReset( ui->actionPlay->isChecked(), hasDraw,\n")
         + QString(53, QLatin1Char(' '))
         + QStringLiteral(
         "hasDraw ? playback_fps_meter::stampAgeMs( lastDrawTime, now ) : 0 ) )\n"
@@ -234,9 +261,14 @@ TEST(PlaybackFpsMeterWiring, CapAndResetPinsRejectADeadCapAndAnUnconditionalRese
     alwaysReset.replace(resetTail, QStringLiteral("stampAgeMs( lastDrawTime, now ) : 0 ) || true )\n"));
     ASSERT_FALSE(fpsResetIsConditional(alwaysReset));
     QString alwaysResetFront = body;
-    alwaysResetFront.replace(QStringLiteral("if( playback_fps_meter::fpsMeterShouldReset("),
-                             QStringLiteral("if( true || playback_fps_meter::fpsMeterShouldReset("));
+    ASSERT_EQ(1, body.count(QStringLiteral("if( presentationAgeWrapped\n")));
+    alwaysResetFront.replace(QStringLiteral("if( presentationAgeWrapped\n"),
+                             QStringLiteral("if( true || presentationAgeWrapped\n"));
     ASSERT_FALSE(fpsResetIsConditional(alwaysResetFront));
+    QString alwaysResetMiddle = body;
+    alwaysResetMiddle.replace(QStringLiteral("|| playback_fps_meter::fpsMeterShouldReset("),
+                              QStringLiteral("|| true || playback_fps_meter::fpsMeterShouldReset("));
+    ASSERT_FALSE(fpsResetIsConditional(alwaysResetMiddle));
 }
 
 // r5 (pass 8 A3 on c37d6fd5): in Drop Frame mode at >= 999,990,001 fps the request cap zeroed the shared timeDiff, so a
@@ -259,7 +291,8 @@ TEST(PlaybackFpsMeterWiring, FpsMeterGateReadsTheShapedTickNotTheCappedRequest)
     const QString gateLine = QStringLiteral("        if( shapedTickMs != 0 )\n");
     ASSERT_EQ(1, body.count(gateLine));
     ASSERT_FALSE(body.contains(QStringLiteral("if( timeDiff != 0 )")));
-    const int sampleAt = body.indexOf(QStringLiteral("const int measuredFrameMs = playback_fps_meter::stampAgeMs( lastDrawTime, nowTime );"));
+    // r22 (master merge): the sample is this PR's presentation interval (INFO-2 r2 pass 1 A2)
+    const int sampleAt = body.indexOf(QStringLiteral("const int measuredFrameMs = playback_fps_meter::meterIntervalMs("));
     const int gateAt = body.indexOf(gateLine);
     const int emaAt = body.indexOf(QStringLiteral("playback_fps_meter::smoothedFrameMs( m_playbackFpsEmaFrameMs, measuredFrameMs );"));
     ASSERT_TRUE(sampleAt >= 0);
@@ -278,8 +311,11 @@ namespace
 {
 bool meterGateIsLive(const QString & body)
 {
+    // r22 (master merge): this PR's stall-clock, presentation-stamp and stall-flag steps sit between the stamp and the gate
     return body.contains(QStringLiteral(
-        "        lastDrawTime = nowTime;\n"
+        "        lastDrawTime = nowTime;   // the stall clock (a draw happened); the interval above reads the presentation stamps\n"
+        "        m_playbackFpsMeterPrevPresentedStamp = presentedStamp;\n"
+        "        m_playbackFramesStalled = false;   // LOOK-LABEL-PLAYBACK-INFO-1 r3: a frame was drawn, so the next one carries the label\n"
         "        if( shapedTickMs != 0 )\n"
         "        {\n"
         "            m_playbackFpsEmaFrameMs =\n"
