@@ -2494,7 +2494,11 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
 def history_is_complete(repo: pathlib.Path) -> bool:
     """True only when git reads the repository's whole history as committed: not shallow, no `info/grafts`, no replace ref.
     Each of those makes `merge-base` answer from a truncated or rewritten graph (a base that is not the real one), so an
-    ancestry-derived admission cannot be proved. A probe that fails reads as incomplete."""
+    ancestry-derived admission cannot be proved. GIT_REPLACE_REF_BASE moves the replace namespace off refs/replace/, where
+    the census below would see nothing, so a set value reads as incomplete (GIT_GRAFT_FILE and GIT_SHALLOW_FILE need no
+    check: `--git-path` and `--is-shallow-repository` follow them). A probe that fails reads as incomplete."""
+    if os.environ.get("GIT_REPLACE_REF_BASE"):
+        return False
     rc, out, _err = git_try(repo, "rev-parse", "--is-shallow-repository")
     if rc != 0 or out != "false":
         return False

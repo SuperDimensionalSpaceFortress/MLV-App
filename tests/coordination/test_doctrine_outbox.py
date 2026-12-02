@@ -1207,8 +1207,8 @@ def test_an_edit_of_a_branch_item_is_refused_when_any_best_merge_base_holds_it(t
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 
 
-@pytest.mark.parametrize("hide", ["shallow", "replace", "grafts"])
-def test_an_edit_of_a_branch_item_is_refused_when_the_history_is_truncated_or_rewritten(tmp_path, hide):
+@pytest.mark.parametrize("hide", ["shallow", "replace", "grafts", "env-replace-base", "env-graft-file", "env-shallow-file"])
+def test_an_edit_of_a_branch_item_is_refused_when_the_history_is_truncated_or_rewritten(tmp_path, monkeypatch, hide):
     """Adversary A1 (adversary-c8bc4279.json): O lacks the item, A adds it, C (parent A) deletes it, B (parent O) is
     unrelated, the target T merges C and B, the pushed branch is A, and S (parent A) edits the item. With the whole history
     A is the best merge-base of T and S and holds the item. A shallow boundary at C, a replace ref or a graft that gives C no
@@ -1245,9 +1245,18 @@ def test_an_edit_of_a_branch_item_is_refused_when_the_history_is_truncated_or_re
         (src / ".git" / "shallow").write_text(c + "\n", encoding="utf-8")
     elif hide == "replace":
         git(src, "replace", "--graft", c)
-    else:
+    elif hide == "grafts":
         (src / ".git" / "info").mkdir(exist_ok=True)
         (src / ".git" / "info" / "grafts").write_text(c + "\n", encoding="utf-8")
+    elif hide == "env-replace-base":      # adversary-47c1616d.json: the replace namespace moved off refs/replace/
+        monkeypatch.setenv("GIT_REPLACE_REF_BASE", "refs/adversary-replacements/")
+        git(src, "replace", "--graft", c)
+    elif hide == "env-graft-file":
+        (tmp_path / "grafts-elsewhere").write_text(c + "\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_GRAFT_FILE", str(tmp_path / "grafts-elsewhere"))
+    else:
+        (tmp_path / "shallow-elsewhere").write_text(c + "\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_SHALLOW_FILE", str(tmp_path / "shallow-elsewhere"))
     assert git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split() == [base]
     assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == refusal
 
