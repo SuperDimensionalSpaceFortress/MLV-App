@@ -691,6 +691,34 @@ function Get-GuiSmokeAbsentReceiptFields {
     return $missing
 }
 
+function Test-GuiSmokeLookAssistOff {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r1b (adversary A1): the -DisableLookAssist gate of run-release-gui-smoke.ps1 as a pure function of
+    the app's LAST gui_smoke.visual_state line, so the class test feeds it lying records. Off is shown only when look_assist_enabled is named
+    exactly ONCE in the line (any case: Convert-PlaybackLogLineToObject keeps the LAST of two keys in a case-insensitive table, so
+    "look_assist_enabled=1 look_assist_enabled=0" read as off), its text is exactly "0" (as Get-DvLookAssistEvidence reads it; "00", "-0",
+    "0.0" are not the app's spelling), and the runner's parser reads that key as the integer 0. An absent field ([int] of it read 0), a 1 or
+    any other value is not off. Returns [pscustomobject]@{ off; reason }.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
+    $ci = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    $mentions = [regex]::Matches($Line, '(?<![A-Za-z0-9_])(?<k>look_assist_enabled)=(?<v>"[^"]*"|\S*)', $ci)
+    if ($mentions.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
+    if ($mentions.Count -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $($mentions.Count) times" } }
+    if (-not [string]::Equals($mentions[0].Groups['k'].Value, 'look_assist_enabled', [StringComparison]::Ordinal)) {
+        return [pscustomobject]@{ off = $false; reason = "the key is spelled $($mentions[0].Groups['k'].Value), not look_assist_enabled" }
+    }
+    $text = $mentions[0].Groups['v'].Value
+    if (-not [string]::Equals($text, '0', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled=$text" } }
+    $parsed = (Convert-PlaybackLogLineToObject $Line).PSObject.Properties['look_assist_enabled']
+    if ($null -eq $parsed -or -not (($parsed.Value -is [long]) -and $parsed.Value -eq 0L)) {
+        return [pscustomobject]@{ off = $false; reason = 'the parser does not read look_assist_enabled as the integer 0' }
+    }
+    return [pscustomobject]@{ off = $true; reason = '' }
+}
+
 # ---------------------------------------------------------------------------------------------------
 # PLAYBACK-CLIP-LENGTH-ENFORCE-4 round 2 -- "a receipt counts only if it was written by THIS invocation of the app, for
 # THIS run" (sol r1 BLOCKER: the profile launcher read -Output and judged a PREVIOUS run's valid receipt when the app exited

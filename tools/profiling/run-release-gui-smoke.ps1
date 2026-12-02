@@ -2617,9 +2617,9 @@ if ($RequireLookAssist -and
 }
 if ($DisableLookAssist -and $null -ne $visualState) {
     # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: [int] of an ABSENT field is 0, so a record that never reported look_assist_enabled passed as off (and a
-    # non-numeric value threw). The parsed value must be present and exactly the integer 0.
-    $laOffValue = Get-ObjectPropertyValue $visualState "look_assist_enabled"
-    if (-not (($laOffValue -is [long]) -and $laOffValue -eq 0L)) {
+    # non-numeric value threw). r1b (adversary A1): judged by Test-GuiSmokeLookAssistOff (gui-smoke-length-gate.ps1), which the class test
+    # executes on lying records: the field named once (a duplicate key read last-wins), spelled "0", parsed as the integer 0.
+    if (-not (Test-GuiSmokeLookAssistOff -Line $visualStateLine).off) {
         $validationFailures += "GUI visual state did not have Look Assist disabled."
     }
 }

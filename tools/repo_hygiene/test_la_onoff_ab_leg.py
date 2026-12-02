@@ -205,6 +205,20 @@ class LookAssistOffTwinSpecTests(unittest.TestCase):
         smoke = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
         self.assertIn('$validationFailures += "GUI visual state did not have Look Assist disabled."', smoke)
         self.assertIn('$arguments += "--no-look-assist"', smoke)
+        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r1b (adversary A1, LR-01): the gate is EXECUTED, not only found: a record that says 1, says nothing, or says
+        # 1 then 0 (the parser keeps the last key) is not off; only look_assist_enabled=0 named once is
+        self.assertIn("if (-not (Test-GuiSmokeLookAssistOff -Line $visualStateLine).off) {", smoke)
+        rec = "interaction_trace event=gui_smoke.visual_state look_assist_flavor=cinematic"
+        gate = str(ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
+        script = (". '" + gate + "'\n"
+                  "@(($env:LA_REC + ' look_assist_enabled=0'), ($env:LA_REC + ' look_assist_enabled=1'), $env:LA_REC, "
+                  "($env:LA_REC + ' look_assist_enabled=1 look_assist_enabled=0')) | "
+                  "ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line $_).off } | ConvertTo-Json -Compress -AsArray\n")
+        import os
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                              capture_output=True, text=True, timeout=300, env={**os.environ, "LA_REC": rec})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), [True, False, False, False])
 
     def test_venues_json_gives_the_card_the_roles_of_the_on_arms_card(self) -> None:
         roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]

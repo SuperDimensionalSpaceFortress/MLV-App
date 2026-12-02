@@ -6578,8 +6578,50 @@ class LookAssistEvidenceTests(unittest.TestCase):
         look_assist_enabled read as 0 and passed as off (and a non-numeric value threw). It now requires the parsed value present and exactly the integer 0."""
         smoke = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
         self.assertNotIn('[int](Get-ObjectPropertyValue $visualState "look_assist_enabled") -ne 0', smoke)
-        self.assertIn('$laOffValue = Get-ObjectPropertyValue $visualState "look_assist_enabled"', smoke)
-        self.assertIn("if (-not (($laOffValue -is [long]) -and $laOffValue -eq 0L)) {", smoke)
+        # r1b (adversary A1, LR-01): the gate is the shared function, called on the line the runner parsed, and it is EXECUTED below on lying records
+        self.assertIn("if ($DisableLookAssist -and $null -ne $visualState) {", smoke)
+        self.assertIn("if (-not (Test-GuiSmokeLookAssistOff -Line $visualStateLine).off) {", smoke)
+        self.assertIn('$validationFailures += "GUI visual state did not have Look Assist disabled."', smoke)
+        rec = "interaction_trace event=gui_smoke.visual_state look_assist_flavor=cinematic "
+        cases = [
+            (rec + "look_assist_enabled=0", True, ""),
+            ("look_assist_enabled=0", True, ""),
+            (rec + "look_assist_enabled=1", False, "look_assist_enabled=1"),
+            (rec.rstrip(), False, "absent"),
+            ("", False, "no gui_smoke.visual_state line"),
+            (rec + "look_assist_enabled=", False, "look_assist_enabled="),
+            (rec + "look_assist_enabled=true", False, "look_assist_enabled=true"),
+            (rec + "look_assist_enabled=off", False, "look_assist_enabled=off"),
+            # r1b RED (red-a1.txt): the parser keeps the LAST of two keys in a case-insensitive table, so these read as off on 026c9975
+            (rec + "look_assist_enabled=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "Look_Assist_Enabled=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 note=\"look_assist_enabled=1\"", False, "named 2 times"),
+            (rec + "LOOK_ASSIST_ENABLED=0", False, "spelled LOOK_ASSIST_ENABLED"),
+            # not the app's spelling of 0 (Get-DvLookAssistEvidence reads the text ordinally)
+            (rec + "look_assist_enabled=00", False, "look_assist_enabled=00"),
+            (rec + "look_assist_enabled=-0", False, "look_assist_enabled=-0"),
+            (rec + "look_assist_enabled=0.0", False, "look_assist_enabled=0.0"),
+            (rec + "look_assist_enabled=\"0\"", False, "look_assist_enabled=\"0\""),
+            # the key inside another field's value is no field of the record
+            (rec + "note=look_assist_enabled=0", False, "parser"),
+            (rec + "xlook_assist_enabled=0", False, "absent"),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lines.json"
+            path.write_text(json.dumps([line for line, _, _ in cases]), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
+                      "@($lines | ForEach-Object { $v = Test-GuiSmokeLookAssistOff -Line ([string]$_); [pscustomobject]@{ off = [bool]$v.off; reason = [string]$v.reason } }) | "
+                      "ConvertTo-Json -Compress -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(len(out), len(cases))
+        for (line, off, needle), v in zip(cases, out):
+            with self.subTest(line=line):
+                self.assertIs(v["off"], off)
+                self.assertIn(needle, v["reason"])
 
 
 @requires_windows_pwsh
