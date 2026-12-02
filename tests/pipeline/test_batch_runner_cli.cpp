@@ -704,7 +704,7 @@ namespace {
 QJsonObject cancellationEventOf(const QString &clip, bool knownClip, int frame, int total, const QString &partial)
 {
     BatchCliScope scope{QString()};
-    BatchLogger::setProgressSink(&captureEvents);
+    BatchLogger::setProgressSink(&captureEvents, &captureRecord);
     if( knownClip ) BatchProgressJson::setCurrentClip(clip);
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
         .arg(clip, QString::number(frame), QString::number(total), partial));
