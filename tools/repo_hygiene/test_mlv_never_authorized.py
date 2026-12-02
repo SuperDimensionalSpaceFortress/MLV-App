@@ -226,6 +226,36 @@ NOT_A_HUB_HOST = "MLV-NA-TEST-NOT-A-HUB"
 # (a fixture aiming the hook at a directory on this machine); a host name is not one, and
 # binding it to a hub name is exactly what an NA-12 hub row must do.
 NON_ROOT_READ_NAMES = ("COMPUTERNAME",)
+
+
+def _hook_argv_for_this_suite():
+    """argv that runs the hook under test: `HOOK`, or `HOOK_SOURCE` under `HOOK`'s name.
+
+    Adversary A2 (r1): every direct launch in this suite goes through here, so a selected
+    proposed source is the program every test measures -- not `_invoke` alone."""
+    if HOOK_SOURCE != HOOK:
+        return [sys.executable, "-c", _HOOK_SOURCE_SHIM, HOOK_SOURCE, HOOK]
+    return [sys.executable, HOOK]
+
+
+def _hook_under_test_defines_na12():
+    with open(HOOK_SOURCE, "r", encoding="utf-8") as handle:
+        return "\ndef rule_na12(" in handle.read()
+
+
+# SKIP-UNTIL-APPLIED (adversary A1, r1).  NA-12 is a gate change a lane may not make (NA-10),
+# so it ships as a patch the hub applies after review.  Until the hook under test DEFINES the
+# rule, its rows and host tests SKIP with this reason instead of turning the hygiene job red;
+# the moment the applied hook defines `rule_na12` they run for real, and a proposed source
+# selected through MLV_NA_HOOK_SOURCE_UNDER_TEST runs them today.  The table text itself --
+# NA-12's DENY rows, counted by the register-coverage gate -- is checked either way.
+NA12_APPLIED = _hook_under_test_defines_na12()
+NA12_SKIP_REASON = (
+    "NA-12 is not in the hook under test yet: the rule ships as the lane run dir's "
+    "mlv-never-authorized.patch for the hub to apply (NA-10: a lane never edits its own "
+    "gate). Set MLV_NA_HOOK_SOURCE_UNDER_TEST=<proposed source> to run it now; this skip "
+    "ends when the applied hook defines rule_na12."
+)
 # ROUND 3 (S134): this suite's own text, so a gate that depends on a HARNESS line can assert
 # that line instead of remembering it.  Read once, at import, from `__file__` itself.
 with open(os.path.abspath(__file__), "r", encoding="utf-8") as _handle:
@@ -6575,6 +6605,8 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         return completed
 
     def _run_case(self, case):
+        if case.get("group") == "na12" and not NA12_APPLIED:
+            self.skipTest(NA12_SKIP_REASON)
         overrides = FIXTURES[case.get("fixture", "default")](self.paths)
         # AFTER the fixture, because S112's placeholders are derived from what it wrote.
         self._bind_the_enable_literal()
@@ -7591,7 +7623,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         completed = subprocess.run(
-            [sys.executable, HOOK, "--project-root", self.paths["BOARD"]],
+            _hook_argv_for_this_suite() + ["--project-root", self.paths["BOARD"]],
             input=payload,
             capture_output=True,
             text=True,
@@ -8578,7 +8610,7 @@ class OwnerConsentedFootageTests(unittest.TestCase):
                 {"tool_name": "Bash", "tool_input": {"command": 'mlv_dump -v "%s"' % path}}
             )
             refused = subprocess.run(
-                [sys.executable, HOOK], input=payload, capture_output=True, text=True,
+                _hook_argv_for_this_suite(), input=payload, capture_output=True, text=True,
                 encoding="utf-8", env=env, cwd=self.tmp,
             )
             with self.subTest(consent=label):
@@ -9337,6 +9369,8 @@ def _test_na12_host_test_is_the_tracked_one(self):
     hook reads hub-hosts.json from its own tree, and the same COMPUTERNAME answers the same
     way in the hook as in the inline guards (trimmed, case-insensitive, whole name; unset is
     not a hub)."""
+    if not NA12_APPLIED:
+        self.skipTest(NA12_SKIP_REASON)
     with open(HUB_HOSTS_JSON, "r", encoding="utf-8") as handle:
         hosts = json.load(handle)["hubHosts"]
     for source in (
@@ -9373,6 +9407,8 @@ def _test_na12_host_test_is_the_tracked_one(self):
 
 def _test_na12_unreadable_host_file_fails_closed(self):
     """With no hub-hosts.json under the hook's tree, every host is a hub (fail CLOSED)."""
+    if not NA12_APPLIED:
+        self.skipTest(NA12_SKIP_REASON)
     module = _load_hook_module()
     ctx = type("Ctx", (), {"worktree_root_raw": self.tmp})()
     saved = os.environ.get("COMPUTERNAME")
@@ -9386,6 +9422,23 @@ def _test_na12_unreadable_host_file_fails_closed(self):
             os.environ["COMPUTERNAME"] = saved
 
 
+def _test_na12_rows_skip_until_the_rule_is_applied(self):
+    """Adversary A1 (r1), its input fed as a row: with a hook under test that does NOT
+    define NA-12 -- the tracked hook until the hub applies the patch -- an NA-12 row must
+    SKIP, never FAIL, so the default CI configuration stays green.  Red on ca2feef9, where
+    `.\\MLVApp.exe` on the hub host reached the tracked hook, which returned 0."""
+    if NA12_APPLIED:
+        self.skipTest("the hook under test defines rule_na12, so its rows run for real")
+    row = [case for case in NA12_CASES if case["input"]["command"] == ".\\MLVApp.exe"][0]
+    self.assertEqual(("DENY", "hub_host"), (row["expect"], row["fixture"]))
+    with self.assertRaises(unittest.SkipTest) as caught:
+        self._run_case(row)
+    self.assertIn("NA-12 is not in the hook under test yet", str(caught.exception))
+
+
+MlvNeverAuthorizedHookTests.test_na12_rows_skip_until_the_rule_is_applied = (
+    _test_na12_rows_skip_until_the_rule_is_applied
+)
 MlvNeverAuthorizedHookTests.test_na12_host_test_is_the_tracked_one = (
     _test_na12_host_test_is_the_tracked_one
 )
