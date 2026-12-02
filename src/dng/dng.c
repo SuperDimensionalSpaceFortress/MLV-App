@@ -3017,6 +3017,7 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
+#include <share.h>
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
@@ -3378,7 +3379,11 @@ static int dng_write_all(int fd, const unsigned char * data, size_t size)
  * Returns 0 when every byte is in the final; -1 when the final no longer exists (the caller publishes by rename); 1 on
  * any other failure. A failure before the final is opened leaves it untouched. A failure after it was truncated
  * removes it, so --resume (which takes a frame file under its final name as whole) exports that frame again; the
- * frame fails either way, so the export never reports success over a damaged or a widened final. */
+ * frame fails either way, so the export never reports success over a damaged or a widened final.
+ * Two writers of one existing frame (two exports into one folder, sol r4b A5) never interleave their bytes in it: the
+ * final is opened without truncating, then held exclusively for writing (POSIX: a whole-file fcntl write lock, waited
+ * for; Windows: a deny-write share mode, so a second writer's open fails and its frame fails), and only then truncated.
+ * Where the file system has no lock service (ENOLCK, EINVAL) the copy proceeds unlocked, as the base's fopen did. */
 static int dng_copy_into_existing_final(FILE * partial, const char * dng_filename)
 {
     if(fseek(partial, 0, SEEK_SET) != 0) return 1;
@@ -3389,18 +3394,57 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
 #if defined(_WIN32) || defined(__WIN32)
     wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
     if(!final_w) { free(buffer); return 1; }
-    const int fd = _wopen(final_w, _O_WRONLY | _O_TRUNC | _O_BINARY);
+    int fd = -1;
+    const int open_error = _wsopen_s(&fd, final_w, _O_WRONLY | _O_BINARY, _SH_DENYWR, _S_IREAD | _S_IWRITE);
+    if(open_error != 0) fd = -1;
+    const int vanished = fd < 0 && open_error == ENOENT;
+    int held = fd >= 0;
 #else
-    const int fd = open(dng_filename, O_WRONLY | O_TRUNC);
-#endif
-    if(fd < 0)
+    const int fd = open(dng_filename, O_WRONLY);
+    const int vanished = fd < 0 && errno == ENOENT;
+    int held = fd >= 0;
+    if(held)
     {
-        const int vanished = errno == ENOENT;
+        struct flock lock;
+        memset(&lock, 0, sizeof(lock));
+        lock.l_type = F_WRLCK;
+        lock.l_whence = SEEK_SET; /* l_start 0, l_len 0: the whole file */
+        int locked;
+        do locked = fcntl(fd, F_SETLKW, &lock); while(locked != 0 && errno == EINTR);
+        if(locked != 0 && errno != ENOLCK && errno != EINVAL) held = 0;
+    }
+#endif
+    if(!held)
+    {
+        if(fd >= 0)
+        {
+#if defined(_WIN32) || defined(__WIN32)
+            _close(fd);
+#else
+            close(fd);
+#endif
+        }
 #if defined(_WIN32) || defined(__WIN32)
         free(final_w);
 #endif
         free(buffer);
-        return vanished ? -1 : 1;
+        return vanished ? -1 : 1; /* nothing was written: the final is untouched */
+    }
+#if defined(_WIN32) || defined(__WIN32)
+    const int truncated = _chsize(fd, 0) == 0;
+#else
+    const int truncated = ftruncate(fd, 0) == 0;
+#endif
+    if(!truncated)
+    {
+#if defined(_WIN32) || defined(__WIN32)
+        _close(fd);
+        free(final_w);
+#else
+        close(fd);
+#endif
+        free(buffer);
+        return 1; /* the size could not be changed, so no byte was: the final is untouched */
     }
     int failed = 0;
     for(;;)
