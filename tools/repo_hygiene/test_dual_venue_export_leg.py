@@ -5637,6 +5637,75 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {name: want for name, (_, want) in cases.items()})
 
+    def test_s2_adversary_r1b_f9c7db4f_a1_a_block_comment_is_one_space_and_never_ends_a_directive_line(self) -> None:
+        """adversary r1b f9c7db4f A1: C translation phase 3 replaces EACH comment by ONE space, so a block comment that spans lines does not end a directive line. The
+        reader kept the comment's newlines, so '#define /*<newline>*/ MLV_STAGE_EXPORT_PIPE_WRITE ...' split into '#define' and the macro, and a live macro read as absent
+        (build class 'older', conforming stage evidence EXPORT_PROFILE_FOREIGN). Siblings (the class: a multi-line comment inside or before a directive): the same input
+        for the applied-signal macro, a comment between '#' and 'define', '#if /*<newline>*/ 0' (read 'unknown' before, a literal #if 0 is 'older'), and a '#' that
+        only follows a multi-line comment after other tokens of the same line (not a directive at all, read 'emits' before). Controls: a define inside a comment, and a
+        comment that opens its own line before the '#'."""
+        pipe, dual = "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED"
+        cases = {"pipe_comment_after_define": (pipe, f'#define /*\n*/ {pipe} "export_pipe_write"\n', "emits"),
+                 "dual_comment_after_define": (dual, f'#define /*\n*/ {dual} "x"\n', "emits"),
+                 "dual_comment_after_hash": (dual, f'# /* a\n b */ define {dual} "x"\n', "emits"),
+                 "dual_comment_in_literal_if0": (dual, f'#if /*\n*/ 0\n#define {dual} "x"\n#endif\n', "older"),
+                 "dual_hash_after_tokens": (dual, f'int x; /*\n*/ #define {dual} "x"\n', "older"),
+                 "control_define_in_comment": (dual, f'/*\n#define {dual} "x"\n*/\n', "older"),
+                 "control_comment_opens_line": (dual, f'/* a\n */ #define {dual} "x"\n', "emits")}
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            ids = {name: ExportRenderPipeTimingTests.header_commit(repo, text) for name, (_, text, _) in cases.items()}
+            script = "$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n" + "".join(
+                f"$o['{name}'] = & $m {{ param($r, $id, $mac) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro $mac }} '{repo}' '{ids[name]}' '{macro}'\n"
+                for name, (macro, _, _) in cases.items()) + "$o | ConvertTo-Json -Compress"
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {name: want for name, (_, _, want) in cases.items()})
+
+    def test_s2_adversary_r1b_f9c7db4f_a1_differential_generated_headers_against_the_c_preprocessor(self) -> None:
+        """adversary r1b f9c7db4f A1, differential (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded generated headers, each a define of the macro whose token gaps are filled
+        from every C spelling of whitespace (blank, tab, form feed, single- and multi-line block comments, a blank before a backslash splice), optionally under a
+        literal '#if 0' / '#if 1' or after other tokens of its line. The expected state is known by construction (defined unless under '#if 0' or not at the start of
+        its logical line), and, when GCC is on PATH, that expectation is itself checked against `gcc -E -dM`, the exact oracle for what the build defines."""
+        import random
+        rng = random.Random(20261202)
+        macro = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED"
+        gaps = [" ", "\t", "\f", "/**/", "/* c */", "/*\n*/", "/* a\n b\n */", " \\\n", "\t/*\n*/\t"]
+        lead_gaps = ["", " "] + gaps
+        cases = []
+        for i in range(60):
+            g = [rng.choice(lead_gaps), rng.choice(lead_gaps)] + [rng.choice(gaps) for _ in range(3)]
+            line = f'{g[0]}#{g[1]}define{g[2]}{macro}{g[3]}"x"{rng.choice(["", g[4]])}\n'
+            shape = rng.choice(["plain", "if0", "if1", "after_tokens"])
+            if shape == "if0":
+                text, want = f"#if{rng.choice(gaps)}0\n{line}#endif\n", "undefined"
+            elif shape == "if1":
+                text, want = f"#if{rng.choice(gaps)}1\n{line}#endif\n", "defined"
+            elif shape == "after_tokens":
+                text, want = f"int x;{rng.choice(gaps)}{line}", "undefined"
+            else:
+                text, want = line, "defined"
+            cases.append({"name": f"g{i:02d}_{shape}", "text": text, "macro": macro, "want": want})
+        cases.append({"name": "adversary_input", "text": f'#define /*\n*/ {macro} "x"\n', "macro": macro, "want": "defined"})
+        gcc = shutil.which("gcc")
+        with tempfile.TemporaryDirectory() as d:
+            if gcc:
+                for c in cases:
+                    src = Path(d) / f"{c['name']}.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                    oracle = "defined" if re.search(rf"^#define {macro}\b", out.stdout, re.M) else "undefined"
+                    self.assertEqual(oracle, c["want"], f"the constructed expectation of {c['name']} disagrees with gcc: {c['text']!r}")
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
+
 
 ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.

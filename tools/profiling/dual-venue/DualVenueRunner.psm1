@@ -6189,13 +6189,15 @@ function Get-DvRenderPipeMarkerState {
     # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
     $code = [regex]::Replace($Text, '\\[ \t\f\v]*\r?\n', '')
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 2, adversary 22d1a0a7 A2: comments are lexed in ONE left-to-right pass, as the C preprocessor does: a '/*' inside a
-    # line comment or a string opens nothing, so '// /*' and a later '// */' no longer erase the live define between them. A block comment becomes a space (newlines kept,
-    # so directive lines stay lines), a line comment is dropped, a string or character literal is kept as it is.)
+    # line comment or a string opens nothing, so '// /*' and a later '// */' no longer erase the live define between them. A line comment is dropped, a string or character
+    # literal is kept as it is.)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary f9c7db4f A1: a block comment becomes exactly ONE space, its newlines included, as translation phase 3 does;
+    # keeping them split '#define /*<newline>*/ MACRO' into two lines and read a live macro as absent, and made a '#' after other tokens of its logical line a directive)
     $code = [regex]::Replace($code, '(?s)(?<s>"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*'')|//[^\r\n]*|/\*.*?\*/', {
             param($mm)
             if ($mm.Groups['s'].Success) { return $mm.Value }
             if ($mm.Value.StartsWith('//', [StringComparison]::Ordinal)) { return '' }
-            return ' ' + ([regex]::Replace($mm.Value, '[^\r\n]', ''))
+            return ' '
         })
     $directives = [System.Collections.Generic.List[object]]::new()
     foreach ($line in ($code -split '\r?\n')) {
