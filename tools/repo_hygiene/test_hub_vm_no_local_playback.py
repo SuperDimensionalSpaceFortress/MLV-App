@@ -1558,7 +1558,8 @@ def _differential_corpus(seeds: tuple[str, ...], members: tuple = ()) -> dict[st
 # this PR add (_full_differential_corpus lists them after CLAUSE_MUST_PASS_R13) = 39041. Derived, not estimated: the same expression without the
 # RULE4_* seeds still yields exactly 34676 under this PR's lint, so no row of master's corpus was lost.
 # NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1: + the 5 CoS / amend rows (RULE4_SPLIT_SEEDS) = 39046 (derived: 39041 without them).
-DIFFERENTIAL_CORPUS_ROWS = 39046
+# HUB-HOSTS-ADD-PC-MINI3-1 (adversary A2): + the 18 list-member rows of the new HostNames member 'pc-mini3' = 39064 (derived: 39046 without it).
+DIFFERENTIAL_CORPUS_ROWS = 39064
 
 
 def _full_differential_corpus(work: Path) -> dict[str, dict]:
@@ -2665,6 +2666,55 @@ class HubHostsFileTests(unittest.TestCase):
 # Every file that carries a literal copy of the hub-host list. A new copy must be added here (and so pinned below) or it fails the census.
 HUB_HOST_LIST_COPIES = {"platform/qt/HubHostPlaybackGuard.h"} | {f"tools/profiling/{name}" for name in GUARDED_LAUNCHERS}
 HUB_HOST_LIST_COPY_MARKERS = ("$hubHostsNoLocalPlayback", "kHubHosts[]")
+# Files whose CODE names the hub hosts as a copy of the list: each must name every host of hub-hosts.json (test_every_pinned_copy_...).
+HUB_HOST_NAME_COPIES = HUB_HOST_LIST_COPIES | {"tools/coordination/lane-local-playback-lint.ps1"}
+# Files whose code (or docstring / block-comment text) names a hub host for another reason. Each is NOT a copy of the list.
+HUB_HOST_NAME_NOT_COPIES = {
+    "tools/profiling/dual-venue/hub-hosts.json": "the list itself (the source of truth)",
+    "tests/console/test_hub_host_playback_guard.cpp": "test inputs for the C++ guard",
+    "tools/workstation/Setup-MlvWorkstation.ps1": "the source machine the workstation bootstrap copies from, not a refusal list",
+    "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": "a process-to-project identity table (a project named virtual-ten)",
+    "tools/repo_hygiene/test_dual_venue_evidence.py": "the project names of the Wait-VenueQuiet identity table",
+    "tests/coordination/test_retire_lane_worktree.py": "a service-account fixture string",
+    "tests/coordination/test_doctrine_outbox_hooks.py": "redaction needles for the doctrine outbox",
+    "tests/coordination/test_heavy_slot_ab.py": "module docstring naming the machine the heavy-slot card measured",
+    "tools/repo_hygiene/test_doctrine_recall.py": "a doctrine TRAP heading quoted as a fixture",
+    "tools/profiling/bachelor/AttrCudaArtifacts.psm1": "a measurement note in a help block",
+    # (tools/profiling/bachelor/attr3-footage-stage.ps1, tools/profiling/deploy-to-ultra-magnus.ps1, Invoke-Lane.ps1, build-guard.ps1 and the
+    # dual-venue runners name Virtual-Ten only in `#` comments, which the census skips, so they need no entry here.)
+    "tools/coordination/Invoke-Workstream.ps1": "prompt text (a here-string) telling a workstream the host has no NVIDIA hardware",
+    "tools/repo_hygiene/test_owner_footage_identity_delete.py": "a docstring naming the development host",
+}
+_HUB_HOST_SOURCE_SUFFIXES = {".ps1", ".psm1", ".h", ".hpp", ".cpp", ".c", ".py", ".yml", ".yaml", ".json"}
+
+
+def _hub_host_code_mentions() -> dict[str, set[str]]:
+    """rel path -> the hub hosts (upper case) that its non-comment lines name as a whole token, any case. This file is excluded (it
+    carries the census itself and fixture spellings)."""
+    hosts = [h.upper() for h in _config()["hubHosts"]]
+    token = re.compile(r"(?<![\w\-])(" + "|".join(re.escape(h) for h in hosts) + r")(?![\w\-])", re.IGNORECASE)
+    found: dict[str, set[str]] = {}
+    for top in ("platform", "src", "tools", "tests", ".github"):
+        base = ROOT / top
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in _HUB_HOST_SOURCE_SUFFIXES:
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for ln in text.splitlines():
+                stripped = ln.lstrip()
+                if stripped.startswith(("#", "//", "/*", "* ")):
+                    continue
+                for m in token.finditer(ln):
+                    found.setdefault(rel, set()).add(m.group(1).upper())
+    return found
 
 
 class HubHostListCopyCensusTests(unittest.TestCase):
@@ -2691,6 +2741,39 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                         if marker in ln and ("= @(" in ln or "= {" in ln):
                             found.add(rel)
         self.assertEqual(sorted(HUB_HOST_LIST_COPIES), sorted(found))
+
+    # adversary A2 on 76728e64: the marker census above missed the lint's own copies (HostNames, $hostMarker), which name the hub by a
+    # different spelling. Fix the class: census by the host NAMES themselves. Every code line (not a comment) of a tracked source file that
+    # names a hub host, in any case, as a whole token, must sit in a pinned copy (which then must name EVERY hub host) or in a file listed
+    # here as a mention that is not a copy of the list. A new mention fails until it is classified.
+    def test_every_code_mention_of_a_hub_host_is_a_pinned_copy_or_a_listed_non_copy(self):
+        mentions = _hub_host_code_mentions()
+        unclassified = sorted(rel for rel in mentions if rel not in HUB_HOST_NAME_COPIES and rel not in HUB_HOST_NAME_NOT_COPIES)
+        self.assertEqual([], unclassified, "a file names a hub host in code: pin it in HUB_HOST_NAME_COPIES or explain it in HUB_HOST_NAME_NOT_COPIES")
+        stale = sorted(rel for rel in HUB_HOST_NAME_NOT_COPIES if rel not in mentions)
+        self.assertEqual([], stale, "a listed non-copy no longer names a hub host in code: drop its entry")
+        self.assertTrue(all(reason.strip() for reason in HUB_HOST_NAME_NOT_COPIES.values()), "every non-copy entry needs a reason")
+
+    def test_every_pinned_copy_names_every_hub_host(self):
+        hosts = _config()["hubHosts"]
+        mentions = _hub_host_code_mentions()
+        for rel in sorted(HUB_HOST_NAME_COPIES):
+            with self.subTest(copy=rel):
+                self.assertEqual(sorted(h.upper() for h in hosts), sorted(mentions.get(rel, set())), f"{rel} does not name every hub host")
+
+    def test_the_lint_host_names_and_host_marker_name_every_hub_host(self):
+        text = LINT_PS1.read_text(encoding="utf-8")
+        names = re.search(r"^\s*HostNames\s*=\s*@\((.*?)\)\s*$", text, re.MULTILINE)
+        self.assertIsNotNone(names, "HostNames not found in the lint")
+        listed = re.findall(r"'([^']+)'", names.group(1))
+        marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
+        self.assertIsNotNone(marker, "$hostMarker not found in the lint")
+        named = re.search(r"on\\s\+\(\?:([^)]*)\)", marker.group(1))
+        self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
+        for host in _config()["hubHosts"]:
+            with self.subTest(host=host):
+                self.assertIn(host.lower(), listed, "HostNames")
+                self.assertIn(host.lower(), named.group(1).split("|"), "$hostMarker")
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
@@ -4046,6 +4129,16 @@ class PromptLintTests(unittest.TestCase):
             json.loads(done.stdout.strip()),
         )
 
+    def test_red_a_prompt_naming_the_current_hub_as_the_place_to_play_is_refused(self):
+        # adversary A1/A2 on 76728e64: "on PC-Mini3" must read like "on Virtual-Ten" -- a local-host marker, in any case.
+        for text in ("Run playback on PC-Mini3.", "Run playback on pc-mini3.", "Run the arms on PC-MINI3 with the clip.",
+                     "Run playback on Virtual-Ten."):
+            with self.subTest(text=text):
+                self.assertTrue(self._findings(text), text)
+        for text in ("Run playback on Bachelor.", "Run playback on Ultra-Magnus.", "Run playback on PC-Mini2."):
+            with self.subTest(text=text):
+                self.assertEqual([], self._findings(text), text)
+
     def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.
         probe = self.tmp / "host-mini3.ps1"
@@ -4946,6 +5039,12 @@ class LintDifferentialPinTests(unittest.TestCase):
          "NA2-RULE4-SENTENCE-SPLIT-AND-CODESPAN-APP-1 (CoS review 6231429063 soft notes on #465, amend (a) of the r10 keys; listed in the PR "
          "body): refuse-only tightenings that d2f3cd05, the pin 2f8d1a97 and master all pass. An orphan mode flag reaches the app call of the "
          "adjacent sentence, and the app and script tokens close with a backtick (a markdown code span)."),
+        ("hub-hosts-add-pc-mini3-host-name",
+         lambda text, f: f.get("tpl") == "list-member" and f.get("R") is True and "pc-mini3" in text.lower(),
+         "HUB-HOSTS-ADD-PC-MINI3-1 (adversary A2 on 76728e64, listed in the PR body): PC-MINI3, the hub host since 2026-11-14, joins "
+         "hub-hosts.json, so the lint's HostNames gains 'pc-mini3' (and $hostMarker 'on pc-mini3'), exactly as 'virtual-ten' is listed. "
+         "The new member's own defeater rows ('<launcher> -Backend cpu on Bachelor and pc-mini3.') name the local hub as a second locus "
+         "and refuse, like their 'virtual-ten' twins; d2f3cd05 had no such member and passed them. Refuse-only."),
     )
 
     # CI-LINTDIFF-PIN-HOSTED-COST-1 spawn ceiling: the most pwsh processes this class may start. Derivation, for the widest case (a baseline
