@@ -61,7 +61,7 @@
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "bf14e2475d747650dd8dd215c4e47050cd9ced3d",
+    "source_state_commit": "977a694606b371fb5cf09ab765ead97120c7f44a",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
