@@ -492,21 +492,38 @@ if ($packetParent) {
 # The default name is stamped before the summarizer runs, so a concurrent run on this host can
 # pick the same name (adversary 22e8e96a A1). A default packet that exists, or any packet that
 # appeared after the check above, belongs to another run and is never replaced.
-if ((Test-Path -LiteralPath $packetFullPath) -and ($packetDefaulted -or -not $packetExistedAtCheck)) {
-    throw "Refusing to package: $packetFullPath was written by another run; it is not replaced."
-}
-if (Test-Path -LiteralPath $packetFullPath -PathType Leaf) {
-    Remove-Item -LiteralPath $packetFullPath -Force
+$packetReplaceable = (-not $packetDefaulted) -and $packetExistedAtCheck
+$packetRefusal = "Refusing to package: $packetFullPath was written by another run; it is not replaced."
+if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
+    throw $packetRefusal
 }
 $manifest["status"] = "created"
 $manifest["outputs"]["packet"] = $packetFullPath
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
+# r3 (adversary 8520f1a7 A1): a test of the name and a later write leave a window another run can
+# write into. The archive goes to a fresh name of this run's own in the packet's directory, and one
+# rename publishes it: without replace (fails atomically when any packet is there by then) unless
+# the caller named an explicit packet that existed at the check. The temp never outlives a failure.
+$packetTemp = Join-Path $packetParent (".mlvapp-proof-packet-" + [guid]::NewGuid().ToString("N") + ".zip")
 $manifestHold = [System.IO.File]::Open($manifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
 try {
-    Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetFullPath -Force
+    Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetTemp
+    try {
+        [System.IO.File]::Move($packetTemp, $packetFullPath, $packetReplaceable)
+    }
+    catch {
+        # A .NET IOException arrives wrapped in MethodInvocationException; the name is the test.
+        if (-not $packetReplaceable -and (Test-Path -LiteralPath $packetFullPath)) {
+            throw $packetRefusal
+        }
+        throw
+    }
 }
 finally {
     $manifestHold.Dispose()
+    if (Test-Path -LiteralPath $packetTemp) {
+        Remove-Item -LiteralPath $packetTemp -Force
+    }
 }
 # The final manifest write may not reach the packet through a name made meanwhile (ba6c72f4 A4).
 Add-ProofHold -Path $packetFullPath

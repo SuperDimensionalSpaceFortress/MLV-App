@@ -353,22 +353,80 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
 
     # ---- r2 adversary 22e8e96a A1: another run's packet under the same default (stamped) name -----
 
-    def test_r2_default_packet_written_by_another_run_meanwhile_is_not_replaced(self) -> None:
-        run = self.make_run("run-B")
-        # The stub plays run A finishing first: it writes A's packet under every default name this
-        # run could have stamped in the last 30 seconds.
-        repo = self.make_stub_repo(
-            "if ($Json) { $parent = Split-Path -Parent (Split-Path -Parent $SummaryPath); $now = (Get-Date).ToUniversalTime();"
-            " foreach ($s in 0..30) { [System.IO.File]::WriteAllText((Join-Path $parent ('mlvapp-local-cuda-proof-H-' +"
-            " $now.AddSeconds(-$s).ToString('yyyyMMdd-HHmmss') + '.zip')), 'RUN A PACKET') } }")
-        proc = self.package("-RunRoot", str(run), repo=repo)
+    # Run A writing its packet under every default name this run could have stamped in the last
+    # 30 seconds (PowerShell; $parent is the directory the default packet goes to).
+    RUN_A_WRITES_DEFAULT_PACKETS = (
+        "$now = (Get-Date).ToUniversalTime();"
+        " foreach ($s in 0..30) { [System.IO.File]::WriteAllText((Join-Path $parent ('mlvapp-local-cuda-proof-H-' +"
+        " $now.AddSeconds(-$s).ToString('yyyyMMdd-HHmmss') + '.zip')), 'RUN A PACKET') }")
+
+    def package_with_race_in_the_packet_step(self, race: str, *args: str) -> subprocess.CompletedProcess:
+        """Runs the packager with Compress-Archive shadowed by a function that first runs `race`
+        (PowerShell: another process acting AFTER every check of the packet name, r3 adversary
+        8520f1a7 A1), then calls the real cmdlet with the packager's own arguments."""
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "function global:Compress-Archive { param([string[]]$Path, [string]$DestinationPath, [switch]$Force)\n"
+            f"  {race}\n"
+            "  Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters }\n"
+            f"& {_ps_quote(str(PACKAGER))} -RepoRoot {_ps_quote(str(self.make_stub_repo('')))} "
+            # parameter names stay bare (a quoted '-RunRoot' binds as a positional value)
+            + " ".join(a if a.startswith("-") else _ps_quote(a) for a in args) + "\n"
+        )
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                              capture_output=True, text=True, timeout=600)
+
+    def assert_run_a_packets_kept(self, where: Path, proc: subprocess.CompletedProcess) -> None:
         out = proc.stdout + proc.stderr
         self.assertNotEqual(proc.returncode, 0, out)
         self.assertIn("Refusing to package", out)
-        packets = sorted(self.tmp.glob("mlvapp-local-cuda-proof-H-*.zip"))
+        packets = sorted(where.glob("mlvapp-local-cuda-proof-H-*.zip"))
         self.assertTrue(packets, out)
         for packet in packets:
             self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET", f"{packet.name} was replaced\n{out}")
+        # r3: the refused run leaves no temp archive behind either.
+        self.assertEqual(sorted(p.name for p in where.iterdir() if p.suffix == ".zip" and "mlvapp-local-cuda-proof-H-" not in p.name),
+                         [], out)
+
+    def test_r2_default_packet_written_by_another_run_meanwhile_is_not_replaced(self) -> None:
+        # Before the check: the stub summarizer plays run A finishing first.
+        run = self.make_run("run-B")
+        repo = self.make_stub_repo(
+            "if ($Json) { $parent = Split-Path -Parent (Split-Path -Parent $SummaryPath); "
+            + self.RUN_A_WRITES_DEFAULT_PACKETS + " }")
+        self.assert_run_a_packets_kept(self.tmp, self.package("-RunRoot", str(run), repo=repo))
+
+    def test_r3_default_packet_written_by_another_run_after_the_last_check_is_not_replaced(self) -> None:
+        # r3 (adversary 8520f1a7 A1): run A writes its packet AFTER run B's last test of the name,
+        # inside the packet step itself; B's rename may not replace it.
+        base = self.tmp / "post-check"
+        base.mkdir()
+        run = base / "run-B"
+        run.mkdir()
+        (run / "summary.json").write_text(json.dumps(SUMMARY), encoding="utf-8")
+        race = f"$parent = {_ps_quote(str(base))}; " + self.RUN_A_WRITES_DEFAULT_PACKETS
+        self.assert_run_a_packets_kept(base, self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run)))
+
+    def test_r3_explicit_packet_that_appeared_after_the_last_check_is_not_replaced(self) -> None:
+        run = self.make_run("run-explicit")
+        packet = self.tmp / "packet.zip"
+        race = f"[System.IO.File]::WriteAllText({_ps_quote(str(packet))}, 'RUN A PACKET')"
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET", out)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.suffix == ".zip"), ["packet.zip"], out)
+
+    def test_r3_explicit_packet_that_existed_at_the_check_is_still_replaced(self) -> None:
+        run = self.make_run("run-replace")
+        packet = self.tmp / "packet.zip"
+        packet.write_text("OLD PACKET", encoding="utf-8")
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet), repo=self.make_stub_repo(""))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertTrue(packet.read_bytes().startswith(b"PK"), out)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.suffix == ".zip"), ["packet.zip"], out)
 
     def test_r2_default_packet_name_still_packages(self) -> None:
         run = self.make_run("run-default")
