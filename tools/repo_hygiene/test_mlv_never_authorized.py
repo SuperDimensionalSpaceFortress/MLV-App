@@ -202,6 +202,30 @@ import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HOOK = os.path.join(REPO_ROOT, "tools", "hooks", "mlv-never-authorized.py")
+# MLVAPP-HUB-LAUNCH-GUARD-ALL-SESSIONS-1: a lane may not edit its own gate (NA-10), so a
+# PROPOSED hook lives outside the tree and the hub applies it after review.  This variable
+# names that proposed SOURCE; the suite then runs it AS IF it stood at `HOOK` (same
+# `__file__`, so the same worktree root, fixtures and hub-hosts.json), never monkeypatching
+# the live hook.  Unset -- the only configuration CI runs -- it is `HOOK` itself.
+HOOK_SOURCE = os.environ.get("MLV_NA_HOOK_SOURCE_UNDER_TEST") or HOOK
+# The shim that runs `HOOK_SOURCE` under `HOOK`'s name, argv[1] = source, argv[2] = name.
+_HOOK_SOURCE_SHIM = (
+    "import sys\n"
+    "source, name = sys.argv[1], sys.argv[2]\n"
+    "sys.argv = [name] + sys.argv[3:]\n"
+    "with open(source, 'r', encoding='utf-8') as handle:\n"
+    "    code = compile(handle.read(), name, 'exec')\n"
+    "exec(code, {'__name__': '__main__', '__file__': name, '__builtins__': __builtins__})\n"
+)
+# NA-12: the hub-host file every HUB-VM-NO-LOCAL-PLAYBACK-1 copy is pinned to.  The suite's
+# hub host is READ from it (never a literal), and every row runs as a NON-hub host unless
+# its fixture says otherwise, so the table is green on a hub and off one alike.
+HUB_HOSTS_JSON = os.path.join(REPO_ROOT, "tools", "profiling", "dual-venue", "hub-hosts.json")
+NOT_A_HUB_HOST = "MLV-NA-TEST-NOT-A-HUB"
+# Names the hook reads that are NOT path roots.  The real-board guard below is about ROOTS
+# (a fixture aiming the hook at a directory on this machine); a host name is not one, and
+# binding it to a hub name is exactly what an NA-12 hub row must do.
+NON_ROOT_READ_NAMES = ("COMPUTERNAME",)
 # ROUND 3 (S134): this suite's own text, so a gate that depends on a HARNESS line can assert
 # that line instead of remembering it.  Read once, at import, from `__file__` itself.
 with open(os.path.abspath(__file__), "r", encoding="utf-8") as _handle:
@@ -219,6 +243,13 @@ def _load_hook_module():
     an O175 test assert that the hook's canonicalisation FUNCTION, not a copy of its prose,
     returns the pinned worked digest.
     """
+    if HOOK_SOURCE != HOOK:
+        # A proposed hook, loaded under the live hook's name (see `HOOK_SOURCE`).
+        module = type(sys)("_mlv_never_authorized_hook_under_test")
+        module.__file__ = HOOK
+        with open(HOOK_SOURCE, "r", encoding="utf-8") as handle:
+            exec(compile(handle.read(), HOOK, "exec"), module.__dict__)
+        return module
     spec = importlib.util.spec_from_file_location(
         "_mlv_never_authorized_hook_under_test", HOOK
     )
@@ -241,6 +272,8 @@ REGISTER_ROWS_WITH_DENY_CASES = (
     "NA-10",
     # NA-11: Agent Bridge SoT suspend (owner ruling 2026-09-09).
     "NA-11",
+    # NA-12: no MLVApp launch on a hub host (MLVAPP-HUB-LAUNCH-GUARD-ALL-SESSIONS-1).
+    "NA-12",
 )
 
 APP_ID = 15368
@@ -832,6 +865,8 @@ PERSISTENT_NAMES = (
     "MLV_LANE_PROMPT",
     "MLV_REQUIRED_CHECKS_SNAPSHOT",
     "MLV_CLIP_CACHE_ROOT",
+    # NA-12 reads the host name for its hub-host test, so a persistent write of it steers.
+    "COMPUTERNAME",
 )
 # Assembled from fragments so the persistent-write verbs never appear as one literal token
 # in this source either -- the machine-level continuity gate matches TEXT, and a maintainer
@@ -6507,6 +6542,8 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         # stripped here so that a hook which regressed to reading the environment cannot
         # look correct, and so that the rows asserting the ABSENT reading really are absent.
         env.pop("CLAUDE_PROJECT_DIR", None)
+        # NA-12: never inherit the runner's host name; a row is a hub row only by fixture.
+        env["COMPUTERNAME"] = NOT_A_HUB_HOST
         env["MLV_BOARD_ROOT"] = self.paths["BOARD"]
         env["MLV_CLIP_CACHE_ROOT"] = self.paths["CACHE"]
         env["MLV_REQUIRED_CHECKS_SNAPSHOT"] = self.paths["SNAPSHOT"]
@@ -6522,6 +6559,8 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         env.update(overrides)
         env["PYTHONIOENCODING"] = "utf-8"
         argv = [sys.executable, hook]
+        if hook == HOOK and HOOK_SOURCE != HOOK:
+            argv = [sys.executable, "-c", _HOOK_SOURCE_SHIM, HOOK_SOURCE, HOOK]
         if venue is not None:
             argv += ["--project-dir", venue]
         completed = subprocess.run(
@@ -6608,7 +6647,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         the decision is PRINTED and cannot change any decision (`main` returns the same exit
         code either way), so a persistent write of it moves no ground.
         """
-        with open(HOOK, "r", encoding="utf-8") as handle:
+        with open(HOOK_SOURCE, "r", encoding="utf-8") as handle:
             source = handle.read()
         read_names = set(re.findall(r"env(?:iron)?\.get\(\s*[\"'](\w+)[\"']", source))
         self.assertIn("MLV_BOARD_ROOT", read_names, "the hook must read the board root")
@@ -6638,7 +6677,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         is this hook substituting a value it never read, which is the fabrication the
         header's residual limit refuses.
         """
-        with open(HOOK, "r", encoding="utf-8") as handle:
+        with open(HOOK_SOURCE, "r", encoding="utf-8") as handle:
             source = handle.read()
         read_names = set(re.findall(r"env(?:iron)?\.get\(\s*[\"'](\w+)[\"']", source))
         module = _load_hook_module()
@@ -7396,7 +7435,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         and it is named rather than pattern-matched: it is not a ROOT, it selects whether the
         decision is PRINTED, and it can change no decision.
         """
-        with open(HOOK, "r", encoding="utf-8") as handle:
+        with open(HOOK_SOURCE, "r", encoding="utf-8") as handle:
             source = handle.read()
         names = set(re.findall(r"env(?:iron)?\.get\(\s*[\"'](\w+)[\"']", source))
         self.assertTrue(names, "the hook reads no environment input at all?")
@@ -7422,7 +7461,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         never through the environment (O126), and NA-10's `venue_at_worktree` row legitimately
         names the real checkout root there.
         """
-        names = self._hook_read_env_names()
+        names = [n for n in self._hook_read_env_names() if n not in NON_ROOT_READ_NAMES]
         tmp = os.path.normcase(os.path.abspath(self.tmp))
         for fixture_name in sorted(set(case.get("fixture", "default") for case in cases)):
             overrides = fixtures[fixture_name](self.paths)
@@ -7511,7 +7550,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         derived list rather than for `MLV_BOARD_ROOT` alone -- the bus root joining that list
         a round late is why the distinction is not academic here.
         """
-        for name in self._hook_read_env_names():
+        for name in [n for n in self._hook_read_env_names() if n not in NON_ROOT_READ_NAMES]:
             with self.subTest(name=name):
                 fixtures = {"fp1_rebinds_a_real_root": lambda paths, n=name: {n: REPO_ROOT}}
                 cases = [{"name": "synthetic rebind", "fixture": "fp1_rebinds_a_real_root"}]
@@ -7531,7 +7570,7 @@ class MlvNeverAuthorizedHookTests(unittest.TestCase):
         O129 names whose PERSISTENT assignment NA-3 denies, and it is named throughout the
         prose as the thing `--project-dir` is substituted FROM.
         """
-        with open(HOOK, "r", encoding="utf-8") as handle:
+        with open(HOOK_SOURCE, "r", encoding="utf-8") as handle:
             lines = handle.read().splitlines()
         offenders = [
             "%d: %s" % (number, line.strip())
@@ -9145,6 +9184,214 @@ def _make_test(case):
 
     method.__doc__ = "%s -> %s" % (case["name"], case["expect"])
     return method
+
+
+# ------------------------------------------------------------------------ NA-12
+#
+# MLVAPP-HUB-LAUNCH-GUARD-ALL-SESSIONS-1 (owner 2026-12-01: "MLV App should never run
+# directly on this machine. Only on Bachelor or Ultra Magnus.").  One DENY row per launch
+# spelling, one ALLOW row per read-only spelling, and off-hub rows that ALLOW a launch.  The
+# hub host is READ from hub-hosts.json; the clip is a tracked fixture so NA-4 stays quiet and
+# the DENY is attributable to NA-12 alone.  Every command below is DATA on the hook's stdin.
+
+
+def _hub_host_name():
+    with open(HUB_HOSTS_JSON, "r", encoding="utf-8") as handle:
+        return json.load(handle)["hubHosts"][0]
+
+
+def fixture_hub_host(paths):
+    return {"COMPUTERNAME": _hub_host_name()}
+
+
+def fixture_hub_host_lowercase(paths):
+    # hub-hosts.json `matchedAgainst`: trimmed, case-insensitive, whole name.
+    return {"COMPUTERNAME": "  " + _hub_host_name().lower() + " "}
+
+
+def fixture_off_hub_host(paths):
+    return {"COMPUTERNAME": "ULTRA-MAGNUS"}
+
+
+def fixture_hub_host_unset(paths):
+    # Unset is NOT a hub host -- the PowerShell guards' and HubHostPlaybackGuard.h's reading.
+    return {"COMPUTERNAME": UNSET}
+
+
+FIXTURES.update(
+    {
+        "hub_host": fixture_hub_host,
+        "hub_host_lowercase": fixture_hub_host_lowercase,
+        "off_hub_host": fixture_off_hub_host,
+        "hub_host_unset": fixture_hub_host_unset,
+    }
+)
+
+# The exact incident shape: a release exe copied under a session worktree's marketing\.app\
+# and started on a fixture clip, both quoted.
+NA12_INCIDENT_EXE = "{REPO}\\.claude\\worktrees\\cranky-einstein-bcaad0\\marketing\\.app\\MLVApp.exe"
+NA12_CLIP = "{REPO}\\tests\\fixtures\\clips\\large_dual_iso.mlv"
+NA12_INCIDENT = '& "%s" "%s"' % (NA12_INCIDENT_EXE, NA12_CLIP)
+NA12_REL = "C:\\rel\\MLVApp.exe"
+
+
+def _na12_row(name, tool, command, expect, fixture="hub_host"):
+    row = {
+        "name": "na12 " + name,
+        "group": "na12",
+        "tool": tool,
+        "input": {"command": command},
+        "expect": expect,
+        "fixture": fixture,
+    }
+    if expect == "DENY":
+        row["na"] = "NA-12"
+        row["reason_contains"] = "MLVApp never runs on a hub host"
+    return row
+
+
+NA12_CASES = [
+    # ---------------------------------------------------------------- DENY: launches
+    _na12_row("incident call operator quoted exe and quoted fixture clip", "PowerShell", NA12_INCIDENT, "DENY"),
+    _na12_row("incident shape on a lowercase padded host name", "PowerShell", NA12_INCIDENT, "DENY", "hub_host_lowercase"),
+    _na12_row("incident shape from bash quoted path first", "Bash", '"%s" "%s"' % (NA12_INCIDENT_EXE, NA12_CLIP), "DENY"),
+    _na12_row("bare unquoted path any case", "PowerShell", "C:\\Users\\x\\Desktop\\mlvapp.EXE", "DENY"),
+    _na12_row("relative dot slash exe", "PowerShell", ".\\MLVApp.exe", "DENY"),
+    _na12_row("relative leaf without exe", "PowerShell", ".\\MLVApp", "DENY"),
+    _na12_row("call operator single quoted", "PowerShell", "& '%s'" % NA12_REL, "DENY"),
+    _na12_row("dot source operator", "PowerShell", ". '%s'" % NA12_REL, "DENY"),
+    _na12_row("start-process filepath and argumentlist", "PowerShell", 'Start-Process -FilePath "%s" -ArgumentList \'"%s"\'' % (NA12_REL, NA12_CLIP), "DENY"),
+    _na12_row("start-process positional", "PowerShell", 'Start-Process "%s"' % NA12_REL, "DENY"),
+    _na12_row("saps alias", "PowerShell", "saps %s" % NA12_REL, "DENY"),
+    _na12_row("start alias with empty title", "PowerShell", 'start "" "%s"' % NA12_REL, "DENY"),
+    _na12_row("cmd c quoted", "PowerShell", 'cmd /c "%s"' % NA12_REL, "DENY"),
+    _na12_row("cmd exe c start", "PowerShell", 'cmd.exe /c start "" %s' % NA12_REL, "DENY"),
+    _na12_row("invoke-item", "PowerShell", "Invoke-Item %s" % NA12_REL, "DENY"),
+    _na12_row("ii alias", "PowerShell", "ii '%s'" % NA12_REL, "DENY"),
+    _na12_row("explorer exe", "PowerShell", 'explorer.exe "%s"' % NA12_REL, "DENY"),
+    # Copy targets sit under {REPO} -- the incident's own shape, and inside NA-7's worktree
+    # root -- so the copy itself is admitted and the DENY is NA-12's.
+    _na12_row("copy-item renamed then call operator", "PowerShell", "Copy-Item %s {REPO}\\marketing\\.app\\viewer.exe; & {REPO}\\marketing\\.app\\viewer.exe" % NA12_REL, "DENY"),
+    _na12_row("copy-item named params renamed then start-process", "PowerShell", "Copy-Item -Path %s -Destination {REPO}\\marketing\\.app\\shots.exe -Force; Start-Process {REPO}\\marketing\\.app\\shots.exe" % NA12_REL, "DENY"),
+    _na12_row("bash cp renamed then run", "Bash", "cp /c/rel/MLVApp.exe {REPO}/marketing/.app/v.exe && {REPO}/marketing/.app/v.exe", "DENY"),
+    _na12_row("copy to folder then run the copy", "PowerShell", "Copy-Item %s {REPO}\\marketing\\.app\\; & {REPO}\\marketing\\.app\\MLVApp.exe" % NA12_REL, "DENY"),
+    _na12_row("path in a variable then call operator", "PowerShell", "$p = '%s'; & $p" % NA12_REL, "DENY"),
+    _na12_row("get-item result then call operator", "PowerShell", "& (Get-Item %s).FullName" % NA12_REL, "DENY"),
+    _na12_row("get-childitem piped into invoke-item", "PowerShell", "Get-ChildItem %s | Invoke-Item" % NA12_REL, "DENY"),
+    _na12_row("subexpression inside a double quoted argument", "PowerShell", "Get-Item \"$(& '%s')\"" % NA12_REL, "DENY"),
+    _na12_row("backtick escaped name", "PowerShell", "& C:\\rel\\MLV`App.exe", "DENY"),
+    _na12_row("process start api", "PowerShell", "[Diagnostics.Process]::Start('%s')" % NA12_REL, "DENY"),
+    _na12_row("wildcard leaf through invoke-item", "PowerShell", "Invoke-Item C:\\rel\\MLVA*.exe", "DENY"),
+    _na12_row("pwsh command string", "PowerShell", "pwsh -NoProfile -Command \"& '%s'\"" % NA12_REL, "DENY"),
+    _na12_row("local launcher script is not the venue chain", "PowerShell", "pwsh -NoProfile -File tools/profiling/run-release-gui-smoke.ps1 -Exe %s" % NA12_REL, "DENY"),
+    _na12_row("ssh to localhost", "PowerShell", 'ssh localhost "%s"' % NA12_REL, "DENY"),
+    _na12_row("git editor option", "PowerShell", 'git -c core.editor="%s" commit' % NA12_REL, "DENY"),
+    _na12_row("bash backtick substitution", "Bash", "ls `/c/rel/MLVApp.exe`", "DENY"),
+    _na12_row("bash assignment then run", "Bash", "app=/c/rel/MLVApp.exe; $app", "DENY"),
+    # ---------------------------------------------------------------- ALLOW: read-only
+    _na12_row("get-process by name", "PowerShell", "Get-Process MLVApp", "ALLOW"),
+    _na12_row("get-process piped to select", "PowerShell", "Get-Process -Name MLVApp -ErrorAction SilentlyContinue | Select-Object Id,Path", "ALLOW"),
+    _na12_row("get-ciminstance filter by exe name", "PowerShell", "Get-CimInstance Win32_Process -Filter \"Name='MLVApp.exe'\"", "ALLOW"),
+    _na12_row("get-ciminstance piped to select", "PowerShell", "Get-CimInstance Win32_Process -Filter \"Name='MLVApp.exe'\" | Select-Object ProcessId,CommandLine", "ALLOW"),
+    _na12_row("stop-process", "PowerShell", "Stop-Process -Name MLVApp -Force", "ALLOW"),
+    _na12_row("get-filehash", "PowerShell", "Get-FileHash %s -Algorithm SHA256" % NA12_REL, "ALLOW"),
+    _na12_row("get-filehash into a variable", "PowerShell", "$h = (Get-FileHash %s).Hash" % NA12_REL, "ALLOW"),
+    _na12_row("get-item", "PowerShell", "Get-Item %s" % NA12_REL, "ALLOW"),
+    _na12_row("get-item version info", "PowerShell", "(Get-Item %s).VersionInfo" % NA12_REL, "ALLOW"),
+    _na12_row("test-path", "PowerShell", "Test-Path '%s'" % NA12_REL, "ALLOW"),
+    _na12_row("where-object over process paths", "PowerShell", "Get-Process | Where-Object { $_.Path -like '*MLVApp.exe' }", "ALLOW"),
+    _na12_row("select-string over text", "PowerShell", "Select-String -Path notes.md -Pattern 'MLVApp.exe'", "ALLOW"),
+    _na12_row("rg over text", "PowerShell", 'rg -n "MLVApp.exe" tools', "ALLOW"),
+    _na12_row("grep over text", "Bash", "grep -rn MLVApp.exe docs", "ALLOW"),
+    _na12_row("git grep", "PowerShell", 'git grep -n "MLVApp.exe"', "ALLOW"),
+    # The venue here is ultra-magnus: the table may not spell the clip-cache host (O81/O97).
+    _na12_row("ssh to a venue", "PowerShell", 'ssh ultra-magnus "C:\\mlv\\MLVApp.exe --version"', "ALLOW"),
+    _na12_row("scp to a venue", "PowerShell", "scp %s ultra-magnus:C:/mlv/" % NA12_REL, "ALLOW"),
+    _na12_row("gh body text", "PowerShell", 'gh pr comment 1 --body "never launch MLVApp.exe on the hub"', "ALLOW"),
+    _na12_row("copy only", "PowerShell", "Copy-Item %s {REPO}\\marketing\\.app\\" % NA12_REL, "ALLOW"),
+    _na12_row("venue chain script", "PowerShell", "pwsh -NoProfile -File tools/profiling/dual-venue/Invoke-VenueBaseline.ps1 -Exe %s" % NA12_REL, "ALLOW"),
+    # A card id carries the name with a dash after it; it is not the program (and no
+    # `.claude-state` path appears in the table, per the real-board guard).
+    _na12_row("card id is not the program", "PowerShell", "Get-Content C:\\runs\\lane-MLVAPP-HUB-LAUNCH-GUARD-ALL-SESSIONS-1\\summary.md | Write-Output", "ALLOW"),
+    _na12_row("mac bundle name is not the program", "Bash", "ls build/MLVApp.app", "ALLOW"),
+    # ---------------------------------------------------------------- off the hub host
+    _na12_row("off hub incident shape", "PowerShell", NA12_INCIDENT, "ALLOW", "off_hub_host"),
+    _na12_row("off hub start-process", "PowerShell", 'Start-Process "%s"' % NA12_REL, "ALLOW", "off_hub_host"),
+    _na12_row("unset host name incident shape", "PowerShell", NA12_INCIDENT, "ALLOW", "hub_host_unset"),
+    _na12_row("default non hub runner incident shape", "PowerShell", NA12_INCIDENT, "ALLOW", "default"),
+]
+CASES.extend(NA12_CASES)
+
+
+def _ps_hub_host_list(relative):
+    with open(os.path.join(REPO_ROOT, *relative.split("/")), "r", encoding="utf-8") as handle:
+        text = handle.read()
+    match = re.search(r"\$hubHostsNoLocalPlayback\s*=\s*@\((.*?)\)", text)
+    return re.findall(r"'([^']+)'", match.group(1)) if match else None
+
+
+def _test_na12_host_test_is_the_tracked_one(self):
+    """NA-12 reuses HUB-VM-NO-LOCAL-PLAYBACK-1's host test, it does not invent one.
+
+    Names BOTH PowerShell sources the card points at, and the file they are pinned to: the
+    hook reads hub-hosts.json from its own tree, and the same COMPUTERNAME answers the same
+    way in the hook as in the inline guards (trimmed, case-insensitive, whole name; unset is
+    not a hub)."""
+    with open(HUB_HOSTS_JSON, "r", encoding="utf-8") as handle:
+        hosts = json.load(handle)["hubHosts"]
+    for source in (
+        "tools/profiling/run-release-gui-smoke.ps1",
+        "tools/profiling/start-release-cuda-playback.ps1",
+    ):
+        self.assertEqual(hosts, _ps_hub_host_list(source), source)
+    module = _load_hook_module()
+    self.assertEqual(
+        "/".join(module.NA12_HUB_HOSTS_PARTS), "tools/profiling/dual-venue/hub-hosts.json"
+    )
+    ctx = type("Ctx", (), {"worktree_root_raw": REPO_ROOT})()
+    saved = os.environ.get("COMPUTERNAME")
+    try:
+        for value, expected in (
+            (hosts[0], True),
+            (" " + hosts[0].lower() + "  ", True),
+            (hosts[0] + "X", False),
+            ("ULTRA-MAGNUS", False),
+            ("BACHELOR", False),
+            (None, False),
+        ):
+            if value is None:
+                os.environ.pop("COMPUTERNAME", None)
+            else:
+                os.environ["COMPUTERNAME"] = value
+            self.assertEqual(expected, module._na12_hub_host(ctx)[0], repr(value))
+    finally:
+        if saved is None:
+            os.environ.pop("COMPUTERNAME", None)
+        else:
+            os.environ["COMPUTERNAME"] = saved
+
+
+def _test_na12_unreadable_host_file_fails_closed(self):
+    """With no hub-hosts.json under the hook's tree, every host is a hub (fail CLOSED)."""
+    module = _load_hook_module()
+    ctx = type("Ctx", (), {"worktree_root_raw": self.tmp})()
+    saved = os.environ.get("COMPUTERNAME")
+    os.environ["COMPUTERNAME"] = "ULTRA-MAGNUS"
+    try:
+        self.assertTrue(module._na12_hub_host(ctx)[0])
+    finally:
+        if saved is None:
+            os.environ.pop("COMPUTERNAME", None)
+        else:
+            os.environ["COMPUTERNAME"] = saved
+
+
+MlvNeverAuthorizedHookTests.test_na12_host_test_is_the_tracked_one = (
+    _test_na12_host_test_is_the_tracked_one
+)
+MlvNeverAuthorizedHookTests.test_na12_unreadable_host_file_fails_closed = (
+    _test_na12_unreadable_host_file_fails_closed
+)
 
 
 _seen = set()
