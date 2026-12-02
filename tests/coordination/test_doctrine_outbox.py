@@ -1132,15 +1132,65 @@ def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
 
 
-@pytest.mark.parametrize("value", ["false", "off", "no", "0", ""])
+@pytest.mark.parametrize("value", ["false", "off", "no", "0", "", "0x0", "0k", "0m", "0g", "0K"])
 def test_an_old_git_in_a_full_clone_with_a_false_promisor_setting_still_admits_an_edit(tmp_path, monkeypatch, value):
     """Adversary A2 (adversary-16d9c475.json): the lazy-fetch guard read the PRESENCE of remote.<name>.promisor as a
-    promisor clone, so `promisor = false` (or off, no, 0, empty) refused a valid edit on an old git. Git's boolean decides."""
+    promisor clone, so `promisor = false` (or off, no, 0, empty) refused a valid edit on an old git. Git's boolean decides.
+    Adversary A1 (adversary-cfcd9dc6.json): the hand parser read only decimal integers, so the git-false spellings 0x0, 0k,
+    0m, 0g and 0K still refused; git itself now normalizes the boolean."""
     src, base = _pushed_branch_repo(tmp_path)
     _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
     git(src, "config", "remote.review.promisor", value)
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("value", ["1k", "0x1", "true", "-1"])
+def test_an_old_git_with_a_true_or_unreadable_promisor_setting_refuses_an_edit(tmp_path, monkeypatch, value):
+    """Controls for adversary A1 (adversary-cfcd9dc6.json): a value git reads as true (1k, 0x1, -1) keeps the old-git
+    refusal. A value git cannot read as a boolean (junk) never reaches the guard here: git's own log dies on it first, which
+    already refuses; the guard's own answer for it (refuse, so unknown never passes) is in the differential row below."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.review.promisor", value)
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def _promisor_spellings() -> list[str]:
+    """Generated remote.<name>.promisor spellings: signs, radix prefixes, digits and unit suffixes git's integer reader takes,
+    the boolean words in mixed case, and near-misses git refuses."""
+    numbers = [f"{sign}{radix}{digits}" for sign in ("", "-", "+") for radix in ("", "0x", "0X", "0")
+               for digits in ("0", "1", "00", "10", "ff")]
+    suffixed = [f"{n}{unit}" for n in ("0", "1", "0x0", "07") for unit in ("k", "K", "m", "M", "g", "G", "t", "x")]
+    words = ["false", "FALSE", "No", "oFF", "true", "TRUE", "Yes", "oN", "  0", "0 ", "1 ", "nope", "0.0", "0b0"]
+    return sorted(set(numbers + suffixed + words))
+
+
+def test_the_old_git_promisor_guard_agrees_with_git_on_generated_spellings(tmp_path, monkeypatch):
+    """Differential test against an exact oracle, git itself (adversary A1 of adversary-cfcd9dc6.json was a hand parser that
+    disagreed with git): for every generated spelling, the old-git guard refuses exactly when `git config --bool --get`
+    does not print false (true, or a value git cannot read as a boolean)."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    disagreements = []
+    for value in _promisor_spellings():
+        git(repo, "config", "remote.review.promisor", value)
+        oracle = subprocess.run(["git", "-C", str(repo), "config", "--bool", "--get", "remote.review.promisor"],
+                                capture_output=True, text=True)
+        git_says_promisor = not (oracle.returncode == 0 and oracle.stdout.strip() == "false")
+        try:
+            ob.require_no_lazy_fetch_honoured(repo)
+            refused = False
+        except ob.Unknown as e:
+            assert e.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+            refused = True
+        if refused != git_says_promisor:
+            disagreements.append((value, oracle.returncode, oracle.stdout.strip(), refused))
+    assert not disagreements, disagreements
 
 
 def test_an_item_is_read_without_lazy_fetch(tmp_path, monkeypatch):

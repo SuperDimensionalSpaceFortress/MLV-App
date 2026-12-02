@@ -529,25 +529,20 @@ def parse_git_version(text: str) -> tuple[int, int, int] | None:
     return None if found is None else (int(found.group(1)), int(found.group(2)), int(found.group(3) or 0))
 
 
-def _names_a_promisor(entry: str) -> bool:
-    """Whether one `git config -z --get-regexp` entry (`key` NL `value`, or a bare `key`) makes the repository a promisor
-    clone, by git's own reading: extensions.partialclone names the remote; remote.<name>.promisor is a git BOOLEAN, so
-    false/no/off/0/empty is NOT a promisor (adversary A2 of adversary-16d9c475.json: key presence read as true). A bare
-    key is true, as git reads it; a value this cannot read (`1k`, a typo) counts as a promisor, so unknown never passes."""
-    key, sep, value = entry.partition("\n")
-    if key.lower().startswith("extensions."):
+def _is_a_promisor_clone(bus: pathlib.Path, entries: list[str]) -> bool:
+    """Whether the `git config -z --get-regexp` entries (`key` NL `value`, or a bare `key`) of the promisor keys make `bus` a
+    promisor clone, by git's OWN reading. extensions.partialclone names the remote: always a promisor. remote.<name>.promisor
+    is a git BOOLEAN, so a false spelling is NOT a promisor (adversary A2 of adversary-16d9c475.json: key presence read as
+    true). Git decides the boolean, never a hand parser (adversary A1 of adversary-cfcd9dc6.json: an int(word, 10) parser
+    read the git-false 0x0, 0k, 0m, 0g, 0K as true): `git config --bool` prints each value as git reads it, true or false,
+    and exits non-zero on a value git cannot read as a boolean, which counts as a promisor, so unknown never passes."""
+    if any(entry.partition("\n")[0].lower().startswith("extensions.") for entry in entries):
         return True
-    if not sep:
+    rc, out, _err = git_try(bus, "config", "-z", "--bool", "--get-regexp", r"^remote\..*\.promisor$",
+                          extra_env=NO_LAZY_FETCH_ENV)
+    if rc != 0:   # a value git cannot read as a boolean, or the setting changed between the two reads: unknown is a promisor
         return True
-    word = value.strip().lower()
-    if word in ("true", "yes", "on"):
-        return True
-    if word in ("false", "no", "off", ""):
-        return False
-    try:
-        return int(word, 10) != 0
-    except ValueError:
-        return True
+    return any(entry.partition("\n")[2] != "false" for entry in out.split("\0") if entry)
 
 
 def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
@@ -566,7 +561,7 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
                           extra_env=NO_LAZY_FETCH_ENV)
     if rc != 0 or not out:   # rc 1: no promisor setting. Any other rc is an unreadable bus, which the tip lookup reports as such
         return
-    if not any(_names_a_promisor(entry) for entry in out.split("\0") if entry):
+    if not _is_a_promisor_clone(bus, [entry for entry in out.split("\0") if entry]):
         return
     required = ".".join(str(n) for n in NO_LAZY_FETCH_MIN_GIT[:2])
     found = f"git {'.'.join(str(n) for n in version)}" if version else f"an unparseable `git --version` ({text.strip()[:80]!r})"
