@@ -3022,7 +3022,7 @@ void setDngExportOverrides(dngObject_t * dng_data, const dngExportOverrides_t * 
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
-#include <sys/stat.h> /* r4 (sol B1): stat / fchmod keep an existing final's mode */
+#include <sys/stat.h> /* r7: stat finds an existing final, which a re-export writes in place */
 /* adversary e542ecc0 A5: glibc declares O_PATH only under _GNU_SOURCE, which this C file does not set before its first
  * include; the kernel's asm-generic value (every Linux architecture but alpha, parisc and sparc) is used then. */
 #if defined(__linux__) && !defined(O_PATH) && !defined(__alpha__) && !defined(__hppa__) && !defined(__sparc__)
@@ -3055,13 +3055,6 @@ static volatile int dng_replace_failure_stage = 0;
 void dngSetReplaceFailureForTesting(int stage)
 {
     dng_replace_failure_stage = stage;
-}
-
-unsigned dngPartialModeForReplace(unsigned final_mode, int group_matches)
-{
-    unsigned mode = final_mode & 0777u; /* the rwx bits only: never a set-id or sticky bit */
-    if(!group_matches) mode &= ~070u;   /* the partial's group is not the final's: it gets no access */
-    return mode;
 }
 
 int dngPartialWriterIsAlive(unsigned long pid)
@@ -3241,14 +3234,16 @@ static void dng_remove_partial(const char * partial)
     dng_close_dir(dirfd);
 }
 
-static int dng_open_partial_fd(const char * partial)
+/* r7 (adversary c5d51302 A1/A2): opened read-write, so a re-export can copy the finished partial into an existing final
+ * (dngCommitPartial); `mode` is the create mode (0600 when it replaces an existing final, 0666 for a new one). */
+static int dng_open_partial_fd(const char * partial, mode_t mode)
 {
-    const int fd = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    const int fd = open(partial, O_RDWR | O_CREAT | O_EXCL, mode);
     if(fd >= 0 || errno != ENAMETOOLONG) return fd;
     int dirfd = -1;
     const char * leaf = NULL;
     if(dng_open_dir_of(partial, &dirfd, &leaf)) return -1; /* adversary e542ecc0 A5: the folder's real errno */
-    const int at_fd = openat(dirfd, leaf, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    const int at_fd = openat(dirfd, leaf, O_RDWR | O_CREAT | O_EXCL, mode);
     const int at_errno = errno;
     dng_close_dir(dirfd);
     errno = at_errno;
@@ -3292,6 +3287,16 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
     const size_t bytes = dngPartialFilenameBytes(dng_filename);
     char * partial = (char*)malloc(bytes);
     if(!partial) return NULL;
+#if !defined(_WIN32) && !defined(__WIN32)
+    /* r7 (adversary c5d51302 A1/A2, supersedes the r4 fchmod and the r6 fchown): an existing final is never replaced
+     * by this partial; dngCommitPartial copies the finished bytes into the final's own file, which keeps its owner,
+     * group, mode and ACL. The partial then only holds the frame while it is written, so it is created owner-only:
+     * with a default ACL on the folder, the create mode's group bits set the ACL mask, so no inherited named entry
+     * can read it. No metadata call is made on it, so none can fail and leave it wider than the final. A new final
+     * is published by the rename and keeps the base's 0666-under-the-umask create mode. */
+    struct stat final_st;
+    const mode_t create_mode = ( stat(dng_filename, &final_st) == 0 && S_ISREG(final_st.st_mode) ) ? 0600 : 0666;
+#endif
     for(int attempt = 0; attempt < 16; attempt++)
     {
 #if defined(_WIN32) || defined(__WIN32)
@@ -3299,14 +3304,14 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
         if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, partial, bytes)) break;
         wchar_t * partial_w = dng_long_path_w(partial, NULL);
         if(!partial_w) break;
-        const int fd = _wopen(partial_w, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+        const int fd = _wopen(partial_w, _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
         const int open_errno = errno;
         free(partial_w);
         errno = open_errno;
 #else
         const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
         if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, partial, bytes)) break;
-        const int fd = dng_open_partial_fd(partial); /* adversary 4c5834af A2 */
+        const int fd = dng_open_partial_fd(partial, create_mode); /* adversary 4c5834af A2 */
 #endif
         if(fd < 0)
         {
@@ -3314,25 +3319,10 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
             break;
         }
 #if defined(_WIN32) || defined(__WIN32)
-        FILE * dngf = _fdopen(fd, "wb");
+        FILE * dngf = _fdopen(fd, "w+b");
         if(!dngf) _close(fd);
 #else
-        /* r4 (sol B1): a re-export replaces the final by rename, so the partial's mode becomes the final's. A partial is
-         * created 0666 under the umask; an existing final's rwx bits (a private 0600 frame) are copied to it.
-         * The descriptor is already open for writing, so even a read-only final's bits cannot fail the write. */
-        {
-            struct stat final_st;
-            if(stat(dng_filename, &final_st) == 0 && S_ISREG(final_st.st_mode))
-            {
-                /* adversary 6689da93 A2: the partial takes the final's group too (fchown succeeds for a group this
-                 * process belongs to); where it cannot, its group bits are cleared, so no group gains access */
-                struct stat partial_st;
-                int group_matches = fstat(fd, &partial_st) == 0 && partial_st.st_gid == final_st.st_gid;
-                if(!group_matches) group_matches = fchown(fd, (uid_t)-1, final_st.st_gid) == 0;
-                (void)fchmod(fd, (mode_t)dngPartialModeForReplace((unsigned)final_st.st_mode, group_matches));
-            }
-        }
-        FILE * dngf = fdopen(fd, "wb");
+        FILE * dngf = fdopen(fd, "w+b");
         if(!dngf) close(fd);
 #endif
         if(!dngf)
@@ -3349,12 +3339,116 @@ FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
     return NULL;
 }
 
-/* Close the partial file and, when write_failed is 0 and the close succeeds, move it over dng_filename.
- * Returns 0 on success; on failure the partial file is deleted. */
+/* 1 when dng_filename names an existing regular file (an existing final that a re-export writes in place). */
+static int dng_final_exists(const char * dng_filename)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
+    if(!final_w) return 0;
+    const DWORD attributes = GetFileAttributesW(final_w);
+    free(final_w);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(dng_filename, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static int dng_write_all(int fd, const unsigned char * data, size_t size)
+{
+    while(size > 0)
+    {
+#if defined(_WIN32) || defined(__WIN32)
+        const unsigned chunk = size > 0x40000000u ? 0x40000000u : (unsigned)size;
+        const int wrote = _write(fd, data, chunk);
+#else
+        const ssize_t wrote = write(fd, data, size);
+        if(wrote < 0 && errno == EINTR) continue;
+#endif
+        if(wrote <= 0) return 1;
+        data += wrote;
+        size -= (size_t)wrote;
+    }
+    return 0;
+}
+
+/* r7 (adversary c5d51302 A1/A2): copies the finished partial (an open read-write stream, flushed) into the EXISTING
+ * final's own file, as the base's in-place fopen wrote it, so the final keeps its inode and with it its owner, group,
+ * mode and every ACL entry (POSIX ACLs, a Windows DACL), on every platform and with no metadata call to fail.
+ * Returns 0 when every byte is in the final; -1 when the final no longer exists (the caller publishes by rename); 1 on
+ * any other failure. A failure before the final is opened leaves it untouched. A failure after it was truncated
+ * removes it, so --resume (which takes a frame file under its final name as whole) exports that frame again; the
+ * frame fails either way, so the export never reports success over a damaged or a widened final. */
+static int dng_copy_into_existing_final(FILE * partial, const char * dng_filename)
+{
+    if(fseek(partial, 0, SEEK_SET) != 0) return 1;
+    const size_t buffer_bytes = (size_t)1 << 20;
+    unsigned char * buffer = (unsigned char*)malloc(buffer_bytes);
+    if(!buffer) return 1;
+    if(dng_replace_failure_stage == 1) { free(buffer); return 1; } /* test seam: the final cannot be opened */
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
+    if(!final_w) { free(buffer); return 1; }
+    const int fd = _wopen(final_w, _O_WRONLY | _O_TRUNC | _O_BINARY);
+#else
+    const int fd = open(dng_filename, O_WRONLY | O_TRUNC);
+#endif
+    if(fd < 0)
+    {
+        const int vanished = errno == ENOENT;
+#if defined(_WIN32) || defined(__WIN32)
+        free(final_w);
+#endif
+        free(buffer);
+        return vanished ? -1 : 1;
+    }
+    int failed = 0;
+    for(;;)
+    {
+        const size_t got = fread(buffer, 1, buffer_bytes, partial);
+        if(got == 0)
+        {
+            if(ferror(partial)) failed = 1;
+            break;
+        }
+        if(dng_replace_failure_stage == 2 /* test seam: a write into the final fails */
+           || dng_write_all(fd, buffer, got) != 0)
+        {
+            failed = 1;
+            break;
+        }
+    }
+    free(buffer);
+#if defined(_WIN32) || defined(__WIN32)
+    if(_close(fd) != 0) failed = 1;
+    if(failed) _wremove(final_w);
+    free(final_w);
+#else
+    if(close(fd) != 0) failed = 1;
+    if(failed) remove(dng_filename);
+#endif
+    return failed;
+}
+
+/* Close the partial file and, when write_failed is 0 and the close succeeds, publish it as dng_filename: a new final by
+ * moving the partial over the name, an existing final by copying the bytes into it (r7, dng_copy_into_existing_final).
+ * Returns 0 on success; the partial file is deleted in every case. */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed)
 {
     int ret = write_failed ? 1 : 0;
-    if(fclose(dngf) != 0) ret = 1;
+    if(!ret && dng_final_exists(dng_filename))
+    {
+        const int copied = fflush(dngf) == 0 ? dng_copy_into_existing_final(dngf, dng_filename) : 1;
+        const int closed = fclose(dngf) == 0;
+        if(copied != -1 || !closed)
+        {
+            dng_remove_partial(partial_filename);
+            free(partial_filename);
+            return ( copied == 0 && closed ) ? 0 : 1;
+        }
+        /* the final was removed meanwhile: the closed partial is published by the rename below */
+    }
+    else if(fclose(dngf) != 0) ret = 1;
     if(!ret)
     {
 #if defined(_WIN32) || defined(__WIN32)

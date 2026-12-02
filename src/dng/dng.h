@@ -146,10 +146,9 @@ int dngPartialWriterIsAlive(unsigned long pid);
  * `kill_rc` and `kill_errno` of kill(pid, 0); only ESRCH (no such process) is dead. */
 int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, unsigned long wait_result);
 int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
-/* adversary 6689da93 A2: the permission bits (0777 only) a partial takes when it replaces an existing final of mode
- * `final_mode`. `group_matches` is whether the partial's group is the final's (it was, or fchown made it so); when it
- * is not, the group bits are cleared, so a group the final never named gains no access. */
-unsigned dngPartialModeForReplace(unsigned final_mode, int group_matches);
+/* r7 (adversary c5d51302 A1/A2, supersedes 6689da93 A2's mode/group copy): a commit over an EXISTING final copies the
+ * finished bytes into the final's own file, so it keeps its owner, group, mode and ACL; a new final is published by
+ * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial. */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,

@@ -659,18 +659,6 @@ TEST(CdngSequenceExport, APartialsWriterIsDeadOnlyWhenTheQuerySaysItIsGone)
         ASSERT_EQ(err == ESRCH ? 0 : 1, dngPartialWriterAliveFromKill(-1, err));
 }
 
-/* adversary 6689da93 A2: a partial that replaces an existing final takes the final's rwx bits, and its group bits only
- * when its group is the final's; otherwise a group the final never named would gain access. Every mode 0..07777 and
- * both group answers are checked against that rule. */
-TEST(CdngSequenceExport, AReplacingPartialGrantsNoGroupTheFinalDidNotName)
-{
-    for( unsigned mode = 0; mode <= 07777u; ++mode )
-    {
-        ASSERT_EQ(mode & 0777u, dngPartialModeForReplace(mode, 1));
-        ASSERT_EQ(mode & 0707u, dngPartialModeForReplace(mode, 0));
-    }
-}
-
 namespace {
 QByteArray replaceTestBytes(const QString &path)
 {
