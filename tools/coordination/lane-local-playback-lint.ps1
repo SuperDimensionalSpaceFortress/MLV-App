@@ -581,6 +581,40 @@ function Get-LintRegex {
     return $rx
 }
 
+# r4 (sol r3b A1): the character sets that bound a hub name, as explicit code-point ranges (see the r4 note in Get-LintPatternSet). Each
+# set is a flat list of inclusive (low, high) pairs; the regex class text spells every code point as a backslash-u escape, so no
+# runtime Unicode table and no literal non-ASCII character is involved. The Python oracle (_HUB_MARK_RANGES / _HUB_GLUE_RANGES /
+# _HUB_SPACE_RANGES in test_hub_vm_no_local_playback.py) holds the same pairs and a test pins them equal.
+$script:HubNameMarkRanges = @(
+    0x21, 0x2F, 0x3A, 0x40, 0x5B, 0x5E, 0x60, 0x60, 0x7B, 0x7E,
+    0xA1, 0xA9, 0xAB, 0xB1, 0xB4, 0xB4, 0xB6, 0xB8, 0xBB, 0xBB, 0xBF, 0xBF, 0xD7, 0xD7, 0xF7, 0xF7,
+    0x200B, 0x2027, 0x202A, 0x202E, 0x2030, 0x203E, 0x2041, 0x2053, 0x2055, 0x205E, 0x2060, 0x2064, 0x2066, 0x206F,
+    0x20A0, 0x20C0, 0x2190, 0x23FF, 0x2500, 0x2775, 0x2794, 0x2B73, 0x2B76, 0x2B95, 0x2B97, 0x2BFF,
+    0x3001, 0x3003, 0x3008, 0x3011, 0x3014, 0x301F, 0xFEFF, 0xFEFF,
+    0xFF01, 0xFF0F, 0xFF1A, 0xFF20, 0xFF3B, 0xFF3E, 0xFF40, 0xFF40, 0xFF5B, 0xFF65)
+$script:HubNamePcRanges = @(0x5F, 0x5F, 0x203F, 0x2040, 0x2054, 0x2054, 0xFE33, 0xFE34, 0xFE4D, 0xFE4F, 0xFF3F, 0xFF3F)
+$script:HubNameGlueRanges = $script:HubNamePcRanges + @(
+    0x300, 0x344, 0x346, 0x36F, 0x483, 0x487, 0x1DC0, 0x1DFF, 0x20D0, 0x20DC, 0x20E1, 0x20E1, 0x20E5, 0x20F0,
+    0xFE00, 0xFE0F, 0xFE20, 0xFE2F)
+$script:HubNameSpaceRanges = @(0x9, 0xD, 0x20, 0x20, 0x85, 0x85, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029,
+    0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000)
+function ConvertTo-HubNameClassText {
+    param([int[]]$Ranges)
+    $parts = for ($i = 0; $i -lt $Ranges.Count; $i += 2) {
+        $lo = '{0}u{1:X4}' -f [char]0x5C, $Ranges[$i]
+        if ($Ranges[$i + 1] -eq $Ranges[$i]) { $lo } else { $lo + '-' + ('{0}u{1:X4}' -f [char]0x5C, $Ranges[$i + 1]) }
+    }
+    return (-join $parts)
+}
+function Get-HubNameCharSets {
+    return @{
+        Mark = ConvertTo-HubNameClassText $script:HubNameMarkRanges
+        Pc = ConvertTo-HubNameClassText $script:HubNamePcRanges
+        Glue = ConvertTo-HubNameClassText $script:HubNameGlueRanges
+        Space = ConvertTo-HubNameClassText $script:HubNameSpaceRanges
+    }
+}
+
 function Get-LintPatternSet {
     [CmdletBinding()]
     param([switch]$WithGrammars)
@@ -646,15 +680,36 @@ function Get-LintPatternSet {
     # category Cs, neither \p{L} nor \p{N}: "on <U+10400>Virtual-Ten" was read as marks + the hub. A surrogate code unit (\p{Cs}) is a
     # WORD character here: a non-BMP character never opens, closes or ends a hub name (fail toward "a longer name"; the oracle reads any
     # character above U+FFFF the same way).
-    $hostMarkRun = '[^\p{L}\p{N}\p{Cs}\s]*'
-    $hostNameStart = '(?<![\p{L}\p{N}\p{Cs}][\p{Pc}\p{Mn}\-]*)'
+    # r4 (sol r3b A1 on 57ff0203): \p{L} / \p{N} / \p{Pc} / \p{Mn} are read from the RUNTIME's Unicode table. Windows PowerShell 5.1
+    # (.NET Framework) has an older one: U+1C90 (Georgian Mtavruli, Unicode 11) and U+0860 (Syriac supplement, Unicode 10) are unassigned
+    # there, so "on <U+1C90>Virtual-Ten" read as a mark + the hub on PS 5.1 and as a longer name on PS 7. The classes are now EXPLICIT
+    # code-point sets (Get-HubNameCharSets), so no runtime table is consulted and PS 5.1 and PS 7 read every character the same:
+    #   GLUE: the ten Pc connector punctuation characters ('_', U+203F ...) and the listed combining-mark blocks (U+0345 is left out:
+    #     it has case equivalents, U+0399 / U+03B9).
+    #   MARK: ASCII punctuation and symbols ('-' included), Latin-1 punctuation and symbols, general punctuation and format
+    #     characters, currency, arrows, mathematical and technical symbols, box drawing, geometric shapes, dingbats (not the circled
+    #     digits U+2776-U+2793), CJK and fullwidth punctuation, U+FEFF.
+    #   SPACE: exactly what .NET \s matches ([\f\n\r\t\v\x85\p{Z}], spelled out).
+    #   WORD ($hostWord): every other UTF-16 code unit -- letters and numbers of any Unicode version, surrogates (a character above
+    #     U+FFFF), and every character no set names. An unlisted character next to a hub name reads as a LONGER name (the fail
+    #     direction pass 8 chose for characters above U+FFFF), the same on every runtime.
+    # Each class sits inside (?-i:...): a case-insensitive class may add case equivalents, and those tables differ by runtime too.
+    # Pinned by test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did (each MARK character is P / S / Cf with no case
+    # mapping in Python's Unicode 16 table, each GLUE character Pc / Mn; the ranges equal the oracle's), the oracle property test, and
+    # test_red_r4_the_hub_name_boundary_is_the_same_on_windows_powershell_and_pwsh.
+    $hubSets = Get-HubNameCharSets
+    $hostGlueSet = $hubSets.Glue; $hostPcSet = $hubSets.Pc; $hostMarkSet = $hubSets.Mark; $hostSpaceSet = $hubSets.Space
+    $hostWord = "(?-i:[^${hostMarkSet}${hostGlueSet}${hostSpaceSet}])"
+    $hostGlue = "(?-i:[${hostGlueSet}])"
+    $hostMarkRun = "(?-i:[${hostMarkSet}${hostGlueSet}]*)"
+    $hostNameStart = "(?<!${hostWord}(?-i:[${hostGlueSet}\-])*)"
     $hostNameOpen = $hostNameStart
-    $hostGlueEnd = '(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}\p{Cs}])'
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+[\p{L}\p{N}\p{Cs}\p{Pc}])" } else { $hostGlueEnd }
+    $hostGlueEnd = "(?>${hostGlue}*)(?!${hostWord})"
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+(?:${hostWord}|(?-i:[${hostPcSet}])))" } else { $hostGlueEnd }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
     # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks, at
     # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}\p{Cs}\-])|${b}on\s+${hostMarkRun}${hostNameStart}(?:virtual-ten|pc-mini3)${hostNameEnd}"
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${b}on\s+${hostMarkRun}${hostNameStart}(?:virtual-ten|pc-mini3)${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"

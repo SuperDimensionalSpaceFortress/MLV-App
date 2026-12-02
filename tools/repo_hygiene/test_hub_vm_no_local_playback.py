@@ -2705,31 +2705,77 @@ def _hub_host_code_mentions() -> dict[str, set[str]]:
             rel = path.relative_to(ROOT).as_posix()
             if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
                 continue
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
+            text = _hub_host_census_read(path, rel)
+            in_block = False
             for ln in text.splitlines():
-                if _hub_host_census_comment_line(ln, path.suffix):
+                skip = _hub_host_census_comment_line(ln, path.suffix, in_block)
+                in_block = _hub_host_census_block_after(ln, path.suffix, in_block)
+                if skip:
                     continue
                 for m in token.finditer(ln):
                     found.setdefault(rel, set()).add(m.group(1).upper())
     return found
 
 
+def _hub_host_census_read(path: Path, rel: str) -> str:
+    """r4 (sol r3b HOST-CENSUS-UNREADABLE-SOURCE): a candidate the census cannot read FAILS the census (it may hold a copy of the list);
+    it is never skipped silently."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise AssertionError(f"hub-host census could not read {rel}: {exc!r} -- an unread candidate is an incomplete census") from exc
+
+
 _C_FAMILY_SUFFIXES = {".h", ".hpp", ".cpp", ".c"}
 
 
-def _hub_host_census_comment_line(line: str, suffix: str) -> bool:
+def _c_line_scan(line: str, in_block: bool) -> tuple[bool, bool]:
+    """(has code, inside a block comment after the line) for one C-family line, read left to right: `/* ... */` (across lines), `//`
+    to the line end, and string / character literals (a comment opener inside one is text)."""
+    i, n, has_code, quote = 0, len(line), False, ""
+    while i < n:
+        if in_block:
+            end = line.find("*/", i)
+            if end < 0:
+                return has_code, True
+            i, in_block = end + 2, False
+            continue
+        ch = line[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote, has_code = ch, True
+        elif line.startswith("//", i):
+            break
+        elif line.startswith("/*", i):
+            in_block = True
+            i += 2
+            continue
+        elif not ch.isspace():
+            has_code = True
+        i += 1
+    return has_code, in_block
+
+
+def _hub_host_census_comment_line(line: str, suffix: str, in_block: bool = False) -> bool:
     """True when the census skips LINE as a comment. In a C-family file a `#` line is a preprocessor directive -- code -- so a
-    `#define HOSTS { "VIRTUAL-TEN" }` copy is counted (r2, adversary pass 4 advisory A3); elsewhere `#` opens a comment."""
-    stripped = line.lstrip()
-    if stripped.startswith("/*") and "*/" in stripped:
-        # pass 5 advisory A2: `/* note */ inline const char *const k[] = { "VIRTUAL-TEN" };` has live code after the comment.
-        return not stripped.split("*/", 1)[1].strip()
-    if stripped.startswith(("//", "/*", "* ")):
-        return True
-    return stripped.startswith("#") and suffix.lower() not in _C_FAMILY_SUFFIXES
+    `#define HOSTS { "VIRTUAL-TEN" }` copy is counted (r2, adversary pass 4 advisory A3); elsewhere `#` opens a comment.
+    r4 (sol r3b HOST-CENSUS-POINTER-LINE): a C-family line is a comment only when it has no code outside comments, read with the
+    block-comment state the census carries from the previous lines (IN_BLOCK). A ` * ` continuation line is skipped only inside a
+    `/* ... */` block; outside one, `* out = "VIRTUAL-TEN";` is live pointer-assignment code and is counted. Outside the C family,
+    `//`, `/*` and `*` open no comment (PowerShell, Python and YAML comment with `#`), so only a `#` line is skipped there."""
+    if suffix.lower() in _C_FAMILY_SUFFIXES:
+        return not _c_line_scan(line, in_block)[0]
+    return line.lstrip().startswith("#")
+
+
+def _hub_host_census_block_after(line: str, suffix: str, in_block: bool) -> bool:
+    """The block-comment state after LINE (C family only; other languages have no `/* */` comment)."""
+    return suffix.lower() in _C_FAMILY_SUFFIXES and _c_line_scan(line, in_block)[1]
 
 
 def _machine_shaped_names(names) -> list[str]:
@@ -2752,22 +2798,49 @@ _LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2", "Ⅳ", "²", 
 _WORD_INSERTS = ("x", "7", "Ⅳ", "²", "\U00010400", "\U0001F600")
 
 
+# r4 (sol r3b A1 on 57ff0203): the lint read marks and words from the RUNTIME's Unicode table, which Windows PowerShell 5.1 has in an
+# older version (U+1C90 and U+0860 are unassigned there, so "on <U+1C90>Virtual-Ten" was the hub on PS 5.1 and a longer name on PS 7).
+# The lint now spells its classes as explicit code-point ranges ($script:HubNameMarkRanges / HubNamePcRanges / HubNameGlueRanges /
+# HubNameSpaceRanges); the oracle reads the same ranges, pinned equal to the lint's by
+# test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did, which also checks every range against Python's Unicode table.
+_HUB_MARK_RANGES = ((0x21, 0x2F), (0x3A, 0x40), (0x5B, 0x5E), (0x60, 0x60), (0x7B, 0x7E),
+                    (0xA1, 0xA9), (0xAB, 0xB1), (0xB4, 0xB4), (0xB6, 0xB8), (0xBB, 0xBB), (0xBF, 0xBF), (0xD7, 0xD7), (0xF7, 0xF7),
+                    (0x200B, 0x2027), (0x202A, 0x202E), (0x2030, 0x203E), (0x2041, 0x2053), (0x2055, 0x205E), (0x2060, 0x2064),
+                    (0x2066, 0x206F), (0x20A0, 0x20C0), (0x2190, 0x23FF), (0x2500, 0x2775), (0x2794, 0x2B73), (0x2B76, 0x2B95),
+                    (0x2B97, 0x2BFF), (0x3001, 0x3003), (0x3008, 0x3011), (0x3014, 0x301F), (0xFEFF, 0xFEFF),
+                    (0xFF01, 0xFF0F), (0xFF1A, 0xFF20), (0xFF3B, 0xFF3E), (0xFF40, 0xFF40), (0xFF5B, 0xFF65))
+_HUB_PC_RANGES = ((0x5F, 0x5F), (0x203F, 0x2040), (0x2054, 0x2054), (0xFE33, 0xFE34), (0xFE4D, 0xFE4F), (0xFF3F, 0xFF3F))
+_HUB_GLUE_RANGES = _HUB_PC_RANGES + ((0x300, 0x344), (0x346, 0x36F), (0x483, 0x487), (0x1DC0, 0x1DFF), (0x20D0, 0x20DC),
+                                     (0x20E1, 0x20E1), (0x20E5, 0x20F0), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F))
+_HUB_SPACE_RANGES = ((0x9, 0xD), (0x20, 0x20), (0x85, 0x85), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029),
+                     (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000))
+
+
+def _in_ranges(ch: str, ranges) -> bool:
+    return any(lo <= ord(ch) <= hi for lo, hi in ranges)
+
+
 def _is_glue(ch: str) -> bool:
-    return unicodedata.category(ch) in ("Pc", "Mn")
+    return _in_ranges(ch, _HUB_GLUE_RANGES)
+
+
+def _is_hub_space(ch: str) -> bool:
+    return _in_ranges(ch, _HUB_SPACE_RANGES)
 
 
 def _is_word(ch: str) -> bool:
-    """A letter or number (every L and N category), or any character above U+FFFF (the lint reads its surrogates as word units)."""
-    return ch.isalnum() or ord(ch) > 0xFFFF
+    """r4: every character that is not a listed MARK, GLUE or SPACE -- letters and numbers of any Unicode version, any character above
+    U+FFFF (the lint reads its surrogates as word units), and every unlisted character (it reads as a longer name)."""
+    return not (_in_ranges(ch, _HUB_MARK_RANGES) or _is_glue(ch) or _is_hub_space(ch))
 
 
 def _oracle_names_hub(opening: str, closing: str) -> bool:
-    """Does 'on <opening><hub name><closing>.' name the hub? Read with str methods and unicodedata, no regex. A WORD character is a
-    letter or number (str.isalnum: every L and N category). The opening must be marks only (no word character, no space). The closing
-    loses its leading glue run (Pc connector punctuation such as '_' or U+203F, Mn combining marks); what is left may not start a word,
+    """Does 'on <opening><hub name><closing>.' name the hub? Read with code-point ranges, no regex. A WORD character is anything not in
+    the explicit MARK / GLUE / SPACE ranges (r4; r3 read str.isalnum). The opening must be marks only (no word character, no space). The
+    closing loses its leading glue run (Pc connector punctuation such as '_' or U+203F, listed combining marks); what is left may not start a word,
     and when there was no glue run it may not be a run of hyphens into a word or glue ('-2', '--2', '-_x': another machine, PC-MINI3-2).
     Every other tail ends the name."""
-    if any(_is_word(ch) or ch.isspace() for ch in opening):
+    if any(_is_word(ch) or _is_hub_space(ch) for ch in opening):
         return False
     i = 0
     while i < len(closing) and _is_glue(closing[i]):
@@ -2777,7 +2850,7 @@ def _oracle_names_hub(opening: str, closing: str) -> bool:
         return False
     if i == 0:
         after = rest.lstrip("-")
-        if after != rest and after[:1] and (_is_word(after[0]) or unicodedata.category(after[0]) == "Pc"):
+        if after != rest and after[:1] and (_is_word(after[0]) or _in_ranges(after[0], _HUB_PC_RANGES)):
             return False
     return True
 
@@ -2797,10 +2870,7 @@ class HubHostListCopyCensusTests(unittest.TestCase):
                 rel = path.relative_to(ROOT).as_posix()
                 if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
                     continue
-                try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
+                text = _hub_host_census_read(path, rel)  # r4: an unreadable candidate fails the census
                 for marker in HUB_HOST_LIST_COPY_MARKERS:
                     for ln in text.splitlines():
                         if marker in ln and ("= @(" in ln or "= {" in ln):
@@ -2869,6 +2939,53 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertTrue(_hub_host_census_comment_line("  # VIRTUAL-TEN note", suffix))
                 self.assertFalse(_hub_host_census_comment_line("$x = 'VIRTUAL-TEN'", suffix))
+
+    def _census_tree(self, files: dict[str, str]) -> Path:
+        root = Path(tempfile.mkdtemp(prefix="hub-census-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        for rel, body in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(body, encoding="utf-8")
+        return root
+
+    def test_red_r4_a_pointer_assignment_line_is_code_not_a_comment(self):
+        # r4 (sol r3b HOST-CENSUS-POINTER-LINE): `* out = "VIRTUAL-TEN";` was skipped as a ` * ` comment continuation, so a copy of the
+        # list written as a pointer assignment escaped the census. A ` * ` line is a comment only inside a `/* ... */` block.
+        for suffix in (".h", ".hpp", ".cpp", ".c"):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(_hub_host_census_comment_line('* out = "VIRTUAL-TEN";', suffix))
+                self.assertFalse(_hub_host_census_comment_line('  * out = "PC-MINI3"; // set the host', suffix))
+                self.assertTrue(_hub_host_census_comment_line(' * VIRTUAL-TEN, in a block comment', suffix, True))
+                self.assertFalse(_hub_host_census_comment_line(' * end */ *out = "VIRTUAL-TEN";', suffix, True))
+                self.assertTrue(_hub_host_census_comment_line(' * end */', suffix, True))
+                self.assertFalse(_hub_host_census_comment_line('const char *k = "/* not a comment */ VIRTUAL-TEN";', suffix))
+        root = self._census_tree({
+            "tools/a.h": '/* hosts:\n * VIRTUAL-TEN is the old hub\n */\nvoid f(const char **out) {\n* out = "PC-MINI3";\n}\n',
+            "tools/b.cpp": '/* one */ /* two\n * VIRTUAL-TEN\n */ static const char *h = "VIRTUAL-TEN";\n',
+            "tools/c.c": 'const char *s = "/*"; // opener inside a string\n* out = "VIRTUAL-TEN";\n'})
+        with mock.patch.object(sys.modules[__name__], "ROOT", root):
+            self.assertEqual({"tools/a.h": {"PC-MINI3"}, "tools/b.cpp": {"VIRTUAL-TEN"}, "tools/c.c": {"VIRTUAL-TEN"}},
+                             _hub_host_code_mentions())
+
+    def test_red_r4_an_unreadable_candidate_fails_the_census(self):
+        # r4 (sol r3b HOST-CENSUS-UNREADABLE-SOURCE): both census loops caught OSError and skipped the file, so an unreadable candidate
+        # holding a copy of the list passed as "no copy". It must fail the census instead.
+        root = self._census_tree({"tools/locked.h": 'static const char *const kHubHosts[] = { "VIRTUAL-TEN", "PC-MINI3" };\n'})
+        real = Path.read_text
+
+        def locked(path, *args, **kwargs):
+            if path.name == "locked.h":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(sys.modules[__name__], "ROOT", root), mock.patch.object(Path, "read_text", locked):
+            with self.assertRaisesRegex(AssertionError, "locked.h"):
+                _hub_host_code_mentions()
+            result = unittest.TestResult()
+            with mock.patch.object(sys.modules[__name__], "HUB_HOST_LIST_COPIES", {}):
+                HubHostListCopyCensusTests("test_no_unpinned_copy_of_the_list_exists").run(result)
+            self.assertEqual(1, len(result.failures) + len(result.errors), "the list-copy census passed with an unread candidate")
+            self.assertIn("locked.h", "".join(tb for _, tb in result.failures + result.errors))
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
@@ -4344,6 +4461,90 @@ class PromptLintTests(unittest.TestCase):
                                       ("", "-\U00010400", False), ("\U0001F600", "", False)):
             with self.subTest(opening=opening, closing=closing):
                 self.assertEqual(hub, _oracle_names_hub(opening, closing))
+        # r4 (sol r3b A1): a letter newer than the runtime's table is still a word character, before or after the name
+        for opening, closing in (("\u1c90", ""), ("\u0860", ""), ("", "\u1c90"), ("`\u0860", "`"), ("", "-\u1c90")):
+            with self.subTest(opening=opening, closing=closing):
+                self.assertFalse(_oracle_names_hub(opening, closing))
+
+    def test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did(self):
+        # r4 (sol r3b A1): the lint's hub-name classes are explicit code-point ranges, equal to the oracle's, and no runtime category
+        # class (\p{...}) is left in the hub-name pieces. Read with Python's own Unicode table, every MARK is punctuation, a symbol or a
+        # format character with no case mapping (r3 read it as a mark too), every GLUE character is Pc or Mn, the Pc set is ALL of Pc,
+        # and SPACE is exactly .NET \s. No character is in two sets.
+        text = LINT_PS1.read_text(encoding="utf-8")
+
+        def lint_ranges(name: str) -> tuple:
+            m = re.search(r"^\$script:" + name + r" = (?:\$script:HubNamePcRanges \+ )?@\((.*?)\)", text, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m, name)
+            nums = [int(v, 16) for v in re.findall(r"0x([0-9A-Fa-f]+)", m.group(1))]
+            return tuple(zip(nums[0::2], nums[1::2]))
+
+        pc = lint_ranges("HubNamePcRanges")
+        self.assertEqual(_HUB_MARK_RANGES, lint_ranges("HubNameMarkRanges"))
+        self.assertEqual(_HUB_PC_RANGES, pc)
+        self.assertEqual(_HUB_GLUE_RANGES, pc + lint_ranges("HubNameGlueRanges"))
+        self.assertEqual(_HUB_SPACE_RANGES, lint_ranges("HubNameSpaceRanges"))
+        start, end = text.index("$hubSets = Get-HubNameCharSets"), text.index("$hostMarker = ")
+        pieces = text[start:text.index("\n", end)]
+        self.assertNotRegex(pieces, r"\\p\{", "a hub-name piece still reads a runtime Unicode category")
+        self.assertTrue(all(ord(ch) < 0x80 for ch in text), "the lint must stay ASCII (Windows PowerShell 5.1 reads a BOM-less file as ANSI)")
+
+        def expand(ranges) -> set:
+            return {c for lo, hi in ranges for c in range(lo, hi + 1)}
+
+        marks, glue, spaces = expand(_HUB_MARK_RANGES), expand(_HUB_GLUE_RANGES), expand(_HUB_SPACE_RANGES)
+        self.assertFalse(marks & glue or marks & spaces or glue & spaces)
+        bad_marks = [hex(c) for c in sorted(marks) if unicodedata.category(chr(c))[0] not in "PSC" or unicodedata.category(chr(c)) in ("Pc", "Cn", "Cc", "Cs", "Co")
+                     or chr(c).lower() != chr(c) or chr(c).upper() != chr(c) or chr(c).casefold() != chr(c)]
+        self.assertEqual([], bad_marks)
+        self.assertEqual([], [hex(c) for c in sorted(glue) if unicodedata.category(chr(c)) not in ("Pc", "Mn")])
+        self.assertEqual(sorted(c for c in range(0x110000) if unicodedata.category(chr(c)) == "Pc"), sorted(expand(_HUB_PC_RANGES)))
+        self.assertEqual(sorted(c for c in range(0x10000) if chr(c) in "\t\n\v\f\r\x85" or unicodedata.category(chr(c)) in ("Zs", "Zl", "Zp")),
+                         sorted(spaces))
+
+    def test_red_r4_the_hub_name_boundary_is_the_same_on_windows_powershell_and_pwsh(self):
+        # r4 (sol r3b A1 on 57ff0203): on Windows PowerShell 5.1, "Run playback on <U+1C90>Virtual-Ten." matched the hub marker (U+1C90
+        # is unassigned in .NET Framework's table, so it read as a mark) and rule 3 refused a longer machine name; pwsh read a letter.
+        # The lint runs under both, so the verdict must not depend on the runtime: the reported letters (U+1C90, U+0860), other
+        # characters newer than Unicode 8 (letters, combining marks, a format character, a symbol), and a seeded sample of the BMP,
+        # each before, after and inside marks around a hub name, are read the same by powershell.exe, by pwsh, and by the oracle.
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if not ps51 or sys.platform != "win32":
+            raise unittest.SkipTest("Windows PowerShell 5.1 is a Windows-only runtime")
+        rng = random.Random(20261202 + 4)
+        # Unicode 9-16 BMP additions: letters (U+0870, U+A7C0, U+1C89), a combining mark outside the GLUE list (U+1AC1) and one inside
+        # it (U+1DFA), a format character (U+0890), symbols (U+2BFF, U+31E4); and the two reported letters.
+        newer = [0x1C90, 0x0860, 0x0870, 0xA7C0, 0x1C89, 0x1AC1, 0x1DFA, 0x0890, 0x2BFF, 0x31E4]
+        pool = [c for c in range(0x80, 0x10000) if not 0xD800 <= c <= 0xDFFF and unicodedata.category(chr(c)) != "Cc"]
+        points = newer + rng.sample(pool, 160)
+        hosts = _config()["hubHosts"]
+        reported = [(chr(c), name, "") for c in (0x1C90, 0x0860) for host in hosts for name in (host, host.lower())]
+        cases: list[tuple[str, str, str]] = list(reported)
+        for i, c in enumerate(points):
+            name = hosts[i % len(hosts)]
+            ch = chr(c)
+            cases += [(ch, name, ""), ("", name, ch), ("`" + ch, name, "`"), ("", name, "-" + ch)]
+        texts = [f"Run playback on {o}{n}{c}." for o, n, c in cases]
+        work = self.tmp / "ps51-parity"
+        work.mkdir(parents=True, exist_ok=True)
+        corpus = work / "texts.json"
+        corpus.write_text(json.dumps(texts), encoding="utf-8")
+        probe = work / "probe.ps1"
+        _write_probe(probe, ". " + _psq(LINT_PS1) + "\n"
+                     "$texts = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                     "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+        done = subprocess.run([ps51, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                              capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC)
+        legacy = [int(ln.split()[1]) for ln in done.stdout.splitlines() if ln.startswith("COUNT ")]
+        self.assertEqual(len(texts), len(legacy), f"powershell.exe probe failed: rc={done.returncode} stderr={done.stderr[-2000:]}")
+        current = _batch_counts(LINT_PS1, texts, self.tmp, "ps51-parity")
+        for label, counts in (("powershell.exe", legacy), ("pwsh", current)):
+            wrong = [(t, n > 0, _oracle_names_hub(o, c)) for t, n, (o, _, c) in zip(texts, counts, cases) if (n > 0) != _oracle_names_hub(o, c)]
+            self.assertEqual([], wrong[:20], f"{label}: {len(wrong)} of {len(texts)} texts disagree with the oracle (text, lint, oracle)")
+        self.assertEqual([], [t for t, a, b in zip(texts, legacy, current) if a != b][:20], "powershell.exe and pwsh disagree")
+        # the reported rows by name: a longer machine name is no hub on either runtime
+        self.assertEqual([0] * len(reported), legacy[:len(reported)], texts[:len(reported)])
+        self.assertEqual([0] * len(reported), current[:len(reported)], texts[:len(reported)])
 
     def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.
