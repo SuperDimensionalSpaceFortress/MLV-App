@@ -660,10 +660,10 @@ TEST(CdngSequenceExport, APartialsWriterIsDeadOnlyWhenTheQuerySaysItIsGone)
 }
 
 namespace {
-QByteArray replaceTestBytes(const QString &path)
+std::string replaceTestBytes(const QString &path)
 {
     QFile f(path);
-    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("<missing>");
+    return f.open(QIODevice::ReadOnly) ? f.readAll().toStdString() : std::string("<missing>");
 }
 
 int replaceTestPartials(const QString &folder)
@@ -707,13 +707,13 @@ TEST(CdngSequenceExport, AReExportWritesIntoTheExistingFinal)
                                       std::filesystem::path(aliasPath.toStdWString()), ec);
     if( ec ) SKIP_TEST("the file system has no hard links");
     ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
-    ASSERT_EQ(QByteArray("new frame"), replaceTestBytes(finalPath));
-    ASSERT_EQ(QByteArray("new frame"), replaceTestBytes(aliasPath));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(aliasPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
     /* a new final is still published whole by the rename */
     const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
     ASSERT_EQ(0, replaceTestExport(freshPath.toLocal8Bit(), "fresh frame"));
-    ASSERT_EQ(QByteArray("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
@@ -732,7 +732,7 @@ TEST(CdngSequenceExport, AReplaceThatCannotOpenTheFinalFailsTheFrameAndKeepsTheF
     }
     dngSetReplaceFailureForTesting(1);
     ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
-    ASSERT_EQ(QByteArray("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
