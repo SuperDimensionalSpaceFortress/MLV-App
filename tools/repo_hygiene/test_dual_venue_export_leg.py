@@ -5662,6 +5662,29 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {name: want for name, (_, _, want) in cases.items()})
 
+    def test_s2_adversary_r1b_1d41caaa_a2_trigraphs_are_mapped_before_the_splice(self) -> None:
+        """adversary r1b 1d41caaa A2: translation phase 1 maps trigraphs before the phase 2 splice, and the C files build with -std=c99, where GCC honours them. The
+        reader mapped none, so '#def??/<newline>ine MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED ...' and '??=define ...' read the live signal macro as absent (build class
+        'older', conforming markers EXPORT_PROFILE_FOREIGN). Siblings: the pipe and render-decode macros through the same reader, '??=if 0' hiding a define, and
+        '???=define' ('?' then '#', so no directive). Control: the plain define."""
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        cases = {"dual_trigraph_splice": (dual, f'#def??/\nine {dual} "llrawproc_dual_iso_applied"\n', "emits"),
+                 "dual_trigraph_hash": (dual, f'??=define {dual} "llrawproc_dual_iso_applied"\n', "emits"),
+                 "pipe_trigraph_hash": (pipe, f'??=define {pipe} "export_pipe_write"\n', "emits"),
+                 "render_trigraph_splice": (render, f'#define {render[:20]}??/\n{render[20:]} "x"\n', "emits"),
+                 "dual_trigraph_if0": (dual, f'??=if 0\n#define {dual} "x"\n??=endif\n', "older"),
+                 "dual_question_then_trigraph": (dual, f'???=define {dual} "x"\n', "older"),
+                 "control_plain": (dual, f'#define {dual} "x"\n', "emits")}
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            ids = {name: ExportRenderPipeTimingTests.header_commit(repo, text) for name, (_, text, _) in cases.items()}
+            script = "$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n" + "".join(
+                f"$o['{name}'] = & $m {{ param($r, $id, $mac) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro $mac }} '{repo}' '{ids[name]}' '{macro}'\n"
+                for name, (macro, _, _) in cases.items()) + "$o | ConvertTo-Json -Compress"
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {name: want for name, (_, _, want) in cases.items()})
+
     def test_s2_adversary_r1b_f9c7db4f_a1_differential_generated_headers_against_the_c_preprocessor(self) -> None:
         """adversary r1b f9c7db4f A1, differential (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded generated headers, each a define of the macro whose token gaps are filled
         from every C spelling of whitespace (blank, tab, form feed, single- and multi-line block comments, a blank before a backslash splice), optionally under a
@@ -5670,12 +5693,14 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         import random
         rng = random.Random(20261202)
         macro = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED"
-        gaps = [" ", "\t", "\f", "/**/", "/* c */", "/*\n*/", "/* a\n b\n */", " \\\n", "\t/*\n*/\t"]
+        # (r1b, adversary 1d41caaa A2: the '#' is spelled '#', the digraph '%:' or the trigraph '??=', and ' ??/<newline>' is a splice; the oracle runs -std=c99, as
+        # the C files build)
+        gaps = [" ", "\t", "\f", "/**/", "/* c */", "/*\n*/", "/* a\n b\n */", " \\\n", "\t/*\n*/\t", " ??/\n"]
         lead_gaps = ["", " "] + gaps
         cases = []
         for i in range(60):
             g = [rng.choice(lead_gaps), rng.choice(lead_gaps)] + [rng.choice(gaps) for _ in range(3)]
-            line = f'{g[0]}#{g[1]}define{g[2]}{macro}{g[3]}"x"{rng.choice(["", g[4]])}\n'
+            line = f'{g[0]}{rng.choice(["#", "%:", "??="])}{g[1]}define{g[2]}{macro}{g[3]}"x"{rng.choice(["", g[4]])}\n'
             shape = rng.choice(["plain", "if0", "if1", "after_tokens"])
             if shape == "if0":
                 text, want = f"#if{rng.choice(gaps)}0\n{line}#endif\n", "undefined"
@@ -5693,7 +5718,7 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
                 for c in cases:
                     src = Path(d) / f"{c['name']}.h"
                     src.write_bytes(c["text"].encode())
-                    out = subprocess.run([gcc, "-E", "-dM", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
                     self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
                     oracle = "defined" if re.search(rf"^#define {macro}\b", out.stdout, re.M) else "undefined"
                     self.assertEqual(oracle, c["want"], f"the constructed expectation of {c['name']} disagrees with gcc: {c['text']!r}")

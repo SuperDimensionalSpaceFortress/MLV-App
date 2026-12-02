@@ -6187,7 +6187,11 @@ function Get-DvRenderPipeMarkerState {
     if ([string]::IsNullOrEmpty($Text)) { return 'undefined' }
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, adversary ed274274 A1: GCC, which builds this repo, splices a backslash and a newline separated by blanks too, and C's
     # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
-    $code = [regex]::Replace($Text, '\\[ \t\f\v]*\r?\n', '')
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary 1d41caaa A2: translation phase 1 maps the nine trigraphs BEFORE the splice -- the C files build with
+    # -std=c99, where GCC honours them -- so '#def??/<newline>ine' splices and '??=define' is a directive; '???=' is '?' then the trigraph, as one left-to-right pass reads it)
+    $trigraph = @{ '=' = '#'; '/' = '\'; "'" = '^'; '(' = '['; ')' = ']'; '!' = '|'; '<' = '{'; '>' = '}'; '-' = '~' }
+    $code = [regex]::Replace($Text, '\?\?([=/''()!<>\-])', { param($tm) $trigraph[$tm.Groups[1].Value] })
+    $code = [regex]::Replace($code, '\\[ \t\f\v]*\r?\n', '')
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 2, adversary 22d1a0a7 A2: comments are lexed in ONE left-to-right pass, as the C preprocessor does: a '/*' inside a
     # line comment or a string opens nothing, so '// /*' and a later '// */' no longer erase the live define between them. A line comment is dropped, a string or character
     # literal is kept as it is.)
