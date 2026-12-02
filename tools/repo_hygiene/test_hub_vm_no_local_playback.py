@@ -2739,6 +2739,29 @@ def _machine_shaped_names(names) -> list[str]:
     return [n.lower() for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n, re.IGNORECASE)]
 
 
+# r3 (adversary pass 6 A1): the marks a hub name may be wrapped in, for the generated oracle table (PromptLintTests).
+_OPEN_MARKS = ("`", "'", '"', "(", "[", "*", "_", "<", "~", "-")
+_CLOSE_OF = {"(": ")", "[": "]", "<": ">"}
+_CLOSE_RUNS = ("", "`", "``", "'", '"', ")", "]*", "_", "__", "-", "--", "`'", "_`", "**", "~)")
+_LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2")
+
+
+def _oracle_names_hub(opening: str, closing: str) -> bool:
+    """Does 'on <opening><hub name><closing>.' name the hub? Read with str methods, no regex. The opening must be marks only (no letter,
+    digit or space; '_' is a mark). The closing loses its leading '_' run; what is left may not start a word, and when there was no '_'
+    run it may not be a run of hyphens into a word ('-2', '--2', '-_x': another machine, PC-MINI3-2). Every other tail ends the name."""
+    if any(ch.isalnum() or ch.isspace() for ch in opening):
+        return False
+    rest = closing.lstrip("_")
+    if rest[:1].isalnum():
+        return False
+    if rest == closing:
+        after = rest.lstrip("-")
+        if after != rest and (after[:1].isalnum() or after[:1] == "_"):
+            return False
+    return True
+
+
 class HubHostListCopyCensusTests(unittest.TestCase):
     """HUB-HOSTS-ADD-PC-MINI3-1: a copy of the list that the pins below do not know about would keep the old host set unnoticed."""
 
@@ -2790,7 +2813,8 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
-        named = re.search(r"on\\s\+(?:\[[^\]]*\]\?)?\(\?:([^)]*)\)", marker.group(1))
+        # r3: the opening-mark run is the interpolated ${hostNameOpen} (a quote-mark class before it, r2)
+        named = re.search(r"on\\s\+(?:\$\{hostNameOpen\}|\[[^\]]*\]\?)?\(\?:([^)]*)\)", marker.group(1))
         self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
         for host in _config()["hubHosts"]:
             with self.subTest(host=host):
@@ -4224,6 +4248,67 @@ class PromptLintTests(unittest.TestCase):
                 for tail in (".", "-- now.", " -- now.", "-"):
                     text = f"{smoke} -Seconds 24 on Bachelor and copy the log to {name}{tail}"
                     self.assertTrue(self._findings(text), text)
+
+    def test_red_a_run_of_marks_around_the_hub_name_still_names_the_hub(self):
+        # r3 (adversary pass 6 A1 on 810a7b1a): "on ``PC-MINI3``" (a doubled-backtick code span) was not the hub: the named-host branch took
+        # ONE optional opening mark. The class: ANY run of marks (punctuation, symbols, '_') opens a hub name and a run of '_' may close it,
+        # at every site that reads a hub name -- the rule-3 trigger and the mention/venue defeaters ($hostMarker), the host-name defeater
+        # ($hostRef) and the launch-line locus defeater ($hostLocusRef). A name inside a longer word is still not the hub.
+        smoke = "tools/profiling/" + SMOKE_SCRIPT
+        wraps = ("``{}``", "```{}```", "'``{}``'", "`'{}'`", "\"`{}`\"", "**{}**", "_{}_", "__{}__", "(`{}`)", "[``{}``]", "-{}", "*`_{}_`*",
+                 "````{}````")
+        longer = ("``x{}``", "``{}x``", "``{}-2``", "``foo_{}``", "``{}_x``", "``lab-{}``", "_{}__2", "``{}--2``")
+        refuse, keep = [], []
+        for host in _config()["hubHosts"]:
+            for name in (host, host.lower()):
+                for w in wraps:
+                    hub = w.format(name)
+                    refuse += [f"Run playback on {hub}.", f"Run the arms on {hub} with the clip.",
+                               f"Run playback locally on Bachelor and {hub}.", f"Run playback locally on Bachelor and on {hub}.",
+                               f"{smoke} -Seconds 24 on Bachelor and copy the log to {hub}.",
+                               f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {hub}."]
+                for w in longer:
+                    other = w.format(name)
+                    keep += [f"Run playback on {other}.", f"{smoke} -Seconds 24 on Bachelor and copy the log to {other}.",
+                             f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {other}."]
+        # the allow rows the mention defeater is measured against (no hub name: they pass)
+        keep += [f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet).", f"{smoke} -Seconds 24 on Bachelor."]
+        counts = dict(zip(refuse + keep, _batch_counts(LINT_PS1, refuse + keep, self.tmp, "hub-mark-run")))
+        self.assertEqual([], [t for t in refuse if counts[t] == 0], "a marked hub name the lint does not read as the hub")
+        self.assertEqual([], [t for t in keep if counts[t] != 0], "a longer machine name the lint reads as the hub")
+
+    def test_property_marks_around_a_hub_name_match_the_python_oracle(self):
+        # r3 (FIX-ROUND-CLASS-SWEEP-1 item 4): a generated table, not only the reported rows. Every opening run of 0-3 marks (all runs of
+        # 0-2, a seeded sample of 3), a mirrored or random closing run, and negative controls (a word character inside the run, a longer
+        # name tail), checked against _oracle_names_hub, which reads the marks with str methods and no regex.
+        rng = random.Random(20261202)
+        hosts = _config()["hubHosts"]
+        runs = [""] + list(_OPEN_MARKS) + [a + b for a in _OPEN_MARKS for b in _OPEN_MARKS]
+        runs += rng.sample([a + b + c for a in _OPEN_MARKS for b in _OPEN_MARKS for c in _OPEN_MARKS], 24)
+        cases: list[tuple[str, str, str]] = []
+        for i, run in enumerate(runs):
+            host = hosts[i % len(hosts)]
+            name = rng.choice([host, host.lower(), host.upper()])
+            mirrored = "".join(_CLOSE_OF.get(ch, ch) for ch in reversed(run))
+            cases.append((run, name, mirrored))
+            cases.append((run, name, rng.choice(_CLOSE_RUNS)))
+            cut = rng.randrange(len(run) + 1)
+            cases.append((run[:cut] + rng.choice("x7") + run[cut:], name, mirrored))
+            cases.append((run, name, rng.choice(_LONGER_TAILS) + mirrored))
+        texts = [f"Run playback on {o}{n}{c}." for o, n, c in cases]
+        counts = _batch_counts(LINT_PS1, texts, self.tmp, "hub-mark-oracle")
+        wrong = [(t, n > 0, _oracle_names_hub(o, c)) for t, n, (o, _, c) in zip(texts, counts, cases) if (n > 0) != _oracle_names_hub(o, c)]
+        self.assertEqual([], wrong[:20], f"{len(wrong)} of {len(texts)} texts disagree with the oracle (text, lint, oracle)")
+        self.assertTrue(any(_oracle_names_hub(o, c) for o, _, c in cases) and not all(_oracle_names_hub(o, c) for o, _, c in cases))
+
+    def test_the_mark_oracle_itself(self):
+        # the oracle is pinned on hand-read rows, so a wrong oracle cannot agree with a wrong lint
+        for opening, closing, hub in (("", "", True), ("``", "``", True), ("_", "_", True), ("-", "", True), ("*`_", "_`*", True),
+                                      ("`x", "`", False), ("", "x", False), ("", "-2", False), ("", "--2", False), ("", "-_x", False),
+                                      ("", "-", True), ("", "--", True), ("", "_x", False), ("", "__2", False), ("", "__-2", True),
+                                      (" ", "", False), ("x", "", False), ("", "2", False)):
+            with self.subTest(opening=opening, closing=closing):
+                self.assertEqual(hub, _oracle_names_hub(opening, closing))
 
     def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.

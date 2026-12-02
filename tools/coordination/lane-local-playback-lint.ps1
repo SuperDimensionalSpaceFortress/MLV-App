@@ -628,10 +628,18 @@ function Get-LintPatternSet {
     # do not run into a word ("PC-MINI3-- now", a line-end "PC-MINI3-") leave the name whole, so it still names the hub (fail safe; the
     # broader (?![\w\-]) end would let those through as no reference at all). r2 (pass 4 A1): $hostMarker's named hosts end the same way.
     $machineNames = @($lists.HostNames | Where-Object { $_ -match '^[a-z0-9]+(?:-[a-z0-9]+)+$' })
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "(?!\w)(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+\w)" } else { '(?!\w)' }
+    # r3 (adversary pass 6 A1 on 810a7b1a): a host name may be wrapped in ANY run of marks, not one listed quote shape: "on ``PC-MINI3``",
+    # "on ```pc-mini3```", "**PC-MINI3**", "_PC-MINI3_", "(`virtual-ten`)". $hostNameOpen is that opening run (any character that is
+    # not a letter, digit or space, '_' included), started where no word or hyphen precedes it, so "foo_PC-MINI3" / "lab-PC-MINI3" stay
+    # longer names. $hostNameEnd first takes a closing run of '_' (an italic close); the other closing marks are not word characters and
+    # already end the name. After a '_' run the hyphen-run check finds no name right behind it, so "PC-MINI3_-2" reads as the hub (fail
+    # safe). Every site that reads a host name uses the pair: $hostMarker (rule 3 trigger, mention and venue defeaters), $hostRef and
+    # $hostLocusRef. Pinned by test_property_marks_around_a_hub_name_match_the_python_oracle.
+    $hostNameOpen = '(?<![\w\-])(?:[^\w\s]|_)*'
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "_*(?!\w)(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+\w)" } else { '_*(?!\w)' }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
-    # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub.
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+['`"``]?(?:virtual-ten|pc-mini3)${hostNameEnd}"
+    # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks.
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+(hub|host|vm|machine|box)${e}|${b}on\s+${hostNameOpen}(?:virtual-ten|pc-mini3)${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"
@@ -648,7 +656,7 @@ function Get-LintPatternSet {
     $hostModifier = "(?:(?!(?:${venueWords})${e})[\w'\-]+\s+){0,2}"
     $hostPreposition = ConvertTo-LintAlternation -Words @($lists.HostPrepositions)
     # ($machineNames / $hostNameEnd: defined with $hostMarker above.)
-    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})${hostNameEnd}"
+    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${hostNameOpen}(?:${hostName})${hostNameEnd}"
     # A bare `locally` that is not itself routed to a venue ("then run it locally"). The marker's own E1 phrase is excluded, so the scan
     # starting at it does not defeat itself.
     $localDefeater = "(?i)${b}locally${e}(?!\s+(?:${routingLocally})\s+(?:(?:the|a|an)\s+)?${venueLocus})"
@@ -668,7 +676,7 @@ function Get-LintPatternSet {
     # An empty word list would build `(?:)`, which matches everywhere; each name alternative exists only when its list is not empty.
     $hostLocusRef = "(?i)${b}(?:${hostLocusPreposition})\s+(?:(?:${hostDeterminer})\s+${hostModifier})?(?:${hostNoun})${hostNounEnd}"
     if ($plainNames.Count -gt 0) {
-        $hostLocusRef += "|${b}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))${hostNameEnd}"
+        $hostLocusRef += "|${hostNameOpen}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))${hostNameEnd}"
     }
     if ($nounNames.Count -gt 0) {
         $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose))(?!\w)"
