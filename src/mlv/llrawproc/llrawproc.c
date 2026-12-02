@@ -590,20 +590,39 @@ int llrpGpuExportLastSkipCodeForTesting(void)
  * diso_averaging local after the playback Mean23 override) the refusal is the
  * interpolation's and is reported as unsupported_interpolation. Under Mean23 the
  * caller's code is kept (fullres off, chroma above 2x2, a failed match, ...).
- * Reporting only: it never changes which frames reach the GPU. */
+ * Reporting only: it never changes which frames reach the GPU.
+ * DUALISO-GPU-AMAZE-RECON-CUDA-1: an export frame may now run AMaZE on the GPU when AMaZE is
+ * admitted (llrawproc_gpu_export_amaze_admitted), so the code names the interpolation only when
+ * it was NOT admitted; an admitted AMaZE frame whose state was refused keeps the caller's code. */
 static int llrawproc_gpu_export_refused_state_skip_code(int interp_method,
+                                                        int amaze_admitted,
                                                         int refused_code)
 {
-    return interp_method != DISOI_MEAN23
-        ? LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION
-        : refused_code;
+    if(interp_method == DISOI_MEAN23) return refused_code;
+    if(interp_method == DISOI_AMAZE && amaze_admitted) return refused_code;
+    return LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION;
 }
 
 int llrpGpuExportReconStateSkipCodeForTesting(int interp_method);
 int llrpGpuExportReconStateSkipCodeForTesting(int interp_method)
 {
     return llrawproc_gpu_export_refused_state_skip_code(
-        interp_method, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+        interp_method, 0, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+}
+
+int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int amaze_admitted);
+int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int amaze_admitted)
+{
+    return llrawproc_gpu_export_refused_state_skip_code(
+        interp_method, amaze_admitted, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: MLVAPP_GPU_EXPORT_AMAZE=0 is the kill switch (anything else, or
+ * unset, leaves AMaZE admissible). Read per frame: the export reads its other switches per frame. */
+static int llrawproc_gpu_export_amaze_env_allows(void)
+{
+    const char * v = getenv("MLVAPP_GPU_EXPORT_AMAZE");
+    return !(v && strcmp(v, "0") == 0);
 }
 
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
@@ -867,6 +886,8 @@ typedef int (*llrawproc_gpu_reset_gl_texture_resources_fn)(igpu_recon_backend*);
 typedef int (*llrawproc_gpu_set_reduced_iso_notch_fn)(igpu_recon_backend*, int);
 /* DUALISO-CONFIGURE-CACHE-1: optional igpu_recon_set_iso_pattern (store-only pattern update). */
 typedef int (*llrawproc_gpu_set_iso_pattern_fn)(igpu_recon_backend*, const int*);
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: optional igpu_recon_set_amaze_frame (one-shot AMaZE planes). */
+typedef int (*llrawproc_gpu_set_amaze_frame_fn)(igpu_recon_backend*, const igpu_recon_amaze_frame_t*);
 typedef int (*llrawproc_gpu_take_cuda_error_fn)(int, igpu_cuda_error_t*);
 typedef int (*llrawproc_gpu_drain_cuda_errors_fn)(int, igpu_cuda_error_t*, int, unsigned long long*);
 typedef const volatile long * (*llrawproc_gpu_cuda_error_pending_word_fn)(int);
@@ -914,6 +935,8 @@ typedef struct
     llrawproc_gpu_reset_gl_texture_resources_fn reset_gl_texture_resources;
     llrawproc_gpu_set_reduced_iso_notch_fn set_reduced_iso_notch;
     llrawproc_gpu_set_iso_pattern_fn set_iso_pattern;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: optional. NULL (an older DLL) means AMaZE is not admitted. */
+    llrawproc_gpu_set_amaze_frame_fn set_amaze_frame;
     /* GPU-FIELD-TELEMETRY-1: optional; called only on a failed stage call.
      * r4: the DLL hands each noted code out once, per channel, under its own
      * mutex, so a bypass preupload and a render never share a cursor. */
@@ -1313,6 +1336,41 @@ static int g_llrawproc_fake_gpu_backend_last_run_is_bright[4] = {-1, -1, -1, -1}
 static igpu_recon_clip_t g_llrawproc_fake_gpu_backend_last_run_clip = {0};
 static igpu_recon_luts_t g_llrawproc_fake_gpu_backend_last_run_luts = {0};
 static int g_llrawproc_fake_gpu_backend_last_run_state_valid = 0;
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the fake's igpu_recon_set_amaze_frame. It copies what it is handed
+ * (as the CUDA backend uploads it), holds it for ONE run (the run clears it), and records the
+ * interpolation of every run and whether that run had a fresh AMaZE frame. An interp-0 run without
+ * one returns 3, as the CUDA backend does. */
+static int g_llrawproc_fake_gpu_backend_amaze_frame_pending = 0;
+static float * g_llrawproc_fake_gpu_backend_amaze_planes[3] = { NULL, NULL, NULL };
+static int * g_llrawproc_fake_gpu_backend_amaze_squeezed = NULL;
+static uint8_t * g_llrawproc_fake_gpu_backend_amaze_mask = NULL;
+static int g_llrawproc_fake_gpu_backend_amaze_stride = 0;
+static int g_llrawproc_fake_gpu_backend_amaze_rows = 0;
+static int g_llrawproc_fake_gpu_backend_amaze_squeezed_count = 0;
+static uint64_t g_llrawproc_fake_gpu_backend_amaze_mask_generation = 0;
+static uint64_t g_llrawproc_fake_gpu_backend_amaze_set_calls = 0;
+static uint64_t g_llrawproc_fake_gpu_backend_interp0_runs = 0;
+static int g_llrawproc_fake_gpu_backend_last_run_interp = -1;
+static int g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame = 0;
+
+static void llrawproc_fake_gpu_backend_free_amaze_frame(void)
+{
+    int i;
+    for(i = 0; i < 3; ++i)
+    {
+        free(g_llrawproc_fake_gpu_backend_amaze_planes[i]);
+        g_llrawproc_fake_gpu_backend_amaze_planes[i] = NULL;
+    }
+    free(g_llrawproc_fake_gpu_backend_amaze_squeezed);
+    g_llrawproc_fake_gpu_backend_amaze_squeezed = NULL;
+    free(g_llrawproc_fake_gpu_backend_amaze_mask);
+    g_llrawproc_fake_gpu_backend_amaze_mask = NULL;
+    g_llrawproc_fake_gpu_backend_amaze_stride = 0;
+    g_llrawproc_fake_gpu_backend_amaze_rows = 0;
+    g_llrawproc_fake_gpu_backend_amaze_squeezed_count = 0;
+    g_llrawproc_fake_gpu_backend_amaze_mask_generation = 0;
+    g_llrawproc_fake_gpu_backend_amaze_frame_pending = 0;
+}
 /* GPU-FIELD-TELEMETRY-1: the fake's igpu_recon_take_cuda_error queues (one per
  * channel, each code handed out once, as igpu_cuda_error_slot.h does), and a
  * one-shot run failure a test injects (rc 0 = none armed). */
@@ -1467,6 +1525,56 @@ static int llrawproc_fake_gpu_backend_set_iso_pattern(igpu_recon_backend * b, co
     memcpy(g_llrawproc_fake_gpu_backend_clip.is_bright, is_bright, sizeof(g_llrawproc_fake_gpu_backend_clip.is_bright));
     ++g_llrawproc_fake_gpu_backend_pattern_set_calls;
     llrawproc_fake_gpu_backend_after_store(0);
+    return 0;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: validated like the CUDA backend's (same refusals), then copied. */
+static int llrawproc_fake_gpu_backend_set_amaze_frame(igpu_recon_backend * b,
+                                                     const igpu_recon_amaze_frame_t * frame)
+{
+    const int w = g_llrawproc_fake_gpu_backend_clip.width;
+    const int h = g_llrawproc_fake_gpu_backend_clip.height;
+    size_t plane_cells;
+    int i;
+    (void)b;
+    ++g_llrawproc_fake_gpu_backend_amaze_set_calls;
+    llrawproc_fake_gpu_backend_free_amaze_frame();
+    if(!frame || !frame->red || !frame->green || !frame->blue || !frame->squeezed
+     || !frame->fullres_mask || w <= 0 || h <= 0
+     || frame->plane_rows != h || frame->plane_stride < w + 2)
+    {
+        return -1;
+    }
+    for(i = 0; i < h; ++i)
+    {
+        if(frame->squeezed[i] < 0 || frame->squeezed[i] >= frame->plane_rows) return -1;
+    }
+    plane_cells = (size_t)frame->plane_rows * (size_t)frame->plane_stride;
+    for(i = 0; i < 3; ++i)
+    {
+        const float * src = i == 0 ? frame->red : i == 1 ? frame->green : frame->blue;
+        g_llrawproc_fake_gpu_backend_amaze_planes[i] = (float *)malloc(plane_cells * sizeof(float));
+        if(!g_llrawproc_fake_gpu_backend_amaze_planes[i])
+        {
+            llrawproc_fake_gpu_backend_free_amaze_frame();
+            return -1;
+        }
+        memcpy(g_llrawproc_fake_gpu_backend_amaze_planes[i], src, plane_cells * sizeof(float));
+    }
+    g_llrawproc_fake_gpu_backend_amaze_squeezed = (int *)malloc((size_t)h * sizeof(int));
+    g_llrawproc_fake_gpu_backend_amaze_mask = (uint8_t *)malloc((size_t)1 << 20);
+    if(!g_llrawproc_fake_gpu_backend_amaze_squeezed || !g_llrawproc_fake_gpu_backend_amaze_mask)
+    {
+        llrawproc_fake_gpu_backend_free_amaze_frame();
+        return -1;
+    }
+    memcpy(g_llrawproc_fake_gpu_backend_amaze_squeezed, frame->squeezed, (size_t)h * sizeof(int));
+    memcpy(g_llrawproc_fake_gpu_backend_amaze_mask, frame->fullres_mask, (size_t)1 << 20);
+    g_llrawproc_fake_gpu_backend_amaze_stride = frame->plane_stride;
+    g_llrawproc_fake_gpu_backend_amaze_rows = frame->plane_rows;
+    g_llrawproc_fake_gpu_backend_amaze_squeezed_count = h;
+    g_llrawproc_fake_gpu_backend_amaze_mask_generation = frame->fullres_mask_generation;
+    g_llrawproc_fake_gpu_backend_amaze_frame_pending = 1;
     return 0;
 }
 
@@ -1639,6 +1747,22 @@ static int llrawproc_fake_gpu_backend_run(igpu_recon_backend * b,
                                                    g_llrawproc_fake_gpu_backend_inject_cuda_name,
                                                    "fake:run");
         return injected_rc;
+    }
+    {
+        /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE frame is one-shot; any run consumes it. */
+        const int had_amaze_frame = g_llrawproc_fake_gpu_backend_amaze_frame_pending;
+        g_llrawproc_fake_gpu_backend_amaze_frame_pending = 0;
+        g_llrawproc_fake_gpu_backend_last_run_interp = frame ? frame->interp_method : -1;
+        g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame = had_amaze_frame;
+        if(frame && frame->interp_method == 0)
+        {
+            ++g_llrawproc_fake_gpu_backend_interp0_runs;
+            if(!had_amaze_frame) return 3;
+        }
+        else if(frame && frame->interp_method != 1)
+        {
+            return 3;
+        }
     }
     llrawproc_fake_gpu_backend_dump_vectors(frame, in_bayer14, pixel_count);
     g_llrawproc_fake_gpu_backend_last_run_reduced_iso_notch =
@@ -1989,6 +2113,11 @@ int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install)
     g_llrawproc_fake_gpu_backend_runs_without_notch = 0;
     g_llrawproc_fake_gpu_backend_notch_set_calls = 0;
     g_llrawproc_fake_gpu_backend_pattern_set_calls = 0;
+    llrawproc_fake_gpu_backend_free_amaze_frame();
+    g_llrawproc_fake_gpu_backend_amaze_set_calls = 0;
+    g_llrawproc_fake_gpu_backend_interp0_runs = 0;
+    g_llrawproc_fake_gpu_backend_last_run_interp = -1;
+    g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame = 0;
     memset(g_llrawproc_fake_gpu_backend_last_run_is_bright, 0xff, sizeof(g_llrawproc_fake_gpu_backend_last_run_is_bright));
     memset(&g_llrawproc_fake_gpu_backend_last_run_clip, 0, sizeof(g_llrawproc_fake_gpu_backend_last_run_clip));
     memset(&g_llrawproc_fake_gpu_backend_last_run_luts, 0, sizeof(g_llrawproc_fake_gpu_backend_last_run_luts));
@@ -2029,6 +2158,7 @@ int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install)
         g->release_retained_device_output = llrawproc_fake_gpu_backend_release_retained_device_output;
         g->set_reduced_iso_notch = llrawproc_fake_gpu_backend_set_reduced_iso_notch;
         g->set_iso_pattern = llrawproc_fake_gpu_backend_set_iso_pattern;
+        g->set_amaze_frame = llrawproc_fake_gpu_backend_set_amaze_frame;
         g->reset_gl_texture_resources = llrawproc_fake_gpu_backend_reset_gl_texture_resources;
         g->destroy = llrawproc_fake_gpu_backend_destroy;
         g->take_cuda_error = llrawproc_fake_gpu_backend_take_cuda_error;
@@ -2139,6 +2269,61 @@ int llrpSetFakeGpuBackendIsoPatternSymbolForTesting(int present)
     g->set_iso_pattern = present ? llrawproc_fake_gpu_backend_set_iso_pattern : NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     return 1;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 test-only: model an older DLL (present=0) that lacks
+ * igpu_recon_set_amaze_frame, or restore the symbol (present=1). */
+int llrpSetFakeGpuBackendAmazeFrameSymbolForTesting(int present);
+int llrpSetFakeGpuBackendAmazeFrameSymbolForTesting(int present)
+{
+    llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
+    if(!g_llrawproc_fake_gpu_backend_installed) return 0;
+    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    g->set_amaze_frame = present ? llrawproc_fake_gpu_backend_set_amaze_frame : NULL;
+    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    return 1;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 test-only: what the fake's AMaZE seam saw. The interpolation of its
+ * latest run (-1 before any), whether that run had a fresh AMaZE frame, how many interp-0 runs and
+ * set_amaze_frame calls it took, and the copy of the latest AMaZE frame it accepted (planes of
+ * rows x stride floats, squeezed[rows], mask[1<<20]; NULL when none). Returns the interp-0 run count. */
+uint64_t llrpFakeGpuBackendAmazeStateForTesting(int * last_run_interp,
+                                                int * last_run_had_amaze_frame,
+                                                uint64_t * set_calls,
+                                                const float ** red,
+                                                const float ** green,
+                                                const float ** blue,
+                                                const int ** squeezed,
+                                                int * stride,
+                                                int * rows,
+                                                const uint8_t ** mask,
+                                                uint64_t * mask_generation);
+uint64_t llrpFakeGpuBackendAmazeStateForTesting(int * last_run_interp,
+                                                int * last_run_had_amaze_frame,
+                                                uint64_t * set_calls,
+                                                const float ** red,
+                                                const float ** green,
+                                                const float ** blue,
+                                                const int ** squeezed,
+                                                int * stride,
+                                                int * rows,
+                                                const uint8_t ** mask,
+                                                uint64_t * mask_generation)
+{
+    if(last_run_interp) *last_run_interp = g_llrawproc_fake_gpu_backend_last_run_interp;
+    if(last_run_had_amaze_frame) *last_run_had_amaze_frame = g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame;
+    if(set_calls) *set_calls = g_llrawproc_fake_gpu_backend_amaze_set_calls;
+    if(red) *red = g_llrawproc_fake_gpu_backend_amaze_planes[0];
+    if(green) *green = g_llrawproc_fake_gpu_backend_amaze_planes[1];
+    if(blue) *blue = g_llrawproc_fake_gpu_backend_amaze_planes[2];
+    if(squeezed) *squeezed = g_llrawproc_fake_gpu_backend_amaze_squeezed;
+    if(stride) *stride = g_llrawproc_fake_gpu_backend_amaze_stride;
+    if(rows) *rows = g_llrawproc_fake_gpu_backend_amaze_rows;
+    if(mask) *mask = g_llrawproc_fake_gpu_backend_amaze_mask;
+    if(mask_generation) *mask_generation = g_llrawproc_fake_gpu_backend_amaze_mask_generation;
+    return g_llrawproc_fake_gpu_backend_interp0_runs;
 }
 
 /* DUALISO-CONFIGURE-CACHE-1 test-only: how many set_iso_pattern calls the fake took, and the ISO pattern
@@ -2351,6 +2536,11 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
         g->set_iso_pattern = resolved.typed;
     }
     {
+        union { FARPROC raw; llrawproc_gpu_set_amaze_frame_fn typed; } resolved;
+        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_amaze_frame");
+        g->set_amaze_frame = resolved.typed;
+    }
+    {
         union { FARPROC raw; llrawproc_gpu_take_cuda_error_fn typed; } resolved;
         resolved.raw = GetProcAddress(g->dll, "igpu_recon_take_cuda_error");
         g->take_cuda_error = resolved.typed;
@@ -2406,6 +2596,19 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
         available = llrawproc_gpu_export_backend_available(prefer_playback_dll);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     return available;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the export backend resolved igpu_recon_set_amaze_frame. Resolved by
+ * name, outside the required ABI-v2 set: an older DLL lacks it, and AMaZE then stays on the CPU. */
+static int llrawproc_gpu_export_amaze_symbol_present(void)
+{
+    int present = 0;
+    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    if(!llrpGpuCudaSuppressed() && llrawproc_gpu_export_backend_available(0))
+        present = g_llrawproc_gpu_export_backend.set_amaze_frame != NULL;
+    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    return present;
 }
 
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row B: the playback runs pass prefer_playback_dll=1, so this loads
@@ -3212,6 +3415,34 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
             (uint64_t)InterlockedCompareExchange64(&g_llrawproc_gpu_configure_generation, 0, 0);
         g_llrawproc_gpu_last_run_configure_counts_valid = 1;
     }
+    if(rc == 0 && state->interp_method == 0)
+    {
+        /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE run needs its CPU planes handed over right before
+         * the run, under this mutex (the backend holds them for one run). Only the export prepare and
+         * the mode-2 state capture produce an interp-0 state; playback refused it above. */
+        igpu_recon_amaze_frame_t amaze_frame;
+        if(!g->set_amaze_frame
+         || !state->amaze_red || !state->amaze_green || !state->amaze_blue
+         || !state->amaze_squeezed || !state->amaze_fullres_mask
+         || state->amaze_plane_rows != state->height
+         || state->amaze_plane_stride < state->width + 2)
+        {
+            rc = 3;
+        }
+        else
+        {
+            memset(&amaze_frame, 0, sizeof(amaze_frame));
+            amaze_frame.red = state->amaze_red;
+            amaze_frame.green = state->amaze_green;
+            amaze_frame.blue = state->amaze_blue;
+            amaze_frame.squeezed = state->amaze_squeezed;
+            amaze_frame.plane_stride = state->amaze_plane_stride;
+            amaze_frame.plane_rows = state->amaze_plane_rows;
+            amaze_frame.fullres_mask = state->amaze_fullres_mask;
+            amaze_frame.fullres_mask_generation = state->amaze_fullres_mask_generation;
+            rc = g->set_amaze_frame(g->backend, &amaze_frame);
+        }
+    }
     if(rc == 0)
     {
         const uint64_t frame_token = llrpGpuPlaybackReconFrameToken(frame_id);
@@ -3560,7 +3791,8 @@ static int llrawproc_gpu_recon_run_cpu16(const dualiso_gpu_recon_state_t * state
 static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
                                             const uint16_t * gpu_input,
                                             size_t raw_image_size,
-                                            int interp_method)
+                                            int interp_method,
+                                            int amaze_admitted)
 {
     dualiso_gpu_recon_state_t state;
     uint16_t * gpu_output = NULL;
@@ -3585,13 +3817,13 @@ static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
     if(!dualiso_debug_get_last_gpu_recon_state(&state))
     {
         llrawproc_gpu_export_set_skip_code(llrawproc_gpu_export_refused_state_skip_code(
-            interp_method, LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE));
+            interp_method, amaze_admitted, LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE));
         return 0;
     }
     if(!state.valid)
     {
         llrawproc_gpu_export_set_skip_code(llrawproc_gpu_export_refused_state_skip_code(
-            interp_method, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
+            interp_method, amaze_admitted, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
         return 0;
     }
     if(pixel_count != (size_t)state.width * (size_t)state.height)
@@ -4193,6 +4425,11 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
     return llrawproc_gpu_export_backend_available(prefer_playback_dll);
 }
 
+static int llrawproc_gpu_export_amaze_symbol_present(void)
+{
+    return 0;
+}
+
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
 {
     if(load_ms) *load_ms = 0.0;
@@ -4240,12 +4477,14 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
 static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
                                             const uint16_t * gpu_input,
                                             size_t raw_image_size,
-                                            int interp_method)
+                                            int interp_method,
+                                            int amaze_admitted)
 {
     (void)cpu_output;
     (void)gpu_input;
     (void)raw_image_size;
     (void)interp_method;
+    (void)amaze_admitted;
     return 0;
 }
 
@@ -6036,6 +6275,14 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     }
                 }
             }
+            /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an EXPORT frame may run AMaZE on the GPU when the
+             * backend has the optional AMaZE seam and the kill switch is not set. Playback never
+             * reads this: its prepare (diso_prepare_gpu_recon_state) still refuses AMaZE. */
+            const int gpu_export_amaze_admitted =
+                gpu_export_input != NULL
+                && diso_averaging == DISOI_AMAZE
+                && llrawproc_gpu_export_amaze_env_allows()
+                && llrawproc_gpu_export_amaze_symbol_present();
             if (!isolated_analysis
              && llrawproc_gpu_playback_recon_enabled()
              && raw_image_size > 0)
@@ -6240,29 +6487,30 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             {
                 dualiso_gpu_recon_state_t gpu_export_state;
                 memset(&gpu_export_state, 0, sizeof(gpu_export_state));
-                if (diso_prepare_gpu_recon_state(raw_info,
-                                                 gpu_export_input,
-                                                 dark_frame_mode,
-                                                 diso1,
-                                                 diso2,
-                                                 &worker->diso_pattern,
-                                                 auto_correction_ptr,
-                                                 ev_correction_ptr,
-                                                 black_delta_ptr,
-                                                 diso_averaging,
-                                                 diso_alias_map,
-                                                 diso_frblending,
-                                                 chroma_smooth_mode,
-                                                 isolated_analysis
-                                                     ? 0
-                                                     : processingPlaybackPreviewModeEnabled()
-                                                     ? ((video && video->playback_scale_factor_active > 0)
-                                                         ? video->playback_scale_factor_active
-                                                         : processingPlaybackPreviewScaleFactor())
-                                                     : 0,
-                                                 llrawproc_threads,
-                                                 &worker->diso_full20bit_scratch,
-                                                 &gpu_export_state))
+                if (diso_prepare_gpu_export_recon_state(raw_info,
+                                                        gpu_export_input,
+                                                        dark_frame_mode,
+                                                        diso1,
+                                                        diso2,
+                                                        &worker->diso_pattern,
+                                                        auto_correction_ptr,
+                                                        ev_correction_ptr,
+                                                        black_delta_ptr,
+                                                        diso_averaging,
+                                                        diso_alias_map,
+                                                        diso_frblending,
+                                                        chroma_smooth_mode,
+                                                        isolated_analysis
+                                                            ? 0
+                                                            : processingPlaybackPreviewModeEnabled()
+                                                            ? ((video && video->playback_scale_factor_active > 0)
+                                                                ? video->playback_scale_factor_active
+                                                                : processingPlaybackPreviewScaleFactor())
+                                                            : 0,
+                                                        llrawproc_threads,
+                                                        gpu_export_amaze_admitted,
+                                                        &worker->diso_full20bit_scratch,
+                                                        &gpu_export_state))
                 {
                     gpu_export_trusted_used =
                         llrawproc_gpu_export_try_trusted(&gpu_export_state,
@@ -6280,7 +6528,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 {
                     llrawproc_gpu_export_set_skip_code(
                         llrawproc_gpu_export_refused_state_skip_code(
-                            diso_averaging, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
+                            diso_averaging, gpu_export_amaze_admitted,
+                            LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
                 }
             }
 
@@ -6288,10 +6537,22 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
              && !gpu_export_trusted_used
              && !gpu_playback_prepare_only_used)
             {
+                const int capture_playback_texture =
+                    gpu_playback_input != NULL
+                    && g_llrawproc_gpu_playback_texture_present_preferred;
                 capture_gpu_recon_state =
                     (gpu_export_input != NULL && !gpu_export_trusted_requested)
-                    || (gpu_playback_input != NULL
-                     && g_llrawproc_gpu_playback_texture_present_preferred);
+                    || capture_playback_texture;
+                /* DUALISO-GPU-AMAZE-RECON-CUDA-1: mode 2 (an AMaZE state with its planes) only for a
+                 * verify-mode export frame with no playback texture, and only when admitted. */
+                if (capture_gpu_recon_state
+                 && gpu_export_input != NULL
+                 && !gpu_export_trusted_requested
+                 && !capture_playback_texture
+                 && gpu_export_amaze_admitted)
+                {
+                    capture_gpu_recon_state = 2;
+                }
                 dualiso_debug_set_gpu_recon_state_capture_enabled(capture_gpu_recon_state);
                 dual_iso_recon_ok =
                     diso_get_full20bit(raw_info,
@@ -6374,7 +6635,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     {
                         llrawproc_gpu_export_set_skip_code(
                             llrawproc_gpu_export_refused_state_skip_code(
-                                diso_averaging, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
+                                diso_averaging, gpu_export_amaze_admitted,
+                                LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
                     }
                 }
                 else if (gpu_playback_recon_used)
@@ -6390,7 +6652,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     llrawproc_gpu_export_try_replace(raw_image_buff,
                                                      gpu_export_input,
                                                      raw_image_size,
-                                                     diso_averaging);
+                                                     diso_averaging,
+                                                     gpu_export_amaze_admitted);
                 }
                 free(gpu_export_input);
             }
