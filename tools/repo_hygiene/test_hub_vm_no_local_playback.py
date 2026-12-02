@@ -2717,6 +2717,11 @@ def _hub_host_code_mentions() -> dict[str, set[str]]:
     return found
 
 
+def _machine_shaped_names(names) -> list[str]:
+    """The lint's own $machineNames rule: a hyphenated machine name (virtual-ten, pc-mini3), not localhost / an address / 'hub vm'."""
+    return [n for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n)]
+
+
 class HubHostListCopyCensusTests(unittest.TestCase):
     """HUB-HOSTS-ADD-PC-MINI3-1: a copy of the list that the pins below do not know about would keep the old host set unnoticed."""
 
@@ -2774,6 +2779,17 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertIn(host.lower(), listed, "HostNames")
                 self.assertIn(host.lower(), named.group(1).split("|"), "$hostMarker")
+        # r2 (adversary pass 2 A3): and NOTHING more -- an extra machine name (a retired hub, 'pc-mini1') would refuse a venue's
+        # prompts as local. The machine-shaped names (the lint's own $machineNames rule) EQUAL the json hosts, in both copies.
+        hosts = sorted(h.lower() for h in _config()["hubHosts"])
+        self.assertEqual(hosts, sorted(_machine_shaped_names(listed)), "HostNames machine names != hub-hosts.json hubHosts")
+        self.assertEqual(hosts, sorted(_machine_shaped_names(named.group(1).split("|"))), "$hostMarker names != hub-hosts.json hubHosts")
+
+    def test_red_an_extra_machine_name_in_the_lint_is_not_the_json_host_set(self):
+        hosts = sorted(h.lower() for h in _config()["hubHosts"])
+        extra = sorted(_machine_shaped_names(["localhost", *hosts, "pc-mini1", "hub vm", "127.0.0.1", "::1", "loopback"]))
+        self.assertNotEqual(hosts, extra)
+        self.assertEqual(["virtual-ten"], _machine_shaped_names(["localhost", "virtual-ten", "hub vm", "127.0.0.1", "::1", "loopback"]))
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
@@ -4142,7 +4158,9 @@ class PromptLintTests(unittest.TestCase):
     def test_green_a_longer_machine_name_is_not_the_hub(self):
         # adversary pass 2 A1 on 5182f839: 'pc-mini3' matched the prefix of PC-MINI3-2 and defeated the venue exemption of a routed launch.
         smoke = "tools/profiling/" + SMOKE_SCRIPT
-        for name in ("PC-MINI3-2", "pc-mini3-2", "Virtual-Ten-2", "PC-Mini3-backup"):
+        # adversary pass 3 A1 on 4011520f: a RUN of hyphens (or a hyphen then an underscore) before the next word continues the name too.
+        for name in ("PC-MINI3-2", "pc-mini3-2", "Virtual-Ten-2", "PC-Mini3-backup", "PC-MINI3--2", "PC-MINI3-_x", "virtual-ten--2",
+                     "PC-MINI3---2"):
             with self.subTest(name=name):
                 self.assertEqual([], self._findings(f"{smoke} -Seconds 24 on Bachelor and copy the log to {name}."), name)
                 # (Not asserted: "Run playback locally on Bachelor and <name>." -- E1's closed tail grammar refuses ANY unlisted tail word,
@@ -4151,6 +4169,10 @@ class PromptLintTests(unittest.TestCase):
         for name in ("PC-MINI3", "pc-mini3", "Virtual-Ten"):
             with self.subTest(name=name):
                 self.assertTrue(self._findings(f"Run playback locally on Bachelor and {name}."), name)
+                # r2 (fail safe): hyphens that do NOT run into a word (a dash after the name, a line-end hyphen) leave the name whole.
+                for tail in (".", "-- now.", " -- now.", "-"):
+                    text = f"{smoke} -Seconds 24 on Bachelor and copy the log to {name}{tail}"
+                    self.assertTrue(self._findings(text), text)
 
     def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.

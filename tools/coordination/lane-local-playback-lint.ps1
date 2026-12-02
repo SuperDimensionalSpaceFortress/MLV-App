@@ -641,8 +641,11 @@ function Get-LintPatternSet {
     $hostPreposition = ConvertTo-LintAlternation -Words @($lists.HostPrepositions)
     # HUB-HOSTS-ADD-PC-MINI3-1 (adversary pass 2 A1): a machine name (a hyphenated word like virtual-ten / pc-mini3) is a WHOLE name: a
     # further "-<word>" makes another machine (PC-MINI3-2, virtual-ten-2), never this one. Other names keep the plain (?!\w) end.
+    # r2 (adversary pass 3 A1): a RUN of hyphens before the word continues the name as well (PC-MINI3--2, virtual-ten---x). Hyphens that
+    # do not run into a word ("PC-MINI3-- now", a line-end "PC-MINI3-") leave the name whole, so it still names the hub (fail safe; the
+    # broader (?![\w\-]) end would let those through as no reference at all).
     $machineNames = @($lists.HostNames | Where-Object { $_ -match '^[a-z0-9]+(?:-[a-z0-9]+)+$' })
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "(?!\w)(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-\w)" } else { '(?!\w)' }
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "(?!\w)(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+\w)" } else { '(?!\w)' }
     $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})${hostNameEnd}"
     # A bare `locally` that is not itself routed to a venue ("then run it locally"). The marker's own E1 phrase is excluded, so the scan
     # starting at it does not defeat itself.
