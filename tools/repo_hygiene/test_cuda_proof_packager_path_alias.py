@@ -351,6 +351,33 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertIn("WROTE", out)
         self.assertEqual(summary.read_text(encoding="utf-8"), "released", out)
 
+    # ---- r2 adversary 22e8e96a A1: another run's packet under the same default (stamped) name -----
+
+    def test_r2_default_packet_written_by_another_run_meanwhile_is_not_replaced(self) -> None:
+        run = self.make_run("run-B")
+        # The stub plays run A finishing first: it writes A's packet under every default name this
+        # run could have stamped in the last 30 seconds.
+        repo = self.make_stub_repo(
+            "if ($Json) { $parent = Split-Path -Parent (Split-Path -Parent $SummaryPath); $now = (Get-Date).ToUniversalTime();"
+            " foreach ($s in 0..30) { [System.IO.File]::WriteAllText((Join-Path $parent ('mlvapp-local-cuda-proof-H-' +"
+            " $now.AddSeconds(-$s).ToString('yyyyMMdd-HHmmss') + '.zip')), 'RUN A PACKET') } }")
+        proc = self.package("-RunRoot", str(run), repo=repo)
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        packets = sorted(self.tmp.glob("mlvapp-local-cuda-proof-H-*.zip"))
+        self.assertTrue(packets, out)
+        for packet in packets:
+            self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET", f"{packet.name} was replaced\n{out}")
+
+    def test_r2_default_packet_name_still_packages(self) -> None:
+        run = self.make_run("run-default")
+        proc = self.package("-RunRoot", str(run), repo=self.make_stub_repo(""))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        packets = list(self.tmp.glob("mlvapp-local-cuda-proof-H-*.zip"))
+        self.assertEqual(len(packets), 1)
+        self.assertTrue(packets[0].read_bytes().startswith(b"PK"))
+
     def test_r2_stub_summarizer_without_a_race_still_packages(self) -> None:
         run = self.make_run("plain-run")
         repo = self.make_stub_repo("")

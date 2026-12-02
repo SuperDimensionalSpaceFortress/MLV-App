@@ -318,7 +318,8 @@ else {
 }
 $hostSafe = ($hostSafe -replace '[^A-Za-z0-9_.-]', '-')
 $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMdd-HHmmss")
-if ([string]::IsNullOrWhiteSpace($PacketPath)) {
+$packetDefaulted = [string]::IsNullOrWhiteSpace($PacketPath)
+if ($packetDefaulted) {
     $packetParent = Split-Path -Parent $runRootResolved
     $PacketPath = Join-Path $packetParent "mlvapp-local-cuda-proof-$hostSafe-$stamp.zip"
 }
@@ -348,6 +349,7 @@ $proofPaths = [ordered]@{
 }
 Add-ProofHold -Path $summaryFullPath
 Assert-DistinctProofPaths -Paths $proofPaths
+$packetExistedAtCheck = Test-Path -LiteralPath $packetFullPath
 
 $summarizerResult = Invoke-ProofSummarizer `
     -Repo $root `
@@ -486,6 +488,12 @@ if ($DryRun) {
 $packetParent = Split-Path -Parent $packetFullPath
 if ($packetParent) {
     New-Item -ItemType Directory -Force -Path $packetParent | Out-Null
+}
+# The default name is stamped before the summarizer runs, so a concurrent run on this host can
+# pick the same name (adversary 22e8e96a A1). A default packet that exists, or any packet that
+# appeared after the check above, belongs to another run and is never replaced.
+if ((Test-Path -LiteralPath $packetFullPath) -and ($packetDefaulted -or -not $packetExistedAtCheck)) {
+    throw "Refusing to package: $packetFullPath was written by another run; it is not replaced."
 }
 if (Test-Path -LiteralPath $packetFullPath -PathType Leaf) {
     Remove-Item -LiteralPath $packetFullPath -Force
