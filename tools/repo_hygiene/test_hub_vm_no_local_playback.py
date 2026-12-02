@@ -4139,6 +4139,19 @@ class PromptLintTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual([], self._findings(text), text)
 
+    def test_green_a_longer_machine_name_is_not_the_hub(self):
+        # adversary pass 2 A1 on 5182f839: 'pc-mini3' matched the prefix of PC-MINI3-2 and defeated the venue exemption of a routed launch.
+        smoke = "tools/profiling/" + SMOKE_SCRIPT
+        for name in ("PC-MINI3-2", "pc-mini3-2", "Virtual-Ten-2", "PC-Mini3-backup"):
+            with self.subTest(name=name):
+                self.assertEqual([], self._findings(f"{smoke} -Seconds 24 on Bachelor and copy the log to {name}."), name)
+                # (Not asserted: "Run playback locally on Bachelor and <name>." -- E1's closed tail grammar refuses ANY unlisted tail word,
+                # a longer machine name included, by design (r10); only the host-name defeater is under test here.)
+        # The whole names still defeat the exemption.
+        for name in ("PC-MINI3", "pc-mini3", "Virtual-Ten"):
+            with self.subTest(name=name):
+                self.assertTrue(self._findings(f"Run playback locally on Bachelor and {name}."), name)
+
     def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
         # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.
         probe = self.tmp / "host-mini3.ps1"

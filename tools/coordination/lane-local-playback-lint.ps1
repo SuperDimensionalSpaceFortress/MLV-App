@@ -639,7 +639,11 @@ function Get-LintPatternSet {
     $hostNounEnd = '(?:[\s\-]?vm)?(?!\w)'
     $hostModifier = "(?:(?!(?:${venueWords})${e})[\w'\-]+\s+){0,2}"
     $hostPreposition = ConvertTo-LintAlternation -Words @($lists.HostPrepositions)
-    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})(?!\w)"
+    # HUB-HOSTS-ADD-PC-MINI3-1 (adversary pass 2 A1): a machine name (a hyphenated word like virtual-ten / pc-mini3) is a WHOLE name: a
+    # further "-<word>" makes another machine (PC-MINI3-2, virtual-ten-2), never this one. Other names keep the plain (?!\w) end.
+    $machineNames = @($lists.HostNames | Where-Object { $_ -match '^[a-z0-9]+(?:-[a-z0-9]+)+$' })
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "(?!\w)(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-\w)" } else { '(?!\w)' }
+    $hostRef = "(?i)${b}(?:${hostDeterminer})\s+${hostModifier}(?:${hostNoun})${hostNounEnd}|${b}(?:${hostPreposition})\s+(?:${hostNoun})${hostNounEnd}|${b}(?:${hostName})${hostNameEnd}"
     # A bare `locally` that is not itself routed to a venue ("then run it locally"). The marker's own E1 phrase is excluded, so the scan
     # starting at it does not defeat itself.
     $localDefeater = "(?i)${b}locally${e}(?!\s+(?:${routingLocally})\s+(?:(?:the|a|an)\s+)?${venueLocus})"
@@ -659,7 +663,7 @@ function Get-LintPatternSet {
     # An empty word list would build `(?:)`, which matches everywhere; each name alternative exists only when its list is not empty.
     $hostLocusRef = "(?i)${b}(?:${hostLocusPreposition})\s+(?:(?:${hostDeterminer})\s+${hostModifier})?(?:${hostNoun})${hostNounEnd}"
     if ($plainNames.Count -gt 0) {
-        $hostLocusRef += "|${b}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))(?!\w)"
+        $hostLocusRef += "|${b}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))${hostNameEnd}"
     }
     if ($nounNames.Count -gt 0) {
         $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose))(?!\w)"
