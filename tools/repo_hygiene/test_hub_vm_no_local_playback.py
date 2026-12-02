@@ -2925,18 +2925,21 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
-        # r3: the opening-mark run and name start are interpolated (${hostMarkRun}${hostNameStart}); r2 had a quote-mark class there
-        named = re.search(r"on\\s\+(?:\$\{\w+\}|\[[^\]]*\]\?)*\(\?:([^)]*)\)", marker.group(1))
-        self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
+        # r3: the opening-mark run and name start are interpolated (${hostMarkRun}${hostNameStart}); r2 had a quote-mark class there.
+        # r5 (adversary pass 13 A1): the named alternation is ${hostMarkerNames}, built from its own literal list with -AsciiCase.
+        self.assertRegex(marker.group(1), r"on\\s\+(?:\$\{\w+\})*\(\?:\$\{hostMarkerNames\}\)", "$hostMarker has no named-host alternation")
+        names_line = re.search(r"^\s*\$hostMarkerNames\s*=\s*ConvertTo-LintAlternation\s+-Words\s+@\(([^)]*)\)\s+-AsciiCase\s*$", text, re.MULTILINE)
+        self.assertIsNotNone(names_line, "$hostMarkerNames is not an -AsciiCase alternation of a literal list")
+        named_list = re.findall(r"'([^']+)'", names_line.group(1))
         for host in _config()["hubHosts"]:
             with self.subTest(host=host):
                 self.assertIn(host.lower(), listed, "HostNames")
-                self.assertIn(host.lower(), named.group(1).split("|"), "$hostMarker")
+                self.assertIn(host.lower(), named_list, "$hostMarker")
         # r2 (adversary pass 2 A3): and NOTHING more -- an extra machine name (a retired hub, 'pc-mini1') would refuse a venue's
         # prompts as local. The machine-shaped names (the lint's own $machineNames rule) EQUAL the json hosts, in both copies.
         hosts = sorted(h.lower() for h in _config()["hubHosts"])
         self.assertEqual(hosts, sorted(_machine_shaped_names(listed)), "HostNames machine names != hub-hosts.json hubHosts")
-        self.assertEqual(hosts, sorted(_machine_shaped_names(named.group(1).split("|"))), "$hostMarker names != hub-hosts.json hubHosts")
+        self.assertEqual(hosts, sorted(_machine_shaped_names(named_list)), "$hostMarker names != hub-hosts.json hubHosts")
 
     def test_red_an_extra_machine_name_in_the_lint_is_not_the_json_host_set(self):
         hosts = sorted(h.lower() for h in _config()["hubHosts"])
@@ -7001,6 +7004,46 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         if "powershell.exe" in results:
             self.assertEqual(results["pwsh"], results["powershell.exe"], "powershell.exe and pwsh disagree")
 
+    def test_red_r5_the_prompt_lint_names_the_hub_exactly_when_the_guard_does(self):
+        # Adversary pass 13 A1 on 37851db1: the lint's patterns run under (?i), and .NET regex IgnoreCase folds U+0130 onto 'i' (both
+        # runtimes), so "Run playback on PC-M<U+0130>NI3." was refused as the hub while Test-HubHost said another machine. Differential
+        # over seeded ASCII case spellings and fold-trap letters (U+0130, U+0131, U+212A, U+017F) in every letter position: the lint
+        # refuses "Run playback on <name>." exactly when Test-HubHost and the oracle call <name> a hub host, on both runtimes.
+        cfg = _config()
+        hosts = cfg["hubHosts"]
+        rng = random.Random(20261202 + 13)
+        names = ["PC-MİNI3", "pc-mıni3", "VİRTUAL-TEN"]
+        for h in hosts:
+            for _ in range(6):
+                names.append("".join(c.lower() if rng.random() < 0.5 else c for c in h))
+            for at, c in enumerate(h):
+                if c.isalpha():
+                    for trap in ("İ", "ı", "K", "ſ"):
+                        names.append(h[:at] + trap + h[at + 1:])
+        expect = [_oracle_hub_refuses(n, None, hosts, cfg["ciFixtureOverrideValue"]) for n in names]
+        self.assertEqual([False, False, False], expect[:3])
+        self.assertGreater(sum(expect), 10)
+        with tempfile.TemporaryDirectory(prefix="hubvm-lint-fold-") as tmp:
+            corpus = Path(tmp) / "names.json"
+            corpus.write_text(json.dumps(names), encoding="ascii")
+            probe = Path(tmp) / "probe.ps1"
+            _write_probe(probe, ". " + _psq(LINT_PS1) + "\n"
+                         f"Remove-Item -LiteralPath Env:\\{cfg['ciFixtureOverrideEnv']} -ErrorAction SilentlyContinue\n"
+                         "$names = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                         "foreach ($n in $names) { 'ROW ' + @(Get-LocalPlaybackPromptFindings -Text ('Run playback on ' + $n + '.')).Count + ' '"
+                         " + [int][bool](Test-HubHost -ComputerName $n) }\n")
+            env = dict(os.environ)
+            env.pop(cfg["ciFixtureOverrideEnv"], None)
+            for label, exe in self._runtimes():
+                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                      capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+                rows = [ln.split()[1:] for ln in done.stdout.splitlines() if ln.startswith("ROW ")]
+                self.assertEqual(len(names), len(rows), f"{label}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
+                with self.subTest(runtime=label):
+                    wrong = [(repr(n), int(r[0]) > 0, r[1] == "1", e) for n, r, e in zip(names, rows, expect)
+                             if (int(r[0]) > 0) != e or (r[1] == "1") != e]
+                    self.assertEqual([], wrong, f"{label}: (name, lint refuses, Test-HubHost, oracle)")
+
     def test_host_identity_compares_are_ordinal_in_every_copy(self):
         # Static pin: no linguistic operator decides host identity or the override in a launcher guard or in Test-HubHost.
         cfg = _config()
@@ -7017,6 +7060,11 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
         self.assertIn("[StringComparison]::OrdinalIgnoreCase", code)
         self.assertIn("[StringComparison]::Ordinal)", code)
         self.assertNotRegex(code, r"(?i)-(?:c|i)?(?:contains|in|eq|ne|like|match)\s+\[string\]")
+        # Adversary pass 13 A1: every alternation of host NAMES in the lint folds ASCII case only.
+        name_alts = [ln for ln in _code_lines(LINT_PS1) if "ConvertTo-LintAlternation" in ln
+                     and re.search(r"HostNames|machineNames|plainNames|nounNames|'virtual-ten'|'pc-mini3'", ln)]
+        self.assertGreaterEqual(len(name_alts), 5, "the host-name alternations moved; re-pin this row")
+        self.assertEqual([], [ln.strip() for ln in name_alts if "-AsciiCase" not in ln], "a host-name alternation without -AsciiCase")
 
 
 class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):

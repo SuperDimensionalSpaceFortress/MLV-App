@@ -537,11 +537,26 @@ function Get-LocalPlaybackLintWordLists {
 
 # A regex alternation of literal words, longest first, a space in a word matching any run of white space.
 function ConvertTo-LintAlternation {
-    param([string[]]$Words, [switch]$Loose)
+    param([string[]]$Words, [switch]$Loose, [switch]$AsciiCase)
     $sorted = @($Words | Sort-Object -Property @{ Expression = { $_.Length }; Descending = $true })
     # -Loose (host vocabulary): a space also matches a hyphen or nothing, so "hub vm" is hub-VM, HUB-VM, hub VM and hubvm.
     $gap = if ($Loose) { '[\s\-]*' } else { '\s+' }
-    return (($sorted | ForEach-Object { [regex]::Escape($_).Replace('\ ', $gap) }) -join '|')
+    if (-not $AsciiCase) { return (($sorted | ForEach-Object { [regex]::Escape($_).Replace('\ ', $gap) }) -join '|') }
+    # -AsciiCase (host NAMES; HUB-HOSTS-ADD-PC-MINI3-1 r5, adversary pass 13 A1): the patterns run under (?i), and .NET regex IgnoreCase
+    # also folds U+0130 (capital I with dot above) onto 'i' and U+212A (Kelvin sign) onto 'k', on PS 5.1 and PS 7 alike, so the text
+    # 'PC-M<U+0130>NI3' read as the hub while Test-HubHost (OrdinalIgnoreCase) calls that name another machine. Each ASCII letter is
+    # spelled [Xx] and the alternation sits inside (?-i:...), so a name matches ignoring ASCII case only, as the host guards compare.
+    if ($sorted.Count -eq 0) { return '' }
+    $alternatives = foreach ($w in $sorted) {
+        $piece = foreach ($ch in ([string]$w).ToCharArray()) {
+            $code = [int]$ch
+            if ($code -eq 32) { $gap }
+            elseif (($code -ge 65 -and $code -le 90) -or ($code -ge 97 -and $code -le 122)) { '[' + [char]::ToUpperInvariant($ch) + [char]::ToLowerInvariant($ch) + ']' }
+            else { [regex]::Escape([string]$ch) }
+        }
+        -join $piece
+    }
+    return '(?-i:' + (@($alternatives) -join '|') + ')'
 }
 
 # r11 (NA2-RULE4-PER-LAUNCHER-SCOPE-1, merge_group 39021953705 timed the coordination step out): no behaviour change, only cost.
@@ -710,11 +725,13 @@ function Get-LintPatternSet {
     $hostGlueEnd = "(?>${hostGlue}*)(?!${hostWord})"
     # r4 (adversary pass 11 A1 on 0d092249): a hyphen run into ANY glue continues the name, a combining mark as well as a Pc
     # ("PC-MINI3-<U+0300>x", "PC-MINI3--<U+FE0F>x" are other machines, like "PC-MINI3-_x"); r3 named Pc only.
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+(?:${hostWord}|${hostGlue}))" } else { $hostGlueEnd }
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames -AsciiCase)))-+(?:${hostWord}|${hostGlue}))" } else { $hostGlueEnd }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
     # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks, at
     # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${b}on\s+${hostMarkRun}${hostNameStart}(?:virtual-ten|pc-mini3)${hostNameEnd}"
+    # r5 (adversary pass 13 A1): the named hosts fold ASCII case only (-AsciiCase), never U+0130 / U+212A.
+    $hostMarkerNames = ConvertTo-LintAlternation -Words @('virtual-ten', 'pc-mini3') -AsciiCase
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${b}on\s+${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"
@@ -726,7 +743,7 @@ function Get-LintPatternSet {
     # or a name. A hyphen after the noun does not end the reference (hub-VM, HUB-VM-side).
     $hostDeterminer = ConvertTo-LintAlternation -Words @($lists.HostDeterminers)
     $hostNoun = ConvertTo-LintAlternation -Words @($lists.HostNouns) -Loose
-    $hostName = ConvertTo-LintAlternation -Words @($lists.HostNames) -Loose
+    $hostName = ConvertTo-LintAlternation -Words @($lists.HostNames) -Loose -AsciiCase
     $hostNounEnd = '(?:[\s\-]?vm)?(?!\w)'
     $hostModifier = "(?:(?!(?:${venueWords})${e})[\w'\-]+\s+){0,2}"
     $hostPreposition = ConvertTo-LintAlternation -Words @($lists.HostPrepositions)
@@ -751,10 +768,10 @@ function Get-LintPatternSet {
     # An empty word list would build `(?:)`, which matches everywhere; each name alternative exists only when its list is not empty.
     $hostLocusRef = "(?i)${b}(?:${hostLocusPreposition})\s+(?:(?:${hostDeterminer})\s+${hostModifier})?(?:${hostNoun})${hostNounEnd}"
     if ($plainNames.Count -gt 0) {
-        $hostLocusRef += "|${hostNameOpen}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose))${hostNameEnd}"
+        $hostLocusRef += "|${hostNameOpen}(?:$(ConvertTo-LintAlternation -Words $plainNames -Loose -AsciiCase))${hostNameEnd}"
     }
     if ($nounNames.Count -gt 0) {
-        $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose))(?!\w)"
+        $hostLocusRef += "|(?<!${b}(?:${destinationPreposition})\s+(?:${hostDeterminer})\s+)${b}(?:$(ConvertTo-LintAlternation -Words $nounNames -Loose -AsciiCase))(?!\w)"
     }
     $hostDefeatersLaunch = @($hostMarker, $hereDefeater, $hostLocusRef)
     # C1 (Test-CompileStepLocally): the text before `locally` ends in a compile step, and a launch clause elsewhere in the sentence is a
