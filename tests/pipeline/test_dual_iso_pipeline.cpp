@@ -3744,6 +3744,229 @@ TEST(DualIsoPipeline, GpuExportTelemetryIsIdleWhenGpuExportIsDisabled)
     assert_gpu_export_telemetry_idle(LLRP_GPU_EXPORT_SKIP_DISABLED);
 }
 
+// EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 (T2): the CDNG export profile carries the GPU Dual-ISO recon configure
+// outcome per frame and in its summary, beside the gpu_export_* keys, which stay as they were.
+extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
+
+static QJsonObject read_export_profile_json(const QString & profile_path)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(read_all_bytes(profile_path));
+    if (!doc.isObject()) return QJsonObject();
+    return doc.object();
+}
+
+static const char * const kGpuReconSummaryFrameCountKeys[] = {
+    "gpu_recon_configure_evaluated_frames",
+    "gpu_recon_cache_hit_frames",
+    "gpu_recon_set_iso_pattern_frames",
+    "gpu_recon_set_clip_frames",
+    "gpu_recon_set_luts_frames",
+    "gpu_recon_configure_failed_frames",
+};
+
+static const char * const kGpuReconSetClipReasonKeys[] = { "first", "dims", "pattern", "levels" };
+
+static void assert_gpu_recon_summary_keys_present(const QJsonObject & root)
+{
+    for (const char * key : kGpuReconSummaryFrameCountKeys) {
+        std::printf("[export-recon-cache] summary %s=%d\n", key,
+                    root.value(QLatin1String(key)).toInt(-1));
+        ASSERT_TRUE(root.contains(QLatin1String(key)));
+        ASSERT_TRUE(root.value(QLatin1String(key)).isDouble());
+    }
+    ASSERT_TRUE(root.value(QStringLiteral("gpu_recon_set_clip_reason_counts")).isObject());
+    const QJsonObject reasons = root.value(QStringLiteral("gpu_recon_set_clip_reason_counts")).toObject();
+    ASSERT_EQ(4, static_cast<int>(reasons.size()));
+    for (const char * key : kGpuReconSetClipReasonKeys) {
+        ASSERT_TRUE(reasons.contains(QLatin1String(key)));
+        ASSERT_TRUE(reasons.value(QLatin1String(key)).isDouble());
+    }
+}
+
+static void assert_gpu_recon_frame_keys_present(const QJsonObject & frame)
+{
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_configure_evaluated")).isBool());
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_cache_hit")).isBool());
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).isBool());
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_clip_reason")).isString());
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_luts")).isBool());
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_configure_failed")).isBool());
+}
+
+// A CPU-only export: every new key is present and reports nothing; every gpu_export_* key keeps its CPU-only value.
+TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersAreZeroForACpuOnlyExport)
+{
+    ScopedDngExportProfilerReset profiler_guard;
+    qunsetenv("MLVAPP_GPU_EXPORT");
+    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+    qunsetenv("MLVAPP_GPU_EXPORT_DLL");
+    ASSERT_EQ(1, llrpResetGpuExportRunForTesting());
+
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    const QString dng_path = temp_dir.filePath(QStringLiteral("cpu-only-recon-cache.dng"));
+    const QString profile_path = temp_dir.filePath(QStringLiteral("cpu-only-recon-cache.json"));
+    const QByteArray bytes =
+        export_tiny_dng_for_profiler_gate(UNCOMPRESSED_RAW, true, dng_path, profile_path);
+    clear_export_stage_profiler_env();
+    ASSERT_TRUE(!bytes.isEmpty());
+
+    const QJsonObject root = read_export_profile_json(profile_path);
+    ASSERT_FALSE(root.isEmpty());
+    const int frame_count = root.value(QStringLiteral("frame_count")).toInt(-1);
+    ASSERT_TRUE(frame_count >= 1);
+
+    assert_gpu_recon_summary_keys_present(root);
+    for (const char * key : kGpuReconSummaryFrameCountKeys) {
+        ASSERT_EQ(0, root.value(QLatin1String(key)).toInt(-1));
+    }
+    const QJsonObject reasons = root.value(QStringLiteral("gpu_recon_set_clip_reason_counts")).toObject();
+    for (const char * key : kGpuReconSetClipReasonKeys) {
+        ASSERT_EQ(0, reasons.value(QLatin1String(key)).toInt(-1));
+    }
+
+    // the gpu_export_* keys are unchanged by this card: CPU-only values
+    ASSERT_EQ(0, root.value(QStringLiteral("gpu_export_attempted_frames")).toInt(-1));
+    ASSERT_EQ(0, root.value(QStringLiteral("gpu_export_replaced_frames")).toInt(-1));
+    ASSERT_EQ(0, root.value(QStringLiteral("gpu_export_trusted_frames")).toInt(-1));
+    ASSERT_EQ(0, root.value(QStringLiteral("gpu_export_allocated_bytes_valid_frames")).toInt(-1));
+    ASSERT_EQ(0, root.value(QStringLiteral("gpu_export_max_allocated_bytes")).toInt(-1));
+    ASSERT_EQ(frame_count, root.value(QStringLiteral("gpu_export_skipped_frames")).toInt(-1));
+    const QJsonObject skip_reasons = root.value(QStringLiteral("gpu_export_skip_reason_counts")).toObject();
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_COUNT - 1, static_cast<int>(skip_reasons.size()));
+    ASSERT_EQ(frame_count, skip_reasons.value(QStringLiteral("disabled")).toInt(-1));
+
+    const QJsonArray frames = root.value(QStringLiteral("frames")).toArray();
+    ASSERT_EQ(frame_count, static_cast<int>(frames.size()));
+    for (const QJsonValue & value : frames) {
+        const QJsonObject frame = value.toObject();
+        assert_gpu_recon_frame_keys_present(frame);
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_configure_evaluated")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_cache_hit")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).toBool(true));
+        ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_clip_reason")).toString()
+                    == QStringLiteral("none"));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_set_luts")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_configure_failed")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_export_attempted")).toBool(true));
+        ASSERT_EQ(0, frame.value(QStringLiteral("gpu_export_rc")).toInt(-1));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_export_replaced")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_export_trusted")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_export_allocated_bytes_valid")).toBool(true));
+        ASSERT_EQ(0, frame.value(QStringLiteral("gpu_export_allocated_bytes")).toInt(-1));
+        ASSERT_EQ(static_cast<int>(LLRP_GPU_EXPORT_SKIP_DISABLED),
+                  frame.value(QStringLiteral("gpu_export_skip_code")).toInt(-1));
+        ASSERT_TRUE(frame.value(QStringLiteral("gpu_export_skip_reason")).toString()
+                    == QStringLiteral("disabled"));
+    }
+}
+
+// A trusted GPU export of two frames on the in-process fake backend: frame 0 configures in full (reason "first"),
+// and the summary counts are the sums of the per-frame values.
+TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersReportAFakeBackendExport)
+{
+    ScopedDngExportProfilerReset profiler_guard;
+    qunsetenv("MLVAPP_GPU_EXPORT");
+    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+    qunsetenv("MLVAPP_GPU_EXPORT_DLL");
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+    ASSERT_EQ(1, llrpResetGpuExportRunForTesting());
+
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    const QString profile_path = temp_dir.filePath(QStringLiteral("fake-gpu-recon-cache.json"));
+    qputenv("MLVAPP_EXPORT_STAGE_PROFILER", QByteArrayLiteral("1"));
+    qputenv("MLVAPP_EXPORT_STAGE_PROFILE_FILE", profile_path.toLocal8Bit());
+    qputenv("MLVAPP_EXPORT_STAGE_PROFILE_BUILD_ID", QByteArrayLiteral("pipeline-test"));
+
+    {
+        MlvPipelineFixture fixture;
+        assert_fixture_ready(fixture);
+        configure_gpu_export_supported_dual_iso(fixture);
+        std::vector<uint16_t> warm = fixture.renderFrame16(0, 1);
+        ASSERT_TRUE(!warm.empty());
+
+        ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+        qputenv("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+        qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+
+        int32_t par[4] = { 1, 1, 1, 1 };
+        dngObject_t * dng = initDngObject(fixture.video(), UNCOMPRESSED_RAW, 1.0, par);
+        ASSERT_TRUE(dng != nullptr);
+        for (uint32_t f = 0; f < 2; ++f) {
+            const QString dng_path = temp_dir.filePath(QStringLiteral("fake-gpu-%1.dng").arg(f));
+            QByteArray dng_path_bytes = dng_path.toLocal8Bit();
+            ASSERT_EQ(0, saveDngFrame(fixture.video(), dng, f, dng_path_bytes.data(), nullptr));
+        }
+        freeDngObject(dng);
+    }
+    qunsetenv("MLVAPP_GPU_EXPORT");
+    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+    clear_export_stage_profiler_env();
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+
+    const QJsonObject root = read_export_profile_json(profile_path);
+    ASSERT_FALSE(root.isEmpty());
+    assert_gpu_recon_summary_keys_present(root);
+    const QJsonArray frames = root.value(QStringLiteral("frames")).toArray();
+    ASSERT_EQ(2, static_cast<int>(frames.size()));
+    ASSERT_EQ(2, root.value(QStringLiteral("gpu_export_attempted_frames")).toInt(-1));
+
+    int evaluated = 0, hits = 0, patterns = 0, clips = 0, luts = 0, failed = 0;
+    int reason_counts[4] = { 0, 0, 0, 0 };
+    for (const QJsonValue & value : frames) {
+        const QJsonObject frame = value.toObject();
+        assert_gpu_recon_frame_keys_present(frame);
+        const QString reason = frame.value(QStringLiteral("gpu_recon_set_clip_reason")).toString();
+        std::printf("[export-recon-cache] frame %d: evaluated=%d hit=%d set_iso_pattern=%d set_clip_reason=%s "
+                    "set_luts=%d failed=%d\n",
+                    frame.value(QStringLiteral("frame_index")).toInt(-1),
+                    frame.value(QStringLiteral("gpu_recon_configure_evaluated")).toBool() ? 1 : 0,
+                    frame.value(QStringLiteral("gpu_recon_cache_hit")).toBool() ? 1 : 0,
+                    frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).toBool() ? 1 : 0,
+                    reason.toLocal8Bit().constData(),
+                    frame.value(QStringLiteral("gpu_recon_set_luts")).toBool() ? 1 : 0,
+                    frame.value(QStringLiteral("gpu_recon_configure_failed")).toBool() ? 1 : 0);
+        evaluated += frame.value(QStringLiteral("gpu_recon_configure_evaluated")).toBool() ? 1 : 0;
+        hits += frame.value(QStringLiteral("gpu_recon_cache_hit")).toBool() ? 1 : 0;
+        patterns += frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).toBool() ? 1 : 0;
+        luts += frame.value(QStringLiteral("gpu_recon_set_luts")).toBool() ? 1 : 0;
+        failed += frame.value(QStringLiteral("gpu_recon_configure_failed")).toBool() ? 1 : 0;
+        if (reason != QStringLiteral("none")) ++clips;
+        for (int r = 0; r < 4; ++r) {
+            if (reason == QLatin1String(kGpuReconSetClipReasonKeys[r])) ++reason_counts[r];
+        }
+        // a hit is exactly an evaluated frame with no configure call
+        const bool any_call = frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).toBool()
+            || reason != QStringLiteral("none")
+            || frame.value(QStringLiteral("gpu_recon_set_luts")).toBool();
+        ASSERT_EQ(frame.value(QStringLiteral("gpu_recon_configure_evaluated")).toBool() && !any_call,
+                  frame.value(QStringLiteral("gpu_recon_cache_hit")).toBool());
+    }
+    const QJsonObject first = frames.first().toObject();
+    ASSERT_TRUE(first.value(QStringLiteral("gpu_recon_configure_evaluated")).toBool(false));
+    ASSERT_FALSE(first.value(QStringLiteral("gpu_recon_cache_hit")).toBool(true));
+    ASSERT_TRUE(first.value(QStringLiteral("gpu_recon_set_clip_reason")).toString() == QStringLiteral("first"));
+    ASSERT_TRUE(first.value(QStringLiteral("gpu_recon_set_luts")).toBool(false));
+    ASSERT_TRUE(frames.at(1).toObject().value(QStringLiteral("gpu_recon_configure_evaluated")).toBool(false));
+    ASSERT_TRUE(frames.at(1).toObject().value(QStringLiteral("gpu_recon_set_clip_reason")).toString()
+                != QStringLiteral("first"));
+
+    ASSERT_EQ(2, evaluated);
+    ASSERT_EQ(evaluated, root.value(QStringLiteral("gpu_recon_configure_evaluated_frames")).toInt(-1));
+    ASSERT_EQ(hits, root.value(QStringLiteral("gpu_recon_cache_hit_frames")).toInt(-1));
+    ASSERT_EQ(patterns, root.value(QStringLiteral("gpu_recon_set_iso_pattern_frames")).toInt(-1));
+    ASSERT_EQ(clips, root.value(QStringLiteral("gpu_recon_set_clip_frames")).toInt(-1));
+    ASSERT_EQ(luts, root.value(QStringLiteral("gpu_recon_set_luts_frames")).toInt(-1));
+    ASSERT_EQ(failed, root.value(QStringLiteral("gpu_recon_configure_failed_frames")).toInt(-1));
+    const QJsonObject reasons = root.value(QStringLiteral("gpu_recon_set_clip_reason_counts")).toObject();
+    for (int r = 0; r < 4; ++r) {
+        ASSERT_EQ(reason_counts[r], reasons.value(QLatin1String(kGpuReconSetClipReasonKeys[r])).toInt(-1));
+    }
+    ASSERT_EQ(1, reasons.value(QStringLiteral("first")).toInt(-1));
+}
+
 // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T2): the per-frame profile JSON writes skip
 // codes by number (dng.c "gpu_export_skip_code"), so the enum is append-only.
 static_assert(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE == 10, "skip codes are append-only");
