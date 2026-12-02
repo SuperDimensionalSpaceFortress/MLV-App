@@ -38,7 +38,8 @@
     "PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1": { "bachelor": "acceptance", "ultra-magnus": "supplementary" },
     "PLAYBACK-CPU-OMP-CAP-ABOVE-16-1": { "bachelor": "acceptance", "ultra-magnus": "supplementary" },
     "BACHELOR-1457-CPU-HEADROOM-UTIL-SPECS-1": { "bachelor": "acceptance", "ultra-magnus": "supplementary" },
-    "PLAYBACK-LOOK-ASSIST-ONOFF-AB-1": { "bachelor": "acceptance", "ultra-magnus": "supplementary" }
+    "PLAYBACK-LOOK-ASSIST-ONOFF-AB-1": { "bachelor": "acceptance", "ultra-magnus": "supplementary" },
+    "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1": { "bachelor": "acceptance", "ultra-magnus": "supplementary" }
   },
   "defaultRole": "supplementary",
   "ownerFootage": {

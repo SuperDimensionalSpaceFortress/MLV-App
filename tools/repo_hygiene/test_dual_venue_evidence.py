@@ -362,6 +362,10 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *EVERY_FRAME_OLDEST_FIRST_LEGS)
 # test_la_onoff_ab_leg pins its shape and criteria.
 LA_OFF_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-off.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
+# PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1: the capture-free Look-Assist-ON arm of that A/B (a speed leg with generatorArgs.forceLookAssist true and the
+# cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
+LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
+SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9603,6 +9607,11 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
             elif spec["card"] == "HFR-NATIVE-60FPS-FULLRES-1":   # the Look Assist ON control of the native s1 pair (its -nola twin is classic)
                 self.assert_hfr_native_s1_flavored_leg(spec, path.name)
+            elif spec["card"] == "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1":   # the capture-free ON arm of the t16 windowed s1 -teampart Look Assist A/B
+                self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertEqual(spec["legType"], "speed", path.name)
+                self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
@@ -9882,7 +9891,9 @@ NO_PACE_TWIN_BY_DESIGN = {
        for mode in ("fullscreen", "windowed") for scale in (1, 2, 4)},
     # PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1: the OpenMP team-size sweep arms (t16 / t8 / t4) and the LIGHT utilisation-sampler twin (util-light) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size / utilisation-sampler A/B arm of the s1 team-partition source: its figures compare it with that source on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
-       for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")},
+       for mode in ("fullscreen", "windowed") for arm in ("t16", "t8", "t4", "util-light")
+       # PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1 r2: windowed t16 now has its capture-free LA-on pace twin (-la-on), so it leaves this list
+       if (mode, arm) != ("windowed", "t16")},
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
@@ -25303,7 +25314,7 @@ class TeamPartitionLegSpecTests(unittest.TestCase):
 
     def test_no_other_leg_sets_the_keys(self) -> None:
         for path in sorted((DV / "legs").glob("*.json")):
-            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS:   # (the sweep and cap twins and the LA-off twin of t16 set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin..., test_la_onoff_ab_leg)
+            if "legs/" + path.name in TEAMPART_LEGS or "legs/" + path.name in OMP_SWEEP_LEGS or "legs/" + path.name in OMP_CAP_LEGS or "legs/" + path.name in LA_OFF_TWIN_LEGS or "legs/" + path.name in LA_ON_PACE_TWIN_LEGS:   # (the sweep and cap twins and the LA-off and LA-on pace twins of t16 set them on purpose: test_each_omp_sweep_twin..., test_each_omp_cap_twin..., test_la_onoff_ab_leg)
                 continue
             with self.subTest(leg=path.name):
                 ga = json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}
