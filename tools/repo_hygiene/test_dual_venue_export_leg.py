@@ -5467,7 +5467,12 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         unmarked not_attempted runs, one each, beside the render's leaves only, read PASS with the applied class: the count is per frame, over every record set aside,
         never per span. (2) The earlier-decode set-aside (every record before the render-decode raw_uint16, through the last llrawproc run) in a log with no outcome
         marker: disk_read 1 and 100 set aside beside the render's raw_uint16 9 read PASS (no class). Both INVALID typed DUALISO_OTHER_RUN_SPAN_AMBIGUOUS. Controls: the
-        same shapes with one read set aside PASS."""
+        same shapes with one read set aside PASS.
+        (r3, forced companion of hub ruling 20261202T1848Z option (a), adversary 1d41caaa A1: the earlier-decode set-aside applies only to a log that carries the
+        applied signal, so (2) is pinned on a log whose earlier decode closes with its not_attempted marker and whose render run carries its applied marker and its
+        render-decode mark (a build of this head writes both; without the mark the frame is DUALISO_RENDER_MARK_MISSING): the reads before the render-decode
+        raw_uint16 lie in the earlier decode's span (earlierEnd) and in its unmarked run, and are set aside. The MARKER-FREE shapes read as the base reader read them: every
+        record summed (raw_uint16 9 + 9 = 18, llrawproc 1 + 31 = 32, disk_read 1 + 100 = 101), which the base's mean containment refuses inside debayered_frame 40.)"""
         head = ExportRenderPipeTimingTests.head_sha()
         t = self.R9_TAG
         tail = [f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000", f"{t}export_pipe_write ms=10.000",
@@ -5485,12 +5490,22 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         # (the legacy shape carries no outcome marker, which a build of this head refuses as EXPORT_PROFILE_ABSENT; it is read as the fixtures' older build's)
         older = {"buildId": BUILD_ID}
         agrees = [{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}]
+        # (r3: the same earlier decode and render run, each closed by its outcome marker -- the applied signal -- and the render's run by its render-decode mark)
+        marked_cache = legacy_cache + [f"{t}llrawproc_dual_iso_not_attempted ms=0.000"]
+        marked_render = legacy_render + [f"{t}llrawproc_dual_iso_applied ms=0.000", f"{t}llrawproc_dual_iso_render ms=0.000"]
         rows = {"raw_uint16 1 and 100 split over two unmarked runs": (one([f"{t}raw_uint16 ms=1.000"] + cache + [f"{t}raw_uint16 ms=100.000"] + cache + render + tail, agrees), "raw_uint16"),
-                "legacy log: disk_read 1 and 100 before the render-decode raw_uint16": (one([f"{t}raw_uint16_disk_read ms=1.000", f"{t}raw_uint16_disk_read ms=100.000"]
-                                                                                             + legacy_cache + legacy_render + tail, [], **older), "raw_uint16_disk_read")}
+                "marked log: disk_read 1 and 100 before the render-decode raw_uint16": (one([f"{t}raw_uint16_disk_read ms=1.000", f"{t}raw_uint16_disk_read ms=100.000"]
+                                                                                             + marked_cache + marked_render + tail, agrees), "raw_uint16_disk_read")}
         controls = {"one raw_uint16 in one unmarked run, then another run with none": one([f"{t}raw_uint16 ms=1.000"] + cache + cache + render + tail, agrees),
-                    "legacy log: one disk_read before the render-decode raw_uint16": one([f"{t}raw_uint16_disk_read ms=100.000"] + legacy_cache + legacy_render + tail, [], **older)}
-        proc, got = evidence_cases([c for c, _ in rows.values()] + list(controls.values()))
+                    "marked log: one disk_read before the render-decode raw_uint16": one([f"{t}raw_uint16_disk_read ms=100.000"] + marked_cache + marked_render + tail, agrees)}
+        # (r3: the MARKER-FREE shapes, read as the base reader read them -- summed whole, never set aside -- with the disk_read sum each one stores)
+        base_containment = ("EXPORT_STAGE_CONTAINMENT_MISMATCH: the disjoint stages raw_uint16 + llrawproc total 50.000 ms (mean) inside debayered_frame mean 40 ms, "
+                            "so their shares are of work this run's frames do not hold")
+        legacy = {"legacy log: disk_read 1 and 100 before the render-decode raw_uint16": (one([f"{t}raw_uint16_disk_read ms=1.000", f"{t}raw_uint16_disk_read ms=100.000"]
+                                                                                               + legacy_cache + legacy_render + tail, [], **older), 101.0),
+                  "legacy log: one disk_read before the render-decode raw_uint16": (one([f"{t}raw_uint16_disk_read ms=100.000"] + legacy_cache + legacy_render + tail, [], **older),
+                                                                                    100.0)}
+        proc, got = evidence_cases([c for c, _ in rows.values()] + list(controls.values()) + [c for c, _ in legacy.values()])
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         for g, (name, (_, stage)) in zip(got, rows.items()):
             with self.subTest(row=name):
@@ -5500,6 +5515,13 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         for g, name in zip(got[len(rows):], controls):
             with self.subTest(control=name):
                 self.assertEqual((g["outcome"], g["problems"]), ("PASS", []), g)
+        for g, (name, (_, disk)) in zip(got[len(rows) + len(controls):], legacy.items()):
+            with self.subTest(base_reading=name):
+                st = g["stages"]["rows"]
+                self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoClassAgrees"]), ("INVALID", [base_containment], None), g)
+                self.assertEqual((st["raw_uint16"]["meanMs"], st["llrawproc"]["meanMs"], st["llrawproc_dual_iso"]["meanMs"], st["raw_uint16_disk_read"]["meanMs"],
+                                  st["raw_uint16_disk_read"]["samples"]), (18.0, 32.0, 30.0, disk, 1), st)
+        self.assertEqual(len(got), len(rows) + len(controls) + len(legacy))
 
     def test_r9_adversary_8a5659ed_a1_a_render_record_inside_an_earlier_decodes_span_is_never_set_aside(self) -> None:
         """adversary 8a5659ed A1: debayered_frame 1 (sibling: processing 80000000) written before a cache thread's run (raw_uint16 9, llrawproc 1, its not_attempted
