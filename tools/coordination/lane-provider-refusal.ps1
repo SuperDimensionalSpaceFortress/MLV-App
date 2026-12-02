@@ -68,6 +68,9 @@ function Get-RefusalKinds {
     return $found.ToArray()
 }
 
+# Kinds a provider reports ONLY instead of an answer (see Get-ProviderRefusal): an answer line naming one is not refusal text.
+$script:LANE_NO_ANSWER_REFUSAL_KINDS = @('provider-content-filter')
+
 function Get-RefusalKind {
     param([AllowEmptyString()][AllowNull()][string]$Line)
     $all = @(Get-RefusalKinds -Line $Line)
@@ -833,12 +836,17 @@ function Get-ProviderRefusal {
     # answer whose every line occurs verbatim in the prompt is what was asked for (Test-LaneAnswerIsRequestedOutput).
     # Named residual: a prompt that quotes a refusal line verbatim, answered by a provider that genuinely refuses with
     # exactly that line at exit 0, is read as complete (no recorded codex refusal exits 0 with a prompt-contained answer).
+    # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r1 (adversary A1): a NO-ANSWER kind never names an answer line's kind. The
+    # content filter refuses the response itself: every measured refusal (fleet-runs\review-pr880-sol-r1-20261121T0825Z,
+    # review-adversary-APP-PLAY-SCAN-PINNED-CAPTURE-GUARD-1-r1-d1708af1) has an empty stdout. So an answer that IS the
+    # sentence is a lane that answered (it printed a historical stderr line it was asked to print), even when its own
+    # stderr carries the same line as tool output; the kind is read from stderr only when there is no answer.
     $answerKinds = $null
     if (Test-LaneAnswerHasSubstance -Answer $Answer) {
         $ansLines = @((Split-LaneLines -Text $Answer) | Where-Object { Test-LaneAnswerHasSubstance -Answer $_ })
         $answerKinds = New-Object System.Collections.Generic.List[string]
         foreach ($al in $ansLines) {
-            $aks = @(if (Test-LaneErrorFramedLine -Line $al -AnswerLine) { Get-RefusalKinds -Line $al })
+            $aks = @(if (Test-LaneErrorFramedLine -Line $al -AnswerLine) { Get-RefusalKinds -Line $al | Where-Object { $script:LANE_NO_ANSWER_REFUSAL_KINDS -cnotcontains $_ } })
             if ($aks.Count -eq 0) { return $null }
             foreach ($ak in $aks) { if (-not $answerKinds.Contains($ak)) { $answerKinds.Add($ak) } }
         }

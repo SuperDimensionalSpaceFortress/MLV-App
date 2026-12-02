@@ -2890,6 +2890,21 @@ def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp
     prompt = "Classify this stderr line:\n" + REAL_CODEX_CONTENT_FILTER_LINE
     echoed = "OpenAI Codex v0.168.0\n--------\nuser\n" + prompt + "\ncodex\ntokens used\n12\n"
     assert _classify(tmp_path, echoed, "codex", prompt=prompt, answer="") is None
+    # 6. adversary r1 A1 (introduced): an exit-0 lane asked to print a historical stderr line answers with exactly the
+    # ERROR-framed sentence, and its own stderr carries the same line as tool output. The prompt does not contain the
+    # line, so the requested-output exemption does not apply; the content filter is a NO-ANSWER kind (every measured
+    # refusal: empty stdout), so an answer is never content-filter corroboration. Complete, not refused, exit 0.
+    a1_line = ("ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your "
+               "request.")
+    a1_prompt = "Print the first line of sol-001.err.txt verbatim."
+    a1_stderr = "exec\npwsh -Command Get-Content sol-001.err.txt\n" + a1_line + "\ntokens used\n"
+    assert _classify(tmp_path, a1_stderr, "codex", prompt=a1_prompt, answer=a1_line) is None
+    for answer in (a1_line, REAL_CODEX_CONTENT_FILTER_LINE, a1_line + "\n" + REAL_CODEX_CONTENT_FILTER_LINE_ASCII):
+        for last, stdout in _r8_deliveries(answer):
+            w = _run_invoke_lane_codex_wiring(tmp_path, last, stdout, a1_stderr + REAL_CODEX_CONTENT_FILTER_LINE + "\n",
+                                              a1_prompt, receipt=True)
+            assert w["refusal"] is None, (answer, last, stdout, w)
+            assert w["state"] == "complete" and w["exit"] == 0, (answer, w)
     # 5. claude: a SUCCESSFUL envelope that quotes the sentence is not a refusal (text never classifies is_error=false).
     env = json.dumps({"type": "result", "subtype": "success", "is_error": False,
                       "result": "codex said: " + REAL_CODEX_CONTENT_FILTER_LINE}) + "\n"
