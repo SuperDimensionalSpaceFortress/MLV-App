@@ -2734,18 +2734,25 @@ function Invoke-VenueBoundedProcess {
     # instruction and the job proves the tree. No child created (Start-DvGitInJob's $null), no native type, or no job: Process.Start and the listing proof, as before. A child that was
     # created but not started cleanly is already terminated with its job: one that failed before its resume (DV_GIT_START_FAILED, DV_GIT_JOB_ASSIGN_FAILED, DV_GIT_RESUME_FAILED) never
     # ran a single instruction, so the Process.Start fallback starts it once; one that failed after it (DV_GIT_STREAM_FAILED) did run, and the call throws rather than run it twice.
+    # r2 fix 2 (adversary A1 on ca536acd): the start may be held up (scheduling, a slow CreateProcessW) past the call's allowance; the root is then never resumed (-BeforeResume reads
+    # the call's ONE clock against its absolute bound, DV_GIT_RESUME_REFUSED) and the fallback Process.Start re-reads it too, so nothing is started after the allowance: both end as the
+    # typed not-started refusal above (started=$false, timedOut=$true, killConfirmed=$false).
+    $notStarted = [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' }
+    $resumeInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
     $job = [IntPtr]::Zero; $jobProof = $false; $started = $null
     if ($jobReady) {
         try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
         if ($job -ne [IntPtr]::Zero) {
-            try { $started = & $script:VenueDvRunner { param($j, $s) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s } } $job $psi } catch { $started = $null }
+            try { $started = & $script:VenueDvRunner { param($j, $s, $b) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b } } $job $psi $resumeInTime } catch { $started = $null }
             if ($null -ne $started -and $null -ne $started.Failure) {
+                if ($started.Failure -ceq 'DV_GIT_RESUME_REFUSED') { [MlvVenueBoundedJob]::Close($job); return $notStarted }
                 if ($started.Failure -ceq 'DV_GIT_STREAM_FAILED') { [MlvVenueBoundedJob]::Close($job); throw "VENUE_BOUNDED_START_FAILED the root ran but its output could not be read; it was terminated with its job ($($started.Detail))" }
                 $started = $null
             }
             if ($null -eq $started) { [MlvVenueBoundedJob]::Close($job); $job = [IntPtr]::Zero } else { $jobProof = $true }
         }
     }
+    if (-not $jobProof -and -not (& $resumeInTime)) { return $notStarted }
     if ($jobProof) {
         # Start-DvGitInJob closed the child's stdin (it reads EOF at once, as the Close() below gives it). Both streams are decoded as Process.Start decodes them: the console's output code page.
         $p = $started.Process

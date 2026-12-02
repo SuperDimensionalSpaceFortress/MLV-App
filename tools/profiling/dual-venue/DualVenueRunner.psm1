@@ -382,7 +382,10 @@ function Start-DvGitInJob {
     # (InitializeProcThreadAttributeList + UpdateProcThreadAttribute with the three child ends, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW),
     # or a process-wide lock around create-pipe .. CreateProcessW. Not done here: it needs three more P/Invokes, a STARTUPINFOEXW layout and a
     # test that enumerates the child's handles, and a half-built list is worse than the documented limit.
-    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi)
+    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 fix 2 (adversary A1 on ca536acd): -BeforeResume, optional (Invoke-DvGit passes none), is asked once the child is in the job and
+    # before it is resumed; a $false answer is DV_GIT_RESUME_REFUSED (the child is terminated with its job, never having run an instruction). Invoke-VenueBoundedProcess (VenueChain.psm1)
+    # answers with its call's absolute allowance, so a start held up past it never runs the child.
+    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, [scriptblock]$BeforeResume)
     if ([IntPtr]::Size -ne 8) { return $null }
     $m = [Runtime.InteropServices.Marshal]
     $handles = [Collections.Generic.List[IntPtr]]::new()   # every raw handle still ours to close
@@ -425,6 +428,7 @@ function Start-DvGitInJob {
         if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
         $step = 'DV_GIT_JOB_ASSIGN_FAILED'
         if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
+        if ($null -ne $BeforeResume) { $step = 'DV_GIT_RESUME_REFUSED'; if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' } }
         $step = 'DV_GIT_RESUME_FAILED'
         # ResumeThread returns the previous suspend count: 1 for the thread CREATE_SUSPENDED made (now running), -1 (0xFFFFFFFF) on failure,
         # and more than 1 when the thread stays suspended.

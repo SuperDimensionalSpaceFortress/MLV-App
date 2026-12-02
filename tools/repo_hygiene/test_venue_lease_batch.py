@@ -599,19 +599,34 @@ class OwnedProcess:
         k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
         k.WaitForSingleObject.restype, k.WaitForSingleObject.argtypes = wintypes.DWORD, [wintypes.HANDLE, wintypes.DWORD]
         k.TerminateProcess.argtypes, k.CloseHandle.argtypes = [wintypes.HANDLE, wintypes.UINT], [wintypes.HANDLE]
+        # r2 fix 2 (adversary A2 on ca536acd): only PROOF of absence reads gone -- no process holds the pid (ERROR_INVALID_PARAMETER) or the one holding it was created at
+        # another time (the pid was reused). An open or a read that fails for any other reason (access denied) is UNKNOWN, and every read of an unknown process fails the test.
+        self.unknown = None
         h = k.OpenProcess(0x00100000 | 0x0001 | 0x1000, False, pid)   # SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
+            err = ctypes.get_last_error()
+            if err != 87:
+                self.unknown = f"OpenProcess({pid}) failed with error {err}"
             return
         times = [ctypes.c_ulonglong() for _ in range(4)]
-        if k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]) and times[0].value == int(creation_filetime):
+        if not k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+            self.unknown = f"GetProcessTimes({pid}) failed with error {ctypes.get_last_error()}"
+            k.CloseHandle(h)
+        elif times[0].value == int(creation_filetime):
             self.handle = h
         else:
             k.CloseHandle(h)
 
+    def _known(self) -> None:
+        if self.unknown is not None:
+            raise AssertionError(f"fixture process {self.pid}: its identity could not be read, so whether it is gone is UNKNOWN: {self.unknown}")
+
     def alive(self) -> bool:
+        self._known()
         return self.handle is not None and self._k.WaitForSingleObject(self.handle, 0) == 0x102   # WAIT_TIMEOUT: still running
 
     def wait_gone(self, timeout_s: float) -> bool:
+        self._known()
         return self.handle is None or self._k.WaitForSingleObject(self.handle, int(timeout_s * 1000)) == 0   # WAIT_OBJECT_0: exited
 
     def close(self) -> None:
@@ -11249,6 +11264,41 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         self.assertFalse(orphan_alive, f"the orphan ping {ping_pid} outlived the kill: it was outside the job: {got}")
         self.assertIs(got["killConfirmed"], True, got)
         self.assertIn("root-suspended", got["gate"].split(","), f"the gate never saw the root suspended between its creation and its job assignment: {got}")
+
+    # r2 fix 2 (adversary A1 on ca536acd): the call's clock is the module's own seam (New-VenueBoundedClock) and DualVenueRunner's DvStartGate moves it past the allowance while the root
+    # is suspended, so "the start was held up past the bound" is placed exactly, with no sleep
+    FAKE_CLOCK = ("$global:fakeMs = 0.0\n"
+                  "& (Get-Module VenueChain) { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed "
+                  "-Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c } }\n")
+
+    def held_start(self, dv_seams: str) -> dict:
+        marker = self.tmp / "root-ran.txt"
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM + self.FAKE_CLOCK +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            f"& $dvr {{ {dv_seams}; $script:DvStartGate = {{ $global:fakeMs = 6000.0 }} }}\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', \"Set-Content -LiteralPath '{psq(marker)}' -Value ran\") -TimeoutSec 5 -CleanupWaitMs 100\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        got["ran"] = marker.exists()
+        return got
+
+    def test_r2_fix2_a_start_held_past_the_allowance_never_resumes_the_root(self) -> None:
+        # the json's input: warm job path, -TimeoutSec 5 -CleanupWaitMs 100, the start held between the suspended creation and the resume until past the bound. ca536acd resumed the
+        # root anyway (started=True); here the resume is refused and the call is the typed not-started refusal.
+        got = self.held_start("$null = 0")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"a root resumed after its allowance: {got}")
+        self.assertFalse(got["ran"], got)
+
+    def test_r2_fix2_an_assignment_failure_past_the_allowance_starts_no_fallback(self) -> None:
+        # the json's variant: the assignment fails (the child is created outside the job and terminated), and the clock is past the bound by then. ca536acd started the fallback
+        # Process.Start after the allowance (started=True); here the fallback re-reads the clock and starts nothing.
+        got = self.held_start("$script:DvNativeFault = @{ AssignProcessToJobObject = $false }; $script:DvNativeSkipCall = @{ AssignProcessToJobObject = $true }")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"the fallback started a root after its allowance: {got}")
+        self.assertFalse(got["ran"], got)
 
     def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
         # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill
