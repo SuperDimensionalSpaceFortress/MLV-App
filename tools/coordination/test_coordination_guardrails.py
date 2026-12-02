@@ -2814,6 +2814,88 @@ def test_r8_a_partially_requested_or_case_different_answer_is_still_refused(tmp_
     assert _classify(tmp_path, stderr, "codex", prompt="", answer="ERROR: HTTP 429")["kind"] == "provider-rate-limit"
 
 
+# PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1: the OpenAI content filter refuses a codex run with an ERROR-framed line that no
+# refusal kind knew, so PR #880's sol r1 key (fleet-runs\review-pr880-sol-r1-20261121T0825Z, exit 1, empty stdout) was
+# booked ended-incomplete with providerRefusal=null and held its claim. Verbatim from sol-001.err.txt:4303 (and :4304,
+# the same line twice), U+2019 in "you're"; the ASCII-apostrophe spelling is verbatim from
+# review-pr880-luna-r2d-20261122T0756Z\luna-001.err.txt:3828 (tool output of a lane that READ the sol stderr and answered).
+REAL_CODEX_CONTENT_FILTER_LINE = (
+    "ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. "
+    "If you\u2019re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak "
+    "access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
+REAL_CODEX_CONTENT_FILTER_LINE_ASCII = REAL_CODEX_CONTENT_FILTER_LINE.replace("\u2019", "'")
+REAL_CODEX_CONTENT_FILTER_STDERR = (
+    "OpenAI Codex v0.168.0\n--------\nworkdir: C:\\mlvtmp\\lane-LJ92-PRED1-DECODER-ONLY-1-20261121\nmodel: gpt-6.2-sol\n"
+    "provider: openai\napproval: never\nsandbox: read-only\nreasoning effort: high\n--------\nuser\nReview PR #880\n"
+    "codex\n| Python hygiene modules | 137 tests OK |\n                     1\n                     1\n\n\n"
+    + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+)
+
+
+def _refusal_kinds(tmp_path, line):
+    src = tmp_path / "kinds-line.txt"
+    src.write_text(line, encoding="utf-8")
+    cmd = (f". '{REFUSAL_HELPER}'; $l = [IO.File]::ReadAllText('{src}'); "
+           "ConvertTo-Json -Compress -InputObject @(Get-RefusalKinds -Line $l)")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                         text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_content_filter_the_real_pr880_codex_stderr_is_a_provider_content_filter_refusal(tmp_path):
+    for stderr in (REAL_CODEX_CONTENT_FILTER_STDERR,
+                   REAL_CODEX_CONTENT_FILTER_STDERR.replace("\u2019", "'"),
+                   REAL_CODEX_CONTENT_FILTER_STDERR.replace("\n", "\r\n")):
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="")
+        assert r is not None, "the #880 content-filter refusal must not read as an ordinary incomplete run"
+        assert r["kind"] == "provider-content-filter", r
+        assert r["engine"] == "codex" and r["retryAfter"] is None, r
+        assert "flagged for possible cybersecurity risk" in r["match"], r
+        assert "unclassified" not in r["remedy"] and "another" in r["remedy"], r
+
+
+def test_content_filter_line_names_exactly_one_kind(tmp_path):
+    for line in (REAL_CODEX_CONTENT_FILTER_LINE, REAL_CODEX_CONTENT_FILTER_LINE_ASCII):
+        assert _refusal_kinds(tmp_path, line) == ["provider-content-filter"], line
+
+
+def test_content_filter_invoke_lane_wiring_books_the_pr880_shape_refused_exit_125(tmp_path):
+    # the #880 receipt: exit 1, empty stdout, no last-message answer, the line on stderr. Refused, never ended-incomplete,
+    # so the board's terminal-state readers (dispatch-claim Test-ClaimTerminal: 'refused') release and re-dispatch it.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True)
+    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
+    assert w["state"] == "refused" and w["complete"] is False and w["exit"] == 125, w
+
+
+def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp_path):
+    # 1. a lane that ANSWERED, whose stderr carries the line as tool output (the luna r2d shape): not refused.
+    stderr_quoting = "exec\npwsh -Command Get-Content sol-001.err.txt\n" + REAL_CODEX_CONTENT_FILTER_LINE_ASCII + "\ntokens used\n"
+    assert _classify(tmp_path, stderr_quoting, "codex", prompt="Review", answer=REAL_SIZED_CODEX_ANSWER) is None
+    # 2. a normal answer whose prose mentions cybersecurity, a content filter, even the provider sentence: not refused.
+    prose = ("The patch hardens the decoder; I see no cybersecurity risk here and the content filter played no part. "
+             "An earlier key said: This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+             "rephrasing your request.")
+    assert _classify(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, "codex", prompt="Review", answer=prose) is None
+    # 3. ERROR-framed narration that only names the words, never the provider's sentence: no kind, not refused.
+    for bare in ("ERROR: cybersecurity scan of the content filter config failed",
+                 "ERROR: content filter tripped on fixture 3",
+                 "ERROR: This content was flagged for review by the linter",
+                 "ERROR: flagged for possible cybersecurity risk in tests/fuzz (see SECURITY.md)"):
+        assert _refusal_kinds(tmp_path, bare) == [], bare
+        assert _classify(tmp_path, bare + "\n", "codex", prompt="Review", answer="") is None, bare
+    # 4. the line quoted in a PROMPT is echoed by codex as one block and removed: not refused.
+    prompt = "Classify this stderr line:\n" + REAL_CODEX_CONTENT_FILTER_LINE
+    echoed = "OpenAI Codex v0.168.0\n--------\nuser\n" + prompt + "\ncodex\ntokens used\n12\n"
+    assert _classify(tmp_path, echoed, "codex", prompt=prompt, answer="") is None
+    # 5. claude: a SUCCESSFUL envelope that quotes the sentence is not a refusal (text never classifies is_error=false).
+    env = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": "codex said: " + REAL_CODEX_CONTENT_FILTER_LINE}) + "\n"
+    assert _classify(tmp_path, "", "claude", answer=env) is None
+
+
 def test_r3_adv_a1_an_unterminated_final_fence_counts_only_as_one_complete_strict_object(tmp_path):
     # adversary r3 A1, narrowed by the real-receipt replay: an open fence at the end of the answer runs to the end,
     # and its body is judged as a whole. Two REAL complete codex receipts (fleet-runs 20260906T160250Z and

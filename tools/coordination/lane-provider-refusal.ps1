@@ -55,7 +55,14 @@ function Get-RefusalKinds {
         @{ kind = 'provider-auth';        rx = 'not logged in|invalid api key|authentication failed' },
         # Measured 2026-09-15 (fleet-runs\ws-PLAY-COUNTERS-CPU-B-20260915T080318Z): the claude CLI's
         # token expired after an account rotation; envelope is_error=true, api_error_status=null.
-        @{ kind = 'provider-auth';        rx = 'failed to authenticate|oauth session expired' }
+        @{ kind = 'provider-auth';        rx = 'failed to authenticate|oauth session expired' },
+        # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1, measured 2026-11-21 (fleet-runs\review-pr880-sol-r1-20261121T0825Z\
+        # sol-001.err.txt:4303): the OpenAI content filter refuses a codex run with "ERROR: This content was flagged for
+        # possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized ...".
+        # The receipt held providerRefusal=null, so the key read as an ordinary incomplete run and held its claim. The
+        # pattern is the provider's own two sentences, never a bare word: prose naming "cybersecurity" or "content filter"
+        # names no kind (and the caller still requires an ERROR frame and no answer).
+        @{ kind = 'provider-content-filter'; rx = 'this content was flagged for possible cybersecurity risk\.\s+if this seems wrong,\s+try rephrasing your request' }
     )
     foreach ($p in $patterns) { if ($Line -imatch $p.rx -and -not $found.Contains($p.kind)) { $found.Add($p.kind) } }
     return $found.ToArray()
@@ -76,6 +83,7 @@ function New-RefusalRecord {
         'provider-usage-limit' { 'owner rotates the provider account; re-dispatch the same prompt after a probe' }
         'provider-rate-limit'  { 'wait and re-dispatch the same prompt; no rotation implied' }
         'provider-auth'        { 'owner re-authenticates the provider CLI; never an agent keystroke' }
+        'provider-content-filter' { 'release the claim and re-dispatch on another seat (another provider family); the same prompt on the same provider is refused again; no rotation implied' }
         default                { 'unclassified provider error; read the matched line' }
     }
     return [ordered]@{ kind = $Kind; engine = $Engine; match = $Match.Trim(); retryAfter = $retry; remedy = $remedy }
