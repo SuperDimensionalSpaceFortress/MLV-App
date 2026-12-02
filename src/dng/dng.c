@@ -3448,6 +3448,23 @@ static FILE * dng_open_partial_for_read(const char * partial)
 #endif
 }
 
+/* r8 (adversary dea6e562 A2): how many names the open file `fd` has (hard links), or -1 when it cannot be told.
+ * Windows: FileStandardInfo, which needs no access right on the handle (the aside is opened write-only). */
+static long dng_fd_link_count(int fd)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    const intptr_t handle = _get_osfhandle(fd);
+    if(handle == -1) return -1;
+    FILE_STANDARD_INFO info;
+    if(!GetFileInformationByHandleEx((HANDLE)handle, FileStandardInfo, &info, sizeof(info))) return -1;
+    return (long)info.NumberOfLinks;
+#else
+    struct stat st;
+    if(fstat(fd, &st) != 0) return -1;
+    return (long)st.st_nlink;
+#endif
+}
+
 #if !defined(_WIN32) && !defined(__WIN32)
 
 /* r7 (e44e3d87 A1-A4): opens an existing file for writing, openat in its folder when the path is too long. */
@@ -3481,7 +3498,9 @@ static int dng_open_existing_for_write(const char * path)
  *  - after it is truncated, the aside is removed, so the final's name is absent (never damaged, A1/A3) and --resume
  *    exports that frame again.
  * Cleanup only ever touches this writer's own aside name (A2), and no two writers share a file, so no lock is needed
- * (A4). */
+ * (A4).
+ * r8 (adversary dea6e562 A2): DNG_COMMIT_FINAL_HAS_LINKS when the final's file has another name (a hard link): it is
+ * never truncated or written, and goes back under the final's name as above. */
 static int dng_copy_into_existing_final(FILE * partial, const char * dng_filename)
 {
     if(dng_replace_failure_stage == 1) return 1; /* test seam: the final cannot be taken for the replace */
@@ -3546,10 +3565,21 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
 #if defined(_WIN32) || defined(__WIN32)
     int fd = -1;
     if(_wsopen_s(&fd, aside_w, _O_WRONLY | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) fd = -1;
-    const int truncated = fd >= 0 && _chsize(fd, 0) == 0;
 #else
     const int fd = dng_open_existing_for_write(aside);
-    const int truncated = fd >= 0 && ftruncate(fd, 0) == 0;
+#endif
+    /* r8 (adversary dea6e562 A2): a file with another name besides this aside (a hard link to the final, or the same
+     * file moved aside by a writer of that other name) is never written: its bytes would appear under the other name
+     * too, an interruption would leave that name damaged, and two writers would interleave their bytes in it. Asked on
+     * the open file, so no name can be added between the question and the write except by a writer that holds a name
+     * of it already. The file is left untouched and goes back under the final's name (the untouched branch below). A
+     * count that cannot be read fails the frame the same way (never truncated). */
+    const long links = fd >= 0 ? dng_fd_link_count(fd) : -1;
+    const int has_other_names = links > 1;
+#if defined(_WIN32) || defined(__WIN32)
+    const int truncated = fd >= 0 && links == 1 && _chsize(fd, 0) == 0;
+#else
+    const int truncated = fd >= 0 && links == 1 && ftruncate(fd, 0) == 0;
 #endif
     int failed = !truncated;
     if(truncated)
@@ -3600,6 +3630,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     free(final_w);
 #endif
     free(aside);
+    if(failed && has_other_names) return DNG_COMMIT_FINAL_HAS_LINKS;
     return failed;
 }
 
@@ -3615,6 +3646,7 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
      * published it), it is replaced in its own file instead, so its owner, group, mode and ACL survive; when a final
      * vanishes during a replace, the partial is published as new. Bounded, and every way out fails the frame closed. */
     int done = 0;
+    int linked_refusals = 0;
     for(int attempt = 0; !ret && !done && attempt < 8; attempt++)
     {
         if(dng_final_exists(dng_filename))
@@ -3623,6 +3655,10 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
             const int copied = in ? dng_copy_into_existing_final(in, dng_filename) : 1;
             if(in) fclose(in);
             if(copied == -1) continue; /* the final vanished: publish the partial as a new final */
+            /* r8 (adversary dea6e562 A2): a second name can be another writer's publication in flight (POSIX publishes
+             * by link, then removes the partial's name), so the refusal is asked again; a lasting hard link is refused
+             * on every attempt and the frame fails with the typed code. */
+            if(copied == DNG_COMMIT_FINAL_HAS_LINKS) { linked_refusals++; continue; }
             ret = copied;
             done = 1;
             break;
@@ -3632,9 +3668,10 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
         ret = published == 0 ? 0 : 1;
         done = 1;
     }
-    if(!done) ret = 1;
+    if(!done && !ret) ret = linked_refusals ? DNG_COMMIT_FINAL_HAS_LINKS : 1;
     dng_remove_partial(partial_filename); /* published: only the partial's own name goes; otherwise the partial */
     free(partial_filename);
+    if(ret == DNG_COMMIT_FINAL_HAS_LINKS) errno = EMLINK;
     return ret;
 }
 

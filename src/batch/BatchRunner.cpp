@@ -1293,15 +1293,25 @@ int BatchRunner::exportRenderedVideoFile(
 
 /* --job: the receipt, cut range and output name clip `index` exports with. The clip's own receipt wins over
  * the job receipt; a job cut range wins over the receipt's. Returns 0, or the exit code to fail the clip with
- * (5 an unreadable clip receipt, 2 an unusable output name). */
+ * (5 an unreadable clip receipt, 2 an unusable output name).
+ * r8 (adversary dea6e562 A4): `jobReceiptError` is why the run's receipt (the job's, as --receipt or --default-receipt)
+ * could not be loaded, empty when it was. It fails only a clip without a receipt of its own, with the receipt class 5
+ * and the same error line the run printed before r8; a clip with its own receipt never reads the run's. */
 static int prepareJobClip( const BatchJob &job,
                            int index,
                            const ReceiptSettings &jobReceipt,
+                           const QString &jobReceiptError,
                            ReceiptSettings *clipReceipt,
                            QString *outputName )
 {
     *clipReceipt = jobReceipt;
     const BatchJobClip &clip = job.clips.at( index );
+    if( clip.receiptPath.isEmpty() && !jobReceiptError.isEmpty() )
+    {
+        knowProgressStrings( QStringList() << jobReceiptError ); /* F5: the text names the receipt path */
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg( jobReceiptError ));
+        return 5;
+    }
     if( !clip.receiptPath.isEmpty() )
     {
         ReceiptSettings own;
@@ -1567,6 +1577,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     QString receiptPath = BatchContext::receiptPath();
     bool useDefault     = BatchContext::useDefaultReceipt();
     ReceiptSettings receipt;  /* default-constructed */
+    /* r8 (adversary dea6e562 A4): in a job the run's receipt is the JOB receipt, which a clip's own receipt overrides,
+     * so a run receipt that cannot be loaded does not end the run here: it fails only the clips that would use it
+     * (prepareJobClip). The plain CLI keeps exit 5 here. */
+    QString jobReceiptError;
 
     if( !receiptPath.isEmpty() )
     {
@@ -1574,12 +1588,23 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         QString errMsg;
         if( !ReceiptLoader::loadFromFile(receiptPath, &receipt, &errMsg) )
         {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg(errMsg));
-            return 5;
+            if( jobRun )
+            {
+                jobReceiptError = errMsg;
+                receipt = ReceiptSettings();
+            }
+            else
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg(errMsg));
+                return 5;
+            }
         }
-        knowReceiptStrings( &receipt, receiptPath ); /* F5 */
-        BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=explicit path=%1\n").arg(receiptPath));
-        ReceiptLoader::printCdngSettings(&receipt);
+        else
+        {
+            knowReceiptStrings( &receipt, receiptPath ); /* F5 */
+            BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=explicit path=%1\n").arg(receiptPath));
+            ReceiptLoader::printCdngSettings(&receipt);
+        }
     }
     else if( useDefault )
     {
@@ -1592,21 +1617,30 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         bool defaultEnabled = set.value( QStringLiteral("defaultReceiptEnabled"),
                                          false ).toBool();
 
-        if( !defaultEnabled || defaultPath.isEmpty() || defaultPath == QDir::homePath() )
-        {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: --default-receipt requested but no default receipt configured in GUI\n"));
-            return 5;
-        }
-
         QString errMsg;
-        if( !ReceiptLoader::loadFromFile(defaultPath, &receipt, &errMsg) )
+        bool loaded = false;
+        if( !defaultEnabled || defaultPath.isEmpty() || defaultPath == QDir::homePath() )
+            errMsg = QStringLiteral("--default-receipt requested but no default receipt configured in GUI");
+        else if( ReceiptLoader::loadFromFile(defaultPath, &receipt, &errMsg) )
+            loaded = true;
+        if( !loaded )
         {
-            BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg(errMsg));
-            return 5;
+            /* r8 (adversary dea6e562 A4, sibling): a job's clips with receipts of their own still export */
+            if( !jobRun )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: %1\n").arg(errMsg));
+                return 5;
+            }
+            jobReceiptError = errMsg.isEmpty() ? QStringLiteral("default receipt could not be loaded: %1").arg(defaultPath)
+                                               : errMsg;
+            receipt = ReceiptSettings();
         }
-        knowReceiptStrings( &receipt, defaultPath ); /* F5 */
-        BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
-        ReceiptLoader::printCdngSettings(&receipt);
+        else
+        {
+            knowReceiptStrings( &receipt, defaultPath ); /* F5 */
+            BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
+            ReceiptLoader::printCdngSettings(&receipt);
+        }
     }
     else
     {
@@ -1751,7 +1785,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             else if( jobMode )
             {
                 QString outputName;
-                clipExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
+                clipExit = prepareJobClip( job, clipIndex, receipt, jobReceiptError, &clipReceipt, &outputName );
                 if( clipExit == 0 )
                 {
                     /* The planned target's extension, then the job's name for the clip in its directory. */
@@ -1903,7 +1937,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
         else if( jobMode )
         {
             QString outputName;
-            prepExit = prepareJobClip( job, clipIndex, receipt, &clipReceipt, &outputName );
+            prepExit = prepareJobClip( job, clipIndex, receipt, jobReceiptError, &clipReceipt, &outputName );
             if( prepExit == 0 ) baseName = outputName;
             else res.errorMessage = QStringLiteral("job clip setup failed (exit %1)").arg( prepExit );
         }
