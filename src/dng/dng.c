@@ -164,6 +164,7 @@ typedef struct
     int gpu_recon_set_iso_pattern;
     int gpu_recon_set_clip_reason;
     int gpu_recon_set_luts;
+    int gpu_recon_set_reduced_iso_notch;
     int gpu_recon_configure_failed;
     int dng_compress_bytes_valid;
     uint64_t dng_compress_input_bytes;
@@ -651,6 +652,7 @@ static void export_profile_note_gpu_export_telemetry(exportProfileFrame_t * fram
             ? telemetry.set_clip_reason
             : LLRP_GPU_RECON_SET_CLIP_REASON_NONE;
     frame->gpu_recon_set_luts = telemetry.set_luts ? 1 : 0;
+    frame->gpu_recon_set_reduced_iso_notch = telemetry.set_reduced_iso_notch ? 1 : 0;
     frame->gpu_recon_configure_failed = telemetry.configure_failed ? 1 : 0;
 }
 
@@ -1136,6 +1138,7 @@ static void export_profile_write_json(void)
     unsigned gpu_recon_set_clip_frames = 0;
     unsigned gpu_recon_set_clip_reason_counts[LLRP_GPU_RECON_SET_CLIP_REASON_COUNT] = {0};
     unsigned gpu_recon_set_luts_frames = 0;
+    unsigned gpu_recon_set_reduced_iso_notch_frames = 0;
     unsigned gpu_recon_configure_failed_frames = 0;
     unsigned dng_compress_bytes_valid_frames = 0;
     uint64_t dng_compress_input_bytes_total = 0;
@@ -1185,6 +1188,7 @@ static void export_profile_write_json(void)
             gpu_recon_set_clip_reason_counts[frame->gpu_recon_set_clip_reason]++;
         }
         if(frame->gpu_recon_set_luts) gpu_recon_set_luts_frames++;
+        if(frame->gpu_recon_set_reduced_iso_notch) gpu_recon_set_reduced_iso_notch_frames++;
         if(frame->gpu_recon_configure_failed) gpu_recon_configure_failed_frames++;
         if(frame->dng_compress_bytes_valid)
         {
@@ -1324,6 +1328,9 @@ static void export_profile_write_json(void)
             "  \"gpu_recon_set_luts_frames\":%u,\n",
             gpu_recon_set_luts_frames);
     fprintf(file,
+            "  \"gpu_recon_set_reduced_iso_notch_frames\":%u,\n",
+            gpu_recon_set_reduced_iso_notch_frames);
+    fprintf(file,
             "  \"gpu_recon_configure_failed_frames\":%u,\n",
             gpu_recon_configure_failed_frames);
     fprintf(file,
@@ -1426,8 +1433,10 @@ static void export_profile_write_json(void)
             export_profile_gpu_recon_set_clip_reason(frame->gpu_recon_set_clip_reason));
         fprintf(file,
                 ",\"gpu_recon_set_luts\":%s"
+                ",\"gpu_recon_set_reduced_iso_notch\":%s"
                 ",\"gpu_recon_configure_failed\":%s",
                 frame->gpu_recon_set_luts ? "true" : "false",
+                frame->gpu_recon_set_reduced_iso_notch ? "true" : "false",
                 frame->gpu_recon_configure_failed ? "true" : "false");
         fprintf(file,
                 ",\"dng_compress_bytes_valid\":%s"

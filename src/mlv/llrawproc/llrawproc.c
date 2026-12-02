@@ -357,7 +357,8 @@ static MLV_THREAD_LOCAL llrpGpuPlaybackReconPreuploadStatus_t
 static MLV_THREAD_LOCAL double g_llrawproc_gpu_last_set_clip_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_gpu_last_set_luts_ms = 0.0;
 /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: the configure outcome of the calling thread's latest run_backend() call
- * (any route), reset at its entry like the two timings above. The export route copies it right after its own run
+ * (any route), reset at its entry like the two timings above and set at its final return, after every post-unlock
+ * callback (a run nested in one cannot overwrite it). The export route copies it right after its own run
  * into g_llrawproc_gpu_export_last_configure, so a later playback run on the thread never changes what an export
  * frame reports. Independent of the process-wide configure counts and their take-and-clear (playback warm gate). */
 typedef struct
@@ -366,6 +367,7 @@ typedef struct
     int set_iso_pattern;
     int set_clip_reason;    /* llrpGpuReconSetClipReason_t */
     int set_luts;
+    int set_notch;          /* set_reduced_iso_notch was called */
     int failed;
 } llrawprocGpuReconConfigureOutcome_t;
 static MLV_THREAD_LOCAL llrawprocGpuReconConfigureOutcome_t g_llrawproc_gpu_last_run_configure_outcome = {0};
@@ -837,10 +839,12 @@ void llrpGetLastGpuExportTelemetry(llrpGpuExportTelemetry_t * telemetry)
     telemetry->set_clip_reason = g_llrawproc_gpu_export_last_configure.set_clip_reason;
     telemetry->set_luts = g_llrawproc_gpu_export_last_configure.set_luts;
     telemetry->configure_failed = g_llrawproc_gpu_export_last_configure.failed;
+    telemetry->set_reduced_iso_notch = g_llrawproc_gpu_export_last_configure.set_notch;
     telemetry->cache_hit = telemetry->configure_evaluated
         && !telemetry->set_iso_pattern
         && telemetry->set_clip_reason == LLRP_GPU_RECON_SET_CLIP_REASON_NONE
-        && !telemetry->set_luts;
+        && !telemetry->set_luts
+        && !telemetry->set_reduced_iso_notch;
 }
 
 #if defined(_WIN32)
@@ -2947,6 +2951,9 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     int set_clip_called = 0;
     const char * set_clip_changed = "none";
     int set_clip_reason = LLRP_GPU_RECON_SET_CLIP_REASON_NONE;   /* set_clip_changed, as its enum */
+    int set_notch_called = 0;
+    int set_notch_rc = 0;
+    llrawprocGpuReconConfigureOutcome_t configure_outcome;
     int set_luts_called = 0;
     /* DUALISO-CONFIGURE-CACHE-1: the pattern-only configure. */
     int set_pattern_called = 0;
@@ -2984,6 +2991,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     g_llrawproc_gpu_last_set_clip_ms = 0.0;
     g_llrawproc_gpu_last_set_luts_ms = 0.0;
     memset(&g_llrawproc_gpu_last_run_configure_outcome, 0, sizeof(g_llrawproc_gpu_last_run_configure_outcome));
+    memset(&configure_outcome, 0, sizeof(configure_outcome));
     /* GPU-DEVICE-LOSS-SELF-HEAL-1: after a device loss no CUDA call is made on
      * any thread; checked before any lock or backend access (the fast path),
      * and again once the backend mutex is held (r6). */
@@ -3222,16 +3230,6 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
             g->luts_configured = 0;
         }
     }
-    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this run reached the configure decision (no refusal above); what it
-     * called, from the locals the calls already set. A refused set_iso_pattern that fell back to set_clip has both. */
-    g_llrawproc_gpu_last_run_configure_outcome.evaluated = 1;
-    g_llrawproc_gpu_last_run_configure_outcome.set_iso_pattern = set_pattern_called;
-    g_llrawproc_gpu_last_run_configure_outcome.set_clip_reason = set_clip_called ? set_clip_reason
-                                                                                 : LLRP_GPU_RECON_SET_CLIP_REASON_NONE;
-    g_llrawproc_gpu_last_run_configure_outcome.set_luts = set_luts_called;
-    g_llrawproc_gpu_last_run_configure_outcome.failed = (set_pattern_called && set_pattern_rc != 0)
-                                                     || (set_clip_called && set_clip_rc != 0)
-                                                     || (set_luts_called && set_luts_rc != 0);
     if(rc == 0 && g->set_reduced_iso_notch)
     {
         /* Sticky in the backend, 1 only for reduced dims: told once per change, not once per run. */
@@ -3239,6 +3237,8 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         if(!g->notch_configured || g->configured_notch != want_notch)
         {
             rc = g->set_reduced_iso_notch(g->backend, want_notch);
+            set_notch_called = 1;
+            set_notch_rc = rc;
             if(rc == 0)
             {
                 g->notch_configured = 1;
@@ -3250,6 +3250,17 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
             }
         }
     }
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this run reached the configure decision (no refusal above); what it
+     * called, from the locals the calls already set. A refused set_iso_pattern that fell back to set_clip has both. */
+    configure_outcome.evaluated = 1;
+    configure_outcome.set_iso_pattern = set_pattern_called;
+    configure_outcome.set_clip_reason = set_clip_called ? set_clip_reason : LLRP_GPU_RECON_SET_CLIP_REASON_NONE;
+    configure_outcome.set_luts = set_luts_called;
+    configure_outcome.set_notch = set_notch_called;
+    configure_outcome.failed = (set_pattern_called && set_pattern_rc != 0)
+                            || (set_clip_called && set_clip_rc != 0)
+                            || (set_luts_called && set_luts_rc != 0)
+                            || (set_notch_called && set_notch_rc != 0);
     if(rc == 0)
     {
         /* r22: still under the backend mutex, after this run's configure: what the warm's reuse key counts. */
@@ -3550,6 +3561,10 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         }
     }
 
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 (adversary a6c336c1 A2): published here, after every post-unlock
+     * callback (test hook, telemetry sink, event logger), so a run_backend() nested inside one of them on this
+     * thread cannot leave its outcome where the caller reads this run's. */
+    g_llrawproc_gpu_last_run_configure_outcome = configure_outcome;
     if(rc_out) *rc_out = rc;
     return rc == 0;
 }
