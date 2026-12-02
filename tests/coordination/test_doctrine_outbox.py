@@ -1174,6 +1174,39 @@ def test_an_edit_of_a_branch_item_judges_one_target_commit_even_when_the_target_
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 
 
+def test_an_edit_of_a_branch_item_is_refused_when_any_best_merge_base_holds_it(tmp_path):
+    """Adversary A1 (adversary-85858218.json), a criss-cross history: A adds the item, B (newer) does not, the target T
+    merges both and deletes the item, the pushed branch P merges both and keeps it, and S edits it. A and B are BOTH
+    best merge-bases of T and S; plain `merge-base` names only B, where the item is absent, and admitted an edit of an
+    item the target once held. Every best base must lack it."""
+    src, base = _range_repo(tmp_path)
+
+    def commit_on(branch: str, parent: str, files: dict[str, str], age: int) -> str:
+        git(src, "checkout", "-q", "-b", branch, parent)
+        for rel, content in files.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(content, encoding="utf-8")
+            git(src, "add", rel)
+        git(src, "commit", "-m", branch, env=dated(age))
+        return git(src, "rev-parse", "HEAD")
+
+    a = commit_on("a", base, {EDIT_ITEM: item_text(), "agents/a.md": "a\n"}, 300)
+    commit_on("b", base, {"agents/b.md": "b\n"}, 100)
+    git(src, "checkout", "-q", "-b", "t", "b")
+    git(src, "merge", "--no-commit", "--no-ff", "a")
+    git(src, "rm", "-q", "-f", EDIT_ITEM)
+    git(src, "commit", "-m", "t: merges a and b, deletes the item", env=dated(60))
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "-q", "-b", "p", a)
+    git(src, "merge", "--no-commit", "--no-ff", "b")
+    git(src, "commit", "-m", "p: merges b and a, keeps the item", env=dated(50))
+    git(src, "update-ref", "refs/remotes/fork/feature", "HEAD")
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    assert len(git(src, "merge-base", "--all", ob.DEFAULT_REF, "HEAD").split()) == 2
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
 def _make_tree_unreadable(repo: Path, rev: str, subdir: str) -> None:
     """Remove the loose object of `rev:subdir`, so a read of any path under it fails (git exits 128)."""
     tree = git(repo, "rev-parse", f"{rev}:{subdir}")

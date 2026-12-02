@@ -2493,7 +2493,7 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
 
 def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     """True when `sha` MODIFIES `item` and the item is the branch's own: absent from the target (`default_ref`) at its
-    tip and at its merge-base with `sha`. Decided from git objects only, so a lane's range that starts at the pushed
+    tip and at EVERY best merge-base with `sha` (a criss-cross history has two). Decided from git objects only, so a lane's range that starts at the pushed
     branch (and no longer holds the commit that added the item) judges the edit the same as `<target>..HEAD` does.
     No target, no merge-base, the item on the target, or a tree that cannot be read: False, and the caller's refusal stands."""
     if item not in git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha):
@@ -2504,10 +2504,11 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     if rc != 0 or not target:
         return False
     # ONE resolved commit id for the merge-base and both reads: a target that advances between them must not mix answers.
-    rc, base, _err = git_try(repo, "merge-base", target, sha)
-    if rc != 0 or not base:
+    # EVERY best merge-base: a criss-cross history has two, and the one plain `merge-base` names may be the one without the item.
+    rc, bases, _err = git_try(repo, "merge-base", "--all", target, sha)
+    if rc != 0 or not bases.split():
         return False
-    return all(path_at(repo, rev, item) is False for rev in (target, base))
+    return all(path_at(repo, rev, item) is False for rev in (target, *bases.split()))
 
 
 def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
