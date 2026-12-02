@@ -369,9 +369,14 @@ static bool startByGrammar( QJsonObject *o, const QString &rest )
     return true;
 }
 
+/* r10 (adversary 30130349 A2): set only while translateRecord translates one record, whose own terminator is already
+ * gone. withoutLineEnding's known-string test cannot tell a record ending with a known string plus the logger's newline
+ * from one ending with the known string alone, so the record is taken as it is. */
+static bool s_recordAsIs = false;
+
 QJsonObject BatchProgressJson::translate( const QString &lineIn )
 {
-    const QString line = withoutLineEnding( lineIn );
+    const QString line = s_recordAsIs ? lineIn : withoutLineEnding( lineIn );
     QJsonObject o;
 
     static const QString prefix = QStringLiteral("[BATCH] ");
@@ -585,8 +590,11 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
                 int pick = places.size() - 1;
                 if( places.size() > 1 )
                 {
+                    /* r10: a path always "carries" an empty clip, so the place at 0 is never evidence; with no better
+                     * place the last one stands, as before */
                     for( int i = places.size() - 1; i >= 0; --i )
-                        if( rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
+                        if( places.at( i ).first > 0
+                         && rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
                     o.insert( QStringLiteral("clipAmbiguous"), true );
                 }
                 clip = rest.left( places.at( pick ).first );
@@ -740,8 +748,14 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
 QList<QJsonObject> BatchProgressJson::translateRecord( const QString &record )
 {
     QList<QJsonObject> events;
-    if( record.trimmed().isEmpty() || !plausibleRecord( record ) ) return events;
-    events.append( translate( record ) );
+    /* r10 (adversary 30130349 A2): the record's own terminator is the ONE newline the runner's format string ends with
+     * (BatchLogger::err gets each record with it); exactly that goes, so a record whose text ends with a line break of
+     * its own (a clip or a path) keeps it, whether or not that text is a known string */
+    const QString whole = record.endsWith( QLatin1Char('\n') ) ? record.left( record.size() - 1 ) : record;
+    if( whole.trimmed().isEmpty() || !plausibleRecord( whole ) ) return events;
+    s_recordAsIs = true;
+    events.append( translate( whole ) );
+    s_recordAsIs = false;
     return events;
 }
 
