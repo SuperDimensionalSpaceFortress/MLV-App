@@ -13,6 +13,12 @@
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
 #endif
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <QAtomicInt>
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
@@ -685,35 +691,95 @@ struct ReplaceFailureSeamOff
 {
     ~ReplaceFailureSeamOff() { dngSetReplaceFailureForTesting(0); }
 };
+
+/* The file (not the name) `path` is: Windows volume serial + file index, POSIX st_dev + st_ino. Empty when unknown. */
+std::string replaceTestFileIdentity(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const HANDLE h = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()), 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if( h == INVALID_HANDLE_VALUE ) return std::string();
+    BY_HANDLE_FILE_INFORMATION info;
+    const BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    if( !ok ) return std::string();
+    return std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(info.nFileIndexHigh) + ":"
+         + std::to_string(info.nFileIndexLow);
+#else
+    struct stat st;
+    if( stat(QFile::encodeName(path).constData(), &st) != 0 ) return std::string();
+    return std::to_string((unsigned long long)st.st_dev) + ":" + std::to_string((unsigned long long)st.st_ino);
+#endif
+}
+
+void replaceTestWriteFile(const QString &path, const char *bytes)
+{
+    QFile f(path);
+    if( f.open(QIODevice::WriteOnly) ) f.write(bytes);
+}
 }
 
 /* adversary c5d51302 A1 (INAPP-BATCH-SPLIT-B-RUNNER-1 r7): a re-export over an existing final writes INTO that final, as
  * the base's fopen did, so the final keeps its file (inode) and with it its owner, group, mode and every ACL entry (a
  * POSIX ACL, a Windows DACL). A partial created in the folder (which inherits the folder's default ACL entries) never
- * replaces it. A hard link to the final shows the new bytes only when the final's own file was written. */
+ * replaces it. r8 (adversary dea6e562 A2): the proof is the final's file identity (it was a hard link's bytes before;
+ * a final with a second name is now refused, AReExportRefusesAFinalThatHasASecondName). */
 TEST(CdngSequenceExport, AReExportWritesIntoTheExistingFinal)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
-    const QString aliasPath = QDir(dir.path()).filePath(QStringLiteral("alias-of-final"));
-    {
-        QFile f(finalPath);
-        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
-        f.write("old final bytes");
-    }
-    std::error_code ec;
-    std::filesystem::create_hard_link(std::filesystem::path(finalPath.toStdWString()),
-                                      std::filesystem::path(aliasPath.toStdWString()), ec);
-    if( ec ) SKIP_TEST("the file system has no hard links");
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const std::string identityBefore = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identityBefore.empty());
     ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
     ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
-    ASSERT_EQ(std::string("new frame"), replaceTestBytes(aliasPath));
+    ASSERT_EQ(identityBefore, replaceTestFileIdentity(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
     /* a new final is still published whole by the rename */
     const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
     ASSERT_EQ(0, replaceTestExport(freshPath.toLocal8Bit(), "fresh frame"));
     ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): a final with a second name (a hard link) shares its file with
+ * that name, so writing the new frame into it would write under the other name too: an interrupted write would leave
+ * that name damaged, and two jobs exporting the two names would interleave their bytes in the one file. Such a final is
+ * refused: the commit returns DNG_COMMIT_FINAL_HAS_LINKS, nothing is written, both names keep their old bytes and their
+ * file, and no partial is left. Once the second name is gone the same re-export writes the final in place. */
+TEST(CdngSequenceExport, AReExportRefusesAFinalThatHasASecondName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    const QString aliasPath = QDir(dir.path()).filePath(QStringLiteral("B_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    std::error_code ec;
+    std::filesystem::create_hard_link(std::filesystem::path(finalPath.toStdWString()),
+                                      std::filesystem::path(aliasPath.toStdWString()), ec);
+    if( ec ) SKIP_TEST("the file system has no hard links");
+    const std::string identity = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identity.empty());
+    ASSERT_EQ(identity, replaceTestFileIdentity(aliasPath));
+
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame X"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(aliasPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(aliasPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+    /* the other job, exporting the second name, is refused the same way */
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(aliasPath.toLocal8Bit(), "new frame Y"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(aliasPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+
+    ASSERT_TRUE(QFile::remove(aliasPath));
+    ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame X"));
+    ASSERT_EQ(std::string("new frame X"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 

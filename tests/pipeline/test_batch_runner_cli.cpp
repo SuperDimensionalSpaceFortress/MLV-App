@@ -584,6 +584,84 @@ TEST(BatchRunnerCli, AMissingCdngJobClipFailsAloneAndTheRestExport)
     ASSERT_TRUE(!QFileInfo(QDir(out2).filePath(QStringLiteral("tiny_dual_iso"))).exists());
 }
 
+namespace {
+BatchJob jobWithClipReceipts(const QStringList &clips, const QStringList &clipReceipts, const QStringList &names,
+                             const QString &out, const QString &jobReceipt)
+{
+    BatchJob job = jobOf(clips, out, jobReceipt);
+    for( int i = 0; i < job.clips.size(); ++i )
+    {
+        job.clips[i].receiptPath = clipReceipts.value(i);
+        job.clips[i].outputName = names.value(i);
+    }
+    return job;
+}
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A4): a clip's own receipt wins over the job receipt, so a job
+ * receipt that cannot be loaded (the --receipt the job expands to) fails only the clips that would use it. A clip with a
+ * readable receipt of its own exports; a clip without one fails alone with the receipt class (5), and --skip-errors
+ * decides whether the rest export. Before r8 the job receipt was loaded first and the whole run ended 5, nothing
+ * exported. */
+TEST(BatchRunnerCli, AClipsOwnReceiptWinsOverAJobReceiptThatCannotBeLoaded)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString missingReceipt = QDir(dir.path()).filePath(QStringLiteral("missing.marxml"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = -1;
+    {
+        BatchCliScope scope(logPath);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(missingReceipt); /* what toBatchArguments expands the job receipt to */
+        BatchContext::setJob(jobWithClipReceipts(QStringList() << tinyClip(), QStringList() << tinyReceipt(),
+                                                 QStringList() << QStringLiteral("own"), out, missingReceipt));
+        exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(0, exitCode);
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] RECEIPT source=clip path=")).size());
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] DONE own ")).size());
+    ASSERT_TRUE(QDir(QDir(out).filePath(QStringLiteral("own"))).entryList(
+                    QStringList() << QStringLiteral("*.dng"), QDir::Files).size() >= 1);
+
+    /* --skip-errors: the clip with its own receipt exports, the one that needs the missing job receipt fails alone */
+    const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
+    const QString log2 = QDir(dir.path()).filePath(QStringLiteral("run2.log"));
+    {
+        BatchCliScope scope(log2);
+        BatchContext::setSkipErrors(true);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(missingReceipt);
+        BatchContext::setJob(jobWithClipReceipts(QStringList() << tinyClip() << tinyClip(),
+                                                 QStringList() << QString() << tinyReceipt(),
+                                                 QStringList() << QStringLiteral("needsjob") << QStringLiteral("own"),
+                                                 out2, missingReceipt));
+        exitCode = BatchRunner::run(tinyClip(), out2);
+    }
+    ASSERT_EQ(1, exitCode);
+    const QString text2 = readText(log2);
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] FAIL needsjob ")).size());
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] DONE own ")).size());
+    ASSERT_TRUE(!QFileInfo(QDir(out2).filePath(QStringLiteral("needsjob"))).exists());
+
+    /* without --skip-errors the run stops at the clip that needs the missing job receipt, with the receipt class 5 */
+    const QString out3 = QDir(dir.path()).filePath(QStringLiteral("out3"));
+    {
+        BatchCliScope scope{QString()};
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(missingReceipt);
+        BatchContext::setJob(jobWithClipReceipts(QStringList() << tinyClip() << tinyClip(),
+                                                 QStringList() << QString() << tinyReceipt(),
+                                                 QStringList() << QStringLiteral("needsjob") << QStringLiteral("own"),
+                                                 out3, missingReceipt));
+        exitCode = BatchRunner::run(tinyClip(), out3);
+    }
+    ASSERT_EQ(5, exitCode);
+    ASSERT_TRUE(!QFileInfo(QDir(out3).filePath(QStringLiteral("own"))).exists());
+}
+
 /* adversary b8c1326a A2 (rendered job) and A4: the missing clip fails alone after the readable one was tried. The
  * readable clip's ffmpeg is a file that is not a program, so it fails to start: that clip ends FAIL too, and the
  * partial file it reserved before ffmpeg was started is removed. */

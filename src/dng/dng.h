@@ -150,6 +150,10 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
  * finished bytes into the final's own file, so it keeps its owner, group, mode and ACL; a new final is published by
  * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial. */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): dngCommitPartial's typed refusal of an existing final that
+ * has more than one name (a hard link): writing into its file would write under the other name too, so nothing is
+ * written, the final and every other name keep their bytes, and the partial is deleted (errno EMLINK). */
+#define DNG_COMMIT_FINAL_HAS_LINKS 2
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
  * 2 = a write into the existing final fails. */
