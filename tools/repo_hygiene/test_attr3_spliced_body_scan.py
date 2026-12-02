@@ -361,7 +361,29 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the -BaselineOnly branch carries the bound too, so $budgetElapsed and $overBudget are defined BEFORE it (still pure blocks) and the branch reads them once
 # each: 3 $budgetElapsed calls (the $overBudget block, the baseline dispatch guard, the tree dispatch guard) and 9 $overBudget calls (the 8 above and the baseline's post-query check).
 # r5 (sol r4 B3 sibling): 17 $unknown calls = the 16 above plus the typed unknown for a row with no readable pid (unreadable evidence the decode cannot classify).
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 17), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1: 18 $unknown calls = the 17 above plus the typed unknown 'baseline-pins-unavailable' (a -Pins set that is $null, not ok or closed).
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3))
+# ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
+_allow("Initialize-AttrCudaProcessPinNative",
+       "compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, GetProcessTimes, "
+       "WaitForSingleObject(h, 0) and CloseHandle; nothing written, no process started or stopped",
+       ("R1", "Add-Type", 1))
+_allow("Open-AttrCudaProcessBaselinePins",
+       "opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME "
+       "(CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything",
+       ("R4", "AttrCudaWin32.ProcessPinNative1::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative1::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative1::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+_allow("Open-AttrCudaProcessBaselinePins",
+       "binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); test-only -OpenPin seam replaces the "
+       "native open with a caller block that returns a record; production passes none",
+       ("R4", ".GetNewClosure()", 2), ("R3", "& $OpenPin", 1))
+_allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
+       ("R5", "$Pins.closed", 1))
+_allow("Test-AttrCudaBaselinePin",
+       "invokes the record's probe (a zero-timeout wait on the pin) or reopen (open-and-dispose) block built by Open-AttrCudaProcessBaselinePins, or a test-only seam's stand-in, "
+       "and the body's pure $no result builder (13 typed refusals); a read only",
+       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 13))
+_allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK + " ($pinProof: the pin proof of a baseline or .others match, recorded in $pinFailed when it fails)", ("R3", "& $pinProof", 2))
 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): 11 $overBudget calls = the 9 above plus the baseline decode's per-row check and its check before the table is returned.
 _allow("Get-AttrCudaProcessTreeSnapshot",
        "test-only seam: runs the caller's -Clock block (a stand-in for the elapsed-milliseconds read of the decode budget) only when a test passed one; production passes none and reads a Stopwatch",

@@ -5071,6 +5071,176 @@ function Get-AttrCudaQuiescenceSample {
     }
 }
 
+function Initialize-AttrCudaProcessPinNative {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the native half of a baseline pin. ONE Add-Type per process under a fixed, versioned type name (a changed
+    # definition takes a new name). C# 5 only (Windows PowerShell 5.1 compiles it with csc). The handle never crosses into PowerShell as a number: it is a SafeHandle, every access mask
+    # and wait result is a uint, FILETIME is an out long, and the last Win32 error is read INSIDE C#, right after the call (PowerShell's own calls overwrite it).
+    if ('AttrCudaWin32.ProcessPinNative1' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative1 -ErrorAction Stop -MemberDefinition (@(
+            'public sealed class PinHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
+            '    private PinHandle() : base(true) {}',
+            '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
+            '}',
+            '[DllImport("kernel32.dll", SetLastError = true)] private static extern PinHandle OpenProcess(uint access, bool inherit, uint pid);',
+            '[DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetProcessTimes(PinHandle h, out long creation, out long exit, out long kernel, out long user);',
+            '[DllImport("kernel32.dll", SetLastError = true)] private static extern uint WaitForSingleObject(PinHandle h, uint ms);',
+            '[DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseHandle(IntPtr h);',
+            'public static PinHandle Open(int pid, out int err) {',
+            '    err = 0;',
+            '    if (pid < 0) { err = 87; return null; }',
+            '    PinHandle h = OpenProcess(0x00101000u, false, (uint)pid);',
+            '    int e = Marshal.GetLastWin32Error();',
+            '    if (h == null || h.IsInvalid) { err = (e == 0) ? 6 : e; if (h != null) { h.Dispose(); } return null; }',
+            '    return h;',
+            '}',
+            'public static bool CreationFileTime(PinHandle h, out long ft, out int err) {',
+            '    ft = 0; err = 0;',
+            '    if (h == null || h.IsClosed || h.IsInvalid) { err = 6; return false; }',
+            '    long c; long x; long k; long u;',
+            '    bool ok = GetProcessTimes(h, out c, out x, out k, out u);',
+            '    if (!ok) { err = Marshal.GetLastWin32Error(); return false; }',
+            '    ft = c;',
+            '    return true;',
+            '}',
+            'public static uint Probe(PinHandle h) {',
+            '    if (h == null || h.IsClosed || h.IsInvalid) { return 0xFFFFFFFFu; }',
+            '    return WaitForSingleObject(h, 0u);',
+            '}') -join "`n")
+}
+
+function Open-AttrCudaProcessBaselinePins {
+    <#
+    .SYNOPSIS
+    EXPORT-KILL-BASELINE-HANDLE-PIN-1: pin every identity of a -BaselineOnly listing with a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION (0x00101000) handle, opened right after the listing and
+    held until the tree wait returns. Windows never hands a pid to a new process while a handle on the old process object is open, so a row with a pinned pid IS the listed process, and its exit
+    shows on the handle. A row that repeats a listed (pid, stamp, parent) tuple is then never believed on the row alone (sol r4 B1 / adversary A1 on #863).
+    .DESCRIPTION
+    Never throws. Returns [pscustomobject]@{ ok; error; closed; pins = @{ [int64]pid -> record }; census = [ordered]@{ pinned; refused; kernel; gone; mismatch; unverified } }, a record being
+    [pscustomobject]@{ state; win32Error; probe; reopen; handle }. pid 0 and pid 4 are 'kernel' (no open is attempted; pid 0 answers ERROR_INVALID_PARAMETER and is never 'gone'). Error 87 is 'gone'
+    (dropped); any other error is 'refused' (kept with its code). A handle whose creation FILETIME (microseconds, through the same lossy local-time path CIM uses) differs from the listed stamp is a pid
+    reused between the listing and the open: 'mismatch', disposed and dropped; one whose creation time cannot be read is 'unverified', disposed and dropped. A throw mid-loop disposes every handle opened
+    so far and returns ok=$false. No CIM scan here. -OpenPin is the test seam: & $OpenPin <pid> <listedTicks> returns the record.
+    #>
+    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin)
+    $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
+    $pins = @{}
+    $opened = [System.Collections.Generic.List[object]]::new()
+    try {
+        if (-not ($Baseline -is [hashtable]) -or $Baseline.Count -eq 0) { return [pscustomobject]@{ ok = $false; error = 'baseline-unknown'; closed = $false; pins = @{}; census = $census } }
+        if ($null -eq $OpenPin) {
+            Initialize-AttrCudaProcessPinNative
+            $OpenPin = {
+                param([int64]$Id, [int64]$ListedTicks)
+                $err = 0
+                $pinH = [AttrCudaWin32.ProcessPinNative1]::Open([int]$Id, [ref]$err)
+                $pinPid = [int]$Id
+                $pinErr = [int]$err
+                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative1]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
+                if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
+                $ft = [int64]0
+                $ftErr = 0
+                $ftOk = $false
+                try { $ftOk = [AttrCudaWin32.ProcessPinNative1]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative1]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
+                if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
+                # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
+                $handleUs = [int64][Math]::Floor([decimal][DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToUniversalTime().Ticks / [decimal]10)
+                $listedUs = [int64][Math]::Floor([decimal]$ListedTicks / [decimal]10)
+                $state = $(if ($handleUs -eq $listedUs) { 'pinned' } else { 'mismatch' })
+                [pscustomobject]@{ state = $state; win32Error = 0; probe = $probe; reopen = $reopen; handle = $pinH }
+            }
+        }
+        foreach ($bk in @($Baseline.Keys)) {
+            $id = [int64]$bk
+            if ($id -eq 0 -or $id -eq 4) {
+                $pins[$id] = [pscustomobject]@{ state = 'kernel'; win32Error = 0; probe = $null; reopen = $null; handle = $null }
+                $census['kernel'] = [int]$census['kernel'] + 1
+                continue
+            }
+            $entry = $Baseline[$bk]
+            if ($null -eq $entry) { continue }
+            $listedTicks = [int64]@($entry)[0]
+            $rec = @(& $OpenPin $id $listedTicks)
+            if ($rec.Count -ne 1 -or $null -eq $rec[0]) { throw [System.InvalidOperationException]::new("pin record unreadable pid=$id") }
+            $rec = $rec[0]
+            $rp = $rec.PSObject.Properties
+            $h = $(if ($null -ne $rp['handle']) { $rp['handle'].Value } else { $null })
+            if ($null -ne $h) { $opened.Add($h) }
+            $state = $(if ($null -ne $rp['state']) { [string]$rp['state'].Value } else { '' })
+            switch ($state) {
+                'pinned' { $pins[$id] = $rec; $census['pinned'] = [int]$census['pinned'] + 1 }
+                'refused' { $pins[$id] = $rec; $census['refused'] = [int]$census['refused'] + 1 }
+                'gone' { $census['gone'] = [int]$census['gone'] + 1 }
+                'mismatch' { $census['mismatch'] = [int]$census['mismatch'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
+                'unverified' { $census['unverified'] = [int]$census['unverified'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
+                default { throw [System.InvalidOperationException]::new("pin state unknown pid=$id state=$state") }
+            }
+        }
+        [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $pins; census = $census }
+    } catch {
+        foreach ($oh in $opened) { try { $oh.Dispose() } catch { } }
+        [pscustomobject]@{ ok = $false; error = "pin-open-failed: $([string]$_.Exception.Message -replace '\s+', ' ')"; closed = $false; pins = @{}; census = $census }
+    }
+}
+
+function Close-AttrCudaProcessBaselinePins {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1: release every handle of an Open-AttrCudaProcessBaselinePins set. Never throws and idempotent: each handle is disposed in its own try (SafeHandle.Dispose is itself
+    # idempotent), then closed=$true; $null, a malformed object or a second call is a no-op.
+    param([AllowNull()][object]$Pins)
+    try {
+        if ($null -eq $Pins) { return }
+        $pp = $Pins.PSObject.Properties
+        if ($null -eq $pp['pins'] -or $null -eq $pp['closed']) { return }
+        if ($pp['closed'].Value -eq $true) { return }
+        $table = $pp['pins'].Value
+        if ($table -is [hashtable]) {
+            foreach ($r in @($table.Values)) {
+                try { if ($null -ne $r) { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp -and $null -ne $hp.Value) { $hp.Value.Dispose() } } } catch { }
+            }
+        }
+        try { $Pins.closed = $true } catch { }
+    } catch { }
+}
+
+function Test-AttrCudaBaselinePin {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1: does the pin set PROVE that pid is still the listed baseline process? proof=$true only for a kernel pid, a pinned handle that probes 'alive', or a refused pid
+    # whose reopen is still refused with the listing's own code (this token still cannot open it). Everything else is proof=$false with a typed reason. Never throws.
+    param([AllowNull()][object]$Pins, [int64]$ProcessId)
+    $no = { param([string]$Why) [pscustomobject]@{ proof = $false; reason = $Why } }
+    try {
+        if ($null -eq $Pins) { return (& $no 'no-pin') }
+        $pp = $Pins.PSObject.Properties
+        if ($null -eq $pp['closed'] -or -not ($pp['closed'].Value -is [bool]) -or $pp['closed'].Value) { return (& $no 'pins-closed') }
+        $table = $(if ($null -ne $pp['pins']) { $pp['pins'].Value } else { $null })
+        if (-not ($table -is [hashtable]) -or -not $table.ContainsKey([int64]$ProcessId)) { return (& $no 'no-pin') }
+        $rec = $table[[int64]$ProcessId]
+        if ($null -eq $rec) { return (& $no 'no-pin') }
+        $rp = $rec.PSObject.Properties
+        $state = $(if ($null -ne $rp['state']) { [string]$rp['state'].Value } else { '' })
+        if ($state -eq 'kernel') { return [pscustomobject]@{ proof = $true; reason = 'kernel' } }
+        if ($state -eq 'pinned') {
+            $probe = $(if ($null -ne $rp['probe']) { $rp['probe'].Value } else { $null })
+            if (-not ($probe -is [scriptblock])) { return (& $no 'unreadable') }
+            $read = @(try { & $probe } catch { 'unreadable' })
+            $v = $(if ($read.Count -eq 1) { [string]$read[0] } else { 'unreadable' })
+            if ($v -eq 'alive') { return [pscustomobject]@{ proof = $true; reason = 'pinned-alive' } }
+            if ($v -eq 'exited') { return (& $no 'exited') }
+            return (& $no 'unreadable')
+        }
+        if ($state -eq 'refused') {
+            $reopen = $(if ($null -ne $rp['reopen']) { $rp['reopen'].Value } else { $null })
+            if (-not ($reopen -is [scriptblock])) { return (& $no 'refused-other') }
+            $read = @(try { & $reopen } catch { 'other' })
+            $v = $(if ($read.Count -eq 1) { [string]$read[0] } else { 'other' })
+            if ($v -eq 'denied') { return [pscustomobject]@{ proof = $true; reason = 'refused-denied' } }
+            if ($v -eq 'opened') { return (& $no 'refused-now-open') }
+            if ($v -eq 'gone') { return (& $no 'refused-gone') }
+            return (& $no 'refused-other')
+        }
+        & $no 'no-pin'
+    } catch { & $no 'unreadable' }
+}
+
 function Get-AttrCudaProcessTreeSnapshot {
     <#
     .SYNOPSIS
@@ -5093,7 +5263,7 @@ function Get-AttrCudaProcessTreeSnapshot {
     #>
     [CmdletBinding(DefaultParameterSetName = 'Tree')]
     param([Parameter(ParameterSetName = 'Tree', Mandatory = $true)][int]$RootProcessId, [Parameter(ParameterSetName = 'Baseline', Mandatory = $true)][switch]$BaselineOnly,
-          [Parameter(ParameterSetName = 'Tree')][AllowNull()][hashtable]$Baseline, [object[]]$Processes, [ValidateRange(1, 120)][int]$OperationTimeoutSec = 20, [int64]$NowTicks, [double]$BudgetMs = 0, [scriptblock]$Clock)
+          [Parameter(ParameterSetName = 'Tree')][AllowNull()][hashtable]$Baseline, [Parameter(ParameterSetName = 'Tree')][AllowNull()][object]$Pins, [object[]]$Processes, [ValidateRange(1, 120)][int]$OperationTimeoutSec = 20, [int64]$NowTicks, [double]$BudgetMs = 0, [scriptblock]$Clock)
     # R2-RESIDUE-3 r2 (sol r8 A3): a relative budget handed across this call boundary goes stale while the caller is suspended before the helper's first statement, and a stopwatch started HERE
     # then reads the suspension as free time. A caller that owns a bound passes -Clock (a scriptblock reading the elapsed ms of ITS OWN clock, the one its bound is measured on) and
     # -BudgetMs as the ABSOLUTE bound on that clock; every decision below (the dispatch guard and each deadline check) reads that clock at the moment of the decision, never a stopwatch started here.
@@ -5134,11 +5304,22 @@ function Get-AttrCudaProcessTreeSnapshot {
         $baseTable = @{}
         if ($null -ne $Baseline) { foreach ($bk in @($Baseline.Keys)) { if ($null -ne $Baseline[$bk]) { $baseTable[[int64]$bk] = [int64[]]@($Baseline[$bk]) } } }
         if ($baseTable.Count -eq 0) { return (& $unknown 'baseline-unknown') }
+        # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): with -Pins bound, a baseline identity is believed only while its pin proves it (Test-AttrCudaBaselinePin: a kernel pid, a
+        # pinned handle that probes alive, or a pid this token is still refused). A set that is $null, not ok or closed is no proof at all: the typed unknown, before any scan. Entries the set dropped
+        # (gone, mismatch, unverified: no record) leave the table. Not bound: the row-only legacy match.
+        $pinsBound = $PSBoundParameters.ContainsKey('Pins')
+        if ($pinsBound) {
+            $pinsOk = $false
+            try { $pinProps = $null; if ($null -ne $Pins) { $pinProps = $Pins.PSObject.Properties }; $pinsOk = ($null -ne $pinProps) -and ($null -ne $pinProps['ok']) -and ($pinProps['ok'].Value -is [bool]) -and [bool]$pinProps['ok'].Value -and ($null -ne $pinProps['closed']) -and ($pinProps['closed'].Value -is [bool]) -and (-not [bool]$pinProps['closed'].Value) -and ($null -ne $pinProps['pins']) -and ($pinProps['pins'].Value -is [hashtable]) } catch { $pinsOk = $false }
+            if (-not $pinsOk) { return (& $unknown 'baseline-pins-unavailable') }
+            $pinTable = $pinProps['pins'].Value
+            foreach ($bk in @($baseTable.Keys)) { if (-not $pinTable.ContainsKey([int64]$bk)) { $baseTable.Remove($bk) } }
+        }
         # an entry is (stamp) or (stamp, parent pid): a row is that baseline process only when its pid, stamp AND (when the entry has one) parent pid all match
         # R3 (sol r9 B1 on d35aca43) ORDERING BELT: a process in the listing taken BEFORE the root started was created strictly before it, so a baseline entry whose own stamp is at or after the
         # root's ($rootTicks, read from the scan before any row is classified) contradicts 'alive before the root' (a stamp that collides with the root's, or a stepped-back clock) and matches nothing:
         # the row stays unproven (a member), so the kill can only be UNCONFIRMED. The belt only ever removes an outsider; it never adds one, so it cannot confirm a kill.
-        $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) }
+        $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid)).proof) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
         if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
@@ -5233,7 +5414,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             else { $others[[int64]$q] = $(if ($null -eq $rowTicks[$q]) { $null } elseif ($null -eq $rowParent[$q]) { [int64[]]@($rowTicks[$q]) } else { [int64[]]@($rowTicks[$q], $rowParent[$q]) }) }
         }
         if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
-        [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = $rootTicks; members = @($members); others = $others; baseline = $baseTable; error = $null }
+        [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = $rootTicks; members = @($members); others = $others; baseline = $baseTable; pins = $(if ($pinsBound) { $Pins } else { $null }); error = $null }
     } catch { & $unknown "scan-failed: $([string]$_.Exception.Message -replace '\s+', ' ')" }
 }
 
@@ -5275,14 +5456,16 @@ function Wait-AttrCudaProcessTreeGone {
     # r3 fix 2 (adversary A2 advisory on 6b788356): every snapshot field is read through PSObject.Properties, so a snapshot missing one (under strict mode) is an
     # unknown tree, never a throw. r5b fix (adversary A4 on 2420b65f): a property getter that throws is read inside the same guard.
     $snapProps = $null
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1: every pin proof that failed (pid -> reason), on every return object; keyed by the pid as a string so the result stays JSON-serialisable
+    $pinFailed = @{}
     try {
         if ($null -ne $Snapshot) { $snapProps = $Snapshot.PSObject.Properties }
         $snapOk = ($null -ne $snapProps) -and ($null -ne $snapProps['ok']) -and ($snapProps['ok'].Value -is [bool]) -and [bool]$snapProps['ok'].Value
         if (-not $snapOk -or $null -eq $snapProps['rootProcessId'] -or $null -eq $snapProps['rootProcessId'].Value -or $null -eq $snapProps['rootCreationTicks'] -or $null -eq $snapProps['rootCreationTicks'].Value) {
             $why = $(if ($null -eq $Snapshot) { 'no snapshot' } elseif ($null -ne $snapProps -and $null -ne $snapProps['error']) { [string]$snapProps['error'].Value } else { 'snapshot fields missing' })
-            return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: $why" }
+            return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: $why"; pinFailed = $pinFailed }
         }
-    } catch { return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: unreadable snapshot" } }
+    } catch { return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: unreadable snapshot"; pinFailed = $pinFailed } }
     # r1 fix 2 (adversary A3 advisory on 348c4357): a snapshot whose identities do not convert is an unknown tree, never a throw.
     $recorded = @{}
     $known = @{}
@@ -5290,7 +5473,12 @@ function Wait-AttrCudaProcessTreeGone {
     # R3 (sol r9 B1 on d35aca43) ORDERING BELT, as in the snapshot: a baseline entry whose own stamp is at or after the root's ($rootStamp, the snapshot's rootCreationTicks) was not alive
     # before the root, so it matches nothing and the row stays a survivor (an unconfirmed kill). It only removes outsiders; it never confirms one.
     $rootStamp = $null
-    $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootStamp) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootStamp) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) }
+    $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootStamp) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootStamp) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsOn) -or (& $pinProof $BasePid)) }
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): with the snapshot's pin set, a baseline match (self or direct parent) and a .others match whose pid is in the baseline are
+    # believed only while the pin proves that pid is still the listed process; a failed proof is recorded in $pinFailed and the row stays a survivor. No pin set: the row-only legacy match.
+    $pinsOn = $false
+    $pinsRaw = $null
+    $pinProof = { param($ProofPid) $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks
@@ -5306,7 +5494,14 @@ function Wait-AttrCudaProcessTreeGone {
         # A1-CLOCK-FREE-ANCESTRY-1 r1: the listing taken before the root started (pid -> creation ticks). A snapshot without it proves no baseline process.
         $baseRaw = $(if ($null -ne $snapProps['baseline']) { $snapProps['baseline'].Value } else { $null })
         if ($baseRaw -is [hashtable]) { foreach ($k in @($baseRaw.Keys)) { if ($null -ne $baseRaw[$k]) { $baseTable[[int64]$k] = [int64[]]@($baseRaw[$k]) } } }
-    } catch { return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: unreadable snapshot identity" } }
+        # EXPORT-KILL-BASELINE-HANDLE-PIN-1: absent or $null pins is the legacy snapshot; anything else must carry a pin table, or the snapshot identity is unreadable
+        if ($null -ne $snapProps['pins'] -and $null -ne $snapProps['pins'].Value) {
+            $pinsRaw = $snapProps['pins'].Value
+            $pinsTableProp = $pinsRaw.PSObject.Properties['pins']
+            if ($null -eq $pinsTableProp -or -not ($pinsTableProp.Value -is [hashtable]) -or $null -eq $pinsRaw.PSObject.Properties['closed']) { throw [System.InvalidOperationException]::new('snapshot pins malformed') }
+            $pinsOn = $true
+        }
+    } catch { return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: unreadable snapshot identity"; pinFailed = $pinFailed } }
     # r1 fix 2 (adversary A2 on 348c4357): a scan is STARTED only while at least $scanFloorMs (CIM's own 1 s OperationTimeoutSec floor) is left, under a timeout no
     # longer than what is left, and no sleep runs into that floor; so no scan is granted past the bound. A bound under 1 s is no time to confirm.
     # r2 (sol r1 A2): a scan costs CIM's 1 s floor PLUS the time between reading the clock and dispatching the call, so it starts only with $scanFloorMs + $scanMarginMs left and
@@ -5334,7 +5529,7 @@ function Wait-AttrCudaProcessTreeGone {
             $nowTicks = $(if ($PSBoundParameters.ContainsKey('NowTicks')) { [int64]$NowTicks } else { [DateTime]::UtcNow.Ticks })
             foreach ($futureRow in $rows) {
                 if ($null -ne $futureRow -and $null -ne $futureRow.CreationDate -and ([datetime]$futureRow.CreationDate).ToUniversalTime().Ticks -gt ($nowTicks + $skewTicks)) {
-                    return [pscustomobject]@{ confirmed = $false; survivors = @($survivors); error = "clock-stepped-back pid=$($futureRow.ProcessId)" }
+                    return [pscustomobject]@{ confirmed = $false; survivors = @($survivors); error = "clock-stepped-back pid=$($futureRow.ProcessId)"; pinFailed = $pinFailed }
                 }
             }
             $byParent = @{}
@@ -5391,7 +5586,7 @@ function Wait-AttrCudaProcessTreeGone {
             foreach ($start in @($rowTicks.Keys)) {
                 if ($adopted.Contains([int64]$start)) { continue }
                 $startTicks = $rowTicks[$start]
-                $outsider = [bool](& $inBase $start $startTicks $rowParent[$start]) -or (($null -ne $startTicks) -and $known.ContainsKey([int64]$start) -and ($null -ne $known[[int64]$start]) -and ([int64]$known[[int64]$start][0] -eq [int64]$startTicks) -and (($known[[int64]$start].Count -eq 1) -or (($null -ne $rowParent[$start]) -and ([int64]$known[[int64]$start][1] -eq [int64]$rowParent[$start]))))
+                $outsider = [bool](& $inBase $start $startTicks $rowParent[$start]) -or (($null -ne $startTicks) -and $known.ContainsKey([int64]$start) -and ($null -ne $known[[int64]$start]) -and ([int64]$known[[int64]$start][0] -eq [int64]$startTicks) -and (($known[[int64]$start].Count -eq 1) -or (($null -ne $rowParent[$start]) -and ([int64]$known[[int64]$start][1] -eq [int64]$rowParent[$start]))) -and ((-not $pinsOn) -or (-not $baseTable.ContainsKey([int64]$start)) -or (& $pinProof $start)))
                 if (-not $outsider) {
                     $up = $rowParent[$start]
                     if ($null -ne $up -and [int64]$up -ne [int64]$start -and $rowTicks.ContainsKey([int64]$up) -and (& $inBase $up $rowTicks[[int64]$up] $rowParent[[int64]$up])) { $outsider = $true }
@@ -5411,7 +5606,7 @@ function Wait-AttrCudaProcessTreeGone {
             # the kill confirmed. Its ancestry cannot be proved from a row that carries no identity, so it is unreadable evidence wherever it sits: this scan confirms nothing.
             elseif ($noPidParents.Count -gt 0) { $noPidUnder = $noPidParents[0]; $lastError = "unreadable-row row-without-pid parent=$noPidUnder" }
             if ((& $elapsedMs) -gt $WaitMs) { $lastError = 'scan-ended-past-the-bound'; break }
-            if ($survivors.Count -eq 0 -and $null -eq $noPidUnder) { return [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } }
+            if ($survivors.Count -eq 0 -and $null -eq $noPidUnder) { return [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null; pinFailed = $pinFailed } }
         } catch { $lastError = "scan-failed: $([string]$_.Exception.Message -replace '\s+', ' ')" }
         # r2 (sol r1 A2): the sleep is read from the exact remaining milliseconds (a double), floored, so it never runs into the scan floor and margin.
         $sleepMs = [Math]::Floor([Math]::Min(250.0, $WaitMs - (& $elapsedMs) - $scanFloorMs - $scanMarginMs))
@@ -5420,7 +5615,7 @@ function Wait-AttrCudaProcessTreeGone {
     }
     # r5 (sol r4 B2): a bound that ended on an unusable caller clock, or on this body's own stopwatch because the caller's clock stood still, is typed as such (still unconfirmed)
     if ($clockSeen['unreadable']) { $lastError = 'clock-unreadable' } elseif ($clockSeen['ownWon'] -and $lastError -ne 'scan-ended-past-the-bound') { $lastError = 'clock-not-advancing' }
-    [pscustomobject]@{ confirmed = $false; survivors = @($survivors); error = $lastError }
+    [pscustomobject]@{ confirmed = $false; survivors = @($survivors); error = $lastError; pinFailed = $pinFailed }
 }
 
 function Get-AttrCudaProcessCpuSnapshot {
@@ -9082,6 +9277,9 @@ Export-ModuleMember -Function `
     Get-AttrCudaProcessCpuSnapshot, `
     Get-AttrCudaProcessTreeSnapshot, `
     Wait-AttrCudaProcessTreeGone, `
+    Open-AttrCudaProcessBaselinePins, `
+    Close-AttrCudaProcessBaselinePins, `
+    Test-AttrCudaBaselinePin, `
     Get-AttrCudaTopCpuProcesses, `
     Get-AttrCudaWindowsDisplayInventory, `
     Get-AttrCudaMeasurementVenue, `

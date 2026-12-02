@@ -338,6 +338,11 @@ try {
     # root starts or before the typed terminal result (every call below is guarded).
     $exportBaseline = $null
     try { $exportBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 10 } catch { Write-JobTrace "step export baseline listing unavailable error=$([string]$_.CategoryInfo.Reason)" }
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): each listed identity is pinned by a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle, opened here (after the listing,
+    # before the root starts) and held until the tree wait returns, so no pid of the listing can be reused under a listed identity. No set ($null, not ok) is an unknown tree: an unconfirmed kill.
+    $exportPins = $null
+    try { $exportPins = Open-AttrCudaProcessBaselinePins -Baseline $exportBaseline } catch { Write-JobTrace "step export baseline pins unavailable error=$([string]$_.CategoryInfo.Reason)" }
+    try { $pinCensus = $exportPins.census; Write-JobTrace "step export baseline pins ok=$($exportPins.ok) pinned=$($pinCensus['pinned']) refused=$($pinCensus['refused']) kernel=$($pinCensus['kernel']) gone=$($pinCensus['gone']) mismatch=$($pinCensus['mismatch']) unverified=$($pinCensus['unverified']) error=$($exportPins.error)" } catch { }
     $exportWatch = [Diagnostics.Stopwatch]::StartNew()
     $app = [Diagnostics.Process]::Start($psi)
     $timedOut = -not $app.WaitForExit([int]($ExportTimeoutSec * 1000))
@@ -350,12 +355,14 @@ try {
     $killConfirmed = $true
     if ($timedOut) {
         # r2 (sol r2 A3): the record before the kill is read under a 5 s CIM timeout (it was 20 s), so a slow provider delays the kill by seconds, not tens of seconds; no record is an unknown tree
-        $exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -OperationTimeoutSec 5 } catch { $null }
+        $exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5 } catch { $null }
         try { $app.Kill($true) } catch { $killConfirmed = $false; Write-JobTrace "step export kill tree error=$([string]$_.CategoryInfo.Reason)"; try { $app.Kill() } catch { Write-JobTrace "step export kill root error=$([string]$_.CategoryInfo.Reason)" } }
         if (-not $app.WaitForExit(30000)) { $killConfirmed = $false }
         $exportTreeGone = try { Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'tree-unknown: helper unavailable' } }
-        if (-not $exportTreeGone.confirmed) { $killConfirmed = $false; Write-JobTrace "step export kill descendants unconfirmed reason=$($exportTreeGone.error) survivors=$(@($exportTreeGone.survivors) -join ',')" }
+        if (-not $exportTreeGone.confirmed) { $killConfirmed = $false; Write-JobTrace "step export kill descendants unconfirmed reason=$($exportTreeGone.error) survivors=$(@($exportTreeGone.survivors) -join ',') pinFailed=$(try { @($exportTreeGone.pinFailed.Keys | Sort-Object | ForEach-Object { "$_=$($exportTreeGone.pinFailed[$_])" }) -join ',' } catch { '' })" }
     }
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins are released once the tree wait has returned (again, idempotently, in the outer finally)
+    try { Close-AttrCudaProcessBaselinePins -Pins $exportPins } catch { }
     $exportWatch.Stop()
     $appExitCode = if ($timedOut) { $null } else { $app.ExitCode }
     Write-JobTrace "step export done timedOut=$timedOut exit=$appExitCode seconds=$([math]::Round($exportWatch.Elapsed.TotalSeconds, 1))"
@@ -422,6 +429,7 @@ try {
     Write-Output "RESULT=$result FRAMES=$exported ARTIFACTS=$Pub"
     exit $exitFor[$result]
 } finally {
+    try { Close-AttrCudaProcessBaselinePins -Pins $exportPins } catch { }
     if ($OwnerClipDir) { Close-AttrCudaOwnerFootageWorkspace -Handles $ownerViewHandles -Views @($ownerViews) }
     try { [void](Remove-ExportOutput) } catch { Write-JobTrace "export output cleanup error=$([string]$_.CategoryInfo.Reason)" }
     try { [void](Remove-AttrCudaTree -TrustedRoot '__SCRATCH_ROOT__' -Path $pkgRoot -OwnedJournal $OwnerJournal) } catch { Write-JobTrace "package cleanup error=$([string]$_.CategoryInfo.Reason)" }

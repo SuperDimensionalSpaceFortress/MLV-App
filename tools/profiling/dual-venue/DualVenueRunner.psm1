@@ -7738,7 +7738,7 @@ function New-DvHealthProbeJobText {
     # r7b (adversary A4 on 1413e30f): a read that fails here (the module locked between the two extractions) can never cost the probe, which needs neither body.
     # r2 (sol r1 A3): the listing is a script block that is NEVER invoked: it costs the probe's path nothing (no synchronous source read, nothing to stall or throw), and the scan
     # still reads its literal -Name list from the file text.
-    $null = { Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone') }
+    $null = { Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin') }
     $body = @"
 `$ErrorActionPreference = 'Stop'
 `$AgentRoot = '$root'
