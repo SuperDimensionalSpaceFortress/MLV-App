@@ -780,13 +780,38 @@ function Test-LaneAnswerIsRequestedOutput {
     return $true
 }
 
+# True when the NO-ANSWER refusal line at $Index is the run's terminal output. Measured on both recorded content-filter
+# refusals (review-pr880-sol-r1-20261121T0825Z sol-001.err.txt:4303-4306, review-adversary-APP-PLAY-SCAN-PINNED-CAPTURE-
+# GUARD-1-r1-d1708af1 sol-001.err.txt tail; exit 1, timedOut false): after the line come only blank lines, the same
+# refusal line again, and the codex footer "tokens used" then the count ("113,715"). The footer is REQUIRED: a run that
+# stopped right after printing the line as tool output has none, and a codex build that drops it reads as unrefused
+# (ended-incomplete, never success), which fails closed.
+function Test-LaneNoAnswerRefusalIsTerminal {
+    param([string[]]$Lines, [int]$Index, [string]$Kind)
+    $footer = $false
+    for ($i = $Index + 1; $i -lt $Lines.Count; $i++) {
+        $t = Get-LaneBlankTrimmed -Text $Lines[$i]
+        if ($t.Length -eq 0) { continue }
+        if ($footer) { return $false }
+        if ((Test-LaneErrorFramedLine -Line $Lines[$i]) -and (@(Get-RefusalKinds -Line $Lines[$i]) -ccontains $Kind)) { continue }
+        if (-not [string]::Equals($t, 'tokens used', [System.StringComparison]::Ordinal)) { return $false }
+        $j = $i + 1
+        while ($j -lt $Lines.Count -and (Get-LaneBlankTrimmed -Text $Lines[$j]).Length -eq 0) { $j++ }
+        if ($j -ge $Lines.Count -or (Get-LaneBlankTrimmed -Text $Lines[$j]) -cnotmatch '^[0-9][0-9,]*$') { return $false }
+        $footer = $true; $i = $j
+    }
+    return $footer
+}
+
 function Get-ProviderRefusal {
     [CmdletBinding()]
     param(
         [AllowEmptyString()][AllowNull()][string]$Text,          # stderr
         [string]$Engine = 'unknown',
         [AllowEmptyString()][AllowNull()][string]$Prompt = '',   # echoed by codex into stderr; removed as a block
-        [AllowEmptyString()][AllowNull()][string]$Answer = ''    # stdout: the answer (codex) / the envelope (claude)
+        [AllowEmptyString()][AllowNull()][string]$Answer = '',   # stdout: the answer (codex) / the envelope (claude)
+        # The runner killed the child at its timeout: the provider did not end the run, so no NO-ANSWER kind is read.
+        [switch]$TimedOut
     )
     if ($Engine -eq 'claude') {
         if ([string]::IsNullOrWhiteSpace($Answer)) { return $null }
@@ -860,12 +885,20 @@ function Get-ProviderRefusal {
         $i = $hay.IndexOf($needle, [System.StringComparison]::Ordinal)
         if ($i -ge 0) { $scan = $hay.Remove($i, $needle.Length) } else { $scan = $hay }
     }
-    foreach ($line in @(Split-LaneLines -Text $scan)) {
+    $scanLines = @(Split-LaneLines -Text $scan)
+    for ($li = 0; $li -lt $scanLines.Count; $li++) {
+        $line = $scanLines[$li]
         if (-not (Test-LaneErrorFramedLine -Line $line)) { continue }
         # every kind the stderr line names counts; the first one the answer also names is the reported kind (r4 pass 2, A3)
         $kind = $null
         foreach ($k in @(Get-RefusalKinds -Line $line)) {
-            if ($null -eq $answerKinds -or $answerKinds.Contains($k)) { $kind = $k; break }
+            if ($null -ne $answerKinds -and -not $answerKinds.Contains($k)) { continue }
+            # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r1 pass 2 (adversary A1): a NO-ANSWER kind is the provider ENDING the
+            # run, so it is read only from a run that ended on its own (not -TimedOut) and only when the line is the
+            # run's terminal output (Test-LaneNoAnswerRefusalIsTerminal). The same line printed earlier as tool output
+            # (a lane that read a historical stderr) is followed by more work, or by the runner's kill.
+            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
+            $kind = $k; break
         }
         if ($null -eq $kind) { continue }
         return New-RefusalRecord -Kind $kind -Engine $Engine -Match $line

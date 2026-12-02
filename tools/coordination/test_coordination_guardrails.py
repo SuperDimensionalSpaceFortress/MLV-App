@@ -2026,7 +2026,7 @@ def test_an_expired_claude_oauth_session_is_a_provider_auth_refusal(tmp_path):
     assert r429 is not None and r429["kind"] == "provider-rate-limit", r429
 
 
-def _classify(tmp_path, text, engine, prompt="", answer=""):
+def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False):
     src = tmp_path / "lane-stderr.txt"
     src.write_text(text, encoding="utf-8")
     psrc = tmp_path / "lane-prompt.txt"
@@ -2038,7 +2038,8 @@ def _classify(tmp_path, text, engine, prompt="", answer=""):
         f"$t = [IO.File]::ReadAllText('{src}'); "
         f"$p = [IO.File]::ReadAllText('{psrc}'); "
         f"$a = [IO.File]::ReadAllText('{asrc}'); "
-        f"$r = Get-ProviderRefusal -Text $t -Engine '{engine}' -Prompt $p -Answer $a; "
+        f"$r = Get-ProviderRefusal -Text $t -Engine '{engine}' -Prompt $p -Answer $a"
+        + (" -TimedOut" if timed_out else "") + "; "
         "if ($null -eq $r) { 'NULL' } else { $r | ConvertTo-Json -Compress }"
     )
     out = subprocess.run(
@@ -2483,7 +2484,8 @@ def _receipt_outcome_statements(body):
             + "$receiptState = " + st.group(1) + "\n" + pr.group(1) + "\n")
 
 
-def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False):
+def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
+                                  timed_out=False):
     body = LANE_RUNNER.read_text(encoding="utf-8")
     block_a, block_b = _sentinel_block(body, "K4-ANSWER"), _sentinel_block(body, "K4-EVIDENCE")
     block_c = _receipt_outcome_statements(body) if receipt else ""
@@ -2510,6 +2512,7 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         f"$stderrText = [IO.File]::ReadAllText('{tmp_path / 'w.stderr.txt'}')\n"
         f"$Prompt = [IO.File]::ReadAllText('{tmp_path / 'w.prompt.txt'}')\n"
         f"$exitCode = {exit_code}\n"
+        f"$timedOut = {'$true' if timed_out else '$false'}\n"
         "$codexAnswerEvidence = ''\n"
         f". '{tmp_path / 'block-a.ps1'}'\n"
         f". '{tmp_path / 'block-b.ps1'}'\n"
@@ -2905,6 +2908,26 @@ def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp
                                               a1_prompt, receipt=True)
             assert w["refusal"] is None, (answer, last, stdout, w)
             assert w["state"] == "complete" and w["exit"] == 0, (answer, w)
+    # 7. adversary r1 pass 2 A1 (introduced): no answer, and the line is HISTORICAL tool output, not the run's end.
+    #    (a) pass 2's exact input: the run printed the line as tool output, then the runner killed it at its timeout.
+    read = "exec\npwsh -Command Get-Content sol-001.err.txt\n"
+    a2_stderr = read + a1_line + "\n"
+    a2_prompt = "Read sol-001.err.txt, then analyze the report."
+    assert _classify(tmp_path, a2_stderr, "codex", prompt=a2_prompt, answer="", timed_out=True) is None
+    #    (b) the same with the whole historical transcript tail read, footer included: a timeout is never this kind.
+    full_read = read + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+    assert _classify(tmp_path, full_read, "codex", prompt=a2_prompt, answer="", timed_out=True) is None
+    for stderr in (a2_stderr, full_read):
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, a2_prompt, exit_code=-1, receipt=True, timed_out=True)
+        assert w["refusal"] is None and w["exit"] == 124 and w["state"] != "refused", (stderr, w)
+    #    (c) not timed out, but the line is not terminal: no footer, or more work after it (the run went on, then died).
+    for stderr in (a2_stderr,
+                   read + REAL_CODEX_CONTENT_FILTER_LINE + "\ncodex\nThe report shows a content-filter refusal.\n",
+                   read + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\ncodex\nNow the diff.\n",
+                   read + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\nmany\n"):
+        assert _classify(tmp_path, stderr, "codex", prompt=a2_prompt, answer="") is None, stderr
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, a2_prompt, exit_code=1, receipt=True)
+        assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, (stderr, w)
     # 5. claude: a SUCCESSFUL envelope that quotes the sentence is not a refusal (text never classifies is_error=false).
     env = json.dumps({"type": "result", "subtype": "success", "is_error": False,
                       "result": "codex said: " + REAL_CODEX_CONTENT_FILTER_LINE}) + "\n"
