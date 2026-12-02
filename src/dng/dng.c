@@ -3373,104 +3373,167 @@ static int dng_write_all(int fd, const unsigned char * data, size_t size)
     return 0;
 }
 
-/* r7 (adversary c5d51302 A1/A2): copies the finished partial (an open read-write stream, flushed) into the EXISTING
- * final's own file, as the base's in-place fopen wrote it, so the final keeps its inode and with it its owner, group,
- * mode and every ACL entry (POSIX ACLs, a Windows DACL), on every platform and with no metadata call to fail.
- * Returns 0 when every byte is in the final; -1 when the final no longer exists (the caller publishes by rename); 1 on
- * any other failure. A failure before the final is opened leaves it untouched. A failure after it was truncated
- * removes it, so --resume (which takes a frame file under its final name as whole) exports that frame again; the
- * frame fails either way, so the export never reports success over a damaged or a widened final.
- * Two writers of one existing frame (two exports into one folder, sol r4b A5) never interleave their bytes in it: the
- * final is opened without truncating, then held exclusively for writing (POSIX: a whole-file fcntl write lock, waited
- * for; Windows: a deny-write share mode, so a second writer's open fails and its frame fails), and only then truncated.
- * Where the file system has no lock service (ENOLCK, EINVAL) the copy proceeds unlocked, as the base's fopen did. */
+#if !defined(_WIN32) && !defined(__WIN32)
+/* r7 (e44e3d87 A1-A4): 1 when nothing (not even a dangling link) is named path; fstatat in its folder when the path is
+ * too long for lstat (adversary 4c5834af A2). */
+static int dng_name_is_free(const char * path)
+{
+    struct stat st;
+    if(lstat(path, &st) == 0) return 0;
+    if(errno == ENOENT) return 1;
+    if(errno != ENAMETOOLONG) return 0;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(path, &dirfd, &leaf)) return 0;
+    const int found = fstatat(dirfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    const int at_errno = errno;
+    dng_close_dir(dirfd);
+    return !found && at_errno == ENOENT;
+}
+
+/* r7 (e44e3d87 A1-A4): opens an existing file for writing, openat in its folder when the path is too long. */
+static int dng_open_existing_for_write(const char * path)
+{
+    const int fd = open(path, O_WRONLY);
+    if(fd >= 0 || errno != ENAMETOOLONG) return fd;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(path, &dirfd, &leaf)) return -1;
+    const int at_fd = openat(dirfd, leaf, O_WRONLY);
+    const int at_errno = errno;
+    dng_close_dir(dirfd);
+    errno = at_errno;
+    return at_fd;
+}
+#endif
+
+/* r7 (adversary c5d51302 A1/A2, redesigned for e44e3d87 A1-A4): publishes the finished partial (an open read-write
+ * stream, flushed) over an EXISTING final in the final's own file, so the final keeps its inode and with it its owner,
+ * group, mode and every ACL entry (POSIX ACLs, a Windows DACL), with no metadata call to fail.
+ * 1. The final is renamed aside to a fresh name of this writer's (dngPartialFilenameFor with this pid and a new n, so
+ *    no other writer can hold or remove it). From here no byte is ever written under the final's name.
+ * 2. The aside is opened for writing (Windows: deny all sharing), truncated and filled with the partial's bytes.
+ * 3. The aside is renamed back over the final's name (a final published meanwhile by another writer is replaced:
+ *    the last writer wins, as with the base's fopen).
+ * Returns 0 when the final holds every new byte; -1 when the final no longer exists (nothing was done; the caller
+ * publishes the partial by rename); 1 on any other failure, and then the frame fails:
+ *  - before the aside is truncated, the aside is renamed back unless a final was published meanwhile, so the old
+ *    final is untouched (if even that fails, the aside keeps the old bytes under a tokened partial name);
+ *  - after it is truncated, the aside is removed, so the final's name is absent (never damaged, A1/A3) and --resume
+ *    exports that frame again.
+ * Cleanup only ever touches this writer's own aside name (A2), and no two writers share a file, so no lock is needed
+ * (A4). */
 static int dng_copy_into_existing_final(FILE * partial, const char * dng_filename)
 {
+    if(dng_replace_failure_stage == 1) return 1; /* test seam: the final cannot be taken for the replace */
     if(fseek(partial, 0, SEEK_SET) != 0) return 1;
-    const size_t buffer_bytes = (size_t)1 << 20;
-    unsigned char * buffer = (unsigned char*)malloc(buffer_bytes);
-    if(!buffer) return 1;
-    if(dng_replace_failure_stage == 1) { free(buffer); return 1; } /* test seam: the final cannot be opened */
+    const size_t aside_bytes = dngPartialFilenameBytes(dng_filename);
+    char * aside = (char*)malloc(aside_bytes);
+    if(!aside) return 1;
+    /* 1: move the final aside */
+    int moved = 0;
+    int vanished = 0;
 #if defined(_WIN32) || defined(__WIN32)
     wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
-    if(!final_w) { free(buffer); return 1; }
+    wchar_t * aside_w = NULL;
+    if(!final_w) { free(aside); return 1; }
+    for(int attempt = 0; attempt < 16 && !moved && !vanished; attempt++)
+    {
+        const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, aside, aside_bytes)) break;
+        free(aside_w);
+        aside_w = dng_long_path_w(aside, NULL);
+        if(!aside_w) break;
+        if(MoveFileExW(final_w, aside_w, 0)) { moved = 1; break; }
+        const DWORD move_error = GetLastError();
+        if(move_error == ERROR_FILE_NOT_FOUND || move_error == ERROR_PATH_NOT_FOUND) vanished = 1;
+        else if(move_error != ERROR_ALREADY_EXISTS && move_error != ERROR_FILE_EXISTS) break;
+    }
+    if(!moved)
+    {
+        free(aside_w);
+        free(final_w);
+        free(aside);
+        return vanished ? -1 : 1; /* nothing was moved: the final is untouched */
+    }
+#else
+    for(int attempt = 0; attempt < 16 && !moved && !vanished; attempt++)
+    {
+        const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, aside, aside_bytes)) break;
+        if(!dng_name_is_free(aside)) continue;
+        if(dng_rename_partial(dng_filename, aside) == 0) { moved = 1; break; }
+        if(errno == ENOENT) vanished = 1;
+        else break;
+    }
+    if(!moved)
+    {
+        free(aside);
+        return vanished ? -1 : 1; /* nothing was moved: the final is untouched */
+    }
+#endif
+    /* 2: write the new bytes into the aside, the final's own file */
+#if defined(_WIN32) || defined(__WIN32)
     int fd = -1;
-    const int open_error = _wsopen_s(&fd, final_w, _O_WRONLY | _O_BINARY, _SH_DENYWR, _S_IREAD | _S_IWRITE);
-    if(open_error != 0) fd = -1;
-    const int vanished = fd < 0 && open_error == ENOENT;
-    int held = fd >= 0;
+    if(_wsopen_s(&fd, aside_w, _O_WRONLY | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) fd = -1;
+    const int truncated = fd >= 0 && _chsize(fd, 0) == 0;
 #else
-    const int fd = open(dng_filename, O_WRONLY);
-    const int vanished = fd < 0 && errno == ENOENT;
-    int held = fd >= 0;
-    if(held)
-    {
-        struct flock lock;
-        memset(&lock, 0, sizeof(lock));
-        lock.l_type = F_WRLCK;
-        lock.l_whence = SEEK_SET; /* l_start 0, l_len 0: the whole file */
-        int locked;
-        do locked = fcntl(fd, F_SETLKW, &lock); while(locked != 0 && errno == EINTR);
-        if(locked != 0 && errno != ENOLCK && errno != EINVAL) held = 0;
-    }
+    const int fd = dng_open_existing_for_write(aside);
+    const int truncated = fd >= 0 && ftruncate(fd, 0) == 0;
 #endif
-    if(!held)
+    int failed = !truncated;
+    if(truncated)
     {
-        if(fd >= 0)
+        const size_t buffer_bytes = (size_t)1 << 20;
+        unsigned char * buffer = (unsigned char*)malloc(buffer_bytes);
+        if(!buffer) failed = 1;
+        while(!failed)
         {
-#if defined(_WIN32) || defined(__WIN32)
-            _close(fd);
-#else
-            close(fd);
-#endif
+            const size_t got = fread(buffer, 1, buffer_bytes, partial);
+            if(got == 0)
+            {
+                if(ferror(partial)) failed = 1;
+                break;
+            }
+            if(dng_replace_failure_stage == 2 /* test seam: a write into the final's file fails */
+               || dng_write_all(fd, buffer, got) != 0)
+                failed = 1;
         }
-#if defined(_WIN32) || defined(__WIN32)
-        free(final_w);
-#endif
         free(buffer);
-        return vanished ? -1 : 1; /* nothing was written: the final is untouched */
     }
 #if defined(_WIN32) || defined(__WIN32)
-    const int truncated = _chsize(fd, 0) == 0;
+    if(fd >= 0 && _close(fd) != 0) failed = 1;
 #else
-    const int truncated = ftruncate(fd, 0) == 0;
+    if(fd >= 0 && close(fd) != 0) failed = 1;
 #endif
-    if(!truncated)
+    /* 3: put the file back under the final's name */
+    if(!failed)
     {
 #if defined(_WIN32) || defined(__WIN32)
-        _close(fd);
-        free(final_w);
+        if(!MoveFileExW(aside_w, final_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) failed = 1;
 #else
-        close(fd);
+        if(dng_rename_partial(aside, dng_filename) != 0) failed = 1;
 #endif
-        free(buffer);
-        return 1; /* the size could not be changed, so no byte was: the final is untouched */
+        if(failed) dng_remove_partial(aside); /* the bytes are new: the final's name stays absent, resume redoes it */
     }
-    int failed = 0;
-    for(;;)
+    else if(truncated)
     {
-        const size_t got = fread(buffer, 1, buffer_bytes, partial);
-        if(got == 0)
-        {
-            if(ferror(partial)) failed = 1;
-            break;
-        }
-        if(dng_replace_failure_stage == 2 /* test seam: a write into the final fails */
-           || dng_write_all(fd, buffer, got) != 0)
-        {
-            failed = 1;
-            break;
-        }
+        dng_remove_partial(aside); /* damaged: the final's name stays absent, never damaged, resume redoes it */
     }
-    free(buffer);
+    else
+    {
+        /* untouched: back under the final's name, unless another writer published a final meanwhile */
 #if defined(_WIN32) || defined(__WIN32)
-    if(_close(fd) != 0) failed = 1;
-    if(failed) _wremove(final_w);
+        MoveFileExW(aside_w, final_w, 0);
+#else
+        if(dng_name_is_free(dng_filename)) dng_rename_partial(aside, dng_filename);
+#endif
+    }
+#if defined(_WIN32) || defined(__WIN32)
+    free(aside_w);
     free(final_w);
-#else
-    if(close(fd) != 0) failed = 1;
-    if(failed) remove(dng_filename);
 #endif
+    free(aside);
     return failed;
 }
 
