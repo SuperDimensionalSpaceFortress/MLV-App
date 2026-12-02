@@ -705,7 +705,9 @@ function Get-LintPatternSet {
     $hostNameStart = "(?<!${hostWord}(?-i:[${hostGlueSet}\-])*)"
     $hostNameOpen = $hostNameStart
     $hostGlueEnd = "(?>${hostGlue}*)(?!${hostWord})"
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+(?:${hostWord}|(?-i:[${hostPcSet}])))" } else { $hostGlueEnd }
+    # r4 (adversary pass 11 A1 on 0d092249): a hyphen run into ANY glue continues the name, a combining mark as well as a Pc
+    # ("PC-MINI3-<U+0300>x", "PC-MINI3--<U+FE0F>x" are other machines, like "PC-MINI3-_x"); r3 named Pc only.
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+(?:${hostWord}|${hostGlue}))" } else { $hostGlueEnd }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
     # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks, at
     # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).

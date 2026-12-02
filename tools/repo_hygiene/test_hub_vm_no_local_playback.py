@@ -2871,7 +2871,8 @@ def _oracle_names_hub(opening: str, closing: str) -> bool:
         return False
     if i == 0:
         after = rest.lstrip("-")
-        if after != rest and after[:1] and (_is_word(after[0]) or _in_ranges(after[0], _HUB_PC_RANGES)):
+        # r4 (adversary pass 11 A1): a hyphen run into ANY glue (a combining mark too, not only Pc) continues the name
+        if after != rest and after[:1] and (_is_word(after[0]) or _is_glue(after[0])):
             return False
     return True
 
@@ -4487,9 +4488,26 @@ class PromptLintTests(unittest.TestCase):
             with self.subTest(opening=opening, closing=closing):
                 self.assertEqual(hub, _oracle_names_hub(opening, closing))
         # r4 (sol r3b A1): a letter newer than the runtime's table is still a word character, before or after the name
-        for opening, closing in (("\u1c90", ""), ("\u0860", ""), ("", "\u1c90"), ("`\u0860", "`"), ("", "-\u1c90")):
+        for opening, closing in (("\u1c90", ""), ("\u0860", ""), ("", "\u1c90"), ("`\u0860", "`"), ("", "-\u1c90"),
+                                 # adversary pass 11 A1: a hyphen run into a combining mark is another machine, like "-_x"
+                                 ("", "-\u0300x"), ("", "--\ufe0fx"), ("", "-\u0300")):
             with self.subTest(opening=opening, closing=closing):
                 self.assertFalse(_oracle_names_hub(opening, closing))
+
+    def test_red_r4_a_hyphen_run_into_a_combining_mark_is_another_machine(self):
+        # adversary pass 11 A1 on 0d092249: "PC-MINI3-<U+0300>x" matched the hub (the hyphen-run check named Pc, not Mn) and rule 3
+        # refused a longer machine name. Every hub-name site reads $hostNameEnd: the marker, the host-name and the locus defeaters.
+        smoke = "tools/profiling/" + SMOKE_SCRIPT
+        keep = []
+        for host in _config()["hubHosts"]:
+            for tail in ("-\u0300x", "--\ufe0fx", "-\u20d0x", "-\u0300"):
+                other = host + tail
+                keep += [f"Run playback on {other}.", f"{smoke} -Seconds 24 on Bachelor and copy the log to {other}.",
+                         f"Confirm from the runner ({CompileStepAndReadMentionTests.PARAM}ValidateSet) on {other}."]
+        refuse = [f"Run playback on {h}-." for h in _config()["hubHosts"]]
+        counts = dict(zip(keep + refuse, _batch_counts(LINT_PS1, keep + refuse, self.tmp, "hub-hyphen-mn")))
+        self.assertEqual([], [t for t in keep if counts[t] != 0], "a longer machine name the lint reads as the hub")
+        self.assertEqual([], [t for t in refuse if counts[t] == 0], "a whole hub name the lint does not read as the hub")
 
     def test_hub_name_sets_are_explicit_and_unicode16_reads_them_as_r3_did(self):
         # r4 (sol r3b A1): the lint's hub-name classes are explicit code-point ranges, equal to the oracle's, and no runtime category
