@@ -517,7 +517,10 @@ TEST(ExportRenderedLookAssistWiring, TheReservedPartialIsCreatedOnlyAfterTheCanc
 {
     const QString body = renderedBody();
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("stalePartialRemoved")));
-    ASSERT_EQ(0, countOccurrences(body, QStringLiteral("QFile::remove( partialPath );")));
+    // No removal before the frame loop: the exits after the reservation remove through the exit helpers.
+    const int loopAt = body.indexOf(QStringLiteral("for( uint32_t frameIndex"));
+    ASSERT_TRUE(loopAt > 0);
+    ASSERT_EQ(0, countOccurrences(body.left(loopAt), QStringLiteral("QFile::remove( partialPath )")));
     const QString reserve = QStringLiteral("const QString partialPath = BatchRunner::renderedPartialPathFor( finalPath );");
     ASSERT_EQ(1, countOccurrences(body, reserve));
     const int reserveAt = body.indexOf(reserve);
