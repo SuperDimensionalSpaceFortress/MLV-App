@@ -1096,8 +1096,21 @@ def test_an_edit_of_an_item_this_branch_added_is_still_screened(tmp_path):
 
 
 def test_an_outbox_trailer_on_a_commit_that_does_not_touch_the_branch_item_is_still_refused(tmp_path):
+    """In the EDIT-ONLY range (it starts at the pushed branch). A full range holding the add admits it: see
+    test_a_full_range_that_holds_the_add_admits_an_untouched_citation."""
     src, base = _pushed_branch_repo(tmp_path)
     _commit(src, {"agents/b.md": "b\n"}, f"does not touch the item\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_a_full_range_that_holds_the_add_admits_an_untouched_citation(tmp_path):
+    """Sol r1 B1: the refusal above is scoped to the edit-only range. A range that also holds the commit ADDING the item
+    judges a citation by range membership (pre-existing; this card does not change it), so the handoff card says so. If a
+    later card closes this, this test and the card's scope sentence change together."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {"agents/b.md": "b\n"}, f"does not touch the item\n\n{EDIT_TRAILER}")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
     assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 

@@ -206,6 +206,20 @@ def test_the_steward_handoff_card_supersedes_the_earlier_card():
         assert len(ids) == 1 and ids[0] in fields[0], (earlier.name, ids, fields[0])
 
 
+def test_the_steward_handoff_card_scopes_its_untouched_citation_refusal_to_the_edit_only_range():
+    """Sol r1 B1 (review-pr981-sol-r1-20261202T0652Z): the card promised that a commit which does not touch the branch's
+    item "stays refused". That holds only in the edit-only range (`refs/remotes/fork/<branch>..HEAD`); a full range that
+    also holds the commit ADDING the item admits any commit citing it (test_a_full_range_that_holds_the_add_admits_an_
+    untouched_citation). The card must say which range the refusal belongs to, and name the full-range admission."""
+    mechanism = [line for line in HANDOFF_CARD.read_text(encoding="utf-8").splitlines() if line.startswith("mechanism:")]
+    assert len(mechanism) == 1, mechanism
+    text = mechanism[0]
+    assert "In that edit-only range" in text and "does not touch the item stay refused" in text, text
+    assert "full range that also holds the commit adding the item" in text, text
+    assert "admits any commit citing that item" in text, text
+    assert "unchanged" in text.split("full range that also holds the commit adding the item", 1)[1], text
+
+
 def test_only_the_live_handoff_card_carries_the_current_digest_and_the_sent_ones_are_not_chased():
     """The earlier cards are SENT. Requiring them to quote today's digest is what forced #533 and #537 to edit them and
     republish; they keep the digest they were sent with, and the superseding card carries the current one."""

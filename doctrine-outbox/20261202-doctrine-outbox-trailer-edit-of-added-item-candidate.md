@@ -6,7 +6,7 @@ law4: attested
 ---
 ## mlv-app/one-config-driven-doctrine-outbox-trailer-edit-of-added-item-1
 rule: the fleet carries ONE doctrine_outbox.py, in the bus at tools/factory/, pinned by each project through factory-pins; every project value sits in doctrine-outbox.config.json. A project never edits the tool; it sets `tool_pin` in its config once its pin is reviewed.
-mechanism: per-project copies drift under tool-census. The mlv-app copy is the candidate, pin-aware (doctrine-outbox/README.md). This revision lets check-commits accept `Doctrine-Export: outbox <item>` on a commit that EDITS an item its branch added, judged from git objects: the item is absent from `default_ref` at its tip and at its merge-base with the commit. A range starting at the pushed branch no longer refuses the edit; an item on the target, an item not on the branch, and a commit that does not touch the item stay refused.
+mechanism: check-commits now accepts `Doctrine-Export: outbox <item>` on a commit that EDITS an item its branch added: absent from `default_ref` at its tip and at its merge-base with the commit. A range starting at the pushed branch no longer refuses that edit. In that edit-only range an item on the target, an item not on the branch, and a commit that does not touch the item stay refused. A full range that also holds the commit adding the item admits any commit citing that item, touched or not (pre-existing, unchanged).
 applies: mlv-app, airmypc, agent-bridge, conjugal
 check: on the bus run `node tools/tool-census.mjs`; once projects pin and drop their copies, the family reads 1 distinct version.
 supersedes: mlv-app/one-config-driven-doctrine-outbox-markup-class-completeness-1 (its digest)
