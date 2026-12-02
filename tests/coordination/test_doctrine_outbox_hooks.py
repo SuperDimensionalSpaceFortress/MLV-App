@@ -1439,6 +1439,31 @@ def test_a_new_item_that_names_the_sent_one_as_superseded_allows_the_edit(ob, re
     assert _check_commits(ob, repo, base, ledger) == 0
 
 
+def test_the_superseding_item_is_read_through_the_guarded_item_reader(ob, repo, tmp_path, monkeypatch):
+    """Sibling of adversary A2 (adversary-73733db2.json), found by the r5 class sweep: check_sent_item_edits read the NEW
+    item's `supersedes:` line with a plain `git show`, so it honoured replace refs and could lazy-fetch, outside the one
+    guarded item read. It now reads through git_show_item_text: committed bytes, no lazy fetch, the old-git guard."""
+    ledger = tmp_path / "sent.jsonl"
+    _record_sent(ob, repo, ledger)
+    base = git(repo, "rev-parse", "HEAD")
+    successor_rel = f"{OUTBOX_DIR}/20261022-the-successor.md"
+    successor = item_text(body=f"### The successor\nsupersedes: {SENT_ITEM} (its wording)\n")
+    commit(repo, {SENT_ITEM: item_text(body="### A finding\nReworded.\n"), successor_rel: successor},
+           "supersede it\n\nDoctrine-Export: outbox\n")
+    real = subprocess.run
+    reads: list[dict] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd and any(str(c).endswith(successor_rel) for c in cmd):
+            env = kwargs.get("env") or {}
+            reads.append({"lazy": env.get("GIT_NO_LAZY_FETCH"), "replace": env.get("GIT_NO_REPLACE_OBJECTS")})
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    assert _check_commits(ob, repo, base, ledger) == 0
+    assert reads and all(r == {"lazy": "1", "replace": "1"} for r in reads), reads
+
+
 def test_a_new_item_that_does_not_name_the_sent_one_does_not_excuse_the_edit(ob, repo, tmp_path, capsys):
     ledger = tmp_path / "sent.jsonl"
     key = _record_sent(ob, repo, ledger)

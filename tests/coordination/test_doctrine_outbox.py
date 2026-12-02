@@ -1193,6 +1193,77 @@ def test_the_old_git_promisor_guard_agrees_with_git_on_generated_spellings(tmp_p
     assert not disagreements, disagreements
 
 
+@pytest.mark.parametrize("values", [("true", "false"), ("true", "0x0"), ("false", "true")])
+def test_an_overridden_true_promisor_setting_still_lazy_fetches_so_an_old_git_refuses(tmp_path, monkeypatch, values):
+    """DISTINGUISH for adversary A1 of adversary-73733db2.json, which asked that `promisor = true` followed by `promisor =
+    false` be read by its LAST value (as `git config --get` prints it). Git's lazy fetch does not: its promisor-remote list
+    takes a remote on ANY true occurrence and a later false never drops it. Measured here (and in the r5 run dir,
+    probe-multivalue-promisor.txt): such a repository FETCHES a missing object, so the old-git guard must keep refusing it."""
+    src = tmp_path / "src"
+    src.mkdir()
+    git(src, "init", "-q")
+    (src / "f.txt").write_text("probe blob\n", encoding="utf-8")
+    git(src, "add", "f.txt")
+    git(src, "commit", "-q", "-m", "x")
+    oid = git(src, "rev-parse", "HEAD:f.txt")
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(src), str(origin)], check=True, capture_output=True)
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    repo = tmp_path / "local"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "remote", "add", "origin", origin.as_uri())
+    for value in values:
+        git(repo, "config", "--add", "remote.origin.promisor", value)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    with pytest.raises(ob.Unknown) as caught:
+        ob.require_no_lazy_fetch_honoured(repo)
+    assert caught.value.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+    env = {k: v for k, v in os.environ.items() if k != "GIT_NO_LAZY_FETCH"}
+    subprocess.run(["git", "-C", str(repo), "cat-file", "-p", oid], capture_output=True, env=env, timeout=60)
+    listed = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch-all-objects", "--batch-check"], capture_output=True,
+                            text=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=60).stdout
+    assert any(line.split(" ", 1)[0] == oid for line in listed.splitlines()), "git did not lazy-fetch: the guard's premise changed"
+
+
+def test_an_old_git_in_a_partial_clone_refuses_an_item_read_when_the_range_holds_the_add(tmp_path, monkeypatch):
+    """Adversary A2 (adversary-73733db2.json): when the range holds the commit that ADDS the item, check_commit skips
+    edits_branch_item (and its old-git guard), and git_show_item_text read the blob with only GIT_NO_LAZY_FETCH, which a git
+    older than 2.44 ignores, so a partial clone could fetch it. The guard now runs inside git_show_item_text, so every item
+    read (check_commit, check_commit_bare, load_outbox_items, _item_key) refuses on an old git in a partial clone."""
+    src, base = _pushed_branch_repo(tmp_path)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    git(src, "config", "remote.origin.promisor", "true")
+    assert _reasons(ob.check_commits(src, f"{base}..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_MISSING_AT_COMMIT"]
+    with pytest.raises(ob.GitError):
+        ob.load_outbox_items(src, "HEAD")
+    assert ob._item_key(src, "HEAD", EDIT_ITEM) is None
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0.windows.4\n")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_an_item_read_on_an_old_git_in_a_partial_clone_starts_no_show_process(tmp_path, monkeypatch):
+    """Adversary A2 (adversary-73733db2.json), at the shared read: the refusal comes BEFORE any `git show`, so old git never
+    gets the chance to fetch; the read reports the guard's code as its error."""
+    src, base = _pushed_branch_repo(tmp_path)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.origin.promisor", "true")
+    real = subprocess.run
+    shows: list[list] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd:
+            shows.append(cmd)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    rc, text, err, lone_cr = ob.git_show_item_text(src, f"HEAD:{EDIT_ITEM}")
+    assert rc != 0 and text == "" and not lone_cr
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in err
+    assert shows == []
+
+
 def test_an_item_is_read_without_lazy_fetch(tmp_path, monkeypatch):
     """Adversary A1 (adversary-16d9c475.json): after the protected admission, the item blob was read by a `git show`
     without GIT_NO_LAZY_FETCH, so a promisor clone could fetch the blob instead of the read failing. Every item read

@@ -536,6 +536,9 @@ def _is_a_promisor_clone(bus: pathlib.Path, entries: list[str]) -> bool:
     true). Git decides the boolean, never a hand parser (adversary A1 of adversary-cfcd9dc6.json: an int(word, 10) parser
     read the git-false 0x0, 0k, 0m, 0g, 0K as true): `git config --bool` prints each value as git reads it, true or false,
     and exits non-zero on a value git cannot read as a boolean, which counts as a promisor, so unknown never passes."""
+    # A key set more than once stays a promisor if ANY occurrence is true: git's promisor-remote list takes a remote on each
+    # true occurrence and a later false never drops it, so `true` then `false` still lazy-fetches although `git config
+    # --get` prints false (measured; DISTINGUISH for adversary A1 of adversary-73733db2.json). So every entry counts.
     if any(entry.partition("\n")[0].lower().startswith("extensions.") for entry in entries):
         return True
     rc, out, _err = git_try(bus, "config", "-z", "--bool", "--get-regexp", r"^remote\..*\.promisor$",
@@ -614,6 +617,14 @@ def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bo
     or keys an item by what was committed."""
     # No lazy fetch either (adversary A1 of adversary-16d9c475.json): a blob a partial clone lacks fails the read, which
     # every caller refuses or reports, instead of being fetched after the admission's own reads refused to fetch.
+    # A git older than 2.44 ignores GIT_NO_LAZY_FETCH, so the old-git guard runs HERE, at the one shared item read, not only
+    # in edits_branch_item (adversary A2 of adversary-73733db2.json: a range that holds the add skips that, and the blob was
+    # read by an old git in a partial clone). A refusal is a failed read, before any `git show` starts: every caller already
+    # refuses or reports a non-zero returncode, and stderr names the guard's code.
+    try:
+        require_no_lazy_fetch_honoured(repo)
+    except Unknown as e:
+        return 128, "", str(e), False
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", **NO_LAZY_FETCH_ENV}
     proc = subprocess.run(
         ["git", "-C", str(repo), "--no-replace-objects", "-c", "core.commitGraph=false",
@@ -2687,6 +2698,14 @@ def _item_key(repo: pathlib.Path, rev: str, path: str) -> tuple[dict, str] | Non
     return item, idempotency_key(src, item["meta"]["target"], item["body"])
 
 
+def _committed_item_text(repo: pathlib.Path, spec: str) -> str:
+    """The text of the item at `spec` read by git_show_item_text; a failed read raises GitError, as `git(...)` did."""
+    rc, text, err, _lone_cr = git_show_item_text(repo, spec)
+    if rc != 0:
+        raise GitError(f"git show {spec} (in {repo}): {err}")
+    return text
+
+
 def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> list[str]:
     """`SENT_ITEM_EDITED <path> key=<old key>` for each outbox item this commit edits whose pre-edit key the sent
     ledger records and whose key the edit changes: the drain would publish it again. The one allowed edit is the one
@@ -2700,7 +2719,9 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
         if old is None or new is None or old[1] not in sent_keys or old[1] == new[1]:
             continue
         if superseded is None:
-            superseded = set().union(*(superseded_names(git(repo, "show", f"{sha}:{p}")) for p in
+            # Through the one guarded item read (r5 class sweep of adversary A2, adversary-73733db2.json): committed bytes,
+            # no lazy fetch, the old-git guard. A plain `git show` honoured replace refs and could lazy-fetch.
+            superseded = set().union(*(superseded_names(_committed_item_text(repo, f"{sha}:{p}")) for p in
                                        _item_paths(git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=A", sha))))
         stem = path.rsplit("/", 1)[-1].removesuffix(".md")
         heading = item_heading(old[0])
