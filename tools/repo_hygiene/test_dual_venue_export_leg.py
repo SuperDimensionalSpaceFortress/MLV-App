@@ -5805,6 +5805,71 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
 
+    def test_s3_adversary_2a92d6d4_a1_push_macro_and_pop_macro_restore_the_macro_as_gcc_does(self) -> None:
+        """adversary r3 2a92d6d4 A1: '#pragma push_macro("M")', '#undef M', '#pragma pop_macro("M")' leaves M defined in GCC, but the reader ignored the pragmas and
+        read M absent (build 'older', conforming markers EXPORT_PROFILE_FOREIGN). Rows: the adversary input for the applied, render and pipe macros, a nested
+        push / pop, a pop under '#if 0', a pop of another macro, and the decidable undefined shapes. Undecidable (never a guess): a pop with nothing pushed, a pop
+        under '#ifdef', the _Pragma operator form. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded generated define / undef / push / pop sequences against
+        a stack model, each decidable expectation checked against `gcc -E -dM -std=c99` when GCC is on PATH."""
+        import random
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+
+        def ops(m: str, seq: list) -> str:
+            spell = {"D": f'#define {m} "x"\n', "U": f"#undef {m}\n", "P": f'#pragma push_macro("{m}")\n', "O": f'#pragma pop_macro("{m}")\n'}
+            return "".join(spell[o] if o in spell else o for o in seq)
+
+        adv = (f'#define {pipe} "export_pipe_write"\n#define {dual} "llrawproc_dual_iso_applied"\n#pragma push_macro("{dual}")\n#undef {dual}\n'
+               f'#pragma pop_macro("{dual}")\n#define {render} "llrawproc_dual_iso_render"\n')
+        cases = [{"name": "adversary_applied", "text": adv, "macro": dual, "want": "defined"},
+                 {"name": "adversary_render_popped", "text": ops(render, list("DPUO")) + f'#define {dual} "x"\n', "macro": render, "want": "defined"},
+                 {"name": "adversary_pipe_popped", "text": ops(pipe, list("DPUO")) + f'#define {dual} "x"\n', "macro": pipe, "want": "defined"},
+                 {"name": "nested_push_pop", "text": ops(dual, list("DPUPDOO")), "macro": dual, "want": "defined"},
+                 {"name": "push_undef_no_pop", "text": ops(dual, list("DPU")), "macro": dual, "want": "undefined"},
+                 {"name": "undefined_push_define_pop", "text": ops(dual, list("PDO")), "macro": dual, "want": "undefined"},
+                 {"name": "pop_under_if0", "text": ops(dual, ["D", "P", "U", "#if 0\n", "O", "#endif\n"]), "macro": dual, "want": "undefined"},
+                 {"name": "pop_of_another_macro", "text": ops(dual, ["D", '#pragma push_macro("OTHER")\n', "U", '#pragma pop_macro("OTHER")\n']), "macro": dual,
+                  "want": "undefined"},
+                 {"name": "undecidable_pop_nothing_pushed", "text": ops(dual, list("DUO")), "macro": dual, "want": "undecidable", "gcc": False},
+                 {"name": "undecidable_pop_under_ifdef", "text": ops(dual, ["D", "P", "U", "#ifdef X\n", "O", "#endif\n"]), "macro": dual, "want": "undecidable",
+                  "gcc": False},
+                 {"name": "undecidable_pragma_operator", "text": ops(dual, list("DPU")) + f'_Pragma("pop_macro(\\"{dual}\\")")\n', "macro": dual,
+                  "want": "undecidable", "gcc": False}]
+        rng = random.Random(202612032)
+        for i in range(30):
+            seq, model, saved = [], "undefined", []
+            for _ in range(rng.randint(1, 7)):
+                o = rng.choice("DUPO" if saved else "DUP")
+                seq.append(o)
+                if o == "D":
+                    model = "defined"
+                elif o == "U":
+                    model = "undefined"
+                elif o == "P":
+                    saved.append(model)
+                else:
+                    model = saved.pop()
+            cases.append({"name": f"g{i:02d}", "text": ops(dual, seq), "macro": dual, "want": model})
+        gcc = shutil.which("gcc")
+        with tempfile.TemporaryDirectory() as d:
+            if gcc:
+                for c in cases:
+                    if not c.get("gcc", True):
+                        continue
+                    src = Path(d) / f"{c['name']}.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                    oracle = "defined" if re.search(rf"^#define {c['macro']}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+                    self.assertEqual(oracle, c["want"], f"the constructed expectation of {c['name']} disagrees with gcc: {c['text']!r}")
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal

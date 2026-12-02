@@ -6216,6 +6216,7 @@ function Get-DvRenderPipeMarkerState {
     }
     $literal = { param($arg) if ($arg -match '^\(?[ \t\f\v]*0+[ \t\f\v]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t\f\v]*[1-9][0-9]*[ \t\f\v]*\)?$') { 'on' } else { 'unknown' } }
     $stack = [System.Collections.Generic.List[hashtable]]::new()
+    $pushed = [System.Collections.Generic.List[string]]::new()   # (r3, adversary 2a92d6d4 A1: the macro's push_macro stack)
     $state = 'undefined'
     for ($i = 0; $i -lt $directives.Count; $i++) {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
@@ -6243,8 +6244,23 @@ function Get-DvRenderPipeMarkerState {
             if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
             elseif ($live -ceq 'unknown') { $state = 'undecidable' }
         }
+        # (r3, adversary 2a92d6d4 A1: GCC's '#pragma push_macro("M")' saves M's state and '#pragma pop_macro("M")' restores it, so a pop after '#undef M' brings a
+        # live define back. Modelled as a stack of the saved states; a pop with nothing pushed, a push / pop under an undecided conditional, or a spelling this model
+        # does not parse (not one plain string literal) is 'undecidable', never a guess)
+        elseif ($dir -ceq 'pragma' -and $arg -cmatch '^(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') {
+            if ($live -ceq 'off') { continue }
+            $pm = [regex]::Match($arg, '^(push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"([^"\\]*)"[ \t\f\v]*\)[ \t\f\v]*$')
+            if (-not $pm.Success) { if ($arg.Contains($Macro)) { $state = 'undecidable' }; continue }
+            if ($pm.Groups[2].Value -cne $Macro) { continue }
+            if ($live -ceq 'unknown') { $state = 'undecidable'; continue }
+            if ($pm.Groups[1].Value -ceq 'push_macro') { $pushed.Add($state) }
+            elseif ($pushed.Count -eq 0) { $state = 'undecidable' }
+            else { $state = $pushed[$pushed.Count - 1]; $pushed.RemoveAt($pushed.Count - 1) }
+        }
     }
     if ($stack.Count -ne 0) { return 'undecidable' }
+    # (the same pop through the _Pragma operator, which may stand anywhere in the text: read as undecidable, never as the last directive's state)
+    if ($code -cmatch ('_Pragma[\s\S]{0,40}?pop_macro[ \t\f\v]*\([ \t\f\v]*\\?"' + $Macro + '\\?"')) { return 'undecidable' }
     return $state
 }
 
