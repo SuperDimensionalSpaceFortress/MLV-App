@@ -646,7 +646,8 @@ int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
                   0, 0, /* crop window for demosaicing */
                   width, height,
                   0,
-                  blacklevel} );
+                  blacklevel,
+                  0, 0 /* every tile */} );
     }
 
     /* Else do multithreading */
@@ -706,7 +707,8 @@ int debayerAmaze(uint16_t * __restrict debayerto, float * __restrict bayerdata, 
                 0, startchunk_y[thread],    /* crop window for demosaicing */
                 width, (endchunk_y[thread] - startchunk_y[thread]),
                 0,
-                blacklevel };
+                blacklevel,
+                0, 0 /* every tile of the chunk (row chunks stay partition dependent) */ };
 
             thread_arguments[thread].info = &amaze_arguments[thread];
             thread_arguments[thread].succeeded = 0;

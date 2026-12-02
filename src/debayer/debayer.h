@@ -55,6 +55,19 @@ typedef struct {
     int winw; int winh;
     int cfa;
     int blacklevel;
+    /* Tile share: tile_stride > 1 runs only tiles tile_first, tile_first + tile_stride,
+     * ... of the window's row-major 160x160 tile grid (step 128), so tile_stride workers
+     * over one window give the bytes a single call gives; their writes are disjoint.
+     * Any int tile_first is honoured: a tile is run iff its index i satisfies
+     * i >= tile_first and (i - tile_first) % tile_stride == 0, so tile_first >= tile_stride
+     * starts the share at tile tile_first. A share that names no tile of the grid (for
+     * example tile_first >= the tile count) writes nothing and demosaic returns 0. The
+     * grid has ceil((winh+16)/128) x ceil((winw+16)/128) tiles; a tile lying wholly in
+     * the 16-pixel margin past the window's bottom or right edge is in the grid but
+     * writes no pixel.
+     * tile_stride <= 1 (the default): every tile, tile_first ignored. */
+    int tile_first;
+    int tile_stride;
 } amazeinfo_t;
 
 /* Amaze demosaic */
