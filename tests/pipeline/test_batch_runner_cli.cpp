@@ -693,6 +693,76 @@ TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
     ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] WARNING: Cannot open log file: ")));
 }
 
+namespace {
+/* r9: one RENDER_CANCELLED record through err() and the progress sink; the oracle is the values it was printed from. */
+QJsonObject cancellationEventOf(const QString &clip, bool knownClip, int frame, int total, const QString &partial)
+{
+    BatchCliScope scope{QString()};
+    BatchLogger::setProgressSink(&captureEvents);
+    if( knownClip ) BatchProgressJson::setCurrentClip(clip);
+    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
+        .arg(clip, QString::number(frame), QString::number(total), partial));
+    if( s_events.size() != 1 ) return QJsonObject{ { QStringLiteral("eventCount"), (double)s_events.size() } };
+    return s_events.first();
+}
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): a rendered clip's cancellation
+ * record reaches the progress sink whole. A POSIX clip name may hold a line feed or a carriage return; the event names
+ * that clip, whole, with its frame, total and partial_removed, whether or not the translator knows the clip, and a
+ * forged record inside the name never becomes an event of its own. */
+TEST(BatchRunnerCli, ACancellationRecordWithALineBreakInTheClipReachesTheSinkWhole)
+{
+    const QStringList clips = {
+        QStringLiteral("A\nB"), QStringLiteral("A\rB"), QStringLiteral("A\r\nB"), QStringLiteral("A\n"),
+        QStringLiteral("A\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz") };
+    for( const QString &clip : clips )
+        for( const bool known : { true, false } )
+            for( const QString &partial : { QStringLiteral("none"), QStringLiteral("/out/%1.mlvapp-partial.mp4").arg(clip) } )
+            {
+                const QJsonObject o = cancellationEventOf(clip, known, 1, 2, partial);
+                ASSERT_EQ(std::string("render"), o.value(QStringLiteral("event")).toString().toStdString());
+                ASSERT_EQ(std::string("cancelled"), o.value(QStringLiteral("stage")).toString().toStdString());
+                ASSERT_EQ(clip.toStdString(), o.value(QStringLiteral("clip")).toString().toStdString());
+                ASSERT_EQ(1, o.value(QStringLiteral("frame")).toInt(-1));
+                ASSERT_EQ(2, o.value(QStringLiteral("total")).toInt(-1));
+                ASSERT_EQ(partial.toStdString(), o.value(QStringLiteral("partial_removed")).toString().toStdString());
+                ASSERT_TRUE(!o.contains(QStringLiteral("clipAmbiguous")));
+            }
+}
+
+/* r9 (A2, FIX-ROUND-CLASS-SWEEP-1 item 4): generated clip names built from line breaks, spaces, the record's own field
+ * text and the runner prefix, checked against the oracle they were printed from. Exactly one cancellation event comes
+ * out; its counts are always exact; with the clip known it is exact; without it, the event is exact or says the
+ * boundary is a guess (clipAmbiguous), never a different clip silently. */
+TEST(BatchRunnerCli, AGeneratedCancellationRecordMatchesItsOracle)
+{
+    const QStringList pieces = {
+        QStringLiteral("A"), QStringLiteral("b"), QStringLiteral(" "), QStringLiteral("\n"), QStringLiteral("\r"),
+        QStringLiteral("\r\n"), QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed="), QStringLiteral("[BATCH] "),
+        QStringLiteral("%1"), QStringLiteral("="), QStringLiteral("/"), QString::fromUtf8("\xc3\xa9") };
+    std::mt19937 rng(965009u);
+    for( int round = 0; round < 400; ++round )
+    {
+        QString clip;
+        const int n = 1 + (int)(rng() % 6u);
+        for( int i = 0; i < n; ++i ) clip += pieces.at((int)(rng() % (unsigned)pieces.size()));
+        const int total = (int)(rng() % 5000u);
+        const int frame = total == 0 ? 0 : (int)(rng() % (unsigned)(total + 1));
+        const QString partial = rng() % 2u ? QStringLiteral("none") : QStringLiteral("/out/%1.mlvapp-partial.mov").arg(clip);
+        const bool known = rng() % 2u;
+        const QJsonObject o = cancellationEventOf(clip, known, frame, total, partial);
+        ASSERT_EQ(std::string("render"), o.value(QStringLiteral("event")).toString().toStdString());
+        ASSERT_EQ(std::string("cancelled"), o.value(QStringLiteral("stage")).toString().toStdString());
+        ASSERT_EQ(frame, o.value(QStringLiteral("frame")).toInt(-1));
+        ASSERT_EQ(total, o.value(QStringLiteral("total")).toInt(-1));
+        const bool exact = o.value(QStringLiteral("clip")).toString() == clip
+                        && o.value(QStringLiteral("partial_removed")).toString() == partial;
+        if( known ) ASSERT_TRUE(exact && !o.contains(QStringLiteral("clipAmbiguous")));
+        else ASSERT_TRUE(exact || o.value(QStringLiteral("clipAmbiguous")).toBool());
+    }
+}
+
 /* adversary b8c1326a A2 (rendered job) and A4: the missing clip fails alone after the readable one was tried. The
  * readable clip's ffmpeg is a file that is not a program, so it fails to start: that clip ends FAIL too, and the
  * partial file it reserved before ffmpeg was started is removed. */
