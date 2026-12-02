@@ -586,6 +586,37 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     return not _pid_alive(pid)
 
 
+class HostProcessChurn:
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: a busy host at test scale. Every `period_s` this (long-lived) test process starts `cmd /c ping` (a child that lives
+    `life_s` and itself starts ping.exe), so for as long as the context is open there are UNRELATED processes started after any listing a bounded call takes, each the grandchild
+    of a process that is not in that listing. The listing proof (Wait-AttrCudaProcessTreeGone) cannot prove such a grandchild an outsider, so on fork/master every healthy kill
+    read killConfirmed=False under it (measured on the dev host, where other lanes' cmd->pwsh->pwsh chains did the same); the job proof is not moved by it."""
+
+    def __init__(self, period_s: float = 1.5, life_s: int = 10) -> None:
+        self.period_s, self.life_s = period_s, life_s
+        self._stop = threading.Event()
+        self._procs: list[subprocess.Popen] = []
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._procs.append(subprocess.Popen(["cmd.exe", "/d", "/c", f"ping -n {self.life_s + 1} 127.0.0.1 >nul"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+            self._stop.wait(self.period_s)
+
+    def __enter__(self) -> "HostProcessChurn":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(10)
+        for p in self._procs:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            p.wait(10)
+
+
 LEASE_END_LEG_SLACK_SEC = 5 # what legSec may read past the leg's bound plus its cleanup budget; see lease_end_leg_sec_ceiling
 
 
@@ -594,8 +625,9 @@ def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
 
     sol r1 B-03 (5715604a): this is a ceiling on wall time, NOT a refusal of every over-budget kill. A kill that runs `slack` seconds past its cleanup budget (legSec 79 for a
     62 s bound and a 15 s budget, Kill($true) taking 17 s, both processes gone) reads inside the ceiling and passes. It cannot be refused from legSec alone: the module's
-    killConfirmed is the signal that would, but on the real hang fixture it reads False even on a run that is not over budget (legSec 75, the cleanup budget fully spent, measured
-    on this head), so asserting it would turn a healthy run red; and the runner does not read it when it types LEASE_EXPIRED (Invoke-VenueLeaseBatch.ps1, the timedOut branch). The
+    killConfirmed is the signal that does. VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: it used to read False on a healthy run (the listing proof could not tell an unrelated host
+    process from an orphan), and the runner ignored it; the root is now in a job object (killConfirmed True on a healthy kill, asserted by the hang-fixture case), and the timedOut
+    branch types an unconfirmed kill LEASE_EXPIRED_KILL_UNCONFIRMED (a kill past its budget confirms nothing, so it lands there). The
     slack is the headroom the module's own comments name (each CIM scan has a 1 s floor; the tree wait's clock starts after its -WaitMs was read) plus legSec's int truncation."""
     return int(bound_sec) + int(cleanup_sec) + LEASE_END_LEG_SLACK_SEC
 
@@ -2702,11 +2734,17 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # past the lease's end. It is killed by the lease's end with its whole process tree, typed LEASE_EXPIRED (uncounted), its agent job is asked to
         # cancel, and it is never re-run.
         self.addCleanup(self._kill_fake_leg_pids)
-        r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 (a): on a busy host (HostProcessChurn) the healthy kill is CONFIRMED, and the confirmed row keeps today's typing exactly (c)
+        with HostProcessChurn():
+            r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
+        self.assertIs(leg.get("killConfirmed"), True, f"a healthy hang fixture killed at the lease's end reports its kill confirmed: {leg}")
+        self.assertIn("killed with its process tree;", b["endDetail"])
+        self.assertNotIn("UNCONFIRMED", b["endDetail"])
+        self.assertEqual(batch_result(r.stdout).get("leaseExpiredKillUnconfirmed"), 0)
         # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
         # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
         # and job 142214376715). Its terms, each read from the runner and the module:
@@ -2731,6 +2769,36 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         res = batch_result(r.stdout)
         self.assertEqual((res["ran"], res["counted"], res["notRun"], res["leaseExpired"]), (0, 0, 0, 1))
         self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:")]), 1, "a leg killed at the lease's end is never re-run")
+
+    def test_timedout_killconfirmed_an_unconfirmed_lease_end_kill_is_its_own_class_never_read_as_a_confirmed_one(self) -> None:
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 (b; adversary A2 on b299694a): Invoke-VenueBoundedProcess says the kill was NOT confirmed (injected in a copy of the tree: the
+        # result's killConfirmed is forced $false on a timeout). The timedOut branch used to ignore it and log "killed with its process tree". It is now LEASE_EXPIRED_KILL_UNCONFIRMED
+        # (status LEASE_EXPIRED: uncounted, never re-run, exit 7), and the row, the batch's endDetail, the LEG line and the result line all name it.
+        self.addCleanup(self._kill_fake_leg_pids)
+        tree = self.case / "tree" / "tools" / "profiling"
+        shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
+        (tree / "bachelor").mkdir()
+        shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
+        copy_cross_tree_modules(MODULE, tree / "dual-venue")
+        mod = tree / "dual-venue" / "VenueChain.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "killConfirmed = $(if ($timedOut) { (-not $killErrored)"
+        self.assertEqual(text.count(anchor), 1, "Invoke-VenueBoundedProcess's killConfirmed expression moved: update this fixture")
+        mod.write_text(text.replace(anchor, "killConfirmed = $(if ($timedOut) { $false -and (-not $killErrored)"), encoding="utf-8")
+        self.runner = tree / "dual-venue" / RUNNER.name
+        r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [leg] = b["legs"]
+        self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED_KILL_UNCONFIRMED", "INVALID", False, "LEASE_EXPIRED"))
+        self.assertIs(leg.get("killConfirmed"), False, leg)
+        self.assertIn("kill UNCONFIRMED", b["endDetail"])
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        self.assertRegex(log, r"LEG \S*fx-a\S* LEASE_EXPIRED_KILL_UNCONFIRMED batch=1 .*killConfirmed=False .*kill UNCONFIRMED")
+        self.assertNotRegex(log, r"LEG \S+ LEASE_EXPIRED batch=")
+        res = batch_result(r.stdout)
+        self.assertEqual((res["ran"], res["counted"], res["leaseExpired"], res["leaseExpiredKillUnconfirmed"]), (0, 0, 1, 1))
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:")]), 1, "a leg killed at the lease's end is never re-run, confirmed or not")
 
     def test_r3_a_leg_the_agent_stopped_at_its_lease_bound_is_typed_and_uncounted(self) -> None:
         # The agent's own bound (lease-batch r3): a batch job still running at its lease's end, or on a demoted lease, is stopped and says why.
@@ -11027,10 +11095,63 @@ class LeaseEndLegSecCeilingTests(unittest.TestCase):
         self.assertLessEqual(62 + 17, lease_end_leg_sec_ceiling(62, 15))
         # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not read it, the gap stays open and this pin says so; the day the runner
         # reads it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: that day came. The branch reads killConfirmed and an unconfirmed kill is its own class (BoundedProcessKillConfirmedTests and the
+        # runner cases test_r3_a_leg_still_running_* / test_timedout_killconfirmed_* prove both sides), so the over-budget kill this ceiling passes is no longer silent.
         text = RUNNER.read_text(encoding="utf-8")
         start = text.index("if ($lp.timedOut) {")
         branch = text[start:text.index("# Did it run on THIS batch's lease?", start)]
-        self.assertNotIn("killConfirmed", branch, "the runner's timedOut branch reads killConfirmed now: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertIn("$killOk = ($lp.killConfirmed -is [bool]) -and $lp.killConfirmed", branch, "the runner's timedOut branch no longer reads killConfirmed: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertIn("'LEASE_EXPIRED_KILL_UNCONFIRMED'", branch)
+
+
+@requires_windows_pwsh
+class BoundedProcessKillConfirmedTests(unittest.TestCase):
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: Invoke-VenueBoundedProcess's killConfirmed on the real hang fixture (a pwsh root that starts a pwsh grandchild and sleeps).
+
+    Cause (measured on fork/master 97f01e8b0): the confirmation was Wait-AttrCudaProcessTreeGone over a process listing, and any process started on the host after the listing whose
+    parent was not in it (a grandchild of a new process) cannot be proved an outsider, so it was a 'survivor' and the wait spent the whole 15 s cleanup budget: killConfirmed=False on a
+    healthy kill (legSec = bound + 15). The root is now in a job object, and the job reading no active process is the proof."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bounded-kill-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fixture = self.tmp / "hang.ps1"
+        self.fixture.write_text(
+            "$gc = Start-Process -FilePath ([Environment]::ProcessPath) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 300' -PassThru -NoNewWindow\n"
+            "[Console]::Out.WriteLine(\"PIDS $PID $($gc.Id)\"); [Console]::Out.Flush()\n"
+            "Start-Sleep -Seconds 150\n", encoding="utf-8")
+
+    def bounded(self, seam: str = "") -> dict:
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+            f"{seam}\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-File', '{psq(self.fixture)}') -TimeoutSec 8\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; stdout = [string]$r.stdout; ms = [int]$sw.Elapsed.TotalMilliseconds } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        m = re.search(r"PIDS (\d+) (\d+)", got["stdout"])
+        self.assertIsNotNone(m, got)
+        for pid in (int(m.group(1)), int(m.group(2))):
+            self.addCleanup(lambda q=pid: subprocess.run(["taskkill", "/F", "/PID", str(q)], capture_output=True))
+        got["pids"] = (int(m.group(1)), int(m.group(2)))
+        return got
+
+    def test_a_healthy_hang_fixture_on_a_busy_host_is_killed_and_confirmed_inside_its_budget(self) -> None:
+        with HostProcessChurn():
+            got = self.bounded()
+        self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
+        self.assertIs(got["killConfirmed"], True, f"a healthy kill reads confirmed (fork/master: False after the whole cleanup budget): {got}")
+        self.assertLess(got["ms"], 8000 + 15000, got)
+        for pid in got["pids"]:
+            self.assertTrue(_wait_pid_gone(pid, 5), f"pid {pid} of the killed tree is still alive")
+
+    def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
+        # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill
+        got = self.bounded("& (Get-Module VenueChain) { Set-Item function:script:Wait-VenueBoundedJobEmpty -Value { $false } }")
+        self.assertEqual(got["timedOut"], True, got)
+        self.assertIs(got["killConfirmed"], False, got)
 
 
 @requires_windows_pwsh
