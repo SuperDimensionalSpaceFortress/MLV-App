@@ -1095,6 +1095,43 @@ def test_an_edit_of_an_item_this_branch_added_is_still_screened(tmp_path):
     assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
 
 
+@pytest.mark.parametrize("how", ["edit", "add"])
+def test_an_item_is_screened_from_its_committed_bytes_never_a_replacement_blob(tmp_path, how):
+    """Adversary A1 (adversary-e0564249.json): the admission read the history as committed, but the screen read the
+    item through `git show`, which honours replace refs, so refs/replace/<leaky blob> -> <valid blob> screened the valid
+    bytes and admitted a commit whose committed item leaks an address. The item text is read as committed too. `add` is
+    the same read on the long-standing path (a range that holds the commit adding the item)."""
+    src, base = _pushed_branch_repo(tmp_path)
+    valid_blob = git(src, "rev-parse", f"HEAD:{EDIT_ITEM}")
+    if how == "edit":
+        rng = "refs/remotes/fork/feature..HEAD"
+    else:
+        git(src, "checkout", "-q", "-b", "fresh", base)
+        rng = f"{base}..HEAD"
+    leaky = item_text(body="### Example finding\nmail x@example.com\n")
+    _commit(src, {EDIT_ITEM: leaky}, f"leaky {how}\n\n{EDIT_TRAILER}")
+    assert _reasons(ob.check_commits(src, rng, [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
+    git(src, "replace", git(src, "rev-parse", f"HEAD:{EDIT_ITEM}"), valid_blob)
+    assert git(src, "show", f"HEAD:{EDIT_ITEM}") != leaky.strip()   # git itself now shows the valid bytes
+    assert _reasons(ob.check_commits(src, rng, [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in_a_partial_clone(tmp_path, monkeypatch):
+    """Adversary A2 (adversary-e0564249.json): the admission's reads set GIT_NO_LAZY_FETCH, which a git older than 2.44
+    ignores, so in a promisor (partial) clone a target tree the repository lacks was fetched mid-check instead of the read
+    failing. The admission now runs require_no_lazy_fetch_honoured first, as the bus reads do: an old git in a partial
+    clone refuses; an old git in a full clone (nothing to fetch) and a new git judge as before."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+    git(src, "config", "remote.origin.promisor", "true")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0.windows.4\n")
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
 def test_an_outbox_trailer_on_a_commit_that_does_not_touch_the_branch_item_is_still_refused(tmp_path):
     """In the EDIT-ONLY range (it starts at the pushed branch). A full range holding the add admits it: see
     test_a_full_range_that_holds_the_add_admits_an_untouched_citation."""

@@ -589,10 +589,15 @@ def has_lone_cr(raw: bytes) -> bool:
 
 def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bool]:
     """(returncode, text, stderr, lone_cr) of `git show <spec>`: the text read by item_text_from_bytes and stripped as git_try strips
-    it, and whether the blob held a lone CR (has_lone_cr, judged on the raw bytes before any strip)."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    it, and whether the blob held a lone CR (has_lone_cr, judged on the raw bytes before any strip). The bytes are the
+    COMMITTED ones: a replace ref never substitutes another blob or tree for the one screened (adversary A1 of
+    adversary-e0564249.json: refs/replace/<leaky blob> -> <valid blob> screened the valid bytes), and the tree comes from
+    the commit object, not a commit-graph cache. Every caller (check_commit, check_commit_bare, load_outbox_items, _item_key) screens
+    or keys an item by what was committed."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
     proc = subprocess.run(
-        ["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "show", spec],
+        ["git", "-C", str(repo), "--no-replace-objects", "-c", "core.commitGraph=false",
+         "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "show", spec],
         capture_output=True, timeout=120, env=env,
     )
     return (proc.returncode, item_text_from_bytes(proc.stdout).strip(),
@@ -2523,11 +2528,19 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     branch (and no longer holds the commit that added the item) judges the edit the same as `<target>..HEAD` does.
     Every read here reads the history as committed (git_as_committed): a replace ref, graft or shallow file, set up before
     the check or while it runs, changes nothing. No target, no merge-base, the item on the target, or a read that fails
-    (a parent or tree object the repository lacks): False, and the caller's refusal stands."""
+    (a parent or tree object the repository lacks): False, and the caller's refusal stands. So is a git older than 2.44 in
+    a partial clone, which would lazy-fetch."""
+    # GIT_NO_LAZY_FETCH works from git 2.44 only: an older git in a partial (promisor) clone would FETCH an object the
+    # repository lacks instead of failing the read (adversary A2 of adversary-e0564249.json). The same guard as the bus
+    # reads runs BEFORE the first read of this check (the modify check below reads `sha`'s parent tree too): refuse then.
+    if not DEFAULT_REF:
+        return False
+    try:
+        require_no_lazy_fetch_honoured(repo)
+    except Unknown:
+        return False
     proc = git_as_committed(repo, "diff-tree", "-z", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha)
     if proc.returncode != 0 or item not in proc.stdout.split("\0"):
-        return False
-    if not DEFAULT_REF:
         return False
     proc = git_as_committed(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
     target = proc.stdout.strip()
