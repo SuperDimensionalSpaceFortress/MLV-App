@@ -4676,6 +4676,12 @@ if ($fnLoaded -and (Test-Has 'Get-CredentialHitLine' 'KEY-NONASCII-NAME-1') -and
         'Kelvin sign U+212A after auth (XML attribute pair)'   = "<add key=""auth$([char]0x212A)"" value=""hunter2"" />"
         'dotted capital I U+0130 before Pwd (table header)'    = "[$([char]0x130)Pwd]`nkey = hunter2"
         'dotted capital I U+0130 after auth (ini)'             = "auth$([char]0x130)=hunter2"
+        # r1 adversary A1 (introduced by r1's Unicode key run): the key START decides the value framing. A run that took the accented letter started the key right after
+        # '{', read the line as a flow element and cut the value at ',' ('null', exempt). The key starts after the non-ASCII letter, as on the base: the value is 'null,hunter2'.
+        'r1 A1: accented letter after an unclosed { (ini)'     = "[DEFAULT]`n{${naE}auth=null,hunter2"
+        'r1 A1: accented letter after a closed { (ini)'        = "{${naE}auth=null,hunter2}"
+        'r1 A1 sibling: segment after an accent in the suffix' = "{author/x${naE}auth=null,hunter2"
+        'r1 A1 sibling: Greek letter after a , in braces'      = "{a=1,${naAlpha}Pwd=null,hunter2"
     }
     foreach ($nk in $naRows.Keys) {
         $nt = $naRows[$nk]
