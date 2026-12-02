@@ -25,6 +25,36 @@ RUN_DEADLINE = 120  # seconds for one cold pwsh start plus the resolution (only 
 UNC_KEY = "\\\\192.0.2.1\\um-ssh-test\\id"  # TEST-NET-1 (RFC 5737): no host answers, so the SMB stat stalls or fails
 
 
+def _long_path(path):
+    """Expand 8.3 short names (C:\\Users\\RUNNER~1 on a hosted runner) the way .NET GetFullPath does.
+
+    um-ssh.ps1 prints the key through GetFullPath, which expands a short name to its long form; tempfile hands back
+    TEMP as the host spells it. Without this the expected and printed paths differ on a short-name TEMP (r4: hosted
+    CI shard 6/8, failures=38). GetLongPathNameW, not Path.resolve(): resolve() would also follow junctions, which
+    GetFullPath never does.
+    """
+    return Path(_path_name_call("GetLongPathNameW", path))
+
+
+def _short_path(path):
+    return Path(_path_name_call("GetShortPathNameW", path))
+
+
+def _path_name_call(api, path):
+    import ctypes
+    from ctypes import wintypes
+    fn = getattr(ctypes.WinDLL("kernel32", use_last_error=True), api)
+    fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    fn.restype = wintypes.DWORD
+    size = fn(str(path), None, 0)
+    if not size:
+        raise OSError(ctypes.get_last_error(), api + " failed", str(path))
+    buf = ctypes.create_unicode_buffer(size)
+    if not fn(str(path), buf, size):
+        raise OSError(ctypes.get_last_error(), api + " failed", str(path))
+    return buf.value
+
+
 @unittest.skipUnless(sys.platform == "win32", "um-ssh.ps1 is Windows-only")
 class UmSshKeyFallbackTests(unittest.TestCase):
     def setUp(self):
@@ -33,6 +63,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             self.skipTest("pwsh not installed")
         self.tmp = Path(tempfile.mkdtemp(prefix="um-ssh-keyfb-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmp = _long_path(self.tmp)  # a short-name TEMP must not leak into the expected paths
         self.root = self.tmp / "root"
         self.script = self.root / "tools" / "profiling" / "um-ssh.ps1"
         self.script.parent.mkdir(parents=True)
@@ -484,6 +515,20 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         self._place(self.explicit_key)
         dotted = str(self.tmp).replace("\\", "/") + "/x/../explicit dir/id_explicit"
         self._assert_chosen(self.explicit_key, key_path=dotted)
+
+    def test_R4_a_short_name_spelling_prints_the_long_path(self):
+        """r4 (hosted CI shard 6/8, failures=38): the runner's TEMP is C:\\Users\\RUNNER~1\\..., and GetFullPath
+        expands an 8.3 name, so the printed key is the long spelling of the same file. Pin that contract here
+        instead of leaving it to whatever TEMP a host has."""
+        self._place(self.explicit_key)
+        self._place(self.env_key)
+        short_explicit = _short_path(self.explicit_key)
+        if str(short_explicit) == str(self.explicit_key):
+            self.skipTest("8.3 short names are not generated on this volume")
+        with self.subTest(case="-KeyPath"):
+            self._assert_chosen(self.explicit_key, key_path=short_explicit)
+        with self.subTest(case="MLV_UM_SSH_KEY"):
+            self._assert_chosen(self.env_key, env_key=_short_path(self.env_key))
 
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
