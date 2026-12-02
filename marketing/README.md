@@ -22,19 +22,27 @@ route is tagged "Experimental".
 
 ## Screenshots (`assets/`)
 
-- `app-*.png`, `viewer-*.png`, `detail-grade-panel.png`, `dialog-*.png`: window captures of a
-  packaged build of master c72a247, made 2026-12-01 on the repository fixture
-  `tests/fixtures/clips/large_dual_iso.mlv`, cropped by `tools/crop_assets.py`. The raw captures
-  are not committed, because their title bars carry a local path. The viewer was at quarter-resolution
-  preview.
+- `app-*.png`, `viewer-*.png`, `detail-grade-panel.png`, `dialog-*.png`, `dualiso-split.png`: window
+  captures made on **Ultra-Magnus** on 2026-12-02 (UTC), in the venue agent's interactive desktop session
+  (session 1, not Session 0). App: the packaged master c72a247b build at
+  `G:\MLVApp-builds\20261202-master-c72a247b` (MLVApp.exe SHA-256 `469B9023...DE3D`). Clip: the repository
+  fixture `tests/fixtures/clips/large_dual_iso` (SHA-256 checked against this repo before every run). Window
+  2560x1440 at 150 % scaling, playback resolution Full res (1x). `tools/crop_assets.py <capture-dir>`
+  crops them and scales them to at most 1800 px wide. The raw captures are not committed.
 - `help-gradient.png`: a copy of the in-app help image `platform/qt/help/gradient.png`.
 
 **Never run MLVApp on PC-MINI3 (the hub machine).** Owner rule: the app runs only on Bachelor or
-Ultra-Magnus. The capture helpers in `tools/` (`grab_window.ps1`, `uia.ps1`, `set_sliders.ps1`)
-drive an app window that is already running. Use them only on those venues. New screenshots
-(Dual ISO Off/On, Look Assist flavours, full-resolution frames) are deferred to a venue session.
-See `reviews/DECISIONS.md` R2.
+Ultra-Magnus. The capture is driven from the hub but runs on the venue:
 
+- `tools/venue/Submit-VenueJob.ps1` takes the venue claim (`tools/profiling/dual-venue/VenueChain.psm1`),
+  submits one job through `tools/profiling/um-run.ps1` to the venue's file-drop agent, and releases the claim.
+- `tools/venue/Build-Job.ps1 -Step <name> -Tag <id>` joins `capture-lib.ps1` (UI Automation, PrintWindow,
+  settings backup) with `step-<name>.ps1` into one job under `.capture/` (git-ignored). The lib refuses to run
+  on any host other than ULTRA-MAGNUS or BACHELOR.
+- `step-shots.ps1` is the shot list. It exports the app's settings key
+  (`HKCU\Software\magiclantern.MLVApp\MLVApp`) before the launch and re-imports it after. The run checks that
+  the restored key is byte-identical (`SETTINGS_RESTORED ... identical=True`).
+- `tools/grab_window.ps1`, `uia.ps1`, `set_sliders.ps1` are the earlier local helpers. Do not use them on PC-MINI3.
 ## Reviews
 
 `reviews/` holds the brief, the three champion reviews verbatim (Fable, Sol, Astra) and

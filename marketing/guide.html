@@ -217,7 +217,7 @@
       <div>
         <figure>
           <div class="shot"><img src="assets/detail-grade-panel.png" alt="Viewer and edit panel detail"></div>
-          <figcaption>The Edit panel: a live histogram above the Debayer and Processing sections. The status bar shows the active route, for example <i>CPU &middot; Quarter &middot; AMaZE &middot; Dual-ISO on</i>.</figcaption>
+          <figcaption>The Edit panel: a live histogram above the Debayer and Processing sections. The status bar shows the active route, for example <i>CPU &middot; Full &middot; AMaZE &middot; Dual-ISO on</i>. The sliders hold the grade from the next page.</figcaption>
         </figure>
       </div>
     </div>
@@ -233,8 +233,8 @@
     <h2 class="title">Develop from the raw, <em>not a baked file.</em></h2>
     <p class="lede">Your MLV file is never changed. Each frame is developed from the original raw data with your current settings, both in the viewer and on export, so you can change your mind at any point.</p>
     <div class="two">
-      <figure><div class="shot"><img src="assets/viewer-before.png" alt="Before"></div><figcaption><b>Before.</b> The default develop of the Dual ISO test clip (preview at quarter resolution).</figcaption></figure>
-      <figure><div class="shot"><img src="assets/viewer-after.png" alt="After"></div><figcaption><b>After.</b> A quick grade: exposure +0.48, contrast 24, clarity 20, vibrance 32, saturation 20, light strength 25.</figcaption></figure>
+      <figure><div class="shot"><img src="assets/viewer-before.png" alt="Before"></div><figcaption><b>Before.</b> The default develop of the Dual ISO test clip, viewed at full resolution.</figcaption></figure>
+      <figure><div class="shot"><img src="assets/viewer-after.png" alt="After"></div><figcaption><b>After.</b> A quick grade: exposure +0.48, contrast 28, clarity 24, vibrance 40, saturation 20, highlights &minus;30, shadows +24.</figcaption></figure>
     </div>
     <div class="two" style="margin-top:10px">
       <div>
@@ -267,11 +267,19 @@
     <div class="kicker">04 &middot; Feature tour &middot; Dual ISO and raw repair</div>
     <h2 class="title">Rescue the shots <em>other tools give up on.</em></h2>
     <p class="lede">Magic Lantern's Dual ISO records alternate lines at two ISOs for more dynamic range. MLV App rebuilds a full frame from both, inside the same panel you grade in.</p>
+    <figure style="margin-bottom:12px">
+      <div class="shot"><img src="assets/dualiso-split.png" alt="The same frame with Dual ISO Off and On"></div>
+      <figcaption>One frame of the Dual ISO test clip at full resolution. <b>Off</b>: the camera's alternating ISO 100 and ISO 1600 lines show as stripes. <b>On</b>: MLV App merges them into one clean frame.</figcaption>
+    </figure>
     <div class="two wide-right">
-      <figure>
-        <div class="shot"><img src="assets/dialog-clipinfo.png" alt="Clip Information dialog"></div>
-        <figcaption>Clip Information on the test clip: Canon EOS 5D Mark III, 12-bit lossless, ISO <b>100/1600, Dual ISO</b>.</figcaption>
-      </figure>
+      <div>
+        <figure>
+          <div class="shot" style="max-width:2.55in"><img src="assets/dialog-clipinfo.png" alt="Clip Information dialog"></div>
+          <figcaption>Clip Information on the test clip: Canon EOS 5D Mark III, 12-bit lossless, ISO <b>100/1600, Dual ISO</b>.</figcaption>
+        </figure>
+        <h3>Nine debayers</h3>
+        <div class="chips"><span class="chip t">AMaZE</span><span class="chip t">RCD</span><span class="chip t">LMMSE</span><span class="chip t">IGV</span><span class="chip t">DCB</span><span class="chip t">AHD</span><span class="chip t">Bilinear</span><span class="chip t">Simple</span><span class="chip t">None</span></div>
+      </div>
       <div>
         <h3>Dual ISO, built in</h3>
         <ul class="ticks">
@@ -287,11 +295,8 @@
           <li><b>Dark-frame subtraction</b> from an external dark frame or the one inside the MLV file.</li>
           <li>Manual RAW <b>black and white levels</b>.</li>
         </ul>
-        <h3>Nine debayers</h3>
-        <div class="chips"><span class="chip t">AMaZE</span><span class="chip t">RCD</span><span class="chip t">LMMSE</span><span class="chip t">IGV</span><span class="chip t">DCB</span><span class="chip t">AHD</span><span class="chip t">Bilinear</span><span class="chip t">Simple</span><span class="chip t">None</span></div>
       </div>
     </div>
-    <div class="callout" style="margin-top:14px"><b>Why it matters:</b> Dual ISO, focus dots and dark frames are where Magic Lantern footage often needs extra tools. Here each is a switch in the same panel you grade in.</div>
   </div>
   <div class="foot"><span><b>MLV App</b> &middot; Feature tour</span><span class="pn">9</span></div>
 </section>
