@@ -1132,6 +1132,39 @@ def test_an_outbox_trailer_on_an_edit_of_an_item_the_target_also_holds_is_still_
         "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
 
 
+def _make_tree_unreadable(repo: Path, rev: str, subdir: str) -> None:
+    """Remove the loose object of `rev:subdir`, so a read of any path under it fails (git exits 128)."""
+    tree = git(repo, "rev-parse", f"{rev}:{subdir}")
+    loose = repo / ".git" / "objects" / tree[:2] / tree[2:]
+    os.chmod(loose, 0o644)  # git writes loose objects read-only; Windows refuses to unlink those
+    loose.unlink()
+
+
+def test_an_edit_of_a_branch_item_is_refused_when_the_target_tree_cannot_be_read(tmp_path):
+    """Adversary A1 (adversary-5f4a0901.json): `cat-file -e` exits non-zero for an unreadable tree too, which read as
+    "absent from the target" and admitted the edit. A failed read proves nothing, so the refusal stands."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    git(src, "checkout", "-b", "target-side", base)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nLanded elsewhere.\n")}, f"landed on the target\n\n{EDIT_TRAILER}")
+    git(src, "update-ref", ob.DEFAULT_REF, "HEAD")
+    git(src, "checkout", "feature")
+    _make_tree_unreadable(src, ob.DEFAULT_REF, "doctrine-outbox")
+    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
+        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+
+
+def test_card_validator_on_bus_is_unknown_when_the_tip_tree_cannot_be_read(tmp_path):
+    """Adversary A2, the sibling: an unreadable tip read as "no validator", so r14_gate skipped the R14.1 refusal."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {ob.CARD_VALIDATOR_REL: "// validator\n"}, "the bus carries the validator")
+    assert ob.card_validator_on_bus(src, "HEAD") is True
+    _make_tree_unreadable(src, "HEAD", ob.CARD_VALIDATOR_REL.rsplit("/", 1)[0])
+    with pytest.raises(ob.Unknown, match="BUS_TIP_UNREADABLE"):
+        ob.card_validator_on_bus(src, "HEAD")
+    assert ob.card_validator_on_bus(src, base) is False
+
+
 def test_an_edit_of_a_branch_item_is_refused_when_the_target_cannot_be_resolved(tmp_path):
     """No target ref, no merge-base to prove the item is the branch's own: today's refusal stands."""
     src, base = _pushed_branch_repo(tmp_path, target_at_base=False)

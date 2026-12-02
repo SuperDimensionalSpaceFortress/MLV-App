@@ -609,6 +609,15 @@ def git_try(repo: pathlib.Path, *args: str, extra_env: dict[str, str] | None = N
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
+def path_at(repo: pathlib.Path, rev: str, path: str) -> bool | None:
+    """Whether `path` is in `rev`'s tree: True or False only from a tree git READ; None when the read failed (a bad rev,
+    an unreadable tree object). `cat-file -e` exits non-zero for absent AND unreadable alike, so its rc proves nothing."""
+    proc = _run_git(repo, ["ls-tree", "-z", "--full-tree", "--name-only", rev, "--", path])
+    if proc.returncode != 0:
+        return None
+    return path in proc.stdout.split("\0")
+
+
 def git_paths(repo: pathlib.Path, *args: str) -> list[str]:
     """The paths a git path-list command prints, NUL-separated (`-z`). Without it git quotes a
     non-ASCII path (`"agents/caf\\303\\251.md"`, core.quotepath), which matches no prefix or set
@@ -1436,9 +1445,12 @@ def find_node(*bus_roots: pathlib.Path | None) -> str | None:
 
 def card_validator_on_bus(bus_repo: pathlib.Path, tip: str) -> bool:
     """R14.1 took effect at the bus commit that landed the card validator (packet 2), so its
-    presence AT THE FETCHED TIP is the switch -- never a calendar date (R14.6)."""
-    rc, _out, _err = git_try(bus_repo, "cat-file", "-e", f"{tip}:{CARD_VALIDATOR_REL}")
-    return rc == 0
+    presence AT THE FETCHED TIP is the switch -- never a calendar date (R14.6). A tip whose tree cannot be read is
+    Unknown, never "no validator": that would skip the R14.1 refusal."""
+    present = path_at(bus_repo, tip, CARD_VALIDATOR_REL)
+    if present is None:
+        raise Unknown("BUS_TIP_UNREADABLE", f"cannot read {tip}'s tree for {CARD_VALIDATOR_REL} in {bus_repo}")
+    return present
 
 
 def r14_gate(bus_repo: pathlib.Path, tip: str, candidates: list[dict], report: dict,
@@ -2483,7 +2495,7 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     """True when `sha` MODIFIES `item` and the item is the branch's own: absent from the target (`default_ref`) at its
     tip and at its merge-base with `sha`. Decided from git objects only, so a lane's range that starts at the pushed
     branch (and no longer holds the commit that added the item) judges the edit the same as `<target>..HEAD` does.
-    No target, no merge-base, or the item on the target: False, and the caller's refusal stands."""
+    No target, no merge-base, the item on the target, or a tree that cannot be read: False, and the caller's refusal stands."""
     if item not in git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha):
         return False
     rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
@@ -2492,7 +2504,7 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
     rc, base, _err = git_try(repo, "merge-base", DEFAULT_REF, sha)
     if rc != 0 or not base:
         return False
-    return all(git_try(repo, "cat-file", "-e", f"{rev}:{item}")[0] != 0 for rev in (DEFAULT_REF, base))
+    return all(path_at(repo, rev, item) is False for rev in (DEFAULT_REF, base))
 
 
 def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
