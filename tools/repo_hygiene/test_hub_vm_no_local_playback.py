@@ -2709,17 +2709,31 @@ def _hub_host_code_mentions() -> dict[str, set[str]]:
             except OSError:
                 continue
             for ln in text.splitlines():
-                stripped = ln.lstrip()
-                if stripped.startswith(("#", "//", "/*", "* ")):
+                if _hub_host_census_comment_line(ln, path.suffix):
                     continue
                 for m in token.finditer(ln):
                     found.setdefault(rel, set()).add(m.group(1).upper())
     return found
 
 
+_C_FAMILY_SUFFIXES = {".h", ".hpp", ".cpp", ".c"}
+
+
+def _hub_host_census_comment_line(line: str, suffix: str) -> bool:
+    """True when the census skips LINE as a comment. In a C-family file a `#` line is a preprocessor directive -- code -- so a
+    `#define HOSTS { "VIRTUAL-TEN" }` copy is counted (r2, adversary pass 4 advisory A3); elsewhere `#` opens a comment."""
+    stripped = line.lstrip()
+    if stripped.startswith(("//", "/*", "* ")):
+        return True
+    return stripped.startswith("#") and suffix.lower() not in _C_FAMILY_SUFFIXES
+
+
 def _machine_shaped_names(names) -> list[str]:
-    """The lint's own $machineNames rule: a hyphenated machine name (virtual-ten, pc-mini3), not localhost / an address / 'hub vm'."""
-    return [n for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n)]
+    """The lint's own $machineNames rule: a hyphenated machine name (virtual-ten, pc-mini3), not localhost / an address / 'hub vm'.
+
+    Case-insensitive and lower-cased, as PowerShell's -match and the (?i) lint patterns read it (pass 4 advisory A2: a case-sensitive
+    filter dropped an upper-case 'PC-MINI1' and the equality still passed)."""
+    return [n.lower() for n in names if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", n, re.IGNORECASE)]
 
 
 class HubHostListCopyCensusTests(unittest.TestCase):
@@ -2790,6 +2804,20 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         extra = sorted(_machine_shaped_names(["localhost", *hosts, "pc-mini1", "hub vm", "127.0.0.1", "::1", "loopback"]))
         self.assertNotEqual(hosts, extra)
         self.assertEqual(["virtual-ten"], _machine_shaped_names(["localhost", "virtual-ten", "hub vm", "127.0.0.1", "::1", "loopback"]))
+        # pass 4 advisory A2: an upper-case extra name is still an extra name.
+        self.assertNotEqual(hosts, sorted(_machine_shaped_names([*hosts, "PC-MINI1"])))
+
+    def test_red_a_preprocessor_copy_in_a_c_family_file_is_code_not_a_comment(self):
+        # pass 4 advisory A3: `#define ALT_HUB_HOSTS { "VIRTUAL-TEN" }` in a header was skipped as a `#` comment.
+        define = '#define ALT_HUB_HOSTS { "VIRTUAL-TEN" }'
+        for suffix in (".h", ".hpp", ".cpp", ".c", ".H"):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(_hub_host_census_comment_line(define, suffix))
+                self.assertTrue(_hub_host_census_comment_line('// "VIRTUAL-TEN"', suffix))
+        for suffix in (".ps1", ".psm1", ".py", ".yml", ".yaml"):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(_hub_host_census_comment_line("  # VIRTUAL-TEN note", suffix))
+                self.assertFalse(_hub_host_census_comment_line("$x = 'VIRTUAL-TEN'", suffix))
 
     def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
         # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
@@ -4152,6 +4180,15 @@ class PromptLintTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(self._findings(text), text)
         for text in ("Run playback on Bachelor.", "Run playback on Ultra-Magnus.", "Run playback on PC-Mini2."):
+            with self.subTest(text=text):
+                self.assertEqual([], self._findings(text), text)
+        # r2 (adversary pass 4 A1 on 779cf685): $hostMarker ends a hub name like the host-name defeater does -- hyphens that do not run
+        # into a word leave the name whole (a trailing or doubled hyphen still names the hub); a hyphen run into a word is another machine.
+        for text in ("Run playback on PC-MINI3-", "Run playback on pc-mini3--", "Run playback on Virtual-Ten-", "Run playback on PC-MINI3- now.",
+                     "Run playback on PC-MINI3-."):
+            with self.subTest(text=text):
+                self.assertTrue(self._findings(text), text)
+        for text in ("Run playback on PC-MINI3-2.", "Run playback on PC-MINI3--2.", "Run playback on virtual-ten--x.", "Run playback on PC-MINI3-_x."):
             with self.subTest(text=text):
                 self.assertEqual([], self._findings(text), text)
 
