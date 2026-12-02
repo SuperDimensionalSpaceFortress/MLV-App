@@ -274,7 +274,10 @@ QStringList llrawprocLockSitesWithoutAReCheck(const QString & source)
         {QStringLiteral("g->run("), QStringLiteral("g->run_preuploaded("), QStringLiteral("g->set_clip("),
          QStringLiteral("g->set_luts("), QStringLiteral("g->set_reduced_iso_notch("), QStringLiteral("g->preupload_frame("),
          QStringLiteral("g->copy_last_device_output_to_gl_texture("), QStringLiteral("g->retain_last_device_output("),
-         QStringLiteral("llrawproc_gpu_export_backend_available(")}, // creates the backend on first use
+         QStringLiteral("llrawproc_gpu_export_backend_available("),  // creates the backend on first use
+         // PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary advisory A1 on 6ae2d0b7): the guarded check's named create; the
+         // unnamed entry above is not a substring of it, so its lock site was skipped as "no CUDA work".
+         QStringLiteral("llrawproc_gpu_export_backend_available_named(")},
         QStringLiteral("llrpGpuCudaSuppressed()"));
 }
 
@@ -320,6 +323,16 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     const QString noPreuploadRecheck = replacedOnce(llrawproc, QStringLiteral("    suppressed = llrpGpuCudaSuppressed();\n"),
                                                     QStringLiteral("    suppressed = 0;\n"));
     ASSERT_EQ(1, (int)llrawprocLockSitesWithoutAReCheck(noPreuploadRecheck).size());
+    // r4 (adversary advisory A1 on 6ae2d0b7): the guarded availability check's re-check removed is reported too.
+    const QString noGuardedRecheck = replacedOnce(llrawproc,
+        QStringLiteral("    if(!llrpGpuCudaSuppressed())\n    {\n        available = llrawproc_gpu_export_backend_available_named("),
+        QStringLiteral("    if(1)\n    {\n        available = llrawproc_gpu_export_backend_available_named("));
+    const QStringList guardedMissing = llrawprocLockSitesWithoutAReCheck(noGuardedRecheck);
+    ASSERT_EQ(1, (int)guardedMissing.size());
+    const int guardedLock = llrawproc.indexOf(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);"),
+        llrawproc.indexOf(QStringLiteral("static int llrawproc_gpu_recon_backend_available_guarded(")));
+    ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.left(guardedLock).count(QLatin1Char('\n')) + 1).toStdString(),
+              guardedMissing.at(0).toStdString());
     const QString liveRecheck = QStringLiteral(
         "    /* r6: read again under the lock: a caller queued here through a loss must not reach CUDA. */\n"
         "    if ( llrpGpuCudaSuppressed() ) return fail(cudaSuppressedReason());\n");
