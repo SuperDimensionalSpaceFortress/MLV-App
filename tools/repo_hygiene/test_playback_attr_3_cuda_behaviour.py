@@ -7410,8 +7410,15 @@ class DisplayWakeKeepAlivePerTickScreensaverGateTests(unittest.TestCase):
         self.tmp = _long_path(Path(self._tmp.name))
         self.addCleanup(self._tmp.cleanup)
 
+    # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1: a generous bound that only ever fails closed. The
+    # helper no longer sleeps a fixed wall-clock margin before Stop- (that raced the loop on slow
+    # hosted runners: Stop- reads .nudgeState BEFORE it stops the loop, and a nudge tick bumps
+    # .count before its up-to-2s post-nudge poll publishes .failureCount, so a 4500ms margin read
+    # nudgeCount=1 failureCount=0 on run 46394126118). It waits for COMPLETED ticks instead.
+    _COMPLETED_TICK_DEADLINE_MS = 60000
+
     def _run_with_probe_overrides(self, *, running_script: str, secure_script: str,
-                                   interval_seconds: int = 1, sleep_ms: int = 1500) -> dict:
+                                   interval_seconds: int = 1, completed_ticks: int = 1) -> dict:
         extract_script = self.tmp / "extract.ps1"
         extract_script.write_text(
             "$ErrorActionPreference = 'Stop'\n"
@@ -7440,13 +7447,36 @@ class DisplayWakeKeepAlivePerTickScreensaverGateTests(unittest.TestCase):
                 # own tests, SessionLockedKeepAliveTests).
                 "function Get-AttrCudaSessionLocked { $false }\n"
                 f"$h = Start-AttrCudaDisplayWakeKeepAlive -IntervalSeconds {interval_seconds}\n"
-                f"Start-Sleep -Milliseconds {sleep_ms}\n"
+                # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1: a counted step, not a wall-clock margin.
+                # Every tick branch writes successCount or failureCount as its LAST step, so their
+                # sum is the number of fully published ticks.
+                "$waitClock = [System.Diagnostics.Stopwatch]::StartNew()\n"
+                "$waitTimedOut = $false\n"
+                f"while (([int]$h.nudgeState.successCount + [int]$h.nudgeState.failureCount) -lt {completed_ticks}) {{\n"
+                f"    if ($waitClock.ElapsedMilliseconds -ge {self._COMPLETED_TICK_DEADLINE_MS}) {{ $waitTimedOut = $true; break }}\n"
+                "    Start-Sleep -Milliseconds 50\n"
+                "}\n"
+                # Quiesce: stop the loop and wait for any in-flight later tick to finish publishing,
+                # so Stop- reads settled counters (it reads them before its own stopEvent.Set()).
+                "$quiesced = $false\n"
+                "if ($h.stopEvent -and $h.asyncResult) {\n"
+                "    $h.stopEvent.Set()\n"
+                f"    $quiesced = $h.asyncResult.AsyncWaitHandle.WaitOne({self._COMPLETED_TICK_DEADLINE_MS})\n"
+                "}\n"
                 "$r = Stop-AttrCudaDisplayWakeKeepAlive -Handle $h\n"
+                "$r['waitTimedOut'] = $waitTimedOut\n"
+                "$r['quiesced'] = $quiesced\n"
+                "$r['waitedMilliseconds'] = $waitClock.ElapsedMilliseconds\n"
                 f"[IO.File]::WriteAllText('{(self.tmp / 'r.json')}', ($r | ConvertTo-Json -Depth 5))\n"
             )
         proc = _run_pwsh_file(probe_script)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads((self.tmp / "r.json").read_text(encoding="utf-8"))
+        result = json.loads((self.tmp / "r.json").read_text(encoding="utf-8"))
+        # Fail closed: a loop that never completed the counted ticks (or never stopped) is a red
+        # test with the whole result in the message, never a pass on whatever was read.
+        self.assertIs(result["waitTimedOut"], False, result)
+        self.assertIs(result["quiesced"], True, result)
+        return result
 
     def test_secure_screensaver_mid_leg_blocks_injection_and_is_typed(self) -> None:
         result = self._run_with_probe_overrides(running_script="$true", secure_script="$true")
@@ -7479,15 +7509,28 @@ class DisplayWakeKeepAlivePerTickScreensaverGateTests(unittest.TestCase):
         # $null, thread joined). Because Get-AttrCudaScreensaverRunning is stubbed to ALWAYS read
         # running=true, the post-nudge confirmation can never see a $false -- exactly the "SendInput
         # delivered but the screen saver never actually reacted" class fable's r2 hardening targets.
-        # sleep_ms=4500 gives margin over the worst case per tick (1s interval wait + the up-to-2s
-        # bounded post-nudge poll, which always maxes out here since running never reads $false) so
-        # the first tick's failureCount write is not still in flight when Stop- reads it.
-        result = self._run_with_probe_overrides(
-            running_script="$true", secure_script="$false", sleep_ms=4500)
+        # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1: the helper waits for a COMPLETED tick (the
+        # up-to-2s post-nudge poll always maxes out here, since running never reads $false) rather
+        # than a fixed 4500ms margin that a slow runner overran.
+        result = self._run_with_probe_overrides(running_script="$true", secure_script="$false")
         self.assertGreaterEqual(result["nudgeCount"], 1)
         self.assertEqual(result["successCount"], 0)
         self.assertGreater(result["failureCount"], 0)
         self.assertIn("ATTRCUDA_KEEPALIVE_STILL_RUNNING", result["lastError"])
+
+    def test_still_running_is_still_counted_when_every_running_probe_stalls(self) -> None:
+        # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1 regression: a slow runner, reproduced. Each
+        # running read stalls 1500ms (inside the 3000ms probe bound, so it still answers $true),
+        # which pushes the first tick's failureCount write past the old fixed 4500ms margin: the
+        # old helper read nudgeCount=1 failureCount=0 here, the hosted failure of run 46394126118.
+        # The counted wait must still see the failure counted, and no success.
+        result = self._run_with_probe_overrides(
+            running_script="Start-Sleep -Milliseconds 1500; $true", secure_script="$false")
+        self.assertGreaterEqual(result["nudgeCount"], 1)
+        self.assertEqual(result["successCount"], 0)
+        self.assertGreater(result["failureCount"], 0)
+        self.assertIn("ATTRCUDA_KEEPALIVE_STILL_RUNNING", result["lastError"])
+        self.assertGreater(result["waitedMilliseconds"], 4500)
 
 
 # --------------------------------------------------------------------------------------------
