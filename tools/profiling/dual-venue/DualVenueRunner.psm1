@@ -6191,7 +6191,9 @@ function Get-DvRenderPipeMarkerState {
     # -std=c99, where GCC honours them -- so '#def??/<newline>ine' splices and '??=define' is a directive; '???=' is '?' then the trigraph, as one left-to-right pass reads it)
     $trigraph = @{ '=' = '#'; '/' = '\'; "'" = '^'; '(' = '['; ')' = ']'; '!' = '|'; '<' = '{'; '>' = '}'; '-' = '~' }
     $code = [regex]::Replace($Text, '\?\?([=/''()!<>\-])', { param($tm) $trigraph[$tm.Groups[1].Value] })
-    $code = [regex]::Replace($code, '\\[ \t\f\v]*\r?\n', '')
+    # (r3, adversary 4cd5d57c A1: GCC ends a line at LF, CRLF or a lone CR, so every line rule here reads all three -- a CR-only header read only its first
+    # directive and a live signal macro read as absent)
+    $code = [regex]::Replace($code, '\\[ \t\f\v]*(?:\r\n|\r|\n)', '')
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 2, adversary 22d1a0a7 A2: comments are lexed in ONE left-to-right pass, as the C preprocessor does: a '/*' inside a
     # line comment or a string opens nothing, so '// /*' and a later '// */' no longer erase the live define between them. A line comment is dropped, a string or character
     # literal is kept as it is.)
@@ -6204,7 +6206,10 @@ function Get-DvRenderPipeMarkerState {
             return ' '
         })
     $directives = [System.Collections.Generic.List[object]]::new()
-    foreach ($line in ($code -split '\r?\n')) {
+    # (r3, adversary 4cd5d57c A2: a macro name ends where the C identifier ends, and GCC continues an identifier with '$', a UCN (\uXXXX, \UXXXXXXXX) or any
+    # extended character, so '#undef MACROé' is another macro and never clears MACRO; the include-guard match reads the same boundary)
+    $idEnd = '(?![A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
+    foreach ($line in ($code -split '\r\n|\r|\n')) {
         # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 1, adversary 25ae968d A5: '%:' is the C digraph of '#', so '%:define' is a directive too)
         $m = [regex]::Match($line, '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*([A-Za-z_]+)(.*)$')
         if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim())) }
@@ -6220,7 +6225,7 @@ function Get-DvRenderPipeMarkerState {
         elseif ($dir -ceq 'ifdef') { $stack.Add(@{ state = 'unknown'; literal = $false; taken = $false }) }
         elseif ($dir -ceq 'ifndef') {
             $guard = ($stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and $directives[$i + 1][0] -ceq 'define' -and $arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$' -and
-                      $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($arg) + '(?![A-Za-z0-9_])'))
+                      $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($arg) + $idEnd))
             $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
         }
         elseif ($dir -ceq 'elif' -or $dir -ceq 'else') {
@@ -6234,7 +6239,7 @@ function Get-DvRenderPipeMarkerState {
             }
         }
         elseif ($dir -ceq 'endif') { if ($stack.Count -eq 0) { return 'undecidable' }; $stack.RemoveAt($stack.Count - 1) }
-        elseif (($dir -ceq 'define' -or $dir -ceq 'undef') -and $arg -cmatch ('^' + $Macro + '(?![A-Za-z0-9_])')) {
+        elseif (($dir -ceq 'define' -or $dir -ceq 'undef') -and $arg -cmatch ('^' + $Macro + $idEnd)) {
             if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
             elseif ($live -ceq 'unknown') { $state = 'undecidable' }
         }
@@ -6370,7 +6375,8 @@ function Test-DvExportStageLogRecords {
     # -- frames 0..11 of m16-1243 and 0..31 of m16-1456 before the first write, on 04004b4e -- and the loop's render then decodes each such frame AGAIN, from its own
     # raw_uint16 record (a cache hit still notes it). That render decode is the one its processed16_total closes and its pipe write exports. So a frame's RENDER DECODE
     # starts at its last raw_uint16 record before its first processed16_total, and every record of that frame before it is an earlier decode's.
-    # r4 fix 1, adversary 25ae968d A1: an earlier decode's timings are no work of the measured render, so they are never summed into the frame's stage figures.
+    # r4 fix 1, adversary 25ae968d A1: an earlier decode's timings are no work of the measured render, so they are never summed into the frame's stage figures
+    # -- in a log that carries the applied signal; a marker-free log sums them as the base reader did (r2 below, hub option (a); r3 adversary 4cd5d57c A3).
     # A2: a frame that carries ONLY decode records (raw_uint16*, llrawproc, llrawproc_dual_iso, an outcome marker), no processed16_total, and lies outside the frames the
     # loop wrote (a start-up decode of frames before or after the declared cut) is a cache thread's frame alone: kept out of the sums and out of the order's
     # every-frame-is-written rule. A decode-only frame INSIDE the written frames is still a frame the loop never wrote.
@@ -6629,7 +6635,8 @@ function Test-DvExportStageLogRecords {
         }
     }
     if ($repeats.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($repeats.Count) frame(s) carry another count of a once-per-frame stage than the producer notes per frame, so no one figure of it is that frame's (first: $($repeats[0]))") }
-    # (r4 fix 2, adversary 22d1a0a7 A3: the counts above are the render decode's; an earlier decode, which is never summed, is held to the same producer rule, so a
+    # (r4 fix 2, adversary 22d1a0a7 A3: the counts above are the render decode's; an earlier decode, never summed where the log carries the applied signal (a
+    # marker-free log sums it as the base did, r2), is held to the same producer rule, so a
     # start-up decode cannot carry an llrawproc run with no dual-ISO record (and so no marker). When the log carries any llrawproc_dual_iso record, every frame carries
     # exactly one per llrawproc record over ALL its decodes.)
     if ($dualRecs.Count -gt 0) {

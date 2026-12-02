@@ -550,7 +550,10 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     * **Outcome.** A rendered frame's dual-ISO outcome comes from the runs of its *render's* decode. That decode starts at the frame's last `raw_uint16` record before
       its `processed16_total`. A marker from an earlier decode of the frame (a cache-thread prefetch) is still held to every marker rule, but it never makes the frame
       `DUALISO_OUTCOME_MIXED`, and it never rescues a render that did not apply. Two runs inside the render's own decode that disagree are still `mixed`.
-    * **Fix 1 (adversary `25ae968d`).** An earlier decode's timings are never summed into the frame's stage figures (A1). An earlier decode ends at its last
+    * **Fix 1 (adversary `25ae968d`).** In a log that carries the applied signal (an outcome marker or a render-decode mark), an earlier decode's timings are never
+      summed into the frame's stage figures (A1). A marker-free log is a build's from before that signal, and its earlier decode is summed into its stage as the base
+      reader summed it (`raw_uint16` 9 + 9 reads 18), so a base-written receipt still replays over its log (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r2, hub option
+      (a)); it is still kept out of the render decode's window, leaves and per-frame containment, and the start-up skip below needs the signal too. An earlier decode ends at its last
       `llrawproc` record, dual-ISO record or marker before the render's `raw_uint16`. A frame carrying only a whole decode run (`raw_uint16` and `llrawproc`), outside
       the written frames, is a start-up decode of a cache thread. It is skipped by the order and kept out of the sums; a lone stray record is still refused (A2).
       The render decode must come after the write that precedes its `processed16_total`, because the loop decodes a frame only after writing the one before. It must

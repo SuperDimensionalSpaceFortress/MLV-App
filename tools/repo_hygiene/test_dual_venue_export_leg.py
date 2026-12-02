@@ -5753,6 +5753,58 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
 
+    def test_s3_adversary_4cd5d57c_a1_a2_line_ends_and_identifier_ends_as_the_c_preprocessor_reads_them(self) -> None:
+        """adversary r3 4cd5d57c A1: GCC ends a line at LF, CRLF or a lone CR; the reader split on LF / CRLF only, so a CR-only header read its first directive
+        alone and the applied / render-decode macros read as absent (build class 'older', conforming markers EXPORT_PROFILE_FOREIGN). A2: '#undef MACRO\\u00e9'
+        names another identifier (GCC continues an identifier with '$', a UCN or an extended character), but the ASCII-only boundary cleared MACRO. Rows: the
+        adversary inputs, a lone-CR splice, a lone-CR '#if 0', and '#undef' of the macro followed by 'é', '\\u00e9', '\\U000000E9' and '$'. Controls: CRLF, a plain
+        '#undef', '#undef' then a comment. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded generated headers mixing the three line ends with every identifier
+        suffix, checked against `gcc -E -dM -std=c99` when GCC is on PATH."""
+        import random
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        bs = "\\"
+        cr_header = (f'#define {pipe} "export_pipe_write"\r#define {dual} "llrawproc_dual_iso_applied"\r#define {render} "llrawproc_dual_iso_render"\r')
+        cases = [{"name": "a1_cr_header_applied", "text": cr_header, "macro": dual, "want": "defined"},
+                 {"name": "a1_cr_header_render", "text": cr_header, "macro": render, "want": "defined"},
+                 {"name": "a1_cr_header_pipe", "text": cr_header, "macro": pipe, "want": "defined"},
+                 {"name": "a1_cr_splice", "text": f'#def{bs}\rine {dual} "x"\r', "macro": dual, "want": "defined"},
+                 {"name": "a1_cr_if0", "text": f'#if 0\r#define {dual} "x"\r#endif\r', "macro": dual, "want": "undefined"},
+                 {"name": "control_crlf_header", "text": cr_header.replace("\r", "\r\n"), "macro": render, "want": "defined"}]
+        # (the names differ in more than case: the reader's [ordered] result table keys case-insensitively)
+        for tag, suffix in (("a2_undef_ucn4", f"{bs}u00e9"), ("a2_undef_ucn8", f"{bs}U000000E9"), ("a2_undef_extended", "é"), ("a2_undef_dollar", "$")):
+            for macro in (dual, render):
+                cases.append({"name": f"{tag}_{macro[-6:].lower()}", "text": f'#define {macro} "x"\n#undef {macro}{suffix}\n', "macro": macro, "want": "defined"})
+        cases += [{"name": "control_undef_plain", "text": f'#define {dual} "x"\n#undef {dual}\n', "macro": dual, "want": "undefined"},
+                  {"name": "control_undef_comment", "text": f'#define {dual} "x"\n#undef {dual}/**/\n', "macro": dual, "want": "undefined"}]
+        rng = random.Random(20261203)
+        ends = ["\n", "\r\n", "\r"]
+        suffixes = {"": "undefined", " ": "undefined", "\t": "undefined", "/**/": "undefined", "é": "defined", f"{bs}u00e9": "defined",
+                    f"{bs}U000000E9": "defined", "$": "defined", "_": "defined", "0": "defined", "A": "defined"}
+        for i in range(40):
+            e1, e2, e3 = (rng.choice(ends) for _ in range(3))
+            suffix = rng.choice(sorted(suffixes))
+            splice = rng.choice([False, True])
+            define = f'#def{bs}{e1}ine {dual} "x"{e2}' if splice else f'#define {dual} "x"{e2}'
+            cases.append({"name": f"g{i:02d}", "text": f"int a;{e1}{define}#undef {dual}{suffix}{e3}", "macro": dual, "want": suffixes[suffix]})
+        gcc = shutil.which("gcc")
+        with tempfile.TemporaryDirectory() as d:
+            if gcc:
+                for c in cases:
+                    src = Path(d) / f"{c['name']}.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                    oracle = "defined" if re.search(rf"^#define {c['macro']}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+                    self.assertEqual(oracle, c["want"], f"the constructed expectation of {c['name']} disagrees with gcc: {c['text']!r}")
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal
