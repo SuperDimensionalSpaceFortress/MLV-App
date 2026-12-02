@@ -1132,6 +1132,36 @@ def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
 
 
+@pytest.mark.parametrize("value", ["false", "off", "no", "0", ""])
+def test_an_old_git_in_a_full_clone_with_a_false_promisor_setting_still_admits_an_edit(tmp_path, monkeypatch, value):
+    """Adversary A2 (adversary-16d9c475.json): the lazy-fetch guard read the PRESENCE of remote.<name>.promisor as a
+    promisor clone, so `promisor = false` (or off, no, 0, empty) refused a valid edit on an old git. Git's boolean decides."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.review.promisor", value)
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+
+
+def test_an_item_is_read_without_lazy_fetch(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-16d9c475.json): after the protected admission, the item blob was read by a `git show`
+    without GIT_NO_LAZY_FETCH, so a promisor clone could fetch the blob instead of the read failing. Every item read
+    (git_show_item_text) now carries it."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    real = subprocess.run
+    seen: list[str | None] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "show" in cmd and any(str(c).endswith(EDIT_ITEM) for c in cmd):
+            seen.append((kwargs.get("env") or {}).get("GIT_NO_LAZY_FETCH"))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+    assert seen and all(v == "1" for v in seen), seen
+
+
 def test_an_outbox_trailer_on_a_commit_that_does_not_touch_the_branch_item_is_still_refused(tmp_path):
     """In the EDIT-ONLY range (it starts at the pushed branch). A full range holding the add admits it: see
     test_a_full_range_that_holds_the_add_admits_an_untouched_citation."""

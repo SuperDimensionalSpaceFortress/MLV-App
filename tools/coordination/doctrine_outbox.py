@@ -529,6 +529,27 @@ def parse_git_version(text: str) -> tuple[int, int, int] | None:
     return None if found is None else (int(found.group(1)), int(found.group(2)), int(found.group(3) or 0))
 
 
+def _names_a_promisor(entry: str) -> bool:
+    """Whether one `git config -z --get-regexp` entry (`key` NL `value`, or a bare `key`) makes the repository a promisor
+    clone, by git's own reading: extensions.partialclone names the remote; remote.<name>.promisor is a git BOOLEAN, so
+    false/no/off/0/empty is NOT a promisor (adversary A2 of adversary-16d9c475.json: key presence read as true). A bare
+    key is true, as git reads it; a value this cannot read (`1k`, a typo) counts as a promisor, so unknown never passes."""
+    key, sep, value = entry.partition("\n")
+    if key.lower().startswith("extensions."):
+        return True
+    if not sep:
+        return True
+    word = value.strip().lower()
+    if word in ("true", "yes", "on"):
+        return True
+    if word in ("false", "no", "off", ""):
+        return False
+    try:
+        return int(word, 10) != 0
+    except ValueError:
+        return True
+
+
 def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
     """Raise Unknown GIT_TOO_OLD_FOR_NO_LAZY_FETCH when the guard above would silently do nothing: this git is older than
     NO_LAZY_FETCH_MIN_GIT, or its version cannot be read (unknown is never a pass), AND `bus` is a partial (promisor) clone,
@@ -541,9 +562,11 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
     version = parse_git_version(text)
     if version is not None and version >= NO_LAZY_FETCH_MIN_GIT:
         return
-    rc, out, _err = git_try(bus, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$",
+    rc, out, _err = git_try(bus, "config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$",
                           extra_env=NO_LAZY_FETCH_ENV)
     if rc != 0 or not out:   # rc 1: no promisor setting. Any other rc is an unreadable bus, which the tip lookup reports as such
+        return
+    if not any(_names_a_promisor(entry) for entry in out.split("\0") if entry):
         return
     required = ".".join(str(n) for n in NO_LAZY_FETCH_MIN_GIT[:2])
     found = f"git {'.'.join(str(n) for n in version)}" if version else f"an unparseable `git --version` ({text.strip()[:80]!r})"
@@ -594,7 +617,9 @@ def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bo
     adversary-e0564249.json: refs/replace/<leaky blob> -> <valid blob> screened the valid bytes), and the tree comes from
     the commit object, not a commit-graph cache. Every caller (check_commit, check_commit_bare, load_outbox_items, _item_key) screens
     or keys an item by what was committed."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+    # No lazy fetch either (adversary A1 of adversary-16d9c475.json): a blob a partial clone lacks fails the read, which
+    # every caller refuses or reports, instead of being fetched after the admission's own reads refused to fetch.
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", **NO_LAZY_FETCH_ENV}
     proc = subprocess.run(
         ["git", "-C", str(repo), "--no-replace-objects", "-c", "core.commitGraph=false",
          "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "show", spec],
