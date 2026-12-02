@@ -2646,6 +2646,65 @@ class HubHostsFileTests(unittest.TestCase):
         self.assertNotEqual(0, cfg["refusalExitCode"])
         self.assertEqual("CI_FIXTURE_ONLY", cfg["ciFixtureOverrideValue"])
 
+    def test_the_current_hub_pc_mini3_is_listed_and_virtual_ten_is_kept(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1 (owner 2026-12-01: "MLV App should never run directly on this machine. Only on Bachelor or
+        # Ultra Magnus."): PC-MINI3 has been the hub host since 2026-11-14T12:50Z; VIRTUAL-TEN may still run hub tooling.
+        hosts = _config()["hubHosts"]
+        self.assertIn("PC-MINI3", hosts)
+        self.assertIn("VIRTUAL-TEN", hosts)
+
+    def test_every_listed_host_is_upper_case_trimmed_and_unique(self):
+        # The launcher guards upper-case COMPUTERNAME before -contains, and the copies are compared to this list verbatim, so one
+        # canonical spelling per host keeps every layer on the same set.
+        hosts = _config()["hubHosts"]
+        self.assertEqual([h.strip().upper() for h in hosts], hosts)
+        self.assertEqual(len(hosts), len({h.upper() for h in hosts}), "a host is listed twice")
+        self.assertTrue(all(hosts), "an empty host name")
+
+
+# Every file that carries a literal copy of the hub-host list. A new copy must be added here (and so pinned below) or it fails the census.
+HUB_HOST_LIST_COPIES = {"platform/qt/HubHostPlaybackGuard.h"} | {f"tools/profiling/{name}" for name in GUARDED_LAUNCHERS}
+HUB_HOST_LIST_COPY_MARKERS = ("$hubHostsNoLocalPlayback", "kHubHosts[]")
+
+
+class HubHostListCopyCensusTests(unittest.TestCase):
+    """HUB-HOSTS-ADD-PC-MINI3-1: a copy of the list that the pins below do not know about would keep the old host set unnoticed."""
+
+    def test_no_unpinned_copy_of_the_list_exists(self):
+        found = set()
+        for top in ("platform", "src", "tools", "tests", ".github"):
+            base = ROOT / top
+            if not base.is_dir():
+                continue
+            for path in base.rglob("*"):
+                if not path.is_file() or path.suffix.lower() not in {".ps1", ".psm1", ".h", ".hpp", ".cpp", ".c", ".py", ".yml", ".yaml", ".json"}:
+                    continue
+                rel = path.relative_to(ROOT).as_posix()
+                if rel == "tools/repo_hygiene/test_hub_vm_no_local_playback.py":
+                    continue
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for marker in HUB_HOST_LIST_COPY_MARKERS:
+                    for ln in text.splitlines():
+                        if marker in ln and ("= @(" in ln or "= {" in ln):
+                            found.add(rel)
+        self.assertEqual(sorted(HUB_HOST_LIST_COPIES), sorted(found))
+
+    def test_every_hub_host_named_in_any_case_is_refused_by_the_cpp_copy_as_text(self):
+        # The C++ side needs a GUI build to run; its list is pinned by equality above and its compare is Qt::CaseInsensitive.
+        header = GUARD_HEADER.read_text(encoding="utf-8")
+        body = re.search(r"inline bool isHubHost\([^)]*\)\s*\{(.*?)\n\}", header, re.DOTALL)
+        self.assertIsNotNone(body, "isHubHost() not found")
+        self.assertIn("Qt::CaseInsensitive", body.group(1))
+        self.assertIn("trimmed()", body.group(1))
+
+    def test_the_console_test_covers_the_current_hub_spelling(self):
+        cpp = (ROOT / "tests" / "console" / "test_hub_host_playback_guard.cpp").read_text(encoding="utf-8")
+        for spelling in ("PC-Mini3", "pc-mini3", "PC-MINI3"):
+            self.assertIn(f'refuses(QStringLiteral("{spelling}"), noOverride())', cpp, spelling)
+
 
 class CopiesArePinnedToTheFileTests(unittest.TestCase):
     """The app and the launchers cannot read the JSON at run time, so each carries a copy; a copy that drifts fails here."""
@@ -3984,6 +4043,35 @@ class PromptLintTests(unittest.TestCase):
         self.assertEqual(0, done.returncode, done.stderr)
         self.assertEqual(
             {"hub": True, "hubLower": True, "bachelor": False, "um": False, "partial": False, "empty": False, "truthy": True, "padded": True, "override": False},
+            json.loads(done.stdout.strip()),
+        )
+
+    def test_hub_host_decision_for_the_current_hub_pc_mini3(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3's COMPUTERNAME is spelled 'PC-Mini3'; Windows computer names are case-insensitive.
+        probe = self.tmp / "host-mini3.ps1"
+        _write_probe(
+            probe,
+            ". " + _psq(LINT_PS1) + "\n"
+            "$o = [ordered]@{}\n"
+            "$o.mixed = Test-HubHost -ComputerName 'PC-Mini3'\n"
+            "$o.upper = Test-HubHost -ComputerName 'PC-MINI3'\n"
+            "$o.lower = Test-HubHost -ComputerName 'pc-mini3'\n"
+            "$o.padded = Test-HubHost -ComputerName ' PC-Mini3 '\n"
+            "$o.sibling = Test-HubHost -ComputerName 'PC-Mini2'\n"
+            "$o.partial = Test-HubHost -ComputerName 'PC-Mini3-2'\n"
+            "$o.virtualTen = Test-HubHost -ComputerName 'Virtual-Ten'\n"
+            "$o.bachelor = Test-HubHost -ComputerName 'Bachelor'\n"
+            "$o.um = Test-HubHost -ComputerName 'Ultra-Magnus'\n"
+            "$env:MLVAPP_HUB_PLAYBACK_CI_FIXTURE = 'CI_FIXTURE_ONLY'\n"
+            "$o.override = Test-HubHost -ComputerName 'PC-Mini3'\n"
+            "$o | ConvertTo-Json -Compress\n",
+        )
+        env = {k: v for k, v in os.environ.items() if k != "MLVAPP_HUB_PLAYBACK_CI_FIXTURE"}
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual(
+            {"mixed": True, "upper": True, "lower": True, "padded": True, "sibling": False, "partial": False, "virtualTen": True,
+             "bachelor": False, "um": False, "override": False},
             json.loads(done.stdout.strip()),
         )
 
@@ -6121,6 +6209,17 @@ class InvokeLaneRefusalTests(unittest.TestCase):
             self.assertIn("HUB_VM_LOCAL_PLAYBACK_REFUSED", out)
             self.assertFalse(run_dir.exists(), "the refusal must come before any run dir exists")
 
+    def test_red_the_current_hub_pc_mini3_with_the_incident_prompt_is_refused(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1: PC-MINI3 (COMPUTERNAME 'PC-Mini3') is the hub host since 2026-11-14.
+        with tempfile.TemporaryDirectory(prefix="hubvm-lane-mini3-") as tmp:
+            run_dir = Path(tmp) / "run"
+            done = self._run("PC-Mini3", "Design.\n" + INCIDENT_LINE + "\n", run_dir)
+            self.assertNotEqual(0, done.returncode)
+            out = done.stdout + done.stderr
+            self.assertIn("local-playback-prompt-refused", out)
+            self.assertIn("HUB_VM_LOCAL_PLAYBACK_REFUSED", out)
+            self.assertFalse(run_dir.exists(), "the refusal must come before any run dir exists")
+
     def test_the_gate_sits_before_every_process_launch_and_run_dir_creation(self):
         text = INVOKE_LANE.read_text(encoding="utf-8")
         gate = text.index("local-playback-prompt-refused")
@@ -6171,11 +6270,28 @@ class LauncherGuardBlockTests(unittest.TestCase):
                 padded = " " + cfg["ciFixtureOverrideValue"] + " "
                 self.assertEqual(cfg["refusalExitCode"], self._run_block(name, "VIRTUAL-TEN", padded).returncode, "a padded value is not the override")
 
+    def test_each_launcher_guard_refuses_every_listed_hub_host_in_any_case(self):
+        # HUB-HOSTS-ADD-PC-MINI3-1: the current hub's COMPUTERNAME is 'PC-Mini3'; every host in the json, in every spelling, is refused.
+        cfg = _config()
+        self.assertIn("PC-MINI3", cfg["hubHosts"])
+        spellings = {"PC-Mini3"}
+        for host in cfg["hubHosts"]:
+            spellings |= {host, host.lower(), host.title()}
+        for name in GUARDED_LAUNCHERS:
+            for spelling in sorted(spellings):
+                with self.subTest(launcher=name, host=spelling):
+                    done = self._run_block(name, spelling, None)
+                    out = done.stdout + done.stderr
+                    self.assertEqual(cfg["refusalExitCode"], done.returncode, out)
+                    self.assertIn(cfg["refusalToken"], out)
+                    self.assertNotIn("GUARD-PASSED", out)
+
     def test_each_launcher_guard_lets_a_venue_and_the_fixture_override_through(self):
         cfg = _config()
         for name in GUARDED_LAUNCHERS:
             with self.subTest(launcher=name):
-                for host, override in (("BACHELOR", None), ("ULTRA-MAGNUS", None), ("VIRTUAL-TEN", cfg["ciFixtureOverrideValue"])):
+                for host, override in (("BACHELOR", None), ("ULTRA-MAGNUS", None), ("Bachelor", None), ("Ultra-Magnus", None),
+                                       ("VIRTUAL-TEN", cfg["ciFixtureOverrideValue"]), ("PC-Mini3", cfg["ciFixtureOverrideValue"])):
                     done = self._run_block(name, host, override)
                     self.assertEqual(0, done.returncode, f"{host}/{override}: {done.stdout}{done.stderr}")
                     self.assertIn("GUARD-PASSED", done.stdout)
