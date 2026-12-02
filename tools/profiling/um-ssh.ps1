@@ -1,7 +1,14 @@
 # um-ssh.ps1
-# RUN ON THE VM. Executes a command on Ultra-Magnus over SSH using the dedicated
-# key (passwordless). The remote default shell is PowerShell (set by
-# enable-openssh-admin.ps1), so -Command runs as PowerShell on the host.
+# Runs on the VM, or on any mesh host that has the fleet key. Executes a command on
+# Ultra-Magnus over SSH with a passwordless key. The remote default shell is PowerShell
+# (set by enable-openssh-admin.ps1), so -Command runs as PowerShell on the host.
+#
+# Key resolution (the first existing file wins; -ResolveKeyOnly prints it and exits 0):
+#   1. -KeyPath, when given (never replaced: a missing -KeyPath fails)
+#   2. <repo>\.claude-state\ssh\ultra-magnus_id   (the VIRTUAL-TEN VM key)
+#   3. $env:MLV_UM_SSH_KEY
+#   4. $env:USERPROFILE\.ssh\id_ed25519_fleet      (the mesh fleet key, e.g. PC-MINI3)
+# With none present the call fails and names every candidate it tried.
 #
 # Usage:
 #   .\um-ssh.ps1 -Command 'hostname; (Get-CimInstance Win32_VideoController).Name'
@@ -18,22 +25,128 @@ param(
     # is 124. Default 3600 s: no tracked caller exists and the longest documented use is the
     # host profile bundle (duration not measured here); 1 h is a generous ceiling that still ends
     # a hang long before a 6 h task limit. A caller with a longer job passes a larger value.
+    # The bound also covers key resolution: reached before ssh starts, it exits 124 with the reason
+    # on stderr only (no ssh process exists, so there is no tree to kill and no receipt).
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600,
     # Test seams: the ssh executable, the private key and the timeout receipt location.
     [string]$SshPath = 'ssh.exe',
     [string]$KeyPath = '',
-    [string]$ReceiptPath = ''
+    [string]$ReceiptPath = '',
+    # Print the private key path that would be used and exit 0, before any ssh call.
+    [switch]$ResolveKeyOnly
 )
 # Exit codes: ssh's own exit code passes through (255 = ssh failure); 124 = wall-clock timeout.
 # stdin is closed (EOF) before ssh reads it, so an inherited stdin from a hidden scheduled task
 # or a headless lane can never park the call (bus TRAPS airmypc 2026-10-16).
 $repo = Split-Path (Split-Path $PSScriptRoot)   # tools\profiling -> repo root
-$key  = Join-Path $repo '.claude-state\ssh\ultra-magnus_id'
-if ($KeyPath) { $key = $KeyPath }
-$khDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mlv-app-ultra-magnus-ssh'
+$clock = [System.Diagnostics.Stopwatch]::StartNew()   # the bound covers key resolution too (adversary A3)
+$budgetMs = [long]$TimeoutSeconds * 1000
+function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}\u2028\u2029]', '?' }
+# Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
+# a budget computed earlier can never go stale (adversary r1 pass 3 A2).
+function Test-UmSshExpired { $clock.ElapsedMilliseconds -ge $budgetMs }
+# A timeout before ssh starts reports on stderr only. It writes no receipt: no ssh process existed, and
+# receipt I/O to a stalled UNC path would itself outlive the bound (adversary r1 pass 3 A3/A4).
+function Exit-UmSshEarlyTimeout([string]$Where) {
+    [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached ($Where); no ssh process was started (host=$HostName)"))
+    exit 124
+}
+
+# Key resolution. Only existence is tested, as a filesystem file (a provider path such as Env:X is
+# never a key), and each check is bounded by what is left of -TimeoutSeconds (a stalled UNC stat
+# cannot outlive it). Candidate paths are built by string concatenation, never Path.Combine (which
+# throws on an illegal character under Windows PowerShell 5.1, adversary r2 A1) or a provider cmdlet,
+# so a malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
+# as the base Test-Path resolved it (against the PowerShell location, ~ = home), on Windows PowerShell
+# 5.1 and PowerShell 7 alike (adversary r1 pass 3 A1), and resolution itself never touches the disk.
+# The session's path API is used only for a spelling that needs it: relative, ~ or provider-qualified.
+# A UNC path or any single-letter drive path (X:\id, X:/id, X:id) is resolved as a string by the
+# one-argument GetFullPath: the session API would look the drive up and auto-mount a letter that is not
+# yet a PSDrive (a volume lookup a stalled share holds) before the bounded wait below (adversary r2 pass
+# on 56023fc1 A1). No drive census is taken either: listing the session's drives can enumerate and
+# auto-mount the same way (r3 pass on d0b41456 A1). A drive-relative path on the drive of the PowerShell
+# location is anchored to that location, as Test-Path did. A provider-qualified relative path is anchored
+# to the PowerShell location, never returned relative (advisory A2).
+# The key file is never read, copied or moved; only its full path reaches ssh -i.
+# Normalization (GetFullPath) runs as a bounded task too, never inline: it expands an 8.3 name such as
+# ID_RSA~1 through GetLongPathNameW, which touches the disk (r3 pass on f04f839c A1).
+# Known limit (OPEN, card UM-SSH-SINGLE-LETTER-PSDRIVE-1): a caller-made single-letter PSDrive that
+# shadows no native drive (New-PSDrive Q -Root C:\x) is not honoured; seeing it needs a drive lookup.
+$existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
+$fullPathMethod = [System.IO.Path].GetMethod('GetFullPath', [Type[]]@([string]))
+function Resolve-UmSshKeyPath([string]$Path) {
+    # An absolute filesystem spelling, not yet normalized, or '' when it is not a filesystem path.
+    if ($Path -match '^[\\/]{2}' -or $Path -match '^[A-Za-z]:[\\/]') { return $Path }
+    if ($Path -match '^[A-Za-z]:') {
+        $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        if ($here -match '^([A-Za-z]):' -and $Matches[1] -eq $Path.Substring(0, 1)) {
+            return $here.TrimEnd('\', '/') + '\' + $Path.Substring(2)
+        }
+        return $Path
+    }
+    $provider = $null; $drive = $null
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or -not $full) { return '' }
+    if ($full -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
+    # 'FileSystem::C:rel\id' comes back drive-relative: anchor it like a bare C:rel\id (r4 pass on beeba7e6 A3).
+    if ($full -match '^[A-Za-z]:') { return Resolve-UmSshKeyPath $full }
+    # Provider-direct and relative ('FileSystem::rel\id', advisory A2): anchor it to the PowerShell location.
+    $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+    if ($full -match '^[\\/]') {
+        if ($here -match '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $full }
+        return ''
+    }
+    return $here.TrimEnd('\', '/') + '\' + $full
+}
+function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method) {
+    # Method(Arg) on a worker thread, bounded by what is left of -TimeoutSeconds: its result, or $null when
+    # the bound ran out. Throws when Method throws.
+    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
+    $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate($FuncType, $Arg, $Method))
+    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
+    return $check.Result
+}
+function Test-UmSshKeyFile([string]$Path) {
+    # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
+    try { $raw = Resolve-UmSshKeyPath $Path } catch { return '' }
+    if (-not $raw) { return '' }
+    try { $full = Invoke-UmSshBounded ([Func[string]]) $raw $fullPathMethod } catch { return '' }
+    if ($null -eq $full) { return $null }
+    $exists = Invoke-UmSshBounded ([Func[bool]]) $full $existsMethod
+    if ($null -eq $exists) { return $null }
+    if ($exists) { return $full }
+    return ''
+}
+$tried = [System.Collections.Generic.List[string]]::new()
+$key = $null
+# An explicitly bound -KeyPath, even '' or $null, is never replaced by a fallback (adversary r2 A1).
+$explicitKey = $PSBoundParameters.ContainsKey('KeyPath')
+if ($explicitKey -and -not $KeyPath) { $tried.Add('-KeyPath (empty)') }
+$candidates = if ($explicitKey) { @($KeyPath) } else {
+    @(
+        ($repo.TrimEnd('\', '/') + '\.claude-state\ssh\ultra-magnus_id'),
+        $env:MLV_UM_SSH_KEY,
+        $(if ($env:USERPROFILE) { $env:USERPROFILE.TrimEnd('\', '/') + '\.ssh\id_ed25519_fleet' })
+    )
+}
+if (-not $explicitKey -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KEY (unset)') }
+if (-not $explicitKey -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_ed25519_fleet (USERPROFILE unset)') }
+foreach ($c in $candidates) {
+    if (-not $c) { continue }
+    $found = Test-UmSshKeyFile $c
+    if ($null -eq $found) { Exit-UmSshEarlyTimeout "resolving the private key at $c" }
+    if ($found) { $key = $found; break }
+    $tried.Add($c)
+}
+# Written to stderr as one line (a throw's error view wraps long paths mid-name); exit 1 as the throw did.
+if (-not $key) { [Console]::Error.WriteLine((Format-UmSshOneLine ("um-ssh: private key not found; tried: " + ($tried -join '; ')))); exit 1 }
+if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'after resolving the private key' }
+if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
+# Computed only after the key is resolved: GetTempPath normalizes like GetFullPath (r3 pass on f04f839c A1
+# sibling), and String-joined, since Join-Path looks the drive up and can auto-mount it (r3 sibling of A1).
+$khDir = [System.IO.Path]::GetTempPath().TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
 New-Item -ItemType Directory -Force -Path $khDir | Out-Null
 $kh   = Join-Path $khDir 'known_hosts'
-if (-not (Test-Path $key)) { throw "VM private key not found: $key" }
 
 $sshArgs = @(
     '-i', $key,
@@ -82,7 +195,7 @@ $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
-$clock = [System.Diagnostics.Stopwatch]::StartNew()
+if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'before starting ssh' }
 $proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
 $outTask = $proc.StandardOutput.ReadLineAsync()
