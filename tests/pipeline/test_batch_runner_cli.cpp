@@ -723,7 +723,10 @@ TEST(BatchRunnerCli, ACancellationRecordWithALineBreakInTheClipReachesTheSinkWho
         QStringLiteral("A\nB"), QStringLiteral("A\rB"), QStringLiteral("A\r\nB"), QStringLiteral("A\n"),
         QStringLiteral("A\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz"),
         /* r10 (adversary 7a8cdc46 A1): an empty clip, the record of a job clip whose source base name is empty */
-        QString() };
+        QString(),
+        /* r10 (adversary 30130349 A2): a clip that is, or ends with, a line break, so the record ends with the clip's
+         * own text plus the logger's terminator; only the terminator goes */
+        QStringLiteral("\n"), QStringLiteral("none\n") };
     for( const QString &clip : clips )
         for( const bool known : { true, false } )
             for( const QString &partial : { QStringLiteral("none"), QStringLiteral("/out/%1.mlvapp-partial.mp4").arg(clip) } )
@@ -748,7 +751,8 @@ TEST(BatchRunnerCli, AGeneratedCancellationRecordMatchesItsOracle)
     const QStringList pieces = {
         QStringLiteral("A"), QStringLiteral("b"), QStringLiteral(" "), QStringLiteral("\n"), QStringLiteral("\r"),
         QStringLiteral("\r\n"), QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed="), QStringLiteral("[BATCH] "),
-        QStringLiteral("%1"), QStringLiteral("="), QStringLiteral("/"), QString::fromUtf8("\xc3\xa9") };
+        QStringLiteral("%1"), QStringLiteral("="), QStringLiteral("/"), QString::fromUtf8("\xc3\xa9"),
+        QStringLiteral("none") /* r10 (adversary 30130349 A2): the partial_removed sentinel inside the clip */ };
     std::mt19937 rng(965009u);
     for( int round = 0; round < 400; ++round )
     {
@@ -768,6 +772,24 @@ TEST(BatchRunnerCli, AGeneratedCancellationRecordMatchesItsOracle)
                         && o.value(QStringLiteral("partial_removed")).toString() == partial;
         if( known ) ASSERT_TRUE(exact && !o.contains(QStringLiteral("clipAmbiguous")));
         else ASSERT_TRUE(exact || o.value(QStringLiteral("clipAmbiguous")).toBool());
+    }
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r10 (adversary 30130349 A2, sibling): a warning record whose last text ends with a line
+ * break (a log path ending in one) keeps it; only the logger's own terminator goes, whether or not the path is known. */
+TEST(BatchRunnerCli, AWarningRecordKeepsATrailingLineBreakOfItsOwnText)
+{
+    for( const bool known : { false, true } )
+    {
+        BatchCliScope scope{QString()};
+        const QString logPath = QStringLiteral("/logs/run\n");
+        if( known ) BatchProgressJson::setKnownStrings(QStringList{ logPath });
+        const QList<QJsonObject> events = BatchProgressJson::translateRecord(
+            QStringLiteral("[BATCH] WARNING: Cannot open log file: %1\n").arg(logPath));
+        ASSERT_EQ(1, (int)events.size());
+        ASSERT_EQ(std::string("warning"), events.first().value(QStringLiteral("event")).toString().toStdString());
+        ASSERT_EQ(QStringLiteral("Cannot open log file: %1").arg(logPath).toStdString(),
+                  events.first().value(QStringLiteral("message")).toString().toStdString());
     }
 }
 
