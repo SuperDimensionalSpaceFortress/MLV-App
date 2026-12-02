@@ -583,6 +583,29 @@ int llrpGpuExportLastSkipCodeForTesting(void)
     return g_llrawproc_gpu_export_last_skip_code;
 }
 
+/* DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1: the skip code for an export frame whose GPU
+ * recon state was refused or not captured. The CUDA recon admits interp_method 1
+ * (DISOI_MEAN23) only (diso_prepare_gpu_recon_state, dualiso.c:7320, and the state
+ * capture, dualiso.c:6881), so under any other EFFECTIVE interpolation (the
+ * diso_averaging local after the playback Mean23 override) the refusal is the
+ * interpolation's and is reported as unsupported_interpolation. Under Mean23 the
+ * caller's code is kept (fullres off, chroma above 2x2, a failed match, ...).
+ * Reporting only: it never changes which frames reach the GPU. */
+static int llrawproc_gpu_export_refused_state_skip_code(int interp_method,
+                                                        int refused_code)
+{
+    return interp_method != DISOI_MEAN23
+        ? LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION
+        : refused_code;
+}
+
+int llrpGpuExportReconStateSkipCodeForTesting(int interp_method);
+int llrpGpuExportReconStateSkipCodeForTesting(int interp_method)
+{
+    return llrawproc_gpu_export_refused_state_skip_code(
+        interp_method, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+}
+
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void)
 {
@@ -712,9 +735,9 @@ static int llrawproc_gpu_playback_recon_state_matches_validated_config(
 
     /* The no-readback playback path is admitted ONLY for the proven HQ
      * (high-quality) recon config class:
-     *   interp_method == 1 (AMaZE), use_alias_map == 0 or 1, use_fullres == 1,
+     *   interp_method == 1 (Mean23, DISOI_MEAN23), use_alias_map == 0 or 1, use_fullres == 1,
      *   chroma_smooth_method == 0 or 1 (off or 2x2).
-     * Any other config (mean/non-AMaZE interp, invalid alias flag, fullres off, or
+     * Any other config (AMaZE interp_method 0, invalid alias flag, fullres off, or
      * unsupported chroma smoothing) is unproven for the no-readback bridge and
      * must stay fail-closed so the CPU readback path is used instead. */
     if(state->interp_method != 1) return 0;
@@ -3536,7 +3559,8 @@ static int llrawproc_gpu_recon_run_cpu16(const dualiso_gpu_recon_state_t * state
 
 static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
                                             const uint16_t * gpu_input,
-                                            size_t raw_image_size)
+                                            size_t raw_image_size,
+                                            int interp_method)
 {
     dualiso_gpu_recon_state_t state;
     uint16_t * gpu_output = NULL;
@@ -3556,14 +3580,18 @@ static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
         llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_MISSING_INPUT);
         return 0;
     }
+    /* The state capture (dualiso.c:6881) publishes no state for an interpolation the
+     * GPU cannot run, so AMaZE lands here: name the interpolation, not the state. */
     if(!dualiso_debug_get_last_gpu_recon_state(&state))
     {
-        llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE);
+        llrawproc_gpu_export_set_skip_code(llrawproc_gpu_export_refused_state_skip_code(
+            interp_method, LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE));
         return 0;
     }
     if(!state.valid)
     {
-        llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+        llrawproc_gpu_export_set_skip_code(llrawproc_gpu_export_refused_state_skip_code(
+            interp_method, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
         return 0;
     }
     if(pixel_count != (size_t)state.width * (size_t)state.height)
@@ -4211,11 +4239,13 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
 
 static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
                                             const uint16_t * gpu_input,
-                                            size_t raw_image_size)
+                                            size_t raw_image_size,
+                                            int interp_method)
 {
     (void)cpu_output;
     (void)gpu_input;
     (void)raw_image_size;
+    (void)interp_method;
     return 0;
 }
 
@@ -6249,7 +6279,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 else
                 {
                     llrawproc_gpu_export_set_skip_code(
-                        LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+                        llrawproc_gpu_export_refused_state_skip_code(
+                            diso_averaging, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
                 }
             }
 
@@ -6342,7 +6373,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     if (!gpu_export_trusted_attempted)
                     {
                         llrawproc_gpu_export_set_skip_code(
-                            LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+                            llrawproc_gpu_export_refused_state_skip_code(
+                                diso_averaging, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE));
                     }
                 }
                 else if (gpu_playback_recon_used)
@@ -6357,7 +6389,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 {
                     llrawproc_gpu_export_try_replace(raw_image_buff,
                                                      gpu_export_input,
-                                                     raw_image_size);
+                                                     raw_image_size,
+                                                     diso_averaging);
                 }
                 free(gpu_export_input);
             }
