@@ -312,9 +312,9 @@ ExportRun exportRun(const llrpGpuPlaybackReconState_t & state)
 void printExportRun(const char * label, const ExportRun & r)
 {
     std::printf("[export-recon-cache] %s: used=%d attempted=%d evaluated=%d hit=%d set_iso_pattern=%d "
-                "set_clip_reason=%d set_luts=%d failed=%d\n",
+                "set_clip_reason=%d set_luts=%d notch=%d failed=%d\n",
                 label, r.used, r.t.attempted, r.t.configure_evaluated, r.t.cache_hit, r.t.set_iso_pattern,
-                r.t.set_clip_reason, r.t.set_luts, r.t.configure_failed);
+                r.t.set_clip_reason, r.t.set_luts, r.t.set_reduced_iso_notch, r.t.configure_failed);
 }
 
 void assertNoConfigureOutcome(const ExportRun & r)
@@ -324,6 +324,7 @@ void assertNoConfigureOutcome(const ExportRun & r)
     ASSERT_EQ(0, r.t.set_iso_pattern);
     ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, r.t.set_clip_reason);
     ASSERT_EQ(0, r.t.set_luts);
+    ASSERT_EQ(0, r.t.set_reduced_iso_notch);
     ASSERT_EQ(0, r.t.configure_failed);
 }
 
@@ -478,7 +479,73 @@ TEST(DualIsoGpuConfigureCache, ARefusedSetIsoPatternIsAConfigureFailureThatFalls
     ASSERT_EQ(1, r.t.configure_failed);
 }
 
-// T1: the set_clip reason codes are written by number into the export profile JSON: append-only.
+// Adversary pass a6c336c1 A1: the reduced-ISO notch flag is configure work too. A reduced playback run tells the
+// backend notch=1; the next export run on the same clip and LUTs tells it notch=0. That run is not a cache hit.
+TEST(DualIsoGpuConfigureCache, AnExportRunThatTellsTheNotchFlagIsNotACacheHit)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+    llrpGpuPlaybackReconState_t s = configureState(1);
+    std::vector<uint16_t> input(16, 100);
+    int rc = -99;
+    ASSERT_EQ(1, llrpGpuPlaybackReconRunReducedNotchProbeForTesting(&s, input.data(),
+                                                                     input.size() * sizeof(uint16_t), &rc));
+    ASSERT_EQ(0, rc);
+    uint64_t notchSetsBefore = 0;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(nullptr, nullptr, nullptr, &notchSetsBefore);
+
+    const ExportRun r = exportRun(configureState(2));
+    printExportRun("notch", r);
+    uint64_t notchSetsAfter = 0;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(nullptr, nullptr, nullptr, &notchSetsAfter);
+    ASSERT_EQ(notchSetsBefore + 1u, notchSetsAfter);
+    ASSERT_EQ(1, r.used);
+    ASSERT_EQ(1, r.t.configure_evaluated);
+    ASSERT_EQ(0, r.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, r.t.set_clip_reason);
+    ASSERT_EQ(0, r.t.set_luts);
+    ASSERT_EQ(1, r.t.set_reduced_iso_notch);
+    ASSERT_EQ(0, r.t.cache_hit);
+    ASSERT_EQ(0, r.t.configure_failed);
+
+    // and the next identical export run tells nothing: a hit
+    const ExportRun again = exportRun(configureState(3));
+    ASSERT_EQ(0, again.t.set_reduced_iso_notch);
+    ASSERT_EQ(1, again.t.cache_hit);
+}
+
+// Adversary pass a6c336c1 A2: the recon event logger runs after the unlock, inside the export's run. A logger that runs
+// a playback recon there (a nested run_backend on the same thread) must not replace the export run's own outcome.
+namespace
+{
+int g_nestedPlaybackRuns = 0;
+void runPlaybackInsideLogger(const char * line)
+{
+    (void)line;
+    llrpSetGpuReconEventLogger(nullptr);
+    ++g_nestedPlaybackRuns;
+    (void)runState(configureState(2));
+}
+} // namespace
+
+TEST(DualIsoGpuConfigureCache, APlaybackRunInsideTheEventLoggerDoesNotReplaceTheExportOutcome)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+    g_nestedPlaybackRuns = 0;
+    llrpSetGpuReconEventLogger(&runPlaybackInsideLogger);
+    const ExportRun r = exportRun(configureState(1));
+    llrpSetGpuReconEventLogger(nullptr);
+    printExportRun("nested-logger", r);
+    ASSERT_EQ(1, g_nestedPlaybackRuns);
+    ASSERT_EQ(1, r.used);
+    ASSERT_EQ(1, r.t.configure_evaluated);
+    ASSERT_EQ(0, r.t.cache_hit);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_FIRST, r.t.set_clip_reason);
+    ASSERT_EQ(1, r.t.set_luts);
+}
+
+// T1: the set_clip reason codes are fixed numbers (the export profile JSON writes their names): append-only.
 static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_NONE == 0, "set_clip reasons are append-only");
 static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_FIRST == 1, "set_clip reasons are append-only");
 static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_DIMS == 2, "set_clip reasons are append-only");

@@ -3761,6 +3761,7 @@ static const char * const kGpuReconSummaryFrameCountKeys[] = {
     "gpu_recon_set_iso_pattern_frames",
     "gpu_recon_set_clip_frames",
     "gpu_recon_set_luts_frames",
+    "gpu_recon_set_reduced_iso_notch_frames",
     "gpu_recon_configure_failed_frames",
 };
 
@@ -3790,6 +3791,7 @@ static void assert_gpu_recon_frame_keys_present(const QJsonObject & frame)
     ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).isBool());
     ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_clip_reason")).isString());
     ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_luts")).isBool());
+    ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_reduced_iso_notch")).isBool());
     ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_configure_failed")).isBool());
 }
 
@@ -3847,6 +3849,7 @@ TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersAreZeroForACpuOnlyExport
         ASSERT_TRUE(frame.value(QStringLiteral("gpu_recon_set_clip_reason")).toString()
                     == QStringLiteral("none"));
         ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_set_luts")).toBool(true));
+        ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_set_reduced_iso_notch")).toBool(true));
         ASSERT_FALSE(frame.value(QStringLiteral("gpu_recon_configure_failed")).toBool(true));
         ASSERT_FALSE(frame.value(QStringLiteral("gpu_export_attempted")).toBool(true));
         ASSERT_EQ(0, frame.value(QStringLiteral("gpu_export_rc")).toInt(-1));
@@ -3913,7 +3916,7 @@ TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersReportAFakeBackendExport
     ASSERT_EQ(2, static_cast<int>(frames.size()));
     ASSERT_EQ(2, root.value(QStringLiteral("gpu_export_attempted_frames")).toInt(-1));
 
-    int evaluated = 0, hits = 0, patterns = 0, clips = 0, luts = 0, failed = 0;
+    int evaluated = 0, hits = 0, patterns = 0, clips = 0, luts = 0, notches = 0, failed = 0;
     int reason_counts[4] = { 0, 0, 0, 0 };
     for (const QJsonValue & value : frames) {
         const QJsonObject frame = value.toObject();
@@ -3932,6 +3935,7 @@ TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersReportAFakeBackendExport
         hits += frame.value(QStringLiteral("gpu_recon_cache_hit")).toBool() ? 1 : 0;
         patterns += frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).toBool() ? 1 : 0;
         luts += frame.value(QStringLiteral("gpu_recon_set_luts")).toBool() ? 1 : 0;
+        notches += frame.value(QStringLiteral("gpu_recon_set_reduced_iso_notch")).toBool() ? 1 : 0;
         failed += frame.value(QStringLiteral("gpu_recon_configure_failed")).toBool() ? 1 : 0;
         if (reason != QStringLiteral("none")) ++clips;
         for (int r = 0; r < 4; ++r) {
@@ -3940,7 +3944,8 @@ TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersReportAFakeBackendExport
         // a hit is exactly an evaluated frame with no configure call
         const bool any_call = frame.value(QStringLiteral("gpu_recon_set_iso_pattern")).toBool()
             || reason != QStringLiteral("none")
-            || frame.value(QStringLiteral("gpu_recon_set_luts")).toBool();
+            || frame.value(QStringLiteral("gpu_recon_set_luts")).toBool()
+            || frame.value(QStringLiteral("gpu_recon_set_reduced_iso_notch")).toBool();
         ASSERT_EQ(frame.value(QStringLiteral("gpu_recon_configure_evaluated")).toBool() && !any_call,
                   frame.value(QStringLiteral("gpu_recon_cache_hit")).toBool());
     }
@@ -3959,6 +3964,7 @@ TEST(DualIsoPipeline, ExportProfileGpuReconCacheCountersReportAFakeBackendExport
     ASSERT_EQ(patterns, root.value(QStringLiteral("gpu_recon_set_iso_pattern_frames")).toInt(-1));
     ASSERT_EQ(clips, root.value(QStringLiteral("gpu_recon_set_clip_frames")).toInt(-1));
     ASSERT_EQ(luts, root.value(QStringLiteral("gpu_recon_set_luts_frames")).toInt(-1));
+    ASSERT_EQ(notches, root.value(QStringLiteral("gpu_recon_set_reduced_iso_notch_frames")).toInt(-1));
     ASSERT_EQ(failed, root.value(QStringLiteral("gpu_recon_configure_failed_frames")).toInt(-1));
     const QJsonObject reasons = root.value(QStringLiteral("gpu_recon_set_clip_reason_counts")).toObject();
     for (int r = 0; r < 4; ++r) {
