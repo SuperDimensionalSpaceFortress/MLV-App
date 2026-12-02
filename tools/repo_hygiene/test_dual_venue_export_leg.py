@@ -108,7 +108,12 @@ def assert_clean_but_dual_iso_unknown(tc: unittest.TestCase, g: dict) -> None:
 
 
 def piped_stage_log(frames: int, dual_iso_ms: float = 30.0, llrawproc_ms: float = 31.0, pipe_ms: float = 10.0, drain_ms: float = 100.0, verify_ms: float = 200.0,
-                    drain_count: int = 1, verify_count: int = 1, pipe_frames=None, scale_ms: float | None = None, dual_iso: bool = True) -> str:
+                    drain_count: int = 1, verify_count: int = 1, pipe_frames=None, scale_ms: float | None = None, dual_iso: bool = True,
+                    outcome: str | dict | None = None, render_mark: bool = True) -> str:
+    """EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: `outcome` is the producer's applied signal. None writes the r3 shape (no marker); a word (applied, not_applied,
+    not_attempted) writes `llrawproc_dual_iso_<word> ms=0.000` right after every llrawproc_dual_iso record, as video_mlv.c writes it; a dict {frame: word} writes it on
+    those frames only (a missing frame is unmarked). r5 (adversary 22d1a0a7 A1): each frame's run here is the render's own, so a marked run is followed by the
+    render-decode mark `llrawproc_dual_iso_render ms=0.000`, as video_mlv.c writes it inside getMlvProcessedFrame16; render_mark=False writes the r4 shape (none)."""
     out = []
     pipe_frames = range(frames) if pipe_frames is None else pipe_frames
     for i in range(frames):
@@ -117,6 +122,11 @@ def piped_stage_log(frames: int, dual_iso_ms: float = 30.0, llrawproc_ms: float 
             out.append(f"[mlv-stage-timing] frame={i} stage={name} ms={ms:.3f}")
             if name == "llrawproc" and dual_iso:
                 out.append(f"[mlv-stage-timing] frame={i} stage=llrawproc_dual_iso ms={dual_iso_ms:.3f}")
+                word = outcome.get(i) if isinstance(outcome, dict) else outcome
+                if word is not None:
+                    out.append(f"[mlv-stage-timing] frame={i} stage=llrawproc_dual_iso_{word} ms=0.000")
+                    if render_mark:
+                        out.append(f"[mlv-stage-timing] frame={i} stage=llrawproc_dual_iso_render ms=0.000")
         if scale_ms is not None:
             out.append(f"[mlv-stage-timing] frame={i} stage=export_scale ms={scale_ms:.3f}")
         if i in pipe_frames:
@@ -1740,14 +1750,17 @@ class ExportRenderPipeTimingTests(unittest.TestCase):
         head = self.head_sha()
         old = stage_log(480)
         only_verify_gone = "".join(l + "\n" for l in piped_stage_log(480).splitlines() if " stage=export_verify " not in l)
-        proc, got = evidence_cases([self.ctl(old, buildId=head), self.ctl(only_verify_gone, buildId=head), self.ctl(buildId=head)])
+        # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 forced companion: this head also publishes the dual-ISO applied signal, so its complete log carries the outcome
+        # markers and reads PASS; the marker-free log of this head is the incomplete capture pinned in ExportRenderDualIsoAppliedSignalTests)
+        proc, got = evidence_cases([self.ctl(old, buildId=head), self.ctl(only_verify_gone, buildId=head), self.ctl(piped_stage_log(480, outcome="applied"), buildId=head)])
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         for g in got[:2]:
             self.assertEqual(g["outcome"], "INVALID", g)
             self.assertTrue(any(p.startswith("EXPORT_PROFILE_ABSENT") and "incomplete" in p for p in g["problems"]), g)
             self.assertNotIn("a build before EXPORT-RENDER-PIPE-TIMING-1", json.dumps(g["metrics"]), g)
         self.assertTrue(any(head in p for p in got[0]["problems"]), got[0])
-        assert_clean_but_dual_iso_unknown(self, got[2])
+        self.assertEqual(got[2]["problems"], [], got[2])
+        self.assertEqual(got[2]["outcome"], "PASS", got[2])
 
     def test_adversary_r2_a6_distinguish_a_build_this_repo_cannot_name_keeps_the_r1_reading_and_an_older_build_cannot_carry_the_stages(self) -> None:
         """A6, the distinguished half: a build id that is no commit of this repo (the fixtures' 'e' * 40, or a venue build from another tree) cannot be classed, so a log without
@@ -1948,11 +1961,14 @@ class ExportRenderPipeTimingTests(unittest.TestCase):
         v3 = lines[:w0 + 1] + ["[mlv-stage-timing] frame=0 stage=raw_uint16_copy ms=0.001"] + lines[w0 + 1:]
         v4 = lines[:1] + ["[mlv-stage-timing] frame=9999 stage=raw_uint16_copy ms=0.001"] + lines[1:]
         self.assertLess(p0, w0)
-        proc, got = evidence_cases([self.ctl("\n".join(v) + "\n") for v in (v1, v2, v3, v4)])
+        # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4: v2 is the overlap the real exporter writes -- an MLV cache thread decodes frame 1 before frame 0's write, the two
+        # r3 Bachelor legs on 04004b4e -- so the per-frame order no longer refuses it; v1, v3 and v4 break the order WITHIN one frame and stay refused)
+        proc, got = evidence_cases([self.ctl("\n".join(v) + "\n") for v in (v1, v3, v4, v2)])
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
-        for g in got:
+        for g in got[:3]:
             self.assertEqual(g["outcome"], "INVALID", g)
             self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "frame loop's order" in p for p in g["problems"]), g)
+        self.assertFalse(any("frame loop's order" in p for p in got[3]["problems"]), got[3])
 
     def test_adversary_r2f2_a4_a_build_id_with_a_newline_or_a_tree_without_the_header_is_classed(self) -> None:
         """pass 5 A4: the base id with a trailing LF matched the '$' anchor and failed the lookup (unknown, PASS); and a commit whose tree has no src/debug/StageTiming.h read
@@ -2000,7 +2016,8 @@ class ExportRenderPipeTimingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             trace = Path(d) / "trace.txt"
             path = Path(d) / "cases.json"
-            path.write_text(json.dumps([self.ctl(buildId=self.head_sha())]), encoding="utf-8")
+            # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 forced companion: this head publishes the applied signal, so its clean log carries the outcome markers)
+            path.write_text(json.dumps([self.ctl(piped_stage_log(480, outcome="applied"), buildId=self.head_sha())]), encoding="utf-8")
             proc, got = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
                                       f"@($cases | ForEach-Object {{ $c = $_; $e = {EVIDENCE_CALL}; [ordered]@{{ problems = @($e.problems) }} }}) "
                                       "| ConvertTo-Json -Compress -Depth 8 -AsArray", DVE_CASES=str(path), GIT_TRACE=str(trace), GIT_TRACE2=str(trace))
@@ -2080,7 +2097,8 @@ class ExportRenderPipeTimingTests(unittest.TestCase):
             cfg = Path(d) / "trace.gitconfig"
             cfg.write_text(f"[trace2]\n\teventTarget = {event.as_posix()}\n\tnormalTarget = {normal.as_posix()}\n\tperfTarget = {normal.as_posix()}\n", encoding="utf-8")
             path = Path(d) / "cases.json"
-            path.write_text(json.dumps([self.ctl(buildId=self.head_sha())]), encoding="utf-8")
+            # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 forced companion: this head publishes the applied signal, so its clean log carries the outcome markers)
+            path.write_text(json.dumps([self.ctl(piped_stage_log(480, outcome="applied"), buildId=self.head_sha())]), encoding="utf-8")
             proc, got = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
                                       f"@($cases | ForEach-Object {{ $c = $_; $e = {EVIDENCE_CALL}; [ordered]@{{ problems = @($e.problems) }} }}) "
                                       "| ConvertTo-Json -Compress -Depth 8 -AsArray", DVE_CASES=str(path), GIT_CONFIG_GLOBAL=str(cfg), GIT_TRACE2_EVENT="0",
@@ -3791,6 +3809,43 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                     # that verifies as the ORIGINAL receipt; the point here is that the reader itself raises no window problem
                     self.assertFalse(any("EXPORT_STAGE_WINDOW_MISMATCH" in x for x in got["reasons"]), got)
 
+    def test_r9_sol_r8_c1825be5_a1_an_ambiguous_other_run_span_is_invalid_at_write_and_in_the_receipt_rederivation(self) -> None:
+        """EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r9 (sol r8 OPEN c1825be5-A1) through the WRITER (Invoke-VenueLeg collection) and the receipt VALIDATOR (the replay at
+        Test-DvReceiptValid's Get-DvExportEvidence call): frame 0 of a 30-frame applied ProRes log carries raw_uint16 1 and 100 and an unmarked not_attempted run before
+        the render's marked run, whose own raw_uint16 is gone (its disk_read + decompress kept). Written, the receipt is INVALID typed DUALISO_OTHER_RUN_SPAN_AMBIGUOUS
+        (never PASS); a good receipt whose hashed stage log is rewritten to that log does not verify. Control: the render's own raw_uint16 kept writes PASS and verifies."""
+        spec = self.export_spec(EXPORT_LEGS[1], maxframes=30)
+        tag = "[mlv-stage-timing] frame=0 stage="
+        clean = piped_stage_log(30, outcome="applied")
+        disk0, raw0 = f"{tag}raw_uint16_disk_read ms=3.000\n", f"{tag}raw_uint16 ms=9.000\n"
+        self.assertEqual((clean.count(disk0), clean.count(raw0)), (1, 1))
+        span = (f"{tag}raw_uint16 ms=1.000\n{tag}raw_uint16 ms=100.000\n{tag}llrawproc ms=1.000\n{tag}llrawproc_dual_iso ms=0.000\n"
+                f"{tag}llrawproc_dual_iso_not_attempted ms=0.000\n")
+        control = clean.replace(disk0, span + disk0)
+        ambiguous = control.replace(raw0, "")
+        self.write_export_artifacts(30, fmt="prores", stage=control)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        self.assertEqual(self.validate(good, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        self.write_export_artifacts(30, fmt="prores", stage=ambiguous)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS", receipt["outcomeDetail"])
+        self.assertIsNone(receipt["metrics"]["dualIsoClassAgrees"], receipt["metrics"])
+        work = self.tmp / "ev-r9-span-ambiguous"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(Path(good["evidence"]["localEvidenceDir"]), work)
+        raw = ambiguous.encode("utf-8")
+        (work / "export" / "stage-timing.log").write_bytes(raw)
+        r = json.loads(json.dumps(good))
+        r["export"]["files"]["stage-timing.log"] = hashlib.sha256(raw).hexdigest()
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertTrue(any("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS" in x for x in got["reasons"]), got)
+
     def test_adversary_r1_a2_a_receipt_the_base_reader_wrote_still_rederives(self) -> None:
         """adversary r1 A2 (00a7cf09): a ProRes receipt written before EXPORT-RENDER-PIPE-TIMING-1 (old-format stage log, the base leg criteria) stores the BASE reader's metrics and
         stage table; the new reader added two metric fields, changed two reasons and the stage rows, so the unchanged evidence re-derived METRICS_NOT_FROM_EVIDENCE: INVALID. The
@@ -4448,7 +4503,1119 @@ ConvertTo-Json -InputObject $out -Compress -Depth 4
             self.assertFalse(out.exists())
 
 
-ARTIFACTS_MODULE = ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
+@requires_windows_pwsh
+class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
+    """EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: the rendered export's producer signal for whether dual-ISO was APPLIED. video_mlv.c writes one
+    `llrawproc_dual_iso_<applied|not_applied|not_attempted> ms=0.000` marker right after each llrawproc_dual_iso record (llrpGetLastDualIsoOutcome); the reader reads
+    applied -> active, attempted-not-applied -> the typed product failure DUALISO_NOT_APPLIED, absent -> the r3 UNKNOWN (pinned unchanged by the r3 rows above)."""
+
+    @staticmethod
+    def ctl(stage: str, **over) -> dict:
+        # the adversary control of ExportRenderPipeTimingTests: 480 frames, cutIn=1 cutOut=480, the shipped m16-1243-export-prores acceptance criteria
+        c = prores_case(maxFrames=480, dualIsoExpected=True, stage=stage, batch=ExportRenderPipeTimingTests.ctl_batch(),
+                        criteria=leg("m16-1243-export-prores")["criteria"]["acceptance"]["cpu"])
+        c.update(over)
+        return c
+
+    @staticmethod
+    def interp2(outcome="not_applied") -> str:
+        # the dualIsoInterpolation 2 shape: the attempt is timed above 0 ms and the reconstruction refused
+        return piped_stage_log(480, outcome=outcome)
+
+    def test_applied_on_every_frame_passes_dual_iso_class_agrees_under_the_shipped_criteria(self) -> None:
+        proc, got = evidence_cases([self.ctl(piped_stage_log(480, outcome="applied"))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        g = got[0]
+        self.assertEqual(g["problems"], [], g)
+        self.assertEqual(g["outcome"], "PASS", g)
+        self.assertIs(g["metrics"]["dualIsoClassAgrees"], True, g)
+        self.assertEqual(g["metrics"]["dualIsoActiveFrames"], 480, g)
+        self.assertEqual(g["metrics"]["dualIsoNotAppliedFrames"], 0, g)
+        self.assertIn("dualIsoClassAgrees", json.dumps(leg("m16-1243-export-prores")["criteria"]["acceptance"]["cpu"]))
+
+    def test_an_attempt_that_did_not_apply_fails_typed_dualiso_not_applied(self) -> None:
+        one = {i: "applied" for i in range(480)}
+        one[7] = "not_applied"
+        proc, got = evidence_cases([self.ctl(self.interp2()), self.ctl(piped_stage_log(480, outcome=one))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, k, applied in ((got[0], 480, 0), (got[1], 1, 479)):
+            self.assertEqual(g["problems"], [], g)
+            self.assertFalse(g["classMismatch"], g)
+            self.assertEqual(g["outcome"], "FAIL", g)
+            self.assertTrue(g["detail"].startswith(f"EXPORT_CAPTURED: dualIsoClassAgrees: DUALISO_NOT_APPLIED: {k} of 480 timed frame(s) attempted dual-ISO and the reconstruction did not apply"), g)
+            self.assertNotIn("; ", g["detail"], "dualIsoClassAgrees is the only criterion that fails")
+            self.assertIs(g["metrics"]["dualIsoClassAgrees"], False, g)
+            self.assertEqual(g["metrics"]["dualIsoActiveFrames"], applied, g)
+            self.assertEqual(g["metrics"]["dualIsoNotAppliedFrames"], k, g)
+
+    def test_not_attempted_on_a_dual_iso_leg_and_applied_on_a_no_dual_iso_leg_are_class_mismatches(self) -> None:
+        proc, got = evidence_cases([self.ctl(piped_stage_log(480, dual_iso_ms=0.0, outcome="not_attempted")),
+                                    self.ctl(piped_stage_log(480, outcome="applied"), dualIsoExpected=False),
+                                    self.ctl(self.interp2(), dualIsoExpected=False),
+                                    self.ctl(piped_stage_log(480, dual_iso_ms=0.0, outcome="not_attempted"), dualIsoExpected=False)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got[:3]:
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(g["classMismatch"], g)
+            self.assertTrue(g["detail"].startswith("CLIP_CLASS_MISMATCH:"), g)
+            self.assertIs(g["metrics"]["dualIsoClassAgrees"], False, g)
+        self.assertEqual(got[0]["metrics"]["dualIsoActiveFrames"], 0)
+        self.assertIn("not_attempted", got[0]["detail"])
+        self.assertEqual(got[1]["metrics"]["dualIsoActiveFrames"], 480)
+        # (the signal also settles what r5 could not: a no-dual-ISO leg whose every frame is marked not attempted agrees)
+        self.assertIs(got[3]["metrics"]["dualIsoClassAgrees"], True, got[3])
+        self.assertEqual(got[3]["metrics"]["dualIsoActiveFrames"], 0, got[3])
+        self.assertFalse(got[3]["classMismatch"], got[3])
+
+    def test_a_malformed_marker_is_export_record_invalid(self) -> None:
+        clean = piped_stage_log(480, outcome="applied")
+        dual0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso ms=30.000"
+        mark0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso_applied ms=0.000"
+        self.assertIn(f"{dual0}\n{mark0}\n", clean)
+        before = clean.replace(f"{dual0}\n{mark0}\n", f"{mark0}\n{dual0}\n")
+        nonzero = clean.replace(mark0, mark0.replace("ms=0.000", "ms=0.001"))
+        twice = clean.replace(mark0, f"{mark0}\n{mark0}")
+        other_frame = clean.replace(mark0, mark0.replace("frame=0 ", "frame=1 "))
+        proc, got = evidence_cases([self.ctl(before), self.ctl(nonzero), self.ctl(twice), self.ctl(other_frame)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, why in zip(got, ("does not directly follow", "never a timing", "after another outcome marker", "does not directly follow")):
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "outcome marker" in p and why in p for p in g["problems"]), (why, g))
+            # (a malformed signal reads no class at all, even where the other markers would read every frame applied)
+            self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+            self.assertIsNone(g["metrics"]["dualIsoActiveFrames"], g)
+
+    def test_a_marker_missing_on_one_frame_is_a_typed_null(self) -> None:
+        # (r3, adversary 9a8772dd A1: and an INCOMPLETE capture, a problem of the evidence, so it is INVALID under any criteria, never a FAIL or PASS the criteria choose)
+        one = {i: "applied" for i in range(480) if i != 11}
+        proc, got = evidence_cases([self.ctl(piped_stage_log(480, outcome=one))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        g = got[0]
+        self.assertEqual(g["outcome"], "INVALID", g)
+        self.assertTrue(any(p.startswith("EXPORT_STAGE_WINDOW_MISMATCH: DUALISO_OUTCOME_WINDOW_MISMATCH: ") for p in g["problems"]), g)
+        self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+        self.assertIsNone(g["metrics"]["dualIsoActiveFrames"], g)
+        for k in ("dualIsoActiveFramesCouldNotCheck", "dualIsoClassAgreesCouldNotCheck"):
+            self.assertTrue(g["metrics"][k].startswith("DUALISO_OUTCOME_WINDOW_MISMATCH: "), g)
+            self.assertIn("marks 479 of the 480", g["metrics"][k])
+
+    def test_mixed_outcomes_never_pass(self) -> None:
+        # (a) applied frames beside not-attempted ones; (b) one frame whose two llrawproc runs disagree (two runs fit debayered_frame: 9 + 2 x 15 <= 40)
+        # (r3, adversary 928fad78 A3: a not-attempted run times no dual-ISO, llrawproc.c adds to the timer only inside an attempt, so its paired timer is 0.000)
+        split = {i: ("not_attempted" if i == 3 else "applied") for i in range(480)}
+        split_log = piped_stage_log(480, outcome=split)
+        dual3 = "[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso ms=30.000\n[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso_not_attempted"
+        self.assertIn(dual3, split_log)
+        split_log = split_log.replace(dual3, dual3.replace("ms=30.000", "ms=0.000"))
+        two = piped_stage_log(480, llrawproc_ms=15.0, dual_iso_ms=10.0, outcome="applied")
+        # (r5: both runs are the render's own, inside getMlvProcessedFrame16, so each carries the render-decode mark after its outcome marker)
+        tail5 = ("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_applied ms=0.000\n"
+                 "[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_render ms=0.000\n")
+        self.assertIn(tail5, two)
+        two = two.replace(tail5, tail5 + "[mlv-stage-timing] frame=5 stage=llrawproc ms=15.000\n[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso ms=0.000\n"
+                                          "[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_not_attempted ms=0.000\n"
+                                          "[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_render ms=0.000\n")
+        proc, got = evidence_cases([self.ctl(split_log), self.ctl(two)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, mixed in ((got[0], 0), (got[1], 1)):
+            self.assertNotEqual(g["outcome"], "PASS", g)
+            self.assertEqual(g["problems"], [], g)
+            self.assertIs(g["metrics"]["dualIsoClassAgrees"], False, g)
+            self.assertTrue(g["detail"].startswith("EXPORT_CAPTURED: dualIsoClassAgrees: DUALISO_OUTCOME_MIXED:"), g)
+            self.assertIn(f"{mixed} with disagreeing markers", g["detail"])
+
+    def test_a_signal_build_with_no_marker_is_an_incomplete_capture_and_markers_beside_an_older_build_are_foreign(self) -> None:
+        import subprocess
+        head = ExportRenderPipeTimingTests.head_sha()
+        pipe_only = "6f98e245bb8111717f3e2f9ffbcd6dbd8ef1bd33"   # the base: PR #899 merged (EXPORT-RENDER-PIPE-TIMING-1), no applied signal yet
+        cases = [self.ctl(piped_stage_log(480), buildId=head), self.ctl(self.interp2(None), buildId=head, dualIsoExpected=False),
+                 self.ctl(piped_stage_log(480, outcome="applied"), buildId=head)]
+        have_base = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-t", pipe_only], capture_output=True, text=True).stdout.strip() == "commit"
+        if have_base:
+            cases += [self.ctl(piped_stage_log(480, outcome="applied"), buildId=pipe_only), self.ctl(piped_stage_log(480), buildId=pipe_only)]
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got[:2]:
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertFalse(g["classMismatch"], g)
+            self.assertTrue(any(p.startswith("EXPORT_PROFILE_ABSENT") and "incomplete" in p and "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED" in p and head in p
+                                for p in g["problems"]), g)
+            self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+            self.assertNotIn(DUALISO_UNKNOWN, json.dumps(g["metrics"]), "never the r3 reading")
+        self.assertEqual(got[2]["outcome"], "PASS", got[2])
+        if not have_base:
+            self.skipTest("the base commit is not in this clone (a shallow checkout); the head rows ran")
+        self.assertEqual(got[3]["outcome"], "INVALID", got[3])
+        self.assertTrue(any(p.startswith("EXPORT_PROFILE_FOREIGN") and "applied signal" in p for p in got[3]["problems"]), got[3])
+        # (that build has no signal, so its marker-free log keeps the r3 reading)
+        assert_clean_but_dual_iso_unknown(self, got[4])
+
+    # ---- r3: the five introduced adversary findings on 928fad78 (adversary-928fad78.json) and the venue read of the real producer's log
+    BASE_UNKNOWN_ABOVE = ("DUALISO_APPLIED_UNKNOWN: llrawproc_dual_iso is above 0 ms on 480 of 480 timed frame(s), and a time above 0 is the attempt's (llrawproc.c times it, "
+                          "dualiso.c can refuse the reconstruction inside it), so whether dual-ISO was applied is not readable until the producer publishes an applied signal "
+                          "(successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1)")
+    BASE_UNKNOWN_ZERO = ("DUALISO_APPLIED_UNKNOWN: llrawproc_dual_iso reads 0.000 ms on every one of 480 timed frame(s), and the figure is rounded to the microsecond "
+                         "(StageTiming.h %.3f), so it cannot show that no dual-ISO attempt ran until the producer publishes an applied signal "
+                         "(successor EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1)")
+
+    def test_r3_a1_a_marker_free_log_reads_the_base_readers_unknown_text_byte_for_byte(self) -> None:
+        """A1: a receipt the base reader (c6ec83ae) wrote over a marker-free log stores these reason texts in its metrics; the replay compares the metrics whole
+        (DualVenueRunner.psm1 Test-DvExportReceiptValid, METRICS_NOT_FROM_EVIDENCE), so the marker-free reading must be the base's exactly, not a reworded one."""
+        proc, got = evidence_cases([self.ctl(piped_stage_log(480)), self.ctl(piped_stage_log(480, dual_iso_ms=0.0), dualIsoExpected=False)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, want in ((got[0], self.BASE_UNKNOWN_ABOVE), (got[1], self.BASE_UNKNOWN_ZERO)):
+            self.assertEqual(g["metrics"]["dualIsoActiveFramesCouldNotCheck"], want, g)
+            self.assertEqual(g["metrics"]["dualIsoClassAgreesCouldNotCheck"], want, g)
+            self.assertNotIn("dualIsoNotAppliedFrames", g["metrics"], "the marker-free shape is the base's")
+        assert_clean_but_dual_iso_unknown(self, got[0])
+
+    def test_r3_a2_not_applied_and_mixed_never_pass_whatever_the_criteria(self) -> None:
+        """A2: DUALISO_NOT_APPLIED and DUALISO_OUTCOME_MIXED are product failures of the run, not a value a criterion may accept: with no criteria, or with
+        `dualIsoClassAgrees eq false`, the run is still the typed FAIL (never PASS)."""
+        mixed = {i: ("not_attempted" if i == 3 else "applied") for i in range(480)}
+        mixed_log = piped_stage_log(480, outcome=mixed)
+        dual3 = "[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso ms=30.000\n[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso_not_attempted"
+        self.assertIn(dual3, mixed_log)
+        mixed_log = mixed_log.replace(dual3, dual3.replace("ms=30.000", "ms=0.000"))
+        eq_false = [{"metric": "dualIsoClassAgrees", "op": "eq", "value": False}]
+        cases = []
+        for log in (self.interp2(), mixed_log):
+            cases += [self.ctl(log, criteria=[]), self.ctl(log, criteria=eq_false)]
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, typed in zip(got, ("DUALISO_NOT_APPLIED", "DUALISO_NOT_APPLIED", "DUALISO_OUTCOME_MIXED", "DUALISO_OUTCOME_MIXED")):
+            self.assertEqual(g["outcome"], "FAIL", g)
+            self.assertIn(typed, g["detail"], g)
+            self.assertIs(g["metrics"]["dualIsoClassAgrees"], False, g)
+
+    def test_r3_a3_a_not_attempted_marker_after_a_timed_dual_iso_record_is_not_the_producers(self) -> None:
+        """A3: llrawproc.c resets the dual-ISO time at each run entry and adds to it only inside an attempt, so a not_attempted marker after a llrawproc_dual_iso
+        record above 0 ms is a producer-impossible pair: EXPORT_RECORD_INVALID, and a no-dual-ISO leg never PASSes on it."""
+        control = leg("m16-1456-export-prores")["criteria"]["acceptance"]["cpu"]
+        log = piped_stage_log(480, dual_iso_ms=30.0, outcome="not_attempted")
+        proc, got = evidence_cases([self.ctl(log, dualIsoExpected=False), self.ctl(log, dualIsoExpected=False, criteria=[]),
+                                    self.ctl(log, dualIsoExpected=False, criteria=control)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got:
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "outcome marker" in p and "not_attempted" in p for p in g["problems"]), g)
+            self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+
+    def test_r3_a4_a_marker_whose_frame_has_no_llrawproc_run_certifies_nothing(self) -> None:
+        """A4: video_mlv.c notes llrawproc, then llrawproc_dual_iso, then the marker, for one run. With every `llrawproc` record removed the markers name no timed
+        llrawproc run (the legacy parentless dual-ISO leaf stays a timing rule only), so the class is not read from them."""
+        clean = piped_stage_log(480, outcome="applied")
+        orphan = "".join(l + "\n" for l in clean.splitlines() if " stage=llrawproc ms=" not in l)
+        self.assertNotIn(" stage=llrawproc ms=", orphan)
+        proc, got = evidence_cases([self.ctl(orphan), self.ctl(orphan, criteria=[])])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got:
+            self.assertNotEqual(g["outcome"], "PASS", g)
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "outcome marker" in p and "llrawproc record" in p for p in g["problems"]), g)
+            self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+
+    def test_r3_venue_a_marker_follows_its_own_frames_dual_iso_record_when_threads_interleave_the_log(self) -> None:
+        """The Bachelor m16-1456 leg on 928fad78 (receipt 13313451-d9dd-4a6f-bd28-00b7f6d2beb3): the MLV cache threads decode frames side by side, so another frame's
+        record can land between a frame's llrawproc_dual_iso and its marker. Each run's three notes are one thread's, in order, so the marker is bound to the previous
+        record OF ITS FRAME, never to the previous line. (r4: and the frame order is held per frame, so the interleaving is no order problem either.)"""
+        clean = piped_stage_log(480, outcome="applied")
+        dual0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso ms=30.000\n"
+        mark0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso_applied ms=0.000\n"
+        other = "[mlv-stage-timing] frame=1 stage=raw_uint16_disk_read ms=3.000\n"
+        self.assertIn(dual0 + mark0, clean)
+        self.assertEqual(clean.count(other), 1)
+        woven = clean.replace(other, "").replace(dual0 + mark0, dual0 + other + mark0)
+        proc, got = evidence_cases([self.ctl(woven)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        g = got[0]
+        self.assertFalse(any("outcome marker" in p for p in g["problems"]), g)
+        self.assertFalse(any("frame loop's order" in p for p in g["problems"]), g)
+        self.assertEqual(g["outcome"], "PASS", g)
+
+    # ---- r3 fix iteration 2: adversary 9a8772dd (adversary-9a8772dd.json) A1, A2, A4 (A3 is native: DualIsoAppliedOutcome.ModeThatNamesNoReconstructionReportsNotAttempted)
+    def test_r3_9a8772dd_a1_a_signal_capture_that_leaves_one_run_unmarked_never_passes(self) -> None:
+        """A1: not_applied on every frame but frame 11's marker lost, or applied with that loss on a no-dual-ISO leg, under no criteria: the capture is incomplete (INVALID)."""
+        # (r5: the lost run takes its render-decode mark with it; an orphan mark is EXPORT_RECORD_INVALID, test_r5_* below)
+        lost = "[mlv-stage-timing] frame=11 stage=llrawproc_dual_iso_{} ms=0.000\n[mlv-stage-timing] frame=11 stage=llrawproc_dual_iso_render ms=0.000\n"
+        na = piped_stage_log(480, outcome="not_applied")
+        ap = piped_stage_log(480, outcome="applied")
+        self.assertIn(lost.format("not_applied"), na)
+        self.assertIn(lost.format("applied"), ap)
+        proc, got = evidence_cases([self.ctl(na.replace(lost.format("not_applied"), ""), criteria=[]),
+                                    self.ctl(ap.replace(lost.format("applied"), ""), criteria=[], dualIsoExpected=False)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got:
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_STAGE_WINDOW_MISMATCH: DUALISO_OUTCOME_WINDOW_MISMATCH: ") for p in g["problems"]), g)
+
+    def test_r3_9a8772dd_a2_a_proven_product_failure_is_returned_before_any_criterion_is_evaluated(self) -> None:
+        """A2: a criterion the evaluator cannot compare (`dualIsoActiveFrames ge "bogus"`) threw before the proven DUALISO_NOT_APPLIED / MIXED was read; the FAIL comes first."""
+        bogus = [{"metric": "dualIsoActiveFrames", "op": "ge", "value": "bogus"}]
+        mixed = {i: ("not_attempted" if i == 3 else "applied") for i in range(480)}
+        mixed_log = piped_stage_log(480, outcome=mixed)
+        dual3 = "[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso ms=30.000\n[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso_not_attempted"
+        mixed_log = mixed_log.replace(dual3, dual3.replace("ms=30.000", "ms=0.000"))
+        # (under Stop, as the venue writer runs: Invoke-VenueLeg.ps1's outer catch turned the conversion error into UNRESOLVED/RUNNER_ERROR)
+        proc, got = evidence_cases([self.ctl(self.interp2(), criteria=bogus), self.ctl(mixed_log, criteria=bogus)], prelude="$ErrorActionPreference = 'Stop'\n")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, typed in zip(got, ("DUALISO_NOT_APPLIED", "DUALISO_OUTCOME_MIXED")):
+            self.assertEqual(g["outcome"], "FAIL", g)
+            self.assertTrue(g["detail"].startswith(f"EXPORT_CAPTURED: dualIsoClassAgrees: {typed}:"), g)
+
+    def test_r3_9a8772dd_a4_both_macros_are_decided_from_one_header_read(self) -> None:
+        """A4: the pipe class read the build's StageTiming.h, then a second read for the signal macro failed and read 'unknown', which skipped the incomplete-capture check.
+        After the first successful read the header blob is made unreadable (its loose object removed): the signal macro is still decided from the bytes already read."""
+        import subprocess
+        header = ('#define MLV_STAGE_EXPORT_PIPE_WRITE "export_pipe_write"\n'
+                  '#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "llrawproc_dual_iso_applied"\n')
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            sha = ExportRenderPipeTimingTests.header_commit(repo, header)
+            blob = subprocess.run(["git", "-C", str(repo), "rev-parse", f"{sha}:src/debug/StageTiming.h"], capture_output=True, text=True, check=True,
+                                  stdin=subprocess.DEVNULL).stdout.strip()
+            obj = repo / ".git" / "objects" / blob[:2] / blob[2:]
+            self.assertTrue(obj.exists(), obj)
+            script = ("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                      f"$o['pipe'] = & $m {{ param($r, $id) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r }} '{repo}' '{sha}'\n"
+                      f"Remove-Item -LiteralPath '{obj}' -Force\n"
+                      f"$o['signal'] = & $m {{ param($r, $id) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro 'MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED' }} '{repo}' '{sha}'\n"
+                      "$o | ConvertTo-Json -Compress")
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {"pipe": "emits", "signal": "emits"})
+
+    # ---- r4: the r3 Bachelor legs on 04004b4e (receipts 82f50eaf m16-1243, 43d898b5 m16-1456) read INVALID on the reader's global order and adjacency rules. The MLV
+    # cache threads decode frames and run llrawproc on them (dual-ISO not_attempted, no render) before the frame loop's first write, interleaved; the fixture carries
+    # those first lines verbatim. Each row puts that real prefix in front of the clean applied-signal log, whose frame loop then renders and writes every frame.
+    R4_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "export_prores_cache_thread_prefetch_r4.json"
+
+    @classmethod
+    def r4_prefix(cls, name: str) -> str:
+        return "".join(l + "\n" for l in json.loads(cls.R4_FIXTURE.read_text(encoding="utf-8"))["excerpts"][name]["text"])
+
+    @classmethod
+    def r4_log(cls, name: str, outcome="applied") -> str:
+        return cls.r4_prefix(name) + piped_stage_log(480, outcome=outcome)
+
+    def test_r4_fixture_is_the_real_logs_first_lines(self) -> None:
+        """The fixture names its source receipts and log hashes, and its m16-1456 excerpt carries the two r3 refusals' own lines: line 5 (frame 2 while frame 1 is not
+        written) and line 25 (frame 1's dual-ISO record after another frame's line)."""
+        fx = json.loads(self.R4_FIXTURE.read_text(encoding="utf-8"))["excerpts"]
+        self.assertEqual((len(fx["m16-1243"]["text"]), len(fx["m16-1456"]["text"])), (20, 40))
+        self.assertEqual(fx["m16-1243"]["text"][10], "[mlv-stage-timing] frame=1 stage=raw_uint16 ms=39.132")
+        self.assertEqual(fx["m16-1456"]["text"][4], "[mlv-stage-timing] frame=2 stage=raw_uint16 ms=9.818")
+        self.assertEqual(fx["m16-1456"]["text"][24], "[mlv-stage-timing] frame=1 stage=llrawproc_dual_iso ms=0.000")
+        self.assertNotIn("llrawproc", fx["m16-1456"]["text"][23])
+
+    def test_r4_the_real_cache_thread_prefix_reads_pass_with_every_frame_applied(self) -> None:
+        """RED on 04004b4e: m16-1243's prefix read INVALID on the global frame order (line 11, frame 1 while frame 0 is not written); m16-1456's read INVALID on the global
+        dual-ISO adjacency (line 25) and the frame order (line 5); with the order fixed, the prefetch runs' not_attempted markers beside the render runs' applied ones read
+        every prefetched frame DUALISO_OUTCOME_MIXED (FAIL). GREEN: the order is per frame, the dual-ISO record pairs with its own frame's llrawproc record, and a rendered
+        frame's outcome is its render run's marker, so both read PASS with all 480 frames applied."""
+        proc, got = evidence_cases([self.ctl(self.r4_log("m16-1243")), self.ctl(self.r4_log("m16-1456"))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got:
+            self.assertEqual(g["problems"], [], g)
+            self.assertEqual(g["outcome"], "PASS", g)
+            self.assertIs(g["metrics"]["dualIsoClassAgrees"], True, g)
+            self.assertEqual(g["metrics"]["dualIsoActiveFrames"], 480, g)
+
+    def test_r4_a_frame_order_that_is_wrong_within_one_frame_is_still_refused(self) -> None:
+        """RED rows that a reordered-but-wrong log still refuses on the per-frame rule, each behind the real m16-1456 prefix: frame 0 written before its processed16_total,
+        frame 5 written twice, frame 7 never written, frames 3 and 4 written out of rising order, a record of frame 0 after its write, and a frame (9999) recorded and never
+        written."""
+        base = self.r4_log("m16-1456").splitlines()
+        w = lambda f: f"[mlv-stage-timing] frame={f} stage=export_pipe_write ms=10.000"
+        p = lambda f: f"[mlv-stage-timing] frame={f} stage=processed16_total ms=56.000"
+        early = [l for l in base if l != w(0)]
+        early.insert(early.index(p(0)), w(0))
+        twice = list(base)
+        twice.insert(twice.index(w(5)) + 1, w(5))
+        missing = [l for l in base if l != w(479)]   # (fix 1: a missing write mid-clip now first reads as the next frame's render inside frame 7's, A4)
+        b3 = [i for i, l in enumerate(base) if l.startswith("[mlv-stage-timing] frame=3 ") and i > 40]
+        b4 = [i for i, l in enumerate(base) if l.startswith("[mlv-stage-timing] frame=4 ") and i > 40]
+        swapped = base[:b3[0]] + base[b4[0]:b4[-1] + 1] + base[b3[0]:b3[-1] + 1] + base[b4[-1] + 1:]
+        after = list(base)
+        after.insert(after.index(w(0)) + 1, "[mlv-stage-timing] frame=0 stage=raw_uint16_copy ms=0.001")
+        stray = base[:3] + ["[mlv-stage-timing] frame=9999 stage=raw_uint16_copy ms=0.001"] + base[3:]
+        rows = (early, "export_pipe_write for frame 0 before that frame's processed16_total"), (twice, "export_pipe_write for frame 5 twice"),(missing, "frame 479 is recorded but never written"), \
+               (swapped, "frame 3 after frame 4 was written (the one frame loop writes frames in rising order)"), \
+               (after, "raw_uint16_copy for frame 0 after that frame's export_pipe_write"), (stray,"frame 9999 is recorded but never written")
+        self.assertEqual(len(swapped), len(base))
+        proc, got = evidence_cases([self.ctl("\n".join(v) + "\n") for v, _ in rows])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, (_, why) in zip(got, rows):
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "frame loop's order" in p and why in p for p in g["problems"]), (why, g["problems"]))
+
+    def test_r4_a_dual_iso_record_not_paired_with_its_own_frames_llrawproc_run_is_still_refused(self) -> None:
+        """RED rows on the real m16-1456 prefix: frame 1's llrawproc record moved after its dual-ISO record (unpaired), and a second dual-ISO record of frame 2 right after
+        its first (doubly paired: the second follows a dual-ISO record of that frame, not an llrawproc one)."""
+        base = self.r4_log("m16-1456").splitlines()
+        llr1 = "[mlv-stage-timing] frame=1 stage=llrawproc ms=0.035"
+        dual1 = "[mlv-stage-timing] frame=1 stage=llrawproc_dual_iso ms=0.000"
+        dual2 = "[mlv-stage-timing] frame=2 stage=llrawproc_dual_iso ms=0.000"
+        unpaired = [l for l in base if l != llr1]
+        unpaired.insert(unpaired.index(dual1) + 1, llr1)
+        doubled = list(base)
+        doubled.insert(doubled.index(dual2) + 1, dual2)
+        proc, got = evidence_cases([self.ctl("\n".join(v) + "\n") for v in (unpaired, doubled)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, frame in zip(got, ("1", "2")):
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "not the dual-ISO share" in p and f"frame {frame} does not follow an llrawproc record of that frame" in p
+                                for p in g["problems"]), g["problems"])
+
+    def test_r4_the_render_run_decides_a_frame_and_a_prefetch_run_never_rescues_it(self) -> None:
+        """The render run's marker is the frame's outcome, and the prefetch run's marker is still held to the marker rules: frame 0's render run not_applied behind an
+        applied-looking prefetch run is DUALISO_NOT_APPLIED (FAIL); frame 0's render-run marker removed is an incomplete capture (INVALID); a prefetch marker that is not
+        a 0.000 record is still EXPORT_RECORD_INVALID."""
+        ren0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso_applied ms=0.000\n"
+        pre0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso_not_attempted ms=0.000\n"
+        clean = self.r4_log("m16-1243")
+        self.assertEqual((clean.count(ren0), clean.count(pre0)), (1, 1))
+        rescued = clean.replace(pre0, pre0.replace("not_attempted", "applied"), 1)
+        rescued = rescued[:rescued.rindex(ren0)] + ren0.replace("_applied", "_not_applied") + rescued[rescued.rindex(ren0) + len(ren0):]
+        lost = clean.replace(ren0 + "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso_render ms=0.000\n", "")   # (r5: with its render-decode mark)
+        self.assertNotEqual(lost, clean)
+        timed = clean.replace(pre0, pre0.replace("ms=0.000", "ms=0.500"))
+        # (r8, sol r7 B1 forced companion: an applied-looking UNMARKED run of frame 0 before frame 0's render-decode mark is the ambiguous attribution the hub ruled a
+        # typed null -- the reader cannot tell which run the separate mark closes -- so `rescued` is INVALID with the class unread, still never a PASS; the render run
+        # still decides the frame behind the real prefix's not_attempted prefetch run: `decided` is the FAIL this row used to read from `rescued`)
+        decided = clean[:clean.rindex(ren0)] + ren0.replace("_applied", "_not_applied") + clean[clean.rindex(ren0) + len(ren0):]
+        proc, got = evidence_cases([self.ctl(rescued), self.ctl(lost), self.ctl(timed), self.ctl(decided)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got[0]["outcome"], "INVALID", got[0])
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: DUALISO_ATTRIBUTION_AMBIGUOUS: ") for p in got[0]["problems"]), got[0])
+        self.assertIsNone(got[0]["metrics"]["dualIsoClassAgrees"], got[0])
+        self.assertEqual(got[3]["outcome"], "FAIL", got[3])
+        self.assertTrue(got[3]["detail"].startswith("EXPORT_CAPTURED: dualIsoClassAgrees: DUALISO_NOT_APPLIED: 1 of 480"), got[3])
+        self.assertEqual(got[1]["outcome"], "INVALID", got[1])
+        self.assertTrue(any(p.startswith("EXPORT_STAGE_WINDOW_MISMATCH: DUALISO_OUTCOME_WINDOW_MISMATCH: ") for p in got[1]["problems"]), got[1])
+        self.assertEqual(got[2]["outcome"], "INVALID", got[2])
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "outcome marker" in p and "0.500" in p for p in got[2]["problems"]), got[2])
+
+    # ---- r4 fix iteration 1: adversary 25ae968d (adversary-25ae968d.json) A1-A5 (A6 is native: DualIsoAppliedOutcome.PreviewWithNoRegressionSampleIsNotApplied)
+    @staticmethod
+    def r4_cut(first: int, n: int, prefix: str = "", outcome="applied") -> dict:
+        """A cut of n frames from 0-based frame `first`: the clean applied log renumbered, its own RENDER_START / RENDER_VERIFIED / DONE, and the shipped criteria."""
+        log = re.sub(r"frame=(\d+)", lambda m: f"frame={int(m.group(1)) + first}", piped_stage_log(n, outcome=outcome))
+        start = (f"[BATCH] RENDER_START view-0 codec=prores container=mov source=1920x1080 output=1920x1080 scaled=false fps=24 frames={n} cutIn={first + 1} "
+                 f"cutOut={first + n} out=view-0.mov")
+        batch = "\n".join([start, verified_line(n, "1920x1080"), f"[BATCH] DONE view-0 exported={n} skipped=0 elapsed=60.0"]) + "\n"
+        return prores_case(maxFrames=n, dualIsoExpected=True, stage=prefix + log, batch=batch,
+                           criteria=[{"metric": "framesExported", "op": "eq", "value": n}, {"metric": "exportFramesFailed", "op": "eq", "value": 0},
+                                     {"metric": "stageFramesSeen", "op": "eq", "value": n}, {"metric": "dualIsoClassAgrees", "op": "eq", "value": True},
+                                     {"metric": "renderPipeTimed", "op": "eq", "value": True}])
+
+    def test_r4_25ae968d_a1_an_earlier_decodes_timings_are_never_summed_into_the_render(self) -> None:
+        """A1: the real prefix's start-up decodes (frame 0 raw_uint16 35.695 ms) were summed into frames 0 and 1: the 480-frame mean raw_uint16 read 9.155890, and a
+        24-frame cut read INVALID on containment. The render's own figures alone are summed: raw_uint16 9.0, llrawproc 31.0 on both, and both PASS."""
+        proc, got = evidence_cases([self.ctl(self.r4_log("m16-1243")), self.r4_cut(0, 24, self.r4_prefix("m16-1243"))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got:
+            self.assertEqual(g["problems"], [], g)
+            self.assertEqual(g["outcome"], "PASS", g)
+            self.assertEqual((g["stages"]["rows"]["raw_uint16"]["meanMs"], g["stages"]["rows"]["llrawproc"]["meanMs"]), (9.0, 31.0), g["stages"]["rows"])
+
+    def test_r4_25ae968d_a2_a_start_up_decode_of_frames_outside_the_cut_is_no_unwritten_frame(self) -> None:
+        """A2: the real m16-1243 prefix decodes frames 0 and 1, and the cut cutIn=101 cutOut=124 renders and writes frames 100..123 only: read INVALID (frame 0 never
+        written, another window). A start-up-only frame outside the written frames is a cache thread's alone. A lone stray record outside them stays refused."""
+        stray = "[mlv-stage-timing] frame=7 stage=raw_uint16_copy ms=0.001\n"
+        proc, got = evidence_cases([self.r4_cut(100, 24, self.r4_prefix("m16-1243")), self.r4_cut(100, 24, stray)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got[0]["problems"], [], got[0])
+        self.assertEqual(got[0]["outcome"], "PASS", got[0])
+        self.assertEqual(got[1]["outcome"], "INVALID", got[1])
+        self.assertTrue(any("frame 7 is recorded but never written" in p for p in got[1]["problems"]), got[1]["problems"])
+
+    def test_r4_25ae968d_a3_a_render_with_no_decode_of_its_own_never_takes_the_start_up_marker(self) -> None:
+        """A3: frame N's render decode removed (its raw_uint16 .. marker), so the last raw_uint16 before its total is a start-up decode's, and that marker decided the
+        frame (PASS). Frame 1: its only decode comes before frame 0's write, and the loop decodes a frame only after writing the one before. Frame 0 (no write before
+        it): its debayered_frame cannot hold the start-up decode. Both INVALID."""
+        clean = self.r4_log("m16-1243").splitlines()
+        def strip(f: int, debayer: str | None = None) -> list:
+            body = [l for i, l in enumerate(clean) if not (i >= 20 and l.startswith(f"[mlv-stage-timing] frame={f} stage=") and
+                                                          re.search(r" stage=(raw_uint16\S*|llrawproc\S*) ", l))]
+            if debayer is not None:
+                body = [l.replace("stage=debayered_frame ms=40.000", f"stage=debayered_frame ms={debayer}") if l.startswith(f"[mlv-stage-timing] frame={f} ") else l for l in body]
+            return body
+        proc, got = evidence_cases([self.ctl("\n".join(strip(1)) + "\n"), self.ctl("\n".join(strip(0, "0.500")) + "\n")])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        # (r5: the render-decode mark refuses both too: the strip removes the render's marked run, so neither frame has one. Frame 0's start-up run is unmarked, so
+        # it is no longer summed and the containment rule has nothing to refuse there: the typed DUALISO_RENDER_MARK_MISSING is its refusal.)
+        for g, frame, why in zip(got, ("1", "0"), ("carry no decode of their own render", "DUALISO_RENDER_MARK_MISSING")):
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and why in p and f"frame {frame}" in p for p in g["problems"]), g["problems"])
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: DUALISO_RENDER_MARK_MISSING") and f"(first: frame {frame})" in p for p in g["problems"]), g["problems"])
+
+    def test_r4_25ae968d_a4_one_frames_render_inside_anothers_is_refused(self) -> None:
+        """A4: every frame 1 render record (processed16_total too) moved between frame 0's processed16_total and its write read PASS. The loop's render and write are one
+        thread's, so the render-only records are one block per frame."""
+        base = piped_stage_log(480, outcome="applied").splitlines()
+        f1 = [l for l in base if l.startswith("[mlv-stage-timing] frame=1 ") and " stage=export_pipe_write " not in l]
+        rest = [l for l in base if l not in f1]
+        w0 = rest.index("[mlv-stage-timing] frame=0 stage=export_pipe_write ms=10.000")
+        moved = rest[:w0] + f1 + rest[w0:]
+        proc, got = evidence_cases([self.ctl("\n".join(moved) + "\n")])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got[0]["outcome"], "INVALID", got[0])
+        self.assertTrue(any("frame loop's order" in p and "while frame 0's render is not yet written" in p for p in got[0]["problems"]), got[0]["problems"])
+
+    def test_r4_25ae968d_a5_the_digraph_define_is_a_directive(self) -> None:
+        """A5: '%:define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED ...' is a C directive ('%:' is the digraph of '#'); the lexer skipped it and read the build older."""
+        header = ('#define MLV_STAGE_EXPORT_PIPE_WRITE "export_pipe_write"\n'
+                  '%:define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "llrawproc_dual_iso_applied"\n  %: undef MLV_STAGE_EXPORT_PIPE_WRITE\n')
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            sha = ExportRenderPipeTimingTests.header_commit(repo, header)
+            script = ("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                      f"$o['pipe'] = & $m {{ param($r, $id) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r }} '{repo}' '{sha}'\n"
+                      f"$o['signal'] = & $m {{ param($r, $id) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro 'MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED' }} '{repo}' '{sha}'\n"
+                      "$o | ConvertTo-Json -Compress")
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {"pipe": "older", "signal": "emits"})
+
+    # ---- r4 fix iteration 2: adversary 22d1a0a7 (adversary-22d1a0a7.json) A2, A3 (A1 is OPEN: a producer render-decode marker, successor card)
+    def test_r4_22d1a0a7_a2_a_block_opener_inside_a_line_comment_opens_nothing(self) -> None:
+        """A2: '// /*' then a live #define then '// */' read the define as commented out (the block-comment pass ran before the line-comment pass). A string that holds
+        '/*' opens nothing either, and a real block comment still hides a define."""
+        cases = {"line_opener": ('#define MLV_STAGE_EXPORT_PIPE_WRITE "x"\n// /* text\n#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "y"\n// */\n', "emits"),
+                 "string_opener": ('#define MLV_STAGE_EXPORT_PIPE_WRITE "/*"\n#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "y"\n#define Z "*/"\n', "emits"),
+                 "real_block": ('#define MLV_STAGE_EXPORT_PIPE_WRITE "x"\n/*\n#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED "y"\n*/\n', "older")}
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            ids = {name: ExportRenderPipeTimingTests.header_commit(repo, text) for name, (text, _) in cases.items()}
+            lines = "".join(f"$o['{name}'] = & $m {{ param($r, $id) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro 'MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED' }} '{repo}' '{sha}'\n"
+                            for name, sha in ids.items())
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n" + lines + "$o | ConvertTo-Json -Compress")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {name: want for name, (_, want) in cases.items()})
+
+    def test_r4_22d1a0a7_a3_a_start_up_run_without_its_dual_iso_record_is_refused(self) -> None:
+        """A3: a bare raw_uint16 + llrawproc of frame 30 before a 24-frame cut (0..23) was exempted as a start-up decode and read PASS: an incomplete capture. Every
+        llrawproc run carries its own llrawproc_dual_iso record over all decodes of the frame; the real start-up prefix (whole runs) still reads PASS."""
+        bare = "[mlv-stage-timing] frame=30 stage=raw_uint16 ms=9.000\n[mlv-stage-timing] frame=30 stage=llrawproc ms=31.000\n"
+        proc, got = evidence_cases([self.r4_cut(0, 24, bare), self.r4_cut(0, 24, self.r4_prefix("m16-1456"))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got[0]["outcome"], "INVALID", got[0])
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "frame 30 has 1 llrawproc and 0 llrawproc_dual_iso" in p for p in got[0]["problems"]), got[0]["problems"])
+        self.assertEqual(got[1]["problems"], [], got[1])
+        self.assertEqual(got[1]["outcome"], "PASS", got[1])
+
+    # ---- r5: adversary 22d1a0a7 A1 closed by the producer's render-decode mark (StageTiming.h MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, video_mlv.c getMlvProcessedFrame16)
+    RENDER_MARK = "[mlv-stage-timing] frame={} stage=llrawproc_dual_iso_render ms=0.000"
+
+    def test_r5_22d1a0a7_a1_a_frame_whose_only_decode_is_a_cache_threads_run_is_refused(self) -> None:
+        """A1: a 24-frame cut behind the real m16-1243 prefix, frame 0's render decode removed and its cache-thread run reading applied. The r4 reader took that run as
+        the render's (no write precedes frame 0) and read PASS. The cache thread's run carries no render-decode mark, so no run of frame 0 is the render's: INVALID,
+        typed DUALISO_RENDER_MARK_MISSING, and the class is not read."""
+        case = self.r4_cut(0, 24, self.r4_prefix("m16-1243"))
+        lines = case["stage"].splitlines()
+        pre0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso_not_attempted ms=0.000"
+        self.assertEqual(lines.index(pre0), 9)
+        lines[9] = pre0.replace("not_attempted", "applied")
+        gone = [l for i, l in enumerate(lines) if not (i >= 20 and l.startswith("[mlv-stage-timing] frame=0 stage=") and re.search(r" stage=(raw_uint16\S*|llrawproc\S*) ", l))]
+        self.assertEqual(sum(1 for l in gone if l == self.RENDER_MARK.format(0)), 0)
+        self.assertEqual(sum(1 for l in gone if l == self.RENDER_MARK.format(1)), 1)
+        case["stage"] = "\n".join(gone) + "\n"
+        proc, got = evidence_cases([case])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        g = got[0]
+        self.assertEqual(g["outcome"], "INVALID", g)
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: DUALISO_RENDER_MARK_MISSING: 1 frame(s)") and "(first: frame 0)" in p for p in g["problems"]), g["problems"])
+        self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+
+    def test_r5_a_cache_threads_run_after_the_render_run_never_decides_the_frame(self) -> None:
+        """RED on 90172f85: a cache thread's not_attempted run of frame 7 noted after the render's applied run, before frame 7's processed16_total. The r4 reader took the
+        LAST raw_uint16 before the total as the render decode, so the cache run decided frame 7 (DUALISO_OUTCOME_MIXED, FAIL) and its timings replaced the render's.
+        GREEN: the marked run decides, the unmarked run is held to the marker rules and set aside, and none of its timings is summed: PASS, raw_uint16 9.0, llrawproc 31.0."""
+        clean = piped_stage_log(480, outcome="applied")
+        anchor = "[mlv-stage-timing] frame=7 stage=llrawproc_dual_iso_applied ms=0.000\n" + self.RENDER_MARK.format(7) + "\n"
+        self.assertEqual(clean.count(anchor), 1)
+        cache = ("[mlv-stage-timing] frame=7 stage=raw_uint16 ms=3.000\n[mlv-stage-timing] frame=7 stage=llrawproc ms=0.035\n"
+                 "[mlv-stage-timing] frame=7 stage=llrawproc_dual_iso ms=0.000\n[mlv-stage-timing] frame=7 stage=llrawproc_dual_iso_not_attempted ms=0.000\n")
+        proc, got = evidence_cases([self.ctl(clean.replace(anchor, anchor + cache))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        g = got[0]
+        self.assertEqual(g["problems"], [], g)
+        self.assertEqual(g["outcome"], "PASS", g)
+        self.assertIs(g["metrics"]["dualIsoClassAgrees"], True, g)
+        self.assertEqual(g["metrics"]["dualIsoActiveFrames"], 480, g)
+        self.assertEqual((g["stages"]["rows"]["raw_uint16"]["meanMs"], g["stages"]["rows"]["llrawproc"]["meanMs"]), (9.0, 31.0), g["stages"]["rows"])
+
+    def test_r5_a_render_mark_that_is_not_the_producers_is_refused_and_a_signal_log_without_marks_is_refused(self) -> None:
+        """A mark is the producer's only as a 0.000 record right after the outcome marker that closes one llrawproc run of its frame, before that frame's
+        processed16_total. A mark after the dual-ISO record (no outcome marker), a timed mark, and a mark after the frame's total are EXPORT_RECORD_INVALID. A log
+        that carries the applied signal and no mark at all (the 22d1a0a7 producer) refuses all 480 frames, typed."""
+        clean = piped_stage_log(480, outcome="applied")
+        ap3 = "[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso_applied ms=0.000\n"
+        mk3 = self.RENDER_MARK.format(3) + "\n"
+        self.assertEqual(clean.count(ap3 + mk3), 1)
+        orphan = clean.replace(ap3 + mk3, mk3 + ap3)
+        timed = clean.replace(mk3, mk3.replace("ms=0.000", "ms=0.001"))
+        p3 = "[mlv-stage-timing] frame=3 stage=processed16_total ms=56.000\n"
+        run3 = ("[mlv-stage-timing] frame=3 stage=llrawproc ms=31.000\n[mlv-stage-timing] frame=3 stage=llrawproc_dual_iso ms=30.000\n" + ap3 + mk3)
+        late = clean.replace(p3, p3 + run3)   # (a whole marked run after the frame's total: no render of frame 3 is open there)
+        proc, got = evidence_cases([self.ctl(orphan), self.ctl(timed), self.ctl(late), self.ctl(piped_stage_log(480, outcome="applied", render_mark=False))])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, why in zip(got[:3], ("does not directly follow an outcome marker", "never a timing", "no processed16_total of that frame after it")):
+            self.assertEqual(g["outcome"], "INVALID", g)
+            self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID") and "render-decode mark(s) are not the producer's" in p and why in p for p in g["problems"]), (why, g["problems"]))
+            self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+        g = got[3]
+        self.assertEqual(g["outcome"], "INVALID", g)
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: DUALISO_RENDER_MARK_MISSING: 480 frame(s)") for p in g["problems"]), g["problems"])
+        self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g)
+
+    # ---- r6: sol r5 CHANGES_REQUESTED on 944b6175 (review-pr908-sol-r5-20261126T0955Z), B1-B3
+    def assert_class_unread(self, g: dict, problem: str) -> None:
+        self.assertEqual(g["outcome"], "INVALID", g)
+        self.assertTrue(any(p.startswith(problem) for p in g["problems"]), (problem, g["problems"]))
+        self.assertFalse(g["classMismatch"], g)
+        for k in ("dualIsoActiveFrames", "dualIsoClassAgrees"):
+            self.assertIsNone(g["metrics"][k], (k, g["metrics"]))
+            self.assertTrue(g["metrics"][k + "CouldNotCheck"], (k, g["metrics"]))
+        for k in ("dualIsoNotAppliedFrames", "dualIsoClassAgreesFailReason"):
+            self.assertNotIn(k, g["metrics"], g["metrics"])
+
+    def test_r6_sol_b1_a_malformed_or_unknown_dual_iso_record_leaves_every_class_metric_null(self) -> None:
+        """B1: a second render-decode mark whose figure is no number, an outcome marker with a negative figure, a misspelled outcome stage (and its siblings: an
+        unknown llrawproc_dual_iso* stage, any other record that does not conform) made the read INVALID while it still published dualIsoActiveFrames=480 and
+        dualIsoClassAgrees=true, which the receipt writer copies (Invoke-VenueLeg.ps1 writes the reader's metrics). An unreadable signal publishes no class."""
+        clean = piped_stage_log(480, outcome="applied")
+        mk0 = self.RENDER_MARK.format(0) + "\n"
+        self.assertEqual(clean.count(mk0), 1)
+        tag = "[mlv-stage-timing] frame=0 stage="
+        extra = (f"{tag}llrawproc_dual_iso_render ms=broken", f"{tag}llrawproc_dual_iso_not_applied ms=-0.001", f"{tag}llrawproc_dual_iso_appplied ms=0.000",
+                 f"{tag}llrawproc_dualiso_applied ms=0.000", f"{tag}llrawproc_dual_iso_ ms=0.000", f"{tag}processing ms=broken")
+        proc, got = evidence_cases([self.ctl(clean.replace(mk0, mk0 + line + "\n")) for line in extra] + [self.ctl(clean)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, line in zip(got, extra):
+            with self.subTest(line=line):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+        for g, line in zip(got[2:5], extra[2:5]):
+            self.assertTrue(any("no dual-ISO stage the producer writes" in p for p in g["problems"]), (line, g["problems"]))
+        self.assertEqual(got[-1]["outcome"], "PASS", got[-1])   # (the control: the log without the extra line)
+        self.assertEqual(got[-1]["metrics"]["dualIsoActiveFrames"], 480, got[-1])
+
+    @staticmethod
+    def header_fixture(d: Path, drop: str | None) -> Path:
+        # (r6, sol r5 B2 + key3 H3: the OLDER header is built from this tree's StageTiming.h, never looked up in git, so the row runs on a shallow clone too)
+        text = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        if drop is not None:
+            kept = [l for l in text.splitlines(keepends=True) if not re.match(r"[ \t]*#[ \t]*define[ \t]+" + drop + r"(?![A-Za-z0-9_])", l)]
+            assert len(kept) == len(text.splitlines(keepends=True)) - 1, drop
+            text = "".join(kept)
+        p = d / f"StageTiming-{drop or 'head'}.h"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    SEED_HEADERS = ("$dveRoot = [IO.Path]::GetFullPath((Join-Path (Get-Module DualVenueRunner).ModuleBase '..\\..\\..'))\n"
+                    "& (Get-Module DualVenueRunner) { param($root) foreach ($pair in @(($env:DVE_SEED -split ';') | Where-Object { $_ })) { $id, $file = $pair -split '=', 2\n"
+                    "  $script:RenderPipeHeaderCache[\"$root|$id|$($script:RenderPipeMarkerPath)\"] = [pscustomobject]@{ text = [IO.File]::ReadAllText($file) } } } $dveRoot\n")
+
+    def test_r6_sol_b2_render_marks_beside_a_build_that_cannot_write_them_are_foreign(self) -> None:
+        """B2: build 22d1a0a7 defines the outcome markers and not MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER, so a log that carries render-decode marks is not its log:
+        EXPORT_PROFILE_FOREIGN with the class unread. Its sibling: outcome markers beside a build without the applied-signal macro were typed foreign while the class
+        was still published. The headers are fixtures seeded into the reader's one header cache (no git lookup); 'd'*40 is no commit at all, so a seed that
+        missed the cache would read 'unknown' and this row would fail, never pass on git."""
+        sol_build = "22d1a0a747d9edffe897d9b2578844ecc3234be1"
+        fake_old, fake_nosignal, fake_head = "d" * 40, "c" * 40, "a" * 40
+        clean = piped_stage_log(480, outcome="applied")
+        with tempfile.TemporaryDirectory() as d:
+            old = self.header_fixture(Path(d), "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER")
+            nosig = self.header_fixture(Path(d), "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED")
+            head = self.header_fixture(Path(d), None)
+            seed = f"{sol_build}={old};{fake_old}={old};{fake_nosignal}={nosig};{fake_head}={head}"
+            proc, got = evidence_cases([self.ctl(clean, buildId=sol_build), self.ctl(clean, buildId=fake_old), self.ctl(clean, buildId=fake_nosignal),
+                                        self.ctl(clean, buildId=fake_head)], prelude=self.SEED_HEADERS, DVE_SEED=seed)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g in got[:2]:
+            self.assert_class_unread(g, "EXPORT_PROFILE_FOREIGN")
+            self.assertTrue(any("MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER" in p and "llrawproc_dual_iso_render" in p for p in g["problems"]), g["problems"])
+        self.assert_class_unread(got[2], "EXPORT_PROFILE_FOREIGN")
+        self.assertTrue(any("MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED" in p for p in got[2]["problems"]), got[2]["problems"])
+        self.assertEqual(got[3]["problems"], [], got[3])   # (the control: the head's own header emits every mark the log carries)
+        self.assertEqual(got[3]["outcome"], "PASS", got[3])
+        self.assertEqual(got[3]["metrics"]["dualIsoActiveFrames"], 480, got[3])
+
+    def test_r6_sol_b3_the_stage_log_reader_is_linear_in_the_record_count(self) -> None:
+        """B3: the reader looked up every write for every frame and re-read every timing record for every frame (1.8 s at 480 frames, 14.6 s at 1,920 on sol's
+        seat; the accepted window is 100,000). Timed inside one pwsh, around Get-DvExportEvidence alone: 6,000 frames read the same verdict as 1,000, within a
+        generous wall ceiling, and grow at most 15x for 6x the records (a per-frame rescan grows 36x)."""
+        cases = []
+        for n in (1000, 6000):
+            cases.append(prores_case(maxFrames=n, dualIsoExpected=True, stage=piped_stage_log(n, outcome="applied"),
+                                     batch=batch_log(n, elapsed=n * 0.1, verified=n), criteria=[]))
+        script = ("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                  f"@($cases | ForEach-Object {{ $c = $_; $sw = [Diagnostics.Stopwatch]::StartNew(); $e = {EVIDENCE_CALL}; $sw.Stop(); "
+                  "$o = Get-DvExportOutcome -ResultToken $c.token -ExitCode ([int]$c.exit) -Evidence $e -Criteria @($c.criteria); "
+                  "[ordered]@{ ms = $sw.Elapsed.TotalMilliseconds; outcome = $o.outcome; problems = @($e.problems); active = $e.metrics.dualIsoActiveFrames } }) "
+                  "| ConvertTo-Json -Compress -Depth 5 -AsArray")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json(script, DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        small, big = got
+        for g, n in ((small, 1000), (big, 6000)):
+            self.assertEqual(g["problems"], [], g)
+            self.assertEqual((g["outcome"], g["active"]), ("PASS", n), g)
+        # (measured on the hub VM: 4.7 s and 17.0 s linear; 9.7 s and 266 s on 944b6175. The ceiling leaves a slow hosted runner 7x)
+        self.assertLess(big["ms"], 120000.0, (small["ms"], big["ms"]))
+        self.assertLess(big["ms"], 15.0 * small["ms"], (small["ms"], big["ms"]))
+
+    @staticmethod
+    def q24(stage: str | None = None) -> dict:
+        # (r7: the adversary 789ab80f control Q -- a 24-frame applied cut with no criteria; no buildId, so no header lookup)
+        return prores_case(maxFrames=24, dualIsoExpected=True, stage=piped_stage_log(24, outcome="applied") if stage is None else stage,
+                           batch=batch_log(24, verified=24), criteria=[])
+
+    def test_r7_adversary_789ab80f_a1_every_typed_record_failure_leaves_the_class_unread(self) -> None:
+        """A1: two records of frame 30 (raw_uint16, llrawproc) ahead of frame 0 read INVALID (an llrawproc run with no dual-ISO record) while dualIsoActiveFrames=24 and
+        dualIsoClassAgrees=true were still published: the r6 rule counted only the lexical failures. Its siblings are every other semantic EXPORT_RECORD_INVALID the
+        reader types (a repeated drain, verify before drain, a write repeated, a dual-ISO share past its llrawproc run): each one leaves the class unread."""
+        clean = piped_stage_log(24, outcome="applied")
+        tag = "[mlv-stage-timing] frame="
+        drain = f"{tag}23 stage=export_pipe_drain ms=100.000\n"
+        verify = f"{tag}23 stage=export_verify ms=200.000\n"
+        write3 = f"{tag}3 stage=export_pipe_write ms=10.000\n"
+        self.assertEqual((clean.count(drain), clean.count(verify), clean.count(write3)), (1, 1, 1))
+        rows = {
+            "frame-30 run with no dual-ISO record (sol input)": f"{tag}30 stage=raw_uint16 ms=9.000\n{tag}30 stage=llrawproc ms=31.000\n" + clean,
+            "drain twice": clean.replace(drain, drain + drain),
+            "verify before drain": clean.replace(drain + verify, verify + drain),
+            "a write twice": clean.replace(write3, write3 + write3),
+            "dual-ISO past its llrawproc run": piped_stage_log(24, outcome="applied", dual_iso_ms=40.0),
+        }
+        proc, got = evidence_cases([self.q24(s) for s in rows.values()] + [self.q24()])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+        self.assertEqual((got[-1]["outcome"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", 24), got[-1])   # (the control: Q itself)
+
+    # (r7, A2: every stage the producer writes for the dual-ISO signal; a generated spelling equal to one of these is no misspelling)
+    DUAL_ISO_KNOWN = ("llrawproc_dual_iso", "llrawproc_dual_iso_applied", "llrawproc_dual_iso_not_applied", "llrawproc_dual_iso_not_attempted", "llrawproc_dual_iso_render")
+
+    def test_r7_adversary_789ab80f_a2_a_dual_iso_spelling_with_any_underscores_is_a_malformed_signal_record(self) -> None:
+        """A2: llrawproc_dual__iso_not_applied and llrawproc__dual_iso_not_applied passed the record grammar, missed the r6 `llrawproc_dual_?iso` prefix and were
+        skipped as some other stage: PASS with the class published. The differential half generates spellings (underscores added, doubled or dropped at seeded
+        random places in the producer's own names) and checks each one against an exact Python oracle: with every underscore dropped it starts llrawprocdualiso and
+        it is none of the producer's names -> INVALID, typed as no dual-ISO stage the producer writes, and the class unread."""
+        import random
+        rng = random.Random(789)
+        names = ["llrawproc_dual__iso_not_applied", "llrawproc__dual_iso_not_applied", "llrawprocdualiso_applied", "llrawproc_dualiso_render"]
+        while len(names) < 12:
+            base = list(rng.choice(self.DUAL_ISO_KNOWN))
+            for _ in range(rng.randint(1, 3)):
+                k = rng.randrange(1, len(base))
+                if base[k] == "_" and rng.random() < 0.5:
+                    del base[k]
+                else:
+                    base.insert(k, "_")
+            n = "".join(base)
+            if re.fullmatch(r"[a-z0-9_]{1,64}", n) and n not in names:
+                names.append(n)
+        oracle = [n.replace("_", "").startswith("llrawprocdualiso") and n not in self.DUAL_ISO_KNOWN for n in names]
+        self.assertTrue(all(oracle[:4]), names[:4])
+        clean = piped_stage_log(24, outcome="applied")
+        mk0 = self.RENDER_MARK.format(0) + "\n"
+        self.assertEqual(clean.count(mk0), 1)
+        proc, got = evidence_cases([self.q24(clean.replace(mk0, mk0 + f"[mlv-stage-timing] frame=0 stage={n} ms=0.000\n")) for n in names] + [self.q24()])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, n, signal in zip(got, names, oracle):
+            if not signal:
+                continue   # (a generated name that IS one of the producer's: a second record of it, typed by the r3-r6 rows, not this one)
+            with self.subTest(stage=n):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("no dual-ISO stage the producer writes" in p for p in g["problems"]), (n, g["problems"]))
+        self.assertGreaterEqual(sum(oracle), 10, list(zip(names, oracle)))
+        self.assertEqual((got[-1]["outcome"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", 24), got[-1])
+
+    def test_r7_adversary_789ab80f_a3_a_marked_run_inside_the_previous_frames_block_is_refused(self) -> None:
+        """A3: with every raw_uint16* record removed, frame 1's marked run (llrawproc, llrawproc_dual_iso, its applied marker, its render-decode mark) moved to just after
+        frame 0's debayered_frame -- before frame 0's write -- read PASS: no raw_uint16 window held it, and the marked run is no other run. The one frame loop decodes
+        frame 1 only after it wrote frame 0, so a summed render-decode record before that write is INVALID and the class unread. Sibling row: the same move with the
+        raw stages kept (already refused, as no decode of frame 1's own render). Control: the raw stages removed and nothing moved still reads PASS."""
+        clean = piped_stage_log(24, outcome="applied")
+        noraw = "".join(l for l in clean.splitlines(keepends=True) if not re.search(r" stage=raw_uint16\S* ", l))
+        tag = "[mlv-stage-timing] frame="
+        run1 = (f"{tag}1 stage=llrawproc ms=31.000\n{tag}1 stage=llrawproc_dual_iso ms=30.000\n{tag}1 stage=llrawproc_dual_iso_applied ms=0.000\n"
+                + self.RENDER_MARK.format(1) + "\n")
+        deb0 = f"{tag}0 stage=debayered_frame ms=40.000\n"
+
+        def moved(text: str) -> str:
+            self.assertEqual((text.count(run1), text.count(deb0)), (1, 1))
+            return text.replace(run1, "").replace(deb0, deb0 + run1)
+
+        proc, got = evidence_cases([self.q24(moved(noraw)), self.q24(moved(clean)), self.q24(noraw)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assert_class_unread(got[0], "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("inside the block of the frame before it" in p for p in got[0]["problems"]), got[0]["problems"])
+        self.assert_class_unread(got[1], "EXPORT_RECORD_INVALID")
+        self.assertEqual((got[2]["outcome"], got[2]["metrics"]["dualIsoActiveFrames"]), ("PASS", 24), got[2])
+
+    def test_r8_sol_b2_fable_b1_an_absent_raw_stage_never_switches_per_frame_render_containment_off(self) -> None:
+        """sol r7 B2 = fable r7 B1: with every raw_uint16* record removed, frame 0's llrawproc at 100 ms inside its 40 ms debayered_frame read PASS (active=480,
+        agrees=true): the render decode window was built from raw_uint16 alone, so no frame was held, and the 480-frame mean (31.14 inside 40) diluted the one frame.
+        The window is built from the stages that ARE present (raw_uint16, else its disk_read + decompress; llrawproc, else its dual-ISO leaf), so one frame past its
+        debayered_frame limit is EXPORT_RECORD_INVALID with the class unread. Differential half: frame 0's llrawproc at generated figures around the limit, checked
+        against an exact Fraction oracle of the reader's own rule (40 * 1.05 + 1 + 4e-7). Controls: the raw stages removed and nothing changed reads PASS; with the
+        raw stages kept the same frame was already refused."""
+        from fractions import Fraction
+        head = ExportRenderPipeTimingTests.head_sha()
+        clean = piped_stage_log(480, outcome="applied")
+        noraw = "".join(l for l in clean.splitlines(keepends=True) if not re.search(r" stage=raw_uint16\S* ", l))
+        nototal = "".join(l for l in clean.splitlines(keepends=True) if not re.search(r" stage=raw_uint16 ", l))
+        llr0 = "[mlv-stage-timing] frame=0 stage=llrawproc ms=31.000\n"
+        for t in (clean, noraw, nototal):
+            self.assertEqual(t.count(llr0), 1)
+            self.assertIn("[mlv-stage-timing] frame=0 stage=debayered_frame ms=40.000\n", t)
+
+        def at(text: str, ms: str) -> str:
+            return text.replace(llr0, llr0.replace("ms=31.000", f"ms={ms}"))
+
+        # (sweep sibling: llrawproc absent on frame 0, so its dual-ISO leaf stands in for it, 9 + 50 inside 40; the unsigned r3 shape, as the marker needs an llrawproc run)
+        unsigned = piped_stage_log(480)
+        dual0 = "[mlv-stage-timing] frame=0 stage=llrawproc_dual_iso ms=30.000\n"
+        self.assertEqual((unsigned.count(llr0), unsigned.count(dual0)), (1, 1))
+        leaf = unsigned.replace(llr0, "").replace(dual0, dual0.replace("ms=30.000", "ms=50.000"))
+        rows = {"sol repro: raw stages removed, frame 0 llrawproc 100": at(noraw, "100.000"),
+                "raw_uint16 total removed, its leaves kept (3 + 5 + 100)": at(nototal, "100.000"),
+                "raw stages kept (already refused)": at(clean, "100.000"),
+                "llrawproc absent, its dual-ISO leaf 50 stands in (9 + 50)": leaf,
+                # (r8 fix 2, adversary 8cbc37ae A1: the leaves inside their own raw_uint16 on the frame, never only on the mean)
+                "frame 0 disk_read 100 inside raw_uint16 9": clean.replace("frame=0 stage=raw_uint16_disk_read ms=3.000", "frame=0 stage=raw_uint16_disk_read ms=100.000"),
+                "frame 0 decompress 100 inside raw_uint16 9": clean.replace("frame=0 stage=raw_uint16_decompress ms=5.000", "frame=0 stage=raw_uint16_decompress ms=100.000"),
+                "frame 0 disk_read 6 + decompress 6 inside raw_uint16 9": clean.replace("frame=0 stage=raw_uint16_disk_read ms=3.000", "frame=0 stage=raw_uint16_disk_read ms=6.000")
+                                                                               .replace("frame=0 stage=raw_uint16_decompress ms=5.000", "frame=0 stage=raw_uint16_decompress ms=6.000")}
+        self.assertEqual(sum(1 for k in list(rows)[-3:] if rows[k] == clean), 0)
+        limit = Fraction(40) * Fraction(105, 100) + 1 + Fraction(4, 10_000_000)
+        probes = ["42.999", "43.000", "43.000000", "43.001", "43.010", "44.000", "60.000", "99.999"]
+        cases = [self.ctl(s, buildId=head) for s in rows.values()] + [self.ctl(at(noraw, p), buildId=head) for p in probes] + [self.ctl(noraw, buildId=head)]
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("frame 0 decodes" in p for p in g["problems"]), g["problems"])
+        for g, p in zip(got[len(rows):], probes):
+            with self.subTest(llrawproc=p):
+                over = Fraction(p) > limit
+                if over:
+                    self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                    self.assertTrue(any("frame 0 decodes" in q for q in g["problems"]), g["problems"])
+                else:
+                    self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), g)
+        self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), got[-1])
+
+    def test_r8_adversary_f9033c1b_a1_a2_the_renders_own_decode_records_are_never_set_aside_or_left_unwindowed(self) -> None:
+        """A1: frame 0 raw_uint16 1, raw_uint16 100, an unmarked not_attempted run, then the marked applied run with no raw read of its own: the unmarked run's span set
+        both raw records aside, so the 100 ms read escaped the per-frame containment and the read was PASS. A decode notes its own raw read, so a frame that carries
+        raw-read records with none in its render decode is no decode of its own render: INVALID, class unread. Sibling: the same for llrawproc is covered by the
+        marked run's own llrawproc. A2: with both raw_uint16 totals removed, frame 1's disk_read + decompress moved before frame 0's write were summed into frame 1's
+        decode and never held to the window: INVALID now. Controls: the same shapes unmoved / with the render's own raw read read PASS."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        tag = "[mlv-stage-timing] frame=0 stage="
+        tail = [f"{tag}debayered_frame ms=40.000", f"{tag}processing ms=15.000", f"{tag}processed16_total ms=56.000", f"{tag}export_pipe_write ms=10.000",
+                f"{tag}export_pipe_drain ms=100.000", f"{tag}export_verify ms=200.000"]
+        cache = [f"{tag}llrawproc ms=1.000", f"{tag}llrawproc_dual_iso ms=0.000", f"{tag}llrawproc_dual_iso_not_attempted ms=0.000"]
+        render = [f"{tag}llrawproc ms=31.000", f"{tag}llrawproc_dual_iso ms=30.000", f"{tag}llrawproc_dual_iso_applied ms=0.000", f"{tag}llrawproc_dual_iso_render ms=0.000"]
+
+        def one(lines: list) -> dict:
+            return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(lines) + "\n", batch=batch_log(1, elapsed=1.0, verified=1), criteria=[])
+
+        a1 = one([f"{tag}raw_uint16 ms=1.000", f"{tag}raw_uint16 ms=100.000"] + cache + render + tail)
+        a1_ok = one([f"{tag}raw_uint16 ms=1.000"] + cache + [f"{tag}raw_uint16 ms=9.000"] + render + tail)
+        two = "".join(l for l in piped_stage_log(2, outcome="applied").splitlines(keepends=True) if not re.search(r" stage=raw_uint16 ", l))
+        leaves1 = "[mlv-stage-timing] frame=1 stage=raw_uint16_disk_read ms=3.000\n[mlv-stage-timing] frame=1 stage=raw_uint16_decompress ms=5.000\n"
+        write0 = "[mlv-stage-timing] frame=0 stage=export_pipe_write ms=10.000\n"
+        self.assertEqual((two.count(leaves1), two.count(write0)), (1, 1))
+        a2 = two.replace(leaves1, "").replace(write0, leaves1 + write0)
+
+        def two_case(stage: str) -> dict:
+            return prores_case(maxFrames=2, dualIsoExpected=True, buildId=head, stage=stage, batch=batch_log(2, elapsed=1.0, verified=2), criteria=[])
+
+        proc, got = evidence_cases([a1, two_case(a2), a1_ok, two_case(two)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assert_class_unread(got[0], "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("frame 0 decodes with no raw read of its own render" in p for p in got[0]["problems"]), got[0]["problems"])
+        self.assert_class_unread(got[1], "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("inside the block of the frame before it" in p and "raw_uint16_disk_read for frame 1" in p for p in got[1]["problems"]), got[1]["problems"])
+        for g, n in ((got[2], 1), (got[3], 2)):
+            self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"]), ("PASS", [], n), g)
+
+    @staticmethod
+    def r8_one_frame(runs: list, head: str) -> dict:
+        """sol r7 B1's one-frame shape: each run is (outcome word, mark or not); then the render's debayer, processing, total, write, drain and verify."""
+        tag = "[mlv-stage-timing] frame=0 stage="
+        out = []
+        for word, mark in runs:
+            out += [f"{tag}raw_uint16_disk_read ms=3.000", f"{tag}raw_uint16_decompress ms=5.000", f"{tag}raw_uint16 ms=9.000", f"{tag}llrawproc ms=31.000",
+                    f"{tag}llrawproc_dual_iso ms={'0.000' if word == 'not_attempted' else '30.000'}", f"{tag}llrawproc_dual_iso_{word} ms=0.000"]
+            if mark:
+                out.append(f"{tag}llrawproc_dual_iso_render ms=0.000")
+        out += [f"{tag}debayered_frame ms=100.000", f"{tag}processing ms=15.000", f"{tag}processed16_total ms=116.000", f"{tag}export_pipe_write ms=10.000",
+                f"{tag}export_pipe_drain ms=100.000", f"{tag}export_verify ms=200.000"]
+        return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(out) + "\n", batch=batch_log(1, elapsed=1.0, verified=1),
+                           criteria=[{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}])
+
+    def test_r8_sol_b1_a_same_frame_attempt_run_before_the_render_mark_is_an_ambiguous_attribution(self) -> None:
+        """sol r7 B1: render run R (not_applied), then a same-frame run C (applied) before R's separate render-decode mark, read PASS (active=1): the mark bound to C.
+        Reversed, a false FAIL. The reader cannot tell which run the mark closes, so it certifies neither: an UNMARKED run of the frame that attempted dual-ISO
+        (applied or not_applied) before that frame's render-decode mark is EXPORT_RECORD_INVALID, typed DUALISO_ATTRIBUTION_AMBIGUOUS, and the class is a typed null,
+        never PASS and never FAIL. (The atomic native record is EXPORT-RENDER-DUALISO-MARK-ATOMIC-RECORD-1's; no C change here.) Controls: one marked run applied
+        PASSes, one marked run not_applied FAILs DUALISO_NOT_APPLIED, and the real legs' shape -- a cache thread's not_attempted run, then the render's applied marked
+        run -- still PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        rows = {"R not_applied, C applied, mark (sol repro)": [("not_applied", False), ("applied", True)],
+                "C applied, R not_applied, mark (the reversed false FAIL)": [("applied", False), ("not_applied", True)],
+                "two applied runs, mark": [("applied", False), ("applied", True)]}
+        controls = [[("applied", True)], [("not_applied", True)], [("not_attempted", False), ("applied", True)]]
+        proc, got = evidence_cases([self.r8_one_frame(r, head) for r in rows.values()] + [self.r8_one_frame(r, head) for r in controls])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("DUALISO_ATTRIBUTION_AMBIGUOUS" in p for p in g["problems"]), g["problems"])
+                for k in ("dualIsoActiveFramesCouldNotCheck", "dualIsoClassAgreesCouldNotCheck"):
+                    self.assertTrue(g["metrics"][k].startswith("DUALISO_ATTRIBUTION_AMBIGUOUS: "), g["metrics"])
+        ok, failed, cache = got[len(rows):]
+        self.assertEqual((ok["outcome"], ok["problems"], ok["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), ok)
+        self.assertEqual((failed["outcome"], failed["problems"]), ("FAIL", []), failed)
+        self.assertIn("DUALISO_NOT_APPLIED", failed["detail"])
+        self.assertEqual((cache["outcome"], cache["problems"], cache["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), cache)
+
+    # ---- r9: sol r8 CHANGES_REQUESTED on f2626fc0, OPEN c1825be5-A1 (folds EXPORT-RENDER-DUALISO-OTHER-RUN-SPAN-AMBIGUOUS-1)
+    R9_TAG = "[mlv-stage-timing] frame=0 stage="
+    R9_RAW = ("raw_uint16", "raw_uint16_disk_read", "raw_uint16_decompress")
+
+    @classmethod
+    def r9_one_frame(cls, discarded: list, render_raw: list, head: str) -> dict:
+        """sol r8's one-frame shape: the `discarded` raw reads (stage, ms), an unmarked not_attempted run (llrawproc 1, dual-ISO 0, its marker), the `render_raw`
+        reads (stage, ms) the render keeps, the render's marked applied run, then its debayer (40), processing, total, write, drain and verify; criterion
+        dualIsoClassAgrees eq true."""
+        t = cls.R9_TAG
+        out = [f"{t}{s} ms={ms}" for s, ms in discarded]
+        out += [f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000"]
+        out += [f"{t}{s} ms={ms}" for s, ms in render_raw]
+        out += [f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000", f"{t}llrawproc_dual_iso_applied ms=0.000", f"{t}llrawproc_dual_iso_render ms=0.000",
+                f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000", f"{t}export_pipe_write ms=10.000",
+                f"{t}export_pipe_drain ms=100.000", f"{t}export_verify ms=200.000"]
+        return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(out) + "\n", batch=batch_log(1, elapsed=1.0, verified=1),
+                           criteria=[{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}])
+
+    def assert_span_ambiguous(self, g: dict, stage: str) -> None:
+        self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+        self.assertTrue(any("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS" in p and f"{stage} record(s)" in p for p in g["problems"]), (stage, g["problems"]))
+
+    def test_r9_sol_r8_c1825be5_a1_an_other_run_span_with_more_than_one_raw_read_of_a_stage_is_ambiguous(self) -> None:
+        """sol r8 (OPEN c1825be5-A1): raw_uint16 1, raw_uint16 100, an unmarked not_attempted run, the render's disk_read 3 + decompress 5, then its marked applied run
+        read PASS (active=1, agrees=true, raw_uint16 samples 0): the unmarked run's span set both raw_uint16 records aside and the surviving leaves stood in for the
+        discarded total. Siblings: disk_read 1 / 100 or decompress 1 / 100 set aside beside the render's raw_uint16 9. A cache thread's decode notes ONE read of each
+        raw stage, so a span holding more than one, of a stage the render does not note itself, may hold the render's own read: EXPORT_RECORD_INVALID typed
+        DUALISO_OTHER_RUN_SPAN_AMBIGUOUS, class unread, never PASS. Controls: the same inputs with the render's own read of that stage PASS; a span with exactly one
+        raw read reads as before (PASS). Differential half: every raw stage x 0..3 records set aside x the render owning that stage or not, against the oracle
+        `ambiguous iff count > 1 and not owned`."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        rows = {"raw_uint16 1 / 100 set aside, leaves 3 + 5 kept (sol repro)":
+                ([("raw_uint16", "1.000"), ("raw_uint16", "100.000")], [("raw_uint16_disk_read", "3.000"), ("raw_uint16_decompress", "5.000")], "raw_uint16"),
+                "disk_read 1 / 100 set aside, raw_uint16 9 kept (sibling)":
+                ([("raw_uint16_disk_read", "1.000"), ("raw_uint16_disk_read", "100.000")], [("raw_uint16", "9.000")], "raw_uint16_disk_read"),
+                "decompress 1 / 100 set aside, raw_uint16 9 kept (sibling)":
+                ([("raw_uint16_decompress", "1.000"), ("raw_uint16_decompress", "100.000")], [("raw_uint16", "9.000")], "raw_uint16_decompress")}
+        controls = {"raw_uint16 1 / 100 set aside, the render's own raw_uint16 9 kept": ([("raw_uint16", "1.000"), ("raw_uint16", "100.000")],
+                                                                                         [("raw_uint16_disk_read", "3.000"), ("raw_uint16_decompress", "5.000"), ("raw_uint16", "9.000")]),
+                    "disk_read 1 / 100 set aside, the render's own disk_read 3 kept": ([("raw_uint16_disk_read", "1.000"), ("raw_uint16_disk_read", "100.000")],
+                                                                                       [("raw_uint16_disk_read", "3.000"), ("raw_uint16", "9.000")]),
+                    "decompress 1 / 100 set aside, the render's own decompress 5 kept": ([("raw_uint16_decompress", "1.000"), ("raw_uint16_decompress", "100.000")],
+                                                                                         [("raw_uint16_decompress", "5.000"), ("raw_uint16", "9.000")]),
+                    "one raw_uint16 set aside, leaves kept (a cache thread's one read)": ([("raw_uint16", "1.000")], [("raw_uint16_disk_read", "3.000"), ("raw_uint16_decompress", "5.000")]),
+                    "one disk_read set aside, raw_uint16 kept": ([("raw_uint16_disk_read", "100.000")], [("raw_uint16", "9.000")])}
+        grid = []
+        for s in self.R9_RAW:
+            for k in range(4):
+                for owned in (False, True):
+                    base = {"raw_uint16_disk_read": "3.000", "raw_uint16_decompress": "5.000", "raw_uint16": "9.000"}
+                    if not owned:
+                        del base[s]
+                    grid.append((s, k, owned, [(s, f"{1 + 50 * j}.000") for j in range(k)], list(base.items())))
+        cases = ([self.r9_one_frame(d, r, head) for d, r, _ in rows.values()] + [self.r9_one_frame(d, r, head) for d, r in controls.values()]
+                 + [self.r9_one_frame(d, r, head) for _, _, _, d, r in grid])
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, (name, (_, _, stage)) in zip(got, rows.items()):
+            with self.subTest(row=name):
+                self.assert_span_ambiguous(g, stage)
+        for g, name in zip(got[len(rows):], controls):
+            with self.subTest(control=name):
+                self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"], g["metrics"]["dualIsoClassAgrees"]), ("PASS", [], 1, True), g)
+        for g, (s, k, owned, _, _) in zip(got[len(rows) + len(controls):], grid):
+            with self.subTest(stage=s, set_aside=k, owned=owned):
+                if k > 1 and not owned:   # (the oracle)
+                    self.assert_span_ambiguous(g, s)
+                else:
+                    self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), g)
+        self.assertEqual(sum(1 for s, k, owned, _, _ in grid if k > 1 and not owned), 6)
+
+    def test_r9_sweep_siblings_set_aside_reads_split_over_runs_or_before_the_render_decode_are_ambiguous_too(self) -> None:
+        """r9 SIBLING_SWEEP (the class: a set-aside that lets a surviving stage satisfy the raw-read presence check). (1) sol's two raw_uint16 reads split over two
+        unmarked not_attempted runs, one each, beside the render's leaves only, read PASS with the applied class: the count is per frame, over every record set aside,
+        never per span. (2) The earlier-decode set-aside (every record before the render-decode raw_uint16, through the last llrawproc run) in a log with no outcome
+        marker: disk_read 1 and 100 set aside beside the render's raw_uint16 9 read PASS (no class). Both INVALID typed DUALISO_OTHER_RUN_SPAN_AMBIGUOUS. Controls: the
+        same shapes with one read set aside PASS."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        t = self.R9_TAG
+        tail = [f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000", f"{t}export_pipe_write ms=10.000",
+                f"{t}export_pipe_drain ms=100.000", f"{t}export_verify ms=200.000"]
+        cache = [f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000"]
+        render = [f"{t}raw_uint16_disk_read ms=3.000", f"{t}raw_uint16_decompress ms=5.000", f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000",
+                  f"{t}llrawproc_dual_iso_applied ms=0.000", f"{t}llrawproc_dual_iso_render ms=0.000"]
+        legacy_render = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000"]
+        legacy_cache = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000"]
+
+        def one(lines: list, criteria: list, **over) -> dict:
+            return prores_case(maxFrames=1, dualIsoExpected=True, stage="\n".join(lines) + "\n", batch=batch_log(1, elapsed=1.0, verified=1), criteria=criteria,
+                               **({"buildId": head} | over))
+
+        # (the legacy shape carries no outcome marker, which a build of this head refuses as EXPORT_PROFILE_ABSENT; it is read as the fixtures' older build's)
+        older = {"buildId": BUILD_ID}
+        agrees = [{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}]
+        rows = {"raw_uint16 1 and 100 split over two unmarked runs": (one([f"{t}raw_uint16 ms=1.000"] + cache + [f"{t}raw_uint16 ms=100.000"] + cache + render + tail, agrees), "raw_uint16"),
+                "legacy log: disk_read 1 and 100 before the render-decode raw_uint16": (one([f"{t}raw_uint16_disk_read ms=1.000", f"{t}raw_uint16_disk_read ms=100.000"]
+                                                                                             + legacy_cache + legacy_render + tail, [], **older), "raw_uint16_disk_read")}
+        controls = {"one raw_uint16 in one unmarked run, then another run with none": one([f"{t}raw_uint16 ms=1.000"] + cache + cache + render + tail, agrees),
+                    "legacy log: one disk_read before the render-decode raw_uint16": one([f"{t}raw_uint16_disk_read ms=100.000"] + legacy_cache + legacy_render + tail, [], **older)}
+        proc, got = evidence_cases([c for c, _ in rows.values()] + list(controls.values()))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, (name, (_, stage)) in zip(got, rows.items()):
+            with self.subTest(row=name):
+                self.assertEqual(g["outcome"], "INVALID", g)
+                self.assertTrue(any("DUALISO_OTHER_RUN_SPAN_AMBIGUOUS" in p and f"{stage} record(s)" in p for p in g["problems"]), (stage, g["problems"]))
+                self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g["metrics"])
+        for g, name in zip(got[len(rows):], controls):
+            with self.subTest(control=name):
+                self.assertEqual((g["outcome"], g["problems"]), ("PASS", []), g)
+
+    def test_r9_adversary_8a5659ed_a1_a_render_record_inside_an_earlier_decodes_span_is_never_set_aside(self) -> None:
+        """adversary 8a5659ed A1: debayered_frame 1 (sibling: processing 80000000) written before a cache thread's run (raw_uint16 9, llrawproc 1, its not_attempted
+        run), then the render's marked applied run, read PASS (active=1, agrees=true, debayer mean 40, processing mean 15): the earlier-decode span set the render record
+        aside with the decode records. A cache thread writes no render record, so only decode stages are set aside: a render record there is EXPORT_RECORD_INVALID,
+        class unread, and stays in its stage. Control: the same log without that record PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        t = self.R9_TAG
+        body = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000",
+                f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=31.000", f"{t}llrawproc_dual_iso ms=30.000", f"{t}llrawproc_dual_iso_applied ms=0.000",
+                f"{t}llrawproc_dual_iso_render ms=0.000", f"{t}debayered_frame ms=40.000", f"{t}processing ms=15.000", f"{t}processed16_total ms=56.000",
+                f"{t}export_pipe_write ms=10.000", f"{t}export_pipe_drain ms=100.000", f"{t}export_verify ms=200.000"]
+
+        def one(lines: list) -> dict:
+            return prores_case(maxFrames=1, dualIsoExpected=True, buildId=head, stage="\n".join(lines) + "\n", batch=batch_log(1, elapsed=1.0, verified=1),
+                               criteria=[{"metric": "dualIsoClassAgrees", "op": "eq", "value": True}])
+
+        rows = {"debayered_frame 1 before the cache run (adversary repro)": f"{t}debayered_frame ms=1.000",
+                "processing 80000000 before the cache run (sibling)": f"{t}processing ms=80000000.000"}
+        proc, got = evidence_cases([one([first] + body) for first in rows.values()] + [one(body)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("render record(s) lie inside an earlier decode's span" in p for p in g["problems"]), g["problems"])
+        self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 1), got[-1])
+
+    def test_r9_adversary_e3d4c3fb_a1_a_repeated_parent_record_never_widens_the_per_frame_decode_containment(self) -> None:
+        """adversary e3d4c3fb A1 (introduced by the r8 per-frame containment): under the shipped criteria, frame 0's raw_uint16 at 100 and its processed16_total at 156
+        with a second debayered_frame 100 right after its debayered_frame 40 read PASS (active=480, agrees=true): the parent was the SUM of the frame's debayered_frame
+        records (140), which held a 131 ms decode. A render debayers a frame once and its decode fits that one record, so the containment reads the frame's smallest
+        parent record: INVALID, class unread. Sibling: with no debayered_frame record the parent is processed16_total, and a second processed16_total 100 widened it
+        the same way. Controls: the second parent removed (already refused); a repeated 40 ms debayered_frame around a 40 ms decode still PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        clean = piped_stage_log(480, outcome="applied")
+        tag = "[mlv-stage-timing] frame=0 stage="
+        raw0, deb0, p160 = f"{tag}raw_uint16 ms=9.000\n", f"{tag}debayered_frame ms=40.000\n", f"{tag}processed16_total ms=56.000\n"
+        self.assertEqual((clean.count(raw0), clean.count(deb0), clean.count(p160)), (1, 1, 1))
+        big = clean.replace(raw0, raw0.replace("9.000", "100.000")).replace(p160, p160.replace("56.000", "156.000"))
+        nodeb = "".join(l for l in clean.splitlines(keepends=True) if " stage=debayered_frame " not in l)
+        rows = {"adversary repro: debayered_frame 40 then 100, raw_uint16 100": big.replace(deb0, deb0 + deb0.replace("40.000", "100.000")),
+                "debayered_frame 100 then 40, raw_uint16 100": big.replace(deb0, deb0.replace("40.000", "100.000") + deb0),
+                "sibling: no debayered_frame, processed16_total 56 then 100, raw_uint16 100": nodeb.replace(raw0, raw0.replace("9.000", "100.000")).replace(p160, p160 + p160.replace("56.000", "100.000")),
+                "control: the second parent removed (already refused)": big}
+        ok = clean.replace(deb0, deb0 + deb0).replace(p160, p160.replace("56.000", "96.000"))
+        proc, got = evidence_cases([self.ctl(s, buildId=head) for s in rows.values()] + [self.ctl(ok, buildId=head)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("frame 0 decodes" in p for p in g["problems"]), g["problems"])
+        self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), got[-1])
+
+    # ---- EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1: the #908 split's two open blockers (sol r9 and key3 opus r9 on eb3ca0bd), closed by ONE normalizing rule:
+    # every foreground record is iterated, tabled or not (A1), and every containment reads the full parent set, so a child fits inside EACH parent record (A2).
+    S2_TAG = "[mlv-stage-timing] frame=0 stage="
+    S2_FOREGROUND = ("debayered_frame", "processing", "processed16_cache_store", "processed16_total", "export_scale", "export_pipe_write")
+
+    def test_s2_eb3ca0bd_a1_an_untabled_foreground_record_inside_an_earlier_decodes_span_is_invalid(self) -> None:
+        """eb3ca0bd-A1 (sol r9, key3 opus r9): prepend processed16_cache_store 1, then a cache thread's run (raw_uint16 9, llrawproc 1, dual-ISO 0, not_attempted)
+        to frame 0 of the 480-frame applied log: PASS, active=480, agrees=true. The earlier-span refusal iterated only TABLED records, and processed16_cache_store is
+        a foreground (render-only) stage the reader does not table. Rule: every foreground record is iterated, tabled or not, so each of the six foreground stages
+        there is EXPORT_RECORD_INVALID with the class unread. Control: the same cache run without the foreground record PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        t = self.S2_TAG
+        clean = piped_stage_log(480, outcome="applied")
+        cache = [f"{t}raw_uint16 ms=9.000", f"{t}llrawproc ms=1.000", f"{t}llrawproc_dual_iso ms=0.000", f"{t}llrawproc_dual_iso_not_attempted ms=0.000"]
+        rows = {f"{s} 1 before the cache run{' (sol / opus repro)' if s == 'processed16_cache_store' else ''}": "\n".join([f"{t}{s} ms=1.000"] + cache) + "\n" + clean
+                for s in self.S2_FOREGROUND}
+        control = "\n".join(cache) + "\n" + clean
+        proc, got = evidence_cases([self.ctl(s, buildId=head) for s in rows.values()] + [self.ctl(control, buildId=head)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                # (a processed16_total there is the frame's FIRST total, so it closes the frame and the cache run after it is refused by the order rule instead)
+                if not name.startswith("processed16_total "):
+                    self.assertTrue(any("render record(s) lie inside an earlier decode's span" in p for p in g["problems"]), g["problems"])
+        self.assertEqual((got[-1]["outcome"], got[-1]["problems"], got[-1]["metrics"]["dualIsoActiveFrames"]), ("PASS", [], 480), got[-1])
+
+    def test_s2_eb3ca0bd_a2_repeated_raw_uint16_parents_never_widen_the_leaves_containment(self) -> None:
+        """eb3ca0bd-A2 (sol r9, key3 opus r9): frame 0 of the 480-frame applied log with disk_read 110, decompress 0, raw_uint16 9 then 100, debayered_frame 140,
+        processed16_total 156 read PASS (active=480, agrees=true): the leaves were held inside the SUM of the raw_uint16 parents (109 -> 115.45), while the larger
+        single parent allows 106. Siblings: decompress 110 / disk_read 0, and 55 + 55, and the parents in the other order. Rule: full parent-set containment, so the
+        leaves fit inside EACH raw_uint16 record of the render decode: EXPORT_RECORD_INVALID, class unread. Controls: leaves 3 + 5 inside raw_uint16 9 then 100 PASS;
+        one raw_uint16 100 holding leaves 100 + 0 (inside 106) PASSes."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        t = self.S2_TAG
+        clean = piped_stage_log(480, outcome="applied")
+        dr, dc, raw, deb, p16 = (f"{t}raw_uint16_disk_read ms=3.000\n", f"{t}raw_uint16_decompress ms=5.000\n", f"{t}raw_uint16 ms=9.000\n",
+                                 f"{t}debayered_frame ms=40.000\n", f"{t}processed16_total ms=56.000\n")
+        self.assertEqual([clean.count(x) for x in (dr, dc, raw, deb, p16)], [1] * 5)
+
+        def frame0(disk: str, dec: str, raws: list) -> str:
+            return (clean.replace(dr, dr.replace("3.000", disk)).replace(dc, dc.replace("5.000", dec))
+                    .replace(raw, "".join(raw.replace("9.000", r) for r in raws))
+                    .replace(deb, deb.replace("40.000", "140.000")).replace(p16, p16.replace("56.000", "156.000")))
+
+        rows = {"disk_read 110, decompress 0, raw_uint16 9 then 100 (sol / opus repro)": frame0("110.000", "0.000", ["9.000", "100.000"]),
+                "decompress 110, disk_read 0, raw_uint16 9 then 100 (sibling)": frame0("0.000", "110.000", ["9.000", "100.000"]),
+                "disk_read 55 + decompress 55, raw_uint16 9 then 100 (sibling)": frame0("55.000", "55.000", ["9.000", "100.000"]),
+                "disk_read 110, decompress 0, raw_uint16 100 then 9 (order sibling)": frame0("110.000", "0.000", ["100.000", "9.000"])}
+        controls = {"leaves 3 + 5 inside raw_uint16 9 then 100": frame0("3.000", "5.000", ["9.000", "100.000"]),
+                    "one raw_uint16 100 holding leaves 100 + 0": frame0("100.000", "0.000", ["100.000"])}
+        proc, got = evidence_cases([self.ctl(s, buildId=head) for s in list(rows.values()) + list(controls.values())])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for g, name in zip(got, rows):
+            with self.subTest(row=name):
+                self.assert_class_unread(g, "EXPORT_RECORD_INVALID")
+                self.assertTrue(any("frame 0 decodes its raw read in" in p for p in g["problems"]), g["problems"])
+        for g, name in zip(got[len(rows):], controls):
+            with self.subTest(control=name):
+                self.assertEqual((g["outcome"], g["problems"], g["metrics"]["dualIsoActiveFrames"], g["metrics"]["dualIsoClassAgrees"]), ("PASS", [], 480, True), g)
+
+
+ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.
 TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 90' -NoNewWindow -PassThru; "
                      "Set-Content -LiteralPath '{pid_file}' -Value ('' + $c.Id + ' ' + $c.StartTime.ToFileTimeUtc()); Start-Sleep 90")
