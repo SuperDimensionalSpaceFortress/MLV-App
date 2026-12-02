@@ -2798,6 +2798,33 @@ function Get-DvLookKeyTokens {
     }
 }
 
+function Remove-DvKeyPathSegments {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 4 A1, its input: `look_assist_enabled=0 look_assist_flavor=none
+    (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): -Text with every mention of -Key that is a PATH SEGMENT removed -- preceded by '/' or '\' AND
+    followed by '/', '\' or '.'. No '=', ':', space or end follows such a mention, so it is no key=value for any reader and removing it never hides a
+    value; it only stops a source path reading as a second key. Ordinal, any case. Used by the OFF arm of Get-DvLookAssistEvidence only.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$Key)
+    if ([string]::IsNullOrEmpty($Text)) { return [string]$Text }
+    $sb = [System.Text.StringBuilder]::new()
+    $from = 0
+    $at = $Text.IndexOf($Key, [StringComparison]::OrdinalIgnoreCase)
+    while ($at -ge 0) {
+        $end = $at + $Key.Length
+        $prev = $(if ($at -gt 0) { [int]$Text[$at - 1] } else { -1 })
+        $next = $(if ($end -lt $Text.Length) { [int]$Text[$end] } else { -1 })
+        if (($prev -eq 47 -or $prev -eq 92) -and ($next -eq 47 -or $next -eq 92 -or $next -eq 46)) {
+            [void]$sb.Append($Text, $from, $at - $from)
+            $from = $end
+        }
+        $at = $Text.IndexOf($Key, $at + 1, [StringComparison]::OrdinalIgnoreCase)
+    }
+    [void]$sb.Append($Text, $from, $Text.Length - $from)
+    $sb.ToString()
+}
+
 function Test-DvLookFlavorSame {
     <#
     .SYNOPSIS
@@ -2842,6 +2869,7 @@ function Get-DvLookAssistEvidence {
         $found = $null
         # r27 (sol r26 B1 on af784b7b): whether the answering record's DISCARDED text (Get-DvLogRecordDiscardedText) mentions look_assist_enabled
         $foundEnabledDiscarded = $false
+        $foundEnabledDiscardedOff = $false
         # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r2 (Dot bd11a92): every flavor token of every visual_state record, so duplicate records that disagree can be told from one that is repeated
         $flavorsSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         if (-not [string]::IsNullOrEmpty($LogText)) {
@@ -2886,9 +2914,13 @@ function Get-DvLookAssistEvidence {
                     # adds the UNREADABLE token and no flavor is proven, in this record or any other. The same for look_assist_enabled in the answering record.
                     $discarded = Get-DvLogRecordDiscardedText -Line $rawLines[$li]
                     $foundEnabledDiscarded = $false
+                    $foundEnabledDiscardedOff = $false
                     if ($discarded.Length -gt 0) {
                         if (@(Get-DvLookKeyTokens -Body $discarded -Key 'look_assist_flavor').Count -gt 0) { [void]$flavorsSeen.Add($script:DvLocationUnreadable) }
                         $foundEnabledDiscarded = (@(Get-DvLookKeyTokens -Body $discarded -Key 'look_assist_enabled').Count -gt 0)
+                        # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 4 A1): the OFF arm skips a path-segment mention (the source location
+                        # C:/build/look_assist_enabled/MainWindow.cpp), which can hold no value; any other discarded mention still makes OFF unreadable
+                        $foundEnabledDiscardedOff = (@(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $discarded -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -gt 0)
                     }
                 }
             }
@@ -2900,14 +2932,14 @@ function Get-DvLookAssistEvidence {
             $offWhy = $null
             if ($null -eq $found) { $offWhy = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist off' }
             elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
-            elseif ($foundEnabledDiscarded) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
+            elseif ($foundEnabledDiscardedOff) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
             else {
                 $m = [regex]::Match($found, '(^|\s)look_assist_enabled=(?<v>\S+)')
                 if (-not $m.Success) { $offWhy = 'the app''s gui_smoke.visual_state line carries no look_assist_enabled, so nothing shows the app ran with Look Assist off' }
                 else {
                     $reported = $m.Groups['v'].Value
                     # every bounded mention of the key, plain or masked, any case (Get-DvLookKeyTokens): a second one may say 1, so one token only
-                    if (@(Get-DvLookKeyTokens -Body $found -Key 'look_assist_enabled').Count -ne 1) { $offWhy = 'the app''s gui_smoke.visual_state line names look_assist_enabled more than once, so whether Look Assist was off is ambiguous' }
+                    if (@(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $found -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -ne 1) { $offWhy ='the app''s gui_smoke.visual_state line names look_assist_enabled more than once, so whether Look Assist was off is ambiguous' }
                     elseif (-not [string]::Equals($reported, '0', [StringComparison]::Ordinal)) { $offWhy = "the app's gui_smoke.visual_state line says look_assist_enabled=$reported (the leg asks for Look Assist off)" }
                     else { $verdict = 'HONOURED' }
                 }

@@ -756,15 +756,24 @@ function Test-GuiSmokeLookAssistOff {
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
     $oic = [StringComparison]::OrdinalIgnoreCase
-    $lookCount = 0; $at = $Line.IndexOf('look_assist_enabled', $oic)
-    while ($at -ge 0) { $lookCount++; $at = $Line.IndexOf('look_assist_enabled', $at + 1, $oic) }
+    # r2 pass 4 A1 (its input: `... look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): a PATH-SEGMENT mention -- preceded
+    # by '/' or '\' AND followed by '/', '\' or '.' -- can hold no value for any reader (no '=', ':', space or end follows it), so it is not counted
+    $mentions = [System.Collections.Generic.List[int]]::new()
+    $at = $Line.IndexOf('look_assist_enabled', $oic)
+    while ($at -ge 0) {
+        $prev = $(if ($at -gt 0) { [int]$Line[$at - 1] } else { -1 })
+        $next = $(if ($at + 19 -lt $Line.Length) { [int]$Line[$at + 19] } else { -1 })
+        if (-not (($prev -eq 47 -or $prev -eq 92) -and ($next -eq 47 -or $next -eq 92 -or $next -eq 46))) { $mentions.Add($at) }
+        $at = $Line.IndexOf('look_assist_enabled', $at + 1, $oic)
+    }
+    $lookCount = $mentions.Count
     $states = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line)
     $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object { $_.key.EndsWith('assist_enabled', $oic) })
     if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
     $named = [Math]::Max($lookCount, $fieldKeys.Count)
     if ($named -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $named times" } }
     if ($lookCount -eq 0) { return [pscustomobject]@{ off = $false; reason = "the key is spelled $($fieldKeys[0].key), not look_assist_enabled" } }
-    $i = $Line.IndexOf('look_assist_enabled', $oic)
+    $i = $mentions[0]
     $key = $Line.Substring($i, 19)
     if (-not [string]::Equals($key, 'look_assist_enabled', [StringComparison]::Ordinal)) {
         return [pscustomobject]@{ off = $false; reason = "the key is spelled $key, not look_assist_enabled" }

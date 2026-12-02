@@ -6553,6 +6553,14 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (on, self.log("look_assist_enabled=0 look_assist_flavor=none"), "NOT_HONOURED", "the leg asks for Look Assist on"),
             (on, self.log("look_assist_diagnostics_valid=1"), "NOT_HONOURED", "carries no look_assist_enabled"),
             (on, self.log("look_assist_enabled=1 look_assist_flavor=classic"), "HONOURED", None),
+            # r2 (adversary pass 4 A1): a source location whose path segment is look_assist_enabled holds no value, so an OFF leg is honoured
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled/y look_assist_flavor=none"), "HONOURED", None),
+            # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
+            (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
+             "NOT_HONOURED", "text cut at its location"),
+            # the ON arm's discarded-text rule is NOT this card (card=owed): it still refuses the path-segment location, pinned as it was
+            (on, self.log("look_assist_enabled=1 look_assist_flavor=classic (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "NOT_HONOURED", "text cut at its location"),
         ]
         proc, out = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(spec, log) for spec, log, _, _ in cases])
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
@@ -6628,6 +6636,14 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "loo\u212a_assist_enabled=1 look_assist_enabled=0", False, "named 2 times"),
             (rec + "look_assist_enabled=0 loo\u212a_assist_enabled :1", False, "named 2 times"),
             (rec + "look_assist_enabled=0 (C:/build/loo\u212a_assist_enabled/x.cpp:1)", True, ""),
+            # r2 pass 4 A1: a source path whose segment IS look_assist_enabled is no second key (preceded by / or \, followed by /, \ or .)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 (C:\\build\\LOOK_ASSIST_ENABLED\\x.cpp:1)", True, ""),
+            (rec + "path=C:/x/look_assist_enabled.cpp look_assist_enabled=0", True, ""),
+            # ...but a mention after a slash that a value or the end can follow still counts
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 x/look_assist_enabled", False, "named 2 times"),
         ]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"
