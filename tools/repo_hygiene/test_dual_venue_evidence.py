@@ -6644,6 +6644,10 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 x/look_assist_enabled", False, "named 2 times"),
+            # r2 pass 5 A1: a location path with spaces leaves bare words that are fields to the scan; assist_enabled alone is no look_assist_enabled key
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my assist_enabled files/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 my_assist_enabled=1", True, ""),
+            (rec + "look_assist_enabled=0 lo\u043ek_assist_enabled=1", False, "named 2 times"),
         ]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"

@@ -768,7 +768,15 @@ function Test-GuiSmokeLookAssistOff {
     }
     $lookCount = $mentions.Count
     $states = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line)
-    $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object { $_.key.EndsWith('assist_enabled', $oic) })
+    # r2 pass 5 A1 (its input: `... (C:/build/my assist_enabled files/MainWindow.cpp:10716)`): a field key counts only when it ends in
+    # _assist_enabled and its prefix is `look` after NFKC folding (U+212A KELVIN SIGN folds to K) or carries a non-ASCII char (another homoglyph);
+    # a bare path word assist_enabled or my_assist_enabled is no look_assist_enabled key
+    $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object {
+        $k = [string]$_.key
+        if ($k.Length -le 15 -or -not $k.EndsWith('_assist_enabled', $oic)) { return $false }
+        $prefix = $k.Substring(0, $k.Length - 15)
+        [string]::Equals($prefix.Normalize([Text.NormalizationForm]::FormKC), 'look', $oic) -or [regex]::IsMatch($prefix, '[^\x00-\x7F]')
+    })
     if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
     $named = [Math]::Max($lookCount, $fieldKeys.Count)
     if ($named -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $named times" } }
