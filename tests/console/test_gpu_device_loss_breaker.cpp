@@ -360,6 +360,32 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
     ASSERT_EQ(2, (int)llrawproc.count(QStringLiteral("void llrpSetGpuCudaSuppressed(int suppressed)\n{")));
 }
 
+// PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): the startup probe (applyAtStartup) runs before main()
+// constructs the application, so a loss it delivers is pending until main() calls deliverPendingSessionLoss, the next
+// statement after the application is constructed. The behavior is pinned by the pipeline test
+// PlaybackBackendApply.AStartupLossBeforeTheApplicationExistsIsHandledOnceTheApplicationExists.
+TEST(GpuDeviceLossBreaker, MainDeliversAPendingStartupLossRightAfterTheApplicationExists)
+{
+    const QString mainCpp = readRepoFile(QStringLiteral("platform/qt/main.cpp"));
+    const int install = mainCpp.indexOf(QStringLiteral("GpuDeviceLossBreaker::install();"));
+    const int probe = mainCpp.indexOf(QStringLiteral("playback_backend::applyAtStartup("));
+    const QString construct = QStringLiteral("    MyApplication a(argc, argv);\n");
+    const int app = mainCpp.indexOf(construct);
+    ASSERT_TRUE(install >= 0);
+    ASSERT_TRUE(install < probe);
+    ASSERT_TRUE(probe < app);
+    ASSERT_EQ(-1, mainCpp.indexOf(construct, app + 1));
+    const int deliver = mainCpp.indexOf(QStringLiteral("    if (!batch && !trim_mlv) GpuDeviceLossBreaker::deliverPendingSessionLoss();\n"));
+    ASSERT_TRUE(deliver > app);
+    // Nothing but comment lines between the construction and the delivery.
+    for (const QString & line : mainCpp.mid(app + construct.size(), deliver - app - construct.size()).split(QLatin1Char('\n'), Qt::SkipEmptyParts))
+        ASSERT_TRUE(line.trimmed().startsWith(QStringLiteral("//")));
+    ASSERT_EQ(1, (int)mainCpp.count(QStringLiteral("deliverPendingSessionLoss(")));
+    // The breaker sets the pending flag before it looks for the application.
+    const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
+    ASSERT_TRUE(breaker.contains(QStringLiteral("    g_sessionLossUnqueued.store(true);\n    queuePendingSessionLoss();\n}")));
+}
+
 namespace
 {
 // GPU-LOSS-EMIT-BEFORE-UNLOCK-1: each llrawproc section that captures CUDA codes under the backend mutex and
@@ -650,17 +676,24 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     const QString helper = llrawproc.mid(llrawproc.indexOf(QStringLiteral("static void llrawproc_gpu_suppress_on_device_loss_locked(")));
     ASSERT_TRUE(helper.left(helper.indexOf(QStringLiteral("\n}\n"))).contains(QStringLiteral("llrpSetGpuCudaSuppressed(1);")));
     ASSERT_FALSE(helper.left(helper.indexOf(QStringLiteral("\n}\n"))).contains(QStringLiteral("llrpSetGpuCudaSuppressed(0)")));
-    // Mutants: each site's scan removed (the master shape) is reported.
+    // Mutants: each site's scan removed (the master shape) is reported. PLAYBACK-BACKEND-SETTING-UI-1 r4: each row is the
+    // WHOLE line, matched from the newline before it, so a row cannot also match a deeper-indented line that ends with it
+    // (the r3 guarded-check row, 4 spaces, sat inside run_backend's 8-space refusal scan and failed replacedOnce on CI).
     for (const char * call : {"    llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
                               "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
-                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan (its first occurrence)
-                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n"})
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan
+                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: run_backend's refused-availability scan (8 spaces)
+                              "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n"})
     {
-        const QString mutant = replacedOnce(llrawproc, QString::fromLatin1(call), QString());
+        const QString mutant = replacedOnce(llrawproc, QStringLiteral("\n") + QString::fromLatin1(call), QStringLiteral("\n"));
         ASSERT_EQ(1, (int)capturingUnlocksWithoutSuppression(mutant).size());
     }
+    // Every scan call in the source is one of the rows above, each on a line of its own.
+    ASSERT_EQ(6, (int)llrawproc.count(QStringLiteral("    llrawproc_gpu_suppress_on_device_loss_locked(")) +
+                 (int)llrawproc.count(QStringLiteral(") llrawproc_gpu_suppress_on_device_loss_locked(")));
     // The breaker registers the classifier when it installs its fault listener, and a reset clears it.
     const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
     ASSERT_TRUE(breaker.contains(QStringLiteral("    llrpSetGpuDeviceLossClassifier(&classifyDeviceLossCodeForBackend);\n"

@@ -6,6 +6,7 @@
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/CrashForensics.h"
 #include "../../platform/qt/GpuDeviceLossBreaker.h"
+#include "../../platform/qt/GpuDeviceLossBreakerCore.h"
 #include "../../platform/qt/GpuFieldTelemetry.h"
 #include "../../platform/qt/PlaybackBackend.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
@@ -14,10 +15,13 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QList>
+#include <QSettings>
 #include <QString>
+#include <QStringList>
 #include <QUuid>
 
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -365,6 +369,89 @@ TEST(PlaybackBackendApply, TheBreakerReportsALossInThisSessionOnly)
     if (QCoreApplication::instance()) QCoreApplication::processEvents();   // drain the queued handler while isolated
     GpuDeviceLossBreaker::resetForTesting();
     ASSERT_FALSE(GpuDeviceLossBreaker::sessionLost());
+}
+
+// r4, adversary A1 (d68fe402): the startup probe runs before main() constructs the application (main.cpp applyAtStartup,
+// then MyApplication). A loss it delivers then used to set the session flag with nothing queued: no notice, no RecentLosses
+// entry, and two such starts never set the persisted safe start. The loss now waits for deliverPendingSessionLoss, which
+// main() calls right after the application exists, and is handled there exactly once.
+namespace
+{
+QStringList storedRecentLosses()
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    return s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeyRecentLosses)).toStringList();
+}
+
+bool storedSafeStart()
+{
+    const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+    return s->value(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartEnabled), false).toBool();
+}
+} // namespace
+
+TEST(PlaybackBackendApply, AStartupLossBeforeTheApplicationExistsIsHandledOnceTheApplicationExists)
+{
+    Scope scope;
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "create:device_count";
+    loss.rc = -1;
+    loss.cudaCode = 702;
+    loss.cudaName = "cudaErrorLaunchTimeout";
+    loss.site = "startup probe test";
+    for (int start = 1; start <= 2; ++start)   // two starts that each lose the device in the probe
+    {
+        GpuDeviceLossBreaker::resetForTesting();   // a new process: the settings store (RecentLosses) is kept
+        QStringList notices;
+        GpuDeviceLossBreaker::setNoticeSink([&notices](const QString &text) { notices << text; });
+        GpuDeviceLossBreaker::setApplicationAbsentForTesting(true);   // before MyApplication
+        GpuDeviceLossBreaker::onFault(loss);
+        ASSERT_TRUE(GpuDeviceLossBreaker::sessionLost());
+        ASSERT_EQ(1, llrpGpuCudaSuppressed());
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();   // a call before the app exists claims nothing
+        QCoreApplication::processEvents();
+        ASSERT_EQ(0, (int)notices.size());
+        ASSERT_EQ(start - 1, (int)storedRecentLosses().size());
+
+        GpuDeviceLossBreaker::setApplicationAbsentForTesting(false);   // MyApplication constructed
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();   // a second call queues nothing more
+        QCoreApplication::processEvents();
+        ASSERT_EQ(1, (int)notices.size());
+        ASSERT_FALSE(notices.at(0).isEmpty());
+        ASSERT_EQ(start, (int)storedRecentLosses().size());
+        ASSERT_EQ(start == 2, storedSafeStart());   // two losses on one profile within ten minutes set the safe start
+
+        GpuDeviceLossBreaker::onFault(loss);   // a later fault in the same session is not a second loss
+        GpuDeviceLossBreaker::deliverPendingSessionLoss();
+        QCoreApplication::processEvents();
+        ASSERT_EQ(1, (int)notices.size());
+        ASSERT_EQ(start, (int)storedRecentLosses().size());
+    }
+    GpuDeviceLossBreaker::resetForTesting();
+}
+
+// A loss with the application already there is queued by onFault itself; a later delivery adds nothing.
+TEST(PlaybackBackendApply, ALossWithTheApplicationPresentIsQueuedByOnFaultOnce)
+{
+    Scope scope;
+    GpuDeviceLossBreaker::resetForTesting();
+    QStringList notices;
+    GpuDeviceLossBreaker::setNoticeSink([&notices](const QString &text) { notices << text; });
+    GpuFieldTelemetry::CudaFault loss;
+    loss.dll = "recon";
+    loss.stage = "recon:run";
+    loss.rc = -1;
+    loss.cudaCode = 700;
+    loss.cudaName = "cudaErrorIllegalAddress";
+    loss.site = "playback backend test";
+    GpuDeviceLossBreaker::onFault(loss);
+    GpuDeviceLossBreaker::deliverPendingSessionLoss();
+    QCoreApplication::processEvents();
+    ASSERT_EQ(1, (int)notices.size());
+    ASSERT_EQ(1, (int)storedRecentLosses().size());
+    GpuDeviceLossBreaker::resetForTesting();
 }
 
 // r2, adversary A1 (d1312e56): a GUI-marked MLVAPP_GPU_PLAYBACK_RECON_BACKEND a parent process left ("cpu", "CUDA",

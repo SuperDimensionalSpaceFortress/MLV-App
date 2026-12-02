@@ -1965,6 +1965,9 @@ int main(int argc, char *argv[])
     }
 
     MyApplication a(argc, argv);
+    // PLAYBACK-BACKEND-SETTING-UI-1 r4: a device loss the startup probe above delivered before the application existed is
+    // handled now (notice, RecentLosses, safe-start flag), queued to this thread's event loop.
+    if (!batch && !trim_mlv) GpuDeviceLossBreaker::deliverPendingSessionLoss();
     if (sharedOpenGlContexts)
     {
         qInfo() << "GPU OpenGL context sharing enabled for opt-in GPU presentation paths.";

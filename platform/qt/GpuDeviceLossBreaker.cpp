@@ -33,6 +33,10 @@ namespace core = GpuDeviceLossBreakerCore;
 std::atomic<bool> g_sessionLoss{false};
 std::atomic<int> g_sessionLossCode{0};
 std::atomic<bool> g_startedSafe{false};
+/* PLAYBACK-BACKEND-SETTING-UI-1 r4: the session loss whose GUI-thread handling is not yet queued. Set by onFault, claimed
+ * (exchange to false) by whichever of onFault and deliverPendingSessionLoss first sees an application. */
+std::atomic<bool> g_sessionLossUnqueued{false};
+std::atomic<bool> g_applicationAbsentForTesting{false};
 
 /* GUI thread only. */
 bool g_installed = false;
@@ -136,6 +140,22 @@ void handleSessionLoss()
     if (g_refresh) g_refresh();
 }
 
+QCoreApplication * application()
+{
+    return g_applicationAbsentForTesting.load() ? nullptr : QCoreApplication::instance();
+}
+
+/* Queues handleSessionLoss once per session loss. onFault sets the pending flag BEFORE it looks for the application, and
+ * main() calls deliverPendingSessionLoss after QCoreApplication::instance() is set, so a loss is claimed by one of the two
+ * whatever the order, and never by both. */
+void queuePendingSessionLoss()
+{
+    QCoreApplication * app = application();
+    if (!app) return;
+    if (!g_sessionLossUnqueued.exchange(false)) return;
+    QMetaObject::invokeMethod(app, &handleSessionLoss, Qt::QueuedConnection);
+}
+
 const core::FaultInject & faultInject()
 {
     static const core::FaultInject inject = core::parseFaultInject(std::getenv(core::kEnvFaultInject));
@@ -179,8 +199,15 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     if (g_sessionLoss.exchange(true)) return;
     g_sessionLossCode.store(fault.cudaCode);
     llrpSetGpuCudaSuppressed(1);
-    QCoreApplication * app = QCoreApplication::instance();
-    if (app) QMetaObject::invokeMethod(app, &handleSessionLoss, Qt::QueuedConnection);
+    // PLAYBACK-BACKEND-SETTING-UI-1 r4: the startup probe runs before main() constructs the application; its loss stays
+    // pending (no notice, no RecentLosses entry yet) until deliverPendingSessionLoss.
+    g_sessionLossUnqueued.store(true);
+    queuePendingSessionLoss();
+}
+
+void deliverPendingSessionLoss()
+{
+    queuePendingSessionLoss();
 }
 
 void noteClipOpened(int width, int height, int bitsPerPixel, bool compressed)
@@ -270,6 +297,8 @@ void resetForTesting()
     g_sessionLoss.store(false);
     g_sessionLossCode.store(0);
     g_startedSafe.store(false);
+    g_sessionLossUnqueued.store(false);
+    g_applicationAbsentForTesting.store(false);
     llrpSetGpuDeviceLossClassifier(nullptr);
     llrpSetGpuCudaSuppressed(0);
     g_installed = false;
@@ -278,6 +307,11 @@ void resetForTesting()
     g_notice.clear();
     g_noticePending = false;
     g_clip = ClipProfile();
+}
+
+void setApplicationAbsentForTesting(bool absent)
+{
+    g_applicationAbsentForTesting.store(absent);
 }
 
 } // namespace GpuDeviceLossBreaker

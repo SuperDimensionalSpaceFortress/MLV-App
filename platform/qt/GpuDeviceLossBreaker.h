@@ -46,8 +46,16 @@ namespace GpuDeviceLossBreaker {
 void install();
 
 /*! The fault listener. Any thread, possibly under a backend lock: atomics and
- *  one queued invoke only. */
+ *  one queued invoke only. A loss that arrives before the QCoreApplication
+ *  exists (the startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending
+ *  until deliverPendingSessionLoss(). */
 void onFault(const GpuFieldTelemetry::CudaFault & fault);
+
+/*! PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): main() calls this
+ *  right after the application object is constructed. A session loss onFault saw
+ *  before the app existed is queued to the GUI thread now (notice, RecentLosses,
+ *  safe-start flag), exactly once; with nothing pending it does nothing. */
+void deliverPendingSessionLoss();
 
 /*! GPU-LOSS-EMIT-BEFORE-UNLOCK-1: the llrawproc device-loss classifier install()
  *  registers (llrpSetGpuDeviceLossClassifier). Called under the backend mutex:
@@ -80,6 +88,10 @@ void noteRunStageForInjection(const char * stage);
 /*! Test-only: forget the session loss, lift suppression, drop the sinks, the
  *  backend classifier and the clip profile. */
 void resetForTesting();
+
+/*! Test-only: onFault and deliverPendingSessionLoss read the application as
+ *  absent (a startup before main() constructs it). */
+void setApplicationAbsentForTesting(bool absent);
 
 } // namespace GpuDeviceLossBreaker
 
