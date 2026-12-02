@@ -2723,6 +2723,9 @@ def _hub_host_census_comment_line(line: str, suffix: str) -> bool:
     """True when the census skips LINE as a comment. In a C-family file a `#` line is a preprocessor directive -- code -- so a
     `#define HOSTS { "VIRTUAL-TEN" }` copy is counted (r2, adversary pass 4 advisory A3); elsewhere `#` opens a comment."""
     stripped = line.lstrip()
+    if stripped.startswith("/*") and "*/" in stripped:
+        # pass 5 advisory A2: `/* note */ inline const char *const k[] = { "VIRTUAL-TEN" };` has live code after the comment.
+        return not stripped.split("*/", 1)[1].strip()
     if stripped.startswith(("//", "/*", "* ")):
         return True
     return stripped.startswith("#") and suffix.lower() not in _C_FAMILY_SUFFIXES
@@ -2787,7 +2790,7 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         listed = re.findall(r"'([^']+)'", names.group(1))
         marker = re.search(r'^\s*\$hostMarker\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
-        named = re.search(r"on\\s\+\(\?:([^)]*)\)", marker.group(1))
+        named = re.search(r"on\\s\+(?:\[[^\]]*\]\?)?\(\?:([^)]*)\)", marker.group(1))
         self.assertIsNotNone(named, "$hostMarker has no named-host alternation 'on\\s+(?:a|b)'")
         for host in _config()["hubHosts"]:
             with self.subTest(host=host):
@@ -2814,6 +2817,10 @@ class HubHostListCopyCensusTests(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 self.assertFalse(_hub_host_census_comment_line(define, suffix))
                 self.assertTrue(_hub_host_census_comment_line('// "VIRTUAL-TEN"', suffix))
+                # pass 5 advisory A2: a closed block comment with live code after it is code; one with nothing after it is a comment.
+                self.assertFalse(_hub_host_census_comment_line('/* old gate */ inline const char *const k[] = { "VIRTUAL-TEN" };', suffix))
+                self.assertTrue(_hub_host_census_comment_line('/* VIRTUAL-TEN note */', suffix))
+                self.assertTrue(_hub_host_census_comment_line('/* VIRTUAL-TEN note, continued', suffix))
         for suffix in (".ps1", ".psm1", ".py", ".yml", ".yaml"):
             with self.subTest(suffix=suffix):
                 self.assertTrue(_hub_host_census_comment_line("  # VIRTUAL-TEN note", suffix))
@@ -4189,6 +4196,13 @@ class PromptLintTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertTrue(self._findings(text), text)
         for text in ("Run playback on PC-MINI3-2.", "Run playback on PC-MINI3--2.", "Run playback on virtual-ten--x.", "Run playback on PC-MINI3-_x."):
+            with self.subTest(text=text):
+                self.assertEqual([], self._findings(text), text)
+        # r2 (adversary pass 5 A1 on 01a044fe): a quote mark or code span around the hub name still names the hub.
+        for text in ("Run playback on `PC-MINI3`.", "Run playback on 'pc-mini3'.", 'Run playback on "Virtual-Ten".', "Run playback on `virtual-ten`"):
+            with self.subTest(text=text):
+                self.assertTrue(self._findings(text), text)
+        for text in ("Run playback on `PC-MINI3-2`.", "Run playback on 'Bachelor'."):
             with self.subTest(text=text):
                 self.assertEqual([], self._findings(text), text)
 
