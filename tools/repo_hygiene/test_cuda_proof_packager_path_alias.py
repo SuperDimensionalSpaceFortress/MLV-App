@@ -474,6 +474,62 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertEqual(len(foreign), 1, out)
         self.assertEqual(foreign[0].read_text(encoding="utf-8"), "FOREIGN-NOT-A-ZIP", out)
 
+    def test_r3_temp_archive_changed_before_the_rename_is_never_published(self) -> None:
+        # r3 adversary 7888b239 A2: another writer changes the temp archive after compression.
+        run = self.make_run("run-temp-swap")
+        packet = self.tmp / "packet.zip"
+        race = ("Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+                " [System.IO.File]::WriteAllText($DestinationPath, 'FOREIGN-NOT-A-ZIP'); return")
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertFalse(packet.exists(), out)
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".mlvapp-proof-packet-")], [], out)
+
+    def test_r3_explicit_packet_replaced_by_another_run_after_the_check_is_not_replaced(self) -> None:
+        # r3 adversary 7888b239 A1: the packet existed at the check, then another run replaced it.
+        # Either that replace is blocked (and this run replaces the packet it checked), or the
+        # other run's packet stays.
+        run = self.make_run("run-replaced")
+        packet = self.tmp / "packet.zip"
+        packet.write_text("OLD PACKET", encoding="utf-8")
+        marker = self.tmp / "run-a-wrote.txt"
+        race = (f"try {{ [System.IO.File]::Delete({_ps_quote(str(packet))});"
+                f" [System.IO.File]::WriteAllText({_ps_quote(str(packet))}, 'RUN A PACKET');"
+                f" [System.IO.File]::WriteAllText({_ps_quote(str(marker))}, 'yes') }} catch {{ }}")
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        if marker.exists():
+            self.assertNotEqual(proc.returncode, 0, out)
+            self.assertIn("Refusing to package", out)
+            self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET", out)
+        else:
+            self.assertEqual(proc.returncode, 0, out)
+            self.assertTrue(packet.read_bytes().startswith(b"PK"), out)
+
+    def test_r3_explicit_packet_dir_retargeted_to_another_runs_packet_is_not_replaced(self) -> None:
+        # r3 adversary 7888b239 A1 (junction form): publish -> A held OLD PACKET at the check; the
+        # junction moves to B, which holds another run's packet, before the packet step.
+        run = self.make_run("run-retarget")
+        a = self.tmp / "A"
+        b = self.tmp / "B"
+        a.mkdir()
+        b.mkdir()
+        (a / "packet.zip").write_text("OLD PACKET", encoding="utf-8")
+        (b / "packet.zip").write_text("RUN A PACKET", encoding="utf-8")
+        publish = self.tmp / "publish"
+        self.make_junction(publish, a)
+        repo = self.make_stub_repo(
+            "if ($Json) { [System.IO.Directory]::Delete(" + _ps_quote(str(publish)) + ", $false);"
+            " New-Item -ItemType Junction -Path " + _ps_quote(str(publish)) + " -Target " + _ps_quote(str(b))
+            + " | Out-Null }")
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(publish / "packet.zip"), repo=repo)
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertEqual((b / "packet.zip").read_text(encoding="utf-8"), "RUN A PACKET", out)
+
     def test_r2_default_packet_name_still_packages(self) -> None:
         run = self.make_run("run-default")
         proc = self.package("-RunRoot", str(run), repo=self.make_stub_repo(""))

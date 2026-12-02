@@ -189,6 +189,47 @@ public static class MlvProofPathIdentity {
         if (p.StartsWith(@"\\?\")) { return p.Substring(4); }
         return p;
     }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, IntPtr info, uint size);
+    // r3 (adversary 7888b239 A1/A2): GENERIC_READ|DELETE, share READ only. While held, no other
+    // process writes, renames, replaces or deletes the file; this run reads it, renames it and
+    // deletes it through THIS handle, so no step re-resolves a name another process can re-point.
+    public static SafeFileHandle HoldFile(string path) {
+        return CreateFileW(path, 0x80010000, 1, IntPtr.Zero, 3, 0, IntPtr.Zero);
+    }
+    public static string HandleIdentity(SafeFileHandle h) {
+        ByHandleInfo i;
+        if (h.IsInvalid || !GetFileInformationByHandle(h, out i)) { return null; }
+        return i.VolumeSerial.ToString("X8") + ":" + i.IndexHigh.ToString("X8") + i.IndexLow.ToString("X8");
+    }
+    // A stream over the held file that never closes the handle.
+    public static System.IO.FileStream ReadStream(SafeFileHandle h) {
+        var fs = new System.IO.FileStream(new SafeFileHandle(h.DangerousGetHandle(), false), System.IO.FileAccess.Read, 1, false);
+        fs.Seek(0, System.IO.SeekOrigin.Begin);
+        return fs;
+    }
+    // FileDispositionInfo (4): the held file is deleted when its last handle closes.
+    public static void MarkDelete(SafeFileHandle h) {
+        IntPtr p = Marshal.AllocHGlobal(4);
+        try {
+            Marshal.WriteInt32(p, 1);
+            if (!SetFileInformationByHandle(h, 4, p, 4)) { throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+        } finally { Marshal.FreeHGlobal(p); }
+    }
+    // FileRenameInfo (3), ReplaceIfExists = false: the held file itself takes the target name, and
+    // the call fails atomically when anything already has it.
+    public static void RenameNoReplace(SafeFileHandle h, string target) {
+        int lenOff = 2 * IntPtr.Size, nameOff = lenOff + 4;
+        byte[] name = System.Text.Encoding.Unicode.GetBytes(target);
+        int size = nameOff + name.Length + 2;
+        IntPtr p = Marshal.AllocHGlobal(size);
+        try {
+            for (int k = 0; k < size; k++) { Marshal.WriteByte(p, k, 0); }
+            Marshal.WriteInt32(p, lenOff, name.Length);
+            Marshal.Copy(name, 0, p + nameOff, name.Length);
+            if (!SetFileInformationByHandle(h, 3, p, (uint)size)) { throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
+        } finally { Marshal.FreeHGlobal(p); }
+    }
     // 1 = case-sensitive directory, 0 = case-insensitive, -1 = unknown (FileCaseSensitiveInfo = 23)
     public static int CaseSensitive(string dir) {
         using (SafeFileHandle h = Open(dir)) {
@@ -368,6 +409,18 @@ $proofPaths = [ordered]@{
 Add-ProofHold -Path $summaryFullPath
 Assert-DistinctProofPaths -Paths $proofPaths
 $packetExistedAtCheck = Test-Path -LiteralPath $packetFullPath
+# r3 (adversary 7888b239 A1): an explicit packet that exists now is the one the caller asked to
+# replace. It is held from here on (no other process can replace, rename or delete it), and the
+# packet step replaces only that physical file.
+$packetOldHold = $null
+if ($packetExistedAtCheck -and -not $packetDefaulted -and -not $DryRun) {
+    Initialize-PathIdentityType
+    $packetOldHold = [MlvProofPathIdentity]::HoldFile($packetFullPath)
+    if ($packetOldHold.IsInvalid) {
+        throw "Refusing to package: cannot hold the existing packet $packetFullPath to replace it."
+    }
+    $script:proofHolds.Add($packetOldHold)
+}
 
 $summarizerResult = Invoke-ProofSummarizer `
     -Repo $root `
@@ -510,7 +563,7 @@ if ($packetParent) {
 # The default name is stamped before the summarizer runs, so a concurrent run on this host can
 # pick the same name (adversary 22e8e96a A1). A default packet that exists, or any packet that
 # appeared after the check above, belongs to another run and is never replaced.
-$packetReplaceable = (-not $packetDefaulted) -and $packetExistedAtCheck
+$packetReplaceable = $null -ne $packetOldHold
 $packetRefusal = "Refusing to package: $packetFullPath was written by another run; it is not replaced."
 if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
     throw $packetRefusal
@@ -537,6 +590,11 @@ $packetRefusal = "Refusing to package: $packetFullPath was written by another ru
 if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
     throw $packetRefusal
 }
+# r3 (adversary 7888b239 A1): the name in the held directory must still be the packet held since
+# the check (a junction moved meanwhile names another run's packet); both are held from here on.
+if ($packetReplaceable -and ([MlvProofPathIdentity]::Identity($packetFullPath) -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold))) {
+    throw $packetRefusal
+}
 $manifest["status"] = "created"
 $manifest["outputs"]["packet"] = $packetFullPath
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
@@ -546,22 +604,70 @@ Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
 # the caller named an explicit packet that existed at the check. The temp never outlives a failure.
 $packetTemp = Join-Path $packetDirFinal (".mlvapp-proof-packet-" + [guid]::NewGuid().ToString("N") + ".zip")
 $manifestHold = [System.IO.File]::Open($manifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+$packetHold = $null
+$packetPublished = $false
+$compressed = $false
 try {
     Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetTemp
-    # r3 (adversary 631e8917 A2): the base replaced an explicit read-only packet (Remove-Item
-    # -Force); a rename with replace is refused on one, so the attribute goes first.
-    if ($packetReplaceable -and (Test-Path -LiteralPath $packetFullPath -PathType Leaf)) {
+    $compressed = $true
+    # r3 (adversary 7888b239 A2): from here the archive is held (no other writer, rename or delete),
+    # and what is held must be THIS run's archive: every entry is a run-root file the manifest
+    # lists, with the same SHA-256, plus the manifest itself. A file changed in the gap between
+    # Compress-Archive closing it and this hold fails here and is never published.
+    $packetHold = [MlvProofPathIdentity]::HoldFile($packetTemp)
+    if ($packetHold.IsInvalid) {
+        $packetHold = $null
+        throw "Refusing to package: the archive $packetTemp was taken by another process before it could be held."
+    }
+    $expected = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    foreach ($f in @($manifest["files"])) { $expected[[string]$f.relativePath] = [string]$f.sha256 }
+    $expected["local-cuda-proof-packet-manifest.json"] = [Convert]::ToHexString(
+        [System.Security.Cryptography.SHA256]::HashData([System.IO.File]::ReadAllBytes($manifestPath)))
+    $archived = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    Add-Type -AssemblyName System.IO.Compression
+    $zipStream = [MlvProofPathIdentity]::ReadStream($packetHold)
+    try {
+        $zip = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
+        foreach ($entry in $zip.Entries) {
+            $entryName = $entry.FullName -replace '\\', '/'
+            if ($entryName.EndsWith('/')) { continue }
+            $entryStream = $entry.Open()
+            try { $archived[$entryName] = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($entryStream)) }
+            finally { $entryStream.Dispose() }
+        }
+        $zip.Dispose()
+    }
+    catch {
+        throw "Refusing to package: the archive $packetTemp is not a readable zip of this run ($($_.Exception.Message))."
+    }
+    finally {
+        $zipStream.Dispose()
+    }
+    $archiveMatches = $archived.Count -eq $expected.Count
+    foreach ($key in $expected.Keys) {
+        if (-not $archived.ContainsKey($key) -or $archived[$key] -ne $expected[$key]) { $archiveMatches = $false }
+    }
+    if (-not $archiveMatches) {
+        throw "Refusing to package: the archive $packetTemp does not hold exactly this run's files; it is not published."
+    }
+    if ($packetReplaceable) {
+        # r3 (adversary 631e8917 A2): the base replaced an explicit read-only packet (Remove-Item
+        # -Force). The held old packet (same physical file, checked above) loses ReadOnly and is
+        # deleted through its own handle; the rename below then never replaces anything.
         $packetAttributes = [System.IO.File]::GetAttributes($packetFullPath)
         if ($packetAttributes -band [System.IO.FileAttributes]::ReadOnly) {
             [System.IO.File]::SetAttributes($packetFullPath, $packetAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
         }
+        [MlvProofPathIdentity]::MarkDelete($packetOldHold)
+        $packetOldHold.Dispose()
     }
     try {
-        [System.IO.File]::Move($packetTemp, $packetFullPath, $packetReplaceable)
+        [MlvProofPathIdentity]::RenameNoReplace($packetHold, $packetFullPath)
+        $packetPublished = $true
     }
     catch {
-        # A .NET IOException arrives wrapped in MethodInvocationException; the name is the test.
-        if (-not $packetReplaceable -and (Test-Path -LiteralPath $packetFullPath)) {
+        # A Win32Exception arrives wrapped in MethodInvocationException; the name is the test.
+        if (Test-Path -LiteralPath $packetFullPath) {
             throw $packetRefusal
         }
         throw
@@ -569,13 +675,34 @@ try {
 }
 finally {
     $manifestHold.Dispose()
-    if (Test-Path -LiteralPath $packetTemp) {
+    if ($packetHold -and -not $packetPublished) {
+        # Only the held file (this run's archive) is deleted, never whatever its old name names now.
+        [MlvProofPathIdentity]::MarkDelete($packetHold)
+        $packetHold.Dispose()
+    }
+    elseif (-not $compressed -and (Test-Path -LiteralPath $packetTemp)) {
+        # Compress-Archive failed part-way: no hold was ever taken, so the partial file is its own.
         Remove-Item -LiteralPath $packetTemp -Force
     }
 }
-# The final manifest write may not reach the packet through a name made meanwhile (ba6c72f4 A4).
-Add-ProofHold -Path $packetFullPath
-$packetArtifact = Get-FileArtifact -Path $packetFullPath
+# The packet stays held by the handle that verified and renamed it (ba6c72f4 A4, 7888b239 A2), so
+# its hash is read through that handle, never through a name.
+$script:proofHolds.Add($packetHold)
+$packetHashStream = [MlvProofPathIdentity]::ReadStream($packetHold)
+try {
+    $packetLength = $packetHashStream.Length
+    $packetSha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($packetHashStream))
+}
+finally {
+    $packetHashStream.Dispose()
+}
+$packetArtifact = [pscustomobject]@{
+    path = $packetFullPath
+    exists = $true
+    length = $packetLength
+    lastWriteTime = (Get-Item -LiteralPath $packetFullPath).LastWriteTime
+    sha256 = $packetSha256
+}
 $manifest["outputs"]["packet"] = $packetArtifact.path
 $manifest["packet"] = $packetArtifact
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
