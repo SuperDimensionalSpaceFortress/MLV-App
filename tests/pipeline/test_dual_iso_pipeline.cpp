@@ -689,6 +689,8 @@ extern "C" int llrpGpuExportLastSkipCodeForTesting(void);
 // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1: the skip code an export reports when the
 // recon state was refused, for the effective interpolation (T3).
 extern "C" int llrpGpuExportReconStateSkipCodeForTesting(int interp_method);
+// DUALISO-GPU-AMAZE-RECON-CUDA-1: the same, with AMaZE admitted (1) or not (0).
+extern "C" int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int amaze_admitted);
 // The code T4 expects for an AMaZE frame. A literal so the pre-fix head compiles
 // T4 and fails it at run time; T2 binds it to the enum.
 static const int kGpuExportSkipUnsupportedInterpolationCode = 13;
@@ -3810,10 +3812,13 @@ TEST(DualIsoPipeline, GpuExportSkipCodesAreAppendOnly)
               LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION);
 }
 
-// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3): the CUDA recon admits interp_method 1
-// (DISOI_MEAN23) only, so a recon state refused under any other effective
-// interpolation is reported as unsupported_interpolation. Mean23 keeps
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3): a recon state refused under an interpolation
+// the GPU cannot run is reported as unsupported_interpolation. Mean23 keeps
 // invalid_recon_state (fullres off and chroma above 2x2 are r1-unchanged).
+// DUALISO-GPU-AMAZE-RECON-CUDA-1: AMaZE runs on the GPU for an export frame when admitted
+// (the backend has igpu_recon_set_amaze_frame and MLVAPP_GPU_EXPORT_AMAZE is not 0), so the
+// code names the interpolation only when AMaZE was NOT admitted; an admitted AMaZE frame
+// whose state was refused keeps the caller's code.
 TEST(DualIsoPipeline, GpuExportReconStateSkipCodeNamesUnsupportedInterpolation)
 {
     ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
@@ -3823,6 +3828,18 @@ TEST(DualIsoPipeline, GpuExportReconStateSkipCodeNamesUnsupportedInterpolation)
     // Not a known interpolation: the GPU cannot run it either.
     ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
               llrpGpuExportReconStateSkipCodeForTesting(2));
+
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_AMAZE, 0));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_AMAZE, 1));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_MEAN23, 0));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_MEAN23, 1));
+    // Admission is AMaZE's only: an unknown interpolation stays unsupported.
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(2, 1));
 }
 
 // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T5): pin the CPU fact a bit-exact CUDA AMaZE
