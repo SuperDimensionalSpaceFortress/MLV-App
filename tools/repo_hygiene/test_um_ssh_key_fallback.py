@@ -404,10 +404,11 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         return result.returncode, text, trace.read_text(encoding="utf-8", errors="replace")
 
     def test_R3A1_control_the_trace_records_the_session_path_api(self):
-        """Control for the R3A1 negatives: a relative key still goes through the session path API, and the trace
-        shows it. Without this, an empty trace would pass the negatives vacuously."""
+        """Control for the R3A1 negatives: a provider-qualified key still goes through the session path API, and
+        the trace shows it. Without this, an empty trace would pass the negatives vacuously. (HARDEN-1: a plain
+        relative key no longer reaches the session API, so the control uses the FileSystem:: spelling.)"""
         rc, text, trace = self._traced(["-Command", "x", "-ResolveKeyOnly", "-SshPath", "none.exe",
-                                        "-KeyPath", "rel\\um_r3_control_marker"])
+                                        "-KeyPath", "FileSystem::rel\\um_r3_control_marker"])
         self.assertEqual(rc, 1, text)
         self.assertIn("um_r3_control_marker", trace)
 
@@ -503,11 +504,12 @@ class UmSshKeyFallbackTests(unittest.TestCase):
 
         A source pin: a stalled SMB short-name lookup cannot be built in a test."""
         code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
-        inline = [l.strip() for l in code if "GetFullPath(" in l or "GetPathRoot(" in l]
+        inline = [l.strip() for l in code if "GetFullPath(" in l or "GetPathRoot(" in l or "GetTempPath(" in l]
         self.assertEqual(inline, [], "path normalization called inline, outside the bounded wait")
         self.assertTrue(any("'GetFullPath'" in l for l in code), "GetFullPath is not bound as a task")
         resolve_only = next(i for i, l in enumerate(code) if l.strip().startswith("if ($ResolveKeyOnly)"))
-        temp_lines = [i for i, l in enumerate(code) if "GetTempPath(" in l]
+        # HARDEN-1 (r4 pass on beeba7e6 A2): GetTempPath is bound as a task too, and only after the key.
+        temp_lines = [i for i, l in enumerate(code) if "'GetTempPath'" in l or "$tempPathMethod)" in l]
         self.assertTrue(temp_lines and all(i > resolve_only for i in temp_lines), temp_lines)
 
     def test_R3P2A1_a_dotted_forward_slash_spelling_still_normalizes(self):
@@ -549,6 +551,149 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                 text = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, text)
                 self.assertEqual(result.stdout.strip(), str(self.tmp / "rel" / "id_rel"), text)
+
+    # ---- UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1 r1: the #968 OPEN list ----------------------------------------
+
+    def _run_inner(self, inner, env_extra=None, cwd=None):
+        env = dict(os.environ, USERPROFILE=str(self.profile))
+        env.pop("MLV_UM_SSH_KEY", None)
+        env.update(env_extra or {})
+        started = time.monotonic()
+        result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=RUN_DEADLINE, env=env, cwd=str(cwd or self.tmp))
+        return result.returncode, result.stdout.strip(), result.stdout + result.stderr, time.monotonic() - started
+
+    def _hung_ssh(self):
+        fake_ssh = self.tmp / "hung-ssh.cmd"
+        fake_ssh.write_text("@ping -n 120 127.0.0.1 >nul\r\n", encoding="ascii")
+        return fake_ssh
+
+    def test_H1_home_relative_and_plain_relative_keys_never_reach_the_session_path_api(self):
+        """r4 pass on beeba7e6 A1 (+ siblings): '~\\...' went through GetUnresolvedProviderPathFromPSPath, whose
+        home expansion looks the home drive up (and auto-mounts a letter mapped after startup) before the bounded
+        wait. A ~ path and a plain relative path are now resolved as strings from the current location."""
+        cases = [
+            ("explicit ~\\", ["-Command", "x", "-KeyPath", "~\\um_h1_tilde_marker\\id"], {}),
+            ("env ~/", ["-Command", "x"], {"MLV_UM_SSH_KEY": "~/um_h1_envtilde_marker/id"}),
+            ("explicit relative", ["-Command", "x", "-KeyPath", "rel\\um_h1_rel_marker"], {}),
+            ("explicit dot-relative", ["-Command", "x", "-KeyPath", ".\\um_h1_dot_marker"], {}),
+            ("explicit root-relative", ["-Command", "x", "-KeyPath", "\\um_h1_rootrel_marker\\id"], {}),
+        ]
+        for name, args, env_extra in cases:
+            with self.subTest(case=name):
+                rc, text, trace = self._traced(args + ["-ResolveKeyOnly", "-SshPath", "none.exe",
+                                                       "-TimeoutSeconds", "30"], env_extra)
+                self.assertEqual(rc, 1, text)
+                hits = [l for l in trace.splitlines() if "um_h1_" in l]
+                self.assertEqual(hits, [], "the session path API looked at the key path\n" + text)
+
+    def test_H1_string_route_keeps_the_home_and_relative_answers(self):
+        """The string route still finds what Test-Path found: ~ (both separators), relative, dot-relative, and a
+        relative key under a named PSDrive location (anchored to the drive's folder, as Test-Path did)."""
+        self._place(self.fleet_key)
+        self._place(self.tmp / "rel" / "id_rel")
+        self._assert_chosen(self.fleet_key, key_path="~/.ssh/id_ed25519_fleet")
+        self._assert_chosen(self.fleet_key, key_path="~\\.ssh\\id_ed25519_fleet")
+        self._assert_chosen(self.tmp / "rel" / "id_rel", key_path=".\\rel\\id_rel")
+        alias = self.tmp / "alias"
+        self._place(alias / "rel" / "id_rel")
+        inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                 "Set-Location UmAlias:\\; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath 'rel\\id_rel'; "
+                 "exit $LASTEXITCODE") % (str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"),
+                                          str(self.script).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(alias / "rel" / "id_rel"), text)
+
+    def test_H2_a_drive_relative_key_under_another_drive_location_is_never_misanchored(self):
+        """r4 pass on 6334f3a9 A1 (+ siblings :85, :128): with the location on a named PSDrive (Temp:, here
+        UmAlias:) whose folder is on C:, 'C:rel\\id' was anchored to that drive's folder, so a decoy there was
+        chosen while Test-Path meant C:'s own location. C:'s location cannot be read without a drive lookup, so
+        the path is refused and named; it is never anchored to the wrong folder."""
+        letter = str(self.tmp)[0]
+        self._place(self.tmp / "rel" / "id_rel")
+        alias = self.tmp / "alias"
+        decoy = self._place(alias / "rel" / "id_rel")
+        for label, kp_arg, env_extra in (("-KeyPath", " -KeyPath '%s:rel\\id_rel'" % letter, {}),
+                                         ("MLV_UM_SSH_KEY", "", {"MLV_UM_SSH_KEY": "%s:rel\\id_rel" % letter})):
+            with self.subTest(case=label):
+                inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                         "Set-Location UmAlias:\\; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe'%s; exit $LASTEXITCODE") % (
+                    str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"),
+                    str(self.script).replace("'", "''"), kp_arg)
+                rc, out, text, _ = self._run_inner(inner, env_extra)
+                self.assertNotIn(str(decoy), out, "a drive-relative key was anchored to the PSDrive's folder\n" + text)
+                self.assertEqual(rc, 1, text)
+                self.assertIn("not resolved: drive-relative", text)
+
+    def test_H3_control_the_stall_seam_bites_in_key_resolution(self):
+        """Control for the stall rows: MLV_UM_SSH_TEST_STALL holds the bounded normalize wait, as a stalled share
+        would, and the call ends at the bound with exit 124. Without it the stall rows below could pass vacuously."""
+        self._place(self.explicit_key)
+        env ={"MLV_UM_SSH_TEST_STALL": "normalize=60000"}
+        inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, env)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertLess(elapsed, 2 + 20, text)
+
+    def test_H3_a_stalled_temp_folder_ends_the_call_at_the_bound(self):
+        """r4 pass on beeba7e6 A2 / advisory A2 (sibling :103): GetTempPath and the known_hosts folder creation ran
+        inline before the next deadline check, so a TEMP on a stalled share held the call past -TimeoutSeconds.
+        Each is a bounded task now: the stall ends the call with exit 124 and no ssh process is started."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        for stage, where in (("temp-path", "reading the temp folder"), ("temp-dir", "creating ")):
+            with self.subTest(stage=stage):
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"))
+                rc, out, text, elapsed = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": stage + "=60000"})
+                self.assertEqual(rc, 124, text)
+                self.assertIn("no ssh process was started", text)
+                self.assertIn(where, text)
+                self.assertLess(elapsed, 2 + 20, text)
+
+    def test_H3_a_stalled_receipt_write_cannot_hold_exit_124(self):
+        """r2 pass on 56023fc1 advisory A2 (= r3 A3, r4 advisory A2): after an ssh timeout the receipt Set-Content
+        ran with no deadline, so a stalled receipt share delayed exit 124. It gets a 2 s grace now and says so."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        receipt = self.tmp / "receipt.json"
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=60000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written within 2 s", text)
+        self.assertLess(elapsed, 2 + 2 + 20, text)
+        # The seam stalls the wait, not the open, so the file itself may exist; the call did not wait for it.
+        receipt.unlink(missing_ok=True)
+        with self.subTest(case="no stall: the receipt is still written"):
+            rc, out, text, elapsed = self._run_inner(inner)
+            self.assertEqual(rc, 124, text)
+            self.assertTrue(receipt.is_file(), text)
+            self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_H3_a_test_net_receipt_or_temp_share_cannot_hold_exit_124(self):
+        """The same two sites with real unreachable input (TEST-NET-1, RFC 5737; no host answers, no real share):
+        a stalled receipt share and a TEMP on it. A host whose stack fails the SMB call fast passes trivially."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        bound = 2
+        unc_dir = "\\\\192.0.2.1\\um-ssh-test\\"
+        cases = (("receipt", " -ReceiptPath '%sreceipt.json'" % unc_dir, {}),
+                 ("TEMP", "", {"TMP": unc_dir, "TEMP": unc_dir}))
+        for label, extra, env_extra in cases:
+            with self.subTest(case=label):
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s'%s; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"), bound,
+                    str(self.explicit_key).replace("'", "''"), extra)
+                rc, out, text, elapsed = self._run_inner(inner, env_extra)
+                self.assertEqual(rc, 124, text)
+                self.assertLess(elapsed, bound + 2 + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
 
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")

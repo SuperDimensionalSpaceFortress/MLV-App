@@ -25,8 +25,9 @@ param(
     # is 124. Default 3600 s: no tracked caller exists and the longest documented use is the
     # host profile bundle (duration not measured here); 1 h is a generous ceiling that still ends
     # a hang long before a 6 h task limit. A caller with a longer job passes a larger value.
-    # The bound also covers key resolution: reached before ssh starts, it exits 124 with the reason
-    # on stderr only (no ssh process exists, so there is no tree to kill and no receipt).
+    # The bound also covers key resolution and the known_hosts folder setup: reached before ssh starts, it
+    # exits 124 with the reason on stderr only (no ssh process exists, so there is no tree to kill and no
+    # receipt). After an ssh timeout the receipt write gets at most 2 s more, then exit 124 goes ahead.
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3600,
     # Test seams: the ssh executable, the private key and the timeout receipt location.
     [string]$SshPath = 'ssh.exe',
@@ -44,7 +45,7 @@ $budgetMs = [long]$TimeoutSeconds * 1000
 function Format-UmSshOneLine([string]$Text) { $Text -replace '[\p{Cc}\u2028\u2029]', '?' }
 # Re-read the clock after every bounded wait and before every step that could succeed or start ssh, so
 # a budget computed earlier can never go stale (adversary r1 pass 3 A2).
-function Test-UmSshExpired { $clock.ElapsedMilliseconds -ge $budgetMs }
+function Test-UmSshExpired([long]$DeadlineMs = $budgetMs) { $clock.ElapsedMilliseconds -ge $DeadlineMs }
 # A timeout before ssh starts reports on stderr only. It writes no receipt: no ssh process existed, and
 # receipt I/O to a stalled UNC path would itself outlive the bound (adversary r1 pass 3 A3/A4).
 function Exit-UmSshEarlyTimeout([string]$Where) {
@@ -59,14 +60,19 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # so a malformed USERPROFILE cannot throw before an earlier candidate is tried. A candidate is resolved
 # as the base Test-Path resolved it (against the PowerShell location, ~ = home), on Windows PowerShell
 # 5.1 and PowerShell 7 alike (adversary r1 pass 3 A1), and resolution itself never touches the disk.
-# The session's path API is used only for a spelling that needs it: relative, ~ or provider-qualified.
-# A UNC path or any single-letter drive path (X:\id, X:/id, X:id) is resolved as a string by the
-# one-argument GetFullPath: the session API would look the drive up and auto-mount a letter that is not
-# yet a PSDrive (a volume lookup a stalled share holds) before the bounded wait below (adversary r2 pass
-# on 56023fc1 A1). No drive census is taken either: listing the session's drives can enumerate and
-# auto-mount the same way (r3 pass on d0b41456 A1). A drive-relative path on the drive of the PowerShell
-# location is anchored to that location, as Test-Path did. A provider-qualified relative path is anchored
-# to the PowerShell location, never returned relative (advisory A2).
+# The session's path API is used only for a spelling that needs it: provider-qualified (FileSystem::x) or
+# on a named PSDrive (Temp:\id). Every other spelling is resolved as a string and normalized by the
+# one-argument GetFullPath: a UNC path, any single-letter drive path (X:\id, X:/id, X:id), a relative
+# path (rel\id, .\id, \id) and a home path (~\id). The session API would look the drive up and auto-mount
+# a letter that is not yet a PSDrive (a volume lookup a stalled share holds) before the bounded wait below
+# (adversary r2 pass on 56023fc1 A1; for ~ on a home drive mapped later, r4 pass on beeba7e6 A1). No drive
+# census is taken either: listing the session's drives can enumerate and auto-mount the same way (r3 pass
+# on d0b41456 A1). A relative or ~ path is anchored to the PowerShell location (and its provider's Home),
+# read from the current location only. A drive-relative path (C:rel\id) is anchored to that location only
+# when the location is on that same drive letter; under any other location (Temp:, HKLM:, D:\x) the drive's
+# own location is unknown without a drive lookup, so the path is refused (named in the not-found error),
+# never anchored to the wrong folder (r4 pass on 6334f3a9 A1). A provider-qualified relative path is
+# anchored to the PowerShell location, never returned relative (advisory A2).
 # The key file is never read, copied or moved; only its full path reaches ssh -i.
 # Normalization (GetFullPath) runs as a bounded task too, never inline: it expands an 8.3 name such as
 # ID_RSA~1 through GetLongPathNameW, which touches the disk (r3 pass on f04f839c A1).
@@ -77,12 +83,32 @@ $fullPathMethod = [System.IO.Path].GetMethod('GetFullPath', [Type[]]@([string]))
 function Resolve-UmSshKeyPath([string]$Path) {
     # An absolute filesystem spelling, not yet normalized, or '' when it is not a filesystem path.
     if ($Path -match '^[\\/]{2}' -or $Path -match '^[A-Za-z]:[\\/]') { return $Path }
+    # The current location only (its own drive, already in use; no other drive is looked up); '' when it is
+    # not a filesystem location.
+    $loc = $ExecutionContext.SessionState.Path.CurrentLocation
+    $here = if ($loc.Provider.Name -eq 'FileSystem') { [string]$loc.ProviderPath } else { '' }
     if ($Path -match '^[A-Za-z]:') {
-        $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        if ($here -match '^([A-Za-z]):' -and $Matches[1] -eq $Path.Substring(0, 1)) {
+        # Drive-relative: the location's PowerShell path names its drive (C:\x -> C, Temp:\ -> Temp).
+        if ($here -and $loc.Path -match '^([A-Za-z]):' -and $Matches[1] -eq $Path.Substring(0, 1)) {
             return $here.TrimEnd('\', '/') + '\' + $Path.Substring(2)
         }
-        return $Path
+        $script:refusal = 'drive-relative, and the PowerShell location is not on drive ' + $Path.Substring(0, 1) + ':'
+        return ''
+    }
+    if ($Path -eq '~' -or $Path -match '^~[\\/]') {
+        # Home, as Test-Path expanded it: the Home of the location's provider (FileSystem only).
+        $homeDir = if ($here) { [string]$loc.Provider.Home } else { '' }
+        if (-not $homeDir -or $homeDir.StartsWith('~')) { return '' }
+        return Resolve-UmSshKeyPath ($homeDir.TrimEnd('\', '/') + '\' + $Path.Substring(1).TrimStart('\', '/'))
+    }
+    if ($Path -notmatch '::' -and $Path -notmatch '^[^\\/:]+:') {
+        # Relative (rel\id, .\id) or rooted on the location's root (\id): anchored to the location.
+        if (-not $here) { return '' }
+        if ($Path -match '^[\\/]') {
+            if ($here -match '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $Path }
+            return ''
+        }
+        return $here.TrimEnd('\', '/') + '\' + $Path
     }
     $provider = $null; $drive = $null
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
@@ -98,21 +124,40 @@ function Resolve-UmSshKeyPath([string]$Path) {
     }
     return $here.TrimEnd('\', '/') + '\' + $full
 }
-function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method) {
+# Test seam (UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1): MLV_UM_SSH_TEST_STALL='<stage>=<ms>[,...]' makes the bounded
+# wait of that stage also wait for a <ms> delay, as a stalled share would. Stages: normalize, exists,
+# temp-path, temp-dir, receipt. Unset, it changes nothing; no real share is ever needed to test a stall.
+$stallMs = @{}
+if ($env:MLV_UM_SSH_TEST_STALL) {
+    foreach ($pair in ($env:MLV_UM_SSH_TEST_STALL -split ',')) {
+        if ($pair -match '^\s*([a-z-]+)=(\d{1,7})\s*$') { $stallMs[$Matches[1]] = [int]$Matches[2] }
+    }
+}
+function Wait-UmSshTask([System.Threading.Tasks.Task]$Task, [string]$Stage, [long]$DeadlineMs = $budgetMs) {
+    # Waits for work already started on a worker thread until $DeadlineMs on the call's clock: $true when it
+    # finished in time, $false when the deadline came first. Throws when the work threw.
+    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $DeadlineMs - $clock.ElapsedMilliseconds))
+    $check = $Task
+    if ($stallMs.ContainsKey($Stage)) {
+        $check = [System.Threading.Tasks.Task]::WhenAll([System.Threading.Tasks.Task[]]@($Task, [System.Threading.Tasks.Task]::Delay($stallMs[$Stage])))
+    }
+    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired $DeadlineMs)) { return $false }
+    return $true
+}
+function Invoke-UmSshBounded([Type]$FuncType, [string]$Arg, [System.Reflection.MethodInfo]$Method, [string]$Stage) {
     # Method(Arg) on a worker thread, bounded by what is left of -TimeoutSeconds: its result, or $null when
     # the bound ran out. Throws when Method throws.
-    $remainingMs = [int][Math]::Min([int]::MaxValue, [Math]::Max(0, $budgetMs - $clock.ElapsedMilliseconds))
-    $check = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate($FuncType, $Arg, $Method))
-    if (-not $check.Wait($remainingMs) -or (Test-UmSshExpired)) { return $null }
-    return $check.Result
+    $work = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate($FuncType, $Arg, $Method))
+    if (-not (Wait-UmSshTask $work $Stage)) { return $null }
+    return $work.Result
 }
 function Test-UmSshKeyFile([string]$Path) {
     # The full path when it is an existing file, '' when it is not, $null when the bound ran out.
     try { $raw = Resolve-UmSshKeyPath $Path } catch { return '' }
     if (-not $raw) { return '' }
-    try { $full = Invoke-UmSshBounded ([Func[string]]) $raw $fullPathMethod } catch { return '' }
+    try { $full = Invoke-UmSshBounded ([Func[string]]) $raw $fullPathMethod 'normalize' } catch { return '' }
     if ($null -eq $full) { return $null }
-    $exists = Invoke-UmSshBounded ([Func[bool]]) $full $existsMethod
+    $exists = Invoke-UmSshBounded ([Func[bool]]) $full $existsMethod 'exists'
     if ($null -eq $exists) { return $null }
     if ($exists) { return $full }
     return ''
@@ -133,10 +178,11 @@ if (-not $explicitKey -and -not $env:MLV_UM_SSH_KEY) { $tried.Add('MLV_UM_SSH_KE
 if (-not $explicitKey -and -not $env:USERPROFILE) { $tried.Add('USERPROFILE\.ssh\id_ed25519_fleet (USERPROFILE unset)') }
 foreach ($c in $candidates) {
     if (-not $c) { continue }
+    $refusal = ''
     $found = Test-UmSshKeyFile $c
     if ($null -eq $found) { Exit-UmSshEarlyTimeout "resolving the private key at $c" }
     if ($found) { $key = $found; break }
-    $tried.Add($c)
+    $tried.Add($(if ($refusal) { "$c (not resolved: $refusal)" } else { $c }))
 }
 # Written to stderr as one line (a throw's error view wraps long paths mid-name); exit 1 as the throw did.
 if (-not $key) { [Console]::Error.WriteLine((Format-UmSshOneLine ("um-ssh: private key not found; tried: " + ($tried -join '; ')))); exit 1 }
@@ -144,9 +190,23 @@ if (Test-UmSshExpired) { Exit-UmSshEarlyTimeout 'after resolving the private key
 if ($ResolveKeyOnly) { Write-Output $key; exit 0 }
 # Computed only after the key is resolved: GetTempPath normalizes like GetFullPath (r3 pass on f04f839c A1
 # sibling), and String-joined, since Join-Path looks the drive up and can auto-mount it (r3 sibling of A1).
-$khDir = [System.IO.Path]::GetTempPath().TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
-New-Item -ItemType Directory -Force -Path $khDir | Out-Null
-$kh   = Join-Path $khDir 'known_hosts'
+# Both the temp-path read and the folder creation run as bounded tasks under -TimeoutSeconds: a TEMP on a
+# stalled share ends the call with exit 124 instead of holding it (r4 pass on beeba7e6 A2, advisory A2).
+$tempPathMethod = [System.IO.Path].GetMethod('GetTempPath', [Type[]]@())
+$createDirMethod = [System.IO.Directory].GetMethod('CreateDirectory', [Type[]]@([string]))
+$tempWork = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $tempPathMethod))
+if (-not (Wait-UmSshTask $tempWork 'temp-path')) { Exit-UmSshEarlyTimeout 'reading the temp folder' }
+$khDir = $tempWork.Result.TrimEnd('\', '/') + '\mlv-app-ultra-magnus-ssh'
+try {
+    $dirWork = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[System.IO.DirectoryInfo]], $khDir, $createDirMethod))
+    $dirDone = Wait-UmSshTask $dirWork 'temp-dir'
+} catch {
+    # As New-Item -Force did: report it and go on (ssh then warns that it cannot record the host key).
+    $dirDone = $true
+    [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: could not create $khDir ($($_.Exception.GetBaseException().Message))"))
+}
+if (-not $dirDone) { Exit-UmSshEarlyTimeout "creating $khDir" }
+$kh   = $khDir + '\known_hosts'
 
 $sshArgs = @(
     '-i', $key,
@@ -182,6 +242,30 @@ function Stop-UmSshTree([System.Diagnostics.Process]$Proc) {
     & taskkill.exe /T /F /PID $Proc.Id *> $null   # MUT:tree-kill
     try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch { }
     try { [void]$Proc.WaitForExit(5000) } catch { }
+}
+
+# The timeout receipt is written after the budget is spent, so it gets its own short deadline instead of
+# none: open, write and close each run as a bounded task, and past $receiptGraceMs the call says so on
+# stderr and exits 124 without the receipt. A stalled receipt share can delay exit 124 by at most that
+# (adversary r2 pass on 56023fc1 advisory A2; r3 A3, r4 advisory A2). The path is resolved as the key is
+# (~, relative and drive-relative spellings as Set-Content took them), never through a drive lookup.
+$receiptGraceMs = 2000
+$fileCreateMethod = [System.IO.File].GetMethod('Create', [Type[]]@([string]))
+$disposeMethod = [System.IO.Stream].GetMethod('Dispose', [Type[]]@())
+function Write-UmSshReceipt([string]$Path, [string]$Text) {
+    $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
+    $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without it"
+    try { $full = Resolve-UmSshKeyPath $Path } catch { $full = '' }
+    if (-not $full) { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: not a filesystem path (path=$Path)")); return }
+    try {
+        $open = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[System.IO.FileStream]], $full, $fileCreateMethod))
+        if (-not (Wait-UmSshTask $open 'receipt' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
+        $fs = $open.Result
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes($Text)
+        if (-not (Wait-UmSshTask ($fs.WriteAsync($bytes, 0, $bytes.Length)) '' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
+        $close = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Action], $fs, $disposeMethod))
+        if (-not (Wait-UmSshTask $close '' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
+    } catch { }   # a failed receipt write never changes the exit code, as before
 }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -228,7 +312,7 @@ if ($timedOut) {
     $reason = "um-ssh TIMEOUT: wall-clock bound of $TimeoutSeconds s reached ($phase); ssh process tree killed (host=$HostName pid=$($proc.Id))"
     Stop-UmSshTree $proc
     [Console]::Error.WriteLine($reason)
-    if (-not $ReceiptPath) { $ReceiptPath = Join-Path $khDir 'um-ssh-last-timeout.json' }
+    if (-not $ReceiptPath) { $ReceiptPath = $khDir + '\um-ssh-last-timeout.json' }
     $receipt = [ordered]@{
         outcome        = 'timeout'
         reason         = $reason
@@ -237,7 +321,7 @@ if ($timedOut) {
         pid            = $proc.Id
         atUtc          = [DateTime]::UtcNow.ToString('o')
     }
-    try { ($receipt | ConvertTo-Json) | Set-Content -Path $ReceiptPath -Encoding ascii } catch { }
+    Write-UmSshReceipt $ReceiptPath (($receipt | ConvertTo-Json) + "`r`n")
     exit 124
 }
 $proc.WaitForExit()
