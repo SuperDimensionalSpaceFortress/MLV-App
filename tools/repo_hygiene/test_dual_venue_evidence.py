@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -6615,6 +6616,18 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0 look_assist_enabled", False, "named 2 times"),
             (rec + "look_assist_enabled=0 looK_assist_enabled=1", False, "named 2 times"),
             (rec + "look_assist_enabled:0", False, "not written as key=value"),
+            # r2 (pass 3 A1): two independent parity counts both read even here, yet the token sits in an open '...' span; ONE left-to-right scan sees it
+            (rec + "diagnostic=\"'\"' look_assist_enabled=0 end'", False, "quoted span"),
+            (rec + "a='\"' b=\"'\" look_assist_enabled=0", True, ""),
+            (rec + "a=\"'\" look_assist_enabled=0 b='x'", True, ""),
+            # r2 (pass 3 A2): a source path that merely contains assist_enabled is no second field; only a field-shaped key ending in it counts
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/assist_enabled/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 path=C:/x/assist_enabled/y.cpp", True, ""),
+            # the U+212A Kelvin homoglyph row stays refused: a field-shaped key outside quotes that ends in assist_enabled counts as a mention
+            (rec + "loo\u212a_assist_enabled=0", False, "spelled"),
+            (rec + "loo\u212a_assist_enabled=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 loo\u212a_assist_enabled :1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/build/loo\u212a_assist_enabled/x.cpp:1)", True, ""),
         ]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"
@@ -6635,6 +6648,48 @@ class LookAssistEvidenceTests(unittest.TestCase):
             with self.subTest(line=line, culture=("invariant", "tr-TR")[k // len(cases)]):
                 self.assertIs(v["off"], off)
                 self.assertIn(needle, v["reason"])
+
+    def test_the_gui_smoke_off_gate_quote_scanner_matches_a_reference_state_machine(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (pass 3 A1, generated inputs): Get-GuiSmokeQuoteStates is ONE left-to-right scan (none -> opened by
+        " or ' -> closed only by the same char). Random quote/token strings are checked against a reference state machine at every index, and the
+        gate never reads a look_assist_enabled=0 token as off when the reference says it sits inside a quoted span."""
+        def reference(text: str) -> list[int]:
+            states, state = [0], 0
+            for ch in text:
+                if state == 0:
+                    if ch in "\"'":
+                        state = ord(ch)
+                elif ord(ch) == state:
+                    state = 0
+                states.append(state)
+            return states
+
+        rng = random.Random(20261202)
+        alphabet = ["\"", "'", " ", "a", "b=", "=", "x"]
+        texts = ["", "\"", "'", "\"'\"'", "'\"'\""] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 24))) for _ in range(300)]
+        token = " look_assist_enabled=0"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "texts.json"
+            path.write_text(json.dumps(texts), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$texts = Get-Content -Raw -LiteralPath $env:LA_OFF_TEXTS -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $texts | ForEach-Object { $t = [string]$_; [pscustomobject]@{ states = @(Get-GuiSmokeQuoteStates -Text $t); "
+                      f"off = [bool](Test-GuiSmokeLookAssistOff -Line ($t + '{token}')).off }} }} }}) | ConvertTo-Json -Compress -Depth 3 -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_TEXTS": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(len(out), 2 * len(texts))
+        offs = 0
+        for k, v in enumerate(out):
+            text = texts[k % len(texts)]
+            with self.subTest(text=text, culture=("invariant", "tr-TR")[k // len(texts)]):
+                self.assertEqual(list(v["states"]), reference(text))
+                if reference(text)[-1] != 0:
+                    self.assertFalse(v["off"])
+                offs += bool(v["off"])
+        self.assertGreater(offs, 0, "the generated set never produced an off verdict, so the soundness check proved nothing")
 
 
 @requires_windows_pwsh

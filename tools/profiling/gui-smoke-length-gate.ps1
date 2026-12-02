@@ -691,6 +691,51 @@ function Get-GuiSmokeAbsentReceiptFields {
     return $missing
 }
 
+function Get-GuiSmokeQuoteStates {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 3 A1): ONE left-to-right scan of -Text. The state starts at none (0); outside a span,
+    a '"' (34) or "'" (39) opens one; inside a span, only the SAME char closes it. Returns Text.Length + 1 ints: element k is the state BEFORE
+    index k (element Text.Length is the state at the end). Ordinal, culture-free (chars compared by code, never by PowerShell -eq).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ($null -eq $Text) { $Text = '' }
+    $states = [int[]]::new($Text.Length + 1)
+    $open = 0
+    for ($k = 0; $k -lt $Text.Length; $k++) {
+        $code = [int]$Text[$k]
+        if ($open -eq 0) { if ($code -eq 34 -or $code -eq 39) { $open = $code } }
+        elseif ($code -eq $open) { $open = 0 }
+        $states[$k + 1] = $open
+    }
+    $states
+}
+
+function Get-GuiSmokeUnquotedFieldKeys {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r2 (adversary pass 3 A2): every FIELD-SHAPED token of -Text, as [pscustomobject]@{ start; key }. A field
+    starts outside every quoted span (-States from Get-GuiSmokeQuoteStates) at the line start or after whitespace, on a char that is neither
+    whitespace nor a quote; its key part runs up to the first whitespace, '=', ':' or quote. A source path "(C:/build/assist_enabled/x.cpp:1)"
+    has the key part "(C", so it is no mention of a key that ends in assist_enabled.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int[]]$States)
+    if ([string]::IsNullOrEmpty($Text)) { return }
+    if ($null -eq $States -or $States.Count -ne $Text.Length + 1) { $States = @(Get-GuiSmokeQuoteStates -Text $Text) }
+    for ($k = 0; $k -lt $Text.Length; $k++) {
+        $code = [int]$Text[$k]
+        if ($States[$k] -ne 0 -or [char]::IsWhiteSpace($Text[$k]) -or $code -eq 34 -or $code -eq 39) { continue }
+        if ($k -gt 0 -and -not [char]::IsWhiteSpace($Text[$k - 1])) { continue }
+        $end = $k
+        while ($end -lt $Text.Length) {
+            $c = [int]$Text[$end]
+            if ([char]::IsWhiteSpace($Text[$end]) -or $c -eq 61 -or $c -eq 58 -or $c -eq 34 -or $c -eq 39) { break }
+            $end++
+        }
+        [pscustomobject]@{ start = $k; key = $Text.Substring($k, $end - $k) }
+    }
+}
+
 function Test-GuiSmokeLookAssistOff {
     <#
     .SYNOPSIS
@@ -704,24 +749,28 @@ function Test-GuiSmokeLookAssistOff {
     # r1b pass 2 (A1 tr-TR, A2 quoted span, A3 a mention without "="): every count and comparison is ORDINAL (no culture, no regex IgnoreCase),
     # any mention counts whatever follows it (=, :, " =", nothing), and the one mention must be a bare field: preceded by whitespace or the line
     # start, outside any quoted span ("..." or '...') of the text before it.
+    # r2 (pass 3 A1): the quoted-span test is ONE left-to-right scan (Get-GuiSmokeQuoteStates), not two independent parity counts, which both read
+    # even for diagnostic="'"' look_assist_enabled=0 end'. r2 (pass 3 A2): the bare 'assist_enabled' needle also counted a source path such as
+    # (C:/build/assist_enabled/MainWindow.cpp:10716); now a second mention is look_assist_enabled anywhere (any case, quoted or not) or a
+    # FIELD-SHAPED key outside every quoted span whose key part ends in assist_enabled (which keeps a U+212A Kelvin homoglyph key refused).
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
     $oic = [StringComparison]::OrdinalIgnoreCase
-    $counts = foreach ($needle in @('look_assist_enabled', 'assist_enabled')) {
-        $n = 0; $at = $Line.IndexOf($needle, $oic)
-        while ($at -ge 0) { $n++; $at = $Line.IndexOf($needle, $at + 1, $oic) }
-        $n
-    }
-    if ($counts[0] -eq 0 -and $counts[1] -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
-    if ($counts[0] -ne 1 -or $counts[1] -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $([Math]::Max($counts[0], $counts[1])) times" } }
+    $lookCount = 0; $at = $Line.IndexOf('look_assist_enabled', $oic)
+    while ($at -ge 0) { $lookCount++; $at = $Line.IndexOf('look_assist_enabled', $at + 1, $oic) }
+    $states = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line)
+    $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object { $_.key.EndsWith('assist_enabled', $oic) })
+    if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
+    $named = [Math]::Max($lookCount, $fieldKeys.Count)
+    if ($named -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $named times" } }
+    if ($lookCount -eq 0) { return [pscustomobject]@{ off = $false; reason = "the key is spelled $($fieldKeys[0].key), not look_assist_enabled" } }
     $i = $Line.IndexOf('look_assist_enabled', $oic)
     $key = $Line.Substring($i, 19)
     if (-not [string]::Equals($key, 'look_assist_enabled', [StringComparison]::Ordinal)) {
         return [pscustomobject]@{ off = $false; reason = "the key is spelled $key, not look_assist_enabled" }
     }
     if ($i -gt 0 -and -not [char]::IsWhiteSpace($Line[$i - 1])) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is not a field (preceded by '$($Line[$i - 1])')" } }
-    $before = $Line.Substring(0, $i)
-    if ((($before.Length - $before.Replace('"', '').Length) % 2) -ne 0 -or (($before.Length - $before.Replace("'", '').Length) % 2) -ne 0) {
+    if ($states[$i] -ne 0) {
         return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled sits inside a quoted span, so it is no field of the record' }
     }
     $rest = $Line.Substring($i + 19)
