@@ -642,7 +642,9 @@ TEST(BatchRunnerCli, AClipsOwnReceiptWinsOverAJobReceiptThatCannotBeLoaded)
     }
     ASSERT_EQ(1, exitCode);
     const QString text2 = readText(log2);
-    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] FAIL needsjob ")).size());
+    /* a clip whose job setup failed is reported by its file's base name (its job name is only taken once set up) */
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] FAIL tiny_dual_iso ")).size());
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] ERROR: Receipt file not found: ")).size());
     ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] DONE own ")).size());
     ASSERT_TRUE(!QFileInfo(QDir(out2).filePath(QStringLiteral("needsjob"))).exists());
 
