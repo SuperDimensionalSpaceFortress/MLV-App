@@ -424,7 +424,9 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         cases = [
             ("env rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":\\um_r3_env_marker\\id"}),
             ("explicit rooted", ["-Command", "x", "-KeyPath", letter + ":\\um_r3_kp_marker\\id"], {}),
-            ("explicit drive-relative", ["-Command", "x", "-KeyPath", letter + ":um_r3_drel_marker_id"], {}),
+            # HARDEN-1: a drive-relative path on a letter that is not the location's drive now goes to the session
+            # API on a bounded worker (only the session knows that drive's location); test_H4_a_stalled_session_
+            # lookup_ends_by_the_bound pins that bound, so the drive-relative case left this negative list.
             ("env forward-slash rooted", ["-Command", "x"], {"MLV_UM_SSH_KEY": letter + ":/um_r3_fwd_marker/id"}),
             ("explicit UNC", ["-Command", "x", "-KeyPath", unc], {}),
             ("env UNC", ["-Command", "x"], {"MLV_UM_SSH_KEY": unc}),
@@ -609,10 +611,10 @@ class UmSshKeyFallbackTests(unittest.TestCase):
     def test_H2_a_drive_relative_key_under_another_drive_location_is_never_misanchored(self):
         """r4 pass on 6334f3a9 A1 (+ siblings :85, :128): with the location on a named PSDrive (Temp:, here
         UmAlias:) whose folder is on C:, 'C:rel\\id' was anchored to that drive's folder, so a decoy there was
-        chosen while Test-Path meant C:'s own location. C:'s location cannot be read without a drive lookup, so
-        the path is refused and named; it is never anchored to the wrong folder."""
+        chosen while Test-Path meant C:'s own location (here <tmp>, set before the PSDrive). Only the session knows
+        C:'s location, so the session API answers it on a bounded worker: the real file wins, never the decoy."""
         letter = str(self.tmp)[0]
-        self._place(self.tmp / "rel" / "id_rel")
+        real = self._place(self.tmp / "rel" / "id_rel")
         alias = self.tmp / "alias"
         decoy = self._place(alias / "rel" / "id_rel")
         for label, kp_arg, env_extra in (("-KeyPath", " -KeyPath '%s:rel\\id_rel'" % letter, {}),
@@ -624,8 +626,79 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                     str(self.script).replace("'", "''"), kp_arg)
                 rc, out, text, _ = self._run_inner(inner, env_extra)
                 self.assertNotIn(str(decoy), out, "a drive-relative key was anchored to the PSDrive's folder\n" + text)
-                self.assertEqual(rc, 1, text)
-                self.assertIn("not resolved: drive-relative", text)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(out, str(real), text)
+
+    def _under_alias(self, script_tail, sub="", env_extra=None):
+        """Run um-ssh from a location on a FileSystem PSDrive UmAlias rooted at <tmp>\\alias (C: keeps <tmp>)."""
+        alias = self.tmp / "alias"
+        (alias / sub).mkdir(parents=True, exist_ok=True)
+        inner = ("Set-Location -LiteralPath '%s'; New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                 "Set-Location 'UmAlias:\\%s'; & '%s' %s; exit $LASTEXITCODE") % (
+            str(self.tmp).replace("'", "''"), str(alias).replace("'", "''"), sub,
+            str(self.script).replace("'", "''"), script_tail)
+        return self._run_inner(inner, env_extra)
+
+    def test_H4_a_root_relative_key_is_anchored_to_the_psdrive_root(self):
+        """HARDEN-1 pass on b0ceeff6 A1: '\\id' under UmAlias:\\sub (rooted at <tmp>\\alias) was anchored to the
+        provider root (C:\\id); Test-Path anchored it to the PSDrive's root (<tmp>\\alias\\id)."""
+        key = self._place(self.tmp / "alias" / "um_h4_id")
+        rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '\\um_h4_id'", sub="sub")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(key), text)
+
+    def test_H4_a_drive_relative_receipt_keeps_its_set_content_meaning(self):
+        """HARDEN-1 pass on b0ceeff6 A2: -ReceiptPath 'C:timeout.json' under a location on another drive was
+        refused; Set-Content wrote it under C:'s own location. The bounded session lookup restores that."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        letter = str(self.tmp)[0]
+        rc, out, text, _ = self._under_alias("-Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s:um-h4-receipt.json'" % (
+            str(fake_ssh).replace("'", "''"), str(self.explicit_key).replace("'", "''"), letter))
+        self.assertEqual(rc, 124, text)
+        receipt = self.tmp / "um-h4-receipt.json"
+        self.assertTrue(receipt.is_file(), text)
+        self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+        self.assertFalse((self.tmp / "alias" / "um-h4-receipt.json").exists(), text)
+
+    def test_H4_a_late_receipt_open_leaves_no_handle_behind(self):
+        """HARDEN-1 pass on b0ceeff6 A3: an open that finished after the 2 s grace left its FileStream undisposed,
+        holding the receipt exclusively in a long-lived host. The writer now owns open..close, so once the late
+        write lands the file can be opened exclusively and holds the full receipt."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        receipt = self.tmp / "um-h4-late.json"
+        inner = ("& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; $rc = $LASTEXITCODE; "
+                 "Start-Sleep -Seconds 4; "
+                 "try { $fs = [System.IO.File]::Open('%s', 'Open', 'ReadWrite', 'None'); $fs.Dispose(); 'EXCLUSIVE-OK' } "
+                 "catch { 'EXCLUSIVE-FAIL ' + $_.Exception.GetBaseException().Message }; exit $rc") % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"), str(receipt).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=3000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written within 2 s", text)
+        self.assertIn("EXCLUSIVE-OK", text)
+        self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_H4_a_non_ascii_digit_in_the_stall_seam_is_ignored(self):
+        """HARDEN-1 pass on b0ceeff6 A4: \\d matched U+0661 and the [int] cast then threw before resolution."""
+        self._place(self.explicit_key)
+        inner = "$ErrorActionPreference = 'Stop'; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt=\u0661"})
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(out, str(self.explicit_key), text)
+
+    def test_H4_a_stalled_session_lookup_ends_by_the_bound(self):
+        """The bounded session lookup (drive-relative key under another drive's location) is held by the seam as
+        a stalled auto-mount would be: the call ends at the bound with exit 124."""
+        letter = str(self.tmp)[0]
+        rc, out, text, elapsed = self._under_alias(
+            "-Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath '%s:rel\\id_rel'" % letter,
+            env_extra={"MLV_UM_SSH_TEST_STALL": "session-path=60000"})
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertLess(elapsed, 2 + 20, text)
 
     def test_H3_control_the_stall_seam_bites_in_key_resolution(self):
         """Control for the stall rows: MLV_UM_SSH_TEST_STALL holds the bounded normalize wait, as a stalled share
