@@ -158,6 +158,13 @@ typedef struct
     int gpu_export_allocated_bytes_valid;
     uint64_t gpu_export_allocated_bytes;
     int gpu_export_skip_code;
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this frame's GPU recon configure outcome (llrpGpuExportTelemetry_t) */
+    int gpu_recon_configure_evaluated;
+    int gpu_recon_cache_hit;
+    int gpu_recon_set_iso_pattern;
+    int gpu_recon_set_clip_reason;
+    int gpu_recon_set_luts;
+    int gpu_recon_configure_failed;
     int dng_compress_bytes_valid;
     uint64_t dng_compress_input_bytes;
     uint64_t dng_compress_output_bytes;
@@ -225,6 +232,18 @@ static const char * export_profile_gpu_export_skip_reason(int skip_code)
         case LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION:
                                                             return "unsupported_interpolation";
         default:                                        return "unknown";
+    }
+}
+
+static const char * export_profile_gpu_recon_set_clip_reason(int reason)
+{
+    switch(reason)
+    {
+        case LLRP_GPU_RECON_SET_CLIP_REASON_FIRST:   return "first";
+        case LLRP_GPU_RECON_SET_CLIP_REASON_DIMS:    return "dims";
+        case LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN: return "pattern";
+        case LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS:  return "levels";
+        default:                                     return "none";
     }
 }
 
@@ -623,6 +642,16 @@ static void export_profile_note_gpu_export_telemetry(exportProfileFrame_t * fram
         telemetry.allocated_bytes_valid ? 1 : 0;
     frame->gpu_export_allocated_bytes = telemetry.allocated_bytes;
     frame->gpu_export_skip_code = telemetry.skip_code;
+    frame->gpu_recon_configure_evaluated = telemetry.configure_evaluated ? 1 : 0;
+    frame->gpu_recon_cache_hit = telemetry.cache_hit ? 1 : 0;
+    frame->gpu_recon_set_iso_pattern = telemetry.set_iso_pattern ? 1 : 0;
+    frame->gpu_recon_set_clip_reason =
+        (telemetry.set_clip_reason > LLRP_GPU_RECON_SET_CLIP_REASON_NONE
+      && telemetry.set_clip_reason < LLRP_GPU_RECON_SET_CLIP_REASON_COUNT)
+            ? telemetry.set_clip_reason
+            : LLRP_GPU_RECON_SET_CLIP_REASON_NONE;
+    frame->gpu_recon_set_luts = telemetry.set_luts ? 1 : 0;
+    frame->gpu_recon_configure_failed = telemetry.configure_failed ? 1 : 0;
 }
 
 static void export_profile_note_dng_compress_bytes(exportProfileFrame_t * frame,
@@ -1101,6 +1130,13 @@ static void export_profile_write_json(void)
     unsigned gpu_export_skipped_frames = 0;
     unsigned gpu_export_skip_counts[LLRP_GPU_EXPORT_SKIP_COUNT] = {0};
     uint64_t gpu_export_max_allocated_bytes = 0;
+    unsigned gpu_recon_configure_evaluated_frames = 0;
+    unsigned gpu_recon_cache_hit_frames = 0;
+    unsigned gpu_recon_set_iso_pattern_frames = 0;
+    unsigned gpu_recon_set_clip_frames = 0;
+    unsigned gpu_recon_set_clip_reason_counts[LLRP_GPU_RECON_SET_CLIP_REASON_COUNT] = {0};
+    unsigned gpu_recon_set_luts_frames = 0;
+    unsigned gpu_recon_configure_failed_frames = 0;
     unsigned dng_compress_bytes_valid_frames = 0;
     uint64_t dng_compress_input_bytes_total = 0;
     uint64_t dng_compress_output_bytes_total = 0;
@@ -1139,6 +1175,17 @@ static void export_profile_write_json(void)
                 gpu_export_max_allocated_bytes = frame->gpu_export_allocated_bytes;
             }
         }
+        if(frame->gpu_recon_configure_evaluated) gpu_recon_configure_evaluated_frames++;
+        if(frame->gpu_recon_cache_hit) gpu_recon_cache_hit_frames++;
+        if(frame->gpu_recon_set_iso_pattern) gpu_recon_set_iso_pattern_frames++;
+        if(frame->gpu_recon_set_clip_reason > LLRP_GPU_RECON_SET_CLIP_REASON_NONE
+        && frame->gpu_recon_set_clip_reason < LLRP_GPU_RECON_SET_CLIP_REASON_COUNT)
+        {
+            gpu_recon_set_clip_frames++;
+            gpu_recon_set_clip_reason_counts[frame->gpu_recon_set_clip_reason]++;
+        }
+        if(frame->gpu_recon_set_luts) gpu_recon_set_luts_frames++;
+        if(frame->gpu_recon_configure_failed) gpu_recon_configure_failed_frames++;
         if(frame->dng_compress_bytes_valid)
         {
             dng_compress_bytes_valid_frames++;
@@ -1249,6 +1296,37 @@ static void export_profile_write_json(void)
     }
     fputs("},\n", file);
     fprintf(file,
+            "  \"gpu_recon_configure_evaluated_frames\":%u,\n",
+            gpu_recon_configure_evaluated_frames);
+    fprintf(file,
+            "  \"gpu_recon_cache_hit_frames\":%u,\n",
+            gpu_recon_cache_hit_frames);
+    fprintf(file,
+            "  \"gpu_recon_set_iso_pattern_frames\":%u,\n",
+            gpu_recon_set_iso_pattern_frames);
+    fprintf(file,
+            "  \"gpu_recon_set_clip_frames\":%u,\n",
+            gpu_recon_set_clip_frames);
+    fputs("  \"gpu_recon_set_clip_reason_counts\":{", file);
+    for(int reason = LLRP_GPU_RECON_SET_CLIP_REASON_FIRST;
+        reason < LLRP_GPU_RECON_SET_CLIP_REASON_COUNT;
+        reason++)
+    {
+        if(reason > LLRP_GPU_RECON_SET_CLIP_REASON_FIRST)
+        {
+            fputs(",", file);
+        }
+        export_profile_write_json_string(file, export_profile_gpu_recon_set_clip_reason(reason));
+        fprintf(file, ":%u", gpu_recon_set_clip_reason_counts[reason]);
+    }
+    fputs("},\n", file);
+    fprintf(file,
+            "  \"gpu_recon_set_luts_frames\":%u,\n",
+            gpu_recon_set_luts_frames);
+    fprintf(file,
+            "  \"gpu_recon_configure_failed_frames\":%u,\n",
+            gpu_recon_configure_failed_frames);
+    fprintf(file,
             "  \"dng_compress_bytes_valid_frames\":%u,\n",
             dng_compress_bytes_valid_frames);
     fprintf(file,
@@ -1336,6 +1414,21 @@ static void export_profile_write_json(void)
                 frame->gpu_export_skip_code);
         export_profile_write_json_string(file,
             export_profile_gpu_export_skip_reason(frame->gpu_export_skip_code));
+        fprintf(file,
+                ",\"gpu_recon_configure_evaluated\":%s"
+                ",\"gpu_recon_cache_hit\":%s"
+                ",\"gpu_recon_set_iso_pattern\":%s"
+                ",\"gpu_recon_set_clip_reason\":",
+                frame->gpu_recon_configure_evaluated ? "true" : "false",
+                frame->gpu_recon_cache_hit ? "true" : "false",
+                frame->gpu_recon_set_iso_pattern ? "true" : "false");
+        export_profile_write_json_string(file,
+            export_profile_gpu_recon_set_clip_reason(frame->gpu_recon_set_clip_reason));
+        fprintf(file,
+                ",\"gpu_recon_set_luts\":%s"
+                ",\"gpu_recon_configure_failed\":%s",
+                frame->gpu_recon_set_luts ? "true" : "false",
+                frame->gpu_recon_configure_failed ? "true" : "false");
         fprintf(file,
                 ",\"dng_compress_bytes_valid\":%s"
                 ",\"dng_compress_input_bytes\":%llu"

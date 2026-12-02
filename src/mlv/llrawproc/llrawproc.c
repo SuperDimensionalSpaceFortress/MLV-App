@@ -356,9 +356,24 @@ static MLV_THREAD_LOCAL llrpGpuPlaybackReconPreuploadStatus_t
  * calls, kept for the calling thread (0 when the run needed neither). Read only by the paused warm run's log line. */
 static MLV_THREAD_LOCAL double g_llrawproc_gpu_last_set_clip_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_gpu_last_set_luts_ms = 0.0;
+/* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: the configure outcome of the calling thread's latest run_backend() call
+ * (any route), reset at its entry like the two timings above. The export route copies it right after its own run
+ * into g_llrawproc_gpu_export_last_configure, so a later playback run on the thread never changes what an export
+ * frame reports. Independent of the process-wide configure counts and their take-and-clear (playback warm gate). */
+typedef struct
+{
+    int evaluated;
+    int set_iso_pattern;
+    int set_clip_reason;    /* llrpGpuReconSetClipReason_t */
+    int set_luts;
+    int failed;
+} llrawprocGpuReconConfigureOutcome_t;
+static MLV_THREAD_LOCAL llrawprocGpuReconConfigureOutcome_t g_llrawproc_gpu_last_run_configure_outcome = {0};
+static MLV_THREAD_LOCAL llrawprocGpuReconConfigureOutcome_t g_llrawproc_gpu_export_last_configure = {0};
 
 static void llrawproc_gpu_export_reset_last_run_state(void)
 {
+    memset(&g_llrawproc_gpu_export_last_configure, 0, sizeof(g_llrawproc_gpu_export_last_configure));
     g_llrawproc_gpu_export_last_run_attempted = 0;
     g_llrawproc_gpu_export_last_run_rc = 0;
     g_llrawproc_gpu_export_last_replaced = 0;
@@ -817,6 +832,15 @@ void llrpGetLastGpuExportTelemetry(llrpGpuExportTelemetry_t * telemetry)
         g_llrawproc_gpu_export_last_allocated_bytes_valid;
     telemetry->allocated_bytes = g_llrawproc_gpu_export_last_allocated_bytes;
     telemetry->skip_code = g_llrawproc_gpu_export_last_skip_code;
+    telemetry->configure_evaluated = g_llrawproc_gpu_export_last_configure.evaluated;
+    telemetry->set_iso_pattern = g_llrawproc_gpu_export_last_configure.set_iso_pattern;
+    telemetry->set_clip_reason = g_llrawproc_gpu_export_last_configure.set_clip_reason;
+    telemetry->set_luts = g_llrawproc_gpu_export_last_configure.set_luts;
+    telemetry->configure_failed = g_llrawproc_gpu_export_last_configure.failed;
+    telemetry->cache_hit = telemetry->configure_evaluated
+        && !telemetry->set_iso_pattern
+        && telemetry->set_clip_reason == LLRP_GPU_RECON_SET_CLIP_REASON_NONE
+        && !telemetry->set_luts;
 }
 
 #if defined(_WIN32)
@@ -2922,6 +2946,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     int set_luts_rc = 0;
     int set_clip_called = 0;
     const char * set_clip_changed = "none";
+    int set_clip_reason = LLRP_GPU_RECON_SET_CLIP_REASON_NONE;   /* set_clip_changed, as its enum */
     int set_luts_called = 0;
     /* DUALISO-CONFIGURE-CACHE-1: the pattern-only configure. */
     int set_pattern_called = 0;
@@ -2958,6 +2983,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     if(retained_out) memset(retained_out, 0, sizeof(*retained_out));
     g_llrawproc_gpu_last_set_clip_ms = 0.0;
     g_llrawproc_gpu_last_set_luts_ms = 0.0;
+    memset(&g_llrawproc_gpu_last_run_configure_outcome, 0, sizeof(g_llrawproc_gpu_last_run_configure_outcome));
     /* GPU-DEVICE-LOSS-SELF-HEAL-1: after a device loss no CUDA call is made on
      * any thread; checked before any lock or backend access (the fast path),
      * and again once the backend mutex is held (r6). */
@@ -3114,12 +3140,27 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     }
     if(need_set_clip)
     {
-        if(!g->clip_configured) set_clip_changed = "first";
+        if(!g->clip_configured)
+        {
+            set_clip_changed = "first";
+            set_clip_reason = LLRP_GPU_RECON_SET_CLIP_REASON_FIRST;
+        }
         else if(g->configured_clip.width != clip.width
-             || g->configured_clip.height != clip.height) set_clip_changed = "dims";
+             || g->configured_clip.height != clip.height)
+        {
+            set_clip_changed = "dims";
+            set_clip_reason = LLRP_GPU_RECON_SET_CLIP_REASON_DIMS;
+        }
         else if(memcmp(g->configured_clip.is_bright, clip.is_bright, sizeof(clip.is_bright)) != 0)
+        {
             set_clip_changed = "pattern";
-        else set_clip_changed = "levels";
+            set_clip_reason = LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN;
+        }
+        else
+        {
+            set_clip_changed = "levels";
+            set_clip_reason = LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS;
+        }
         llrawprocGpuStageTelemetryEvent_t * set_clip_event = NULL;
         if(telemetry_sink)
         {
@@ -3181,6 +3222,16 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
             g->luts_configured = 0;
         }
     }
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this run reached the configure decision (no refusal above); what it
+     * called, from the locals the calls already set. A refused set_iso_pattern that fell back to set_clip has both. */
+    g_llrawproc_gpu_last_run_configure_outcome.evaluated = 1;
+    g_llrawproc_gpu_last_run_configure_outcome.set_iso_pattern = set_pattern_called;
+    g_llrawproc_gpu_last_run_configure_outcome.set_clip_reason = set_clip_called ? set_clip_reason
+                                                                                 : LLRP_GPU_RECON_SET_CLIP_REASON_NONE;
+    g_llrawproc_gpu_last_run_configure_outcome.set_luts = set_luts_called;
+    g_llrawproc_gpu_last_run_configure_outcome.failed = (set_pattern_called && set_pattern_rc != 0)
+                                                     || (set_clip_called && set_clip_rc != 0)
+                                                     || (set_luts_called && set_luts_rc != 0);
     if(rc == 0 && g->set_reduced_iso_notch)
     {
         /* Sticky in the backend, 1 only for reduced dims: told once per change, not once per run. */
@@ -3620,6 +3671,7 @@ static int llrawproc_gpu_export_try_replace(uint16_t * cpu_output,
                                         &allocated_bytes,
                                         &allocated_bytes_valid,
                                         NULL);
+    g_llrawproc_gpu_export_last_configure = g_llrawproc_gpu_last_run_configure_outcome;
     g_llrawproc_gpu_export_last_run_rc = rc;
     if(allocated_bytes_valid)
     {
@@ -3718,6 +3770,7 @@ static int llrawproc_gpu_export_try_trusted(const dualiso_gpu_recon_state_t * st
                                         &allocated_bytes,
                                         &allocated_bytes_valid,
                                         NULL);
+    g_llrawproc_gpu_export_last_configure = g_llrawproc_gpu_last_run_configure_outcome;
     g_llrawproc_gpu_export_last_run_rc = rc;
     if(allocated_bytes_valid)
     {
@@ -4181,7 +4234,40 @@ int llrpGpuPlaybackReconRunCpu16Probe(const llrpGpuPlaybackReconState_t * state,
                                            NULL,
                                            0);
 }
+
+/* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 test-only: one trusted export run (llrawproc_gpu_export_try_trusted,
+ * under its own MLVAPP_GPU_EXPORT / MLVAPP_GPU_EXPORT_TRUSTED opt-ins) on a public state, so a test reads that
+ * run's llrpGetLastGpuExportTelemetry. Returns try_trusted's result (0 also for a state that does not convert). */
+int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                           const uint16_t * raw_input_bayer14,
+                                           size_t raw_image_size,
+                                           uint16_t * output_bayer16);
+int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                           const uint16_t * raw_input_bayer14,
+                                           size_t raw_image_size,
+                                           uint16_t * output_bayer16)
+{
+    dualiso_gpu_recon_state_t private_state;
+    if(!llrawproc_gpu_playback_dualiso_state_from_public(state, &private_state)) return 0;
+    return llrawproc_gpu_export_try_trusted(&private_state, raw_input_bayer14, output_bayer16, raw_image_size);
+}
 #else
+int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                           const uint16_t * raw_input_bayer14,
+                                           size_t raw_image_size,
+                                           uint16_t * output_bayer16);
+int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                           const uint16_t * raw_input_bayer14,
+                                           size_t raw_image_size,
+                                           uint16_t * output_bayer16)
+{
+    (void)state;
+    (void)raw_input_bayer14;
+    (void)raw_image_size;
+    (void)output_bayer16;
+    return 0;
+}
+
 static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
 {
     (void)prefer_playback_dll;
