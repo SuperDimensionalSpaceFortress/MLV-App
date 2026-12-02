@@ -531,7 +531,8 @@ static int runBatch(QCoreApplication &app)
     /* BATCH-CLI-JOB-FILE-PROGRESS-JSON-1: --job expands into the flags it means before parsing, so every
      * existing check (and its exit code) applies to a job exactly as to typed flags. */
     QStringList batchArgs = app.arguments();
-    if( batchArgs.contains( QStringLiteral("--progress-json") ) )
+    /* r4 B1: read by this parser, never a raw scan, so "--log --progress-json" names a log file */
+    if( BatchRunner::progressJsonRequested( batchArgs, &parser ) )
     {
         /* INAPP-BATCH-SPLIT-B-RUNNER-1: stdout is set aside for the events (BatchProgressJson), and BatchLogger
          * hands every runner line to the translator through its progress sink. A stdout that cannot be set aside
@@ -541,10 +542,10 @@ static int runBatch(QCoreApplication &app)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: --progress-json could not set stdout aside for the event stream.\n"));
             return 2;
         }
-        BatchLogger::setProgressSink( &BatchProgressJson::emitText );
+        BatchLogger::setProgressSink( &BatchProgressJson::emitText, &BatchProgressJson::emitRecord );
     }
     {
-        const int jobExit = BatchRunner::expandJobArguments( &batchArgs );
+        const int jobExit = BatchRunner::expandJobArguments( &batchArgs, &parser );
         if( jobExit != 0 ) return jobExit;
     }
 

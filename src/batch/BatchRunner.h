@@ -2,6 +2,7 @@
 #define BATCHRUNNER_H
 
 #include <QAtomicInt>
+#include <QByteArray>
 #include <QString>
 #include <QStringList>
 #include "BatchRenderedVideoPlan.h"
@@ -11,6 +12,7 @@
 #include <cstdint>
 
 class ReceiptSettings;
+class QCommandLineParser;
 
 /* Orchestrates headless batch CDNG export.
  * Called from main.cpp after CLI args are parsed.
@@ -24,11 +26,21 @@ public:
      * Returns process exit code (see CLAUDE.md exit code table). */
     static int run(const QString &inputPath, const QString &outputPath);
 
-    /* --job <file>: remove the flag from args (QCommandLineParser form, program name first) and append the
-     * flags the job means (batch_job::toBatchArguments), so every existing check and exit code applies to a
-     * job exactly as to typed flags; the job is stored in BatchContext. Returns 0 (also when there is no --job),
-     * or 2 for a job file that cannot be read or a --job given with --input / --output. */
+    /* --job <file>: replace the flag in args (QCommandLineParser form, program name first) with the flags the job
+     * means (batch_job::toBatchArguments), put exactly where --job was typed (so always before any "--"), so every
+     * existing check and exit code applies to a job exactly as to typed flags; the job is stored in BatchContext.
+     * Returns 0 (also when there is no --job), or 2 for a job file that cannot be read, a second --job, or a --job
+     * given with any spelling the parser reads as --input / --output. The one-argument form parses with the batch
+     * option shapes (addBatchOptionShapes). */
     static int expandJobArguments(QStringList *args);
+    /* r4 B1: the same, deciding from a parse by the caller's parser (main.cpp passes the batch parser), so an option's
+     * VALUE shaped like a flag (--log -out.log, --log --job=x.json) is never read as a flag. */
+    static int expandJobArguments(QStringList *args, QCommandLineParser *parser);
+    /* r3 B1: true when args ask for --progress-json as an option (never as another option's value). */
+    static bool progressJsonRequested(const QStringList &args);
+    static bool progressJsonRequested(const QStringList &args, QCommandLineParser *parser);
+    /* r3 B1: the batch options main.cpp registers, by name and whether each takes a value (no help text). */
+    static void addBatchOptionShapes(QCommandLineParser *parser);
 
     /* adversary e542ecc0 A1: the output a rendered run is planned against. A job's output is a destination folder (the
      * job declares it so), and so is an existing directory: either is given a trailing separator, so a folder named
@@ -46,14 +58,31 @@ public:
     static QString renderedPartialPathFor( const QString &finalPath, qint64 pid, QAtomicInt &counter );
     static QString renderedPartialCandidate( const QString &finalPath, qint64 pid, int n );
     /* adversary e542ecc0 A2: the same with the whole-path limit given (UTF-8 bytes without the NUL; 0 = none).
-     * renderedPartialCandidate passes PATH_MAX - 1 (4095) on POSIX and 0 on Windows. */
+     * renderedPartialCandidate passes renderedPartialPathMaxBytes of the platform's limit on POSIX and 0 on Windows. */
     static QString renderedPartialCandidateWithin( const QString &finalPath, qint64 pid, int n, int pathMaxBytes );
+    /* r3 B2: the whole-path cap for a platform limit counted WITH its NUL (pathconf(dir, _PC_PATH_MAX), else PATH_MAX:
+     * 4096 on Linux, 1024 on macOS): that limit less one. */
+    static int renderedPartialPathMaxBytes( long platformPathMax );
     /* sol r6 A3: true when leaf (a file in clip baseName's CDNG folder) is a partial a stopped run of that clip
      * left: <clip>_*.partial, or that name shortened to 255 by dngPartialFilenameFor. */
     static bool isResumePartialOf( const QString &leaf, const QString &baseName );
     /* adversary b8c1326a A1: true when leaf carries a .<pid>-<n>.partial token whose process may still be writing it
      * (dngPartialWriterIsAlive); a resume sweep leaves such a partial alone. */
     static bool resumePartialWriterIsAlive( const QString &leaf );
+    /* adversary 6689da93 A1: a partial's .<pid>-<n> token names a process on the host that wrote it. On network storage
+     * another host may be that writer, and this host's process table cannot see it, so a resume sweep there removes no
+     * tokened partial. True for a UNC path (\\server\share, \\?\UNC\...), a drive Windows reports as remote, or a
+     * network file system type (nfs*, cifs, smb*, afpfs, webdav, 9p, ceph, fuse.*, ...). Pure; the sweep passes
+     * QStorageInfo's type and the drive answer. */
+    static bool resumeFolderIsNetworkStorage( const QString &folder, const QByteArray &fileSystemType, bool remoteDrive );
+    /* adversary 6689da93 A1: true when leaf carries a writer's .<pid>-<n>.partial token (any pid). */
+    static bool resumePartialHasWriterToken( const QString &leaf );
+    /* adversary 86382f40 A1: a CDNG clip's FAIL record. Its error text can carry a path in another form than the one
+     * registered (the absolute clip path inside an open error), so the text is registered (F5) before it is printed. */
+    static void logClipFailure( const QString &clip, const ProcessResult &res );
+    /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
+     * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
+    static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
 
     /* Compatibility forwards for existing console callers; implementation lives in the GUI-free exporter. */
     static uint32_t lookAssistAnalysisFrameIndex(uint32_t cutIn, uint32_t effectiveCutIn)

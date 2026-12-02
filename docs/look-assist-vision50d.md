@@ -17,11 +17,13 @@ are original, and no Kodak LUT or data is used. It is not affiliated with or end
 
 ## The recipe
 
-**Kodak Vision3 50D = Cinematic's tone + a vibrance delta + its own gradation curve.** As with Film, there is no new
+**Kodak Vision3 50D = its own tone row + a vibrance delta + its own gradation curve.** (Until LOOK-ASSIST-FLAVOR-DISTINCT-1
+the tone row was Cinematic's; it now has open shadows and brighter highlights so that it is clearly a different look --
+the row is in [look-assist-flavors.md](look-assist-flavors.md), *Each flavor's own tone*.) As with Film, there is no new
 engine stage, no LUT, no hue curve and no profile change. The exposure and the white balance are Classic's by
 construction, exactly as for Cinematic.
 
-* **Tone:** Cinematic's table (`kCinematicFlavorDeltas`), unchanged, plus `kVision50dVibranceDelta` on vibrance. It is
+* **Tone:** its own table (`kVision50dFlavorDeltas`; it was Cinematic's `kCinematicFlavorDeltas`), plus `kVision50dVibranceDelta` on vibrance. It is
   added inside `lookAssistApplyFlavorDeltas()` before the clamp, so `presetForLookAssistScene()` and the GUI's overlay
   get it from one place.
 * **Curve:** one builder, `lookAssistVision50dGradationCurve()`. Each control point is `y = x + s * (y_owner - x)` on
@@ -121,14 +123,14 @@ T5's three knot bounds were pinned on the owner's knots at `s = 1` (>= 0.69, [0.
 T1, they are re-derived at the scene's strength through the builder's own `y = x + s * (y_owner - x)`, each keeping
 its width (hub ruling 2026-10-15), so the test moves them with `kVision50dGradeStrength`. No other bound moved. The
 perceptual crispness gates F2 and E1 are unchanged.
-| T7 PRESET | preset = Cinematic's, vibrance = clamp(cin + D) | exact | pass on the whole grid |
+| T7 PRESET | Cinematic's solve; tone = Classic + own row, vibrance row >= Cinematic's + D | exact | pass on the whole grid |
 | T8 DISTINCT | not default; Film does not own it; it owns none of Film's 12; the union owns both | exact | pass |
 
 ### Fixture gates (`LookAssistFlavorsFixture.Vision50dIsCrisperAndRicherThanCinematic`)
 
 | ID | Gate | Bound | Measured |
 |---|---|---|---|
-| F1 SAME-SOLVE | exposure, temperature, tint = Cinematic's | exact | pass (vibrance 11 -> 23) |
+| F1 SAME-SOLVE | exposure, temperature, tint = Cinematic's; tone = own row | exact | pass (vibrance 11 -> 23 before LOOK-ASSIST-FLAVOR-DISTINCT-1) |
 | F2 CRISP | spread_V - spread_C (luma p95 - p05), every fixture frame | >= +2.0 codes | +6.14 / +6.25 / +4.53 |
 | F3 RICH / NOT-GARISH | sat_V / sat_C - 1, every fixture frame | [+0.04, +0.35] | +0.268 / +0.269 / +0.243 |
 
@@ -164,9 +166,9 @@ On the restaged capture, the `s = 1` table reproduces +0.008235 exactly.
   receipt to the selector's value (`Vision50dIsOneMoreSpellingOfTheSameSelector`); the receipt element round-trips
   (`TheVision50dReceiptElementIsWrittenAndReadBack`); the table above is the code's
   (`TheDocumentedVision50dTableIsTheCodeTable`); T7 on the Cinematic grid
-  (`Vision50dPresetIsCinematicsPlusTheVibranceDeltaOnTheWholeGrid`); the decisions, with Film's unchanged
+  (`Vision50dPresetIsCinematicsSolveWithItsOwnToneAndTheVibranceDeltaOnTheWholeGrid`); the decisions, with Film's unchanged
   (`TheVision50dGradeIsLaidOnlyOverADefaultCurveAndFilmsDecisionsAreUnchanged`); T8 and the restore
-  (`TheVision50dCurveIsDistinctAndOwnedOnlyByItsGrade`); the GUI selector (`TheGuiSelectorOffersKodakVision3_50D`); the
+  (`TheVision50dCurveIsDistinctAndOwnedOnlyByItsGrade`); the GUI selector (`TheGuiSelectorOffersKodakVision3_50DAndArriAlexa`); the
   result lines (`TheVision50dGradeIsReportedOnTheHeadlessAndGuiResultLines`).
 * `tests/pipeline/test_look_assist_flavors.cpp`: suite `LookAssistVision50dGrade` (T1..T6, curve-only);
   `LookAssistFilmGrade.DumpTablesWhenAsked` also writes `vision50d-v1-<scene>.u16`; suite `LookAssistFlavorsFixture`

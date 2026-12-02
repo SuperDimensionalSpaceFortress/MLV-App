@@ -4,9 +4,21 @@
 #include "../../src/batch/BatchRunner.h"
 #include "../../src/dng/dng.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#endif
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <QAtomicInt>
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
@@ -630,6 +642,284 @@ TEST(CdngSequenceExport, APartialsWriterIsAliveOnlyWhileItsProcessRuns)
     ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.999999999-3.partial")));
     ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.partial")));
     ASSERT_TRUE(!BatchRunner::resumePartialWriterIsAlive(QStringLiteral("A_000001.dng.99999999999-3.partial")));
+}
+
+/* adversary 86382f40 A3: a liveness query that FAILS cannot see the writer, so it counts as alive; only an answer that
+ * the process is gone (Windows: OpenProcess ERROR_INVALID_PARAMETER, or a signalled handle; POSIX: kill ESRCH) lets a
+ * resume sweep delete its partial. Every query answer in the generated ranges is checked against that rule. */
+TEST(CdngSequenceExport, APartialsWriterIsDeadOnlyWhenTheQuerySaysItIsGone)
+{
+    const unsigned long kInvalidParameter = 87ul; /* ERROR_INVALID_PARAMETER */
+    const unsigned long kWaitObject0 = 0ul;       /* WAIT_OBJECT_0 */
+    QList<unsigned long> openErrors;
+    for( unsigned long e = 0; e <= 1500ul; ++e ) openErrors << e; /* covers 5 ACCESS_DENIED, 1450 NO_SYSTEM_RESOURCES */
+    openErrors << 0x8007000Eul << 0xFFFFFFFFul;
+    for( const unsigned long e : openErrors )
+        ASSERT_EQ(e == kInvalidParameter ? 0 : 1, dngPartialWriterAliveFromWin32Query(0, e, 0ul));
+    QList<unsigned long> waits;
+    waits << 0ul << 0x80ul << 0x102ul << 0xC0ul << 0xFFFFFFFFul; /* OBJECT_0, ABANDONED, TIMEOUT, IO_COMPLETION, FAILED */
+    for( const unsigned long w : waits )
+        ASSERT_EQ(w == kWaitObject0 ? 0 : 1, dngPartialWriterAliveFromWin32Query(1, 0ul, w));
+    ASSERT_EQ(1, dngPartialWriterAliveFromKill(0, 0));
+    for( int err = 0; err <= 200; ++err )
+        ASSERT_EQ(err == ESRCH ? 0 : 1, dngPartialWriterAliveFromKill(-1, err));
+}
+
+namespace {
+std::string replaceTestBytes(const QString &path)
+{
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll().toStdString() : std::string("<missing>");
+}
+
+int replaceTestPartials(const QString &folder)
+{
+    return (int)QDir(folder).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size();
+}
+
+/* Writes `bytes` through dngOpenPartial / dngCommitPartial to finalName; the commit's result, or -1 when no partial. */
+int replaceTestExport(const QByteArray &finalName, const char *bytes)
+{
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(finalName.constData(), &partial);
+    if( !f ) return -1;
+    fputs(bytes, f);
+    return dngCommitPartial(f, partial, finalName.constData(), 0);
+}
+
+struct ReplaceFailureSeamOff
+{
+    ~ReplaceFailureSeamOff() { dngSetReplaceFailureForTesting(0); }
+};
+
+/* The file (not the name) `path` is: Windows volume serial + file index, POSIX st_dev + st_ino. Empty when unknown. */
+std::string replaceTestFileIdentity(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const HANDLE h = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()), 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if( h == INVALID_HANDLE_VALUE ) return std::string();
+    BY_HANDLE_FILE_INFORMATION info;
+    const BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    if( !ok ) return std::string();
+    return std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(info.nFileIndexHigh) + ":"
+         + std::to_string(info.nFileIndexLow);
+#else
+    struct stat st;
+    if( stat(QFile::encodeName(path).constData(), &st) != 0 ) return std::string();
+    return std::to_string((unsigned long long)st.st_dev) + ":" + std::to_string((unsigned long long)st.st_ino);
+#endif
+}
+
+void replaceTestWriteFile(const QString &path, const char *bytes)
+{
+    QFile f(path);
+    if( f.open(QIODevice::WriteOnly) ) f.write(bytes);
+}
+}
+
+/* adversary c5d51302 A1 (INAPP-BATCH-SPLIT-B-RUNNER-1 r7): a re-export over an existing final writes INTO that final, as
+ * the base's fopen did, so the final keeps its file (inode) and with it its owner, group, mode and every ACL entry (a
+ * POSIX ACL, a Windows DACL). A partial created in the folder (which inherits the folder's default ACL entries) never
+ * replaces it. r8 (adversary dea6e562 A2): the proof is the final's file identity (it was a hard link's bytes before;
+ * a final with a second name is now refused, AReExportRefusesAFinalThatHasASecondName). */
+TEST(CdngSequenceExport, AReExportWritesIntoTheExistingFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const std::string identityBefore = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identityBefore.empty());
+    ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identityBefore, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+    /* a new final is still published whole by the rename */
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    ASSERT_EQ(0, replaceTestExport(freshPath.toLocal8Bit(), "fresh frame"));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): a final with a second name (a hard link) shares its file with
+ * that name, so writing the new frame into it would write under the other name too: an interrupted write would leave
+ * that name damaged, and two jobs exporting the two names would interleave their bytes in the one file. Such a final is
+ * refused: the commit returns DNG_COMMIT_FINAL_HAS_LINKS, nothing is written, both names keep their old bytes and their
+ * file, and no partial is left. Once the second name is gone the same re-export writes the final in place. */
+TEST(CdngSequenceExport, AReExportRefusesAFinalThatHasASecondName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    const QString aliasPath = QDir(dir.path()).filePath(QStringLiteral("B_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    std::error_code ec;
+    std::filesystem::create_hard_link(std::filesystem::path(finalPath.toStdWString()),
+                                      std::filesystem::path(aliasPath.toStdWString()), ec);
+    if( ec ) SKIP_TEST("the file system has no hard links");
+    const std::string identity = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identity.empty());
+    ASSERT_EQ(identity, replaceTestFileIdentity(aliasPath));
+
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame X"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(aliasPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(aliasPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+    /* the other job, exporting the second name, is refused the same way */
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(aliasPath.toLocal8Bit(), "new frame Y"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(aliasPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+
+    ASSERT_TRUE(QFile::remove(aliasPath));
+    ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame X"));
+    ASSERT_EQ(std::string("new frame X"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary 1b65e7a6 A1): a final that is a symbolic link names another file, so a
+ * replace written through it would truncate that file under its own name (and an interruption would leave it damaged
+ * where resume trusts it). It is refused like a second hard link: nothing is written, the link stays a link. */
+TEST(CdngSequenceExport, AReExportRefusesAFinalThatIsASymbolicLink)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString targetPath = QDir(dir.path()).filePath(QStringLiteral("B_000000.dng"));
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(targetPath, "complete B frame");
+    std::error_code ec;
+    std::filesystem::create_symlink(std::filesystem::path(targetPath.toStdWString()),
+                                    std::filesystem::path(finalPath.toStdWString()), ec);
+    if( ec ) SKIP_TEST("this host cannot create a symbolic link");
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("complete B frame"), replaceTestBytes(targetPath));
+    ASSERT_TRUE(QFileInfo(finalPath).isSymLink());
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+#ifdef Q_OS_UNIX
+/* r8 (adversary 1b65e7a6 A2): under a umask that removes the owner's read bit the partial is created write-only, so it
+ * cannot be opened again by name; the replace reads it back through the stream it was written with, and the existing
+ * final still takes the new bytes and keeps its mode. */
+TEST(CdngSequenceExport, AReExportUnderAUmaskWithoutOwnerReadStillReplacesTheFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const QByteArray finalName = QFile::encodeName(finalPath);
+    ASSERT_EQ(0, chmod(finalName.constData(), 0640));
+    const mode_t oldMask = umask(0400);
+    const int rc = replaceTestExport(finalName, "new frame");
+    umask(oldMask);
+    ASSERT_EQ(0, rc);
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    struct stat st;
+    ASSERT_EQ(0, stat(finalName.constData(), &st));
+    ASSERT_EQ(0640, (int)(st.st_mode & 0777));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+#endif
+
+/* adversary c5d51302 A2: a step of the replace that fails fails the frame (the export never reports success) and leaves
+ * the existing final as it was when the final could not be reached; no partial is left behind. */
+TEST(CdngSequenceExport, AReplaceThatCannotOpenTheFinalFailsTheFrameAndKeepsTheFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    {
+        QFile f(finalPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("old final bytes");
+    }
+    dngSetReplaceFailureForTesting(1);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* adversary c5d51302 A2: a write into the existing final that fails fails the frame, and the damaged final is removed,
+ * so --resume (which takes a final under its name as whole) exports that frame again; no partial is left behind. */
+TEST(CdngSequenceExport, AReplaceWhoseWriteFailsFailsTheFrameAndLeavesNoDamagedFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    {
+        QFile f(finalPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("old final bytes");
+    }
+    dngSetReplaceFailureForTesting(2);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+#ifdef Q_OS_UNIX
+/* adversary c5d51302 A1: while a re-export's partial is written it holds the new frame, so it is created owner-only
+ * (0600 under the umask): a folder's default ACL cannot open it to a named group (the group bits of the create mode set
+ * the ACL mask), and no metadata call that could fail (fchmod, fchown) is made on it (A2). */
+TEST(CdngSequenceExport, AReplacingPartialIsPrivateWhileItIsWritten)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const mode_t oldMask = umask(022);
+    const QByteArray finalName = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("A_000000.dng")));
+    {
+        QFile f(QString::fromUtf8(finalName));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("old");
+    }
+    ASSERT_EQ(0, chmod(finalName.constData(), 0640));
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(finalName.constData(), &partial);
+    umask(oldMask);
+    ASSERT_TRUE(f != nullptr);
+    struct stat st;
+    const int statRc = stat(partial, &st);
+    fputs("frame", f);
+    ASSERT_EQ(0, dngCommitPartial(f, partial, finalName.constData(), 0));
+    ASSERT_EQ(0, statRc);
+    ASSERT_EQ(0600, (int)(st.st_mode & 0777));
+    ASSERT_EQ(0, stat(finalName.constData(), &st));
+    ASSERT_EQ(0640, (int)(st.st_mode & 0777));
+}
+#endif
+
+/* adversary 6689da93 A1: on network storage a partial's pid may be another host's process, which this host cannot see,
+ * so the resume sweep removes no tokened partial there. Local paths and file systems stay swept as before. */
+TEST(CdngSequenceExport, NetworkStorageIsRecognisedForTheResumeSweep)
+{
+    const QStringList remoteTypes = { QStringLiteral("nfs"), QStringLiteral("nfs4"), QStringLiteral("NFS"),
+                                      QStringLiteral("cifs"), QStringLiteral("smb3"), QStringLiteral("smbfs"),
+                                      QStringLiteral("afpfs"), QStringLiteral("webdav"), QStringLiteral("9p"),
+                                      QStringLiteral("ceph"), QStringLiteral("glusterfs"), QStringLiteral("lustre"),
+                                      QStringLiteral("fuse.sshfs"), QStringLiteral("afs"), QStringLiteral("davfs") };
+    for( const QString &t : remoteTypes )
+        ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("/mnt/export/A"), t.toLatin1(), false));
+    const QStringList localTypes = { QStringLiteral("ext4"), QStringLiteral("xfs"), QStringLiteral("btrfs"),
+                                     QStringLiteral("apfs"), QStringLiteral("hfs"), QStringLiteral("NTFS"),
+                                     QStringLiteral("ReFS"), QStringLiteral("tmpfs"), QStringLiteral("zfs"),
+                                     QStringLiteral("fuseblk"), QString() };
+    for( const QString &t : localTypes )
+        ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("/data/export/A"), t.toLatin1(), false));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("C:/out/A"), QByteArray("NTFS"), true));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("//server/share/A"), QByteArray("NTFS"), false));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("\\\\server\\share\\A"), QByteArray(), false));
+    ASSERT_TRUE(BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("\\\\?\\UNC\\server\\share\\A"), QByteArray(), false));
+    ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("\\\\?\\C:\\out\\A"), QByteArray("NTFS"), false));
+    ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("//?/C:/out/A"), QByteArray("NTFS"), false));
+    ASSERT_TRUE(!BatchRunner::resumeFolderIsNetworkStorage(QStringLiteral("C:/out/A"), QByteArray("NTFS"), false));
 }
 
 /* adversary b8c1326a A3: a clip name may hold a line feed (a legal POSIX file-name byte). The partial of its long frame

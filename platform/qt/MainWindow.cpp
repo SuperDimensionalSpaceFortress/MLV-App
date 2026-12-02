@@ -18,6 +18,7 @@
 #include "BatchManager.h"
 #include "../../src/batch/BatchJob.h"
 #include "BatchPanel.h"
+#include "../../src/batch/ReceiptXmlWalk.h"
 #include "DualIsoLevelSyncPolicy.h"
 #include "PlaybackFpsMeterPolicy.h"
 #include "PlaybackScaleLabel.h"
@@ -2390,13 +2391,19 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->setupUi(this);
     // HFR-NATIVE-60FPS-FULLRES-1 r29: the display surfaces report each painted serial here (the conform tracker's credit)
     playback_paint_credit::setSink( &MainWindow::playbackPaintCreditSink, this );
+    // LOOK-ASSIST-FLAVOR-TOOLTIPS-1: every item carries its own blurb (what the look does, what it suits, how it differs
+    // from Classic); the combo's own tooltip is the short shared one in MainWindow.ui. help.htm uses the same text.
     ui->comboBoxLookAssistFlavor->setItemData( 0, lookAssistFlavorName( LookAssistFlavor::Classic ) );
+    ui->comboBoxLookAssistFlavor->setItemData( 0, tr( "The standard Look Assist look: balanced contrast, natural colour and gently lifted shadows. It suits any footage and is the safest starting point for your own grade. Classic is the reference every other flavor is built on." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 1, lookAssistFlavorName( LookAssistFlavor::Cinematic ) );
     // "Film grade", not "Film": the Profile preset "Film" is a different thing.
     ui->comboBoxLookAssistFlavor->setItemData( 2, lookAssistFlavorName( LookAssistFlavor::Film ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "Colour-graded look: cool shadows, warm highlights" ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 1, tr( "A punchy S-curve: deep shadows, denser mid-tones and controlled highlights, with slightly richer colour. It suits narrative and dramatic footage. Compared with Classic it has much more contrast and far darker shadows." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 2, tr( "A matte colour grade: lifted, milky blacks, the most muted colour of all the flavors, cool teal shadows and warm highlights. It suits moody, nostalgic and music-video footage. Compared with Classic it is flatter in the blacks, much less saturated and visibly split-toned." ), Qt::ToolTipRole );
     ui->comboBoxLookAssistFlavor->setItemData( 3, lookAssistFlavorName( LookAssistFlavor::Vision50d ) );
-    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast, neutral colour balance, richer colour. White balance is the same as Classic's." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 3, tr( "Kodak Vision3 50D-style look: crisp contrast with open shadows, clean bright highlights and the richest colour of all the flavors. It suits sunny daylight exteriors, landscapes and travel footage. Compared with Classic it is punchier and noticeably more saturated." ), Qt::ToolTipRole );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, lookAssistFlavorName( LookAssistFlavor::Alexa ) );
+    ui->comboBoxLookAssistFlavor->setItemData( 4, tr( "ARRI Alexa-style look (LogC to Rec.709): gentle contrast, a long soft highlight roll-off and lower saturation, with slightly warm skin and greens leaning toward yellow. It suits interviews, people and scenes with bright skies or windows. Compared with Classic it is softer and more natural, with smoother highlights." ), Qt::ToolTipRole );
 
     /* Wire the "Abort batch export" button in BatchPrompts QMessageBox */
     BatchPrompts::setAbortBatchCallback([this]{ exportAbort(); });
@@ -16716,8 +16723,12 @@ void MainWindow::openSession(QString fileNameSession)
     //Clear the last session
     deleteSession();
 
-    //Parse
-    Rxml.setDevice(&file);
+    //Parse one read of the file: the Look Assist opt-out scan re-reads these bytes, never the file
+    //(ReceiptXmlWalk.h; EXPORT-PRORES-LOOK-ASSIST-1 r2 adversary A3)
+    QByteArray sessionBytes = file.readAll();
+    QBuffer sessionBuffer( &sessionBytes );
+    sessionBuffer.open( QIODevice::ReadOnly );
+    Rxml.setDevice(&sessionBuffer);
     while( !Rxml.atEnd() )
     {
         Rxml.readNext();
@@ -16932,8 +16943,11 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
     //Version of settings (values may be interpreted differently)
     int versionReceipt = 0;
 
-    //Parse
-    Rxml.setDevice(&file);
+    //Parse one read of the file (the opt-out scan re-reads these bytes, ReceiptXmlWalk.h)
+    QByteArray receiptBytes = file.readAll();
+    QBuffer receiptBuffer( &receiptBytes );
+    receiptBuffer.open( QIODevice::ReadOnly );
+    Rxml.setDevice(&receiptBuffer);
     while( !Rxml.atEnd() )
     {
         Rxml.readNext();
@@ -16986,8 +17000,11 @@ void MainWindow::on_actionImportReceipt_triggered()
     //Version of settings (values may be interpreted differently)
     int versionReceipt = 0;
 
-    //Parse
-    Rxml.setDevice(&file);
+    //Parse one read of the file (the opt-out scan re-reads these bytes, ReceiptXmlWalk.h)
+    QByteArray receiptBytes = file.readAll();
+    QBuffer receiptBuffer( &receiptBytes );
+    receiptBuffer.open( QIODevice::ReadOnly );
+    Rxml.setDevice(&receiptBuffer);
     while( !Rxml.atEnd() )
     {
         Rxml.readNext();
@@ -17070,7 +17087,8 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
 
-    //Read tags
+    //Read tags (the walk is base's; optOutWatch only observes it, ReceiptXmlWalk.h)
+    ReceiptXmlWalk::OptOutWatch optOutWatch( Rxml );
     while( !Rxml->atEnd() && !Rxml->isEndElement() )
     {
         Rxml->readNext();
@@ -17494,7 +17512,11 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistEnabled" ) )
         {
-            receipt->setLookAssistEnabled( (bool)Rxml->readElementText().toInt() );
+            optOutWatch.sawLookAssistEnabled( Rxml );
+            const QString lookAssistText = Rxml->readElementText();
+            optOutWatch.baseRead( lookAssistText );
+            if( optOutWatch.atDirectChild() )
+                receipt->setLookAssistEnabled( ReceiptXmlWalk::lookAssistEnabledBaseValue( lookAssistText ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistFlavor" ) )
@@ -17722,7 +17744,14 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             Rxml->readElementText();
             Rxml->readNext();
         }
+        optOutWatch.endOfPass( Rxml );
     }
+
+    //The last plain direct lookAssistEnabled with a value wins, on or off, when the walk stepped past it or a namespaced
+    //extension overwrote it (EXPORT-PRORES-LOOK-ASSIST-1 r2 B1/B2, r3 A1-A3, r6 A1); one the walk read has base's value (r10)
+    bool lookAssistDirect = true;
+    if( optOutWatch.lastDirectValue( Rxml, &lookAssistDirect ) )
+        receipt->setLookAssistEnabled( lookAssistDirect );
 }
 
 //Write all receipt elements to xml
@@ -18801,10 +18830,11 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     restoreLookAssistBaselineGradationCurve( receipt );
 }
 
-// The Film grade's curve baseline: non-empty only while the Film grade replaced the user's (default) curve. Putting it back
-// clears it, so every analysis measures at the user's own curve and a later Classic / Cinematic grade carries no trace.
-// The baseline goes back only while Film still owns the curve the widget shows; a user's edit of the laid curve is kept
-// (and Film's ownership retired with the cleared field), as the user-curve rule keeps any other user curve.
+// The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the user's
+// (default) curve. Putting it back clears it, so every analysis measures at the user's own curve and a later Classic /
+// Cinematic grade carries no trace. The baseline goes back only while a grade still owns the curve the widget shows (by
+// shape, across flavors: lookAssistGradeOwnsGradationCurve); a user's edit of the laid curve is kept (and the grade's
+// ownership retired with the cleared field), as the user-curve rule keeps any other user curve.
 void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
@@ -18815,7 +18845,7 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     ui->labelCurves->setConfiguration( curve );
 }
 
-// Lays the grade's curve (Film's or Kodak Vision3 50D's) over the finished balance, on the receipt and on the curve widget
+// Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over the finished balance, on the receipt and on the curve widget
 // (which pushes it to the live processing object), and only over a default curve: a user's curve is kept. Classic and
 // Cinematic return "none" untouched. The widget is what the user sees (the receipt's copy can lag an edit), so the
 // decision is made on it.
@@ -19510,7 +19540,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         int raw_w_copy = raw_w;
         int raw_h_copy = raw_h;
 
-        // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film and Vision50d.
+        // The grade this apply will lay (the receipt's baseline restore already ran): appended only for Film, Vision50d and Alexa.
         const QString dispatchFilmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor )
             ? QStringLiteral(" grade=") + lookAssistGradeDecision( flavor, ui->labelCurves->configuration() )
             : QString();
@@ -21177,7 +21207,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), false );
     receipt->setLookAssistFlavor( lookAssistFlavorName( flavor ) );
     updateLookLabel();   // the analysis landed: the label names the flavor applied
-    // grade= is appended after flavor=, and only for Film and Vision50d, so a Classic or Cinematic line stays byte-identical.
+    // grade= is appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical.
     // No '%' in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
     logInteractionEvent(

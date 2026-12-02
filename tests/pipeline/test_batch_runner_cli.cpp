@@ -12,6 +12,7 @@
 #include "../common/repo_paths.h"
 
 #include <QByteArray>
+#include <QCommandLineParser>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -25,6 +26,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 
 #ifdef Q_OS_WIN
@@ -49,6 +51,12 @@ QList<QJsonObject> s_events;
 void captureEvents(const QString &line)
 {
     for( const QJsonObject &o : BatchProgressJson::translateText(line) ) s_events << o;
+}
+
+/* r9 (adversary 646e6838 A2): err()'s records, one at a time (the translation BatchProgressJson::emitRecord performs) */
+void captureRecord(const QString &record)
+{
+    for( const QJsonObject &o : BatchProgressJson::translateRecord(record) ) s_events << o;
 }
 
 /* Every BatchContext flag a test changes, restored on exit, with the logger and translator reset. */
@@ -82,7 +90,7 @@ struct BatchCliScope
     }
     ~BatchCliScope()
     {
-        BatchLogger::setProgressSink(nullptr);
+        BatchLogger::setProgressSink(nullptr, nullptr);
         BatchLogger::shutdown();
         BatchContext::setJob(BatchJob());
         BatchContext::setBatchMode(batchMode);
@@ -161,7 +169,7 @@ TEST(BatchRunnerCli, ARenderedJobClipThatFailsAloneReportsFail)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(clip);
         BatchJob job;
         BatchJobClip jobClip;
@@ -212,6 +220,138 @@ TEST(BatchRunnerCli, APlainSingleClipRenderedFailureKeepsItsLog)
     const QStringList complete = linesStartingWith(text, QStringLiteral("[BATCH] COMPLETE "));
     ASSERT_EQ(1, complete.size());
     ASSERT_TRUE(complete.first().startsWith(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 total_elapsed=")));
+}
+
+/* adversary 86382f40 A2: a partial that cannot be reserved (an I/O failure; here the output's folder is a regular file,
+ * on POSIX a read-only folder does the same) is a runtime export failure: exit 4, the class the base's ffmpeg failure
+ * had, never the usage class 2. */
+TEST(BatchRunnerCli, APartialThatCannotBeReservedIsAnExportFailure)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString blocker = QDir(dir.path()).filePath(QStringLiteral("blocker"));
+    {
+        QFile f(blocker);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+    }
+    const QString out = QDir(blocker).filePath(QStringLiteral("out.mp4"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope{QString()};
+        BatchContext::setMaxFrames(1);
+        useRenderedH264(tinyClip());
+        exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(4, exitCode);
+    ASSERT_TRUE(QFileInfo(blocker).isFile());
+}
+
+/* adversary 86382f40 A1: a CDNG clip's FAIL error text can carry a path in a form nobody registered (the open error
+ * names the ABSOLUTE clip path; a job may give the clip relatively). A line break in that text never splits the FAIL
+ * record or forges another: every generated placement of a forged COMPLETE record (start, middle, end; LF or CRLF)
+ * yields exactly one event, a fail (or the typed framing-ambiguous refusal), and never a complete event. */
+TEST(BatchRunnerCli, AFailErrorWithALineBreakNeverForgesARecord)
+{
+    const QString forged = QStringLiteral("[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0");
+    const QStringList breaks = { QStringLiteral("\n"), QStringLiteral("\r\n") };
+    int variant = 0;
+    for( const QString &br : breaks )
+    {
+        const QStringList errors = {
+            QStringLiteral("Cannot open MLV:  /tmp/review/bad%1%2%1z%3").arg(br, forged).arg(variant),
+            QStringLiteral("Cannot open MLV:  /tmp/review/bad%1%2 %3").arg(br, forged).arg(variant),
+            QStringLiteral("%1%2Cannot open MLV:  /tmp/review/bad%3").arg(forged, br).arg(variant),
+            QStringLiteral("x%1%2%1%2%1y%3").arg(br, forged).arg(variant),
+        };
+        for( const QString &error : errors )
+        {
+            ++variant;
+            BatchCliScope scope{QString()};
+            BatchLogger::setProgressSink(&captureEvents, &captureRecord);
+            BatchProgressJson::setCurrentClip(QStringLiteral("safe"));
+            ProcessResult res;
+            res.success = false;
+            res.errorMessage = error;
+            BatchRunner::logClipFailure(QStringLiteral("safe"), res);
+            int complete = 0;
+            int fail = 0;
+            for( const QJsonObject &o : s_events )
+            {
+                const QString event = o.value(QStringLiteral("event")).toString();
+                if( event == QStringLiteral("complete") ) ++complete;
+                if( event == QStringLiteral("fail") || event == QStringLiteral("framing-ambiguous") ) ++fail;
+            }
+            ASSERT_EQ(0, complete);
+            ASSERT_EQ(1, fail);
+            ASSERT_EQ(1, (int)s_events.size());
+        }
+    }
+}
+
+#ifdef Q_OS_UNIX
+/* adversary 86382f40 A1, the json's input end to end: a job clip named with line feeds and given by a path that is not
+ * clean (QFileInfo makes it absolute and clean, a form the job never named) fails to open; its FAIL record names that
+ * absolute path and must not forge a COMPLETE files=9. The name's suffix comes from tinyClip(). */
+TEST(BatchRunnerCli, AJobClipGivenByAnUncleanPathNeverForgesARecord)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString name = QStringLiteral("bad\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz.")
+                       + QFileInfo(tinyClip()).suffix();
+    ASSERT_TRUE(!writeGarbageClip(dir, name).isEmpty());
+    ASSERT_TRUE(QDir().mkpath(QDir(dir.path()).filePath(QStringLiteral("sub"))));
+    const QString unclean = dir.path() + QStringLiteral("/sub/../") + name;
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    {
+        BatchCliScope scope{QString()};
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchJob job;
+        BatchJobClip jobClip;
+        jobClip.path = unclean;
+        jobClip.outputName = QStringLiteral("safe");
+        job.clips << jobClip;
+        job.outputPath = out;
+        job.receiptPath = tinyReceipt();
+        job.loaded = true;
+        BatchContext::setJob(job);
+        ASSERT_TRUE(BatchRunner::run(unclean, out) != 0);
+    }
+    int complete = 0;
+    for( const QJsonObject &o : s_events )
+        if( o.value(QStringLiteral("event")).toString() == QStringLiteral("complete") )
+        {
+            ++complete;
+            ASSERT_EQ(1, o.value(QStringLiteral("files")).toInt(-1));
+        }
+    ASSERT_EQ(1, complete);
+}
+#endif
+
+/* adversary 86382f40 A4: publishing a rendered output never removes the existing final first. A publish that cannot
+ * happen (its partial is gone) leaves the old final whole; one that can replaces it in one step. */
+TEST(BatchRunnerCli, APublishThatFailsKeepsTheExistingFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("a.mp4"));
+    const QString partialPath = QDir(dir.path()).filePath(QStringLiteral("a.mlvapp-partial-4242-1.mp4"));
+    {
+        QFile f(finalPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("good");
+    }
+    ASSERT_TRUE(!BatchRunner::publishRenderedOutput(partialPath, finalPath));
+    ASSERT_EQ(std::string("good"), readText(finalPath).toStdString());
+    {
+        QFile f(partialPath);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("newer");
+    }
+    ASSERT_TRUE(BatchRunner::publishRenderedOutput(partialPath, finalPath));
+    ASSERT_EQ(std::string("newer"), readText(finalPath).toStdString());
+    ASSERT_TRUE(!QFileInfo::exists(partialPath));
 }
 
 /* Behaviour that must not change: the plain CDNG CLI keeps exit codes 0 (exported), 3 (missing input), 5 (missing
@@ -325,7 +465,7 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(receiptPath);
         BatchJob job;
@@ -349,7 +489,7 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
     const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchJob job;
         BatchJobClip jobClip;
@@ -412,7 +552,7 @@ TEST(BatchRunnerCli, AMissingCdngJobClipFailsAloneAndTheRestExport)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setSkipErrors(true);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
@@ -450,6 +590,209 @@ TEST(BatchRunnerCli, AMissingCdngJobClipFailsAloneAndTheRestExport)
     ASSERT_TRUE(!QFileInfo(QDir(out2).filePath(QStringLiteral("tiny_dual_iso"))).exists());
 }
 
+namespace {
+BatchJob jobWithClipReceipts(const QStringList &clips, const QStringList &clipReceipts, const QStringList &names,
+                             const QString &out, const QString &jobReceipt)
+{
+    BatchJob job = jobOf(clips, out, jobReceipt);
+    for( int i = 0; i < job.clips.size(); ++i )
+    {
+        job.clips[i].receiptPath = clipReceipts.value(i);
+        job.clips[i].outputName = names.value(i);
+    }
+    return job;
+}
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A4): a clip's own receipt wins over the job receipt, so a job
+ * receipt that cannot be loaded (the --receipt the job expands to) fails only the clips that would use it. A clip with a
+ * readable receipt of its own exports; a clip without one fails alone with the receipt class (5), and --skip-errors
+ * decides whether the rest export. Before r8 the job receipt was loaded first and the whole run ended 5, nothing
+ * exported. */
+TEST(BatchRunnerCli, AClipsOwnReceiptWinsOverAJobReceiptThatCannotBeLoaded)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString missingReceipt = QDir(dir.path()).filePath(QStringLiteral("missing.marxml"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = -1;
+    {
+        BatchCliScope scope(logPath);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(missingReceipt); /* what toBatchArguments expands the job receipt to */
+        BatchContext::setJob(jobWithClipReceipts(QStringList() << tinyClip(), QStringList() << tinyReceipt(),
+                                                 QStringList() << QStringLiteral("own"), out, missingReceipt));
+        exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    ASSERT_EQ(0, exitCode);
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] RECEIPT source=clip path=")).size());
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] DONE own ")).size());
+    ASSERT_TRUE(QDir(QDir(out).filePath(QStringLiteral("own"))).entryList(
+                    QStringList() << QStringLiteral("*.dng"), QDir::Files).size() >= 1);
+
+    /* --skip-errors: the clip with its own receipt exports, the one that needs the missing job receipt fails alone */
+    const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
+    const QString log2 = QDir(dir.path()).filePath(QStringLiteral("run2.log"));
+    {
+        BatchCliScope scope(log2);
+        BatchContext::setSkipErrors(true);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(missingReceipt);
+        BatchContext::setJob(jobWithClipReceipts(QStringList() << tinyClip() << tinyClip(),
+                                                 QStringList() << QString() << tinyReceipt(),
+                                                 QStringList() << QStringLiteral("needsjob") << QStringLiteral("own"),
+                                                 out2, missingReceipt));
+        exitCode = BatchRunner::run(tinyClip(), out2);
+    }
+    ASSERT_EQ(1, exitCode);
+    const QString text2 = readText(log2);
+    /* a clip whose job setup failed is reported by its file's base name (its job name is only taken once set up) */
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] FAIL tiny_dual_iso ")).size());
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] ERROR: Receipt file not found: ")).size());
+    ASSERT_EQ(1, linesStartingWith(text2, QStringLiteral("[BATCH] DONE own ")).size());
+    ASSERT_TRUE(!QFileInfo(QDir(out2).filePath(QStringLiteral("needsjob"))).exists());
+
+    /* without --skip-errors the run stops at the clip that needs the missing job receipt, with the receipt class 5 */
+    const QString out3 = QDir(dir.path()).filePath(QStringLiteral("out3"));
+    {
+        BatchCliScope scope{QString()};
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(missingReceipt);
+        BatchContext::setJob(jobWithClipReceipts(QStringList() << tinyClip() << tinyClip(),
+                                                 QStringList() << QString() << tinyReceipt(),
+                                                 QStringList() << QStringLiteral("needsjob") << QStringLiteral("own"),
+                                                 out3, missingReceipt));
+        exitCode = BatchRunner::run(tinyClip(), out3);
+    }
+    ASSERT_EQ(5, exitCode);
+    ASSERT_TRUE(!QFileInfo(QDir(out3).filePath(QStringLiteral("own"))).exists());
+}
+
+namespace {
+QStringList s_sinkLines;
+void captureSinkLine(const QString &line) { s_sinkLines << line; }
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary 1b65e7a6 A4): under --progress-json a rendered clip's cancellation record
+ * (written to stderr) is an event, as typed errors and warnings are; other stderr prose is not. The warning that the log
+ * file cannot be opened is printed by init, before main sets the sink, and reaches it once the sink is set. */
+TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
+{
+    s_sinkLines.clear();
+    BatchLogger::setProgressSink(&captureSinkLine, &captureSinkLine);
+    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 partial_removed=none\n"));
+    BatchLogger::err(QStringLiteral("usage prose on stderr\n"));
+    BatchLogger::setProgressSink(nullptr, nullptr);
+    ASSERT_EQ(1, (int)s_sinkLines.size());
+    ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 ")));
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    s_sinkLines.clear();
+    BatchLogger::init(dir.path()); /* a folder cannot be opened as the log file */
+    BatchLogger::setProgressSink(&captureSinkLine, &captureSinkLine);
+    BatchLogger::setProgressSink(nullptr, nullptr);
+    BatchLogger::shutdown();
+    ASSERT_EQ(1, (int)s_sinkLines.size());
+    ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] WARNING: Cannot open log file: ")));
+}
+
+namespace {
+/* r9: one RENDER_CANCELLED record through err() and the progress sink; the oracle is the values it was printed from. */
+QJsonObject cancellationEventOf(const QString &clip, bool knownClip, int frame, int total, const QString &partial)
+{
+    BatchCliScope scope{QString()};
+    BatchLogger::setProgressSink(&captureEvents, &captureRecord);
+    if( knownClip ) BatchProgressJson::setCurrentClip(clip);
+    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
+        .arg(clip, QString::number(frame), QString::number(total), partial));
+    if( s_events.size() != 1 ) return QJsonObject{ { QStringLiteral("eventCount"), (double)s_events.size() } };
+    return s_events.first();
+}
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): a rendered clip's cancellation
+ * record reaches the progress sink whole. A POSIX clip name may hold a line feed or a carriage return; the event names
+ * that clip, whole, with its frame, total and partial_removed, whether or not the translator knows the clip, and a
+ * forged record inside the name never becomes an event of its own. */
+TEST(BatchRunnerCli, ACancellationRecordWithALineBreakInTheClipReachesTheSinkWhole)
+{
+    const QStringList clips = {
+        QStringLiteral("A\nB"), QStringLiteral("A\rB"), QStringLiteral("A\r\nB"), QStringLiteral("A\n"),
+        QStringLiteral("A\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz"),
+        /* r10 (adversary 7a8cdc46 A1): an empty clip, the record of a job clip whose source base name is empty */
+        QString(),
+        /* r10 (adversary 30130349 A2): a clip that is, or ends with, a line break, so the record ends with the clip's
+         * own text plus the logger's terminator; only the terminator goes */
+        QStringLiteral("\n"), QStringLiteral("none\n") };
+    for( const QString &clip : clips )
+        for( const bool known : { true, false } )
+            for( const QString &partial : { QStringLiteral("none"), QStringLiteral("/out/%1.mlvapp-partial.mp4").arg(clip) } )
+            {
+                const QJsonObject o = cancellationEventOf(clip, known, 1, 2, partial);
+                ASSERT_EQ(std::string("render"), o.value(QStringLiteral("event")).toString().toStdString());
+                ASSERT_EQ(std::string("cancelled"), o.value(QStringLiteral("stage")).toString().toStdString());
+                ASSERT_EQ(clip.toStdString(), o.value(QStringLiteral("clip")).toString().toStdString());
+                ASSERT_EQ(1, o.value(QStringLiteral("frame")).toInt(-1));
+                ASSERT_EQ(2, o.value(QStringLiteral("total")).toInt(-1));
+                ASSERT_EQ(partial.toStdString(), o.value(QStringLiteral("partial_removed")).toString().toStdString());
+                ASSERT_TRUE(!o.contains(QStringLiteral("clipAmbiguous")));
+            }
+}
+
+/* r9 (A2, FIX-ROUND-CLASS-SWEEP-1 item 4): generated clip names built from line breaks, spaces, the record's own field
+ * text and the runner prefix, checked against the oracle they were printed from. Exactly one cancellation event comes
+ * out; its counts are always exact; with the clip known it is exact; without it, the event is exact or says the
+ * boundary is a guess (clipAmbiguous), never a different clip silently. */
+TEST(BatchRunnerCli, AGeneratedCancellationRecordMatchesItsOracle)
+{
+    const QStringList pieces = {
+        QStringLiteral("A"), QStringLiteral("b"), QStringLiteral(" "), QStringLiteral("\n"), QStringLiteral("\r"),
+        QStringLiteral("\r\n"), QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed="), QStringLiteral("[BATCH] "),
+        QStringLiteral("%1"), QStringLiteral("="), QStringLiteral("/"), QString::fromUtf8("\xc3\xa9"),
+        QStringLiteral("none") /* r10 (adversary 30130349 A2): the partial_removed sentinel inside the clip */ };
+    std::mt19937 rng(965009u);
+    for( int round = 0; round < 400; ++round )
+    {
+        QString clip;
+        const int n = 1 + (int)(rng() % 6u);
+        for( int i = 0; i < n; ++i ) clip += pieces.at((int)(rng() % (unsigned)pieces.size()));
+        const int total = (int)(rng() % 5000u);
+        const int frame = total == 0 ? 0 : (int)(rng() % (unsigned)(total + 1));
+        const QString partial = rng() % 2u ? QStringLiteral("none") : QStringLiteral("/out/%1.mlvapp-partial.mov").arg(clip);
+        const bool known = rng() % 2u;
+        const QJsonObject o = cancellationEventOf(clip, known, frame, total, partial);
+        ASSERT_EQ(std::string("render"), o.value(QStringLiteral("event")).toString().toStdString());
+        ASSERT_EQ(std::string("cancelled"), o.value(QStringLiteral("stage")).toString().toStdString());
+        ASSERT_EQ(frame, o.value(QStringLiteral("frame")).toInt(-1));
+        ASSERT_EQ(total, o.value(QStringLiteral("total")).toInt(-1));
+        const bool exact = o.value(QStringLiteral("clip")).toString() == clip
+                        && o.value(QStringLiteral("partial_removed")).toString() == partial;
+        if( known ) ASSERT_TRUE(exact && !o.contains(QStringLiteral("clipAmbiguous")));
+        else ASSERT_TRUE(exact || o.value(QStringLiteral("clipAmbiguous")).toBool());
+    }
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r10 (adversary 30130349 A2, sibling): a warning record whose last text ends with a line
+ * break (a log path ending in one) keeps it; only the logger's own terminator goes, whether or not the path is known. */
+TEST(BatchRunnerCli, AWarningRecordKeepsATrailingLineBreakOfItsOwnText)
+{
+    for( const bool known : { false, true } )
+    {
+        BatchCliScope scope{QString()};
+        const QString logPath = QStringLiteral("/logs/run\n");
+        if( known ) BatchProgressJson::setKnownStrings(QStringList{ logPath });
+        const QList<QJsonObject> events = BatchProgressJson::translateRecord(
+            QStringLiteral("[BATCH] WARNING: Cannot open log file: %1\n").arg(logPath));
+        ASSERT_EQ(1, (int)events.size());
+        ASSERT_EQ(std::string("warning"), events.first().value(QStringLiteral("event")).toString().toStdString());
+        ASSERT_EQ(QStringLiteral("Cannot open log file: %1").arg(logPath).toStdString(),
+                  events.first().value(QStringLiteral("message")).toString().toStdString());
+    }
+}
+
 /* adversary b8c1326a A2 (rendered job) and A4: the missing clip fails alone after the readable one was tried. The
  * readable clip's ffmpeg is a file that is not a program, so it fails to start: that clip ends FAIL too, and the
  * partial file it reserved before ffmpeg was started is removed. */
@@ -464,7 +807,7 @@ TEST(BatchRunnerCli, AMissingRenderedJobClipFailsAlone)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(tinyReceipt());
         BatchContext::setSkipErrors(true);
         BatchContext::setMaxFrames(1);
@@ -516,7 +859,7 @@ TEST(BatchRunnerCli, AClipNameHoldingAPlaceholderIsPrintedAsItself)
     const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
         ASSERT_EQ(0, BatchRunner::run(clip, out));
@@ -544,7 +887,7 @@ TEST(BatchRunnerCli, AClipNameHoldingAPlaceholderIsPrintedAsItself)
     ASSERT_TRUE(!clip2.isEmpty());
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
         ASSERT_EQ(0, BatchRunner::run(clip2, QDir(dir.path()).filePath(QStringLiteral("out2"))));
@@ -610,6 +953,10 @@ TEST(BatchRunnerCli, AFinalPathThatFitsPathMaxIsWrittenThroughItsPartial)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
+    /* adversary 86382f40 A5: the fixture builds 4075-byte folders, which only a 4096-byte PATH_MAX holds (macOS has
+     * 1024; ARenderedPartialFitsAMacOsPathMax covers that cap) */
+    if( pathconf(QFile::encodeName(dir.path()).constData(), _PC_PATH_MAX) != 4096 )
+        SKIP_TEST("the fixture needs a 4096-byte PATH_MAX");
     QString deep = dir.path();
     while( deep.toUtf8().size() + 251 < 4075 )
         deep += QStringLiteral("/") + QString(250, QLatin1Char('d'));
@@ -649,7 +996,7 @@ TEST(BatchRunnerCli, ARenderedJobIntoADottedFolderPlansEveryClip)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(tinyReceipt()); /* not a program: the clip's ffmpeg fails to start */
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
@@ -681,7 +1028,7 @@ TEST(BatchRunnerCli, ARenderedJobWhoseFirstClipHasNoBaseNameStillRunsEveryClip)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(tinyReceipt());
         BatchContext::setSkipErrors(true);
         BatchContext::setMaxFrames(1);
@@ -839,6 +1186,207 @@ TEST(BatchRunnerCli, AJobWithAShortInputOrOutputSpellingIsRefused)
     ASSERT_TRUE(BatchContext::hasJob());
 }
 
+namespace {
+QString writeOneClipJob(const QTemporaryDir &dir, const QString &leaf)
+{
+    const QString path = QDir(dir.path()).filePath(leaf);
+    QJsonObject o;
+    o.insert(QStringLiteral("schema"), QStringLiteral("mlvapp.batch-job/1"));
+    o.insert(QStringLiteral("clips"), QJsonArray{ tinyClip() });
+    o.insert(QStringLiteral("output"), QDir(dir.path()).filePath(QStringLiteral("out")));
+    o.insert(QStringLiteral("maxFrames"), 1);
+    return writeJsonFile(path, o) ? path : QString();
+}
+
+/* The expanded arguments as main.cpp's parser reads them: exactly one --input and one --output. */
+bool expandedHasOneInputAndOutput(const QStringList &expanded)
+{
+    QCommandLineParser p;
+    BatchRunner::addBatchOptionShapes(&p);
+    if( !p.parse(expanded) ) return false;
+    return p.values(QStringLiteral("input")).size() == 1 && p.values(QStringLiteral("output")).size() == 1;
+}
+}
+
+/* fable B1, opus B1, sol B3, adversary 60271cc7 A1: the --job gate scanned raw strings, so an option's VALUE shaped
+ * like a flag (--log -out.log, --log --progress-json) was read as a flag: a valid job was refused, or JSON mode was
+ * switched on for a log file name. The gate now reads the parse main.cpp's parser makes. A real --input / --output /
+ * second --job / -o is still refused, and the expansion goes in before any "--". */
+TEST(BatchRunnerCli, AJobGateNeverReadsAnOptionValueAsAnOption)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString good = writeOneClipJob(dir, QStringLiteral("good.json"));
+    ASSERT_TRUE(!good.isEmpty());
+    BatchCliScope scope{QString()};
+    const QStringList head = { QStringLiteral("MLVApp"), QStringLiteral("--batch"), QStringLiteral("--job"), good };
+    const QList<QStringList> valueRows = {
+        { QStringLiteral("--log"), QStringLiteral("-out.log") },
+        { QStringLiteral("--receipt"), QStringLiteral("-old.marxml") },
+        { QStringLiteral("--log"), QStringLiteral("--job=other.json") },
+        { QStringLiteral("--log"), QStringLiteral("--progress-json") },
+        { QStringLiteral("--log"), QStringLiteral("--input") },
+        { QStringLiteral("--log"), QStringLiteral("--") },
+        { QStringLiteral("--log=--output") },
+    };
+    for( const QStringList &row : valueRows )
+    {
+        QStringList args = head + row;
+        ASSERT_TRUE(!BatchRunner::progressJsonRequested(args));
+        ASSERT_EQ(0, BatchRunner::expandJobArguments(&args));
+        ASSERT_TRUE(BatchContext::hasJob());
+        ASSERT_TRUE(expandedHasOneInputAndOutput(args));
+        BatchContext::setJob(BatchJob());
+    }
+    const QList<QStringList> refusedRows = {
+        { QStringLiteral("--input"), tinyClip() },
+        { QStringLiteral("--output=") + QDir(dir.path()).filePath(QStringLiteral("other")) },
+        { QStringLiteral("--job=") + good },
+        { QStringLiteral("-o"), dir.path() },
+    };
+    for( const QStringList &row : refusedRows )
+    {
+        QStringList args = head + row;
+        ASSERT_EQ(2, BatchRunner::expandJobArguments(&args));
+        BatchContext::setJob(BatchJob());
+    }
+    ASSERT_TRUE(BatchRunner::progressJsonRequested(head + QStringList{ QStringLiteral("--progress-json") }));
+    /* everything after "--" is positional: the job's flags go in where --job was, before it */
+    QStringList dashed = head + QStringList{ QStringLiteral("--"), QStringLiteral("positional") };
+    ASSERT_EQ(0, BatchRunner::expandJobArguments(&dashed));
+    ASSERT_TRUE(dashed.indexOf(QStringLiteral("--input")) >= 0);
+    ASSERT_TRUE(dashed.indexOf(QStringLiteral("--input")) < dashed.indexOf(QStringLiteral("--")));
+    ASSERT_TRUE(expandedHasOneInputAndOutput(dashed));
+    BatchContext::setJob(BatchJob());
+}
+
+/* FIX-ROUND-CLASS-SWEEP-1 item 4: the gate against an exact oracle on generated argument lists. Each item is a
+ * value option with a flag-shaped value, a flag, or a real input / output / second job; the job token is put at a
+ * random item boundary. Oracle: refused (2) iff a real item is present; JSON mode iff a --progress-json FLAG is. */
+TEST(BatchRunnerCli, AJobGateMatchesAnExactOracleOnGeneratedArguments)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString good = writeOneClipJob(dir, QStringLiteral("good.json"));
+    ASSERT_TRUE(!good.isEmpty());
+    BatchCliScope scope{QString()};
+    const QStringList valueOptions = { QStringLiteral("--log"), QStringLiteral("--receipt"), QStringLiteral("-r"),
+                                       QStringLiteral("--max-frames"), QStringLiteral("--rendered-ffmpeg"),
+                                       QStringLiteral("--cdng-codec") };
+    const QStringList flagShapedValues = { QStringLiteral("--input"), QStringLiteral("--output"), QStringLiteral("-o"),
+                                           QStringLiteral("-i"), QStringLiteral("--job"), QStringLiteral("--job=x.json"),
+                                           QStringLiteral("--progress-json"), QStringLiteral("--"), QStringLiteral("-hi"),
+                                           QStringLiteral("-o=C:/x"), QStringLiteral("--input=y"), QStringLiteral("-") };
+    const QStringList flags = { QStringLiteral("--verbose"), QStringLiteral("--skip-errors"), QStringLiteral("--resume"),
+                                QStringLiteral("--progress-json") };
+    const QList<QStringList> realItems = {
+        { QStringLiteral("--input"), tinyClip() },
+        { QStringLiteral("--output"), dir.path() },
+        { QStringLiteral("--job=") + good },
+        { QStringLiteral("-o"), dir.path() },
+        { QStringLiteral("-i=") + tinyClip() },
+    };
+    std::mt19937 rng(965);
+    auto pick = [&rng](int n) { return (int)(rng() % (unsigned)n); };
+    int refusedSeen = 0, acceptedSeen = 0, jsonSeen = 0;
+    for( int iter = 0; iter < 400; ++iter )
+    {
+        QList<QStringList> items;
+        bool expectRefused = false, expectJson = false;
+        const int count = pick(5);
+        for( int k = 0; k < count; ++k )
+        {
+            const int kind = pick(10);
+            if( kind < 6 )
+                items << QStringList{ valueOptions.at(pick(valueOptions.size())),
+                                      flagShapedValues.at(pick(flagShapedValues.size())) };
+            else if( kind < 9 )
+            {
+                const QString f = flags.at(pick(flags.size()));
+                if( f == QStringLiteral("--progress-json") ) expectJson = true;
+                items << QStringList{ f };
+            }
+            else
+            {
+                items << realItems.at(pick(realItems.size()));
+                expectRefused = true;
+            }
+        }
+        items.insert(pick(items.size() + 1), QStringList{ QStringLiteral("--job"), good });
+        QStringList args = { QStringLiteral("MLVApp"), QStringLiteral("--batch") };
+        for( const QStringList &item : items ) args += item;
+        ASSERT_EQ(expectJson, BatchRunner::progressJsonRequested(args));
+        const QStringList original = args;
+        const int got = BatchRunner::expandJobArguments(&args);
+        if( got != (expectRefused ? 2 : 0) )
+            fprintf(stderr, "oracle mismatch at %d: %s\n", iter, qPrintable(original.join(QLatin1Char(' '))));
+        ASSERT_EQ(expectRefused ? 2 : 0, got);
+        if( !expectRefused ) ASSERT_TRUE(expandedHasOneInputAndOutput(args));
+        BatchContext::setJob(BatchJob());
+        expectRefused ? ++refusedSeen : ++acceptedSeen;
+        if( expectJson ) ++jsonSeen;
+    }
+    ASSERT_TRUE(refusedSeen > 20 && acceptedSeen > 20 && jsonSeen > 20); /* the generator covers every class */
+}
+
+/* fable B2, opus B2, sol B4, adversary 60271cc7 A3: the rendered partial's whole-path cap was 4095 on every POSIX
+ * system; macOS limits a path to 1024 bytes with its NUL. The cap is the platform limit less one. */
+TEST(BatchRunnerCli, ARenderedPartialFitsAMacOsPathMax)
+{
+    ASSERT_EQ(1023, BatchRunner::renderedPartialPathMaxBytes(1024));
+    ASSERT_EQ(4095, BatchRunner::renderedPartialPathMaxBytes(4096));
+    QString d = QStringLiteral("/");
+    for( int i = 0; i < 3; ++i ) d += QString(250, QLatin1Char('d')) + QStringLiteral("/");
+    d += QString(248, QLatin1Char('e'));
+    const QString finalPath = d + QStringLiteral("/a.mp4");
+    ASSERT_EQ(1008, (int)finalPath.toUtf8().size());
+    const QString partial =
+        BatchRunner::renderedPartialCandidateWithin(finalPath, 4242, 1, BatchRunner::renderedPartialPathMaxBytes(1024));
+    ASSERT_TRUE(partial.toUtf8().size() <= 1023);
+    ASSERT_TRUE(partial.startsWith(d + QStringLiteral("/")));
+    ASSERT_TRUE(partial.endsWith(QStringLiteral(".~4242-1.mp4")));
+}
+
+#ifdef Q_OS_UNIX
+/* sol B1: a re-export replaced a 0600 final with a 0644 one (the partial was created 0666 under the umask), so a
+ * private frame became world-readable. An existing final's mode is kept; a new final still gets the umask's mode. */
+TEST(BatchRunnerCli, AReExportKeepsAnExistingFinalsMode)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const mode_t oldMask = umask(022);
+    auto exportOver = [&](const QByteArray &finalName) {
+        char *partial = nullptr;
+        FILE *f = dngOpenPartial(finalName.constData(), &partial);
+        if( !f ) return false;
+        fputs("frame", f);
+        return dngCommitPartial(f, partial, finalName.constData(), 0) == 0;
+    };
+    auto modeOf = [](const QByteArray &name) {
+        struct stat st;
+        return stat(name.constData(), &st) == 0 ? (int)(st.st_mode & 07777) : -1;
+    };
+    const mode_t modes[] = { 0600, 0640 };
+    for( mode_t mode : modes )
+    {
+        const QByteArray finalName = QDir(dir.path()).filePath(QStringLiteral("A_%1.dng").arg((int)mode)).toUtf8();
+        {
+            QFile f(QString::fromUtf8(finalName));
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write("old");
+        }
+        ASSERT_EQ(0, chmod(finalName.constData(), mode));
+        ASSERT_TRUE(exportOver(finalName));
+        ASSERT_EQ((int)mode, modeOf(finalName));
+        ASSERT_EQ(5, (int)QFileInfo(QString::fromUtf8(finalName)).size());
+    }
+    const QByteArray fresh = QDir(dir.path()).filePath(QStringLiteral("A_new.dng")).toUtf8();
+    ASSERT_TRUE(exportOver(fresh));
+    ASSERT_EQ(0644, modeOf(fresh));
+    umask(oldMask);
+}
+#endif
+
 #ifdef Q_OS_UNIX
 /* adversary e542ecc0 A5: the json's input. A folder the exporter may write and search but not read (0300) holds a
  * final that fits PATH_MAX; its partial does not, so the partial is addressed relative to the folder. Opening the
@@ -849,6 +1397,8 @@ TEST(BatchRunnerCli, AFinalPathThatFitsPathMaxIsWrittenIntoAWriteSearchOnlyFolde
     if( geteuid() == 0 ) return; /* root reads every folder: there is no EACCES to show */
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
+    if( pathconf(QFile::encodeName(dir.path()).constData(), _PC_PATH_MAX) != 4096 ) /* adversary 86382f40 A5 */
+        SKIP_TEST("the fixture needs a 4096-byte PATH_MAX");
     QString deep = dir.path();
     while( deep.toUtf8().size() + 251 < 4075 )
         deep += QStringLiteral("/") + QString(250, QLatin1Char('d'));

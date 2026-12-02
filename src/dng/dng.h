@@ -139,7 +139,25 @@ int dngLongPathFromFullPathW(const wchar_t * full_path, wchar_t * out, size_t ou
 /* adversary b8c1326a A1: 1 when the process `pid` (a partial's .<pid>-<n>.partial token) may still be writing: this
  * process, a running process, or one that cannot be queried. 0 only for a pid known not to be running. */
 int dngPartialWriterIsAlive(unsigned long pid);
+/* adversary 86382f40 A3: the two answers dngPartialWriterIsAlive reads, as pure rules any host can test. Windows:
+ * `opened` is whether OpenProcess gave a handle, `open_error` its GetLastError, `wait_result` WaitForSingleObject(h, 0).
+ * Only ERROR_INVALID_PARAMETER (87, no such process) or a signalled handle (WAIT_OBJECT_0, it exited) is dead; any
+ * other failure (ERROR_NO_SYSTEM_RESOURCES, WAIT_FAILED, ...) cannot see the writer and counts as alive. POSIX:
+ * `kill_rc` and `kill_errno` of kill(pid, 0); only ESRCH (no such process) is dead. */
+int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, unsigned long wait_result);
+int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
+/* r7 (adversary c5d51302 A1/A2, supersedes 6689da93 A2's mode/group copy): a commit over an EXISTING final copies the
+ * finished bytes into the final's own file, so it keeps its owner, group, mode and ACL; a new final is published by
+ * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial. */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): dngCommitPartial's typed refusal of an existing final that
+ * has more than one name (a hard link): writing into its file would write under the other name too, so nothing is
+ * written, the final and every other name keep their bytes, and the partial is deleted (errno EMLINK). */
+#define DNG_COMMIT_FINAL_HAS_LINKS 2
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
+ * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
+ * 2 = a write into the existing final fails. */
+void dngSetReplaceFailureForTesting(int stage);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
 

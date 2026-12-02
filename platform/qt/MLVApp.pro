@@ -604,6 +604,7 @@ HEADERS += MainWindow.h \
     BatchWorkerPool.h \
     BatchManager.h \
     BatchPanel.h \
+    ../../src/batch/ReceiptXmlWalk.h \
     ../../src/batch/LookAssistAnalysis.h \
     FullscreenControlBarPolicy.h \
     FullscreenControlBar.h
