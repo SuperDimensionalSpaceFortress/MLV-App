@@ -135,7 +135,9 @@ TEST(ExportRenderedLookAssistWiring, RenderedLookAssistRunsAfterApplyToMlvAndBef
     const QString body = renderedBody();
     const int lookAssist = body.indexOf(kLookAssistCall);
     const int applyToMlv = body.indexOf(QStringLiteral("ReceiptApplier::applyToMlv("));
-    const int debayer = body.indexOf(QStringLiteral("switch( receipt->debayer() )"));
+    // INAPP-BATCH-SPLIT-B-RUNNER-1 r7: the rendered export picks its debayer through the shared receipt engine
+    // (test_export_receipt_debayer_wiring.cpp pins the switch there).
+    const int debayer = body.indexOf(QStringLiteral("ReceiptGradeApplier::applyDebayer("));
     const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16("));
     ASSERT_TRUE(lookAssist >= 0);
     ASSERT_TRUE(applyToMlv >= 0);
@@ -424,7 +426,7 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
     // r3 (r2 advisory A11 on 40efaff7): applyToMlv, the analysis and the grade enclosed together, braced or not.
     QString deadAll = body;
     deadAll.replace(QStringLiteral("ReceiptApplier::applyToMlv("), QStringLiteral("if (false) { ReceiptApplier::applyToMlv("));
-    deadAll.replace(QStringLiteral("switch( receipt->debayer() )"), QStringLiteral("} switch( receipt->debayer() )"));
+    deadAll.replace(QStringLiteral("ReceiptGradeApplier::applyDebayer("), QStringLiteral("} ReceiptGradeApplier::applyDebayer("));
     ASSERT_FALSE(analysisIsWiredUnconditionally(deadAll));
     QString deadPrefix = body;
     deadPrefix.replace(QStringLiteral("ReceiptApplier::applyToMlv("), QStringLiteral("if (false) ReceiptApplier::applyToMlv("));
@@ -482,9 +484,10 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     const QString helper = batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit("));
     ASSERT_FALSE(helper.isEmpty());
     ASSERT_TRUE(preEncodeExitSamplesAroundTheLine(helper));
-    // Every failure exit between the analysis and the frame loop goes through it (five: an analysis exception (r6
-    // adversary A3), plan, invocation, spawn, buffers).
-    ASSERT_EQ(5, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
+    // Every failure exit between the analysis and the frame loop goes through it (six: an analysis exception (r6
+    // adversary A3), an unsupported receipt grade stage (INAPP-BATCH-SPLIT-B-RUNNER-1 r7), plan, partial reservation or
+    // invocation, spawn, buffers).
+    ASSERT_EQ(6, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
     // The predicate catches the r2 shape (one sample, before the line) and a dead second sample.
     QString oneSample = helper;
     oneSample.replace(QStringLiteral("BatchLogger::err( failureLine );"), QStringLiteral("BatchLogger::err( failureLine ); return failureCode;"));
@@ -505,33 +508,38 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     ASSERT_FALSE(preEncodeExitSamplesAroundTheLine(earlyReturn));
 }
 
-// r6 (adversary A2 on 624f97d7): the stale-partial removal never runs after a cancel already seen (an unconditional
-// flag check sits right before it), and the cancel before the spawn names a stale partial this run removed, or removes
-// and names one still there (a kept one gets the kept-file warning), instead of partial_removed=none.
-TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovalIsAccountedOnACancel)
+// INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (merge with EXPORT-PRORES-LOOK-ASSIST-1): the rendered partial is RESERVED by this run
+// (BatchRunner::renderedPartialPathFor creates a name carrying this process's id and a counter, skipping any name that
+// already exists), so no stale partial is left to remove and the stale-partial removal is gone. r6 (adversary A2 on
+// 624f97d7) and r8 (adversary A1 on 9221e0ac) still hold for the reservation: it never runs after a cancel already seen,
+// nor after one that landed while the mkpath blocked on a share (an unconditional flag check sits right before it).
+TEST(ExportRenderedLookAssistWiring, TheReservedPartialIsCreatedOnlyAfterTheCancelChecks)
 {
     const QString body = renderedBody();
-    const QString removal = QStringLiteral("const bool stalePartialRemoved = QFile::remove( partialPath );");
-    ASSERT_EQ(1, countOccurrences(body, removal));
-    const int removeAt = body.indexOf(removal);
-    const int checkAt = body.lastIndexOf(kCancelCheck, removeAt);
-    const int invocation = body.indexOf(QStringLiteral("if( partialPath.isEmpty() || arguments.isEmpty() )"));
-    ASSERT_TRUE(invocation >= 0 && checkAt > invocation && removeAt > checkAt);
-    // r8 (adversary A1 on 9221e0ac): the guard sits AFTER the mkpath (it can block on a share, and a cancel that lands in
-    // it must not be followed by a removal), not before it.
+    ASSERT_EQ(0, countOccurrences(body, QStringLiteral("stalePartialRemoved")));
+    // No removal before the frame loop: the exits after the reservation remove through the exit helpers.
+    const int loopAt = body.indexOf(QStringLiteral("for( uint32_t frameIndex"));
+    ASSERT_TRUE(loopAt > 0);
+    ASSERT_EQ(0, countOccurrences(body.left(loopAt), QStringLiteral("QFile::remove( partialPath )")));
+    const QString reserve = QStringLiteral("const QString partialPath = BatchRunner::renderedPartialPathFor( finalPath );");
+    ASSERT_EQ(1, countOccurrences(body, reserve));
+    const int reserveAt = body.indexOf(reserve);
+    const int planAt = body.indexOf(QStringLiteral("if( !plan.runnable )"));
     const int mkpathAt = body.indexOf(QStringLiteral("QDir().mkpath("));
-    ASSERT_TRUE(mkpathAt > invocation && mkpathAt < removeAt && checkAt > mkpathAt);
+    const int checkAt = body.lastIndexOf(kCancelCheck, reserveAt);
+    const int firstCheck = body.lastIndexOf(kCancelCheck, mkpathAt);
+    ASSERT_TRUE(planAt >= 0 && firstCheck > planAt && mkpathAt > firstCheck && checkAt > mkpathAt && reserveAt > checkAt);
+    ASSERT_TRUE(cancelGuardRunsAlways(body, firstCheck));
     ASSERT_TRUE(cancelGuardRunsAlways(body, checkAt));
-    ASSERT_TRUE(atTopLevelStatement(body, removeAt));
+    ASSERT_TRUE(atTopLevelStatement(body, reserveAt));
     const int renderStart = body.indexOf(QStringLiteral("[BATCH] RENDER_START"));
     const int spawnCheck = body.indexOf(kCancelCheck, renderStart);
     const int spawn = body.indexOf(QStringLiteral("pipeline.start("));
-    ASSERT_TRUE(renderStart > removeAt && spawnCheck > renderStart && spawn > spawnCheck);
+    ASSERT_TRUE(renderStart > reserveAt && spawnCheck > renderStart && spawn > spawnCheck);
     const QString branch = collapseSpaces(body.mid(spawnCheck, spawn - spawnCheck));
-    // r15 (adversary A1 on fed5367a): the exit removes as its line is written; the earlier removal's result alone never
-    // names the partial.
+    // r15 (adversary A1 on fed5367a): the exit removes this run's reserved file as its line is written.
     ASSERT_TRUE(branch.contains(QStringLiteral(
-        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,stalePartialRemoved);")));
+        "returnrenderedCancelledBeforeEncode(baseName,framesToExport,partialPath,false,ownFile);")));
 }
 
 // r15 (adversary A1 on fed5367a and on 8ce2e6ee, DEFECT_CLASS stale read): a removal's result is a fact about the moment
@@ -542,25 +550,24 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovalIsAccountedOnACancel)
 TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalAlone)
 {
     const QString collapsed = collapseSpaces(renderedBody());
-    const QString flag = QStringLiteral("stalePartialRemoved");
-    const QString pathAndFlag = QStringLiteral("partialPath,stalePartialRemoved");
-    // The flag is never a selector (the fed5367a shape: stalePartialRemoved ? partialPath : ...).
-    ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("stalePartialRemoved?")));
-    ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("stalePartialRemoved&&")));
-    ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("if(stalePartialRemoved")));
-    // Every read after the declaration passes it beside the path: the four exits after the removal (the cancel before
-    // the spawn, the spawn failure, the buffer failure, the frame loop's cancel).
-    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("constboolstalePartialRemoved=QFile::remove(partialPath);")));
+    const QString flag = QStringLiteral("ownFile");
+    const QString pathAndFlag = QStringLiteral("partialPath,false,ownFile");
+    // INAPP-BATCH-SPLIT-B-RUNNER-1 r7: the reserved partial is this run's own file from the reservation on, so the flag
+    // is a constant true, never a removal result and never a selector (the fed5367a shape).
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("constboolownFile=true;")));
+    ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("ownFile?")));
+    ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("if(ownFile")));
+    // Every read after the declaration passes it beside the path: the four exits after the reservation (its own
+    // failure, the cancel before the spawn, the spawn failure (b8c1326a A4: the reserved empty file is this writer's),
+    // the buffer failure). The frame loop's cancel removes directly.
     ASSERT_EQ(4, countOccurrences(collapsed, pathAndFlag));
     ASSERT_EQ(countOccurrences(collapsed, flag), 1 + countOccurrences(collapsed, pathAndFlag));
-    // r15 (adversary A1 on 828afe38): the two exits whose encoder never started (the cancel before the spawn, the spawn
-    // failure) pass no encoderRan, so they delete nothing; only the buffer failure (encoder started, then stopped) does.
-    ASSERT_EQ(2, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
-    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved,true);")));
+    ASSERT_EQ(4, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,false,ownFile);")));
     const int spawnAt = collapsed.indexOf(QStringLiteral("if(!pipeline.start("));
     const int buffersAt = collapsed.indexOf(QStringLiteral("if(frameBuffer==nullptr"));
     ASSERT_TRUE(spawnAt >= 0 && buffersAt > spawnAt);
-    ASSERT_TRUE(collapsed.mid(spawnAt, buffersAt - spawnAt).contains(QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved);")));
+    ASSERT_TRUE(collapsed.mid(spawnAt, buffersAt - spawnAt).contains(QStringLiteral("baseName,framesToExport,partialPath,false,ownFile);")));
+    ASSERT_TRUE(collapsed.mid(buffersAt).contains(QStringLiteral("baseName,framesToExport,partialPath,false,ownFile);")));
     const QString check = collapseSpaces(batchRunnerFunction(QStringLiteral("QString checkRenderedPartial(")));
     ASSERT_FALSE(check.isEmpty());
     ASSERT_FALSE(check.contains(QStringLiteral("remove")));
@@ -571,7 +578,7 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "constQStringpartialRemoved=removeRenderedPartial(partialPath,stalePartialRemoved);"
+        "constQStringpartialRemoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
     // The cancelled exit removes first, then writes its line.
     const QString cancelled = collapseSpaces(batchRunnerFunction(QStringLiteral("int renderedCancelledBeforeEncode(")));
@@ -607,7 +614,7 @@ TEST(ExportRenderedLookAssistWiring, PartialRemovedReflectsTheRemoval)
     const QString body = renderedBody();
     // The loop's own cancel names only what its removal answered. r15: the three earlier exits after the stale-partial
     // removal pass the path to the exit helpers, which remove it there (NoExitNamesThePartialFromTheEarlierRemovalAlone).
-    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath, stalePartialRemoved );")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("const QString partialRemoved = removeRenderedPartial( partialPath );")));
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderedCancelledBeforeEncode( baseName, framesToExport, partialPath )")));
     ASSERT_EQ(0, countOccurrences(collapseSpaces(body), QStringLiteral(".arg(framesToExport).arg(partialPath)")));
 }
@@ -624,16 +631,17 @@ TEST(ExportRenderedLookAssistWiring, TheStalePartialRemovedByThisRunIsNamedOnEve
     ASSERT_TRUE(collapsedHelper.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
     const QString body = renderedBody();
     const QString collapsed = collapseSpaces(body);
-    // r15 (adversary A1 on fed5367a and 8ce2e6ee): the cancel before the spawn, the spawn failure and the buffer failure
-    // pass the path and the flag, never the earlier removal's flag as the answer or a removal answered before the line.
+    // r15 (adversary A1 on fed5367a and 8ce2e6ee): the reservation failure, the cancel before the spawn, the spawn
+    // failure and the buffer failure pass the path and the flag, never a removal answered before the line.
+    // INAPP-BATCH-SPLIT-B-RUNNER-1 r7: the flag a caller passes is always false (no stale partial exists to answer).
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,stalePartialRemoved?partialPath:QString());")));
-    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,stalePartialRemoved")));
-    // No exit after the removal still names nothing: the only empty partial arguments left sit before the removal.
-    const int removeAt = collapsed.indexOf(QStringLiteral("constboolstalePartialRemoved="));
-    ASSERT_TRUE(removeAt >= 0);
-    ASSERT_EQ(0, countOccurrences(collapsed.mid(removeAt),
+    ASSERT_EQ(4, countOccurrences(collapsed, QStringLiteral("baseName,framesToExport,partialPath,false,ownFile")));
+    // No exit after the reservation still names nothing: the only empty partial arguments left sit before it.
+    const int reserveAt = collapsed.indexOf(QStringLiteral("constQStringpartialPath=BatchRunner::renderedPartialPathFor(finalPath);"));
+    ASSERT_TRUE(reserveAt >= 0);
+    ASSERT_EQ(0, countOccurrences(collapsed.mid(reserveAt),
                                   QStringLiteral("baseName,framesToExport,QString());")));
-    ASSERT_EQ(0, countOccurrences(collapsed.mid(removeAt),
+    ASSERT_EQ(0, countOccurrences(collapsed.mid(reserveAt),
                                   QStringLiteral("renderedCancelledBeforeEncode(baseName,framesToExport,QString())")));
 }
 
