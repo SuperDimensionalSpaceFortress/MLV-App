@@ -642,15 +642,19 @@ function Get-LintPatternSet {
     # $hostMarkRun: the opening run. $hostNameStart: the name does not follow a word through glue only (foo_PC-MINI3, lab-PC-MINI3,
     # x<U+203F>PC-MINI3 and <U+2163>PC-MINI3 are longer names). $hostNameEnd: an atomic closing glue run, then no word; with no glue run,
     # a hyphen run into a word or glue is another machine (PC-MINI3-2, PC-MINI3-_x).
-    $hostMarkRun = '[^\p{L}\p{N}\s]*'
-    $hostNameStart = '(?<![\p{L}\p{N}][\p{Pc}\p{Mn}\-]*)'
+    # r3 (adversary pass 8 A1 on 22222d69): .NET regex reads UTF-16 code units, so a letter outside the BMP (U+10400) is two surrogates,
+    # category Cs, neither \p{L} nor \p{N}: "on <U+10400>Virtual-Ten" was read as marks + the hub. A surrogate code unit (\p{Cs}) is a
+    # WORD character here: a non-BMP character never opens, closes or ends a hub name (fail toward "a longer name"; the oracle reads any
+    # character above U+FFFF the same way).
+    $hostMarkRun = '[^\p{L}\p{N}\p{Cs}\s]*'
+    $hostNameStart = '(?<![\p{L}\p{N}\p{Cs}][\p{Pc}\p{Mn}\-]*)'
     $hostNameOpen = $hostNameStart
-    $hostGlueEnd = '(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}])'
-    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+[\p{L}\p{N}\p{Pc}])" } else { $hostGlueEnd }
+    $hostGlueEnd = '(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}\p{Cs}])'
+    $hostNameEnd = if ($machineNames.Count -gt 0) { "${hostGlueEnd}(?!(?<=(?:$(ConvertTo-LintAlternation -Words $machineNames)))-+[\p{L}\p{N}\p{Cs}\p{Pc}])" } else { $hostGlueEnd }
     # The named hosts are the hubHosts of hub-hosts.json, lower case (HUB-HOSTS-ADD-PC-MINI3-1; pinned by HubHostListCopyCensusTests).
     # r2 (pass 5 A1): a quote mark or code span may open the name ("on `PC-MINI3`"); the name is still the hub. r3: any run of marks, at
     # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}\-])|${b}on\s+${hostMarkRun}${hostNameStart}(?:virtual-ten|pc-mini3)${hostNameEnd}"
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>[\p{Pc}\p{Mn}]*)(?![\p{L}\p{N}\p{Cs}\-])|${b}on\s+${hostMarkRun}${hostNameStart}(?:virtual-ten|pc-mini3)${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"

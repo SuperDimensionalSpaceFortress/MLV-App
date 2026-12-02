@@ -2746,12 +2746,19 @@ def _machine_shaped_names(names) -> list[str]:
 _OPEN_MARKS = ("`", "'", '"', "(", "[", "*", "_", "<", "~", "-", "‿", "“", "«")
 _CLOSE_OF = {"(": ")", "[": "]", "<": ">", "“": "”", "«": "»"}
 _CLOSE_RUNS = ("", "`", "``", "'", '"', ")", "]*", "_", "__", "-", "--", "`'", "_`", "**", "~)", "‿", "‿‿", "”", "»`")
-_LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2", "Ⅳ", "²", "‿x", "-‿x", "_Ⅳ")
-_WORD_INSERTS = ("x", "7", "Ⅳ", "²")
+_LONGER_TAILS = ("x", "2", "-2", "--2", "-_x", "_x", "__x", "-x2", "Ⅳ", "²", "‿x", "-‿x", "_Ⅳ",
+                 "\U00010400", "-\U00010400", "_\U0001F600")
+# pass 8 A1 on 22222d69: a character above U+FFFF (U+10400 a letter, U+1F600 an emoji) is a WORD character to the lint (a surrogate pair)
+_WORD_INSERTS = ("x", "7", "Ⅳ", "²", "\U00010400", "\U0001F600")
 
 
 def _is_glue(ch: str) -> bool:
     return unicodedata.category(ch) in ("Pc", "Mn")
+
+
+def _is_word(ch: str) -> bool:
+    """A letter or number (every L and N category), or any character above U+FFFF (the lint reads its surrogates as word units)."""
+    return ch.isalnum() or ord(ch) > 0xFFFF
 
 
 def _oracle_names_hub(opening: str, closing: str) -> bool:
@@ -2760,17 +2767,17 @@ def _oracle_names_hub(opening: str, closing: str) -> bool:
     loses its leading glue run (Pc connector punctuation such as '_' or U+203F, Mn combining marks); what is left may not start a word,
     and when there was no glue run it may not be a run of hyphens into a word or glue ('-2', '--2', '-_x': another machine, PC-MINI3-2).
     Every other tail ends the name."""
-    if any(ch.isalnum() or ch.isspace() for ch in opening):
+    if any(_is_word(ch) or ch.isspace() for ch in opening):
         return False
     i = 0
     while i < len(closing) and _is_glue(closing[i]):
         i += 1
     rest = closing[i:]
-    if rest[:1].isalnum():
+    if rest and _is_word(rest[0]):
         return False
     if i == 0:
         after = rest.lstrip("-")
-        if after != rest and after[:1] and (after[0].isalnum() or unicodedata.category(after[0]) == "Pc"):
+        if after != rest and after[:1] and (_is_word(after[0]) or unicodedata.category(after[0]) == "Pc"):
             return False
     return True
 
@@ -4274,7 +4281,9 @@ class PromptLintTests(unittest.TestCase):
                  "‿{}‿", "“{}”", "«`{}`»", "‿‿{}‿‿")
         longer = ("``x{}``", "``{}x``", "``{}-2``", "``foo_{}``", "``{}_x``", "``lab-{}``", "_{}__2", "``{}--2``",
                   # pass 7 A1: a letter number or superscript digit is a word character, so these are longer names
-                  "Ⅳ{}", "{}Ⅳ", "²{}", "x‿{}", "{}‿x", "``{}-‿x``")
+                  "Ⅳ{}", "{}Ⅳ", "²{}", "x‿{}", "{}‿x", "``{}-‿x``",
+                  # pass 8 A1: a supplementary-plane letter (U+10400) is a word character too, before or after the name
+                  "\U00010400{}", "`\U00010400{}`", "{}\U00010400", "{}-\U00010400", "\U00010400_{}")
         refuse, keep = [], []
         for host in _config()["hubHosts"]:
             for name in (host, host.lower()):
@@ -4329,7 +4338,10 @@ class PromptLintTests(unittest.TestCase):
                                       (" ", "", False), ("x", "", False), ("", "2", False),
                                       # pass 7 A1: Unicode categories, not .NET \w
                                       ("‿", "‿", True), ("Ⅳ", "", False), ("", "Ⅳ", False), ("²", "", False),
-                                      ("", "‿x", False), ("", "-‿x", False), ("“", "”", True), ("", "_Ⅳ", False)):
+                                      ("", "‿x", False), ("", "-‿x", False), ("“", "”", True), ("", "_Ⅳ", False),
+                                      # pass 8 A1: characters above U+FFFF are word characters
+                                      ("\U00010400", "", False), ("`\U00010400", "`", False), ("", "\U00010400", False),
+                                      ("", "-\U00010400", False), ("\U0001F600", "", False)):
             with self.subTest(opening=opening, closing=closing):
                 self.assertEqual(hub, _oracle_names_hub(opening, closing))
 
