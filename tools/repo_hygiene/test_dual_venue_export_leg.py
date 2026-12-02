@@ -5731,6 +5731,100 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
 
+    # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
+    S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
+    S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal
+
+    @staticmethod
+    def s2_marker_free_case(stage: str, frames: int, **over) -> dict:
+        c = prores_case(maxFrames=frames, dualIsoExpected=True, buildId=ExportRenderDualIsoAppliedSignalTests.S2_PIPE_BUILD, stage=stage,
+                        batch=batch_log(frames, elapsed=1.0 if frames == 1 else 50.0, verified=frames), criteria=[])
+        c.update(over)
+        return c
+
+    def test_s2_adversary_r2_1d41caaa_a1_a_marker_free_log_sums_an_earlier_decode_as_the_base_reader_did(self) -> None:
+        """adversary r1b 1d41caaa A1: a marker-free stage log (no outcome marker, no render-decode mark) with an earlier decode of frame 0 before its render decode.
+        The base reader summed both decodes (raw_uint16 9 + 9 = 18, llrawproc 1 + 31 = 32) and wrote that into the receipt; the reader set the earlier decode aside
+        (9, 31), so Test-DvExportReceiptValid's replay of the base-written receipt over its unchanged hashed log read METRICS_NOT_FROM_EVIDENCE (the contract
+        test_r3_a1 pins for the marker-free reason texts). Rule (hub option (a)): the set-aside applies only where the log carries the applied signal; a marker-free
+        log keeps the base's sums exactly. Differential half: when the base commit is in the clone, the adversary input and seeded generated marker-free logs (one
+        to four frames, an optional earlier decode with optional raw leaves before each render decode, every figure inside its parent) derive the SAME metrics,
+        stage table and problems through the base reader as through this one (the replay's own comparison, Test-DvJsonEquivalent over metrics and stages)."""
+        import random
+        import subprocess
+        t = self.S2_TAG
+        adversary = "".join(f"{t}{s}\n" for s in (
+            "raw_uint16 ms=9.000", "llrawproc ms=1.000", "llrawproc_dual_iso ms=0.000", "raw_uint16 ms=9.000", "llrawproc ms=31.000", "llrawproc_dual_iso ms=30.000",
+            "debayered_frame ms=50.000", "processing ms=15.000", "processed16_total ms=66.000", "export_pipe_write ms=10.000", "export_pipe_drain ms=100.000",
+            "export_verify ms=200.000"))
+        proc, got = evidence_cases([self.s2_marker_free_case(adversary, 1)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        g = got[0]
+        self.assertEqual(g["problems"], [], g)
+        self.assertEqual((g["stages"]["rows"]["raw_uint16"]["meanMs"], g["stages"]["rows"]["llrawproc"]["meanMs"], g["stages"]["rows"]["llrawproc_dual_iso"]["meanMs"]),
+                         (18.0, 32.0, 30.0), g["stages"]["rows"])
+
+        rng = random.Random(20261202)
+
+        def ms(v: float) -> str:
+            return f"{v:.3f}"
+
+        def decode(f: int, with_leaves: bool) -> tuple[list, float]:
+            raw = rng.choice([2.0, 9.0, 12.5, 35.695])
+            lines = [f"[mlv-stage-timing] frame={f} stage=raw_uint16 ms={ms(raw)}"]
+            if with_leaves:
+                disk = round(raw * rng.choice([0.1, 0.3, 0.45]), 3)
+                lines += [f"[mlv-stage-timing] frame={f} stage=raw_uint16_disk_read ms={ms(disk)}",
+                          f"[mlv-stage-timing] frame={f} stage=raw_uint16_decompress ms={ms(round(raw * 0.4, 3))}"]
+            llr = rng.choice([0.029, 1.0, 15.0, 31.0])
+            dual = rng.choice([0.0, round(llr * 0.5, 3), llr])
+            lines += [f"[mlv-stage-timing] frame={f} stage=llrawproc ms={ms(llr)}", f"[mlv-stage-timing] frame={f} stage=llrawproc_dual_iso ms={ms(dual)}"]
+            return lines, raw + llr
+
+        logs = [("adversary_input", adversary, 1)]
+        for i in range(24):
+            frames = rng.randint(1, 4)
+            leaves = rng.random() < 0.5   # (per log: a stage window is every frame or none, as the producer writes it)
+            out = []
+            for f in range(frames):
+                held = 0.0
+                if rng.random() < 0.75:
+                    early, held = decode(f, leaves)
+                    out += early
+                own, work = decode(f, leaves)
+                out += own
+                deb = held + work + rng.choice([0.0, 1.0, 7.25])
+                proc_ms = rng.choice([5.0, 15.0])
+                out += [f"[mlv-stage-timing] frame={f} stage=debayered_frame ms={ms(deb)}", f"[mlv-stage-timing] frame={f} stage=processing ms={ms(proc_ms)}",
+                        f"[mlv-stage-timing] frame={f} stage=processed16_total ms={ms(deb + proc_ms + 1.0)}", f"[mlv-stage-timing] frame={f} stage=export_pipe_write ms=10.000"]
+            out += [f"[mlv-stage-timing] frame={frames - 1} stage=export_pipe_drain ms=100.000", f"[mlv-stage-timing] frame={frames - 1} stage=export_verify ms=200.000"]
+            logs.append((f"g{i:02d}_{frames}f", "\n".join(out) + "\n", frames))
+        have = all(subprocess.run(["git", "-C", str(ROOT), "cat-file", "-t", sha], capture_output=True, text=True).stdout.strip() == "commit"
+                   for sha in (self.S2_BASE_READER, self.S2_PIPE_BUILD))
+        if not have:
+            self.skipTest("the base reader's commit is not in this clone (a shallow checkout); the head row ran")
+        base_text = subprocess.run(["git", "-C", str(ROOT), "show", f"{self.S2_BASE_READER}:tools/profiling/dual-venue/DualVenueRunner.psm1"],
+                                   capture_output=True, check=True).stdout
+        with tempfile.TemporaryDirectory() as d:
+            base_mod = Path(d) / "DvBaseReader.psm1"
+            base_mod.write_bytes(base_text)
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([self.s2_marker_free_case(s, n) for _, s, n in logs]), encoding="utf-8")
+            call = EVIDENCE_CALL + " -RenderPipeBuildClass emits"
+            proc, got = run_pwsh_json(
+                "$head = Get-Module DualVenueRunner\nImport-Module -Name $env:DVE_BASE -Force -DisableNameChecking -ErrorAction Stop\n"
+                "$base = @(Get-Module DvBaseReader)[0]\n"
+                "$read = { param($c) $e = " + call + "; [ordered]@{ metrics = $e.metrics; stages = $e.stages; problems = @($e.problems) } }\n"
+                "@(foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                "    [ordered]@{ head = (& $head $read $c); base = (& $base $read $c) }\n"
+                "}) | ConvertTo-Json -Compress -Depth 8 -AsArray", DVE_CASES=str(path), DVE_BASE=str(base_mod))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), len(logs))
+        for (name, text, _), r in zip(logs, got):
+            with self.subTest(log=name):
+                self.assertEqual(r["base"]["problems"], [], f"{name}: the generator writes logs the base reader accepts: {r['base']['problems']}\n{text}")
+                self.assertEqual(r["head"], r["base"], f"{name}: the marker-free derivation is not the base reader's\n{text}")
+
 
 ARTIFACTS_MODULE =ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.
