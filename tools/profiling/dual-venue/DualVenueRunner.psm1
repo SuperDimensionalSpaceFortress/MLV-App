@@ -385,7 +385,10 @@ function Start-DvGitInJob {
     # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 fix 2 (adversary A1 on ca536acd): -BeforeResume, optional (Invoke-DvGit passes none), is asked once the child is in the job and
     # before it is resumed; a $false answer is DV_GIT_RESUME_REFUSED (the child is terminated with its job, never having run an instruction). Invoke-VenueBoundedProcess (VenueChain.psm1)
     # answers with its call's absolute allowance, so a start held up past it never runs the child.
-    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, [scriptblock]$BeforeResume)
+    # r3: -BeforeResume carries no type constraint, and its type is checked by its full name below (a value of any other type is refused, never invoked): this file is a splice source,
+    # and an engine type named anywhere in it (the scriptblock type) makes attr3_publish_write_scan.ps1 read every computed member (`.$Backend`) as able to reach the session, so its
+    # extractor calls become unproven-binding and no spliced body is enumerated (test_attr3_spliced_body_scan.py SplicedBodyScanOnRealSourcesTests).
+    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, $BeforeResume)
     if ([IntPtr]::Size -ne 8) { return $null }
     $m = [Runtime.InteropServices.Marshal]
     $handles = [Collections.Generic.List[IntPtr]]::new()   # every raw handle still ours to close
@@ -428,7 +431,11 @@ function Start-DvGitInJob {
         if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
         $step = 'DV_GIT_JOB_ASSIGN_FAILED'
         if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
-        if ($null -ne $BeforeResume) { $step = 'DV_GIT_RESUME_REFUSED'; if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' } }
+        if ($null -ne $BeforeResume) {
+            $step = 'DV_GIT_RESUME_REFUSED'
+            if ($BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { throw 'the resume check is not a script block' }
+            if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' }
+        }
         $step = 'DV_GIT_RESUME_FAILED'
         # ResumeThread returns the previous suspend count: 1 for the thread CREATE_SUSPENDED made (now running), -1 (0xFFFFFFFF) on failure,
         # and more than 1 when the thread stays suspended.
