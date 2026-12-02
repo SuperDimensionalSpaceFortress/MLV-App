@@ -6603,23 +6603,36 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0.0", False, "look_assist_enabled=0.0"),
             (rec + "look_assist_enabled=\"0\"", False, "look_assist_enabled=\"0\""),
             # the key inside another field's value is no field of the record
-            (rec + "note=look_assist_enabled=0", False, "parser"),
-            (rec + "xlook_assist_enabled=0", False, "absent"),
+            (rec + "note=look_assist_enabled=0", False, "not a field"),
+            (rec + "xlook_assist_enabled=0", False, "not a field"),
+            # r1b pass 2 A2: a token inside a quoted span ('...' is no quote to the parser, which read it as the integer 0)
+            (rec + "diagnostic=' look_assist_enabled=0 end'", False, "quoted span"),
+            (rec + "note=\"a look_assist_enabled=0\"", False, "quoted span"),
+            # r1b pass 2 A1 (tr-TR: IgnoreCase missed the dotted/dotless I) and A3 (a second mention without "=")
+            (rec + "LOOK_ASSIST_ENABLED=1 look_assist_enabled=0", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 LOOK_ASSIST_ENABLED:1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 look_assist_enabled =1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 look_assist_enabled", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 looK_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled:0", False, "not written as key=value"),
         ]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"
             path.write_text(json.dumps([line for line, _, _ in cases]), encoding="utf-8")
             gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            # every row under the invariant culture and under tr-TR (pass 2 A1): the verdict must not depend on the host culture
             script = (f". '{gate}'\n"
                       "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
-                      "@($lines | ForEach-Object { $v = Test-GuiSmokeLookAssistOff -Line ([string]$_); [pscustomobject]@{ off = [bool]$v.off; reason = [string]$v.reason } }) | "
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $lines | ForEach-Object { $v = Test-GuiSmokeLookAssistOff -Line ([string]$_); [pscustomobject]@{ off = [bool]$v.off; reason = [string]$v.reason } } }) | "
                       "ConvertTo-Json -Compress -AsArray")
             proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(len(out), len(cases))
-        for (line, off, needle), v in zip(cases, out):
-            with self.subTest(line=line):
+        self.assertEqual(len(out), 2 * len(cases))
+        for k, v in enumerate(out):
+            line, off, needle = cases[k % len(cases)]
+            with self.subTest(line=line, culture=("invariant", "tr-TR")[k // len(cases)]):
                 self.assertIs(v["off"], off)
                 self.assertIn(needle, v["reason"])
 

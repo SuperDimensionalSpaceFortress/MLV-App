@@ -212,13 +212,14 @@ class LookAssistOffTwinSpecTests(unittest.TestCase):
         gate = str(ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
         script = (". '" + gate + "'\n"
                   "@(($env:LA_REC + ' look_assist_enabled=0'), ($env:LA_REC + ' look_assist_enabled=1'), $env:LA_REC, "
-                  "($env:LA_REC + ' look_assist_enabled=1 look_assist_enabled=0')) | "
+                  "($env:LA_REC + ' look_assist_enabled=1 look_assist_enabled=0'), ($env:LA_REC + ' LOOK_ASSIST_ENABLED:1 look_assist_enabled=0'), "
+                  "($env:LA_REC + \" diagnostic=' look_assist_enabled=0 end'\")) | "
                   "ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line $_).off } | ConvertTo-Json -Compress -AsArray\n")
         import os
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
                               capture_output=True, text=True, timeout=300, env={**os.environ, "LA_REC": rec})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), [True, False, False, False])
+        self.assertEqual(json.loads(proc.stdout), [True, False, False, False, False, False])
 
     def test_venues_json_gives_the_card_the_roles_of_the_on_arms_card(self) -> None:
         roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]

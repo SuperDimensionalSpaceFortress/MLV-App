@@ -701,16 +701,32 @@ function Test-GuiSmokeLookAssistOff {
     "0.0" are not the app's spelling), and the runner's parser reads that key as the integer 0. An absent field ([int] of it read 0), a 1 or
     any other value is not off. Returns [pscustomobject]@{ off; reason }.
     #>
+    # r1b pass 2 (A1 tr-TR, A2 quoted span, A3 a mention without "="): every count and comparison is ORDINAL (no culture, no regex IgnoreCase),
+    # any mention counts whatever follows it (=, :, " =", nothing), and the one mention must be a bare field: preceded by whitespace or the line
+    # start, outside any quoted span ("..." or '...') of the text before it.
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
-    $ci = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    $mentions = [regex]::Matches($Line, '(?<![A-Za-z0-9_])(?<k>look_assist_enabled)=(?<v>"[^"]*"|\S*)', $ci)
-    if ($mentions.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
-    if ($mentions.Count -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $($mentions.Count) times" } }
-    if (-not [string]::Equals($mentions[0].Groups['k'].Value, 'look_assist_enabled', [StringComparison]::Ordinal)) {
-        return [pscustomobject]@{ off = $false; reason = "the key is spelled $($mentions[0].Groups['k'].Value), not look_assist_enabled" }
+    $oic = [StringComparison]::OrdinalIgnoreCase
+    $counts = foreach ($needle in @('look_assist_enabled', 'assist_enabled')) {
+        $n = 0; $at = $Line.IndexOf($needle, $oic)
+        while ($at -ge 0) { $n++; $at = $Line.IndexOf($needle, $at + 1, $oic) }
+        $n
     }
-    $text = $mentions[0].Groups['v'].Value
+    if ($counts[0] -eq 0 -and $counts[1] -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
+    if ($counts[0] -ne 1 -or $counts[1] -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $([Math]::Max($counts[0], $counts[1])) times" } }
+    $i = $Line.IndexOf('look_assist_enabled', $oic)
+    $key = $Line.Substring($i, 19)
+    if (-not [string]::Equals($key, 'look_assist_enabled', [StringComparison]::Ordinal)) {
+        return [pscustomobject]@{ off = $false; reason = "the key is spelled $key, not look_assist_enabled" }
+    }
+    if ($i -gt 0 -and -not [char]::IsWhiteSpace($Line[$i - 1])) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is not a field (preceded by '$($Line[$i - 1])')" } }
+    $before = $Line.Substring(0, $i)
+    if ((($before.Length - $before.Replace('"', '').Length) % 2) -ne 0 -or (($before.Length - $before.Replace("'", '').Length) % 2) -ne 0) {
+        return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled sits inside a quoted span, so it is no field of the record' }
+    }
+    $rest = $Line.Substring($i + 19)
+    if (-not $rest.StartsWith('=', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is not written as key=value' } }
+    $text = [regex]::Match($rest.Substring(1), '^\S*').Value
     if (-not [string]::Equals($text, '0', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled=$text" } }
     $parsed = (Convert-PlaybackLogLineToObject $Line).PSObject.Properties['look_assist_enabled']
     if ($null -eq $parsed -or -not (($parsed.Value -is [long]) -and $parsed.Value -eq 0L)) {
