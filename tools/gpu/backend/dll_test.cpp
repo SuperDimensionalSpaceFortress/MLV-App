@@ -312,11 +312,18 @@ int main(int argc, char** argv)
      * vectors' out.u16 is then the CPU recon plus the C reference notch);
      * --dump FILE writes the CPU16 result for byte comparison across DLLs. */
     bool reduced_iso_notch = false;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: --amaze runs an AMaZE vector set (amaze, amaze_iso1600,
+     * amaze_clip from tools/gpu/oracle/build-oracle.ps1) through igpu_recon_set_amaze_frame:
+     * the oracle's clamped planes, squeezed map and the DOUBLE fullres curve's > 0.8 mask go in,
+     * out.u16 must come back at 0 LSB, and a second run without a fresh frame must return 3. */
+    bool amaze_mode = false;
     std::string dump_path;
     int positional = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--gl-texture") == 0) {
             run_gl_texture = true;
+        } else if (strcmp(argv[i], "--amaze") == 0) {
+            amaze_mode = true;
         } else if (strcmp(argv[i], "--reduced-iso-notch") == 0) {
             reduced_iso_notch = true;
         } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
@@ -329,7 +336,7 @@ int main(int argc, char** argv)
             positional++;
         } else {
             fprintf(stderr,
-                    "usage: dll_test.exe [--gl-texture] [--reduced-iso-notch] [--dump FILE] "
+                    "usage: dll_test.exe [--gl-texture] [--amaze] [--reduced-iso-notch] [--dump FILE] "
                     "[vectors_dir] [dll_path]\n");
             return 2;
         }
@@ -465,6 +472,79 @@ int main(int argc, char** argv)
 
     uint16_t* result = dll_test_alloc_u16_zeroed(n, "result", malloc);
     if (!result) return 4;
+
+    if (amaze_mode) {
+        typedef int (*pfn_set_amaze_frame)(igpu_recon_backend*, const igpu_recon_amaze_frame_t*);
+        pfn_set_amaze_frame f_amaze = (pfn_set_amaze_frame)
+            GetProcAddress(dll, "igpu_recon_set_amaze_frame");
+        if (!f_amaze) {
+            fprintf(stderr, "[dll_test] --amaze: DLL lacks igpu_recon_set_amaze_frame\n");
+            return 4;
+        }
+        if (scalars.interp_method != 0) {
+            fprintf(stderr, "[dll_test] --amaze: vectors are interp_method=%d, not AMaZE (0)\n",
+                    scalars.interp_method);
+            return 3;
+        }
+        const int W = scalars.width, H = scalars.height;
+        const int stride = W + 16;   /* amaze_row_width in scalars.txt */
+        const size_t cells = (size_t)stride * (size_t)H;
+        float*  h_red   = (float*) load_blob(P("amaze_red.f32"),   cells * sizeof(float));
+        float*  h_green = (float*) load_blob(P("amaze_green.f32"), cells * sizeof(float));
+        float*  h_blue  = (float*) load_blob(P("amaze_blue.f32"),  cells * sizeof(float));
+        int*    h_sq    = (int*)   load_blob(P("amaze_squeezed.i32"), (size_t)H * sizeof(int));
+        double* h_frcd  = (double*)load_blob(P("fullres_curve_double.f64"), (size_t)RAW2EV_COUNT * sizeof(double));
+        uint8_t* h_mask = (uint8_t*)malloc((size_t)RAW2EV_COUNT);
+        if (!h_mask) return 4;
+        size_t mask_ones = 0;
+        for (size_t i = 0; i < (size_t)RAW2EV_COUNT; ++i) {
+            h_mask[i] = h_frcd[i] > 0.8 ? 1 : 0;   /* fullres_thr, dualiso.c */
+            mask_ones += h_mask[i];
+        }
+        /* The oracle dumps squeezed BEFORE its "< 0 -> 0" pass on some builds: normalise as
+         * amaze_interpolate does, so the ABI sees what the CPU edge stages read. */
+        for (int y = 0; y < H; ++y) if (h_sq[y] < 0) h_sq[y] = 0;
+        igpu_recon_amaze_frame_t af;
+        memset(&af, 0, sizeof(af));
+        af.red = h_red;
+        af.green = h_green;
+        af.blue = h_blue;
+        af.squeezed = h_sq;
+        af.plane_stride = stride;
+        af.plane_rows = H;
+        af.fullres_mask = h_mask;
+        af.fullres_mask_generation = 1;
+        printf("[dll_test] --amaze: planes %dx%d stride=%d mask_ones=%llu\n",
+               W, H, stride, (unsigned long long)mask_ones);
+
+        /* A run without a frame is refused (one-shot contract, before any frame). */
+        const int rc_none = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
+        if (f_amaze(b, &af) != 0) { fprintf(stderr, "[dll_test] set_amaze_frame failed\n"); return 4; }
+        const int rc_amaze = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
+        if (rc_amaze != 0) { fprintf(stderr, "[dll_test] AMaZE run() returned %d\n", rc_amaze); return 4; }
+        const long long amaze_maxabs = compare_to_oracle("CPU16 AMaZE", result, h_out, n, (size_t)W);
+        /* The frame was consumed by that run: the next interp-0 run is refused again. */
+        const int rc_again = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
+        /* A bad frame (plane_rows != H) is refused and arms nothing. */
+        igpu_recon_amaze_frame_t bad = af;
+        bad.plane_rows = H - 1;
+        const int rc_bad_set = f_amaze(b, &bad);
+        const int rc_after_bad = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
+        igpu_recon_timing_t at;
+        if (f_timing(b, &at) == 0) {
+            printf("[dll_test] --amaze last_timing (ms): upload=%.3f kernel=%.3f download=%.3f total=%.3f\n",
+                   at.upload_ms, at.kernel_ms, at.download_ms, at.total_ms);
+        }
+        printf("[dll_test] --amaze one-shot: rc_none=%d rc_again=%d rc_bad_set=%d rc_after_bad=%d\n",
+               rc_none, rc_again, rc_bad_set, rc_after_bad);
+        f_destroy(b);
+        FreeLibrary(dll);
+        const bool pass = amaze_maxabs == 0 && rc_none == 3 && rc_again == 3
+                       && rc_bad_set != 0 && rc_after_bad == 3;
+        printf("\n[dll_test] RESULT: %s (AMaZE 0 LSB target + one-shot contract, through the ABI)\n",
+               pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
+    }
 
     int rc = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
     if (rc != 0) { fprintf(stderr, "[dll_test] run() returned %d\n", rc); return 4; }
