@@ -20,6 +20,7 @@ import ctypes
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -427,6 +428,51 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
         self.assertTrue(packet.read_bytes().startswith(b"PK"), out)
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.suffix == ".zip"), ["packet.zip"], out)
+
+    def test_r3_read_only_explicit_packet_that_existed_at_the_check_is_still_replaced(self) -> None:
+        # r3 adversary 631e8917 A2: the base replaced it (Remove-Item -Force); a bare rename with
+        # replace is refused on a read-only destination.
+        run = self.make_run("run-readonly")
+        packet = self.tmp / "packet.zip"
+        packet.write_text("OLD PACKET", encoding="utf-8")
+        os.chmod(packet, stat.S_IREAD)
+        self.addCleanup(lambda: packet.exists() and os.chmod(packet, stat.S_IREAD | stat.S_IWRITE))
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet), repo=self.make_stub_repo(""))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertTrue(packet.read_bytes().startswith(b"PK"), out)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.suffix == ".zip"), ["packet.zip"], out)
+
+    def test_r3_packet_dir_junction_retargeted_after_compression_cannot_swap_the_packet(self) -> None:
+        # r3 adversary 631e8917 A1: after the archive is written, another process plants a foreign
+        # file under the temp archive's name in B and retargets the packet's directory junction
+        # from A to B before the rename. The rename may not publish B's file, and this run's temp
+        # archive may not stay behind in A.
+        run = self.make_run("run-junction")
+        a = self.tmp / "A"
+        b = self.tmp / "B"
+        a.mkdir()
+        b.mkdir()
+        publish = self.tmp / "publish"
+        self.make_junction(publish, a)
+        race = (
+            "$leaf = Split-Path -Leaf $DestinationPath; Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+            f" [System.IO.File]::WriteAllText((Join-Path {_ps_quote(str(b))} $leaf), 'FOREIGN-NOT-A-ZIP');"
+            f" [System.IO.Directory]::Delete({_ps_quote(str(publish))}, $false);"
+            f" New-Item -ItemType Junction -Path {_ps_quote(str(publish))} -Target {_ps_quote(str(b))} | Out-Null; return")
+        proc = self.package_with_race_in_the_packet_step(
+            race, "-RunRoot", str(run), "-PacketPath", str(publish / "packet.zip"))
+        out = proc.stdout + proc.stderr
+        if proc.returncode != 0:
+            self.assertIn("Refusing to package", out)
+        for d in (a, b):
+            packet = d / "packet.zip"
+            if packet.exists():
+                self.assertTrue(packet.read_bytes().startswith(b"PK"), f"{packet} is not this run's archive\n{out}")
+        self.assertEqual([p.name for p in a.iterdir() if p.name.startswith(".mlvapp-proof-packet-")], [], out)
+        foreign = [p for p in b.iterdir() if p.name.startswith(".mlvapp-proof-packet-")]
+        self.assertEqual(len(foreign), 1, out)
+        self.assertEqual(foreign[0].read_text(encoding="utf-8"), "FOREIGN-NOT-A-ZIP", out)
 
     def test_r2_default_packet_name_still_packages(self) -> None:
         run = self.make_run("run-default")

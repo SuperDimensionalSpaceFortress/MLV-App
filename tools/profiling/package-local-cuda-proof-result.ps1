@@ -171,6 +171,24 @@ public static class MlvProofPathIdentity {
             return i.VolumeSerial.ToString("X8") + ":" + i.IndexHigh.ToString("X8") + i.IndexLow.ToString("X8");
         }
     }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, System.Text.StringBuilder buf, uint size, uint flags);
+    // r3 (adversary 631e8917 A1): FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES (a data access, so the
+    // share mode is enforced), share read|write but NOT delete: while held, the directory cannot be
+    // renamed or removed, so its final path keeps naming it.
+    public static SafeFileHandle HoldDirectory(string path) {
+        return CreateFileW(path, 0x81, 3, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    }
+    // The path with every junction, symlink, SUBST and 8.3 spelling resolved; null when unreadable.
+    public static string FinalPath(SafeFileHandle h) {
+        var buf = new System.Text.StringBuilder(32768);
+        uint n = GetFinalPathNameByHandleW(h, buf, (uint)buf.Capacity, 0);
+        if (n == 0 || n >= buf.Capacity) { return null; }
+        string p = buf.ToString();
+        if (p.StartsWith(@"\\?\UNC\")) { return @"\\" + p.Substring(8); }
+        if (p.StartsWith(@"\\?\")) { return p.Substring(4); }
+        return p;
+    }
     // 1 = case-sensitive directory, 0 = case-insensitive, -1 = unknown (FileCaseSensitiveInfo = 23)
     public static int CaseSensitive(string dir) {
         using (SafeFileHandle h = Open(dir)) {
@@ -497,6 +515,28 @@ $packetRefusal = "Refusing to package: $packetFullPath was written by another ru
 if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
     throw $packetRefusal
 }
+# r3 (adversary 631e8917 A1): a junction on the way to the packet's directory can be retargeted
+# between the archive write and the rename. The directory is held open (no delete sharing) and
+# everything below uses its FINAL path, so the temp, the rename and the cleanup all name the one
+# physical directory the archive was written into.
+Initialize-PathIdentityType
+$packetDirHold = [MlvProofPathIdentity]::HoldDirectory($packetParent)
+if ($packetDirHold.IsInvalid) {
+    throw "Refusing to package: cannot hold the packet directory $packetParent."
+}
+$script:proofHolds.Add($packetDirHold)
+$packetDirFinal = [MlvProofPathIdentity]::FinalPath($packetDirHold)
+if (-not $packetDirFinal) {
+    throw "Refusing to package: cannot read the physical path of the packet directory $packetParent."
+}
+$packetFullPath = Join-Path $packetDirFinal (Split-Path -Leaf $packetFullPath)
+if ([System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($packetFullPath) -or $packetFullPath.Contains('`')) {
+    throw "Refusing to package: Compress-Archive would expand the wildcard characters in $packetFullPath."
+}
+$packetRefusal = "Refusing to package: $packetFullPath was written by another run; it is not replaced."
+if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
+    throw $packetRefusal
+}
 $manifest["status"] = "created"
 $manifest["outputs"]["packet"] = $packetFullPath
 Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
@@ -504,10 +544,18 @@ Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
 # write into. The archive goes to a fresh name of this run's own in the packet's directory, and one
 # rename publishes it: without replace (fails atomically when any packet is there by then) unless
 # the caller named an explicit packet that existed at the check. The temp never outlives a failure.
-$packetTemp = Join-Path $packetParent (".mlvapp-proof-packet-" + [guid]::NewGuid().ToString("N") + ".zip")
+$packetTemp = Join-Path $packetDirFinal (".mlvapp-proof-packet-" + [guid]::NewGuid().ToString("N") + ".zip")
 $manifestHold = [System.IO.File]::Open($manifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
 try {
     Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetTemp
+    # r3 (adversary 631e8917 A2): the base replaced an explicit read-only packet (Remove-Item
+    # -Force); a rename with replace is refused on one, so the attribute goes first.
+    if ($packetReplaceable -and (Test-Path -LiteralPath $packetFullPath -PathType Leaf)) {
+        $packetAttributes = [System.IO.File]::GetAttributes($packetFullPath)
+        if ($packetAttributes -band [System.IO.FileAttributes]::ReadOnly) {
+            [System.IO.File]::SetAttributes($packetFullPath, $packetAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+        }
+    }
     try {
         [System.IO.File]::Move($packetTemp, $packetFullPath, $packetReplaceable)
     }
