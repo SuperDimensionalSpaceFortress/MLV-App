@@ -664,6 +664,35 @@ TEST(BatchRunnerCli, AClipsOwnReceiptWinsOverAJobReceiptThatCannotBeLoaded)
     ASSERT_TRUE(!QFileInfo(QDir(out3).filePath(QStringLiteral("own"))).exists());
 }
 
+namespace {
+QStringList s_sinkLines;
+void captureSinkLine(const QString &line) { s_sinkLines << line; }
+}
+
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary 1b65e7a6 A4): under --progress-json a rendered clip's cancellation record
+ * (written to stderr) is an event, as typed errors and warnings are; other stderr prose is not. The warning that the log
+ * file cannot be opened is printed by init, before main sets the sink, and reaches it once the sink is set. */
+TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
+{
+    s_sinkLines.clear();
+    BatchLogger::setProgressSink(&captureSinkLine);
+    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 partial_removed=none\n"));
+    BatchLogger::err(QStringLiteral("usage prose on stderr\n"));
+    BatchLogger::setProgressSink(nullptr);
+    ASSERT_EQ(1, (int)s_sinkLines.size());
+    ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 ")));
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    s_sinkLines.clear();
+    BatchLogger::init(dir.path()); /* a folder cannot be opened as the log file */
+    BatchLogger::setProgressSink(&captureSinkLine);
+    BatchLogger::setProgressSink(nullptr);
+    BatchLogger::shutdown();
+    ASSERT_EQ(1, (int)s_sinkLines.size());
+    ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] WARNING: Cannot open log file: ")));
+}
+
 /* adversary b8c1326a A2 (rendered job) and A4: the missing clip fails alone after the readable one was tried. The
  * readable clip's ffmpeg is a file that is not a program, so it fails to start: that clip ends FAIL too, and the
  * partial file it reserved before ffmpeg was started is removed. */

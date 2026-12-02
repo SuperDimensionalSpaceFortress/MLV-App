@@ -783,6 +783,50 @@ TEST(CdngSequenceExport, AReExportRefusesAFinalThatHasASecondName)
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
+/* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary 1b65e7a6 A1): a final that is a symbolic link names another file, so a
+ * replace written through it would truncate that file under its own name (and an interruption would leave it damaged
+ * where resume trusts it). It is refused like a second hard link: nothing is written, the link stays a link. */
+TEST(CdngSequenceExport, AReExportRefusesAFinalThatIsASymbolicLink)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString targetPath = QDir(dir.path()).filePath(QStringLiteral("B_000000.dng"));
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(targetPath, "complete B frame");
+    std::error_code ec;
+    std::filesystem::create_symlink(std::filesystem::path(targetPath.toStdWString()),
+                                    std::filesystem::path(finalPath.toStdWString()), ec);
+    if( ec ) SKIP_TEST("this host cannot create a symbolic link");
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("complete B frame"), replaceTestBytes(targetPath));
+    ASSERT_TRUE(QFileInfo(finalPath).isSymLink());
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+#ifdef Q_OS_UNIX
+/* r8 (adversary 1b65e7a6 A2): under a umask that removes the owner's read bit the partial is created write-only, so it
+ * cannot be opened again by name; the replace reads it back through the stream it was written with, and the existing
+ * final still takes the new bytes and keeps its mode. */
+TEST(CdngSequenceExport, AReExportUnderAUmaskWithoutOwnerReadStillReplacesTheFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const QByteArray finalName = QFile::encodeName(finalPath);
+    ASSERT_EQ(0, chmod(finalName.constData(), 0640));
+    const mode_t oldMask = umask(0400);
+    const int rc = replaceTestExport(finalName, "new frame");
+    umask(oldMask);
+    ASSERT_EQ(0, rc);
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    struct stat st;
+    ASSERT_EQ(0, stat(finalName.constData(), &st));
+    ASSERT_EQ(0640, (int)(st.st_mode & 0777));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+#endif
+
 /* adversary c5d51302 A2: a step of the replace that fails fails the frame (the export never reports success) and leaves
  * the existing final as it was when the final could not be reached; no partial is left behind. */
 TEST(CdngSequenceExport, AReplaceThatCannotOpenTheFinalFailsTheFrameAndKeepsTheFinal)
