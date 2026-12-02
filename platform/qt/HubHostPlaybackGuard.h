@@ -47,7 +47,7 @@ inline bool isHubHost( const QString &computerName )
 }
 
 // The exact value only, untrimmed: "1", "true", " CI_FIXTURE_ONLY " or any other spelling is not the override. The
-// launcher guards (-cne) and the lane lint (-ceq) compare the same way, so the three layers open on the same set.
+// launcher guards and the lane lint compare the same way (ordinal, HUB-HOSTS-ADD-PC-MINI3-1 r5), so the three layers open on the same set.
 inline bool overrideActive( const QByteArray &overrideValue )
 {
     return overrideValue == QByteArray( kOverrideValue );

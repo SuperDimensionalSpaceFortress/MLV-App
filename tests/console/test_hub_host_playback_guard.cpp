@@ -72,7 +72,7 @@ TEST(HubHostPlaybackGuard, VenuesAndOtherMachinesAreNotRefused)
 TEST(HubHostPlaybackGuard, OnlyTheExactFixtureOverrideLiftsTheRefusal)
 {
     ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), fixtureOverride()));
-    // Untrimmed, as the launcher guards (-cne) and the lane lint (-ceq) compare: a padded value is not the override.
+    // Untrimmed, as the launcher guards and the lane lint compare (ordinal): a padded value is not the override.
     ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), QByteArray(" CI_FIXTURE_ONLY ")));
     ASSERT_TRUE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), QByteArray("CI_FIXTURE_ONLY\n")));
     // A truthy-looking value is NOT the override (an inherited MLVAPP_*=1 habit must not open the guard).

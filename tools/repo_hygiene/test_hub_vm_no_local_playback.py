@@ -3053,18 +3053,20 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
                 hosts = re.search(r"\$hubHostsNoLocalPlayback\s*=\s*@\((.*?)\)", text)
                 self.assertIsNotNone(hosts, name)
                 self.assertEqual(cfg["hubHosts"], re.findall(r"'([^']+)'", hosts.group(1)), name)
-                self.assertIn(f"$env:{cfg['ciFixtureOverrideEnv']} -cne '{cfg['ciFixtureOverrideValue']}'", text, name)
+                # r5 (sol r4): the override compare is ordinal and untrimmed (a linguistic -cne let a soft hyphen through).
+                self.assertIn(f"-not [string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
+                              "[StringComparison]::Ordinal)", text, name)
                 self.assertRegex(text, rf"exit {cfg['refusalExitCode']}\b", name)
                 self.assertIn(cfg["refusalToken"], text, name)
 
     def test_all_three_layers_compare_the_override_exactly_and_untrimmed(self):
-        # The launchers compare -cne with no Trim (pinned above); the header and the lint must open on the same set.
+        # The launchers compare ordinally with no Trim (pinned above); the header and the lint must open on the same set.
         header = GUARD_HEADER.read_text(encoding="utf-8")
         body = re.search(r"inline bool overrideActive\([^)]*\)\s*\{(.*?)\}", header, re.DOTALL)
         self.assertIsNotNone(body, "overrideActive() not found")
         self.assertNotIn("trimmed", body.group(1))
         lint_line = next(ln for ln in _code_lines(LINT_PS1) if "$overrideNow" in ln and "ciFixtureOverrideValue" in ln)
-        self.assertIn("-ceq", lint_line)
+        self.assertIn("[StringComparison]::Ordinal)", lint_line)
         self.assertNotIn("Trim", lint_line)
 
     def test_guard_is_the_first_statement_after_the_param_block(self):
@@ -6844,6 +6846,177 @@ class LauncherGuardBlockTests(unittest.TestCase):
                     done = self._run_block(name, host, override)
                     self.assertEqual(0, done.returncode, f"{host}/{override}: {done.stdout}{done.stderr}")
                     self.assertIn("GUARD-PASSED", done.stdout)
+
+
+def _oracle_hub_refuses(name: str, override: str | None, hosts: list[str], value: str) -> bool:
+    """The exact rule (r5, sol r4 B1): the override is set only by the exact value (ordinal, untrimmed), and a host is a hub host only
+    when its trimmed name equals a listed name as a WHOLE, ignoring ASCII case only. The listed names are ASCII, so a name holding any
+    non-ASCII character is never a hub host, however a runtime's linguistic table weighs that character."""
+    if override == value:
+        return False
+    n = name.strip()
+    return n.isascii() and n.upper() in {h.upper() for h in hosts}
+
+
+@requires_pwsh
+class HubHostOrdinalIdentityTests(unittest.TestCase):
+    """HUB-HOSTS-ADD-PC-MINI3-1 r5 (sol r4 B1 on 71c55907, HOST-GUARD-ORDINAL-IDENTITY). Windows PowerShell 5.1 compared the host name
+    linguistically (-contains after ToUpperInvariant in the seven launcher guards, -ieq in Test-HubHost): its .NET Framework table gives
+    no weight to a letter newer than Unicode 8, so 'PC-MINI3'+U+0860 and U+1C90+'PC-MINI3' WERE the hub there (exit 17), and pwsh said
+    another host. The same linguistic compare let 'CI_FIXTURE_ONLY'+U+00AD pass as the override on both runtimes (sol r4 hardening
+    HUB-FIXTURE-ORDINAL-OVERRIDE, same line, same defect class). Every guard copy and Test-HubHost run in ONE process per runtime here,
+    over the verdict-table names and a seeded generated set, against the exact oracle _oracle_hub_refuses."""
+
+    VERDICT_ROWS = (
+        ("PC-MINI3" + "ࡠ", None),
+        ("Ა" + "PC-MINI3", None),
+        ("PC-Mini3", None),
+        ("PC-MINI3-2", None),
+    )
+
+    @staticmethod
+    def _guard_condition(name: str) -> tuple[str, str]:
+        lines = (PROFILING / name).read_text(encoding="utf-8").splitlines()
+        start = next(i for i, ln in enumerate(lines) if ln.startswith("$hubHostsNoLocalPlayback"))
+        cond = re.fullmatch(r"if \((.*)\) \{", lines[start + 1])
+        if cond is None:
+            raise AssertionError(f"{name}: the guard if-line after the host list changed shape: {lines[start + 1]!r}")
+        return lines[start], cond.group(1)
+
+    @classmethod
+    def _cases(cls) -> list[tuple[str, str | None]]:
+        cfg = _config()
+        hosts, value = cfg["hubHosts"], cfg["ciFixtureOverrideValue"]
+        rng = random.Random(20261202 + 5)
+        cases: list[tuple[str, str | None]] = list(cls.VERDICT_ROWS)
+        # Named shapes: the reported letters on the other side, a soft hyphen and joiners, letters a fold table could map onto ASCII
+        # (dotless i, long s, Kelvin sign, dotted capital I), case, padding, longer names, and the override's exact and near values.
+        for h in hosts:
+            cases += [(h, None), (h.lower(), None), (h.title(), None), (" " + h + " ", None), (h + "-2", None), ("X" + h, None),
+                      (h + "Ა", None), ("ࡠ" + h, None), (h + "­", None), (h[:2] + "‍" + h[2:], None),
+                      (h[:2] + "‌" + h[2:], None), (h.replace("I", "ı", 1), None), (h.replace("I", "İ", 1), None),
+                      (h.lower().replace("i", "ı", 1), None), (h.replace("T", "K", 1), None), (h.lower() + "ſ", None),
+                      (h, value), (h, value + "­"), (h, value + "ࡠ"), (h, "Ა" + value), (h, " " + value), (h, value + " "),
+                      (h, value.lower()), (h, "1")]
+        pool = [c for c in range(0x80, 0x10000) if not 0xD800 <= c <= 0xDFFF and c not in (0xFFFE, 0xFFFF, 0x180E)
+                and unicodedata.category(chr(c)) not in ("Cc", "Zs", "Zl", "Zp")]
+        for i in range(240):
+            h = hosts[i % len(hosts)]
+            ch = chr(rng.choice(pool))
+            at = rng.randrange(len(h) + 1)
+            flipped = "".join(c.lower() if rng.random() < 0.5 else c for c in h)
+            shape = i % 6
+            if shape == 0:
+                cases.append((ch + flipped, None))
+            elif shape == 1:
+                cases.append((flipped + ch, None))
+            elif shape == 2:
+                cases.append((flipped[:at] + ch + flipped[at:], None))
+            elif shape == 3:
+                at = min(at, len(h) - 1)
+                cases.append((flipped[:at] + ch + flipped[at + 1:], None))
+            elif shape == 4:
+                cases.append((flipped, value[:at % len(value)] + ch + value[at % len(value):]))
+            else:
+                cases.append((flipped, None))
+        return cases
+
+    def _verdicts(self, exe: str, cases: list[tuple[str, str | None]]) -> dict[str, list[int]]:
+        cfg = _config()
+        env_name = cfg["ciFixtureOverrideEnv"]
+        with tempfile.TemporaryDirectory(prefix="hubvm-ordinal-") as tmp:
+            corpus = Path(tmp) / "cases.json"
+            corpus.write_text(json.dumps([{"n": n, "o": o} for n, o in cases]), encoding="ascii")
+            body = [". " + _psq(LINT_PS1)]
+            labels = []
+            for k, launcher in enumerate(GUARDED_LAUNCHERS):
+                hosts_line, cond = self._guard_condition(launcher)
+                body.append(f"function GuardProbe{k} {{ {hosts_line}; [bool]({cond}) }}")
+                labels.append((f"GuardProbe{k}", launcher))
+            body.append("function GuardProbeLint { param([string]$Name) [bool](Test-HubHost -ComputerName $Name) }")
+            labels.append(("GuardProbeLint", "Test-HubHost"))
+            # No @( ) around the pipeline: Windows PowerShell 5.1's ConvertFrom-Json writes the whole array as ONE object, and @( ) would
+            # wrap it into a one-element array; assigning it and enumerating the variable walks the elements on both runtimes.
+            body.append("$cases = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json")
+            body.append("$i = 0")
+            body.append("foreach ($c in $cases) {")
+            body.append(f"    if ($null -eq $c.o) {{ Remove-Item -LiteralPath Env:\\{env_name} -ErrorAction SilentlyContinue }} "
+                        f"else {{ [Environment]::SetEnvironmentVariable('{env_name}', [string]$c.o) }}")
+            body.append("    $env:COMPUTERNAME = [string]$c.n")
+            for fn, _ in labels:
+                arg = " -Name ([string]$c.n)" if fn == "GuardProbeLint" else ""
+                body.append(f"    'V {fn} ' + $i + ' ' + [int](& {fn}{arg})")
+            body.append("    $i++")
+            body.append("}")
+            probe = Path(tmp) / "probe.ps1"
+            _write_probe(probe, "\n".join(body) + "\n")
+            env = dict(os.environ)
+            env.pop(env_name, None)
+            done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                  capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+        out: dict[str, list[int]] = {launcher: [-1] * len(cases) for _, launcher in labels}
+        names = dict(labels)
+        for ln in done.stdout.splitlines():
+            parts = ln.split()
+            if len(parts) == 4 and parts[0] == "V" and parts[1] in names:
+                out[names[parts[1]]][int(parts[2])] = int(parts[3])
+        missing = [k for k, v in out.items() if -1 in v]
+        self.assertEqual([], missing, f"{exe}: probe incomplete rc={done.returncode} stderr={done.stderr[-2000:]}")
+        return out
+
+    def _runtimes(self) -> list[tuple[str, str]]:
+        runtimes = [("pwsh", PWSH)]
+        ps51 = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps51 and sys.platform == "win32":
+            runtimes.append(("powershell.exe", ps51))
+        return runtimes
+
+    def test_red_r5_the_verdict_table_names_are_decided_by_whole_name_on_both_runtimes(self):
+        cfg = _config()
+        cases = list(self.VERDICT_ROWS)
+        expect = [0, 0, 1, 0]
+        self.assertEqual(expect, [int(_oracle_hub_refuses(n, o, cfg["hubHosts"], cfg["ciFixtureOverrideValue"])) for n, o in cases])
+        runtimes = self._runtimes()
+        if sys.platform == "win32":
+            self.assertEqual(2, len(runtimes), "Windows PowerShell 5.1 must run this row on Windows (the defect was 5.1-only)")
+        for label, exe in runtimes:
+            for guard, got in self._verdicts(exe, cases).items():
+                with self.subTest(runtime=label, guard=guard):
+                    self.assertEqual(expect, got, f"{label} {guard}: 'PC-MINI3'+U+0860, U+1C90+'PC-MINI3', 'PC-Mini3', 'PC-MINI3-2'")
+
+    def test_red_r5_every_guard_copy_matches_the_exact_oracle_on_both_runtimes(self):
+        # FIX-ROUND-CLASS-SWEEP item 4: a differential test over generated names and overrides against the exact oracle.
+        cfg = _config()
+        cases = self._cases()
+        expect = [int(_oracle_hub_refuses(n, o, cfg["hubHosts"], cfg["ciFixtureOverrideValue"])) for n, o in cases]
+        self.assertGreater(sum(expect), 20, "the generated set must hold hub names too, not only other hosts")
+        self.assertGreater(len(expect) - sum(expect), 150, "the generated set must hold many longer and marked names")
+        results = {}
+        for label, exe in self._runtimes():
+            results[label] = self._verdicts(exe, cases)
+            for guard, got in results[label].items():
+                with self.subTest(runtime=label, guard=guard):
+                    wrong = [(repr(n), repr(o), g, e) for (n, o), g, e in zip(cases, got, expect) if g != e]
+                    self.assertEqual([], wrong[:20], f"{label} {guard}: {len(wrong)} of {len(cases)} disagree (name, override, got, oracle)")
+        if "powershell.exe" in results:
+            self.assertEqual(results["pwsh"], results["powershell.exe"], "powershell.exe and pwsh disagree")
+
+    def test_host_identity_compares_are_ordinal_in_every_copy(self):
+        # Static pin: no linguistic operator decides host identity or the override in a launcher guard or in Test-HubHost.
+        cfg = _config()
+        for launcher in GUARDED_LAUNCHERS:
+            with self.subTest(launcher=launcher):
+                _, cond = self._guard_condition(launcher)
+                self.assertIn("[StringComparison]::OrdinalIgnoreCase", cond)
+                self.assertIn(f"[string]::Equals($env:{cfg['ciFixtureOverrideEnv']}, '{cfg['ciFixtureOverrideValue']}', "
+                              "[StringComparison]::Ordinal)", cond)
+                self.assertNotRegex(cond, r"(?i)-(?:c|i)?(?:contains|in|eq|ne|like|match)\b|ToUpper|ToLower")
+        body = re.search(r"function Test-HubHost \{(.*?)\n\}", LINT_PS1.read_text(encoding="utf-8"), re.DOTALL)
+        self.assertIsNotNone(body, "Test-HubHost not found")
+        code = "\n".join(ln for ln in body.group(1).splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("[StringComparison]::OrdinalIgnoreCase", code)
+        self.assertIn("[StringComparison]::Ordinal)", code)
+        self.assertNotRegex(code, r"(?i)-(?:c|i)?(?:contains|in|eq|ne|like|match)\s+\[string\]")
 
 
 class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
