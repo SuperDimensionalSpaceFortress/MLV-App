@@ -207,7 +207,7 @@ HOOK = os.path.join(REPO_ROOT, "tools", "hooks", "mlv-never-authorized.py")
 # names that proposed SOURCE; the suite then runs it AS IF it stood at `HOOK` (same
 # `__file__`, so the same worktree root, fixtures and hub-hosts.json), never monkeypatching
 # the live hook.  Unset -- the only configuration CI runs -- it is `HOOK` itself.
-HOOK_SOURCE = os.environ.get("MLV_NA_HOOK_SOURCE_UNDER_TEST") or HOOK
+HOOK_SOURCE = os.path.abspath(os.environ.get("MLV_NA_HOOK_SOURCE_UNDER_TEST") or HOOK)
 # The shim that runs `HOOK_SOURCE` under `HOOK`'s name, argv[1] = source, argv[2] = name.
 _HOOK_SOURCE_SHIM = (
     "import sys\n"
@@ -9352,7 +9352,39 @@ NA12_CASES = [
     _na12_row("unset host name incident shape", "PowerShell", NA12_INCIDENT, "ALLOW", "hub_host_unset"),
     _na12_row("default non hub runner incident shape", "PowerShell", NA12_INCIDENT, "ALLOW", "default"),
 ]
-CASES.extend(NA12_CASES)
+
+
+def _na12_in_the_hooks_rules():
+    """Adversary A3 (r1 pass 2): "applied" means the hook under test RUNS the rule -- a
+    `rule_na12` that stands on its own `RULES` tuple -- not that the text appears."""
+    try:
+        module = _load_hook_module()
+    except Exception:
+        return False
+    rule = getattr(module, "rule_na12", None)
+    return callable(rule) and rule in tuple(getattr(module, "RULES", ()))
+
+
+NA12_APPLIED = _na12_in_the_hooks_rules()
+
+# Adversary A1 (r1 pass 2): `test_safety_lint_parity.py` derives the hook's DENY rows from
+# `CASES` and pins their EXACT count, so rows of a rule the tracked hook does not run yet
+# would move that pin before the rule exists.  The rows therefore join `CASES` -- and the
+# register-coverage gate counts NA-12 -- only once the hook under test runs NA-12; the hub
+# raises EXACT_DERIVED_HOOK_ROWS by len(NA12 DENY rows) in the commit that applies the
+# patch.  Until then each row is still a method of its own that SKIPS with the reason.
+if NA12_APPLIED:
+    CASES.extend(NA12_CASES)
+else:
+    REGISTER_ROWS_WITH_DENY_CASES = tuple(
+        row for row in REGISTER_ROWS_WITH_DENY_CASES if row != "NA-12"
+    )
+    for _na12_case in NA12_CASES:
+        setattr(
+            MlvNeverAuthorizedHookTests,
+            "test_" + _slug(_na12_case["name"]),
+            _make_test(_na12_case),
+        )
 
 
 def _ps_hub_host_list(relative):
