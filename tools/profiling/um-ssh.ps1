@@ -87,7 +87,9 @@ function Resolve-UmSshKeyPath([string]$Path) {
     $provider = $null; $drive = $null
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
     if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or -not $full) { return '' }
-    if ($full -match '^([\\/]{2}|[A-Za-z]:)') { return $full }
+    if ($full -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
+    # 'FileSystem::C:rel\id' comes back drive-relative: anchor it like a bare C:rel\id (r4 pass on beeba7e6 A3).
+    if ($full -match '^[A-Za-z]:') { return Resolve-UmSshKeyPath $full }
     # Provider-direct and relative ('FileSystem::rel\id', advisory A2): anchor it to the PowerShell location.
     $here = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
     if ($full -match '^[\\/]') {

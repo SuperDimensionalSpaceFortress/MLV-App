@@ -530,6 +530,26 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         with self.subTest(case="MLV_UM_SSH_KEY"):
             self._assert_chosen(self.env_key, env_key=_short_path(self.env_key))
 
+    def test_R4A3_a_provider_qualified_drive_relative_key_is_anchored_to_the_location(self):
+        """r4 pass on beeba7e6 A3: 'FileSystem::C:rel\\id' came back from the session API as the drive-relative
+        'C:rel\\id' and went straight to GetFullPath, which anchors it to the PROCESS directory, not the
+        PowerShell location. The process directory here is <tmp>\\root; the location is <tmp>."""
+        self._place(self.tmp / "rel" / "id_rel")
+        letter = str(self.tmp)[0]
+        for spelled in ("FileSystem::%s:rel\\id_rel" % letter,
+                        "Microsoft.PowerShell.Core\\FileSystem::%s:rel\\id_rel" % letter):
+            with self.subTest(key_path=spelled):
+                inner = "Set-Location -LiteralPath '%s'; & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.tmp).replace("'", "''"), str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                env = dict(os.environ, USERPROFILE=str(self.profile))
+                env.pop("MLV_UM_SSH_KEY", None)
+                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=RUN_DEADLINE, env=env, cwd=str(self.root))
+                text = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, text)
+                self.assertEqual(result.stdout.strip(), str(self.tmp / "rel" / "id_rel"), text)
+
     def test_header_no_longer_says_vm_only(self):
         text = UM_SSH.read_text(encoding="utf-8")
         self.assertNotIn("# RUN ON THE VM.", text)
