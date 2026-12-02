@@ -486,13 +486,13 @@ int main(int argc, char** argv)
                     scalars.interp_method);
             return 3;
         }
-        const int W = scalars.width, H = scalars.height;
-        const int stride = W + 16;   /* amaze_row_width in scalars.txt */
-        const size_t cells = (size_t)stride * (size_t)H;
+        const int aw = scalars.width, ah = scalars.height;
+        const int stride = aw + 16;   /* amaze_row_width in scalars.txt */
+        const size_t cells = (size_t)stride * (size_t)ah;
         float*  h_red   = (float*) load_blob(P("amaze_red.f32"),   cells * sizeof(float));
         float*  h_green = (float*) load_blob(P("amaze_green.f32"), cells * sizeof(float));
         float*  h_blue  = (float*) load_blob(P("amaze_blue.f32"),  cells * sizeof(float));
-        int*    h_sq    = (int*)   load_blob(P("amaze_squeezed.i32"), (size_t)H * sizeof(int));
+        int*    h_sq    = (int*)   load_blob(P("amaze_squeezed.i32"), (size_t)ah * sizeof(int));
         double* h_frcd  = (double*)load_blob(P("fullres_curve_double.f64"), (size_t)RAW2EV_COUNT * sizeof(double));
         uint8_t* h_mask = (uint8_t*)malloc((size_t)RAW2EV_COUNT);
         if (!h_mask) return 4;
@@ -503,7 +503,7 @@ int main(int argc, char** argv)
         }
         /* The oracle dumps squeezed BEFORE its "< 0 -> 0" pass on some builds: normalise as
          * amaze_interpolate does, so the ABI sees what the CPU edge stages read. */
-        for (int y = 0; y < H; ++y) if (h_sq[y] < 0) h_sq[y] = 0;
+        for (int y = 0; y < ah; ++y) if (h_sq[y] < 0) h_sq[y] = 0;
         igpu_recon_amaze_frame_t af;
         memset(&af, 0, sizeof(af));
         af.red = h_red;
@@ -511,23 +511,23 @@ int main(int argc, char** argv)
         af.blue = h_blue;
         af.squeezed = h_sq;
         af.plane_stride = stride;
-        af.plane_rows = H;
+        af.plane_rows = ah;
         af.fullres_mask = h_mask;
         af.fullres_mask_generation = 1;
         printf("[dll_test] --amaze: planes %dx%d stride=%d mask_ones=%llu\n",
-               W, H, stride, (unsigned long long)mask_ones);
+               aw, ah, stride, (unsigned long long)mask_ones);
 
         /* A run without a frame is refused (one-shot contract, before any frame). */
         const int rc_none = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
         if (f_amaze(b, &af) != 0) { fprintf(stderr, "[dll_test] set_amaze_frame failed\n"); return 4; }
         const int rc_amaze = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
         if (rc_amaze != 0) { fprintf(stderr, "[dll_test] AMaZE run() returned %d\n", rc_amaze); return 4; }
-        const long long amaze_maxabs = compare_to_oracle("CPU16 AMaZE", result, h_out, n, (size_t)W);
+        const long long amaze_maxabs = compare_to_oracle("CPU16 AMaZE", result, h_out, n, (size_t)aw);
         /* The frame was consumed by that run: the next interp-0 run is refused again. */
         const int rc_again = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
         /* A bad frame (plane_rows != H) is refused and arms nothing. */
         igpu_recon_amaze_frame_t bad = af;
-        bad.plane_rows = H - 1;
+        bad.plane_rows = ah - 1;
         const int rc_bad_set = f_amaze(b, &bad);
         const int rc_after_bad = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
         igpu_recon_timing_t at;
