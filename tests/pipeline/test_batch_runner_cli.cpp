@@ -721,7 +721,9 @@ TEST(BatchRunnerCli, ACancellationRecordWithALineBreakInTheClipReachesTheSinkWho
 {
     const QStringList clips = {
         QStringLiteral("A\nB"), QStringLiteral("A\rB"), QStringLiteral("A\r\nB"), QStringLiteral("A\n"),
-        QStringLiteral("A\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz") };
+        QStringLiteral("A\n[BATCH] COMPLETE files=9 succeeded=9 failed=0 total_elapsed=0\nz"),
+        /* r10 (adversary 7a8cdc46 A1): an empty clip, the record of a job clip whose source base name is empty */
+        QString() };
     for( const QString &clip : clips )
         for( const bool known : { true, false } )
             for( const QString &partial : { QStringLiteral("none"), QStringLiteral("/out/%1.mlvapp-partial.mp4").arg(clip) } )
