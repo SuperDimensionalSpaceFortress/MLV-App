@@ -969,6 +969,47 @@ static const GpuExportDualIsoConfig kGpuPlaybackChromaDualIsoConfig = {
     DISOI_MEAN23, FR_ON, FR_ON, CS_2x2
 };
 
+// GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: the Dual-ISO GPU export eligibility table, in one
+// place. The code admits a GPU recon state for interp Mean23, full-res on and chroma
+// off or 2x2, with alias map 0 or 1 (diso_prepare_gpu_recon_state, dualiso.c:7320; the
+// verify-mode capture, dualiso.c:6881, uses the same predicate; llrawproc.c:736-746).
+// GpuExportParityMatrixIsByteExactAcrossEligibleConfigs and
+// GpuExportParityMatrixIneligibleConfigsFallBackToCpu (4090-gated) iterate these rows;
+// GpuExportEligibilityTableMatchesReconStateGate checks every row against that gate on
+// any host.
+struct GpuExportEligibleRow {
+    const char * name;
+    GpuExportDualIsoConfig cfg;
+};
+static const GpuExportEligibleRow kGpuExportEligibleRows[] = {
+    { "alias-on-fr-on",  { DISOI_MEAN23, FR_ON,  FR_ON,  CS_OFF } },
+    // Alias map off engages the GPU too: the CUDA backend runs alias-off as the CPU
+    // does (igpu_recon_cuda.cu STAGE 7). Ultra-Magnus 4090 2026-12-01: run_attempted=1
+    // replaced=1 mismatch=0, byte-equal DNGs (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1).
+    { "alias-off-fr-on", { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
+};
+
+// Each ineligible row pins the skip code the export reports. AMaZE reports
+// unsupported_interpolation. The Mean23 rows report missing_recon_state on the
+// Ultra-Magnus 4090 (2026-12-01, DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1), because the
+// verify-mode state capture (dualiso.c:6881) publishes no state for full-res off or
+// chroma above 2x2.
+struct GpuExportIneligibleRow {
+    const char * name;
+    GpuExportDualIsoConfig cfg;
+    int expected_skip_code;
+};
+static const GpuExportIneligibleRow kGpuExportIneligibleRows[] = {
+    { "alias-off-fr-off", { DISOI_MEAN23, FR_OFF, FR_OFF, CS_OFF },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+    { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+    { "amaze",            { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF },
+      kGpuExportSkipUnsupportedInterpolationCode },
+    { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+};
+
 static void configure_gpu_export_dual_iso(MlvPipelineFixture & fixture,
                                           const GpuExportDualIsoConfig & cfg)
 {
@@ -3371,9 +3412,10 @@ TEST(DualIsoPipeline, GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossCo
 // mismatch==0). Slice 1 keeps the recon config at the E1-proven configuration and
 // broadens coverage only along the recon-invariant Look-Assist override axis (the
 // overrides write metadata tags 50714/50717/50730/50728 and do not change the recon
-// payload) plus the existing {tiny,large} x {uncompressed,compressed} axes. Alias /
-// full-res config variations are added in a later slice once the 4090 confirms each
-// one still replaces. Gated on MLVAPP_GPU_EXPORT_TEST_DLL so it SKIPs on llvmpipe.
+// payload) plus the existing {tiny,large} x {uncompressed,compressed} axes. The recon
+// configs are the rows of kGpuExportEligibleRows (GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1):
+// a config joins that table once the 4090 confirms it replaces byte-exactly.
+// Gated on MLVAPP_GPU_EXPORT_TEST_DLL so it SKIPs on llvmpipe.
 TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
 {
     const QByteArray dll_env = qgetenv("MLVAPP_GPU_EXPORT_TEST_DLL");
@@ -3406,11 +3448,24 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
             "tests/fixtures/receipts/large_dual_iso_hq.marxml",
         },
     };
-    const GpuExportDualIsoConfig cfg = kGpuExportSupportedDualIsoConfig;
     const int raw_states[] = { UNCOMPRESSED_RAW, COMPRESSED_RAW };
     const dngExportOverrides_t look_assist = make_gpu_export_test_overrides();
 
+    struct EligibleCase {
+        const EligibleClip * clip;
+        const GpuExportEligibleRow * row;
+    };
+    std::vector<EligibleCase> cases;
     for (const EligibleClip & clip : clips) {
+        for (const GpuExportEligibleRow & row : kGpuExportEligibleRows) {
+            cases.push_back({ &clip, &row });
+        }
+    }
+
+    for (const EligibleCase & eligible_case : cases) {
+        const EligibleClip & clip = *eligible_case.clip;
+        const GpuExportEligibleRow & row = *eligible_case.row;
+        const GpuExportDualIsoConfig & cfg = row.cfg;
         for (int override_on = 0; override_on <= 1; ++override_on) {
             const dngExportOverrides_t * overrides = override_on ? &look_assist : nullptr;
             for (int raw_state : raw_states) {
@@ -3418,6 +3473,7 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
                     ? QStringLiteral("compressed")
                     : QStringLiteral("uncompressed");
                 const QString suffix = QString::fromLatin1(clip.name)
+                    + QStringLiteral("-") + QString::fromLatin1(row.name)
                     + QStringLiteral("-")
                     + (override_on ? QStringLiteral("la") : QStringLiteral("nola"))
                     + QStringLiteral("-") + raw_name;
@@ -3519,9 +3575,10 @@ TEST(DualIsoPipeline, GpuExportDllIgnoresBadPlaybackReconDllOverride)
 }
 
 // Lane A E2 (slice 3): GPU-INELIGIBLE configs must fall back to CPU cleanly. The GPU
-// export shadow path only ENGAGES for MEAN23 + full-res-on + chroma off or 2x2; turning
-// full-res off, selecting AMAZE, or chroma smoothing above 2x2 disengages it (4090
-// finding 2026-06-17; alias-map off alone does NOT, 4090 2026-12-01). For every such config the
+// export shadow path only ENGAGES for MEAN23 + full-res-on + chroma off or 2x2, alias
+// map on or off; turning full-res off, selecting AMAZE, or chroma smoothing above 2x2
+// disengages it (4090 finding 2026-06-17; alias-map off alone does NOT, 4090
+// 2026-12-01). The rows are kGpuExportIneligibleRows. For every such config the
 // export must keep the CPU output authoritative: replaced==0, cpu_bytes==gpu_bytes, and
 // a valid (non-empty) DNG. The per-config (backend_attempted, run_attempted, replaced,
 // mismatch) signature is logged for diagnostics, and failures do NOT abort mid-loop, so
@@ -3543,35 +3600,16 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
     ASSERT_TRUE(temp_dir.isValid());
 
     // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T4): each row also pins the skip code the
-    // export reports. AMaZE reports unsupported_interpolation. The Mean23 rows keep the
-    // code they reported before r1 on the Ultra-Magnus 4090 (2026-12-01, pre-fix head
-    // 6fd5267b): missing_recon_state, because the verify-mode state capture
-    // (dualiso.c:6881) publishes no state for fullres off or chroma above 2x2.
-    // The former "alias-off-fr-on" row (Mean23, alias off, fullres on, chroma off) is
-    // GPU-ELIGIBLE: on that run, on master's code too, it reported run_attempted=1
-    // replaced=1 mismatch=0 with byte-equal DNGs, so this test was red on the 4090
-    // before r1. It is removed here; successor GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1.
-    struct IneligibleConfig {
-        const char * name;
-        GpuExportDualIsoConfig cfg;
-        int expected_skip_code;
-    };
-    const IneligibleConfig configs[] = {
-        { "alias-off-fr-off", { DISOI_MEAN23, FR_OFF, FR_OFF, CS_OFF },
-          LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
-        { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF },
-          LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
-        { "amaze",            { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF },
-          kGpuExportSkipUnsupportedInterpolationCode },
-        { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 },
-          LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
-    };
+    // export reports (kGpuExportIneligibleRows). The former "alias-off-fr-on" row is
+    // GPU-ELIGIBLE (Ultra-Magnus 4090 2026-12-01: run_attempted=1 replaced=1 mismatch=0,
+    // byte-equal DNGs) and lives in kGpuExportEligibleRows
+    // (GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1).
     const int raw_states[] = { UNCOMPRESSED_RAW, COMPRESSED_RAW };
     const QString clip = QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv");
     const QString receipt = QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml");
 
     bool all_ok = true;
-    for (const IneligibleConfig & ic : configs) {
+    for (const GpuExportIneligibleRow & ic : kGpuExportIneligibleRows) {
         for (int raw_state : raw_states) {
             const QString raw_name = raw_state == COMPRESSED_RAW
                 ? QStringLiteral("compressed")
@@ -7190,6 +7228,104 @@ static int synthetic_dual_iso_prepare_state(struct raw_info raw,
                                         1,
                                         scratch,
                                         state);
+}
+
+// GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: ask the code's GPU recon admission gate about one
+// config. diso_prepare_gpu_recon_state is the trusted-export gate (llrawproc.c:6243);
+// the verify-mode capture (dualiso.c:6881) applies the same predicate. CPU only.
+static bool gpu_export_recon_gate_admits(const GpuExportDualIsoConfig & cfg,
+                                         int * state_use_alias_map)
+{
+    const struct raw_info raw = synthetic_dual_iso_phase_raw_info();
+    std::vector<uint16_t> frame = synthetic_dual_iso_phase_frame(raw, 0);
+    dualiso_full20bit_scratch_t scratch = {};
+    dualiso_gpu_recon_state_t state = {};
+    int iso_pattern = 0;
+    int auto_correction = -1;
+    double ev_correction = 1.0;
+    int black_delta = -1;
+    const int rc = diso_prepare_gpu_recon_state(raw,
+                                                frame.data(),
+                                                0,
+                                                100,
+                                                200,
+                                                &iso_pattern,
+                                                &auto_correction,
+                                                &ev_correction,
+                                                &black_delta,
+                                                cfg.interp,
+                                                cfg.alias,
+                                                cfg.fullres,
+                                                cfg.chroma,
+                                                0,
+                                                1,
+                                                &scratch,
+                                                &state);
+    *state_use_alias_map = state.use_alias_map;
+    const bool admitted = rc != 0 && state.valid == 1;
+    free_dualiso_full20bit_scratch(&scratch);
+    return admitted;
+}
+
+static bool same_gpu_export_dual_iso_config(const GpuExportDualIsoConfig & a,
+                                            const GpuExportDualIsoConfig & b)
+{
+    return a.interp == b.interp && a.alias == b.alias
+        && a.fullres == b.fullres && a.chroma == b.chroma;
+}
+
+// GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: the GPU export eligibility table must agree with
+// the code's admission gate, on any host (no DLL, no GPU). Every eligible row must be
+// admitted with its alias flag carried into the recon state, every ineligible row must
+// be refused, and every Mean23 alias x full-res config (chroma off) must sit in exactly
+// one table, so a config the code admits cannot drop out of both 4090 matrices again.
+TEST(DualIsoPipeline, GpuExportEligibilityTableMatchesReconStateGate)
+{
+    ScopedDualIsoPhaseEnv phase_env;
+    phase_env.unset();
+
+    bool all_ok = true;
+    for (const GpuExportEligibleRow & row : kGpuExportEligibleRows) {
+        int state_alias = -1;
+        const bool admitted = gpu_export_recon_gate_admits(row.cfg, &state_alias);
+        const bool ok = admitted && state_alias == row.cfg.alias;
+        if (!ok) { all_ok = false; }
+        std::fprintf(stderr,
+                     "[gpu-export-eligibility] table=eligible row=%s admitted=%d "
+                     "state_alias=%d ok=%d\n",
+                     row.name, admitted ? 1 : 0, state_alias, ok ? 1 : 0);
+    }
+    for (const GpuExportIneligibleRow & row : kGpuExportIneligibleRows) {
+        int state_alias = -1;
+        const bool admitted = gpu_export_recon_gate_admits(row.cfg, &state_alias);
+        const bool ok = !admitted;
+        if (!ok) { all_ok = false; }
+        std::fprintf(stderr,
+                     "[gpu-export-eligibility] table=ineligible row=%s admitted=%d ok=%d\n",
+                     row.name, admitted ? 1 : 0, ok ? 1 : 0);
+    }
+
+    const int toggles[] = { FR_OFF, FR_ON };
+    for (int alias : toggles) {
+        for (int fullres : toggles) {
+            const GpuExportDualIsoConfig cfg = { DISOI_MEAN23, alias, fullres, CS_OFF };
+            int eligible_hits = 0;
+            int ineligible_hits = 0;
+            for (const GpuExportEligibleRow & row : kGpuExportEligibleRows) {
+                if (same_gpu_export_dual_iso_config(row.cfg, cfg)) { ++eligible_hits; }
+            }
+            for (const GpuExportIneligibleRow & row : kGpuExportIneligibleRows) {
+                if (same_gpu_export_dual_iso_config(row.cfg, cfg)) { ++ineligible_hits; }
+            }
+            const bool ok = (eligible_hits + ineligible_hits) == 1;
+            if (!ok) { all_ok = false; }
+            std::fprintf(stderr,
+                         "[gpu-export-eligibility] grid mean23 alias=%d fullres=%d chroma=off "
+                         "eligible_rows=%d ineligible_rows=%d ok=%d\n",
+                         alias, fullres, eligible_hits, ineligible_hits, ok ? 1 : 0);
+        }
+    }
+    ASSERT_TRUE(all_ok);
 }
 
 TEST(DualIsoPipeline, AmazeMinimumGeometryExecutesWithoutCrossingCanaries)
