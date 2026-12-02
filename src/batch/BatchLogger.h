@@ -24,10 +24,13 @@ public:
     static void shutdown();
 
     /* INAPP-BATCH-SPLIT-B-RUNNER-1: --progress-json. With a sink set, out() writes the human line to stderr
-     * (stdout carries the events) and hands the line to the sink; err() hands the first line of a
-     * "[BATCH] ERROR" or "[BATCH] WARNING" text to it too. nullptr (the default) is the plain behaviour.
-     * main.cpp sets BatchProgressJson::emitText; BatchLogger itself never links the translator. */
-    static void setProgressSink(void (*sink)(const QString &line));
+     * (stdout carries the events) and hands the line to the sink.
+     * r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): err() hands a "[BATCH] ERROR", "[BATCH] WARNING" or
+     * "[BATCH] RENDER_CANCELLED" text to recordSink WHOLE, as one record (init's log-open warning too, once a recordSink
+     * is set): a line break inside it is never a cut and never a record boundary. nullptr (the default) is the plain
+     * behaviour. main.cpp sets BatchProgressJson::emitText and BatchProgressJson::emitRecord; BatchLogger itself never
+     * links the translator. */
+    static void setProgressSink(void (*sink)(const QString &line), void (*recordSink)(const QString &record));
 
 private:
     BatchLogger() = delete; /* Pure static — no instances */

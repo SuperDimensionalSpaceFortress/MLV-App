@@ -11,6 +11,7 @@ static QFile       s_logFile;
 static QTextStream s_logStream;
 static bool        s_logOpen = false;
 static void      (*s_progressSink)(const QString &line) = nullptr;
+static void      (*s_recordSink)(const QString &record) = nullptr; /* r9 (adversary 646e6838 A2): err()'s records, whole */
 static QString     s_pendingSinkLine; /* r8 (adversary 1b65e7a6 A4): init's warning, for a sink set after it */
 
 void BatchLogger::init(const QString &logPath)
@@ -28,20 +29,21 @@ void BatchLogger::init(const QString &logPath)
         QTextStream e(stderr);
         e << warning;
         e.flush();
-        /* r8 (adversary 1b65e7a6 A4): a typed warning is a progress event too; the sink is usually set after init,
-         * so the warning waits for it (setProgressSink) */
-        if( s_progressSink ) s_progressSink(warning.section( QLatin1Char('\n'), 0, 0 ));
-        else s_pendingSinkLine = warning.section( QLatin1Char('\n'), 0, 0 );
+        /* r8 (adversary 1b65e7a6 A4): a typed warning is a progress event too; a sink set after init gets it then
+         * (setProgressSink). r9 (adversary 646e6838 A2): the record goes whole, never cut at a line break in the path */
+        if( s_recordSink ) s_recordSink(warning);
+        else s_pendingSinkLine = warning;
         return;
     }
     s_logStream.setDevice(&s_logFile);
     s_logOpen = true;
 }
 
-void BatchLogger::setProgressSink(void (*sink)(const QString &line))
+void BatchLogger::setProgressSink(void (*sink)(const QString &line), void (*recordSink)(const QString &record))
 {
     s_progressSink = sink;
-    if( sink && !s_pendingSinkLine.isEmpty() ) sink(s_pendingSinkLine);
+    s_recordSink = recordSink;
+    if( recordSink && !s_pendingSinkLine.isEmpty() ) recordSink(s_pendingSinkLine);
     s_pendingSinkLine.clear();
 }
 
@@ -76,12 +78,15 @@ void BatchLogger::err(const QString &line)
     e.flush();
 
     /* --progress-json: typed problems are events too (the help text and other stderr prose are not). r8 (adversary
-     * 1b65e7a6 A4): so is a rendered clip's cancellation record, which is written to stderr. */
-    if( s_progressSink
+     * 1b65e7a6 A4): so is a rendered clip's cancellation record, which is written to stderr.
+     * r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): one err() call is ONE record, and it reaches the record
+     * sink whole. A line break inside it (a POSIX clip name or path) is the record's own text: it is never cut there, so
+     * the record keeps its fields, and never split there, so text after it can never become an event of its own. */
+    if( s_recordSink
      && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") )
        || line.startsWith( QStringLiteral("[BATCH] RENDER_CANCELLED ") ) ) )
     {
-        s_progressSink(line.section( QLatin1Char('\n'), 0, 0 ));
+        s_recordSink(line);
     }
 
     if( s_logOpen )

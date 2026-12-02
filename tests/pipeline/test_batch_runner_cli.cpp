@@ -53,6 +53,12 @@ void captureEvents(const QString &line)
     for( const QJsonObject &o : BatchProgressJson::translateText(line) ) s_events << o;
 }
 
+/* r9 (adversary 646e6838 A2): err()'s records, one at a time (the translation BatchProgressJson::emitRecord performs) */
+void captureRecord(const QString &record)
+{
+    for( const QJsonObject &o : BatchProgressJson::translateRecord(record) ) s_events << o;
+}
+
 /* Every BatchContext flag a test changes, restored on exit, with the logger and translator reset. */
 struct BatchCliScope
 {
@@ -84,7 +90,7 @@ struct BatchCliScope
     }
     ~BatchCliScope()
     {
-        BatchLogger::setProgressSink(nullptr);
+        BatchLogger::setProgressSink(nullptr, nullptr);
         BatchLogger::shutdown();
         BatchContext::setJob(BatchJob());
         BatchContext::setBatchMode(batchMode);
@@ -163,7 +169,7 @@ TEST(BatchRunnerCli, ARenderedJobClipThatFailsAloneReportsFail)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(clip);
         BatchJob job;
         BatchJobClip jobClip;
@@ -261,7 +267,7 @@ TEST(BatchRunnerCli, AFailErrorWithALineBreakNeverForgesARecord)
         {
             ++variant;
             BatchCliScope scope{QString()};
-            BatchLogger::setProgressSink(&captureEvents);
+            BatchLogger::setProgressSink(&captureEvents, &captureRecord);
             BatchProgressJson::setCurrentClip(QStringLiteral("safe"));
             ProcessResult res;
             res.success = false;
@@ -298,7 +304,7 @@ TEST(BatchRunnerCli, AJobClipGivenByAnUncleanPathNeverForgesARecord)
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
         BatchJob job;
@@ -459,7 +465,7 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(receiptPath);
         BatchJob job;
@@ -483,7 +489,7 @@ TEST(BatchRunnerCli, AReceiptPathWithALineBreakNeverForgesAnEvent)
     const QString out2 = QDir(dir.path()).filePath(QStringLiteral("out2"));
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchJob job;
         BatchJobClip jobClip;
@@ -546,7 +552,7 @@ TEST(BatchRunnerCli, AMissingCdngJobClipFailsAloneAndTheRestExport)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setSkipErrors(true);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
@@ -675,10 +681,10 @@ void captureSinkLine(const QString &line) { s_sinkLines << line; }
 TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
 {
     s_sinkLines.clear();
-    BatchLogger::setProgressSink(&captureSinkLine);
+    BatchLogger::setProgressSink(&captureSinkLine, &captureSinkLine);
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 partial_removed=none\n"));
     BatchLogger::err(QStringLiteral("usage prose on stderr\n"));
-    BatchLogger::setProgressSink(nullptr);
+    BatchLogger::setProgressSink(nullptr, nullptr);
     ASSERT_EQ(1, (int)s_sinkLines.size());
     ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 ")));
 
@@ -686,8 +692,8 @@ TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
     ASSERT_TRUE(dir.isValid());
     s_sinkLines.clear();
     BatchLogger::init(dir.path()); /* a folder cannot be opened as the log file */
-    BatchLogger::setProgressSink(&captureSinkLine);
-    BatchLogger::setProgressSink(nullptr);
+    BatchLogger::setProgressSink(&captureSinkLine, &captureSinkLine);
+    BatchLogger::setProgressSink(nullptr, nullptr);
     BatchLogger::shutdown();
     ASSERT_EQ(1, (int)s_sinkLines.size());
     ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] WARNING: Cannot open log file: ")));
@@ -777,7 +783,7 @@ TEST(BatchRunnerCli, AMissingRenderedJobClipFailsAlone)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(tinyReceipt());
         BatchContext::setSkipErrors(true);
         BatchContext::setMaxFrames(1);
@@ -829,7 +835,7 @@ TEST(BatchRunnerCli, AClipNameHoldingAPlaceholderIsPrintedAsItself)
     const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
         ASSERT_EQ(0, BatchRunner::run(clip, out));
@@ -857,7 +863,7 @@ TEST(BatchRunnerCli, AClipNameHoldingAPlaceholderIsPrintedAsItself)
     ASSERT_TRUE(!clip2.isEmpty());
     {
         BatchCliScope scope{QString()};
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
         ASSERT_EQ(0, BatchRunner::run(clip2, QDir(dir.path()).filePath(QStringLiteral("out2"))));
@@ -966,7 +972,7 @@ TEST(BatchRunnerCli, ARenderedJobIntoADottedFolderPlansEveryClip)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(tinyReceipt()); /* not a program: the clip's ffmpeg fails to start */
         BatchContext::setMaxFrames(1);
         BatchContext::setReceiptPath(tinyReceipt());
@@ -998,7 +1004,7 @@ TEST(BatchRunnerCli, ARenderedJobWhoseFirstClipHasNoBaseNameStillRunsEveryClip)
     int exitCode = 0;
     {
         BatchCliScope scope(logPath);
-        BatchLogger::setProgressSink(&captureEvents);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
         useRenderedH264(tinyReceipt());
         BatchContext::setSkipErrors(true);
         BatchContext::setMaxFrames(1);

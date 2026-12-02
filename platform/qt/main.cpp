@@ -530,7 +530,7 @@ static int runBatch(QCoreApplication &app)
             BatchLogger::err(QStringLiteral("[BATCH] ERROR: --progress-json could not set stdout aside for the event stream.\n"));
             return 2;
         }
-        BatchLogger::setProgressSink( &BatchProgressJson::emitText );
+        BatchLogger::setProgressSink( &BatchProgressJson::emitText, &BatchProgressJson::emitRecord );
     }
     {
         const int jobExit = BatchRunner::expandJobArguments( &batchArgs, &parser );

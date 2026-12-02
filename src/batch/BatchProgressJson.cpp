@@ -735,13 +735,34 @@ QList<QJsonObject> BatchProgressJson::translateText( const QString &text )
     return events;
 }
 
+QList<QJsonObject> BatchProgressJson::translateRecord( const QString &record )
+{
+    QList<QJsonObject> events;
+    if( record.trimmed().isEmpty() || !plausibleRecord( record ) ) return events;
+    events.append( translate( record ) );
+    return events;
+}
+
+static void writeEvents( const QList<QJsonObject> &events );
+
+void BatchProgressJson::emitRecord( const QString &record )
+{
+    if( !s_enabled || !s_jsonOut ) return;
+    writeEvents( translateRecord( record ) );
+}
+
 void BatchProgressJson::emitText( const QString &text )
 {
     /* adversary 8f704e5d A4: events go only to the stream setEnabled set aside, never to the shared stdout;
      * adversary 11c87cea A4: and only while JSON mode is on */
     if( !s_enabled || !s_jsonOut ) return;
+    writeEvents( translateText( text ) );
+}
+
+static void writeEvents( const QList<QJsonObject> &events )
+{
     FILE *out = s_jsonOut;
-    for( QJsonObject event : translateText( text ) )
+    for( QJsonObject event : events )
     {
         event.insert( QStringLiteral("seq"), static_cast<double>( ++s_seq ) );
         event.insert( QStringLiteral("ms"), static_cast<double>( progressClock().elapsed() ) );
