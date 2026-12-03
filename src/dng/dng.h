@@ -175,7 +175,10 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1/A3): 3 = the link count read right before the truncation is 2,
  * 4 = the link count read after the last write is 2, 5 = every no-clobber publication (a new final, or an untouched
  * final put back) answers that no atomic no-replace rename exists, 6 = the truncation takes effect and then reports
- * failure, 7 = the truncation reports failure without taking effect. */
+ * failure, 7 = the truncation reports failure without taking effect.
+ * r1 (adversary 550fbb1f A1/A2), with real hard links: 8 = the aside is linked back to the final's own name after the
+ * write, 9 = the aside is linked to `<final>.seam-link` after the truncation and the first write then fails, 10 = the
+ * truncation takes effect, reports failure, and the read after it sees a second name. */
 void dngSetReplaceFailureForTesting(int stage);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);

@@ -3632,7 +3632,7 @@ static int dng_truncate_if_sole_name(int fd, int * other_names)
 #else
             truncate_rc = ftruncate(fd, 0);
 #endif
-            if(truncate_rc == 0 && dng_replace_failure_stage == 6)
+            if(truncate_rc == 0 && (dng_replace_failure_stage == 6 || dng_replace_failure_stage == 10))
             {
                 truncate_rc = -1; /* test seam: took effect, then reports failure */
                 errno = EIO;
@@ -3643,13 +3643,19 @@ static int dng_truncate_if_sole_name(int fd, int * other_names)
         if(errno == EINTR) continue;
 #endif
         long long size_after = -1;
-        if(dng_fd_names_and_size(fd, &links, &size_after) != 0 || size_after != first_size) return 2;
+        const int unreadable_after = dng_fd_names_and_size(fd, &links, &size_after);
+        if(dng_replace_failure_stage == 10) links = 2; /* test seam: a name was added before the truncation */
+        /* r1 (adversary 550fbb1f A2): a second name seen on this read is reported, so the refusal stays typed */
+        if(!unreadable_after && links > 1) *other_names = 1;
+        if(unreadable_after || size_after != first_size) return 2;
         return 1;
     }
     /* every try was interrupted: untouched only if the size still matches */
     long links = -1;
     long long size_after = -1;
-    if(dng_fd_names_and_size(fd, &links, &size_after) != 0 || size_after != first_size) return 2;
+    const int unreadable_after = dng_fd_names_and_size(fd, &links, &size_after);
+    if(!unreadable_after && links > 1) *other_names = 1;
+    if(unreadable_after || size_after != first_size) return 2;
     return 1;
 }
 
@@ -3676,6 +3682,120 @@ static int dng_open_existing_for_write(const char * path)
     return at_fd;
 }
 #endif
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1/A2), test seam only: gives `existing` the extra name `new_name`
+ * (a hard link), as another process may at any time; Windows CreateHardLinkW works while the deny-all handle is
+ * open. */
+static void dng_seam_add_name(const char * existing, const char * new_name)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * existing_w = dng_long_path_w(existing, NULL);
+    wchar_t * new_w = dng_long_path_w(new_name, NULL);
+    if(existing_w && new_w) CreateHardLinkW(new_w, existing_w, NULL);
+    free(existing_w);
+    free(new_w);
+#else
+    if(link(existing, new_name) != 0) { /* the test then sees one name and fails */ }
+#endif
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1): 1 when the names `a` and `b` are the same file (POSIX st_dev
+ * and st_ino of the names themselves, never through a symbolic link; Windows volume serial and file index, opened with
+ * no access right, so the deny-all handle does not block it), 0 when they are different files or one of them does not
+ * exist, -1 when it cannot be told. */
+#if defined(_WIN32) || defined(__WIN32)
+static int dng_file_id_w(const char * path, BY_HANDLE_FILE_INFORMATION * info, int * missing)
+{
+    *missing = 0;
+    wchar_t * path_w = dng_long_path_w(path, NULL);
+    if(!path_w) return 1;
+    const HANDLE h = CreateFileW(path_w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    const DWORD open_error = GetLastError();
+    free(path_w);
+    if(h == INVALID_HANDLE_VALUE)
+    {
+        *missing = open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND;
+        return 1;
+    }
+    const BOOL ok = GetFileInformationByHandle(h, info);
+    CloseHandle(h);
+    return ok ? 0 : 1;
+}
+#endif
+
+static int dng_same_file(const char * a, const char * b)
+{
+#if defined(_WIN32) || defined(__WIN32)
+    BY_HANDLE_FILE_INFORMATION info_a, info_b;
+    int missing = 0;
+    if(dng_file_id_w(a, &info_a, &missing)) return missing ? 0 : -1;
+    if(dng_file_id_w(b, &info_b, &missing)) return missing ? 0 : -1;
+    return info_a.dwVolumeSerialNumber == info_b.dwVolumeSerialNumber && info_a.nFileIndexHigh == info_b.nFileIndexHigh
+           && info_a.nFileIndexLow == info_b.nFileIndexLow;
+#else
+    struct stat st_a, st_b;
+    if(lstat(a, &st_a) != 0) return errno == ENOENT ? 0 : -1;
+    if(lstat(b, &st_b) != 0) return errno == ENOENT ? 0 : -1;
+    return st_a.st_dev == st_b.st_dev && st_a.st_ino == st_b.st_ino;
+#endif
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1): another process gave the final's own name to the file this
+ * writer is rewriting under `aside` (a hard link in the gap no check can close). The commit fails, so that name must
+ * not stay on the written (possibly incomplete) file. It is never unlinked by name, which could remove a final another
+ * writer published meanwhile: the name is moved to a fresh name of this writer's (reserved O_EXCL on POSIX, as step 1
+ * does) and only removed there when that is still this file; another writer's final is put back with no clobber. When
+ * the answer is unknown, nothing is moved (or the moved file keeps the tokened name), never back under the final's
+ * name. */
+static void dng_unpublish_final_sharing_aside(const char * dng_filename, const char * aside)
+{
+    if(dng_same_file(dng_filename, aside) != 1) return;
+    const size_t token_bytes = dngPartialFilenameBytes(dng_filename);
+    char * token = (char*)malloc(token_bytes);
+    if(!token) return;
+    int moved = 0;
+#if defined(_WIN32) || defined(__WIN32)
+    wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
+    wchar_t * token_w = NULL;
+    for(int attempt = 0; final_w && attempt < 16 && !moved; attempt++)
+    {
+        const unsigned long n = (unsigned long)InterlockedIncrement(&dng_partial_counter);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)_getpid(), n, token, token_bytes)) break;
+        free(token_w);
+        token_w = dng_long_path_w(token, NULL);
+        if(!token_w) break;
+        if(MoveFileExW(final_w, token_w, 0)) { moved = 1; break; }
+        const DWORD move_error = GetLastError();
+        if(move_error != ERROR_ALREADY_EXISTS && move_error != ERROR_FILE_EXISTS) break;
+    }
+    free(token_w);
+    free(final_w);
+#else
+    for(int attempt = 0; attempt < 16 && !moved; attempt++)
+    {
+        const unsigned long n = (unsigned long)__sync_add_and_fetch(&dng_partial_counter, 1);
+        if(dngPartialFilenameFor(dng_filename, (unsigned long)getpid(), n, token, token_bytes)) break;
+        const int reserve_fd = dng_open_partial_fd(token, 0600);
+        if(reserve_fd < 0)
+        {
+            if(errno == EEXIST) continue;
+            break;
+        }
+        close(reserve_fd);
+        if(dng_rename_partial(dng_filename, token) == 0) { moved = 1; break; }
+        dng_remove_partial(token); /* this writer's own empty reservation */
+        break;
+    }
+#endif
+    if(moved)
+    {
+        const int same = dng_same_file(token, aside);
+        if(same == 1) dng_remove_partial(token); /* this file: the final's name is now absent */
+        else if(same == 0 && dng_publish_no_clobber(token, dng_filename) == 0) dng_remove_partial(token);
+    }
+    free(token);
+}
 
 /* r7 (adversary c5d51302 A1/A2, redesigned for e44e3d87 A1-A4): publishes the finished partial (an open read-write
  * stream, flushed) over an EXISTING final in the final's own file, so the final keeps its inode and with it its owner,
@@ -3810,9 +3930,14 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
      * truncation (dng_truncate_if_sole_name), not once at the open. One gap cannot be closed: a link added between that
      * read and the truncation. The count is read again after the last write; a second name there fails the frame typed
      * (DNG_COMMIT_FINAL_HAS_LINKS) and the file is removed from the aside name, never put back under the final's name,
-     * so nothing is published. The write is finished rather than stopped when a link appears, so the other name then
-     * holds the complete new frame, not an empty or half-written one. A link added after that second read is a name
-     * for the complete new frame, which then goes back under the final's name too. */
+     * so nothing is published. The write is finished rather than stopped when a link appears, so when every write
+     * succeeds the other name then holds the complete new frame, not an empty or half-written one; after a failed write
+     * or truncation it holds what was written. A link added after that second read is a name for the complete new
+     * frame, which then goes back under the final's name too.
+     * r1 (adversary 550fbb1f A1/A2): the second read runs after a failed copy too, so a late name always gives the
+     * typed refusal; and when the late name is the final's own (a link back to the final's name), that name is taken away
+     * (dng_unpublish_final_sharing_aside), so the final is absent. While the new bytes are written, a reader of such a
+     * name can see them incomplete: that is the same irreducible gap. */
     int has_other_names = aside_is_link;
     int truncate_result = 1; /* 0 truncated, 1 untouched, 2 possibly damaged */
     if(fd >= 0)
@@ -3826,6 +3951,17 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     int failed = !truncated;
     if(truncated)
     {
+        if(dng_replace_failure_stage == 9) /* test seam: another process links the aside after the truncation */
+        {
+            const size_t alias_bytes = strlen(dng_filename) + sizeof(".seam-link");
+            char * alias = (char*)malloc(alias_bytes);
+            if(alias)
+            {
+                snprintf(alias, alias_bytes, "%s.seam-link", dng_filename);
+                dng_seam_add_name(aside, alias);
+                free(alias);
+            }
+        }
         const size_t buffer_bytes = (size_t)1 << 20;
         unsigned char * buffer = (unsigned char*)malloc(buffer_bytes);
         if(!buffer) failed = 1;
@@ -3838,20 +3974,19 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
                 break;
             }
             if(dng_replace_failure_stage == 2 /* test seam: a write into the final's file fails */
-               || dng_write_all(fd, buffer, got) != 0)
+               || dng_replace_failure_stage == 9 || dng_write_all(fd, buffer, got) != 0)
                 failed = 1;
         }
         free(buffer);
-        if(!failed)
-        {
-            /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): the names again, after the last write (above) */
-            long links_after = -1;
-            long long size_after = -1;
-            const int unreadable = dng_fd_names_and_size(fd, &links_after, &size_after);
-            if(dng_replace_failure_stage == 4) links_after = 2; /* test seam: a name was added during the write */
-            if(unreadable || links_after != 1) failed = 1;
-            if(!unreadable && links_after > 1) has_other_names = 1;
-        }
+        /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): the names again, after the last write (above); r1
+         * (adversary 550fbb1f A2): after a failed copy too, so a late name is never reported as a generic failure */
+        if(dng_replace_failure_stage == 8) dng_seam_add_name(aside, dng_filename); /* test seam: linked back */
+        long links_after = -1;
+        long long size_after = -1;
+        const int unreadable = dng_fd_names_and_size(fd, &links_after, &size_after);
+        if(dng_replace_failure_stage == 4) links_after = 2; /* test seam: a name was added during the write */
+        if(unreadable || links_after != 1) failed = 1;
+        if(!unreadable && links_after > 1) has_other_names = 1;
     }
 #if defined(_WIN32) || defined(__WIN32)
     if(fd >= 0 && _close(fd) != 0) failed = 1;
@@ -3871,6 +4006,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     }
     else if(truncated || damaged)
     {
+        /* r1 (adversary 550fbb1f A1): a late name that is the final's own is taken away first (it needs the aside) */
+        if(has_other_names) dng_unpublish_final_sharing_aside(dng_filename, aside);
         dng_remove_partial(aside); /* damaged: the final's name stays absent, never damaged, resume redoes it */
     }
     else
