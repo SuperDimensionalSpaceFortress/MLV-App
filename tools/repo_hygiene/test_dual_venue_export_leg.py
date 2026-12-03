@@ -5667,6 +5667,60 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["closeDictDisposed"], [603], f"Close disposes a dictionary record's handle exactly once: {got}")
         self.assertTrue(got["closeDictClosed"], got)
 
+    # r3 (adversary A1 on f9874bb4): the privileges a token may hold and still be read as unable to place a descendant in another session (the standard-user set); any other privilege, SeTcb,
+    # SeAssignPrimaryToken, SeImpersonate, SeDebug or SeTakeOwnership among them, is cross-session capable
+    PIN_BENIGN_PRIVILEGES = ("SeChangeNotifyPrivilege", "SeShutdownPrivilege", "SeUndockPrivilege", "SeIncreaseWorkingSetPrivilege", "SeTimeZonePrivilege")
+
+    @classmethod
+    def pin_elevated_oracle(cls, sid, admin, privileges):
+        """The exact rule: unknown (None) when the SID, the administrator flag or the privilege list is unreadable or not of its type; else SYSTEM, an administrator, or any privilege
+        outside the benign set (compared case-sensitively, so a name in another case is not benign)."""
+        if not isinstance(sid, str) or not isinstance(admin, bool) or not isinstance(privileges, list) or not all(isinstance(p, str) for p in privileges):
+            return None
+        return sid == "S-1-5-18" or admin or any(p not in cls.PIN_BENIGN_PRIVILEGES for p in privileges)
+
+    def test_pin_r3_a1_a_non_admin_token_with_a_cross_session_privilege_is_elevated(self) -> None:
+        """r3 (adversary A1 on f9874bb4, introduced, major): elevated was SYSTEM-or-administrator only, so a non-admin token holding SeTcbPrivilege (which can set a token's session and start
+        a descendant in another session) read elevated=$false and a refused cross-session impostor 600 proved itself out of scope: the kill confirmed with the descendant alive. The token's
+        privileges now count, on an allow-list (fail closed): generated (sid, admin, privileges) facts against an exact Python oracle through the -TokenFacts seam, then the A1 literal
+        (non-admin + SeTcbPrivilege, refused 600 in session 1, root in session 0) must NOT confirm, and the real token reads a boolean."""
+        sids = ["S-1-5-18", "S-1-5-21-100-200-300-1100", None, 7]
+        admins = [True, False, None, "False"]
+        privs = [None, [], ["SeChangeNotifyPrivilege"], list(self.PIN_BENIGN_PRIVILEGES), ["SeChangeNotifyPrivilege", "SeTcbPrivilege"], ["SeAssignPrimaryTokenPrivilege"],
+                 ["SeImpersonatePrivilege"], ["SeDebugPrivilege"], ["SeTakeOwnershipPrivilege"], ["sechangenotifyprivilege"], ["SeSystemProfilePrivilege", "SeShutdownPrivilege"], "SeTcbPrivilege"]
+        cases = [{"sid": s, "admin": a, "privileges": p} for s in sids for a in admins for p in privs]
+        cases_json = json.dumps(cases).replace("'", "''")
+        got = self.snapshot_and_wait(
+            f"$cases = '{cases_json}' | ConvertFrom-Json -NoEnumerate\n"
+            "$out = [System.Collections.Generic.List[object]]::new()\n"
+            "foreach ($c in $cases) {\n"
+            "  $pv = $(if ($null -eq $c.privileges) { $null } elseif ($c.privileges -is [string]) { $c.privileges } else { [string[]]@($c.privileges) })\n"
+            "  $set = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { 'denied' }; handle = $null } } -TokenFacts @{ sid = $c.sid; admin = $c.admin; privileges = $pv }\n"
+            "  $out.Add($set.elevated)\n"
+            "}\n"
+            # the A1 literal: non-admin, SeTcbPrivilege; 600 refused in session 1, the root in session 0, its parent 996 gone
+            "$o = Get-Date '2026-12-02T11:59:30Z'; $T = Get-Date '2026-12-02T12:00:00Z'\n"
+            "function SRow($p, $pp, $c, $s) { [pscustomobject]@{ ProcessId = $p; ParentProcessId = $pp; CreationDate = $c; SessionId = [uint32]$s } }\n"
+            "$bl = @{ 4 = [int64[]]@($T.AddDays(-1).ToUniversalTime().Ticks); 600 = [int64[]]@($o.ToUniversalTime().Ticks, 996) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { 'denied' }; handle = $null } } -TokenFacts @{ sid = 'S-1-5-21-100-200-300-1100'; admin = $false; privileges = [string[]]@('SeChangeNotifyPrivilege', 'SeTcbPrivilege') }\n"
+            "$rows = @((SRow 4 0 $T.AddDays(-1) 0), (SRow 100 4 $T 0), (SRow 201 100 $T.AddSeconds(1) 0), (SRow 600 996 $o 1))\n"
+            "$s = & $realSnapshot -RootProcessId 100 -Processes $rows -Baseline $bl -Pins $pins -NowTicks $T.AddSeconds(10).ToUniversalTime().Ticks\n"
+            "$w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @((SRow 4 0 $T.AddDays(-1) 0), (SRow 600 996 $o 1)) } -NowTicks $T.AddSeconds(10).ToUniversalTime().Ticks\n"
+            "$real = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = $null } }\n"
+            "[ordered]@{ elevated = @($out); a1Elevated = $pins.elevated; a1Confirmed = $w.confirmed; a1Survivors = @($w.survivors); a1PinFailed = $w.pinFailed; realElevated = $real.elevated;\n"
+            "            realIsBool = ($real.elevated -is [bool]) } | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertEqual(len(got["elevated"]), len(cases), got)
+        for case, value in zip(cases, got["elevated"]):
+            want = self.pin_elevated_oracle(case["sid"], case["admin"], case["privileges"])
+            self.assertIs(value, want, f"{case} -> {value!r}, oracle {want!r}")
+        self.assertIs(got["a1Elevated"], True, got)
+        self.assertFalse(got["a1Confirmed"], f"A1 literal: a non-admin SeTcb token's refused cross-session 600 stays a survivor: {got}")
+        self.assertIn(600, got["a1Survivors"], got)
+        self.assertEqual(got["a1PinFailed"].get("600"), "refused-token-elevated", got)
+        self.assertTrue(got["realIsBool"], f"the real token's privileges read: {got}")
+        print(f"\nPIN_REAL_TOKEN elevated={got['realElevated']}")
+
     def test_pin_real_host_own_process_and_a_killed_child(self) -> None:
         """Real handles (PowerShell 7). The listing's own $PID is 'pinned' (the microsecond and local-time comparison holds against CIM's CreationDate) and probes 'alive'. A child
         listed and pinned, then stopped, probes 'exited' within 5 s (the handle keeps its pid from reuse). The census is printed for the PR body."""
