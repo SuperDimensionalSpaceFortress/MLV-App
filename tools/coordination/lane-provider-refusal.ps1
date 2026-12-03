@@ -815,12 +815,51 @@ function Test-LaneNoAnswerRefusalIsTerminal {
 # 51-53-01a22d27-...jsonl line 201): the LAST line is {"type":"event_msg","payload":{"type":"task_complete",
 # "last_agent_message":null,"error":{"message":"This content was flagged ...","codex_error_info":"cyber_policy"}}}.
 # The session id is read from codex's own stderr HEADER only (the block ended by the second "--------" line, before the
-# prompt echo and any tool output); the rollout must name the same id in its session_meta and must have been started at
-# or after the runner's own start ($NotBefore), so a historical session id never proves this run.
+# prompt echo and any tool output), so it is THIS run's id; the rollout must name the same id in its session_meta.
+# r2 pass 1 (adversary A1): no file mtime is compared (a wall clock stepped back mid-run made a genuine event's mtime older
+# than the runner's start). The only clock check is coarse: a session_meta started more than a day before the runner's
+# start ($NotBefore) is a historical session, never this run.
+# r2 pass 1 (adversary A2): the lookup is bounded. It runs only when it could change the verdict (no answer, and an
+# ERROR-framed stderr line names a NO-ANSWER kind); it reads only a LOCAL FIXED-DRIVE sessions root (a UNC or network
+# root can block a synchronous directory call without limit); it lists at most the run's day folders (+/- 1 day); and it
+# reads at most $LANE_ROLLOUT_READ_CAP bytes from each end of one file (the first line and the last line).
 # Sessions root: $env:MLV_CODEX_SESSIONS_DIR (tests), else $env:CODEX_HOME\sessions, else ~\.codex\sessions.
-# Named residual: a codex build that stops writing the rollout, moves it, or renames codex_error_info reads as NOT
-# refused (ended-incomplete, never success) -- fail-safe, never a text fallback.
+# Named residual: a codex build that stops writing the rollout, moves it, or renames codex_error_info; a sessions root
+# that is not on a local fixed drive; a clock stepped back more than a day mid-run -- each reads as NOT refused
+# (ended-incomplete, never success) -- fail-safe, never a text fallback.
 $script:LANE_CODEX_ERROR_INFO_KINDS = @{ 'cyber_policy' = 'provider-content-filter' }
+$script:LANE_ROLLOUT_READ_CAP = 1048576
+
+# The first line and the last non-blank line of a file, reading at most $Cap bytes from each end; $null when the file
+# has fewer than two lines or either line does not fit inside its window (a cut line is never parsed).
+function Read-LaneFileEndLines {
+    param([Parameter(Mandatory)][string]$Path, [int]$Cap = 1048576)
+    $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+        [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+    try {
+        $len = $fs.Length
+        $headN = [int][Math]::Min([long]$Cap, $len)
+        $head = New-Object byte[] $headN
+        $got = 0
+        while ($got -lt $headN) { $r = $fs.Read($head, $got, $headN - $got); if ($r -le 0) { break }; $got += $r }
+        $nl = [Array]::IndexOf($head, [byte]10, 0, $got)
+        if ($nl -lt 0) { return $null }
+        $first = [System.Text.Encoding]::UTF8.GetString($head, 0, $nl).TrimEnd("`r")
+        $tailStart = [Math]::Max([long]($nl + 1), $len - $Cap)
+        $tailN = [int]($len - $tailStart)
+        if ($tailN -le 0) { return $null }
+        $tail = New-Object byte[] $tailN
+        [void]$fs.Seek($tailStart, [System.IO.SeekOrigin]::Begin)
+        $got = 0
+        while ($got -lt $tailN) { $r = $fs.Read($tail, $got, $tailN - $got); if ($r -le 0) { break }; $got += $r }
+        $lines = @(([System.Text.Encoding]::UTF8.GetString($tail, 0, $got)) -split "`r?`n")
+        $i = $lines.Count - 1
+        while ($i -ge 0 -and [string]::IsNullOrWhiteSpace($lines[$i])) { $i-- }
+        # the last line must start inside the window: at the window's first byte only when that is a line start
+        if ($i -lt 0 -or ($i -eq 0 -and $tailStart -ne ($nl + 1))) { return $null }
+        return [pscustomobject]@{ first = $first; last = $lines[$i] }
+    } finally { $fs.Dispose() }
+}
 
 function Get-CodexStderrSessionId {
     param([AllowEmptyString()][AllowNull()][string]$Text)
@@ -839,8 +878,19 @@ function Get-CodexRolloutProviderEventKind {
     [CmdletBinding()]
     param(
         [AllowEmptyString()][AllowNull()][string]$Text,   # the run's stderr (its header carries the session id)
-        [Parameter(Mandatory)][datetime]$NotBefore        # the runner's own start; an older session is not this run
+        [Parameter(Mandatory)][datetime]$NotBefore,       # the runner's own start; a session a day older is not this run
+        [AllowEmptyString()][AllowNull()][string]$Answer = ''  # the answer Get-ProviderRefusal judges: one means no lookup
     )
+    # A2: look only when the event could change the verdict -- a NO-ANSWER kind is never read beside an answer, and never
+    # without an ERROR-framed stderr line naming it.
+    if (Test-LaneAnswerHasSubstance -Answer $Answer) { return $null }
+    $named = $false
+    foreach ($l in @(Split-LaneLines -Text $Text)) {
+        if (-not (Test-LaneErrorFramedLine -Line $l)) { continue }
+        foreach ($k in @(Get-RefusalKinds -Line $l)) { if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k) { $named = $true } }
+        if ($named) { break }
+    }
+    if (-not $named) { return $null }
     $sid = Get-CodexStderrSessionId -Text $Text
     if ($null -eq $sid) { return $null }
     $root = if ($env:MLV_CODEX_SESSIONS_DIR) { $env:MLV_CODEX_SESSIONS_DIR }
@@ -848,6 +898,9 @@ function Get-CodexRolloutProviderEventKind {
             else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex\sessions' }
     $nb = $NotBefore.ToUniversalTime()
     try {
+        # A2: a local fixed drive only; a UNC path or a network / removable drive is never touched.
+        if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
+        if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root)).DriveType -ne [System.IO.DriveType]::Fixed) { return $null }
         $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
         # codex names the day folder by LOCAL date; bound the search to the run's days (+/- 1 for midnight and zone).
         for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
@@ -856,19 +909,15 @@ function Get-CodexRolloutProviderEventKind {
             foreach ($f in [System.IO.DirectoryInfo]::new($dir).GetFiles("rollout-*-$sid.jsonl")) { $files.Add($f) }
         }
         if ($files.Count -ne 1) { return $null }
-        $file = $files[0]
-        if ($file.LastWriteTimeUtc -lt $nb) { return $null }
-        $lines = [System.IO.File]::ReadAllLines($file.FullName)
-        if ($lines.Count -lt 2) { return $null }
-        $meta = $lines[0] | ConvertFrom-Json -ErrorAction Stop
+        $ends = Read-LaneFileEndLines -Path $files[0].FullName -Cap $script:LANE_ROLLOUT_READ_CAP
+        if ($null -eq $ends) { return $null }
+        $meta = $ends.first | ConvertFrom-Json -ErrorAction Stop
         if ([string]$meta.type -cne 'session_meta' -or [string]$meta.payload.id -cne $sid) { return $null }
         $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
             [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
-        if ($started -lt $nb.AddSeconds(-2)) { return $null }
+        if ($started -lt $nb.AddDays(-1)) { return $null }
         # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
-        $i = $lines.Count - 1
-        while ($i -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$i])) { $i-- }
-        $last = $lines[$i] | ConvertFrom-Json -ErrorAction Stop
+        $last = $ends.last | ConvertFrom-Json -ErrorAction Stop
         if ([string]$last.type -cne 'event_msg' -or [string]$last.payload.type -cne 'task_complete') { return $null }
         if ($null -ne $last.payload.last_agent_message) { return $null }
         $err = $last.payload.PSObject.Properties['error']
