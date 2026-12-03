@@ -601,15 +601,15 @@ Write-JsonFile -Value ([pscustomobject]$manifest) -Path $manifestPath
 # r3 (adversary 8520f1a7 A1): a test of the name and a later write leave a window another run can
 # write into. The archive goes to a fresh name of this run's own in the packet's directory, and one
 # rename publishes it: without replace (fails atomically when any packet is there by then) unless
-# the caller named an explicit packet that existed at the check. The temp never outlives a failure.
+# the caller named an explicit packet that existed at the check. A left-behind temporary archive is
+# named in the failure.
 $packetTemp = Join-Path $packetDirFinal (".mlvapp-proof-packet-" + [guid]::NewGuid().ToString("N") + ".zip")
 $manifestHold = [System.IO.File]::Open($manifestPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
 $packetHold = $null
+$packetOwnId = $null
 $packetPublished = $false
-$compressed = $false
 try {
     Compress-Archive -Path (Join-Path $runRootResolved "*") -DestinationPath $packetTemp
-    $compressed = $true
     # r3 (adversary 7888b239 A2): from here the archive is held (no other writer, rename or delete),
     # and what is held must be THIS run's archive: every entry is a run-root file the manifest
     # lists, with the same SHA-256, plus the manifest itself. A file changed in the gap between
@@ -624,6 +624,7 @@ try {
     $expected["local-cuda-proof-packet-manifest.json"] = [Convert]::ToHexString(
         [System.Security.Cryptography.SHA256]::HashData([System.IO.File]::ReadAllBytes($manifestPath)))
     $archived = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    $entryCount = 0
     Add-Type -AssemblyName System.IO.Compression
     $zipStream = [MlvProofPathIdentity]::ReadStream($packetHold)
     try {
@@ -631,6 +632,9 @@ try {
         foreach ($entry in $zip.Entries) {
             $entryName = $entry.FullName -replace '\\', '/'
             if ($entryName.EndsWith('/')) { continue }
+            # r4 (adversary 37ea0309 A1): a repeated name would hide the first entry's hash.
+            $entryCount++
+            if ($archived.ContainsKey($entryName)) { throw "it repeats the entry name $entryName" }
             $entryStream = $entry.Open()
             try { $archived[$entryName] = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($entryStream)) }
             finally { $entryStream.Dispose() }
@@ -643,13 +647,14 @@ try {
     finally {
         $zipStream.Dispose()
     }
-    $archiveMatches = $archived.Count -eq $expected.Count
+    $archiveMatches = $entryCount -eq $expected.Count
     foreach ($key in $expected.Keys) {
         if (-not $archived.ContainsKey($key) -or $archived[$key] -ne $expected[$key]) { $archiveMatches = $false }
     }
     if (-not $archiveMatches) {
         throw "Refusing to package: the archive $packetTemp does not hold exactly this run's files; it is not published."
     }
+    $packetOwnId = [MlvProofPathIdentity]::HandleIdentity($packetHold)
     if ($packetReplaceable) {
         # r3 (adversary 631e8917 A2): the base replaced an explicit read-only packet (Remove-Item
         # -Force). The held old packet (same physical file, checked above) loses ReadOnly and is
@@ -673,17 +678,20 @@ try {
         throw
     }
 }
+catch {
+    # r4 (adversary 37ea0309 A2/A3): only the file held open, with its file id read through that
+    # handle after its contents were proven to be this run's, is deleted, and only through that
+    # handle. On any other failure the temporary archive is left alone and named.
+    $packetFailure = $_
+    if ($packetOwnId) {
+        try { [MlvProofPathIdentity]::MarkDelete($packetHold) } catch { $packetOwnId = $null }
+    }
+    if ($packetOwnId) { throw $packetFailure }
+    throw "$($packetFailure.Exception.Message) A temporary archive may be left at $packetTemp; this run did not delete it."
+}
 finally {
     $manifestHold.Dispose()
-    if ($packetHold -and -not $packetPublished) {
-        # Only the held file (this run's archive) is deleted, never whatever its old name names now.
-        [MlvProofPathIdentity]::MarkDelete($packetHold)
-        $packetHold.Dispose()
-    }
-    elseif (-not $compressed -and (Test-Path -LiteralPath $packetTemp)) {
-        # Compress-Archive failed part-way: no hold was ever taken, so the partial file is its own.
-        Remove-Item -LiteralPath $packetTemp -Force
-    }
+    if ($packetHold -and -not $packetPublished) { $packetHold.Dispose() }
 }
 # The packet stays held by the handle that verified and renamed it (ba6c72f4 A4, 7888b239 A2), so
 # its hash is read through that handle, never through a name.

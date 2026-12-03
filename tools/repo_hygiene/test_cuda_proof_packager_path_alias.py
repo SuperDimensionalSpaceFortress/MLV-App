@@ -370,9 +370,11 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
             "function global:Compress-Archive { param([string[]]$Path, [string]$DestinationPath, [switch]$Force)\n"
             f"  {race}\n"
             "  Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters }\n"
-            f"& {_ps_quote(str(PACKAGER))} -RepoRoot {_ps_quote(str(self.make_stub_repo('')))} "
+            f"try {{ & {_ps_quote(str(PACKAGER))} -RepoRoot {_ps_quote(str(self.make_stub_repo('')))} "
             # parameter names stay bare (a quoted '-RunRoot' binds as a positional value)
-            + " ".join(a if a.startswith("-") else _ps_quote(a) for a in args) + "\n"
+            + " ".join(a if a.startswith("-") else _ps_quote(a) for a in args)
+            # one unwrapped line, so a test can look for a full path in it
+            + " } catch { [Console]::Out.WriteLine('FAILURE=' + $_.Exception.Message); exit 1 }\n"
         )
         return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
                               capture_output=True, text=True, timeout=600)
@@ -385,7 +387,8 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertTrue(packets, out)
         for packet in packets:
             self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET", f"{packet.name} was replaced\n{out}")
-        # r3: the refused run leaves no temp archive behind either.
+        # r3: the refused run deletes its own held and verified temp archive (r4: a left-behind
+        # temporary archive is named in the failure).
         self.assertEqual(sorted(p.name for p in where.iterdir() if p.suffix == ".zip" and "mlvapp-local-cuda-proof-H-" not in p.name),
                          [], out)
 
@@ -485,7 +488,79 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, out)
         self.assertIn("Refusing to package", out)
         self.assertFalse(packet.exists(), out)
-        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".mlvapp-proof-packet-")], [], out)
+        # r4: what is held is not proven to be this run's archive, so it is kept and named.
+        self.assertEqual(self.left_temp_named_in_the_failure(proc).read_text(encoding="utf-8"), "FOREIGN-NOT-A-ZIP", out)
+
+    # ---- r4 adversary 37ea0309 A1-A3: a left-behind temporary archive is named in the failure ----
+
+    def left_temp_named_in_the_failure(self, proc: subprocess.CompletedProcess) -> Path:
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        temps = [p for p in self.tmp.iterdir() if p.name.startswith(".mlvapp-proof-packet-")]
+        self.assertEqual(len(temps), 1, out)
+        failure = [line for line in proc.stdout.splitlines() if line.startswith("FAILURE=")]
+        self.assertEqual(len(failure), 1, out)
+        self.assertIn(f"left at {temps[0]}", failure[0], out)
+        return temps[0]
+
+    def test_r4_a1_duplicate_entry_name_in_the_temp_archive_is_never_published(self) -> None:
+        run = self.make_run("run-duplicate")
+        packet = self.tmp / "packet.zip"
+        race = (
+            "Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+            " $files = [ordered]@{};"
+            " $z = [System.IO.Compression.ZipFile]::OpenRead($DestinationPath);"
+            " foreach ($e in $z.Entries) { $s = $e.Open(); $m = [System.IO.MemoryStream]::new(); $s.CopyTo($m); $s.Dispose();"
+            " $files[$e.FullName] = $m.ToArray() }; $z.Dispose();"
+            " if (-not $files.Contains('summary.json')) { throw 'no summary.json entry to duplicate' };"
+            " [System.IO.File]::Delete($DestinationPath);"
+            " $z = [System.IO.Compression.ZipFile]::Open($DestinationPath, 'Create');"
+            " $put = { param($n, $b) $s = $z.CreateEntry($n).Open(); $s.Write($b, 0, $b.Length); $s.Dispose() };"
+            " & $put 'summary.json' ([System.Text.Encoding]::UTF8.GetBytes('FOREIGN'));"
+            " foreach ($n in $files.Keys) { & $put $n $files[$n] }; $z.Dispose(); return")
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn("Refusing to package", out)
+        self.assertIn("repeats the entry name summary.json", out)
+        self.assertFalse(packet.exists(), out)
+        self.left_temp_named_in_the_failure(proc)
+
+    def test_r4_a2_temp_archive_another_reader_holds_is_left_and_named(self) -> None:
+        run = self.make_run("run-reader")
+        packet = self.tmp / "packet.zip"
+        race = ("Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+                " $global:reader = [System.IO.File]::Open($DestinationPath, 'Open', 'Read', 'Read'); return")
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        self.assertIn("Refusing to package", proc.stdout + proc.stderr)
+        self.assertTrue(self.left_temp_named_in_the_failure(proc).read_bytes().startswith(b"PK"))
+        self.assertFalse(packet.exists())
+
+    def test_r4_a3_replacement_left_by_another_process_before_a_compression_failure_is_kept(self) -> None:
+        run = self.make_run("run-compress-fails")
+        packet = self.tmp / "packet.zip"
+        race = ("Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+                " [System.IO.File]::Delete($DestinationPath);"
+                " [System.IO.File]::WriteAllText($DestinationPath, 'RUN A PACKET'); throw 'compression failed'")
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        self.assertIn("compression failed", proc.stdout + proc.stderr)
+        self.assertEqual(self.left_temp_named_in_the_failure(proc).read_text(encoding="utf-8"), "RUN A PACKET")
+        self.assertFalse(packet.exists())
+
+    def test_r4_own_temp_archive_that_cannot_be_deleted_is_left_and_named(self) -> None:
+        # A read-only file cannot be deleted through its handle, and the publish is refused because
+        # another run's packet is there by then: the failure still names the temp.
+        run = self.make_run("run-readonly-temp")
+        packet = self.tmp / "packet.zip"
+        race = ("Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+                " [System.IO.File]::SetAttributes($DestinationPath, 'ReadOnly');"
+                f" [System.IO.File]::WriteAllText({_ps_quote(str(packet))}, 'RUN A PACKET'); return")
+        proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+        for temp in self.tmp.glob(".mlvapp-proof-packet-*"):
+            self.addCleanup(os.chmod, temp, stat.S_IREAD | stat.S_IWRITE)
+        self.assertIn("written by another run", proc.stdout + proc.stderr)
+        self.left_temp_named_in_the_failure(proc)
+        self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET")
 
     def test_r3_explicit_packet_replaced_by_another_run_after_the_check_is_not_replaced(self) -> None:
         # r3 adversary 7888b239 A1: the packet existed at the check, then another run replaced it.
