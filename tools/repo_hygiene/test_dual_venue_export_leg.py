@@ -5633,6 +5633,34 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         venue = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         self.assertIn("Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs", venue)
 
+    def test_pin_r3_advisory_a1_a_dictionary_record_never_strands_its_handle(self) -> None:
+        """r3 (ADVISORY A1 on fabebeac): an -OpenPin seam that emits a HASHTABLE record carries its handle as a key, which PSObject.Properties does not show, so the handle was never
+        registered and the unknown-state refusal returned ok=$false without disposing it. Every emitted record's handle is registered whether it is a property or a dictionary key; the
+        record is still refused (typed, ok=$false) and the handle is disposed exactly once. Control: a PSCustomObject record with the same fields pins as before."""
+        got = self.snapshot_and_wait(
+            "$global:disposed = [System.Collections.Generic.List[int64]]::new()\n"
+            "$mkH = { param($Id) $h = [pscustomobject]@{ id = [int64]$Id }; $h | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $global:disposed.Add($this.id) }; $h }\n"
+            "$hashRec = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -Elevated $false -OpenPin { param($Id, $Ticks) @{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "$o = [ordered]@{ hashOk = $hashRec.ok; hashError = $hashRec.error; hashDisposed = @($global:disposed) }\n"
+            "$global:disposed.Clear()\n"
+            "$ordRec = Open-AttrCudaProcessBaselinePins -Baseline @{ 601 = [int64[]]@(1) } -Elevated $false -OpenPin { param($Id, $Ticks) [ordered]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "$o['ordOk'] = $ordRec.ok; $o['ordDisposed'] = @($global:disposed)\n"
+            "$global:disposed.Clear()\n"
+            "$objRec = Open-AttrCudaProcessBaselinePins -Baseline @{ 602 = [int64[]]@(1) } -Elevated $false -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "$o['objOk'] = $objRec.ok; $o['objState'] = $objRec.pins[[int64]602].state; $o['objDisposedBeforeClose'] = @($global:disposed)\n"
+            "Close-AttrCudaProcessBaselinePins -Pins $objRec; $o['objDisposedAfterClose'] = @($global:disposed)\n"
+            "$o | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertFalse(got["hashOk"], got)
+        self.assertIn("pin state unknown pid=600", got["hashError"], got)
+        self.assertEqual(got["hashDisposed"], [600], f"the handle inside a hashtable record is disposed, once: {got}")
+        self.assertFalse(got["ordOk"], got)
+        self.assertEqual(got["ordDisposed"], [601], f"the handle inside an ordered-dictionary record is disposed, once: {got}")
+        self.assertTrue(got["objOk"], got)
+        self.assertEqual(got["objState"], "pinned", got)
+        self.assertEqual(got["objDisposedBeforeClose"], [], got)
+        self.assertEqual(got["objDisposedAfterClose"], [602], got)
+
     def test_pin_real_host_own_process_and_a_killed_child(self) -> None:
         """Real handles (PowerShell 7). The listing's own $PID is 'pinned' (the microsecond and local-time comparison holds against CIM's CreationDate) and probes 'alive'. A child
         listed and pinned, then stopped, probes 'exited' within 5 s (the handle keeps its pid from reuse). The census is printed for the PR body."""
