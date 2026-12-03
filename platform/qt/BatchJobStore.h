@@ -17,6 +17,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QMap>
+#include <QSet>
 #include <QString>
 
 enum class QueuedJobState { Queued, Running, Paused, Done, Failed, Cancelled };
@@ -48,6 +49,13 @@ struct QueuedJob
      * own, so it never settles the clip before it. */
     bool clipOpen = false;
     QMap<QString, qint64> clipCredit; /* sol r5 A3: frames a resumed clip already had on disk */
+    /* r4 B3 (adversary r2 A2): frames each clip's FRAME events reported in this run, the only source of the rate.
+     * Work an earlier run left on disk (a resume credit, a clip RESUME found already complete and DONE skipped=N)
+     * counts toward framesDone, never toward fps or ETA. */
+    QMap<QString, qint64> clipProcessed;
+    /* r4 B4 (adversary r2 A4): clips whose count a DONE or FAIL line settled at what was committed. Any other
+     * clip's count is provisional (FRAME events are queued, not written, frames). */
+    QSet<QString> clipSettled;
     qint64 estimateTotal = 0;
     qint64 rateStartMs = -1;
     qint64 rateStartFrames = 0;
@@ -97,6 +105,10 @@ public:
     static bool applyEvent( QueuedJob *job, const QJsonObject &event );
     /* Reset run-local progress before a (re)start. */
     static void resetRun( QueuedJob *job );
+    /* r4 B4: the child ended without settling every clip (crash, non-zero exit, pause, cancel). A clip no DONE or
+     * FAIL settled drops back to what is committed: its resume credit (frames an earlier run wrote), else 0; the
+     * job's totals follow. Settled clips keep their counts. */
+    static void settleUncommitted( QueuedJob *job );
 
     /* The cumulative bar: frames done over frames total across every job that is not Cancelled, so a long
      * clip weighs more than a short one. Done jobs count as complete. 0..1. */

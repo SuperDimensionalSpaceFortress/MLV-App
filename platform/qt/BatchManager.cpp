@@ -121,11 +121,18 @@ bool BatchManager::hasClaimedOutput( const QueuedJob &q )
 
 QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobName, bool atLaunch ) const
 {
-    auto destination = [this]( const QString &path ) { return resolvedDestination( path ).toCaseFolded(); };
+    /* INAPP-BATCH-SPLIT-C-GUI-1 r4 B2 (adversary r2 A1): names and destinations compare as Windows makes folders of
+     * them, with the engine's own key (trailing dots and spaces dropped, case folded), so "shot", "shot." and
+     * "SHOT. ." in "D:/out" or "D:/out." are one folder. Every part of the destination goes through the key. */
+    auto destination = [this]( const QString &path ) {
+        QStringList parts = resolvedDestination( path ).split( QLatin1Char('/') );
+        for( QString &part : parts ) part = batch_job::windowsFolderKey( part );
+        return parts.join( QLatin1Char('/') );
+    };
     const QString dir = destination( job.outputPath );
     QSet<QString> names;
     for( int i = 0; i < job.clips.size(); ++i )
-        names.insert( batch_job::outputNameFor( job, i, nullptr ).toCaseFolded() );
+        names.insert( batch_job::windowsFolderKey( batch_job::outputNameFor( job, i, nullptr ) ) );
     bool pastSelf = false;
     for( const QueuedJob &q : m_store.jobs() )
     {
@@ -141,7 +148,7 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
         for( int i = 0; i < q.job.clips.size(); ++i )
         {
             const QString name = batch_job::outputNameFor( q.job, i, nullptr );
-            if( !name.isEmpty() && names.contains( name.toCaseFolded() ) )
+            if( !name.isEmpty() && names.contains( batch_job::windowsFolderKey( name ) ) )
             {
                 if( otherJobName ) *otherJobName = q.job.name.isEmpty() ? q.job.id : q.job.name;
                 return name;
@@ -200,12 +207,18 @@ bool BatchManager::addJobChecked( const BatchJob &job, qint64 estimatedFrames, Q
         return false;
     }
     /* sol A4: an accepted job must survive a restart. If queue.json cannot be written, take the job back out
-     * and say so instead of reporting success for a job that disappears on reopen. */
-    if( !persist( error ) )
+     * and say so instead of reporting success for a job that disappears on reopen.
+     * INAPP-BATCH-SPLIT-C-GUI-1 r4 B1 (adversary r2 A3): the save is tried without telling anyone, and the job is
+     * taken back out before persistFailed goes out. A listener (the window's warning runs an event loop, where a
+     * finishing job calls schedule()) so never sees, and never launches, a job that was not accepted. */
+    QString saveError;
+    if( !trySave( &saveError ) )
     {
         m_store.remove( job.id );
         discardJobFiles( job.id );
-        persist();
+        trySave( nullptr );
+        if( error ) *error = saveError;
+        emit persistFailed( saveError );
         return false;
     }
     emit queueChanged();
@@ -224,9 +237,13 @@ void BatchManager::removeJob( const QString &id )
      * whose receipt is gone. */
     const QueuedJob removed = m_store.at( index );
     m_store.remove( id );
-    if( !persist() )
+    /* r4 B1 sibling: the job is back in place before anyone hears the save failed, so nobody sees the queue
+     * without it (a scheduler run from the warning would otherwise drop its output claim). */
+    QString saveError;
+    if( !trySave( &saveError ) )
     {
         m_store.insert( index, removed );
+        emit persistFailed( saveError );
         emit queueChanged();
         return;
     }
@@ -236,6 +253,8 @@ void BatchManager::removeJob( const QString &id )
 
 void BatchManager::discardJobFiles( const QString &id )
 {
+    /* r4 B1: never delete a job document or receipts a running child reads. */
+    if( m_pool.isRunning( id ) ) return;
     QFile::remove( m_store.jobFilePath( id ) );
     QDir( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) ).removeRecursively();
 }
@@ -244,7 +263,14 @@ void BatchManager::moveJob( const QString &id, int delta )
 {
     if( m_readOnly ) return;
     if( !m_store.move( id, delta ) ) return;
-    persist();
+    /* r4 B1 sibling: queue order decides launch order and who claims an output first (outputCollision), so a move
+     * that cannot be saved is undone before the warning, never left live in this window only. */
+    QString saveError;
+    if( !trySave( &saveError ) )
+    {
+        m_store.move( id, -delta );
+        emit persistFailed( saveError );
+    }
     emit queueChanged();
 }
 
@@ -438,6 +464,10 @@ void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped 
         q->exitCode = exitCode;
         q->fps = 0.0;
         q->etaMs = -1;
+        /* r4 B4 (adversary r2 A4): a child that crashed, exited non-zero or was stopped (pause, cancel) may have
+         * reported frames it never wrote. Every clip no DONE/FAIL exported= settled drops back to what is committed,
+         * so the row and the cumulative bar never show provisional frames as done. */
+        if( stopped || exitCode != 0 ) BatchJobStore::settleUncommitted( q );
         if( stopped && intent == StopIntent::Pause ) q->state = QueuedJobState::Paused;
         else if( stopped ) q->state = QueuedJobState::Cancelled;
         else if( exitCode == 0 )
@@ -459,12 +489,20 @@ void BatchManager::onJobFinished( const QString &id, int exitCode, bool stopped 
     schedule();
 }
 
-bool BatchManager::persist( QString *error )
+bool BatchManager::trySave( QString *message )
 {
     if( m_readOnly ) return false; /* never overwrite the owning window's queue.json */
     QString saveError;
     if( m_store.save( &saveError ) ) return true;
-    const QString message = tr( "The batch queue could not be saved (%1); changes will not survive a restart." ).arg( saveError );
+    if( message ) *message = tr( "The batch queue could not be saved (%1); changes will not survive a restart." ).arg( saveError );
+    return false;
+}
+
+bool BatchManager::persist( QString *error )
+{
+    if( m_readOnly ) return false;
+    QString message;
+    if( trySave( &message ) ) return true;
     if( error ) *error = message;
     emit persistFailed( message );
     return false;

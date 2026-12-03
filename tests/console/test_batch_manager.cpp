@@ -580,6 +580,14 @@ TEST(BatchManager, AnAbnormalEndCountsOnlyCommittedFrames)
         emit m.pool().jobEvent( QStringLiteral("one"), event( "file" ) );
         emit m.pool().jobEvent( QStringLiteral("one"), event( "frame", 1, 1 ) );
         ASSERT_EQ(1, (int)findJob( m, QStringLiteral("one") )->framesDone);
+        /* sibling: saved while running (the window closes), it comes back Paused at its committed 0 frames */
+        ASSERT_TRUE(m.store().save( &error ));
+        {
+            BatchJobStore reread( store.path() );
+            ASSERT_TRUE(reread.load( &error ));
+            ASSERT_TRUE(reread.at( 0 ).state == QueuedJobState::Paused);
+            ASSERT_EQ(0, (int)reread.at( 0 ).framesDone);
+        }
         if( QByteArray( c.how ) == "pause" ) m.pauseJob( QStringLiteral("one") );
         if( QByteArray( c.how ) == "cancel" ) m.cancelJob( QStringLiteral("one") );
         emit m.pool().jobFinished( QStringLiteral("one"), c.exitCode, c.stopped );

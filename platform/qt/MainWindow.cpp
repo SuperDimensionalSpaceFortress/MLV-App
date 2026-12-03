@@ -39752,11 +39752,13 @@ void MainWindow::showBatchQueue( void )
             QMessageBox::warning( this, tr( "Batch Queue" ), m_pBatchManager->readOnly()
                                   ? error : tr( "The saved batch queue could not be read: %1" ).arg( error ) );
         //sol A4: a queue change that cannot be saved is said once per distinct reason, never silently dropped
+        //r4 B1 (adversary r2 A3): queued, so the warning's event loop never runs inside a BatchManager call
+        //(a job finishing there would re-enter schedule() mid-change)
         connect( m_pBatchManager, &BatchManager::persistFailed, this, [this]( const QString &message ) {
             if( message == m_batchPersistWarning ) return;
             m_batchPersistWarning = message;
             QMessageBox::warning( this, tr( "Batch Queue" ), message );
-        } );
+        }, Qt::QueuedConnection );
         m_pBatchPanel = new BatchPanel( m_pBatchManager, this );
         addDockWidget( Qt::BottomDockWidgetArea, m_pBatchPanel );
         connect( m_pBatchPanel, &BatchPanel::addSelectedClipsRequested, this, [this]() {

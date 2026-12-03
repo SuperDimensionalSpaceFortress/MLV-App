@@ -156,8 +156,17 @@ bool BatchJobStore::save( QString *error ) const
         QJsonObject o;
         o.insert( QStringLiteral("job"), batch_job::toJsonObject( q.job ) );
         o.insert( QStringLiteral("state"), stateName( q.state ) );
-        o.insert( QStringLiteral("framesDone"), static_cast<double>( q.framesDone ) );
-        o.insert( QStringLiteral("framesTotal"), static_cast<double>( q.framesTotal ) );
+        /* r4 B4 sibling: a running job comes back Paused after a restart, so it is saved at its committed frames,
+         * never at the provisional FRAME counts of its child. */
+        QueuedJob committed;
+        if( q.state == QueuedJobState::Running )
+        {
+            committed = q;
+            settleUncommitted( &committed );
+        }
+        const QueuedJob &saved = q.state == QueuedJobState::Running ? committed : q;
+        o.insert( QStringLiteral("framesDone"), static_cast<double>( saved.framesDone ) );
+        o.insert( QStringLiteral("framesTotal"), static_cast<double>( saved.framesTotal ) );
         o.insert( QStringLiteral("estimateTotal"), static_cast<double>( q.estimateTotal ) );
         o.insert( QStringLiteral("exitCode"), q.exitCode );
         o.insert( QStringLiteral("message"), q.message );
@@ -269,6 +278,8 @@ void BatchJobStore::resetRun( QueuedJob *job )
     job->clipOccurrence = 0;
     job->clipOpen = false;
     job->clipCredit.clear();
+    job->clipProcessed.clear();
+    job->clipSettled.clear();
     job->framesDone = 0;
     job->framesTotal = job->estimateTotal;
     job->fps = 0.0;
@@ -322,6 +333,11 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     if( settles ) job->clipOpen = false;
     const QString clip = job->clipOccurrence > 0 ? QString::number( job->clipOccurrence )
                                                  : event.value( QStringLiteral("clip") ).toString();
+    /* r4 B4: a DONE line settles its clip at what was written. A FAIL settles it only with its exported= count; a
+     * FAIL without one leaves the clip's frames provisional, so an abnormal end still takes them back. */
+    if( kind == QLatin1String("done")
+     || ( kind == QLatin1String("fail") && event.value( QStringLiteral("exported") ).isDouble() ) )
+        job->clipSettled.insert( clip );
     /* sol r5 A3: a resumed clip starts past the frames already on disk; its RESUME event says how many, and
      * they count as done, so a resume shows 91/200 rather than 1/110. */
     if( kind == QLatin1String("resume") )
@@ -330,19 +346,22 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         if( credit > 0 ) job->clipCredit.insert( clip, credit );
         return true;
     }
-    const qint64 credit = job->clipCredit.value( clip, 0 );    if( kind == QLatin1String("frame") )
+    const qint64 credit = job->clipCredit.value( clip, 0 );
+    if( kind == QLatin1String("frame") )
     {
         const qint64 done = static_cast<qint64>( event.value( QStringLiteral("frame") ).toDouble() );
         const qint64 total = static_cast<qint64>( event.value( QStringLiteral("total") ).toDouble() );
         job->clipDone.insert( clip, credit + done );
         if( total > 0 ) job->clipTotal.insert( clip, credit + total );
+        job->clipProcessed.insert( clip, qMax<qint64>( 0, done ) );
         refreshTotals( job );
 
         /* sol r6 A5: the rate counts frames processed in this run. A resume credit is work done by an earlier
-         * run, so it counts toward progress (framesDone) but never toward the speed. */
-        qint64 sumCredit = 0;
-        for( qint64 v : job->clipCredit ) sumCredit += v;
-        const qint64 processed = job->framesDone - sumCredit;
+         * run, so it counts toward progress (framesDone) but never toward the speed. r4 B3 (adversary r2 A2): nor
+         * does a clip RESUME found already complete (DONE skipped=N, no credit field): the rate sums only what
+         * this run's FRAME events reported, never framesDone minus the credits. */
+        qint64 processed = 0;
+        for( qint64 v : job->clipProcessed ) processed += v;
         if( ms >= 0 )
         {
             if( job->rateStartMs < 0 )
@@ -392,6 +411,26 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
         return true;
     }
     return false;
+}
+
+void BatchJobStore::settleUncommitted( QueuedJob *job )
+{
+    /* r4 B4 (adversary r2 A4, sol r3 B4): FILE; FRAME 1/1; crash with no DNG written must read 0 frames, not 1 (and
+     * not a 100% queue). Keys are the clip occurrences (or names) clipDone already uses. */
+    bool changed = false;
+    for( auto it = job->clipDone.begin(); it != job->clipDone.end(); ++it )
+    {
+        if( job->clipSettled.contains( it.key() ) ) continue;
+        const qint64 committed = job->clipCredit.value( it.key(), 0 );
+        if( it.value() != committed )
+        {
+            it.value() = committed;
+            changed = true;
+        }
+    }
+    job->clipProcessed.clear();
+    job->clipOpen = false;
+    if( changed || !job->clipDone.isEmpty() ) refreshTotals( job );
 }
 
 qint64 BatchJobStore::cumulativeFramesTotal( const QList<QueuedJob> &jobs )

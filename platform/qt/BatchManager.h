@@ -85,6 +85,9 @@ private:
     void schedule();
     bool launch( QueuedJob *job );
     bool persist( QString *error = nullptr );
+    /* r4 B1: save queue.json without emitting persistFailed; *message gets the warning text on failure. A change
+     * whose save fails is undone first and only then announced, so no listener sees tentative state. */
+    bool trySave( QString *message );
     bool refuseIfReadOnly( QString *error ) const;
     bool addJobChecked( const BatchJob &job, qint64 estimatedFrames, QString *error );
     /* sol A2: the output name of `job` that another queued job already writes into the same destination, or
