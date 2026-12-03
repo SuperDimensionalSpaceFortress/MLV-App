@@ -196,6 +196,15 @@ struct DropFrameRunCount
     }
 };
 
+/*! \brief r1 iteration 2 (adversary pass 2 A1 on c5a17f60): does restarting the run change the overlay's DF text? Shown with a count
+ *  -> "(0 dropped)" or "DF on", or "DF on" -> "(0 dropped)". A restart that changes it relabels once (through the playing gate): the
+ *  fps gate never marks the label dirty while frames come more than 500 ms apart, so it would keep the last run's count. A restart
+ *  that leaves the text alone (a clean run restarted while playing) adds nothing. */
+inline bool dropRunRestartChangesShownText( bool hadShown, qint64 hadDropped, bool armed )
+{
+    return hadShown != armed || ( hadShown && hadDropped != 0 );
+}
+
 /*! \brief The count as shown: never negative, and past kDroppedCountDisplayMax "999999+" so the field's width stays bounded. */
 constexpr qint64 kDroppedCountDisplayMax = 999999;
 inline QString droppedCountText( qint64 n )

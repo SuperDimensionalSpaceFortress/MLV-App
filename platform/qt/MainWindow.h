@@ -2477,7 +2477,7 @@ private:
     // r3: forceWithdrawal (only the fps meter's reset of a measured rate) skips the playing gate.
     void updatePlaybackInfoLabel( bool forceWithdrawal = false );
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the dropped-frame run (Play start, a seek, a clip change, a DF toggle).
-    void restartDropFrameRunCount( bool armed );
+    void restartDropFrameRunCount( bool armed, bool callerRelabels = false );
     void flushPlaybackInfoIfDue( void );
     void settleLookLabelPaintIfOwed( void );   // INFO-2 r2 (pass 1 A7, pass 2 A1): the paint a stored playing label is owed when no frame comes
     // The one push of the look label (plus the info lines in fullscreen) to the status bar and the corner surfaces.

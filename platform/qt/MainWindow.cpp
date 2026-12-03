@@ -14203,7 +14203,7 @@ void MainWindow::initGui( void )
              {
                  invalidatePlaybackPrepForDisplayChange(
                      "playback-drop-frame-mode-change" );
-                 restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
+                 restartDropFrameRunCount( ui->actionPlay->isChecked(), true );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
              } );
 
@@ -34405,7 +34405,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     if( checked ) m_playbackFpsMeterSeenPresentedCount = m_playbackPresentedFrameCount;
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a Play starts a dropped-frame run at 0 ("DF on (0 dropped)") before the relabel below; a
     // Stop keeps the last count on screen.
-    if( checked ) restartDropFrameRunCount( true );
+    if( checked ) restartDropFrameRunCount( true, true );
     // r13 (adversary pass 15 A2 on 189dd4f9): a stall belongs to the Play it happened in. Kept across Stop -> Play, it made the
     // new Play's "--" relabel repaint the retained paused frame at once; a stall of this Play is set again after its own draw.
     m_playbackFramesStalled = false;
@@ -35520,15 +35520,19 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
     }
 }
 
-// PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the overlay's dropped-frame run. While playing, the count reaches the overlay through the
-// existing fps gate (m_playbackInfoInputsDirty at <= 4 Hz, only while frames are presented), so nothing here relabels. One relabel
-// only when a STOPPED label that showed a count loses it (a seek, clip change or DF toggle while stopped); with no clip loaded the
-// clip paths relabel themselves (openMlv after it sets m_fileLoaded, deleteSession before its slider reset).
-void MainWindow::restartDropFrameRunCount( bool armed )
+// PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the overlay's dropped-frame run. While playing, the count's growth reaches the overlay
+// through the existing fps gate (m_playbackInfoInputsDirty at <= 4 Hz, only while frames are presented). r1 iteration 2 (adversary
+// pass 2 A1 on c5a17f60): a restart is a user event, so one that changes the overlay's DF text relabels once through the one gate
+// (deferred within 250 ms of the last relabel, flushed by the timer tick): with frames 800 ms apart the fps gate never fires, and
+// Home while playing kept the last run's "8 dropped". `callerRelabels`: Play start and the DF toggle relabel right after. With no
+// clip loaded the clip paths relabel themselves (openMlv after it sets m_fileLoaded, deleteSession before its slider reset).
+void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )
 {
     const bool hadShown = m_dropFrameRun.armed;
+    const qint64 hadDropped = m_dropFrameRun.dropped;
     m_dropFrameRun.restart( armed );
-    if( hadShown && !armed && !ui->actionPlay->isChecked() && m_fileLoaded ) updatePlaybackInfoLabel();
+    if( !callerRelabels && m_fileLoaded && playback_info_label::dropRunRestartChangesShownText( hadShown, hadDropped, armed ) )
+        updatePlaybackInfoLabel();
 }
 
 // LOOK-LABEL-PLAYBACK-INFO-1 r2 (adversary A1 on deeae9f4): the deferred (playing) relabel. Its gate is a monotonic clock restarted
