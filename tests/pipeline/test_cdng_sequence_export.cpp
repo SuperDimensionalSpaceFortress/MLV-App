@@ -11,6 +11,7 @@
 #include <string>
 #include <system_error>
 #ifdef Q_OS_UNIX
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -690,7 +691,7 @@ int replaceTestExport(const QByteArray &finalName, const char *bytes)
 
 struct ReplaceFailureSeamOff
 {
-    ~ReplaceFailureSeamOff() { dngSetReplaceFailureForTesting(0); }
+    ~ReplaceFailureSeamOff() { dngSetReplaceFailureForTesting(0); dngSetReplaceAddNameHookForTesting(nullptr); }
 };
 
 /* The file (not the name) `path` is: Windows volume serial + file index, POSIX st_dev + st_ino. Empty when unknown. */
@@ -719,6 +720,61 @@ void replaceTestWriteFile(const QString &path, const char *bytes)
     QFile f(path);
     if( f.open(QIODevice::WriteOnly) ) f.write(bytes);
 }
+
+#ifdef Q_OS_WIN
+/* The narrow path as the writer addresses it (CP_ACP, made absolute, \\?\ prefixed), so the hook reaches the same file
+ * past MAX_PATH. Empty on failure. */
+std::wstring replaceTestLongPathW(const char *path)
+{
+    const int chars = MultiByteToWideChar(CP_ACP, 0, path, -1, nullptr, 0);
+    if( chars <= 0 ) return std::wstring();
+    std::wstring wide((size_t)chars, L'\0');
+    if( MultiByteToWideChar(CP_ACP, 0, path, -1, &wide[0], chars) <= 0 ) return std::wstring();
+    const DWORD need = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+    if( need == 0 ) return std::wstring();
+    std::wstring full((size_t)need, L'\0');
+    const DWORD got = GetFullPathNameW(wide.c_str(), need, &full[0], nullptr);
+    if( got == 0 || got >= need ) return std::wstring();
+    full.resize(got);
+    std::wstring out(full.size() + 9, L'\0');
+    if( dngLongPathFromFullPathW(full.c_str(), &out[0], out.size()) ) return std::wstring();
+    out.resize(wcslen(out.c_str()));
+    return out;
+}
+#endif
+
+int g_replaceTestAddNameCalls = 0;
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r2: the "another process" of seam stages 8, 9, 11 and 12, in TEST code (the hub ruling on
+ * OWNER-FOOTAGE-NO-HARDLINK-1 keeps every hard-link creation out of the product source). Gives `existing` the extra name
+ * `newName` (a real hard link: POSIX link(), Windows CreateHardLinkW, which the writer's deny-all handle does not block).
+ * Past PATH_MAX it links folder-relative (both names share a folder). A failure adds nothing, and the test then fails. */
+void replaceTestAddName(const char *existing, const char *newName)
+{
+    ++g_replaceTestAddNameCalls;
+#ifdef Q_OS_WIN
+    const std::wstring from = replaceTestLongPathW(existing);
+    const std::wstring to = replaceTestLongPathW(newName);
+    if( !from.empty() && !to.empty() ) CreateHardLinkW(to.c_str(), from.c_str(), nullptr);
+#else
+    if( link(existing, newName) == 0 || errno != ENAMETOOLONG ) return;
+    const char *slash = strrchr(existing, '/');
+    if( !slash ) return;
+    const std::string folder(existing, (size_t)(slash - existing));
+    const int dirfd = open(folder.empty() ? "/" : folder.c_str(), O_RDONLY | O_DIRECTORY);
+    if( dirfd < 0 ) return;
+    const char *newSlash = strrchr(newName, '/');
+    (void)linkat(dirfd, slash + 1, dirfd, newSlash ? newSlash + 1 : newName, 0);
+    close(dirfd);
+#endif
+}
+
+/* Installs replaceTestAddName for one test and removes it (and the stage) again at scope exit. */
+struct ReplaceAddNameHookOn
+{
+    ReplaceAddNameHookOn() { g_replaceTestAddNameCalls = 0; dngSetReplaceAddNameHookForTesting(replaceTestAddName); }
+    ~ReplaceAddNameHookOn() { dngSetReplaceAddNameHookForTesting(nullptr); dngSetReplaceFailureForTesting(0); }
+};
 }
 
 /* adversary c5d51302 A1 (INAPP-BATCH-SPLIT-B-RUNNER-1 r7): a re-export over an existing final writes INTO that final, as
@@ -985,12 +1041,33 @@ TEST(CdngSequenceExport, AFinalNameLinkedBackDuringTheWriteIsTakenAway)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    ReplaceFailureSeamOff seamOff;
+    ReplaceAddNameHookOn addName;
     const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
     replaceTestWriteFile(finalPath, "old final bytes");
     dngSetReplaceFailureForTesting(8);
     ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r2 (hub ruling on OWNER-FOOTAGE-NO-HARDLINK-1): the writer never adds a name itself. With no
+ * hook installed, stage 8 has no "other process": the frame publishes normally and the final has exactly one name. */
+TEST(CdngSequenceExport, TheWriterAddsNoNameWhenNoTestHookIsInstalled)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    dngSetReplaceAddNameHookForTesting(nullptr);
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(8);
+    ASSERT_EQ(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    std::error_code linkCountError;
+    const auto names = std::filesystem::hard_link_count(std::filesystem::path(finalPath.toStdWString()), linkCountError);
+    ASSERT_TRUE(!linkCountError);
+    ASSERT_EQ(1, (int)names);
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
@@ -1002,11 +1079,12 @@ TEST(CdngSequenceExport, ACopyThatFailsAfterALateSecondNameFailsTyped)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    ReplaceFailureSeamOff seamOff;
+    ReplaceAddNameHookOn addName;
     const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
     replaceTestWriteFile(finalPath, "old final bytes");
     dngSetReplaceFailureForTesting(9);
     ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(!QFileInfo::exists(finalPath));
     ASSERT_TRUE(QFileInfo::exists(finalPath + QStringLiteral(".seam-link")));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
@@ -1035,11 +1113,12 @@ TEST(CdngSequenceExport, AFinalNameLinkedBackAfterTheLastCheckIsStillTakenAway)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    ReplaceFailureSeamOff seamOff;
+    ReplaceAddNameHookOn addName;
     const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
     replaceTestWriteFile(finalPath, "old final bytes");
     dngSetReplaceFailureForTesting(11);
     ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(!QFileInfo::exists(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
@@ -1052,11 +1131,12 @@ TEST(CdngSequenceExport, AFinalNameThatCannotBeTakenAwayIsNotReportedRemoved)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    ReplaceFailureSeamOff seamOff;
+    ReplaceAddNameHookOn addName;
     const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
     replaceTestWriteFile(finalPath, "old final bytes");
     dngSetReplaceFailureForTesting(12);
     ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(QFileInfo::exists(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
@@ -1069,7 +1149,7 @@ TEST(CdngSequenceExport, AFinalNameLinkedBackIsTakenAwayOnAPathLongerThanPathMax
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    ReplaceFailureSeamOff seamOff;
+    ReplaceAddNameHookOn addName;
     QString deep = dir.path();
     const int deepTarget = 4090 - 13; /* the final "<deep>/A_000000.dng" is then 4090 bytes, its aside over 4096 */
     while( deep.toUtf8().size() + 1 + 250 + 2 <= deepTarget ) deep += QLatin1Char('/') + QString(250, QLatin1Char('a'));
@@ -1082,6 +1162,7 @@ TEST(CdngSequenceExport, AFinalNameLinkedBackIsTakenAwayOnAPathLongerThanPathMax
     ASSERT_TRUE(QFileInfo::exists(finalPath));
     dngSetReplaceFailureForTesting(11);
     ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(QFile::encodeName(finalPath), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(!QFileInfo::exists(finalPath));
     ASSERT_EQ(0, replaceTestPartials(deep));
 }

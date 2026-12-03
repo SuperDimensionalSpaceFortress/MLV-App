@@ -176,12 +176,18 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * 4 = the link count read after the last write is 2, 5 = every no-clobber publication (a new final, or an untouched
  * final put back) answers that no atomic no-replace rename exists, 6 = the truncation takes effect and then reports
  * failure, 7 = the truncation reports failure without taking effect.
- * r1 (adversary 550fbb1f A1/A2), with real hard links: 8 = the aside is linked back to the final's own name after the
- * write, 9 = the aside is linked to `<final>.seam-link` after the truncation and the first write then fails, 10 = the
- * truncation takes effect, reports failure, and the read after it sees a second name.
- * r1 (adversary 2a283ffb A2/A3): 11 = the first write fails, and the aside is linked back to the final's name after the
- * names are read, 12 = as 8, and the final's name then cannot be taken off the written file. */
+ * r1 (adversary 550fbb1f A1/A2), with a real second name supplied by the test's hook (below): 8 = the aside gets the
+ * final's own name back after the write, 9 = the aside gets the name `<final>.seam-link` after the truncation and the
+ * first write then fails, 10 = the truncation takes effect, reports failure, and the read after it sees a second name.
+ * r1 (adversary 2a283ffb A2/A3): 11 = the first write fails, and the aside gets the final's name back after the names
+ * are read, 12 = as 8, and the final's name then cannot be taken off the written file. */
 void dngSetReplaceFailureForTesting(int stage);
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 and 12 above the commit calls this hook with the aside's
+ * path and the extra name, in the moment another process could add that name to the file. The writer itself never adds
+ * a name: the test's hook does (in test code, which the product build never compiles). NULL (the default) = nothing is
+ * added, so the stage then behaves as if no process acted. */
+typedef void (*dngReplaceAddNameHook_t)(const char * existing, const char * new_name);
+void dngSetReplaceAddNameHookForTesting(dngReplaceAddNameHook_t hook);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
 

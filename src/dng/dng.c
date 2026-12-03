@@ -3683,26 +3683,21 @@ static int dng_open_existing_for_write(const char * path)
 }
 #endif
 
-/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1/A2), test seam only: gives `existing` the extra name `new_name`
- * (a hard link), as another process may at any time; Windows CreateHardLinkW works while the deny-all handle is
- * open. */
+/* DNG-PUBLISH-RACE-HARDEN-1 r2 (hub ruling on the OWNER-FOOTAGE-NO-HARDLINK-1 guard): the test seam that stands in for
+ * another process adding the name `new_name` to the file `existing`. The writer adds nothing itself: it only calls the
+ * hook a test installed (dngSetReplaceAddNameHookForTesting, default NULL = no-op), and the test's own code adds the
+ * name. */
+static dngReplaceAddNameHook_t volatile dng_replace_add_name_hook = NULL;
+
+void dngSetReplaceAddNameHookForTesting(dngReplaceAddNameHook_t hook)
+{
+    dng_replace_add_name_hook = hook;
+}
+
 static void dng_seam_add_name(const char * existing, const char * new_name)
 {
-#if defined(_WIN32) || defined(__WIN32)
-    wchar_t * existing_w = dng_long_path_w(existing, NULL);
-    wchar_t * new_w = dng_long_path_w(new_name, NULL);
-    if(existing_w && new_w) CreateHardLinkW(new_w, existing_w, NULL);
-    free(existing_w);
-    free(new_w);
-#else
-    if(link(existing, new_name) == 0 || errno != ENAMETOOLONG) return; /* a failure: the test sees one name, fails */
-    int dirfd = -1;
-    const char * leaf = NULL;
-    if(dng_open_dir_of(existing, &dirfd, &leaf)) return;
-    const char * new_slash = strrchr(new_name, '/');
-    if(linkat(dirfd, leaf, dirfd, new_slash ? new_slash + 1 : new_name, 0) != 0) { /* the test fails */ }
-    dng_close_dir(dirfd);
-#endif
+    const dngReplaceAddNameHook_t hook = dng_replace_add_name_hook;
+    if(hook) hook(existing, new_name);
 }
 
 /* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1, 2a283ffb A1): which file the name `path` itself is (POSIX
@@ -3927,7 +3922,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
      * fails the frame the same way (never truncated).
      * DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3; the r8 text said no name could be added once the file is open,
      * which is false): any process that can see the aside name can add a hard link to it at any time (POSIX link(),
-     * for the same owner wherever protected_hardlinks is off; Windows CreateHardLinkW needs only FILE_WRITE_ATTRIBUTES,
+     * for the same owner wherever protected_hardlinks is off; on Windows adding a name needs only FILE_WRITE_ATTRIBUTES,
      * which the _SH_DENYRW handle does not block). So the count is read on the held handle right before the
      * truncation (dng_truncate_if_sole_name), not once at the open. One gap cannot be closed: a link added between that
      * read and the truncation. The count is read again after the last write; a second name there fails the frame typed
