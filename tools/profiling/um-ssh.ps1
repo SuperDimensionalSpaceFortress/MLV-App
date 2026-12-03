@@ -96,6 +96,30 @@ function Invoke-UmSshSessionPath([string]$Path, [long]$DeadlineMs) {
     if (-not (Wait-UmSshTask $work 'session-path' $DeadlineMs)) { throw [System.TimeoutException]::new('session path lookup') }
     return [string]$work.Result
 }
+function Confine-UmSshToDrive([string]$Candidate, [string]$DriveRoot) {
+    # A relative or root-relative candidate built from a PSDrive location. A PSDrive rooted below its volume
+    # (UmReview: = C:\x\tools) cannot be left with '..': Test-Path refused 'UmReview:\..\f' and '\..\f', so the
+    # string route must not reach C:\x\f (adversary r2 pass on 1920987d A1). Dot segments are folded by hand
+    # (no filesystem call); outside the drive's root it is '' (not a path). A drive rooted at its volume has
+    # nothing above it to refuse, so it is returned as built.
+    if (-not $DriveRoot -or $DriveRoot -match '^[A-Za-z]:[\\/]*$' -or $DriveRoot -match '^[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]*$') { return $Candidate }
+    $rootSegs = @($DriveRoot -split '[\\/]+' | Where-Object { $_ -ne '' })
+    $stack = [System.Collections.Generic.List[string]]::new()
+    foreach ($seg in ($Candidate -split '[\\/]+')) {
+        if ($seg -eq '' -or $seg -eq '.') { continue }
+        if ($seg -eq '..') {
+            if ($stack.Count -gt $rootSegs.Count) { $stack.RemoveAt($stack.Count - 1); continue }
+            return ''
+        }
+        $stack.Add($seg)
+    }
+    if ($stack.Count -lt $rootSegs.Count) { return '' }
+    for ($i = 0; $i -lt $rootSegs.Count; $i++) {
+        if (-not [string]::Equals($stack[$i], $rootSegs[$i], [System.StringComparison]::OrdinalIgnoreCase)) { return '' }
+    }
+    $lead = if ($Candidate -match '^[\\/]{2}') { '\\' } else { '' }
+    return $lead + ($stack -join '\')
+}
 function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
     # An absolute filesystem spelling, not yet normalized, or '' when it is not a filesystem path. Throws
     # TimeoutException when a bounded session lookup ran out of time.
@@ -127,16 +151,24 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
         if ($Path -match '^[\\/]') {
             $locDrive = $loc.Drive
             $root = if ($locDrive) { [string]$locDrive.Root } else { '' }
-            if ($root -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $root.TrimEnd('\', '/') + $Path }
+            if ($root -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return Confine-UmSshToDrive ($root.TrimEnd('\', '/') + $Path) $root }
             if ($here -match '^([\\/]{2}[^\\/]+[\\/][^\\/]+|[A-Za-z]:)') { return $Matches[1] + $Path }
             return ''
         }
-        return $here.TrimEnd('\', '/') + '\' + $Path
+        $locDrive2 = $loc.Drive
+        $locRoot = if ($locDrive2) { [string]$locDrive2.Root } else { '' }
+        return Confine-UmSshToDrive ($here.TrimEnd('\', '/') + '\' + $Path) $locRoot
     }
-    $provider = $null; $drive = $null
-    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
-    if ($null -eq $provider -or $provider.Name -ne 'FileSystem' -or -not $full) { return '' }
+    # Provider-qualified ('FileSystem::x') and named-PSDrive ('Temp:\x') spellings: only the session knows what
+    # they mean, and its lookup can block on a stalled share, so it runs on the bounded worker too (adversary r2
+    # pass on 1920987d A2). No drive census is taken to learn the provider (R3P1A1): a 'FileSystem::' prefix says
+    # it by its text, and for a PSDrive name only a fully rooted answer (C:\x or \\srv\share\x) is a file path;
+    # a non-FileSystem provider's answer (Env: FOO, Cert: \CurrentUser\My, HKEY_...) is never rooted that way.
+    $providerDirect = $Path -match '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::'
+    $full = Invoke-UmSshSessionPath $Path $DeadlineMs
+    if (-not $full) { return '' }
     if ($full -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
+    if (-not $providerDirect) { return '' }
     # 'FileSystem::C:rel\id' comes back drive-relative: anchor it like a bare C:rel\id (r4 pass on beeba7e6 A3).
     if ($full -match '^[A-Za-z]:') { return Resolve-UmSshKeyPath $full $DeadlineMs }
     # Provider-direct and relative ('FileSystem::rel\id', advisory A2): anchor it to the PowerShell location.
@@ -284,6 +316,17 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     # The file: URI of an absolute path with every segment escaped (EscapeDataString), so a literal '%41',
     # '%2e%2e', '#' or space in a folder or file name stays literal and the URI names exactly that file
     # ([Uri]$path unescaped '%41' to 'A' and '%2e%2e' to '..': pass on 5319e7aa A1).
+    # '\\?\' (backslashes) switches Win32 normalization OFF: '.', '..', a trailing dot or space, '/' and a device
+    # name such as NUL are literal there, but the plain spelling a file: URI needs would normalize them to some
+    # other file (adversary r2 pass on 1920987d A3). Such a path is refused, never rewritten.
+    if ($Full -match '^\\\\\?\\(?:UNC\\|[A-Za-z]:\\)') {
+        $parts = @($Full.Substring(4) -split '\\' | Select-Object -Skip 1)   # drops 'UNC' or 'C:'
+        foreach ($s in $parts) {
+            if ($s -eq '' -or $s -eq '.' -or $s -eq '..' -or $s -match '[. ]$' -or $s.Contains('/') -or $s -match '^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN\$|CONOUT\$)(?:\.|$)') {
+                throw [System.ArgumentException]::new('an extended path with literal dot, space or device-name segments has no file: URI form')
+            }
+        }
+    }
     $p = $Full.Replace('\', '/')
     # The Win32 extended and device prefixes ('\\?\' and '\\.\') name a drive ('\\?\C:\x') or a share
     # ('\\?\UNC\srv\share\x') and are not a UNC host called '?': strip them to the plain spelling first
