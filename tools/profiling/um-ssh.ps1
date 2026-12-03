@@ -164,7 +164,10 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
     # pass on 1920987d A2). No drive census is taken to learn the provider (R3P1A1): a 'FileSystem::' prefix says
     # it by its text, and for a PSDrive name only a fully rooted answer (C:\x or \\srv\share\x) is a file path;
     # a non-FileSystem provider's answer (Env: FOO, Cert: \CurrentUser\My, HKEY_...) is never rooted that way.
+    # A provider-qualified spelling of any other provider ('Environment::x', 'Registry::x') is not a path at all:
+    # the lookup would hand back its payload as if it were a file (pass on 443781c4 A1).
     $providerDirect = $Path -match '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::'
+    if ($Path -match '^[^\\/:]+(?:\\[^\\/:]+)?::' -and -not $providerDirect) { return '' }
     $full = Invoke-UmSshSessionPath $Path $DeadlineMs
     if (-not $full) { return '' }
     if ($full -match '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
@@ -321,8 +324,12 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     # other file (adversary r2 pass on 1920987d A3). Such a path is refused, never rewritten.
     if ($Full -match '^\\\\\?\\(?:UNC\\|[A-Za-z]:\\)') {
         $parts = @($Full.Substring(4) -split '\\' | Select-Object -Skip 1)   # drops 'UNC' or 'C:'
+        # COM1-9 and LPT1-9, with the superscript digits 1-3 (U+00B9, U+00B2, U+00B3) Windows also reserves; the
+        # script stays ASCII, so those are built from their code points (pass on 443781c4 A2).
+        $sup = [string][char]0xB9 + [char]0xB2 + [char]0xB3
+        $deviceRx = '^(?:CON|PRN|AUX|NUL|COM[0-9' + $sup + ']|LPT[0-9' + $sup + ']|CONIN\$|CONOUT\$)(?:\.|$)'
         foreach ($s in $parts) {
-            if ($s -eq '' -or $s -eq '.' -or $s -eq '..' -or $s -match '[. ]$' -or $s.Contains('/') -or $s -match '^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN\$|CONOUT\$)(?:\.|$)') {
+            if ($s -eq '' -or $s -eq '.' -or $s -eq '..' -or $s -match '[. ]$' -or $s.Contains('/') -or $s -match $deviceRx) {
                 throw [System.ArgumentException]::new('an extended path with literal dot, space or device-name segments has no file: URI form')
             }
         }

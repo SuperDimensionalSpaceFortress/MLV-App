@@ -788,7 +788,10 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         refused = ["\\\\?\\C:\\a\\tools.\\r.json", "\\\\?\\C:\\a\\..\\r.json", "\\\\?\\C:\\a\\.\\r.json",
                    "\\\\?\\C:\\a\\b \\r.json", "\\\\?\\C:\\a\\nul.json", "\\\\?\\C:\\a\\CON\\r.json",
                    "\\\\?\\C:\\a\\\\r.json", "\\\\?\\UNC\\srv\\share\\x.\\r.json", "\\\\?\\C:\\a\\r.json.",
-                   "\\\\?\\C:\\a\\com1.txt", "\\\\?\\C:\\a/b\\r.json"]
+                   "\\\\?\\C:\\a\\com1.txt", "\\\\?\\C:\\a/b\\r.json",
+                   # pass on 443781c4 A2: the superscript digits are device names too (COM1-COM3, LPT1-LPT3 sup)
+                   "\\\\?\\C:\\a\\COM\u00b9.txt", "\\\\?\\C:\\a\\com\u00b2", "\\\\?\\C:\\a\\LPT\u00b3.json",
+                   "\\\\?\\C:\\a\\lpt\u00b9"]
         converted = {"\\\\.\\C:\\a\\tools.\\r.json": "C:\\a\\tools.\\r.json",
                      "\\\\?\\C:\\a\\tools.x\\r.json": "C:\\a\\tools.x\\r.json",
                      "\\\\?\\C:\\a\\console\\r.json": "C:\\a\\console\\r.json"}
@@ -857,6 +860,27 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                     str(fake_ssh).replace("'", "''"), str(self.explicit_key).replace("'", "''")))
             self.assertEqual(rc, 124, text)
             self.assertIn('"outcome": "timeout"', (self.tmp / "alias" / "um-h7-alias.json").read_text(encoding="ascii"))
+
+    def test_H7_a_non_filesystem_provider_path_is_never_a_key_or_a_receipt(self):
+        """Adversary r2 pass on 443781c4 A1: 'Environment::<file path>' came back from the session lookup as a
+        rooted path and was taken for a file. Only 'FileSystem::' (or the module-qualified spelling) names the
+        file system; any other provider-qualified spelling is not a path. The FileSystem:: one still resolves."""
+        key = self._place(self.tmp / "um_h7_provider_key")
+        for label, spelled in (("Environment::", "Environment::" + str(key)),
+                               ("Registry::", "Registry::" + str(key)),
+                               ("Function::", "Function::" + str(key))):
+            with self.subTest(case=label):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 1, text)
+                self.assertNotIn(str(key), out, text)
+        for spelled in ("FileSystem::" + str(key), "Microsoft.PowerShell.Core\\FileSystem::" + str(key)):
+            with self.subTest(case="control " + spelled.split("::")[0]):
+                inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), spelled.replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual((rc, out), (0, str(key)), text)
 
     def test_H4_a_non_ascii_digit_in_the_stall_seam_is_ignored(self):
         """HARDEN-1 pass on b0ceeff6 A4: \\d matched U+0661 and the [int] cast then threw before resolution."""
