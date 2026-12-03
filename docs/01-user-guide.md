@@ -1228,6 +1228,23 @@ MLVApp --batch myjob.marsx > myjob.log 2>&1
 if [ $? -eq 0 ]; then echo "OK"; else echo "FAIL"; fi
 ```
 
+`--batch --job <job.json>` runs a job file instead of `--input` /
+`--output` (pass one or the other). The job's fields are `schema`
+(`mlvapp.batch-job/1`), `clips` (each `path`, optional `receipt` and
+`outputName`), the job-wide `receipt`, `output` (destination folder),
+`format` (`cdng` or a rendered format), `cdngCodec`, `rendered`, `cutIn` /
+`cutOut` (0 keeps the receipt's range), `naming` (`{clip}`, `{index}`,
+`{index:N}`, `{job}`), `skipErrors`, `resume` and `maxFrames`; a malformed
+job exits 2. `--progress-json` writes one JSON event per line to STDOUT
+(`start`, `file`, `frame`, `done`, `fail`, `complete`, ...) and moves the
+human log to STDERR. To export CDNG on the CUDA GPU path, with the
+asynchronous DNG writer:
+
+```bash
+MLVAPP_GPU_EXPORT=1 MLVAPP_CDNG_EXPORT_ASYNC_WRITER=1 \
+  MLVApp --batch --job job.json --progress-json > events.jsonl
+```
+
 `--trim-mlv` is a zero-copy MLV trim — copies frames `start_frame`
 through `end_frame` (inclusive, zero-based) to the output `.MLV`,
 preserves metadata. Same exit-code contract. Full flag reference in

@@ -382,7 +382,13 @@ function Start-DvGitInJob {
     # (InitializeProcThreadAttributeList + UpdateProcThreadAttribute with the three child ends, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW),
     # or a process-wide lock around create-pipe .. CreateProcessW. Not done here: it needs three more P/Invokes, a STARTUPINFOEXW layout and a
     # test that enumerates the child's handles, and a half-built list is worse than the documented limit.
-    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi)
+    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 fix 2 (adversary A1 on ca536acd): -BeforeResume, optional (Invoke-DvGit passes none), is asked once the child is in the job and
+    # before it is resumed; a $false answer is DV_GIT_RESUME_REFUSED (the child is terminated with its job, never having run an instruction). Invoke-VenueBoundedProcess (VenueChain.psm1)
+    # answers with its call's absolute allowance, so a start held up past it never runs the child.
+    # r3: -BeforeResume carries no type constraint, and its type is checked by its full name below (a value of any other type is refused, never invoked): this file is a splice source,
+    # and an engine type named anywhere in it (the scriptblock type) makes attr3_publish_write_scan.ps1 read every computed member (`.$Backend`) as able to reach the session, so its
+    # extractor calls become unproven-binding and no spliced body is enumerated (test_attr3_spliced_body_scan.py SplicedBodyScanOnRealSourcesTests).
+    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, $BeforeResume)
     if ([IntPtr]::Size -ne 8) { return $null }
     $m = [Runtime.InteropServices.Marshal]
     $handles = [Collections.Generic.List[IntPtr]]::new()   # every raw handle still ours to close
@@ -422,9 +428,14 @@ function Start-DvGitInJob {
         $suspendedProcess = $m::ReadIntPtr($pi, 0); $suspendedThread = $m::ReadIntPtr($pi, 8); $childPid = $m::ReadInt32($pi, 16)
         $created = $true
         $proc = [System.Diagnostics.Process]::GetProcessById($childPid)
-        if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
+        if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }   # r3 (adversary A2 on 2670eaa9): a hook's output never joins the start object this function returns
         $step = 'DV_GIT_JOB_ASSIGN_FAILED'
         if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
+        if ($null -ne $BeforeResume) {
+            $step = 'DV_GIT_RESUME_REFUSED'
+            if ($BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { throw 'the resume check is not a script block' }
+            if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' }
+        }
         $step = 'DV_GIT_RESUME_FAILED'
         # ResumeThread returns the previous suspend count: 1 for the thread CREATE_SUSPENDED made (now running), -1 (0xFFFFFFFF) on failure,
         # and more than 1 when the thread stays suspended.
@@ -447,7 +458,7 @@ function Start-DvGitInJob {
             # one unwatched): terminate it and everything in its job, close the streams and the Process, and report a typed failure. Never a null,
             # which would make the caller start another git beside this one.
             $detail = $_.Exception.Message
-            if ($null -ne $script:DvCleanupGate) { try { & $script:DvCleanupGate $childPid $suspendedProcess $Job } catch { $null = $_ } }
+            if ($null -ne $script:DvCleanupGate) { try { [void](& $script:DvCleanupGate $childPid $suspendedProcess $Job) } catch { $null = $_ } }
             try { if ($null -ne $proc) { $proc.Kill($true) } else { [System.Diagnostics.Process]::GetProcessById($childPid).Kill($true) } } catch { $null = $_ }
             [void]$Native::TerminateJobObject($Job, [uint32]1)
             try { if ($null -ne $proc) { [void]$proc.WaitForExit(5000) } } catch { $null = $_ }
@@ -548,7 +559,7 @@ function Invoke-DvGit {
         } else {
             try { $proc = [System.Diagnostics.Process]::Start($psi) }
             catch { return [pscustomobject]@{ exitCode = -1; bytes = [byte[]]@(); stderr = "DV_GIT_START_FAILED git could not be started: $($_.Exception.Message)" } }
-            if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
+            if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }
             # Everything git starts from here on is in the job. A child git started in the window before this call would escape it, but the
             # refusals below do not depend on the kill: a timeout or a straggler is exit -1 whether or not its processes could be killed.
             if ($job -ne [IntPtr]::Zero) { [void]$native::AssignProcessToJobObject($job, $proc.Handle) }
