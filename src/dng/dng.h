@@ -151,7 +151,8 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
  * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial.
  * DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): one exception: a new final published by link() whose partial
  * name cannot then be removed (checked and retried) fails the frame with 1, and the partial's name is left (it still
- * names the published final). */
+ * names the published final). r4: the partial's name is also left when another process has taken it, and with
+ * DNG_COMMIT_PARTIAL_LEFT (below). A frame is only reported published when the final is shown to be this file. */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): dngCommitPartial's typed refusal of an existing final that
  * has more than one name (a hard link): writing into its file would write under the other name too, so nothing is
