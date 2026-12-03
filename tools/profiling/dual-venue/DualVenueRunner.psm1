@@ -1283,16 +1283,24 @@ function Get-DvSwapIntervalApplied {
     # Get-DvLogRecordBodies returns ONE array object (`, [string[]]`), so it is assigned before it is filtered (a pipe would hand Where-Object the whole array)
     $bodies = Get-DvLogRecordBodies -LogText $LogText
     # r1 fix iteration 2 (adversary A1 on edf827bd, its input `... wgl_swap_interval_actual=0 (wgl_swap_interval_actual=1) (C:/src/MainWindow.cpp:123)`): the
-    # body is the line with its location suffix cut at the first unquoted ` (`, which took a second declaration with it. The mentions are counted on the RAW
-    # line (the bodies are the raw lines, line for line, split the same way), so a declaration in the cut tail still makes the reading ambiguous.
+    # body is the line with its location suffix cut at the first unquoted ` (`, which took a second declaration with it. The mentions are counted in the CUT
+    # text too (from the raw line: the bodies are the raw lines, line for line, split the same way), so a declaration there still makes the reading ambiguous.
     $rawLines = $LogText -split $script:DvLogLineBreak
     # a mention is the WORD bounded by any non-name character, so `session =2`, `(session=2)` or `wgl_swap_interval_actual =1` counts as one
     $mentions = { param([string]$x, [string]$w) [regex]::Matches($x, '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count }
+    # r2 (sol r1 B1 = adversary A1 on f3a4ed1e, its input `... wgl_swap_interval_actual=0 timed_swap_calls=1270 (C:/build/session/MainWindow.cpp:34279)`): cut
+    # text that is just the source location declares nothing, whatever its directories are named. In any other cut text a word that is a WHOLE path component
+    # (`/session/`) has no value, so it is no declaration either; every other mention counts.
+    $cutMentions = {
+        param([string]$x, [string]$w)
+        if (Test-DvSourceLocationOnly -Text $x) { return 0 }
+        (& $mentions $x $w) - [regex]::Matches($x, '(?<=[\\/])' + $w + '(?=[\\/])', $script:DvCi).Count
+    }
     $values = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $bodies.Count; $index++) {
         $record = $bodies[$index]
         if (-not [regex]::IsMatch($record, $pattern, $script:DvCi)) { continue }
-        $rawRecord = $(if ($index -lt $rawLines.Count) { [string]$rawLines[$index] } else { $record })
+        $cutText = Get-DvLogRecordDiscardedText -Line ([string]$rawLines[$index])
         if ($record.IndexOf($script:DvQuotedEqualsMask) -ge 0 -or $record.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
             return (& $unknown 'a playback_smoke.gpu_window_swap_calls record is unreadable, so which session it reports cannot be told')
         }
@@ -1300,14 +1308,14 @@ function Get-DvSwapIntervalApplied {
         # (adversary A1 on 48071c48, its input `session=1 session=2`): the record names the word session exactly once, as one plain decimal token, or it
         # belongs to no session and the reading is UNKNOWN (never bound by its first token)
         $recordSession = $(if ($read.fields.ContainsKey('session')) { [string]$read.fields['session'] } else { '' })
-        if ((& $mentions $record 'session') -ne 1 -or (& $mentions $rawRecord 'session') -ne 1 -or $recordSession -cnotmatch '^[0-9]+\z') {
+        if ((& $mentions $record 'session') -ne 1 -or (& $cutMentions $cutText 'session') -ne 0 -or $recordSession -cnotmatch '^[0-9]+\z') {
             return (& $unknown 'a playback_smoke.gpu_window_swap_calls record does not name exactly one plain session, so which session it reports cannot be told')
         }
         if ($recordSession -cne $Session) { continue }
         # (adversary A3 on 84c7469a, its input `wgl_swap_interval_actual=0 wgl_swap_interval_actual =1`): the word is named exactly once and that one mention
         # is the key=value token; a second declaration in any form is ambiguous
         $fieldMentions = & $mentions $record 'wgl_swap_interval_actual'
-        if ($fieldMentions -gt 1 -or (& $mentions $rawRecord 'wgl_swap_interval_actual') -gt 1 -or @($read.conflicts) -contains 'wgl_swap_interval_actual') {
+        if (($fieldMentions + (& $cutMentions $cutText 'wgl_swap_interval_actual')) -gt 1 -or @($read.conflicts) -contains 'wgl_swap_interval_actual') {
             return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session names wgl_swap_interval_actual more than once")
         }
         if ($fieldMentions -eq 0 -or -not $read.fields.ContainsKey('wgl_swap_interval_actual')) {
@@ -3382,6 +3390,34 @@ function Get-DvLogRecordDiscardedText {
     $open = Get-DvLocationOpenIndex -Line $Line
     if ($open -lt 0) { return '' }
     $Line.Substring($open)
+}
+
+# VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2: the path of a source location. It starts with a drive (`C:/`), a separator, a first directory or a bare file
+# name with an extension; an unrooted start holds no space, `=` or parenthesis. No later character is one Windows forbids in a name, so a second location or
+# a `key:value` (both hold a `:`) is never part of it.
+$script:DvSourceLocationPath = [regex]::new('\A(?:[A-Za-z]:[\\/]|[\\/]|[^\s=:()\\/]+[\\/]|[^\s=:()\\/]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Test-DvSourceLocationOnly {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2 (sol r1 B1): is the text cut from a run-log line (Get-DvLogRecordDiscardedText) the source location and
+    nothing else? True only for ` (<path>:<line>)` (`:%2)` for the old writer, see Get-DvLogRecordBody) whose path matches $script:DvSourceLocationPath and has
+    no group that closes and is then followed by a space (`(C:/x) session=2 (...`: text after a closed group is not the location). Empty text is not one.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    $m = [regex]::Match($Text, '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    if (-not $m.Success -or -not $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value)) { return $false }
+    $path = $m.Groups['p'].Value
+    $depth = 0
+    for ($i = 0; $i -lt $path.Length; $i++) {
+        if ($path[$i] -ceq [char]'(') { $depth++ }
+        elseif ($path[$i] -ceq [char]')') {
+            if ($depth -gt 0) { $depth-- }
+            elseif ($i -lt $path.Length - 1 -and [char]::IsWhiteSpace($path[$i + 1])) { return $false }
+        }
+    }
+    $true
 }
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
