@@ -3,14 +3,20 @@
 // planes, squeezed map and fullres mask to the backend through the optional
 // igpu_recon_set_amaze_frame, and the backend runs the edge stages and the shared downstream.
 //
-// Host-only (fake backend, no CUDA). The DLL-gated byte-exact matrix lives in
-// test_dual_iso_pipeline.cpp (GpuExportAmazeParityMatrixIsByteExact).
+// Host-only (fake backend, no CUDA), except the DLL-gated byte-exact matrix
+// GpuExportAmazeParityMatrixIsByteExact, which SKIPs without MLVAPP_GPU_EXPORT_TEST_DLL.
 //   a. AmazeExportPreparePlanesEqualCpuPlanes*: the export prepare's planes, squeezed map,
 //      raw2ev/ev2raw and fullres mask are what diso_get_full20bit's AMaZE path used.
 //   b. PlaybackPrepareStillRefusesAmaze: playback never gets an AMaZE GPU recon.
 //   c. GpuExportAmazeFakeBackendReceivesPlanes: trusted and replace exports hand the planes over
 //      when the symbol is present; without it the frame stays on the CPU.
 //   d. GpuExportAmazeKillSwitchFallsBackToCpu: MLVAPP_GPU_EXPORT_AMAZE=0.
+//   e. GpuExportReconStateSkipCodeAdmittedNamesUnsupportedInterpolation: the skip code names the
+//      interpolation only when AMaZE was not admitted.
+//
+// r3: test e and the DLL-gated matrix lived in test_dual_iso_pipeline.cpp in r2. That file is a
+// pinned golden GENERATOR SOURCE (tests/fixtures/golden/pipeline_hashes.provenance.json,
+// lf_normalized sha256), so it stays byte-identical to master and the tests live here instead.
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
@@ -20,6 +26,7 @@
 #include "../../src/mlv/llrawproc/dualiso.h"
 
 #include <QByteArray>
+#include <QDir>
 #include <QFile>
 #include <QString>
 #include <QTemporaryDir>
@@ -55,6 +62,18 @@ extern "C" void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 extern "C" int llrpResetGpuPlaybackReconRunForTesting(void);
 extern "C" void llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(int rc, int cuda_code, const char * name);
 extern "C" void llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(int rc);
+// Used by the DLL-gated matrix and test e (moved here from test_dual_iso_pipeline.cpp in r3).
+extern "C" int llrpGpuExportBackendAttemptedForTesting(void);
+extern "C" int llrpGpuExportBackendUnavailableForTesting(void);
+extern "C" int llrpGpuExportLastRunRcForTesting(void);
+extern "C" int llrpGpuExportLastMismatchForTesting(void);
+extern "C" unsigned long long llrpGpuExportLastMismatchCountForTesting(void);
+extern "C" unsigned long long llrpGpuExportLastMismatchFirstIndexForTesting(void);
+extern "C" int llrpGpuExportLastMismatchFirstCpuForTesting(void);
+extern "C" int llrpGpuExportLastMismatchFirstGpuForTesting(void);
+extern "C" int llrpGpuExportLastMismatchMaxAbsForTesting(void);
+// DUALISO-GPU-AMAZE-RECON-CUDA-1: the same, with AMaZE admitted (1) or not (0).
+extern "C" int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int amaze_admitted);
 
 namespace
 {
@@ -690,4 +709,230 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeKillSwitchFallsBackToCpu)
         ASSERT_EQ(static_cast<uint64_t>(0), seen.set_calls);
         ASSERT_TRUE(bytes == cpu);
     }
+}
+
+// e (r2 C1, moved here in r3). DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3) pinned that a recon state
+// refused under an interpolation the GPU cannot run reports unsupported_interpolation
+// (DualIsoPipeline.GpuExportReconStateSkipCodeNamesUnsupportedInterpolation). AMaZE now runs on the
+// GPU for an export frame when admitted (the backend has igpu_recon_set_amaze_frame and
+// MLVAPP_GPU_EXPORT_AMAZE is not 0), so the code names the interpolation only when AMaZE was NOT
+// admitted; an admitted AMaZE frame whose state was refused keeps the caller's code.
+TEST(DualIsoGpuAmazeExport, GpuExportReconStateSkipCodeAdmittedNamesUnsupportedInterpolation)
+{
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_AMAZE, 0));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_AMAZE, 1));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_MEAN23, 0));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(DISOI_MEAN23, 1));
+    // Admission is AMaZE's only: an unknown interpolation stays unsupported.
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeAdmittedForTesting(2, 1));
+}
+
+namespace
+{
+
+// Copies of test_dual_iso_pipeline.cpp's make_gpu_export_test_overrides,
+// export_dng_for_gpu_export_gate_cfg and preserve_gpu_export_parity_artifacts (static there; that
+// file is a pinned golden generator source, so the matrix cannot stay beside them). Same values,
+// same environment handling, same export call, so the matrix runs exactly as it did in r2.
+dngExportOverrides_t makeGpuExportTestOverrides()
+{
+    dngExportOverrides_t overrides;
+    memset(&overrides, 0, sizeof(overrides));
+    overrides.enabled = 1;
+    overrides.black_level_enabled = 1;
+    overrides.black_level = 2048;
+    overrides.white_level_enabled = 1;
+    overrides.white_level = 15000;
+    overrides.baseline_exposure_enabled = 1;
+    overrides.baseline_exposure[0] = 50;   // +0.50 EV as a rational (50/100)
+    overrides.baseline_exposure[1] = 100;
+    overrides.as_shot_neutral_enabled = 1;
+    overrides.as_shot_neutral[0] = 473;    // R numerator
+    overrides.as_shot_neutral[1] = 1000;   // R denominator
+    overrides.as_shot_neutral[2] = 1;      // G numerator
+    overrides.as_shot_neutral[3] = 1;      // G denominator
+    overrides.as_shot_neutral[4] = 624;    // B numerator
+    overrides.as_shot_neutral[5] = 1000;   // B denominator
+    return overrides;
+}
+
+QByteArray exportAmazeDngWithDll(int raw_state,
+                                 bool gpu_enabled,
+                                 const QString & dll_path,
+                                 const QString & dng_path,
+                                 const QString & clip_relative_path,
+                                 const QString & receipt_relative_path,
+                                 const dngExportOverrides_t * overrides,
+                                 bool gpu_trusted)
+{
+    qunsetenv("MLVAPP_EXPORT_STAGE_PROFILER");
+    qunsetenv("MLVAPP_EXPORT_STAGE_PROFILE_FILE");
+    qunsetenv("MLVAPP_EXPORT_STAGE_PROFILE_BUILD_ID");
+    qunsetenv("MLVAPP_GPU_EXPORT");
+    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+    qunsetenv("MLVAPP_GPU_EXPORT_DLL");
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+    ASSERT_EQ(1, llrpResetGpuExportRunForTesting());
+
+    MlvPipelineFixture fixture;
+    QString error_message;
+    ASSERT_TRUE(fixture.openClipFile(repo_file_path(clip_relative_path), &error_message));
+    ASSERT_TRUE(fixture.loadReceipt(receipt_relative_path, &error_message));
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    llrpSetDualIsoInterpolationMethod(fixture.video(), DISOI_AMAZE);
+    llrpSetDualIsoAliasMapMode(fixture.video(), FR_ON);
+    llrpSetDualIsoFullResBlendingMode(fixture.video(), FR_ON);
+    llrpSetChromaSmoothMode(fixture.video(), CS_OFF);
+    std::vector<uint16_t> frame = fixture.renderFrame16(0, 1);
+    ASSERT_TRUE(!frame.empty());
+
+    if (gpu_enabled) {
+        qputenv("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+        if (gpu_trusted) {
+            qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+        }
+        qputenv("MLVAPP_GPU_EXPORT_DLL", dll_path.toLocal8Bit());
+    }
+
+    int32_t par[4] = { 1, 1, 1, 1 };
+    dngObject_t * dng = initDngObject(fixture.video(), raw_state, 1.0, par);
+    ASSERT_TRUE(dng != nullptr);
+    if (overrides != nullptr) {
+        setDngExportOverrides(dng, overrides);
+    }
+
+    QByteArray dng_path_bytes = dng_path.toLocal8Bit();
+    ASSERT_EQ(0, saveDngFrame(fixture.video(), dng, 0, dng_path_bytes.data(), nullptr));
+    freeDngObject(dng);
+    return readAll(dng_path);
+}
+
+void preserveGpuExportParityArtifacts(const QString & suffix,
+                                      const QString & cpu_dng,
+                                      const QString & gpu_dng)
+{
+    const QByteArray preserve_dir_env = qgetenv("MLVAPP_GPU_EXPORT_PARITY_TEST_PRESERVE_DIR");
+    if (preserve_dir_env.isEmpty()) return;
+
+    QDir dir(QString::fromLocal8Bit(preserve_dir_env));
+    ASSERT_TRUE(dir.mkpath(QStringLiteral(".")));
+
+    const QString preserved_cpu_dng = dir.filePath(suffix + QStringLiteral("-cpu.dng"));
+    const QString preserved_gpu_dng = dir.filePath(suffix + QStringLiteral("-gpu.dng"));
+
+    QFile::remove(preserved_cpu_dng);
+    QFile::remove(preserved_gpu_dng);
+
+    ASSERT_TRUE(QFile::copy(cpu_dng, preserved_cpu_dng));
+    ASSERT_TRUE(QFile::copy(gpu_dng, preserved_gpu_dng));
+}
+
+} // namespace
+
+// r2 C4 (moved here in r3; was DualIsoPipeline.GpuExportAmazeParityMatrixIsByteExact): the AMaZE
+// export recon on the real CUDA backend (round 1, hybrid: CPU demosaic planes + CUDA edge stages +
+// the shared CUDA downstream) is byte-exact. tiny/large x Look Assist on/off x
+// compressed/uncompressed x {replace, trusted}, cfg {DISOI_AMAZE, FR_ON, FR_ON, CS_OFF}. Replace mode
+// needs replaced==1 and mismatch==0 (the full-frame memcmp inside try_replace); trusted mode needs
+// trusted==1 and DNG bytes equal to the CPU export. Gated on MLVAPP_GPU_EXPORT_TEST_DLL (a DLL with
+// igpu_recon_set_amaze_frame), so it SKIPs on the hub. The caller's MLVAPP_GPU_EXPORT_AMAZE is
+// restored on exit, so a run that sets it for other tests keeps it.
+TEST(DualIsoGpuAmazeExport, GpuExportAmazeParityMatrixIsByteExact)
+{
+    const QByteArray dll_env = qgetenv("MLVAPP_GPU_EXPORT_TEST_DLL");
+    if (dll_env.isEmpty()) {
+        SKIP_TEST("Set MLVAPP_GPU_EXPORT_TEST_DLL=<path-to-igpu_recon_cuda.dll> to run.");
+    }
+    const QString dll_path = QString::fromLocal8Bit(dll_env);
+    ASSERT_TRUE(QFile::exists(dll_path));
+    const QByteArray dll_path_bytes = dll_path.toLocal8Bit();
+    std::fprintf(stderr, "[gpu-export-amaze-matrix] dll=%s\n", dll_path_bytes.constData());
+    const QByteArray saved_amaze_env = qgetenv("MLVAPP_GPU_EXPORT_AMAZE");
+    const bool had_amaze_env = qEnvironmentVariableIsSet("MLVAPP_GPU_EXPORT_AMAZE");
+    qunsetenv("MLVAPP_GPU_EXPORT_AMAZE");
+
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+
+    struct AmazeClip {
+        const char * name;
+        const char * clip_path;
+        const char * receipt_path;
+    };
+    const AmazeClip clips[] = {
+        { "tiny-hq", kTinyClip, kTinyReceipt },
+        { "large-hq", kLargeClip, kLargeReceipt },
+    };
+    const int raw_states[] = { UNCOMPRESSED_RAW, COMPRESSED_RAW };
+    const dngExportOverrides_t look_assist = makeGpuExportTestOverrides();
+
+    bool all_ok = true;
+    for (const AmazeClip & clip : clips) {
+        for (int override_on = 0; override_on <= 1; ++override_on) {
+            const dngExportOverrides_t * overrides = override_on ? &look_assist : nullptr;
+            for (int raw_state : raw_states) {
+                for (int trusted_mode = 0; trusted_mode <= 1; ++trusted_mode) {
+                    const QString suffix = QString::fromLatin1(clip.name)
+                        + (override_on ? QStringLiteral("-la") : QStringLiteral("-nola"))
+                        + (raw_state == COMPRESSED_RAW ? QStringLiteral("-compressed") : QStringLiteral("-uncompressed"))
+                        + (trusted_mode ? QStringLiteral("-trusted") : QStringLiteral("-replace"));
+                    const QString cpu_dng = temp_dir.filePath(suffix + QStringLiteral("-cpu.dng"));
+                    const QString gpu_dng = temp_dir.filePath(suffix + QStringLiteral("-gpu.dng"));
+                    const QByteArray cpu_bytes = exportAmazeDngWithDll(
+                        raw_state, false, QString(), cpu_dng,
+                        QString::fromLatin1(clip.clip_path), QString::fromLatin1(clip.receipt_path),
+                        overrides, false);
+                    const QByteArray gpu_bytes = exportAmazeDngWithDll(
+                        raw_state, true, dll_path, gpu_dng,
+                        QString::fromLatin1(clip.clip_path), QString::fromLatin1(clip.receipt_path),
+                        overrides, trusted_mode != 0);
+                    const int backend_attempted = llrpGpuExportBackendAttemptedForTesting();
+                    const int backend_unavailable = llrpGpuExportBackendUnavailableForTesting();
+                    const int run_attempted = llrpGpuExportLastRunAttemptedForTesting();
+                    const int run_rc = llrpGpuExportLastRunRcForTesting();
+                    const int replaced = llrpGpuExportLastReplacedForTesting();
+                    const int trusted = llrpGpuExportLastTrustedForTesting();
+                    const int mismatch = llrpGpuExportLastMismatchForTesting();
+                    const unsigned long long mismatch_count = llrpGpuExportLastMismatchCountForTesting();
+                    const int skip_code = llrpGpuExportLastSkipCodeForTesting();
+                    const bool bytes_equal = (cpu_bytes == gpu_bytes);
+                    const bool ok = backend_attempted == 1 && backend_unavailable == 0
+                        && run_attempted == 1 && run_rc == 0 && replaced == 1
+                        && trusted == trusted_mode && mismatch == 0
+                        && bytes_equal && !gpu_bytes.isEmpty();
+                    if (!ok) all_ok = false;
+                    const QByteArray sb = suffix.toLocal8Bit();
+                    std::fprintf(stderr,
+                                 "[gpu-export-amaze-matrix] case=%s backend_attempted=%d "
+                                 "backend_unavailable=%d run_attempted=%d run_rc=%d replaced=%d "
+                                 "trusted=%d mismatch=%d mismatch_count=%llu first_index=%llu "
+                                 "first_cpu=%d first_gpu=%d max_abs=%d skip_code=%d bytes_equal=%d ok=%d\n",
+                                 sb.constData(), backend_attempted, backend_unavailable, run_attempted,
+                                 run_rc, replaced, trusted, mismatch, mismatch_count,
+                                 llrpGpuExportLastMismatchFirstIndexForTesting(),
+                                 llrpGpuExportLastMismatchFirstCpuForTesting(),
+                                 llrpGpuExportLastMismatchFirstGpuForTesting(),
+                                 llrpGpuExportLastMismatchMaxAbsForTesting(),
+                                 skip_code, bytes_equal ? 1 : 0, ok ? 1 : 0);
+                    if (!bytes_equal) {
+                        preserveGpuExportParityArtifacts(QStringLiteral("amaze-") + suffix, cpu_dng, gpu_dng);
+                    }
+                }
+            }
+        }
+    }
+    qunsetenv("MLVAPP_GPU_EXPORT");
+    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+    qunsetenv("MLVAPP_GPU_EXPORT_DLL");
+    if (had_amaze_env) {
+        qputenv("MLVAPP_GPU_EXPORT_AMAZE", saved_amaze_env);
+    }
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+    ASSERT_EQ(1, llrpResetGpuExportRunForTesting());
+    ASSERT_TRUE(all_ok);
 }
