@@ -34,6 +34,9 @@
 #      memory and processor bounds above as the other caps: no more guarded builds than the count can run at once, and dividing the
 #      share by more would only shrink the ones that run. -PrintJobs answers the same way when a heavy-slot shim resolves. On the
 #      fail-open path (no usable heavy-slot) the count does not apply. Raising the count is the owner's registry setting, never made here.
+#      Only a CANONICAL holder counts (r3, adversary bc7014fd-A1): a lease whose holder named a slot owner, or an inherited
+#      HEAVY_SLOT_HELD whose held record proves one slot of the canonical set. A bogus or foreign inherited value, and a lease heavy-slot
+#      admitted without its slot (owner=none), hold nothing: the computed N and its per-build share apply, never N = 1 with 16 jobs.
 #      A lock is reclaimed (per slot) when its owner pid is dead (pid + start time must both match, so a reused pid does not hold
 #      it), or when it has expired. No slot freed by the deadline prints  BUILD_SLOT_BUSY ... heldBy=[slot<k> ...; ...]  and
 #      exits 3. A slot is held ONLY around the build command, is released in finally, and must never be held
@@ -616,7 +619,7 @@ function Resolve-BuildGuardActualProcessors {
     # not be read, which fails closed to the old default of 4 (or fewer, when the environment's count is lower).
     param([int]$EnvironmentCount, $OsCount)
     $n = [math]::Max(1, $EnvironmentCount)
-    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, [int]$script:BuildGuardUnknownMemoryJobs) }
+    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, 4) }
     return [int][math]::Min($n, [int]$OsCount)
 }
 
@@ -653,10 +656,10 @@ function Resolve-BuildGuardJobInputs {
         $given = [int]$Options['HostLogicalProcessors']
         if ($given -gt 0) { $procs = if ($seam) { $given } else { [math]::Min($given, $ActualProcessors) } }
     }
-    $perJob = [double]$script:BuildGuardPerJobGB
+    $perJob = 2.5
     if ($Options.ContainsKey('PerJobPeakGB') -and $null -ne $Options['PerJobPeakGB']) {
         $given = [double]$Options['PerJobPeakGB']
-        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, $script:BuildGuardPerJobGB) } }
+        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, 2.5) } }
     }
     return @{ Procs = [int]$procs; PerJobGB = [double]$perJob }
 }
@@ -672,11 +675,10 @@ function Resolve-BuildGuardJobInputs {
 # CAP 16: this host has 16 physical cores (32 SMT threads, which add far less than 2x for compiler work), and a build at the cap still leaves
 # the other half of the threads to the lanes that run tests and agents on the same machine.
 # A caller's -RequestedJobs still only LOWERS the result (see Invoke-BuildGuard); the memory floor, both slots and -ExemptReason are untouched.
-$script:BuildGuardPerJobGB = 2.5
-$script:BuildGuardJobsCap = 16
-$script:BuildGuardJobsMin = 2
-# Free memory the caller could not give (a standalone Get-BuildGuardJobs call): the old fixed default.
-$script:BuildGuardUnknownMemoryJobs = 4
+# LIMITS ARE LITERALS (BUILD-SLOT-SCALE-TO-HOST-1 r3, adversary bc7014fd-A2): per-job 2.5 GB, cap 16, minimum 2, and 4 jobs (or processors)
+# when a figure is unknown (the old fixed default) are written as literals where they are used, never script variables: in Library mode
+# a caller that froze such a variable (ReadOnly) before dot-sourcing kept its own value, because the guard's assignment failed
+# nonterminating. The same holds for the slot limits below. The same rule as the one-week heavy-slot cap (adversary c0a8936e-A1).
 
 function Get-BuildGuardJobChoice {
     # A pure function of (logical processors, free physical GB, another compiler live, per-job GB, cap): no host read, no I/O.
@@ -686,15 +688,15 @@ function Get-BuildGuardJobChoice {
     # item 3) and the peer halving does not apply again. N <= 1 is the single-build count, unchanged.
     param([int]$LogicalProcessors, $FreePhysGB, [bool]$PeersLive, [double]$PerJobGB = 2.5, [int]$Cap = 16, [int]$Slots = 1)
     $ErrorActionPreference = 'Stop'
-    $min = $script:BuildGuardJobsMin
-    if (-not ($PerJobGB -gt 0)) { $PerJobGB = $script:BuildGuardPerJobGB }
+    $min = 2
+    if (-not ($PerJobGB -gt 0)) { $PerJobGB = 2.5 }
     $share = [math]::Max(1, $Slots)
     if ($share -gt 1) { $Cap = [int][math]::Floor($Cap / $share) }
     if ($Cap -lt $min) { $Cap = $min }
     $hostProcs = [math]::Max(1, $LogicalProcessors)
     $procs = if ($share -gt 1) { [int][math]::Max(1, [math]::Floor($hostProcs / $share)) } else { $hostProcs }
     if ($null -eq $FreePhysGB) {
-        $memJobs = [int]$script:BuildGuardUnknownMemoryJobs
+        $memJobs = 4
     } else {
         $free = [double]$FreePhysGB
         if ([double]::IsNaN($free) -or $free -lt 0) { $free = 0.0 }
@@ -712,26 +714,25 @@ function Get-BuildGuardJobChoice {
 }
 
 # BUILD-SLOT-SCALE-TO-HOST-1: N build slots (header item 2). 8 logical processors per slot, at most 8 slots (the override's range too).
-$script:BuildGuardProcsPerSlot = 8
-$script:BuildGuardSlotsMax = 8
+# Both are literals where they are used (r3, adversary bc7014fd-A2; see LIMITS ARE LITERALS above): 8 per slot, 1..8 slots.
 
 function Resolve-BuildGuardSlotCount {
     # Pure. N = max(1, min(floor(procs / 8), floor(free GB / per-build floor))), at most 8. Unknown free memory ($FreePhysGB = $null)
     # gives one slot (fail closed); a floor that is not positive (a caller turned the floor off) leaves only the processor bound.
     param([int]$LogicalProcessors, $FreePhysGB, [double]$FloorGB)
-    $byProcs = [int][math]::Floor([math]::Max(0, $LogicalProcessors) / $script:BuildGuardProcsPerSlot)
+    $byProcs = [int][math]::Floor([math]::Max(0, $LogicalProcessors) / 8)
     if ($null -eq $FreePhysGB) {
         $byMem = 1
     } elseif (-not ($FloorGB -gt 0)) {
-        $byMem = $script:BuildGuardSlotsMax
+        $byMem = 8
     } else {
         $free = [double]$FreePhysGB
         if ([double]::IsNaN($free) -or $free -lt 0) { $free = 0.0 }
-        $byMem = [int][math]::Min([double]$script:BuildGuardSlotsMax, [math]::Floor($free / $FloorGB))
+        $byMem = [int][math]::Min(8.0, [math]::Floor($free / $FloorGB))
     }
     $n = [math]::Min($byProcs, $byMem)
     if ($n -lt 1) { $n = 1 }
-    if ($n -gt $script:BuildGuardSlotsMax) { $n = $script:BuildGuardSlotsMax }
+    if ($n -gt 8) { $n = 8 }
     return @{ Slots = [int]$n; ByProcs = $byProcs; ByMemory = $byMem }
 }
 
@@ -748,9 +749,9 @@ function Resolve-BuildGuardSlotOverride {
     $text = $raw.Trim()
     $why = ''
     if ($text -notmatch '^[0-9]{1,9}$') { $why = 'not-a-whole-number' }
-    elseif ([int]$text -lt 1 -or [int]$text -gt $script:BuildGuardSlotsMax) { $why = 'out-of-range' }
+    elseif ([int]$text -lt 1 -or [int]$text -gt 8) { $why = 'out-of-range' }
     if ($why) {
-        $line = 'BUILD_SLOTS_OVERRIDE_REFUSED source={0} value={1} reason={2} range=1..{3} using=computed utc={4}' -f $source, ($raw -replace '[\x00-\x1f]', '?'), $why, $script:BuildGuardSlotsMax, [DateTime]::UtcNow.ToString('o')
+        $line = 'BUILD_SLOTS_OVERRIDE_REFUSED source={0} value={1} reason={2} range=1..8 using=computed utc={3}' -f $source, ($raw -replace '[\x00-\x1f]', '?'), $why, [DateTime]::UtcNow.ToString('o')
         return @{ Slots = 0; Source = $source; Refused = $line }
     }
     return @{ Slots = [int]$text; Source = $source; Refused = '' }
@@ -827,7 +828,7 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
     # The N build slots in force at admission (BUILD-SLOT-SCALE-TO-HOST-1); a caller that gave none is one slot, as before.
     $slots = 1
     if ($Options.ContainsKey('SlotCount') -and $null -ne $Options['SlotCount']) { $slots = [math]::Max(1, [int]$Options['SlotCount']) }
-    $c = Get-BuildGuardJobChoice -LogicalProcessors $procs -FreePhysGB $free -PeersLive ($peers.Count -gt 0) -PerJobGB $perJob -Cap $script:BuildGuardJobsCap -Slots $slots
+    $c = Get-BuildGuardJobChoice -LogicalProcessors $procs -FreePhysGB $free -PeersLive ($peers.Count -gt 0) -PerJobGB $perJob -Cap 16 -Slots $slots
     $c.Reason = if ($peers.Count -gt 0) { 'peer-build' } else { 'default' }
     $c.Peers = @($peers)
     return $c
@@ -922,7 +923,7 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
     try {
         try { $got = $mutex.WaitOne([math]::Max(0, $MutexWaitMs)) } catch [System.Threading.AbandonedMutexException] { $got = $true }
         if (-not $got) { return @{ Acquired = $false; Held = 'acquire-mutex-busy' } }
-        $n = [math]::Min([math]::Max(1, $SlotCount), $script:BuildGuardSlotsMax)
+        $n = [math]::Min([math]::Max(1, $SlotCount), 8)
         $inUse = 0
         $helds = [System.Collections.Generic.List[string]]::new()
         # The legacy lock first: an older guard's live, unexpired hold is one slot in use (header item 2, LEGACY LOCK).
@@ -933,7 +934,7 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
         # adversary d060c362-A1: a holder took its job share assuming at most ITS N concurrent builds, so the limit is the smallest N
         # among this guard and every live holder that recorded one (a guard at N = 1 with 16 jobs admits nobody beside it).
         $limit = $n
-        for ($k = 1; $k -le $script:BuildGuardSlotsMax; $k++) {
+        for ($k = 1; $k -le 8; $k++) {
             $st = Get-BuildSlotLockState (Get-BuildSlotPath ([string]$Options.LockPath) $k)
             if ($st.Refused) { return @{ Acquired = $false; Held = ''; Refused = $st.Refused } }
             if ($st.Free) {
@@ -1067,6 +1068,12 @@ function Get-HeavySlotCanonicalCount {
         if ($null -ne $seamRaw) {
             try { $seam = ConvertFrom-Json -InputObject $seamRaw -NoEnumerate -ErrorAction Stop } catch { return @{ Count = 1; Scope = 'seam-unreadable' } }
             if ($seam -isnot [System.Management.Automation.PSCustomObject]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+            # r3 (adversary bc7014fd-A3): both scopes are checked for shape BEFORE either is used, so a valid Machine value never hides
+            # an invalid User one ({"Machine": "3", "User": []} is seam-unreadable, not 3).
+            foreach ($scope in 'Machine', 'User') {
+                $prop = $seam.PSObject.Properties[$scope]
+                if ($prop -and $null -ne $prop.Value -and $prop.Value -isnot [string]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+            }
         }
     }
     foreach ($scope in 'Machine', 'User') {
@@ -1112,6 +1119,28 @@ function Test-HeavySlotHeldCanonical([string]$Held, [int]$CanonicalSlots = 1) {
         return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not one slot of Global\HeavySlot x$CanonicalSlots"
     }
     return $null
+}
+
+function Test-BuildGuardUnderHeavySlot($Lease, [bool]$NoSlot, [hashtable]$Options, [hashtable]$CanonicalCount) {
+    # BUILD-SLOT-SCALE-TO-HOST-1 r3 (adversary bc7014fd-A1): does this build run under a canonical machine heavy slot, so that the
+    # canonical count caps N? @{ Under = bool; Why = <why a holder that was there does not count, or ''> }. Fail closed here means the
+    # count does NOT apply: the build gets the computed N and the per-build job share of that N, never N = 1 with the whole host's jobs.
+    #  - its own lease: only when the holder named a slot owner. owner=none is heavy-slot's own fail-open (M6, a slot mutex it could not
+    #    open): it ran the holder without its slot.
+    #  - -NoSlot (it takes no slot and answers for the build it stands for): a shim that resolves, as that build would take a canonical slot.
+    #  - otherwise (no lease: the shim is missing or failed open): an inherited HEAVY_SLOT_HELD whose held record proves one slot of the
+    #    canonical set (Test-HeavySlotHeldCanonical, the check Enter-HeavySlot passes it through on). A bogus value or another set's holder
+    #    serialises nothing.
+    if ($null -ne $Lease) {
+        if ($null -ne $Lease['Owner']) { return @{ Under = $true; Why = '' } }
+        return @{ Under = $false; Why = 'the lease was admitted with owner=none (heavy-slot ran its holder without the slot)' }
+    }
+    if ($NoSlot -and (Resolve-HeavySlotCmd $Options)) { return @{ Under = $true; Why = '' } }
+    $held = [string]$env:HEAVY_SLOT_HELD
+    if (-not $held.Trim()) { return @{ Under = $false; Why = '' } }
+    $notCanonical = Test-HeavySlotHeldCanonical $held ([int]$CanonicalCount.Count)
+    if ($notCanonical) { return @{ Under = $false; Why = (('inherited HEAVY_SLOT_HELD={0} is not a canonical holder ({1})' -f $held, $notCanonical) -replace '[\x00-\x1f]', '?') } }
+    return @{ Under = $true; Why = '' }
 }
 
 function Get-HeavySlotLane {
@@ -1980,6 +2009,13 @@ function Invoke-BuildGuard {
             # -NoSlot is for a caller that builds nothing (-PrintJobs): it takes neither slot, so the bypass is a typed line a
             # receipt can classify, never a silent one (r4 adversary A1).
             Write-BuildGuardLog ('BUILD_GUARD_NO_SLOT label={0} reason=-NoSlot: no machine heavy slot and no build slot taken; for callers that build nothing' -f $Label)
+            # r3 (adversary bc7014fd-A2 sibling): -NoSlot never reaches Enter-HeavySlot's frozen-variable refusal, yet its N and job count read
+            # the defaults (the memory floor divides free memory into slots): defaults a caller froze before dot-sourcing kept the caller's.
+            $frozen = $ExecutionContext.SessionState.PSVariable.Get('script:BuildGuardDefaults')
+            if ($null -ne $frozen -and ($frozen.Options -band ([System.Management.Automation.ScopedItemOptions]::AllScope -bor [System.Management.Automation.ScopedItemOptions]::ReadOnly -bor [System.Management.Automation.ScopedItemOptions]::Constant))) {
+                Write-BuildGuardTyped ('BUILD_GUARD_REFUSED label={0} reason=caller-frozen-variable name=BuildGuardDefaults utc={1}' -f $Label, [DateTime]::UtcNow.ToString('o'))
+                exit 2
+            }
         }
         # BUILD-SLOT-SCALE-TO-HOST-1 r2: the canonical machine heavy-slot count, read once from the registry (never this process's
         # environment): heavy-slot gets it as HEAVY_SLOT_COUNT, and it caps N below.
@@ -2011,8 +2047,11 @@ function Invoke-BuildGuard {
         # (slotBasis=heavy-slot-count:<n>:<scope>+<computed|override|override-memory-capped>): dividing the share by more would only
         # shrink the builds that run. -PrintJobs takes no slot, so it answers for the build it stands for: under the heavy slot when
         # a shim resolves. Without a usable heavy-slot (fail open) the count does not apply.
-        $heavySerial = if ($NoSlot) { [bool](Resolve-HeavySlotCmd $o) -or (Test-BuildGuardAncestorSlot) } else { ($null -ne $heavy) -or (Test-BuildGuardAncestorSlot) }
-        $heavyCap = if ($heavySerial) { [int]$heavyCount.Count } else { 0 }
+        # r3 (adversary bc7014fd-A1): only a CANONICAL holder counts (Test-BuildGuardUnderHeavySlot), never a nonblank inherited HEAVY_SLOT_HELD
+        # or a lease heavy-slot admitted without its slot (owner=none): those builds run without the slot, at the computed N and its share.
+        $under = Test-BuildGuardUnderHeavySlot -Lease $heavy -NoSlot ([bool]$NoSlot) -Options $o -CanonicalCount $heavyCount
+        if ($under.Why) { Write-BuildGuardLog ('heavy-slot: {0}; the heavy-slot count does not cap N' -f $under.Why) }
+        $heavyCap = if ($under.Under) { [int]$heavyCount.Count } else { 0 }
         while ($true) {
             $mem = Get-BuildGuardMemory -Options $o
             $memOk = [bool]$exempt -or ($mem.PhysGB -ge $o.MinFreePhysGB -and $mem.CommitGB -ge $o.MinFreeCommitGB)
@@ -2024,7 +2063,8 @@ function Invoke-BuildGuard {
                 # of the admission sample (8 slots on 10 GB gave 8 x -j2 against 10 GB). It may still go past the processor bound.
                 $slotCount = $slotOverride.Slots
                 $slotBasis = 'override'
-                $memCap = (Resolve-BuildGuardSlotCount -LogicalProcessors ($script:BuildGuardSlotsMax * $script:BuildGuardProcsPerSlot) -FreePhysGB $slotFree -FloorGB $floorGB).Slots
+                # 64 = 8 slots x 8 processors: only the memory bound applies to an override.
+                $memCap = (Resolve-BuildGuardSlotCount -LogicalProcessors 64 -FreePhysGB $slotFree -FloorGB $floorGB).Slots
                 if ($memCap -lt $slotCount) { $slotCount = $memCap; $slotBasis = 'override-memory-capped' }
             } else {
                 $slotBasis = 'computed'

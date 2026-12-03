@@ -1750,7 +1750,9 @@ def test_r2_a_count_that_is_absent_or_not_a_whole_number_1_to_16_is_1(box, machi
     assert " slots=1 " in _admitted_line(done) and f"slotBasis=heavy-slot-count:1:{scope}+computed" in _admitted_line(done), _admitted_line(done)
 
 
-@pytest.mark.parametrize("seam", ["{", "[3]", "\"3\"", "{\"Machine\": [3]}", "{\"User\": {\"n\": 3}}"])
+@pytest.mark.parametrize("seam", ["{", "[3]", "\"3\"", "{\"Machine\": [3]}", "{\"User\": {\"n\": 3}}",
+                                  # r3 adversary bc7014fd-A3: a valid Machine value never hides an invalid User one.
+                                  "{\"Machine\": \"3\", \"User\": []}"])
 def test_r2_an_unreadable_registry_seam_is_1(box, seam) -> None:
     done = _heavy(box, "run", ["-Command", "cmd /c exit 0"],
                   extra={"MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG": seam, "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
@@ -1941,6 +1943,21 @@ def test_r3_adversary_a2_a_caller_cannot_pre_set_the_slot_and_job_limits(box) ->
     assert "act=4" in out and "unk=4" in out, out  # the unknown-figure default stays 4
     # 32 processors, 10 GB free, N = 1: floor(10 / 2.5) = 4 jobs, never 10 / 0.1 capped at 64.
     assert "built=4" in out, out + done.stderr
+
+
+def test_r3_adversary_a2_sibling_print_jobs_refuses_defaults_a_caller_froze(box) -> None:
+    # -NoSlot never reaches Enter-HeavySlot's frozen-variable refusal, yet its N reads the memory floor: frozen defaults with the floor off
+    # gave N = 8 from memory alone.
+    done = _library_driver(
+        box,
+        "Invoke-BuildGuard -Label 'jobs' -Options $opts -NoSlot -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
+        str(box["lock"]),
+        prelude="$ErrorActionPreference = 'Continue'\nSet-Variable -Scope Script -Name BuildGuardDefaults -Option ReadOnly "
+                "-Value @{ MinFreePhysGB = 0; MinFreeCommitGB = 0; DeadlineMinutes = 0; PollSeconds = 0.2; MutexName = 'Local\\r3-frozen' }\n",
+    )
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_GUARD_REFUSED label=jobs reason=caller-frozen-variable name=BuildGuardDefaults " in done.stdout, done.stdout + done.stderr
+    assert "jobs=" not in done.stdout
 
 
 def test_r3_adversary_a2_the_limits_are_literals_no_caller_can_seed() -> None:
