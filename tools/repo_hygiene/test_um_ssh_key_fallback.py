@@ -780,6 +780,84 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         self.assertEqual(rc, 124, text)
         self.assertIn("timeout receipt not written", text)
 
+    def test_H6_extended_paths_with_literal_dot_space_or_device_segments_are_refused(self):
+        """Adversary r2 pass on 1920987d A3: '\\\\?\\' turns Win32 normalization off, so 'tools.', '..', '.', a
+        trailing space and NUL are literal names there; stripping the prefix made them normalize to another file.
+        Such a spelling is refused (never rewritten). The '\\\\.\\' device prefix is normalized by Win32, so it is
+        still converted."""
+        refused = ["\\\\?\\C:\\a\\tools.\\r.json", "\\\\?\\C:\\a\\..\\r.json", "\\\\?\\C:\\a\\.\\r.json",
+                   "\\\\?\\C:\\a\\b \\r.json", "\\\\?\\C:\\a\\nul.json", "\\\\?\\C:\\a\\CON\\r.json",
+                   "\\\\?\\C:\\a\\\\r.json", "\\\\?\\UNC\\srv\\share\\x.\\r.json", "\\\\?\\C:\\a\\r.json.",
+                   "\\\\?\\C:\\a\\com1.txt", "\\\\?\\C:\\a/b\\r.json"]
+        converted = {"\\\\.\\C:\\a\\tools.\\r.json": "C:\\a\\tools.\\r.json",
+                     "\\\\?\\C:\\a\\tools.x\\r.json": "C:\\a\\tools.x\\r.json",
+                     "\\\\?\\C:\\a\\console\\r.json": "C:\\a\\console\\r.json"}
+        got = self._file_uri_local_paths(refused + list(converted))
+        for spelled, have in zip(refused, got):
+            with self.subTest(path=spelled):
+                self.assertEqual(have, "THROW")
+        for (spelled, want), have in zip(converted.items(), got[len(refused):]):
+            with self.subTest(path=spelled):
+                self.assertEqual(have, want)
+        # End to end: the existing 'sub' folder must not receive the receipt meant for the literal 'sub.' one.
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        (self.tmp / "sub").mkdir()
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), ("\\\\?\\" + str(self.tmp) + "\\sub.\\r.json").replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written", text)
+        self.assertFalse((self.tmp / "sub" / "r.json").exists(), "the receipt landed in the normalized folder\n" + text)
+
+    def test_H7_a_relative_key_cannot_leave_the_psdrive_root_it_is_anchored_to(self):
+        """Adversary r2 pass on 1920987d A1: under a PSDrive rooted below its volume (UmAlias: = <tmp>\\alias), a
+        string-joined '..\\x' reached <tmp>\\x, which Test-Path refused. Inside the root '..' still works."""
+        outside = self._place(self.tmp / "um_h7_outside")
+        inside = self._place(self.tmp / "alias" / "um_h7_inside")
+        for label, key_path, sub, want_rc in (("dot-dot above root", "..\\um_h7_outside", "", 1),
+                                              ("dot-dot above root from sub", "..\\..\\um_h7_outside", "sub", 1),
+                                              ("root-relative dot-dot", "\\..\\um_h7_outside", "sub", 1),
+                                              ("dot-dot inside root", "sub\\..\\um_h7_inside", "", 0),
+                                              ("dot-dot from sub inside root", "..\\um_h7_inside", "sub", 0)):
+            with self.subTest(case=label):
+                rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath '%s'" % key_path, sub=sub)
+                self.assertEqual(rc, want_rc, text)
+                self.assertNotEqual(out, str(outside), "the key escaped the PSDrive root\n" + text)
+                if want_rc == 0:
+                    self.assertEqual(out, str(inside), text)
+
+    def test_H7_provider_qualified_and_psdrive_paths_are_looked_up_on_the_bounded_worker(self):
+        """Adversary r2 pass on 1920987d A2: 'FileSystem::<path>' and 'UmAlias:\\x' ran the synchronous session
+        lookup in line, before the bounded wait, for keys and receipts alike. With the lookup stalled (the
+        session-path seam) the call now ends by its bound: the receipt says so, the key ends the call at 124."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        stall = {"MLV_UM_SSH_TEST_STALL": "session-path=60000"}
+        receipt = self.tmp / "um-h7-receipt.json"
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath 'FileSystem::%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, stall)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written within 2 s", text)
+        self.assertLess(elapsed, 2 + 2 + 20, text)
+        inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -TimeoutSeconds 2 -KeyPath 'FileSystem::%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self.explicit_key).replace("'", "''"))
+        rc, out, text, elapsed = self._run_inner(inner, stall)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("resolving the private key", text)
+        self.assertLess(elapsed, 2 + 20, text)
+        with self.subTest(case="controls: no stall, both spellings still resolve and write"):
+            rc, out, text, _ = self._run_inner(inner)
+            self.assertEqual((rc, out), (0, str(self.explicit_key)), text)
+            rc, out, text, _ = self._under_alias(
+                "-Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath 'UmAlias:\\um-h7-alias.json'" % (
+                    str(fake_ssh).replace("'", "''"), str(self.explicit_key).replace("'", "''")))
+            self.assertEqual(rc, 124, text)
+            self.assertIn('"outcome": "timeout"', (self.tmp / "alias" / "um-h7-alias.json").read_text(encoding="ascii"))
+
     def test_H4_a_non_ascii_digit_in_the_stall_seam_is_ignored(self):
         """HARDEN-1 pass on b0ceeff6 A4: \\d matched U+0661 and the [int] cast then threw before resolution."""
         self._place(self.explicit_key)
