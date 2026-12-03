@@ -673,6 +673,82 @@ TEST(DualIsoGpuAmazeExport, AmazeExportPrepareRefusesHistogramMatching)
     free_dualiso_full20bit_scratch(&scratch);
 }
 
+// r3 adversary 73fd7925 A1: every CPU consumer of the promoted 20-bit dark noise takes it as an int
+// (C truncation). The GPU recon state must publish that truncated value, for the AMaZE export
+// prepare and its Mean23 sibling (the playback prepare), or a backend sees 2.61 where the CPU used 2
+// (igpu_recon_cuda rounded it to 3: a different final-blend cap, different Bayer16 output).
+// Property test: k samples of +1 in each 600-sample noise phase give a sample stdev of
+// sqrt(k(N-k)/(N(N-1))); the exact oracle is the largest m with m^2 N(N-1) <= 4096 k(N-k), in
+// integers. Cases closer than 1/1000 of N(N-1) to a square boundary are skipped (double sqrt).
+TEST(DualIsoGpuAmazeExport, GpuReconStateDarkNoiseIsTheCpuTruncatedValue)
+{
+    const int width = 512;
+    const int height = 340;
+    const long long N = 8LL * 75LL;   // x 8..15, rows 20+phase .. 319 step 4
+    const int ks[] = { 1, 2, 3, 5, 8, 13, 21, 50, 97, 150, 233, 300 };
+    int checked = 0;
+    int fractional = 0;
+    for (int k : ks)
+    {
+        const long long r = 4096LL * k * (N - k);
+        const long long d = N * (N - 1);
+        long long m = 0;
+        while ((m + 1) * (m + 1) * d <= r) ++m;
+        if (r - m * m * d < d / 1000 || (m + 1) * (m + 1) * d - r < d / 1000) continue;
+        if (r != m * m * d) ++fractional;
+
+        struct raw_info raw = amazeRawInfo(width, height);
+        raw.active_area.x1 = 24;
+        std::vector<uint16_t> frame = amazeOracleFrame(raw);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < 24; ++x)
+                frame[static_cast<size_t>(y) * width + x] = static_cast<uint16_t>(raw.black_level);
+        for (int phase = 0; phase < 4; ++phase)
+        {
+            for (int s = 0; s < k; ++s)
+            {
+                const int y = 20 + phase + 4 * (s / 8);
+                const int x = 8 + (s % 8);
+                frame[static_cast<size_t>(y) * width + x] = static_cast<uint16_t>(raw.black_level + 1);
+            }
+        }
+
+        struct Prep { const char * name; int interp; int alias; };
+        const Prep preps[] = { { "amaze-export", DISOI_AMAZE, 0 }, { "mean23-playback", DISOI_MEAN23, 1 } };
+        for (const Prep & prep : preps)
+        {
+            std::vector<uint16_t> image = frame;
+            dualiso_full20bit_scratch_t scratch = {};
+            dualiso_gpu_recon_state_t state = {};
+            int pattern = 0;
+            int auto_correction = -1;
+            double ev = 1.0;
+            int bd = -1;
+            int ok = 0;
+            if (prep.interp == DISOI_AMAZE)
+                ok = diso_prepare_gpu_export_recon_state(raw, image.data(), 0, 100, 800,
+                                                         &pattern, &auto_correction, &ev, &bd,
+                                                         DISOI_AMAZE, prep.alias, 1, CS_OFF, 0, 1,
+                                                         1 /* admit_amaze */, &scratch, &state);
+            else
+                ok = diso_prepare_gpu_recon_state(raw, image.data(), 0, 100, 800,
+                                                  &pattern, &auto_correction, &ev, &bd,
+                                                  DISOI_MEAN23, prep.alias, 1, CS_OFF, 0, 1,
+                                                  &scratch, &state);
+            std::fprintf(stderr, "GpuReconStateDarkNoiseIsTheCpuTruncatedValue %s k=%d ok=%d valid=%d "
+                                 "dark_noise=%.17g oracle=%lld\n",
+                         prep.name, k, ok, state.valid, state.dark_noise, m);
+            ASSERT_EQ(1, ok);
+            ASSERT_EQ(1, state.valid);
+            ASSERT_TRUE(state.dark_noise == static_cast<double>(m));
+            free_dualiso_full20bit_scratch(&scratch);
+            ++checked;
+        }
+    }
+    ASSERT_TRUE(checked >= 16);
+    ASSERT_TRUE(fractional >= 8);   // discriminates: the oracle values are not already integers
+}
+
 // d. MLVAPP_GPU_EXPORT_AMAZE=0 keeps AMaZE on the CPU even with the symbol present.
 TEST(DualIsoGpuAmazeExport, GpuExportAmazeKillSwitchFallsBackToCpu)
 {

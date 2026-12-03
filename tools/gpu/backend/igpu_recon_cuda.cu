@@ -2257,7 +2257,11 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     int white20 = b->white;
     int white_darkened = frame->white_darkened;
     int black_delta20 = frame->black_delta;
-    int dark_noise20 = (int)(frame->dark_noise + 0.5);
+    /* Truncate as the CPU does: every CPU consumer takes the promoted dark noise as an int
+     * parameter (dualiso.c build_alias_map / fullres mix / final blend). Rounding used 3 where
+     * the CPU used 2 for 2.61 (r3, adversary 73fd7925 A1). The host now publishes it truncated;
+     * this keeps a direct-ABI caller with a fractional value (dll_test scalars) on the CPU's value. */
+    int dark_noise20 = (int)frame->dark_noise;
     double corr_ev = fabs(frame->ev_correction);
     double factor = pow(2.0, -corr_ev);
 

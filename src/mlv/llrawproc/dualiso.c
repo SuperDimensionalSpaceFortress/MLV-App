@@ -6976,6 +6976,16 @@ static const double * dualiso_select_gpu_mix_curve(const dualiso_full20bit_scrat
     return NULL;
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r3 (adversary 73fd7925 A1): every CPU consumer of the promoted
+ * 20-bit dark noise (build_alias_map, the fullres mix, the final blend) takes it as an int
+ * parameter, so C truncates it. A GPU recon state publishes that same truncated value; a backend
+ * that rounds a fractional value (igpu_recon_cuda.cu did, (int)(x + 0.5)) would otherwise use 3
+ * where the CPU used 2 for a promoted noise of 2.61. */
+static double diso_gpu_state_dark_noise(double promoted_dark_noise)
+{
+    return (double)(int)promoted_dark_noise;
+}
+
 static void dualiso_debug_publish_gpu_recon_state(int ret,
                                                   int rggb,
                                                   struct raw_info raw_info,
@@ -7056,7 +7066,7 @@ static void dualiso_debug_publish_gpu_recon_state(int ret,
     state.white_darkened = (int)white_darkened;
     state.black_delta = black_delta_14 * 64;
     state.ev_correction = corr_ev;
-    state.dark_noise = dark_noise;
+    state.dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state.interp_method = interp_method;
     state.use_alias_map = use_alias_map != 0;
     state.use_fullres = use_fullres != 0;
@@ -7662,7 +7672,7 @@ int diso_prepare_gpu_recon_state(struct raw_info raw_info,
     state->white_darkened = white_darkened;
     state->black_delta = staged_black_delta * 64;
     state->ev_correction = corr_ev;
-    state->dark_noise = dark_noise;
+    state->dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state->interp_method = interp_method;
     state->use_alias_map = use_alias_map != 0;
     state->use_fullres = use_fullres != 0;
@@ -7967,7 +7977,7 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
     state->white_darkened = white_darkened;
     state->black_delta = staged_black_delta * 64;
     state->ev_correction = corr_ev;
-    state->dark_noise = dark_noise;
+    state->dark_noise = diso_gpu_state_dark_noise(dark_noise);
     state->interp_method = 0;
     state->use_alias_map = use_alias_map != 0;
     state->use_fullres = use_fullres != 0;
