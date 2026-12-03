@@ -5440,6 +5440,37 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(svc["impSurvivors"], [1904], got)
         self.assertEqual(svc["impPinFailed"], {"1904": "refused-same-session"}, got)
 
+    def test_pin_r2_pass3_a1_a_refused_parent_never_proves_continuity_for_a_child(self) -> None:
+        """r2 pass 3, adversary A1 on dcbfe1fe (introduced, major): cross-session evidence on a refused pid says only that the row's CURRENT occupant is out of the child's session; it
+        never says the pid was held continuously, which the direct-parent rule needs. Literal: refused 600 (session 0) at the snapshot; member 200 starts a replacement 600 that starts
+        700 (session 1); an unrelated session-0 process later repeats 600's tuple. 700 must be a survivor ('refused-no-continuity' on 600), never an outsider through 600; an orphan
+        701 under 600 already at the snapshot is a member, not a recorded outsider. Control: 600 itself, cross-session, stays out of scope."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM + self.SESSION_ROWS +
+            "$ref = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { 'denied' }; handle = $null } }\n"
+            "$bl = @{ 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 996) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref -Elevated $false\n"
+            "$snapRows = @((SRow 4 0 $t.AddDays(-1) 0), (SRow 100 4 $t 1), (SRow 200 100 $t.AddSeconds(1) 1), (SRow 600 996 $old 0), (SRow 701 600 $t.AddSeconds(2) 1))\n"
+            "$s = & $realSnapshot -RootProcessId 100 -Processes $snapRows -Baseline $bl -Pins $pins -NowTicks $t.AddSeconds(10).Ticks\n"
+            "$w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -NowTicks $t.AddSeconds(10).Ticks -Scan { @((SRow 4 0 $t.AddDays(-1) 0), (SRow 600 996 $old 0), (SRow 700 600 $t.AddSeconds(3) 1)) }\n"
+            "$ctl = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -NowTicks $t.AddSeconds(10).Ticks -Scan { @((SRow 4 0 $t.AddDays(-1) 0), (SRow 600 996 $old 0)) }\n"
+            "$orphan = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -NowTicks $t.AddSeconds(10).Ticks -Scan { @((SRow 4 0 $t.AddDays(-1) 0), (SRow 600 996 $old 0), (SRow 701 600 $t.AddSeconds(2) 1)) }\n"
+            "[ordered]@{ snapOk = $s.ok; others = @($s.others.Keys | Sort-Object); members = @($s.members | ForEach-Object { $_.processId } | Sort-Object);\n"
+            "            confirmed = $w.confirmed; survivors = @($w.survivors); pinFailed = $w.pinFailed; ctl = $ctl.confirmed; ctlPinFailed = $ctl.pinFailed;\n"
+            "            orphan = $orphan.confirmed; orphanSurvivors = @($orphan.survivors) } | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertTrue(got["snapOk"], got)
+        self.assertIn(600, got["others"], f"control: the cross-session refused row itself is out of scope: {got}")
+        self.assertNotIn(701, got["others"], f"an orphan under a refused parent is not a recorded outsider: {got}")
+        self.assertIn(701, got["members"], got)
+        self.assertFalse(got["confirmed"], f"the literal: 700 under a refused 600 is a survivor: {got}")
+        self.assertEqual(got["survivors"], [700], got)
+        self.assertEqual(got["pinFailed"], {"600": "refused-no-continuity"}, got)
+        self.assertTrue(got["ctl"], f"control: without a child, the cross-session refused 600 confirms: {got}")
+        self.assertEqual(got["ctlPinFailed"], {}, got)
+        self.assertFalse(got["orphan"], got)
+        self.assertEqual(got["orphanSurvivors"], [701], got)
+
     def test_pin_r2_session_evidence_matches_an_exact_oracle_over_generated_values(self) -> None:
         """r2: Test-AttrCudaBaselinePin on a refused pid (reopen denied, token not elevated) over every pair of session values against an exact oracle: proof only when both are
         non-negative integers of an integer type and differ; equal integers are 'refused-same-session'; anything else ($null, a string, a double, a negative, an array) is

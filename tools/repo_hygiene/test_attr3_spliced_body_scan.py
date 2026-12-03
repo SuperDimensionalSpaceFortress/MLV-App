@@ -364,36 +364,43 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1: 18 $unknown calls = the 17 above plus the typed unknown 'baseline-pins-unavailable' (a -Pins set that is $null, not ok or closed).
 _allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
+# r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
+# Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+# GetProcessTimes, WaitForSingleObject(h, 0) and CloseHandle; nothing written, no process started or stopped.
 _allow("Initialize-AttrCudaProcessPinNative",
-       "compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, GetProcessTimes, "
-       "WaitForSingleObject(h, 0) and CloseHandle; nothing written, no process started or stopped",
+       "compiles the pin's native half once per process (OpenProcess for SYNCHRONIZE | QUERY_LIMITED, GetProcessTimes, a 0 ms wait, CloseHandle); writes, starts and stops nothing",
        ("R1", "Add-Type", 1))
+# Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME
+# (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
 _allow("Open-AttrCudaProcessBaselinePins",
-       "opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME "
-       "(CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything",
+       "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
        ("R4", "AttrCudaWin32.ProcessPinNative1::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative1::CreationFileTime", 1),
        ("R4", "AttrCudaWin32.ProcessPinNative1::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+# Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
+# native open with a caller block that returns a record; production passes none.
 _allow("Open-AttrCudaProcessBaselinePins",
-       "binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); test-only -OpenPin seam replaces the "
-       "native open with a caller block that returns a record; production passes none",
+       "binds the probe and reopen blocks to this pid's handle (.GetNewClosure() on two blocks of this body); the test-only -OpenPin seam stands in for the native open",
        ("R4", ".GetNewClosure()", 2), ("R3", "& $OpenPin", 1))
 # r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
        ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 2))
 # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
+# The opener reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new,
+# WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started.
 _allow("Open-AttrCudaProcessBaselinePins",
-       "reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new, "
-       "WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started",
+       "reads this process's own token (WindowsIdentity::GetCurrent) and asks its in-memory principal for the Administrators role; a read only, nothing written, opened or started",
        ("R4", "Security.Principal.WindowsIdentity::GetCurrent", 1), ("R4", "Security.Principal.WindowsPrincipal::new", 1),
        ("R4", "Security.Principal.WindowsBuiltInRole::Administrator", 1), ("R4", ".IsInRole()", 1))
 _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
        ("R5", "$Pins.closed", 1))
 # r2: 17 $no calls = the 13 above plus refused-session-unknown, refused-same-session, refused-token-unknown and refused-token-elevated (a repeated denial is no longer a proof)
+# r2 pass 3 (adversary A1 on dcbfe1fe): 18 = the 17 plus refused-no-continuity (a refused pin proves no parent continuity for the direct-parent rule).
+# Test invokes the record's probe (a zero-timeout wait on the pin) or reopen (open-and-dispose) block built by Open-AttrCudaProcessBaselinePins, or a test-only seam's stand-in,
+# and the body's pure $no result builder; a read only.
 _allow("Test-AttrCudaBaselinePin",
-       "invokes the record's probe (a zero-timeout wait on the pin) or reopen (open-and-dispose) block built by Open-AttrCudaProcessBaselinePins, or a test-only seam's stand-in, "
-       "and the body's pure $no result builder (17 typed refusals); a read only",
-       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 17))
+       "invokes the record's probe (0 ms wait on the pin) or reopen (open-and-dispose) block built by the opener, or a test seam's stand-in, and the pure $no builder (18 typed refusals)",
+       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 18))
 _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK + " ($pinProof: the pin proof of a baseline or .others match, recorded in $pinFailed when it fails)", ("R3", "& $pinProof", 2))
 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): 11 $overBudget calls = the 9 above plus the baseline decode's per-row check and its check before the table is returned.
 _allow("Get-AttrCudaProcessTreeSnapshot",

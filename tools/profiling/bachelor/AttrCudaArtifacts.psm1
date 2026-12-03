@@ -5229,7 +5229,9 @@ function Test-AttrCudaBaselinePin {
     # elevated administrator holds no SeTcbPrivilege and cannot obtain it, so no descendant of the child it started can sit in another session; a process another session's broker starts has that
     # broker as its parent, which the direct-parent rule already judges. Equal sessions: 'refused-same-session'; either unreadable: 'refused-session-unknown'; elevated: 'refused-token-elevated';
     # elevated not a boolean: 'refused-token-unknown'. Each is an unconfirmed survivor with that typed reason.
-    param([AllowNull()][object]$Pins, [int64]$ProcessId, [AllowNull()][object]$RowSessionId, [AllowNull()][object]$ChildSessionId)
+    # r2 pass 3 (adversary A1 on dcbfe1fe): cross-session evidence speaks only of the row's CURRENT occupant; it never shows the pid was held continuously, which the direct-parent rule needs (a
+    # child whose parent number was recycled). -Continuity asks for that: a refused pid never proves it ('refused-no-continuity'); only a kernel pid or a pinned handle that probes alive does.
+    param([AllowNull()][object]$Pins, [int64]$ProcessId, [AllowNull()][object]$RowSessionId, [AllowNull()][object]$ChildSessionId, [switch]$Continuity)
     $no = { param([string]$Why) [pscustomobject]@{ proof = $false; reason = $Why } }
     try {
         if ($null -eq $Pins) { return (& $no 'no-pin') }
@@ -5252,6 +5254,7 @@ function Test-AttrCudaBaselinePin {
             return (& $no 'unreadable')
         }
         if ($state -eq 'refused') {
+            if ($Continuity) { return (& $no 'refused-no-continuity') }
             $reopen = $(if ($null -ne $rp['reopen']) { $rp['reopen'].Value } else { $null })
             if (-not ($reopen -is [scriptblock])) { return (& $no 'refused-other') }
             $read = @(try { & $reopen } catch { 'other' })
@@ -5356,7 +5359,8 @@ function Get-AttrCudaProcessTreeSnapshot {
         # reports them (CIM reads them without opening the process); a row or a root without one is unreadable evidence for a refused pid (see Test-AttrCudaBaselinePin)
         $rootSession = $null
         $rowSession = @{}
-        $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession).proof) }
+        # r2 pass 3 (adversary A1 on dcbfe1fe): $AsParent ($true on the direct-parent call) asks the pin for continuity, which no refused pid proves
+        $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent)).proof) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
         if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
@@ -5441,7 +5445,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             $outsider = [bool](& $inBase $start $rowTicks[$start] $rowParent[$start])
             if (-not $outsider) {
                 $up = $rowParent[$start]
-                if ($null -ne $up -and [int64]$up -ne [int64]$start -and $rowTicks.ContainsKey([int64]$up) -and (& $inBase $up $rowTicks[[int64]$up] $rowParent[[int64]$up])) { $outsider = $true }
+                if ($null -ne $up -and [int64]$up -ne [int64]$start -and $rowTicks.ContainsKey([int64]$up) -and (& $inBase $up $rowTicks[[int64]$up] $rowParent[[int64]$up] $true)) { $outsider = $true }
             }
             $late[[int64]$start] = -not $outsider
         }
@@ -5512,7 +5516,8 @@ function Wait-AttrCudaProcessTreeGone {
     # R3 (sol r9 B1 on d35aca43) ORDERING BELT, as in the snapshot: a baseline entry whose own stamp is at or after the root's ($rootStamp, the snapshot's rootCreationTicks) was not alive
     # before the root, so it matches nothing and the row stays a survivor (an unconfirmed kill). It only removes outsiders; it never confirms one.
     $rootStamp = $null
-    $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootStamp) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootStamp) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsOn) -or (& $pinProof $BasePid)) }
+    # r2 pass 3 (adversary A1 on dcbfe1fe): $AsParent ($true on the direct-parent call) asks the pin for continuity, which no refused pid proves
+    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootStamp) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootStamp) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsOn) -or (& $pinProof $BasePid $AsParent)) }
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): with the snapshot's pin set, a baseline match (self or direct parent) and a .others match whose pid is in the baseline are
     # believed only while the pin proves that pid is still the listed process; a failed proof is recorded in $pinFailed and the row stays a survivor. No pin set: the row-only legacy match.
     $pinsOn = $false
@@ -5521,7 +5526,7 @@ function Wait-AttrCudaProcessTreeGone {
     # judged on its new occupant) against the child's ($childSession, the snapshot's rootSessionId; absent or $null: unreadable, so no refused pid is out of scope)
     $childSession = $null
     $rowSession = @{}
-    $pinProof = { param($ProofPid) $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession; if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
+    $pinProof = { param($ProofPid, $AsParent) $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks
@@ -5635,7 +5640,7 @@ function Wait-AttrCudaProcessTreeGone {
                 $outsider = [bool](& $inBase $start $startTicks $rowParent[$start]) -or (($null -ne $startTicks) -and $known.ContainsKey([int64]$start) -and ($null -ne $known[[int64]$start]) -and ([int64]$known[[int64]$start][0] -eq [int64]$startTicks) -and (($known[[int64]$start].Count -eq 1) -or (($null -ne $rowParent[$start]) -and ([int64]$known[[int64]$start][1] -eq [int64]$rowParent[$start]))) -and ((-not $pinsOn) -or (-not $baseTable.ContainsKey([int64]$start)) -or (& $pinProof $start)))
                 if (-not $outsider) {
                     $up = $rowParent[$start]
-                    if ($null -ne $up -and [int64]$up -ne [int64]$start -and $rowTicks.ContainsKey([int64]$up) -and (& $inBase $up $rowTicks[[int64]$up] $rowParent[[int64]$up])) { $outsider = $true }
+                    if ($null -ne $up -and [int64]$up -ne [int64]$start -and $rowTicks.ContainsKey([int64]$up) -and (& $inBase $up $rowTicks[[int64]$up] $rowParent[[int64]$up] $true)) { $outsider = $true }
                 }
                 if (-not $outsider) { $unproven[[int64]$start] = $true }
             }
