@@ -319,6 +319,11 @@ inline bool dropFrameTickLapped( const DropFrameTickResult & tick )
 // (48.5 -> 0.5 on cut 1..50 skips nothing). On a tick that does not lap this equals playback_native_pace::skippedFrames( correctedStart,
 // position ). A non-finite or absurd (|x| > 1e15) endpoint counts nothing; a non-positive width or lap count adds no lap term. int64
 // throughout: INT_MAX * INT_MAX plus a 2e15 step fits.
+// r1 (adversary A2 on daa62fee, DISTINGUISHED): the frame of an endpoint is floor( x + 1e-9 ), the card's fixed definition and the
+// rounding of SourceFrameAdvanceCounter::noteEngineTick and pacedMeasuredHoldLanding, so the overlay agrees with the counter the
+// venue gate reads. The slider truncates, so an endpoint within 1e-9 below a whole frame (an accumulated 1.9999999999999998) can
+// read one frame later here than on screen; that moves one step between the two ticks sharing the endpoint, which changes the run's
+// total by at most one per such endpoint.
 inline int64_t dropFrameTickSkippedFrames( const DropFrameTickResult & tick )
 {
     constexpr double kMaxMagnitude = 1e15;

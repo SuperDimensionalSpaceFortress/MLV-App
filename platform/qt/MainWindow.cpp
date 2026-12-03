@@ -24109,6 +24109,9 @@ void MainWindow::on_actionGoto_First_Frame_triggered()
         ui->horizontalSliderPosition->setValue( cutInFrame );
         m_newPosDropMode = cutInFrame;
     }
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r1 (adversary A1 on daa62fee): a seek onto the slider's current value emits no valueChanged
+    // but still moves m_newPosDropMode, so the seek restarts the dropped-frame run itself
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Sync audio if playback and audio active
     if( ui->actionAudioOutput->isChecked()
@@ -24137,6 +24140,7 @@ void MainWindow::on_actionGoto_Last_Frame_triggered()
         ui->horizontalSliderPosition->setValue( cutOutFrame );
         m_newPosDropMode = cutOutFrame;
     }
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r1 (adversary A1): as Home
 
     //Sync audio if playback and audio active
     if( ui->actionAudioOutput->isChecked()
@@ -24154,9 +24158,16 @@ void MainWindow::on_actionStop_triggered()
 {
     if( m_fileLoaded && m_pMlvObject )
     {
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r1 (adversary A1 on daa62fee): Stop never resets the dropped-frame run, so a playing run
+        // keeps its count across Stop's own seek to cut-in (its valueChanged restarts the run); pressed while stopped it is a plain
+        // seek, restarted disarmed even when the slider is already on cut-in (no valueChanged).
+        const bool stopWasPlaying = ui->actionPlay->isChecked();
+        const playback_info_label::DropFrameRunCount runBeforeStopSeek = m_dropFrameRun;
         const int cutInFrame = PlayerTransportToolbar::stopTargetFrame( ui->spinBoxCutIn->value(), getMlvFrames( m_pMlvObject ) );
         ui->horizontalSliderPosition->setValue( cutInFrame );
         m_newPosDropMode = cutInFrame;
+        if( stopWasPlaying ) m_dropFrameRun = runBeforeStopSeek;
+        else restartDropFrameRunCount( false );
     }
     if( ui->actionPlay->isChecked() )
     {
