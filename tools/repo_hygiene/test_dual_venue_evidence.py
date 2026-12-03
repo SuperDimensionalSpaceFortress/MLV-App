@@ -6563,8 +6563,9 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/loo\u212a_assist_enabled-x/MainWindow.cpp:10716)"), "HONOURED", None),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled:10716)"), "HONOURED", None),
             (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled-y look_assist_flavor=none"), "HONOURED", None),
-            # r3 pass 7 A1 (its input): a whole word of a path with spaces ('/' on both sides, no '=' crossed) is path text too
-            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)"), "HONOURED", None),
+            # r3 pass 7 A1 (its input) read a whole word of a path with spaces as path text. r5 (hub ruling on pass 11 A1): three span rules for that
+            # whole-word clause were each beaten, so it is DROPPED: a whole word in the location now refuses OFF (a completeness loss, never a forgery)
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)"), "NOT_HONOURED", "text cut at its location"),
             # ...but a path mention that '=' follows is a key=value to the parser, so it still counts, and so does a bare word after another field
             (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none look_assist_enabled (C:/b/MainWindow.cpp:10716)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
@@ -6578,15 +6579,24 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, self.log("look_assist_enabled=0 reason=transform (upside down) p=C:/x look_assist_enabled /y look_assist_flavor=none (C:/b/MainWindow.cpp:1)"),
              "NOT_HONOURED", "text cut at its location"),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/a b=c look_assist_enabled d/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
-            # r4 pass 9 A1 (its input): a location path that itself holds ' (' is one span (it opens at the first ' (' after the last '=' or quote), so its
-            # whole word stays path text; a field-shaped mention inside it still counts
-            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)"), "HONOURED", None),
+            # r4 pass 9 A1 (its input): a location path that itself holds ' ('; r5 (whole-word clause dropped): its whole word refuses OFF too
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/b (x) look_assist_enabled:1 /y/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
             # r4 pass 10 A1 (its input): an earlier unquoted ' (' in the body (the reject reason) is not the location: the span opens at the '(' the final
             # ')' balances, so the body mention between them counts
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) C:/x look_assist_enabled /tail (C:/b/MainWindow.cpp:1)"),
              "NOT_HONOURED", "text cut at its location"),
-            (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) (C:/b/my look_assist_enabled files (x)/MainWindow.cpp:1)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) (C:/b/my look_assist_enabled files (x)/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            # r5 (adversary pass 11 A1 on a75d5144, its input verbatim): the balanced-span rule took the body's `(upside` as the opening and erased the
+            # second mention; with the whole-word clause dropped, every mention outside the leading key=value token refuses OFF
+            (off, self.log("look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1 /tail (C:/b)/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            # r5 (pass 11 A2, the DVE control): a key=value inside the location never supplies the only look_assist_enabled
+            (off, self.log("look_assist_flavor=none (C:/build/my look_assist_enabled=0 files/MainWindow.cpp:1)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            # ...while a path TOKEN (a separator earlier in its token or right after it) is still path text, so these stay honoured
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled files/MainWindow.cpp:1)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) (C:/b/look_assist_enabled/MainWindow.cpp:1)"), "HONOURED", None),
             # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
             (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
              "NOT_HONOURED", "text cut at its location"),
@@ -6687,9 +6697,10 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0 (C:/b/x-look_assist_enabled-y/x.cpp:1)", True, ""),
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled:10)", True, ""),
             (rec + "look_assist_enabled=0 caf\u00e9_assist_enabled=1", True, ""),
-            # r3 pass 7 A1 (its input): a whole word of a path with spaces, plain or U+212A Kelvin spelled, is path text
-            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)", True, ""),
-            (rec + "look_assist_enabled=0 (C:/my loo\u212a_assist_enabled dir/x.cpp:1)", True, ""),
+            # r3 pass 7 A1 (its input) read a whole word of a path with spaces, plain or U+212A Kelvin spelled, as path text. r5 (hub ruling on pass 11
+            # A1): that whole-word clause is DROPPED, so such a word is a second mention and refuses OFF (a completeness loss, never a forgery)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/my loo\u212a_assist_enabled dir/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 look_assist_enabled (C:/b/x.cpp:1)", False, "named 2 times"),
             # r4 (adversary pass 8 A2 on 328593d4, its input verbatim): separators on both sides of a BODY mention erase nothing; the whole-word rule holds
             # only inside the final location span (no '=', U+001A or quote in it) for a mention with whitespace on both sides
@@ -6699,13 +6710,32 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0 (C:/a b=c look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 (C:/a 'b look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 p=C:/x look_assist_enabled /y (C:/b/x.cpp:1)", False, "named 2 times"),
-            # r4 pass 9 A1 (its input): a location path that holds ' (' is one span, so its whole word stays path text
-            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)", True, ""),
+            # r4 pass 9 A1 (its input): a location path that holds ' ('; r5 (whole-word clause dropped): its whole word refuses OFF too
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 (C:/b (x) look_assist_enabled:1 /y/x.cpp:1)", False, "named 2 times"),
             # r4 pass 10 A1 (its input): the span opens at the '(' the final ')' balances, never at an earlier body ' ('
             ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none reason=transform (upside down) C:/x look_assist_enabled /tail (C:/b/MainWindow.cpp:1)",
              False, "named 2 times"),
-            (rec + "look_assist_enabled=0 reason=transform (upside down) (C:/b/my look_assist_enabled files (x)/MainWindow.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) (C:/b/my look_assist_enabled files (x)/MainWindow.cpp:1)", False, "named 2 times"),
+            # r5 (adversary pass 11 A1 on a75d5144, its input verbatim): the balanced-span rule took the body's `(upside` as the opening
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1 /tail (C:/b)/MainWindow.cpp:1)",
+             False, "named 2 times"),
+            # r5 (adversary pass 11 A2 on a75d5144, its input verbatim): the gate read the RAW line, so a key=value in the Qt location supplied the only
+            # look_assist_enabled and the parser read it as 0. The record is now judged with the location cut off (the Get-DvLogRecordBody rule: the first
+            # unquoted ' (' with a readable `:<digits>)` tail, otherwise refused), and a mention in the cut text refuses OFF (INV-1, as the DVE arm)
+            ("interaction_trace event=gui_smoke.visual_state look_assist_flavor=none (C:/build/my look_assist_enabled=0 files/MainWindow.cpp:1)", False, "text cut at its location"),
+            (rec + "x=1 (C:/b/my look_assist_enabled=0 d/x.cpp:1)", False, "text cut at its location"),
+            (rec + "reason=transform (upside down) look_assist_enabled=0 (C:/b/x.cpp:1)", False, "text cut at its location"),
+            (rec + "x=1 (C:/b/my loo\u212a_assist_enabled=0 d/x.cpp:1)", False, "text cut at its location"),
+            # ...a ' (' whose tail is no readable location refuses (it may have cut anything), a quoted ' (' cuts nothing, a path token stays path text
+            (rec + "look_assist_enabled=0 (C:/b/x.cpp)", False, "location"),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) enabled", False, "location"),
+            (rec + "look_assist_enabled=0 ()", False, "location"),
+            (rec + "look_assist_enabled=0 note=\"a (b\"", True, ""),
+            (rec + "look_assist_enabled=0 reason=transform (upside down) (C:/b/look_assist_enabled/x.cpp:1)", True, ""),
+            # ...and a line whose only gui_smoke.visual_state marker sits in its location is no visual_state record (run-release-gui-smoke.ps1 selects
+            # the line by a substring match)
+            ("other_record look_assist_enabled=0 (C:/gui_smoke.visual_state/x.cpp:1)", False, "visual_state"),
             # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
@@ -6794,27 +6824,8 @@ class LookAssistEvidenceTests(unittest.TestCase):
                     while start > 0 and not text[start - 1].isspace():
                         start -= 1
                     path = any(c in "/\\" for c in text[start:at]) or nxt in ("/", "\\")
-                    # r3 pass 7 A1, narrowed by r4 (pass 8 A2): or a whole word of a path with spaces -- whitespace on both sides, inside the final
-                    # location span (from the FIRST ' (' after the last '=', U+001A or quote to a closing ':<digits>)' that ends the text; r4 pass 9 A1:
-                    # never the last ' (', which cuts a path holding ' (' in two), with a '/' or '\\' between the span's '(' and the mention and another
-                    # between the mention and the span's ':'
-                    # r4 pass 10 A1: the span opens at the '(' the final ')' balances (counting only parens, right to left), preceded by a space, and
-                    # holds no '=', U+001A or quote -- never an earlier body ' (' (the unquoted reject reason `transform (upside down)`)
-                    open_, depth = -1, 0
-                    for i in range(len(text) - 1, -1, -1):
-                        if text[i] == ")":
-                            depth += 1
-                        elif text[i] == "(":
-                            depth -= 1
-                            if depth == 0:
-                                open_ = i - 1 if i >= 1 and text[i - 1] == " " else -1
-                                break
-                    if open_ >= 0 and any(c in "=\x1a\"'" for c in text[open_:]):
-                        open_ = -1
-                    tail = re.search(r":[0-9]+\)\Z", text)
-                    if (not path and open_ >= 0 and at > open_ + 1 and tail is not None
-                            and prev.isspace() and nxt.isspace()):
-                        path = any(c in "/\\" for c in text[open_ + 2:at]) and any(c in "/\\" for c in text[end:tail.start()])
+                    # r5 (hub ruling on adversary pass 11 A1): the r3/r4 whole-word clause (a mention with whitespace on both sides inside the final
+                    # location span) is DROPPED -- three span rules for it were each beaten -- so only the path-TOKEN rule above makes a mention path text
                     if nxt in ("", "=", ")", "\x1a") or not path:
                         n += 1
                 at = low.find(key, at + 1)
@@ -6834,10 +6845,14 @@ class LookAssistEvidenceTests(unittest.TestCase):
         noises = ["".join(rng.choice(body_pieces) for _ in range(rng.randint(1, 7))) for _ in range(120)]
         noises += ["path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail", "C:/a/look_assist_enabled-b"]
         body_lines = [f"look_assist_enabled=0 {n} look_assist_flavor=none" for n in noises]
+        # r5 (adversary pass 11 A2): a third family whose BODY names no look_assist_enabled and whose location holds the generated pieces (=0 included).
+        # The location never supplies the field, so neither reader may ever read one of these lines as off
+        loc_only = [f" ({p}/MainWindow.cpp:10716)" for p in paths] + [f" (C:/b/my {k}=0 d/MainWindow.cpp:1)" for k in (key, key.upper(), "loo\u212a_assist_enabled")]
+        loc_only_gui = ["interaction_trace event=gui_smoke.visual_state look_assist_flavor=none" + loc for loc in loc_only]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"
             body_gui = ["interaction_trace event=gui_smoke.visual_state " + b for b in body_lines]
-            path.write_text(json.dumps(gui_lines + body_gui), encoding="utf-8")
+            path.write_text(json.dumps(gui_lines + body_gui + loc_only_gui), encoding="utf-8")
             gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
             script = (f". '{gate}'\n"
                       "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
@@ -6846,11 +6861,19 @@ class LookAssistEvidenceTests(unittest.TestCase):
             proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         gui_all = json.loads(proc.stdout)
-        total = len(gui_lines) + len(body_gui)
+        total = len(gui_lines) + len(body_gui) + len(loc_only_gui)
         self.assertEqual(len(gui_all), 2 * total)
         off = {"generatorArgs": {"disableLookAssist": True}}
-        proc, dve_all = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(off, self.log(body + loc)) for loc in locs] + [(off, self.log(b)) for b in body_lines])
+        proc, dve_all = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(off, self.log(body + loc)) for loc in locs] + [(off, self.log(b)) for b in body_lines]
+                                                + [(off, self.log("look_assist_flavor=none" + loc)) for loc in loc_only])
         self.assertIsNotNone(dve_all, proc.stdout + proc.stderr)
+        # the location-only family (r5 pass 11 A2): never off, in either reader or culture
+        base = len(gui_lines) + len(body_gui)
+        for j, loc in enumerate(loc_only):
+            with self.subTest(location_only=loc):
+                self.assertIs(gui_all[base + j], False, "invariant culture")
+                self.assertIs(gui_all[total + base + j], False, "tr-TR")
+                self.assertEqual(dve_all[len(locs) + len(body_lines) + j]["verdict"], "NOT_HONOURED", dve_all[len(locs) + len(body_lines) + j]["reason"])
         # the body family: the gate and the DVE OFF arm agree with the reference on the whole body, and the A2 shapes are refused by both
         body_seen = {True: 0, False: 0}
         for j, b in enumerate(body_lines):

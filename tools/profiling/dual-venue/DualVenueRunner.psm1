@@ -2798,42 +2798,6 @@ function Get-DvLookKeyTokens {
     }
 }
 
-function Test-DvLocationWordMention {
-    <#
-    .SYNOPSIS
-    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r4 (adversary pass 8 A2 on 328593d4): is the mention at -At..-End of -Text a WHOLE WORD of the record's final Qt
-    location path? True only when (1) -Text ends with a location tail `:<ASCII digits>)`, (2) the mention starts inside the final span, which opens at the
-    ' (' whose '(' the final ')' balances (parens counted right to left) and holds no '=', U+001A (a masked '='), '"' or "'" (so the span crosses no field
-    and no quoted value -- the app writes every field as key=value -- while a path that itself holds `(x)` stays one span: r4 pass 9 A1, its input
-    `(C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)`, where the LAST ' (' cut the path in two; and an earlier body ' (' never opens it:
-    pass 10 A1, the unquoted reject reason `transform (upside down)`), (3) whitespace sits right before and right after the mention, and (4) a '/' or '\'
-    sits between the span's '(' and the mention and another between the mention and the tail's ':'. A body mention is never one, whatever separators
-    surround it. Ordinal; chars by code.
-    #>
-    param([string]$Text, [int]$At, [int]$End)
-    if ($End -ge $Text.Length -or $At -lt 1 -or -not [char]::IsWhiteSpace($Text[$At - 1]) -or -not [char]::IsWhiteSpace($Text[$End])) { return $false }
-    $last = $Text.Length - 1
-    if ([int]$Text[$last] -ne 41) { return $false }
-    $colon = $last - 1
-    while ($colon -gt $End -and [int]$Text[$colon] -ge 48 -and [int]$Text[$colon] -le 57) { $colon-- }
-    if ($colon -ge $last - 1 -or [int]$Text[$colon] -ne 58) { return $false }
-    # r4 pass 10 A1 (its input: `... reason=transform (upside down) C:/x look_assist_enabled /tail (C:/b/MainWindow.cpp:1)`): "the first ' (' after the
-    # last '='" took the unquoted reject reason's ' (' and erased the body mention after it. The span opens at the '(' the FINAL ')' balances (parens
-    # counted right to left; a path's own `(x)` is balanced inside it), preceded by a space, and holds no '=', U+001A or quote; an unbalanced tail refuses
-    $open = -1; $depth = 0
-    for ($k = $last; $k -ge 0; $k--) {
-        $c = [int]$Text[$k]
-        if ($c -eq 41) { $depth++ }
-        elseif ($c -eq 40) { $depth--; if ($depth -eq 0) { if ($k -ge 1 -and [int]$Text[$k - 1] -eq 32) { $open = $k - 1 }; break } }
-    }
-    if ($open -lt 0 -or $At -le $open + 1) { return $false }
-    for ($k = $open; $k -le $last; $k++) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { return $false } }
-    $left = $false; $right = $false
-    for ($k = $open + 2; $k -lt $At; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break } }
-    for ($k = $End; $k -lt $colon; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $right = $true; break } }
-    $left -and $right
-}
-
 function Remove-DvKeyPathSegments {
     <#
     .SYNOPSIS
@@ -2858,11 +2822,10 @@ function Remove-DvKeyPathSegments {
         if ($next -eq -1 -or $next -eq 61 -or $next -eq 26 -or $next -eq 41) { continue }
         $path = ($next -eq 47 -or $next -eq 92)
         for ($k = $at - 1; -not $path -and $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) { $path = ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) }
-        # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a whole word of a path with spaces is path text too.
-        # r4 (pass 8 A2, its input: `look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail ...`): r3's scan for a separator on each side crossed
-        # field boundaries, so a field-shaped body mention was erased. Now ONLY inside the final location span (Test-DvLocationWordMention, the same rule as
-        # Test-GuiSmokePathMention in gui-smoke-length-gate.ps1): a body mention is never a whole word of a path
-        if (-not $path) { $path = Test-DvLocationWordMention -Text $Text -At $at -End $end }
+        # r5 (hub ruling on adversary pass 11 A1 on a75d5144, its input: `look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1
+        # /tail (C:/b)/MainWindow.cpp:1)`): r3/r4 also read a WHOLE WORD of a path with spaces as path text, inside a location span that three rules
+        # (last ' (', first ' (' after '=', balanced parens) each failed to bound. That clause is DROPPED: only the path TOKEN above is path text, so any
+        # other mention refuses OFF. The trade: a benign `(C:/build/my look_assist_enabled files/...)` location now refuses too (completeness, not forgery)
         if ($path) {
             [void]$sb.Append($Text, $from, $at - $from)
             $from = $end

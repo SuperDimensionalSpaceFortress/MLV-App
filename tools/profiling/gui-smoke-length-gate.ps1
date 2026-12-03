@@ -744,9 +744,10 @@ function Test-GuiSmokePathMention {
     it, and what follows it is none of '=' (a value: Convert-PlaybackLogLineToObject reads `[A-Za-z0-9_]+=` anywhere), U+001A (a masked '='), ')' or
     the end of the text. So a mention any reader can take a value from is never path text. Same rule as Remove-DvKeyPathSegments (DualVenueRunner.psm1).
     #>
-    # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a mention that is a whole word of a path with spaces
-    # is path text too, but only inside the final location span (r4, below). A bare mention after another field
-    # (`look_assist_flavor=none look_assist_enabled (C:/b/x.cpp:1)`) sits before that span, so it still counts.
+    # r5 (hub ruling on adversary pass 11 A1 on a75d5144): r3/r4 also read a WHOLE WORD of a path with spaces as path text, inside a location span
+    # that three rules (last ' (', first ' (' after '=', balanced parens) each failed to bound. That clause is DROPPED, here, in
+    # Remove-DvKeyPathSegments (DualVenueRunner.psm1) and in the test's Python reference: only the path TOKEN below is path text, so any other mention
+    # counts. The trade: a benign `(C:/build/my look_assist_enabled files/...)` location now refuses OFF (completeness, never a forgery).
     param([string]$Text, [int]$At, [int]$Length)
     $end = $At + $Length
     if ($end -ge $Text.Length) { return $false }
@@ -756,33 +757,29 @@ function Test-GuiSmokePathMention {
     for ($k = $At - 1; $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) {
         if ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) { return $true }
     }
-    # r4 (adversary pass 8 A2, its input: `look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none`): r3's scan for a
-    # separator on each side crossed field boundaries and erased a field-shaped body mention. The whole-word rule now holds ONLY inside the line's final
-    # Qt location span (Test-DvLocationWordMention in DualVenueRunner.psm1 states the same four conditions): the line ends with `:<ASCII digits>)`, the
-    # mention starts inside the span that opens at the FIRST ' (' after the line's last '=', U+001A, '"' or "'" (r4 pass 9 A1: a path that itself holds
-    # ' (' stays one span), whitespace sits on both sides of the mention, and a '/' or '\' sits between the span's '(' and the mention and another
-    # between the mention and the tail's ':'.
-    if ($At -lt 1 -or -not [char]::IsWhiteSpace($Text[$At - 1]) -or -not [char]::IsWhiteSpace($Text[$end])) { return $false }
-    $last = $Text.Length - 1
-    if ([int]$Text[$last] -ne 41) { return $false }
-    $colon = $last - 1
-    while ($colon -gt $end -and [int]$Text[$colon] -ge 48 -and [int]$Text[$colon] -le 57) { $colon-- }
-    if ($colon -ge $last - 1 -or [int]$Text[$colon] -ne 58) { return $false }
-    # r4 pass 10 A1: the span opens at the '(' the FINAL ')' balances (parens counted right to left), preceded by a space, never at an earlier body
-    # ' (' such as the unquoted reject reason `transform (upside down)`; it holds no '=', U+001A or quote
-    $open = -1; $depth = 0
-    for ($k = $last; $k -ge 0; $k--) {
-        $c = [int]$Text[$k]
-        if ($c -eq 41) { $depth++ }
-        elseif ($c -eq 40) { $depth--; if ($depth -eq 0) { if ($k -ge 1 -and [int]$Text[$k - 1] -eq 32) { $open = $k - 1 }; break } }
-    }
-    if ($open -lt 0 -or $At -le $open + 1) { return $false }
-    for ($k = $open; $k -le $last; $k++) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { return $false } }
-    $left = $false
-    for ($k = $open + 2; $k -lt $At; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break } }
-    if (-not $left) { return $false }
-    for ($k = $end; $k -lt $colon; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { return $true } }
     return $false
+}
+
+function Get-GuiSmokeLocationCut {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r5 (adversary pass 11 A2 on a75d5144): where the Qt location suffix (` (<file>:<line>)`, written last by
+    CrashForensics::writeLogLine) starts in -Line, by the Get-DvLogRecordBody rule (DualVenueRunner.psm1): the FIRST ' (' outside every quoted span
+    (-States from Get-GuiSmokeQuoteStates). Returns [pscustomobject]@{ open; readable }: open is the index of that ' ' (-1 when there is none: the
+    whole line is the body); readable is true only when the line then ends with `:<ASCII digits>)` and a non-empty path sits between the '(' and the
+    ':'. An unreadable tail may have cut anything, so the caller refuses it. Ordinal; chars by code.
+    #>
+    param([AllowEmptyString()][string]$Line, [int[]]$States)
+    $open = -1
+    for ($k = 0; $k + 1 -lt $Line.Length; $k++) {
+        if ([int]$Line[$k] -eq 32 -and [int]$Line[$k + 1] -eq 40 -and $States[$k] -eq 0) { $open = $k; break }
+    }
+    if ($open -lt 0) { return [pscustomobject]@{ open = -1; readable = $true } }
+    $last = $Line.Length - 1
+    $colon = $last - 1
+    while ($colon -gt $open + 1 -and [int]$Line[$colon] -ge 48 -and [int]$Line[$colon] -le 57) { $colon-- }
+    $readable = ([int]$Line[$last] -eq 41) -and ($colon -lt $last - 1) -and ([int]$Line[$colon] -eq 58) -and ($colon -gt $open + 2)
+    [pscustomobject]@{ open = $open; readable = $readable }
 }
 
 function Test-GuiSmokeLookPrefix {
@@ -852,6 +849,27 @@ function Test-GuiSmokeLookAssistOff {
     if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
     $named = [Math]::Max($lookCount, $fieldKeys.Count)
     if ($named -ne 1) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is named $named times" } }
+    # r5 (adversary pass 11 A2 on a75d5144, its input: `interaction_trace event=gui_smoke.visual_state look_assist_flavor=none (C:/build/my
+    # look_assist_enabled=0 files/MainWindow.cpp:1)`): the gate judged the RAW line, so a key=value in the Qt location supplied the only
+    # look_assist_enabled and the parser read it as 0. The record is now judged with its location cut off by the Get-DvLogRecordBody rule
+    # (Get-GuiSmokeLocationCut): an unreadable tail refuses, and any counted mention or look-spelled field key in the cut text refuses OFF (INV-1, as
+    # the DVE arm's discarded-text rule); the parser reads the BODY only. A line whose only gui_smoke.visual_state marker sits in the cut text (the
+    # runner selects the line by a substring match) is no visual_state record.
+    $cut = Get-GuiSmokeLocationCut -Line $Line -States $states
+    $body = $Line
+    if ($cut.open -ge 0) {
+        if (-not $cut.readable) {
+            return [pscustomobject]@{ off = $false; reason = "the line holds an unquoted ' (' with no readable Qt location tail (:<line>)), so the location may have cut look_assist_enabled" }
+        }
+        if (@($mentions | Where-Object { $_ -ge $cut.open }).Count -gt 0 -or @($fieldKeys | Where-Object { [int]$_.start -ge $cut.open }).Count -gt 0) {
+            return [pscustomobject]@{ off = $false; reason = 'the line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable' }
+        }
+        $marker = $Line.IndexOf('gui_smoke.visual_state', [StringComparison]::Ordinal)
+        if ($marker -ge $cut.open) {
+            return [pscustomobject]@{ off = $false; reason = 'the line names gui_smoke.visual_state only in the text cut at its location, so it is no visual_state record' }
+        }
+        $body = $Line.Substring(0, $cut.open)
+    }
     if ($lookCount -eq 0) { return [pscustomobject]@{ off = $false; reason = "the key is spelled $($fieldKeys[0].key), not look_assist_enabled" } }
     $i = $mentions[0]
     $key = $Line.Substring($i, 19)
@@ -866,7 +884,7 @@ function Test-GuiSmokeLookAssistOff {
     if (-not $rest.StartsWith('=', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is not written as key=value' } }
     $text = [regex]::Match($rest.Substring(1), '^\S*').Value
     if (-not [string]::Equals($text, '0', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled=$text" } }
-    $parsed = (Convert-PlaybackLogLineToObject $Line).PSObject.Properties['look_assist_enabled']
+    $parsed = (Convert-PlaybackLogLineToObject $body).PSObject.Properties['look_assist_enabled']
     if ($null -eq $parsed -or -not (($parsed.Value -is [long]) -and $parsed.Value -eq 0L)) {
         return [pscustomobject]@{ off = $false; reason = 'the parser does not read look_assist_enabled as the integer 0' }
     }
