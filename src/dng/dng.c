@@ -96,11 +96,11 @@ static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 
 enum { IMG_SIZE_UNPACKED, IMG_SIZE_PACKED, IMG_SIZE_LOSLESS };
 
-static void apply_llrawproc_locked(mlvObject_t * mlv_data,
-                                   uint16_t * image_buf_unpacked,
-                                   uint64_t image_size_unpacked)
+static void apply_llrawproc_locked(mlvObject_t * mlv_data, uint16_t * image_buf_unpacked, uint64_t image_size_unpacked)
 {
+    const int previous = llrpSetDngExportForCurrentThread(1); /* only a DNG export frame may use GPU AMaZE */
     applyLLRawProcObject(mlv_data, image_buf_unpacked, image_size_unpacked);
+    (void)llrpSetDngExportForCurrentThread(previous);
 }
 
 typedef enum

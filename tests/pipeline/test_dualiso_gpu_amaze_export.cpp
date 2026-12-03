@@ -13,6 +13,8 @@
 //   d. GpuExportAmazeKillSwitchFallsBackToCpu: MLVAPP_GPU_EXPORT_AMAZE=0.
 //   e. GpuExportReconStateSkipCodeAdmittedNamesUnsupportedInterpolation: the skip code names the
 //      interpolation only when AMaZE was not admitted.
+//   h. PlaybackWithExportEnvNeverRunsAmazeOnTheGpu: the export environment alone never lets a
+//      playback or preview render run AMaZE on the GPU.
 //
 // r3: test e and the DLL-gated matrix lived in test_dual_iso_pipeline.cpp in r2. That file is a
 // pinned golden GENERATOR SOURCE (tests/fixtures/golden/pipeline_hashes.provenance.json,
@@ -76,6 +78,8 @@ extern "C" int llrpGpuExportLastMismatchMaxAbsForTesting(void);
 extern "C" int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int amaze_admitted);
 // r5 (sol r4 B2): the fake's set_amaze_frame, called directly on a width x height clip.
 extern "C" int llrpFakeGpuBackendSetAmazeFrameGeometryForTesting(int width, int height, int * armed);
+// r6 (adversary 06e05c77 A2): re-reads MLVAPP_DISABLE_DUALISO_PLAYBACK_MEAN23_OVERRIDE.
+extern "C" int llrpReinitMean23OverrideDispatchForTesting(void);
 
 namespace
 {
@@ -893,6 +897,159 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeIneligibleCompanionsFallBackToCpu)
     }
 }
 
+namespace
+{
+
+// The environment of adversary 06e05c77 A2: GPU export on (plus trusted), GPU playback recon off,
+// and the playback "use Mean23 instead of AMaZE" override disabled. Undone on scope exit.
+class PlaybackWithExportEnvScope
+{
+public:
+    explicit PlaybackWithExportEnvScope(bool trusted)
+    {
+        qputenv("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
+        if (trusted) qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
+        else qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("0"));
+        qputenv("MLVAPP_DISABLE_DUALISO_PLAYBACK_MEAN23_OVERRIDE", QByteArrayLiteral("1"));
+        llrpReinitMean23OverrideDispatchForTesting();
+    }
+    ~PlaybackWithExportEnvScope()
+    {
+        clearGpuExportEnv();
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON");
+        qunsetenv("MLVAPP_DISABLE_DUALISO_PLAYBACK_MEAN23_OVERRIDE");
+        llrpReinitMean23OverrideDispatchForTesting();
+    }
+    PlaybackWithExportEnvScope(const PlaybackWithExportEnvScope &) = delete;
+    PlaybackWithExportEnvScope & operator=(const PlaybackWithExportEnvScope &) = delete;
+};
+
+// Turns the scaled render's early-shrink shortcut off, so a scale-2 render rebuilds the full frame
+// first. That is the only way it reaches applyLLRawProcObject in mlv_render_scaled_rgb16_from_raw.
+class FullReconScaledRenderScope
+{
+public:
+    FullReconScaledRenderScope()
+    {
+        qputenv("MLVAPP_DISABLE_PHASE4BV2", QByteArrayLiteral("1"));
+        mlv_phase4bv_reset_env_cache_for_testing();
+    }
+    ~FullReconScaledRenderScope()
+    {
+        qunsetenv("MLVAPP_DISABLE_PHASE4BV2");
+        mlv_phase4bv_reset_env_cache_for_testing();
+    }
+    FullReconScaledRenderScope(const FullReconScaledRenderScope &) = delete;
+    FullReconScaledRenderScope & operator=(const FullReconScaledRenderScope &) = delete;
+};
+
+// The three full-frame render calls A2 lists, none of which is a DNG export.
+enum class RenderRoute
+{
+    PlaybackWorker,   // RenderFrameThread.cpp: getMlvRawFrameUint16 + applyLLRawProcObjectWorker
+    ProcessedRaw,     // video_mlv.c: getMlvRawFrameProcessedUint16
+    ScaledFromRaw     // video_mlv.c: the scale-2 full-recon fallback of mlv_render_scaled_rgb16_from_raw
+};
+
+// Renders frame 0 through `route` and returns its output (empty on a failed render). The skip code
+// and the run flags of that render are the calling thread's last GPU export state.
+std::vector<uint16_t> renderAmazeRoute(MlvPipelineFixture & fixture, RenderRoute route)
+{
+    const size_t pixels = static_cast<size_t>(fixture.width()) * static_cast<size_t>(fixture.height());
+    std::vector<uint16_t> raw(pixels);
+    if (route == RenderRoute::ProcessedRaw)
+    {
+        int bit_shift = 0;
+        if (getMlvRawFrameProcessedUint16(fixture.video(), 0, raw.data(), &bit_shift) != 0) raw.clear();
+        return raw;
+    }
+    if (getMlvRawFrameUint16(fixture.video(), 0, raw.data()) != 0) return std::vector<uint16_t>();
+    if (route == RenderRoute::PlaybackWorker)
+    {
+        llrawprocWorkerState_t worker;
+        llrpInitWorkerState(&worker);
+        applyLLRawProcObjectWorker(fixture.video(), raw.data(), raw.size() * sizeof(uint16_t), &worker, 0);
+        llrpFreeWorkerState(&worker);
+        return raw;
+    }
+    std::vector<uint8_t> rgb8(pixels * 3u);
+    if (!getMlvProcessedFrame8ScaledFromRaw16(fixture.video(), 0, raw.data(), rgb8.data(), 1, 2))
+        return std::vector<uint16_t>();
+    return std::vector<uint16_t>(rgb8.begin(), rgb8.end());
+}
+
+} // namespace
+
+// h. r6 (adversary 06e05c77 A2): AMaZE on the GPU is for a DNG export only. The GPU export
+// environment variables alone must not let a playback or preview render run it. Each route is
+// rendered once with the export variables off (the CPU answer) and once with them on and the AMaZE
+// seam present: the backend must see no AMaZE planes and no AMaZE run, and the pixels must not
+// change. A DNG export on the same thread, before and after, is the positive control: it does run
+// AMaZE, and it must not leave the thread able to run AMaZE for playback.
+TEST(DualIsoGpuAmazeExport, PlaybackWithExportEnvNeverRunsAmazeOnTheGpu)
+{
+    struct Route { const char * name; RenderRoute route; };
+    const Route routes[] = {
+        { "playback-worker", RenderRoute::PlaybackWorker },
+        { "processed-raw", RenderRoute::ProcessedRaw },
+        { "scaled-from-raw", RenderRoute::ScaledFromRaw },
+    };
+    FakeScope fake_scope;
+    FullReconScaledRenderScope full_recon_scope;
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+
+    const GpuMode modes[] = { GpuMode::Replace, GpuMode::Trusted };
+    int bad = 0;
+    for (GpuMode mode : modes)
+    {
+        const bool trusted = mode == GpuMode::Trusted;
+        for (const Route & route : routes)
+        {
+            MlvPipelineFixture fixture;
+            QString error_message;
+            ASSERT_TRUE(fixture.openClipFile(repo_file_path(QLatin1String(kTinyClip)), &error_message));
+            ASSERT_TRUE(fixture.loadReceipt(QLatin1String(kTinyReceipt), &error_message));
+            ASSERT_TRUE(fixture.applyReceipt(&error_message));
+            llrpSetDualIsoInterpolationMethod(fixture.video(), DISOI_AMAZE);
+            llrpSetDualIsoAliasMapMode(fixture.video(), FR_ON);
+            llrpSetDualIsoFullResBlendingMode(fixture.video(), FR_ON);
+            llrpSetChromaSmoothMode(fixture.video(), CS_OFF);
+            clearGpuExportEnv();
+            ASSERT_TRUE(!renderAmazeRoute(fixture, route.route).empty());   // settles the ISO pattern
+            const std::vector<uint16_t> cpu = renderAmazeRoute(fixture, route.route);
+            ASSERT_TRUE(!cpu.empty());
+
+            // Positive control: a DNG export on this thread runs AMaZE (and leaves the fake installed).
+            (void)exportAmazeDng(mode, UNCOMPRESSED_RAW, QLatin1String(kTinyClip), QLatin1String(kTinyReceipt),
+                                 temp_dir.filePath(QStringLiteral("%1-%2.dng")
+                                                       .arg(QLatin1String(route.name))
+                                                       .arg(trusted ? 1 : 0)), AmazeExportOptions());
+            ASSERT_EQ(1, llrpGpuExportLastRunAttemptedForTesting());
+            const FakeAmazeFrame exported = takeFakeAmazeFrame();
+            ASSERT_EQ(static_cast<uint64_t>(1), exported.interp0_runs);
+
+            PlaybackWithExportEnvScope env(trusted);
+            const std::vector<uint16_t> rendered = renderAmazeRoute(fixture, route.route);
+            const FakeAmazeFrame seen = takeFakeAmazeFrame();
+            const int run_attempted = llrpGpuExportLastRunAttemptedForTesting();
+            const int skip = llrpGpuExportLastSkipCodeForTesting();
+            const bool ok = run_attempted == 0 && skip == kSkipUnsupportedInterpolation
+                && seen.interp0_runs == exported.interp0_runs && seen.set_calls == exported.set_calls
+                && rendered == cpu;
+            std::fprintf(stderr, "[amaze-playback-env] mode=%s route=%s run_attempted=%d skip=%d new_interp0_runs=%llu "
+                                 "new_set_calls=%llu pixels_equal=%d ok=%d\n",
+                         trusted ? "trusted" : "replace", route.name, run_attempted, skip,
+                         static_cast<unsigned long long>(seen.interp0_runs - exported.interp0_runs),
+                         static_cast<unsigned long long>(seen.set_calls - exported.set_calls),
+                         rendered == cpu ? 1 : 0, ok ? 1 : 0);
+            if (!ok) ++bad;
+        }
+    }
+    ASSERT_EQ(0, bad);
+}
+
 // e (r2 C1, moved here in r3). DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3) pinned that a recon state
 // refused under an interpolation the GPU cannot run reports unsupported_interpolation
 // (DualIsoPipeline.GpuExportReconStateSkipCodeNamesUnsupportedInterpolation). AMaZE now runs on the
@@ -994,6 +1151,34 @@ QByteArray exportAmazeDngWithDll(int raw_state,
     return readAll(dng_path);
 }
 
+// r6 (adversary 06e05c77 A3): unsets MLVAPP_GPU_EXPORT_AMAZE for a scope, then restores the caller's
+// value and clears the export variables. A failed ASSERT throws, so cleanup lines at the end of the
+// test would be skipped; a destructor is not. (Same idea as test_dual_iso_pipeline.cpp's guard.)
+class ScopedAmazeMatrixEnv
+{
+public:
+    ScopedAmazeMatrixEnv()
+        : saved_(qgetenv("MLVAPP_GPU_EXPORT_AMAZE"))
+        , had_(qEnvironmentVariableIsSet("MLVAPP_GPU_EXPORT_AMAZE"))
+    {
+        qunsetenv("MLVAPP_GPU_EXPORT_AMAZE");
+    }
+    ~ScopedAmazeMatrixEnv()
+    {
+        qunsetenv("MLVAPP_GPU_EXPORT");
+        qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        qunsetenv("MLVAPP_GPU_EXPORT_DLL");
+        if (had_) qputenv("MLVAPP_GPU_EXPORT_AMAZE", saved_);
+        else qunsetenv("MLVAPP_GPU_EXPORT_AMAZE");
+    }
+    ScopedAmazeMatrixEnv(const ScopedAmazeMatrixEnv &) = delete;
+    ScopedAmazeMatrixEnv & operator=(const ScopedAmazeMatrixEnv &) = delete;
+
+private:
+    QByteArray saved_;
+    bool had_;
+};
+
 void preserveGpuExportParityArtifacts(const QString & suffix,
                                       const QString & cpu_dng,
                                       const QString & gpu_dng)
@@ -1034,9 +1219,7 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeParityMatrixIsByteExact)
     ASSERT_TRUE(QFile::exists(dll_path));
     const QByteArray dll_path_bytes = dll_path.toLocal8Bit();
     std::fprintf(stderr, "[gpu-export-amaze-matrix] dll=%s\n", dll_path_bytes.constData());
-    const QByteArray saved_amaze_env = qgetenv("MLVAPP_GPU_EXPORT_AMAZE");
-    const bool had_amaze_env = qEnvironmentVariableIsSet("MLVAPP_GPU_EXPORT_AMAZE");
-    qunsetenv("MLVAPP_GPU_EXPORT_AMAZE");
+    const ScopedAmazeMatrixEnv matrix_env;
 
     QTemporaryDir temp_dir;
     ASSERT_TRUE(temp_dir.isValid());
@@ -1107,12 +1290,6 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeParityMatrixIsByteExact)
                 }
             }
         }
-    }
-    qunsetenv("MLVAPP_GPU_EXPORT");
-    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
-    qunsetenv("MLVAPP_GPU_EXPORT_DLL");
-    if (had_amaze_env) {
-        qputenv("MLVAPP_GPU_EXPORT_AMAZE", saved_amaze_env);
     }
     ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
     ASSERT_EQ(1, llrpResetGpuExportRunForTesting());

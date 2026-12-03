@@ -106,6 +106,8 @@ static MLV_THREAD_LOCAL int g_llrawproc_analysis_chroma_smooth_override = CS_OFF
 /* LOOK-ASSIST-WINDOW-LIT-INTERIOR-1: see llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(). The shadow is
  * per thread and keeps its own pixel-map storage between calls, so an early return never leaks or frees it. */
 static MLV_THREAD_LOCAL int g_llrawproc_analysis_shared_read_only = 0;
+/* 1 only while dng.c processes an export frame on this thread (llrpSetDngExportForCurrentThread). */
+static MLV_THREAD_LOCAL int g_llrawproc_dng_export_active = 0;
 static MLV_THREAD_LOCAL llrawprocObject_t g_llrawproc_read_only_shadow;
 /* LOOK-ASSIST-ANALYSIS-TRUE-LEVELS-1: see llrpLastOutputLevelsForCurrentThread(). */
 static MLV_THREAD_LOCAL const mlvObject_t * g_llrawproc_last_output_levels_video = NULL;
@@ -6440,10 +6442,12 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 }
             }
             /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an EXPORT frame may run AMaZE on the GPU when the
-             * backend has the optional AMaZE seam and the kill switch is not set. Playback never
-             * reads this: its prepare (diso_prepare_gpu_recon_state) still refuses AMaZE. */
+             * backend has the optional AMaZE seam and the kill switch is not set. r6 (adversary
+             * 06e05c77 A2): the export environment variables also reach playback and preview
+             * renders, so this also needs the DNG export flag, which only dng.c sets. */
             const int gpu_export_amaze_admitted =
-                gpu_export_input != NULL
+                g_llrawproc_dng_export_active
+                && gpu_export_input != NULL
                 && diso_averaging == DISOI_AMAZE
                 && llrawproc_gpu_export_amaze_env_allows()
                 && llrawproc_gpu_export_amaze_symbol_present();
@@ -7220,6 +7224,13 @@ void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * vi
                                                        stop_before_dual_iso,
                                                        1,
                                                        chroma_smooth_method);
+}
+
+int llrpSetDngExportForCurrentThread(int enabled)
+{
+    const int previous = g_llrawproc_dng_export_active;
+    g_llrawproc_dng_export_active = enabled ? 1 : 0;
+    return previous;
 }
 
 int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled)
