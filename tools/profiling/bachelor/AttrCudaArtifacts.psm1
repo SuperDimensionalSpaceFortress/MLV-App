@@ -5228,7 +5228,8 @@ function Open-AttrCudaProcessBaselinePins {
             # r3 (ADVISORY A1 on fabebeac): a dictionary record (hashtable, ordered) carries its handle as a KEY, which PSObject.Properties does not show: it is read as a key, so it is registered too
             # (the record is then refused below, its state being unreadable, and the catch disposes the handle).
             $rec = [System.Collections.Generic.List[object]]::new()
-            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { $ev = $(if ($_ -is [System.Collections.IDictionary]) { $_['handle'] } else { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh) { $eh.Value } else { $null } }); if ($null -ne $ev) { $opened.Add($ev) } } }
+            # (adversary A2 advisory on 96d544db: the keys are matched case-insensitively by enumeration, so a dictionary with an ordinal comparer and a 'Handle' key is registered too)
+            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { if ($_ -is [System.Collections.IDictionary]) { $dr = $_; foreach ($dk in @($dr.Keys)) { if ([string]$dk -ieq 'handle' -and $null -ne $dr[$dk]) { $opened.Add($dr[$dk]) } } } else { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } } }
             if ($rec.Count -ne 1 -or $null -eq $rec[0]) { throw [System.InvalidOperationException]::new("pin record unreadable pid=$id") }
             $rec = $rec[0]
             $rp = $rec.PSObject.Properties
@@ -5265,7 +5266,7 @@ function Close-AttrCudaProcessBaselinePins {
         if ($table -is [hashtable]) {
             foreach ($r in @($table.Values)) {
                 # r3 (ADVISORY A1 on fabebeac, sibling): a dictionary record's handle is a key, not a property
-                try { if ($null -ne $r) { $hv = $(if ($r -is [System.Collections.IDictionary]) { $r['handle'] } else { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp) { $hp.Value } else { $null } }); if ($null -ne $hv) { $hv.Dispose() } } } catch { }
+                try { if ($null -ne $r) { if ($r -is [System.Collections.IDictionary]) { foreach ($dk in @($r.Keys)) { if ([string]$dk -ieq 'handle' -and $null -ne $r[$dk]) { try { $r[$dk].Dispose() } catch { } } } } else { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp -and $null -ne $hp.Value) { $hp.Value.Dispose() } } } } catch { }
             }
         }
         try { $Pins.closed = $true } catch { }

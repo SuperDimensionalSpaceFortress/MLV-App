@@ -392,6 +392,11 @@ _allow("Open-AttrCudaProcessBaselinePins",
        "reads this process's own token (WindowsIdentity::GetCurrent) and asks its in-memory principal for the Administrators role; a read only, nothing written, opened or started",
        ("R4", "Security.Principal.WindowsIdentity::GetCurrent", 1), ("R4", "Security.Principal.WindowsPrincipal::new", 1),
        ("R4", "Security.Principal.WindowsBuiltInRole::Administrator", 1), ("R4", ".IsInRole()", 1))
+# r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). The opener compiles, ONCE per process under the
+# versioned type name AttrCudaWin32.TokenPrivNative1, GetTokenInformation(TokenPrivileges) + LookupPrivilegeNameW on this process's own token handle, and calls Names once.
+_allow("Open-AttrCudaProcessBaselinePins",
+       "compiles once per process and calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
+       ("R1", "Add-Type", 1), ("R4", "AttrCudaWin32.TokenPrivNative1::Names", 1))
 _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
        ("R5", "$Pins.closed", 1))
 # r2: 17 $no calls = the 13 above plus refused-session-unknown, refused-same-session, refused-token-unknown and refused-token-elevated (a repeated denial is no longer a proof)

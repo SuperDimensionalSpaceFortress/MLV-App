@@ -5653,6 +5653,12 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$global:disposed.Clear()\n"
             "$handMade = [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = @{ ([int64]603) = @{ state = 'pinned'; handle = (& $mkH 603) } }; census = [ordered]@{} }\n"
             "Close-AttrCudaProcessBaselinePins -Pins $handMade; Close-AttrCudaProcessBaselinePins -Pins $handMade; $o['closeDictDisposed'] = @($global:disposed); $o['closeDictClosed'] = $handMade.closed\n"
+            # adversary A2 advisory on 96d544db: an ordinal-comparer dictionary whose key is 'Handle' (another case), at open and at close
+            "$global:disposed.Clear()\n"
+            "$ordinal = { param($Id) $d = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal); $d['state'] = 'pinned'; $d['Handle'] = (& $mkH $Id); $d }\n"
+            "$ordOpen = Open-AttrCudaProcessBaselinePins -Baseline @{ 604 = [int64[]]@(1) } -Elevated $false -OpenPin { param($Id, $Ticks) & $ordinal $Id }\n"
+            "$ordSet = [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = @{ ([int64]605) = (& $ordinal 605) }; census = [ordered]@{} }\n"
+            "Close-AttrCudaProcessBaselinePins -Pins $ordSet; $o['ordinalOk'] = $ordOpen.ok; $o['ordinalDisposed'] = @($global:disposed | Sort-Object)\n"
             "$o | ConvertTo-Json -Compress -Depth 5",
             timeout=180)
         self.assertFalse(got["hashOk"], got)
@@ -5666,6 +5672,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["objDisposedAfterClose"], [602], got)
         self.assertEqual(got["closeDictDisposed"], [603], f"Close disposes a dictionary record's handle exactly once: {got}")
         self.assertTrue(got["closeDictClosed"], got)
+        self.assertFalse(got["ordinalOk"], got)
+        self.assertEqual(got["ordinalDisposed"], [604, 605], f"a 'Handle' key under an ordinal comparer is disposed at open and at close: {got}")
 
     # r3 (adversary A1 on f9874bb4): the privileges a token may hold and still be read as unable to place a descendant in another session (the standard-user set); any other privilege, SeTcb,
     # SeAssignPrimaryToken, SeImpersonate, SeDebug or SeTakeOwnership among them, is cross-session capable
