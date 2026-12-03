@@ -20,6 +20,10 @@
 # repo prints "api_error_status 429" comments). Text is never evidence. Structure is:
 #   codex : NO ANSWER (empty stdout) AND, after the echoed prompt BLOCK is removed from stderr, an
 #           `ERROR:`-framed line carrying the vocabulary.
+#   codex NO-ANSWER kinds (provider-content-filter): all of the above, AND a provider EVENT of this run names the
+#           kind -- the terminal task_complete error in the codex session rollout (Get-CodexRolloutProviderEventKind).
+#           Text alone never suffices: a tool can print the whole historical refusal tail (r2, adversary A1). Residual:
+#           no rollout (moved, unwritten, renamed field) reads NOT refused -- ended-incomplete, never success.
 #   claude: the JSON envelope's own is_error / api_error_status fields decide; vocabulary names the KIND.
 # The prompt is removed as a WHOLE BLOCK, never line by line, so a genuine refusal identical to an
 # echoed line is still seen (sol R2 finding 2).
@@ -803,6 +807,79 @@ function Test-LaneNoAnswerRefusalIsTerminal {
     return $footer
 }
 
+# PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r2 (adversary A1, HUB RULING): stderr text can never prove a NO-ANSWER kind -- a
+# lane can print a whole historical refusal tail (ERROR lines + footer) as tool output and then exit 1. The proof is the
+# codex SESSION ROLLOUT of THIS run: <sessions>\YYYY\MM\DD\rollout-*-<session id>.jsonl, which codex writes as one JSON
+# object per line and where tool output is only ever a string INSIDE a response_item. Measured on both recorded refusals
+# (~\.codex\sessions\2026\11\21\rollout-2026-11-21T02-57-53-01a1fd53-...jsonl line 109, 2026\11\30\rollout-2026-11-30T09-
+# 51-53-01a22d27-...jsonl line 201): the LAST line is {"type":"event_msg","payload":{"type":"task_complete",
+# "last_agent_message":null,"error":{"message":"This content was flagged ...","codex_error_info":"cyber_policy"}}}.
+# The session id is read from codex's own stderr HEADER only (the block ended by the second "--------" line, before the
+# prompt echo and any tool output); the rollout must name the same id in its session_meta and must have been started at
+# or after the runner's own start ($NotBefore), so a historical session id never proves this run.
+# Sessions root: $env:MLV_CODEX_SESSIONS_DIR (tests), else $env:CODEX_HOME\sessions, else ~\.codex\sessions.
+# Named residual: a codex build that stops writing the rollout, moves it, or renames codex_error_info reads as NOT
+# refused (ended-incomplete, never success) -- fail-safe, never a text fallback.
+$script:LANE_CODEX_ERROR_INFO_KINDS = @{ 'cyber_policy' = 'provider-content-filter' }
+
+function Get-CodexStderrSessionId {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    $rules = 0; $n = 0
+    foreach ($l in @(Split-LaneLines -Text $Text)) {
+        if (++$n -gt 40) { return $null }
+        $t = $l.Trim()
+        if ($t -ceq '--------') { if (++$rules -ge 2) { return $null }; continue }
+        if ($rules -eq 1 -and $t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { return $Matches[1] }
+    }
+    return $null
+}
+
+function Get-CodexRolloutProviderEventKind {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][AllowNull()][string]$Text,   # the run's stderr (its header carries the session id)
+        [Parameter(Mandatory)][datetime]$NotBefore        # the runner's own start; an older session is not this run
+    )
+    $sid = Get-CodexStderrSessionId -Text $Text
+    if ($null -eq $sid) { return $null }
+    $root = if ($env:MLV_CODEX_SESSIONS_DIR) { $env:MLV_CODEX_SESSIONS_DIR }
+            elseif ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'sessions' }
+            else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex\sessions' }
+    $nb = $NotBefore.ToUniversalTime()
+    try {
+        $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        # codex names the day folder by LOCAL date; bound the search to the run's days (+/- 1 for midnight and zone).
+        for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
+            $dir = Join-Path $root ('{0:yyyy}\{0:MM}\{0:dd}' -f $d)
+            if (-not [System.IO.Directory]::Exists($dir)) { continue }
+            foreach ($f in [System.IO.DirectoryInfo]::new($dir).GetFiles("rollout-*-$sid.jsonl")) { $files.Add($f) }
+        }
+        if ($files.Count -ne 1) { return $null }
+        $file = $files[0]
+        if ($file.LastWriteTimeUtc -lt $nb) { return $null }
+        $lines = [System.IO.File]::ReadAllLines($file.FullName)
+        if ($lines.Count -lt 2) { return $null }
+        $meta = $lines[0] | ConvertFrom-Json -ErrorAction Stop
+        if ([string]$meta.type -cne 'session_meta' -or [string]$meta.payload.id -cne $sid) { return $null }
+        $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+        if ($started -lt $nb.AddSeconds(-2)) { return $null }
+        # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
+        $i = $lines.Count - 1
+        while ($i -gt 0 -and [string]::IsNullOrWhiteSpace($lines[$i])) { $i-- }
+        $last = $lines[$i] | ConvertFrom-Json -ErrorAction Stop
+        if ([string]$last.type -cne 'event_msg' -or [string]$last.payload.type -cne 'task_complete') { return $null }
+        if ($null -ne $last.payload.last_agent_message) { return $null }
+        $err = $last.payload.PSObject.Properties['error']
+        if ($null -eq $err -or $null -eq $err.Value) { return $null }
+        $info = $err.Value.PSObject.Properties['codex_error_info']
+        if ($null -eq $info -or $info.Value -isnot [string]) { return $null }
+        foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if ($info.Value -ceq $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
+        return $null
+    } catch { return $null }
+}
+
 function Get-ProviderRefusal {
     [CmdletBinding()]
     param(
@@ -811,7 +888,10 @@ function Get-ProviderRefusal {
         [AllowEmptyString()][AllowNull()][string]$Prompt = '',   # echoed by codex into stderr; removed as a block
         [AllowEmptyString()][AllowNull()][string]$Answer = '',   # stdout: the answer (codex) / the envelope (claude)
         # The runner killed the child at its timeout: the provider did not end the run, so no NO-ANSWER kind is read.
-        [switch]$TimedOut
+        [switch]$TimedOut,
+        # r2 (adversary A1): the NO-ANSWER kind a provider EVENT proved for this run (Get-CodexRolloutProviderEventKind),
+        # never text. A NO-ANSWER kind is read only when this names it; empty means stderr alone, which never suffices.
+        [AllowEmptyString()][AllowNull()][string]$ProviderEventKind = ''
     )
     if ($Engine -eq 'claude') {
         if ([string]::IsNullOrWhiteSpace($Answer)) { return $null }
@@ -897,7 +977,10 @@ function Get-ProviderRefusal {
             # run, so it is read only from a run that ended on its own (not -TimedOut) and only when the line is the
             # run's terminal output (Test-LaneNoAnswerRefusalIsTerminal). The same line printed earlier as tool output
             # (a lane that read a historical stderr) is followed by more work, or by the runner's kill.
-            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
+            # r2 (adversary A1, HUB RULING): and only when a provider EVENT of this run names the same kind
+            # (-ProviderEventKind, from the codex session rollout): a lane that printed the WHOLE historical tail, footer
+            # included, and then crashed has terminal-looking text but no such event, so it reads ended-incomplete.
+            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or $ProviderEventKind -cne $k -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
             $kind = $k; break
         }
         if ($null -eq $kind) { continue }
