@@ -7772,6 +7772,15 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
     {
         DUALISO_GPU_EXPORT_PREP_RETURN(0);
     }
+    /* r2 adversary 92af8544 A2: histogram matching (auto_correction == -2) applies a 20-bit
+     * black_delta inside match_exposures but publishes it rounded through the 14-bit domain, so the
+     * backend's k_promote_match (which re-applies the published value) cannot reproduce the
+     * post-match buffer the CPU planes were demosaiced from. Refused before anything is committed,
+     * so the CPU recon runs with the caller's values untouched. */
+    if (staged_auto_correction == -2)
+    {
+        DUALISO_GPU_EXPORT_PREP_RETURN(0);
+    }
 
     const int rggb = ((raw_info.cfa_pattern == 0) || (raw_info.cfa_pattern == 0x02010100)) ? 1 : 0;
     if (!rggb)

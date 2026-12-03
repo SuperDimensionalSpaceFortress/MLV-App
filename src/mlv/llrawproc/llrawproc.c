@@ -1356,6 +1356,8 @@ static int g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame = 0;
 static int g_llrawproc_fake_gpu_backend_inject_amaze_rc = 0;
 static int g_llrawproc_fake_gpu_backend_inject_amaze_cuda_code = 0;
 static char g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name[48] = {0};
+/* r2 adversary 92af8544 A1: one-shot "the CPU16 output was written, then the run failed". */
+static int g_llrawproc_fake_gpu_backend_inject_run_after_output_rc = 0;
 
 static void llrawproc_fake_gpu_backend_free_amaze_frame(void)
 {
@@ -1797,6 +1799,15 @@ static int llrawproc_fake_gpu_backend_run(igpu_recon_backend * b,
     {
         if(!out_bayer16) return -1;
         llrawproc_fake_gpu_backend_transform(in_bayer14, out_bayer16, pixel_count);
+        if(g_llrawproc_fake_gpu_backend_inject_run_after_output_rc != 0)
+        {
+            /* r2 adversary 92af8544 A1: the output is written, then a later CUDA call fails. */
+            const int injected_rc = g_llrawproc_fake_gpu_backend_inject_run_after_output_rc;
+            g_llrawproc_fake_gpu_backend_inject_run_after_output_rc = 0;
+            llrawproc_fake_gpu_backend_note_cuda_error(IGPU_CUDA_ERROR_CHANNEL_RENDER, 702,
+                                                       "cudaErrorLaunchTimeout", "fake:run_after_output");
+            return injected_rc;
+        }
     }
     else if(out_kind == IGPU_OUT_DEVICE_BAYER16)
     {
@@ -2001,6 +2012,14 @@ void llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(int rc, int cuda_code, 
              "%s", name ? name : "");
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 (adversary 92af8544 A1) test-only: the fake's next CPU16 run
+ * writes its output into the caller's buffer and THEN returns rc (non-zero), noting 702. */
+void llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(int rc);
+void llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(int rc)
+{
+    g_llrawproc_fake_gpu_backend_inject_run_after_output_rc = rc;
+}
+
 /* Test-only: the fake's next preupload_frame returns rc (non-zero) and, when
  * cuda_code is non-zero, first notes it on the PREUPLOAD channel (site
  * fake:preupload). */
@@ -2168,6 +2187,7 @@ int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install)
     g_llrawproc_fake_gpu_backend_inject_amaze_rc = 0;
     g_llrawproc_fake_gpu_backend_inject_amaze_cuda_code = 0;
     g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name[0] = '\0';
+    g_llrawproc_fake_gpu_backend_inject_run_after_output_rc = 0;
     if(install)
     {
         g->backend = (igpu_recon_backend *)&g_llrawproc_fake_gpu_backend_sentinel;
@@ -4029,6 +4049,15 @@ static int llrawproc_gpu_export_try_trusted(const dualiso_gpu_recon_state_t * st
         g_llrawproc_gpu_export_last_replaced = 1;
         g_llrawproc_gpu_export_last_trusted = 1;
         return 1;
+    }
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary 92af8544 A1: a backend can write its output into
+     * gpu_output (the frame buffer the CPU fallback reconstructs) and THEN fail (a CUDA call after
+     * the D2H copy). The caller's CPU recon must start from the original Bayer14, so the frame is
+     * restored from the input copy whenever the run did not succeed. gpu_input is the byte copy of
+     * that buffer taken before any recon (llrawproc.c, gpu_export_input). */
+    if(gpu_input != gpu_output)
+    {
+        memcpy(gpu_output, gpu_input, raw_image_size);
     }
     return 0;
 }

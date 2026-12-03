@@ -54,6 +54,7 @@ extern "C" int dualisoDebugStaticEvLutForTesting(int site, int black, int white,
 extern "C" void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 extern "C" int llrpResetGpuPlaybackReconRunForTesting(void);
 extern "C" void llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(int rc, int cuda_code, const char * name);
+extern "C" void llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(int rc);
 
 namespace
 {
@@ -144,6 +145,7 @@ struct AmazeExportOptions
     const char * amaze_env = nullptr;   // MLVAPP_GPU_EXPORT_AMAZE, nullptr = unset
     int cores = 0;                      // setMlvCpuCores, 0 = the fixture's default
     int inject_amaze_cuda_code = 0;     // r2 adversary A2: the fake's set_amaze_frame fails noting this code
+    int inject_run_after_output_rc = 0; // r2 adversary 92af8544 A1: the fake writes its output, then fails
 };
 
 void clearGpuExportEnv()
@@ -198,6 +200,8 @@ QByteArray exportAmazeDng(GpuMode mode,
         if (opt.inject_amaze_cuda_code != 0)
             llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(-1, opt.inject_amaze_cuda_code,
                                                                "cudaErrorLaunchTimeout");
+        if (opt.inject_run_after_output_rc != 0)
+            llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(opt.inject_run_after_output_rc);
         qputenv("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
         if (mode == GpuMode::Trusted)
             qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
@@ -596,6 +600,58 @@ TEST(DualIsoGpuAmazeExport, AmazeFrameDeviceLossSuppressesBeforeTheUnlock)
     ASSERT_EQ(1, llrpGpuCudaSuppressed());                     // suppressed under the lock
     ASSERT_TRUE(amaze_stage_reported);                         // the sink got the setter's own record
     ASSERT_TRUE(!bytes.isEmpty());                             // the frame fell back to the CPU
+}
+
+// r2 adversary 92af8544 A1: a trusted run that wrote its output into the frame buffer and then
+// failed must not leave that output for the CPU fallback to reconstruct: the DNG equals the CPU one.
+TEST(DualIsoGpuAmazeExport, TrustedRunFailingAfterItsOutputFallsBackOnTheOriginalFrame)
+{
+    FakeScope fake_scope;
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    AmazeExportOptions plain;
+    const QByteArray cpu = exportAmazeDng(GpuMode::Cpu, UNCOMPRESSED_RAW, QLatin1String(kTinyClip),
+                                          QLatin1String(kTinyReceipt),
+                                          temp_dir.filePath(QStringLiteral("cpu.dng")), plain);
+    AmazeExportOptions failing;
+    failing.inject_run_after_output_rc = -1;
+    const QByteArray bytes = exportAmazeDng(GpuMode::Trusted, UNCOMPRESSED_RAW, QLatin1String(kTinyClip),
+                                            QLatin1String(kTinyReceipt),
+                                            temp_dir.filePath(QStringLiteral("trusted-failed.dng")), failing);
+    const FakeAmazeFrame seen = takeFakeAmazeFrame();
+    std::fprintf(stderr, "TrustedRunFailingAfterItsOutputFallsBackOnTheOriginalFrame run_attempted=%d trusted=%d "
+                         "interp0_runs=%llu bytes_equal=%d\n",
+                 llrpGpuExportLastRunAttemptedForTesting(), llrpGpuExportLastTrustedForTesting(),
+                 static_cast<unsigned long long>(seen.interp0_runs), bytes == cpu ? 1 : 0);
+    ASSERT_EQ(static_cast<uint64_t>(1), seen.interp0_runs);   // the GPU run happened and failed
+    ASSERT_EQ(0, llrpGpuExportLastTrustedForTesting());
+    ASSERT_TRUE(!cpu.isEmpty());
+    ASSERT_TRUE(bytes == cpu);
+}
+
+// r2 adversary 92af8544 A2: histogram matching (auto_correction -2) publishes a black_delta rounded
+// through the 14-bit domain, which the backend cannot turn back into the CPU's post-match buffer.
+// The AMaZE export prepare refuses it and commits nothing.
+TEST(DualIsoGpuAmazeExport, AmazeExportPrepareRefusesHistogramMatching)
+{
+    const struct raw_info raw = amazeRawInfo(512, 512);
+    std::vector<uint16_t> image = amazeOracleFrame(raw);
+    dualiso_full20bit_scratch_t scratch = {};
+    dualiso_gpu_recon_state_t state = {};
+    int pattern = 1;
+    int auto_correction = -2;
+    double ev = 1.0;
+    int bd = -1;
+    ASSERT_EQ(0, diso_prepare_gpu_export_recon_state(raw, image.data(), 0, 100, 800,
+                                                     &pattern, &auto_correction, &ev, &bd,
+                                                     DISOI_AMAZE, 1, 1, CS_OFF, 0, 1,
+                                                     1 /* admit_amaze */, &scratch, &state));
+    ASSERT_EQ(0, state.valid);
+    ASSERT_EQ(-2, auto_correction);
+    ASSERT_TRUE(ev == 1.0);
+    ASSERT_EQ(-1, bd);
+    ASSERT_EQ(1, pattern);
+    free_dualiso_full20bit_scratch(&scratch);
 }
 
 // d. MLVAPP_GPU_EXPORT_AMAZE=0 keeps AMaZE on the CPU even with the symbol present.
