@@ -18,6 +18,7 @@ No test launches MLVApp and no test opens a clip (owner rule 2026-10-11).
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
 import json
@@ -4458,6 +4459,12 @@ TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -
                      "Set-Content -LiteralPath '{pid_file}' -Value ('' + $c.Id + ' ' + $c.StartTime.ToFileTimeUtc()); Start-Sleep 90")
 
 
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: a root whose child (cmd) starts ping and exits, so ping is an orphan no tree kill reaches. Its pid and start time go to the file.
+ORPHAN_ROOT_COMMAND = ("$m = Start-Process -FilePath cmd.exe -ArgumentList '/c start /b ping.exe -n 90 127.0.0.1' -NoNewWindow -PassThru; $m.WaitForExit(); "
+                       "$c = $null; while ($null -eq $c) { $c = Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + $m.Id) | Where-Object { $_.Name -eq 'PING.EXE' } | Select-Object -First 1 }; "
+                       "$p = Get-Process -Id $c.ProcessId; Set-Content -LiteralPath '{pid_file}' -Value ('' + $p.Id + ' ' + $p.StartTime.ToFileTimeUtc()); Start-Sleep 90")
+
+
 # A1-CLOCK-FREE-ANCESTRY-1 r2 (B1): the real two-process tree still runs, but the process LISTING the job's block and the wait read is injected, so the verdict never depends on the host's
 # unrelated process churn. The proof is not widened: the module's own Get-CimInstance Win32_Process scan is shadowed by a global function that returns the real rows filtered to (a) every
 # row of the FIRST call (the listing before the root starts: same pid and stamp) and (b) the processes that descend from this harness (the root and its child), so a process another lane
@@ -4494,8 +4501,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
     EXPORT_KILL_UNCONFIRMED / 48 and no output is enumerated. The survivor is simulated by turning the tree kill into a root-only kill in a copy of the code (the
     state the contract permits); no MLVApp, no clip."""
 
-    def export_kill_block(self, survivor: bool) -> dict:
-        """Run the job's own export-wait-through-classification block (sliced from the generator's template) on a real two-process tree that times out."""
+    def export_kill_block(self, survivor: bool, job: bool = True, root_command: str = TREE_ROOT_COMMAND) -> dict:
+        """Run the job's own export-wait-through-classification block (sliced from the generator's template) on a real two-process tree that times out. job=False: the harness refuses the
+        job object, so the block falls back to the process-listing proof."""
         src = EXPORT_JOB.read_text(encoding="utf-8")
         # A1-CLOCK-FREE-ANCESTRY-1 r1: the block starts at the listing of the processes alive BEFORE the root starts (it sits just ahead of the export stopwatch, so the scan is never timed)
         start = src.index("    $exportBaseline = $null\n    try { $exportBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly")
@@ -4527,7 +4535,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 f"$Format = 'prores'; $MaxFrames = 24; $ExportTimeoutSec = 6; $outDir = '{out_dir}'\n"
                 f"$batchLog = '{work / 'batch.log'}'; $profilePath = '{work / 'export-profile.json'}'; $stageLog = '{work / 'stage-timing.log'}'; $Trace = '{work / 'trace.txt'}'\n"
                 "$psi = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)\n"
-                f"foreach ($a in @('-NoProfile', '-Command', @'\n{TREE_ROOT_COMMAND.format(pid_file=pid_file)}\n'@)) {{ $psi.ArgumentList.Add($a) }}\n"
+                f"foreach ($a in @('-NoProfile', '-Command', @'\n{root_command.replace('{pid_file}', str(pid_file))}\n'@)) {{ $psi.ArgumentList.Add($a) }}\n"
+                + ("" if job else "function Enter-AttrCudaProcessJob { [pscustomobject]@{ ok = $false; error = 'refused by the test'; closed = $false; selfPid = [int64]$PID; handle = $null } }\n") +
                 "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true\n"
                 f"$childPid = $null; function Test-FixtureChild($id) {{ if ($null -eq $id) {{ return $false }}; $ft = try {{ [int64]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[1] }} catch {{ $null }}; $cp = Get-Process -Id $id -ErrorAction SilentlyContinue; ($null -ne $cp) -and ($null -ne $ft) -and ($cp.StartTime.ToFileTimeUtc() -eq $ft) }}\n"
                 "try {\n" + block +
@@ -4544,7 +4553,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             got = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertTrue(got["childStarted"], f"the tree had its descendant before the timeout: {got}")
-            self.assertGreaterEqual(got["listingScans"], 3, f"the injected process listing served the baseline, the snapshot and the wait: {got}")
+            # r4: with the job entered only the listing before the root is read; the job decides, so no snapshot and no wait scan runs
+            self.assertGreaterEqual(got["listingScans"], 1 if job else 3, f"the injected process listing served the baseline (and, without the job, the snapshot and the wait): {got}")
             return got
 
     def test_a_descendant_that_outlives_the_root_makes_the_kill_unconfirmed_and_no_output_is_read(self) -> None:
@@ -5738,6 +5748,217 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["a1PinFailed"].get("600"), "refused-token-elevated", got)
         self.assertTrue(got["realIsBool"], f"the real token's privileges read: {got}")
         print(f"\nPIN_REAL_TOKEN elevated={got['realElevated']}")
+
+    def test_pin_r4_a1_no_compile_or_token_read_starts_on_a_bad_baseline_a_spent_bound_or_a_cold_bounded_call(self) -> None:
+        """r4 (adversary A1 on b910eede, introduced, major): the token read and its first-use Add-Type ran before the baseline was validated and before the caller's bound was read, and the pin's
+        Add-Type ran before the first bound check. Each case starts in a FRESH worker (no native type loaded). A bad baseline and a spent bound compile nothing; a call with a bound never
+        compiles at all (Add-Type has no bound of its own): a cold one is the typed refusal 'native-not-loaded'. Controls: an unbounded call compiles and pins; a bounded call after it does too."""
+        got = self.snapshot_and_wait(
+            "$loaded = { @(@('ProcessPinNative1', 'ProcessPinNative2', 'TokenPrivNative1') | Where-Object { $null -ne (('AttrCudaWin32.' + $_) -as [type]) }).Count }\n"
+            "$bl = @{ 600 = [int64[]]@(1) }; $o = [ordered]@{}\n"
+            "$goneRec = { param($Id, $Ticks) $global:opens++; [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = $null } }\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline $null -BudgetMs 5000 -Clock { 5000.0 }; $o['literal'] = @($r.ok, $r.error, (& $loaded))\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline $null; $o['nullUnbounded'] = @($r.ok, $r.error, (& $loaded))\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline $bl -BudgetMs 5000 -Clock { 5000.0 }; $o['spent'] = @($r.ok, $r.error, (& $loaded))\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline $bl -BudgetMs 5000 -Clock { 0.0 }; $o['coldBounded'] = @($r.ok, $r.error, (& $loaded))\n"
+            "$global:opens = 0; $r = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $goneRec -BudgetMs 5000 -Clock { 0.0 }; $o['coldSeam'] = @($r.ok, $r.elevated, (& $loaded), $global:opens)\n"
+            "$mine = @{ ([int64]$PID) = [int64[]]@((Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CreationDate.ToUniversalTime().Ticks) }\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline $mine; $o['unbounded'] = @($r.ok, $r.pins[[int64]$PID].state, ($r.elevated -is [bool]), ((& $loaded) -gt 0)); Close-AttrCudaProcessBaselinePins -Pins $r\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline $mine -BudgetMs 5000 -Clock { 0.0 }; $o['warmBounded'] = @($r.ok, $r.pins[[int64]$PID].state, ($r.elevated -is [bool])); Close-AttrCudaProcessBaselinePins -Pins $r\n"
+            # the bound runs out between the first read and the next one: nothing is opened after it
+            "$global:opens = 0; $global:reads = 0; $r = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $goneRec -BudgetMs 5000 -Clock { $global:reads++; if ($global:reads -le 1) { 0.0 } else { 6000.0 } }\n"
+            "$o['crossed'] = @($r.ok, $r.error, $global:opens)\n"
+            "$o | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertEqual(got["literal"], [False, "baseline-unknown", 0], f"the A1 literal compiles nothing: {got}")
+        self.assertEqual(got["nullUnbounded"], [False, "baseline-unknown", 0], got)
+        self.assertFalse(got["spent"][0], got)
+        self.assertIn("deadline-exceeded", got["spent"][1], got)
+        self.assertEqual(got["spent"][2], 0, f"a spent bound starts no compile and no token read: {got}")
+        self.assertFalse(got["coldBounded"][0], got)
+        self.assertIn("native-not-loaded", got["coldBounded"][1], got)
+        self.assertEqual(got["coldBounded"][2], 0, f"a call with a bound never compiles: {got}")
+        self.assertEqual(got["coldSeam"], [True, None, 0, 1], f"the token is then unknown (fail closed), never read through a compile: {got}")
+        self.assertEqual(got["unbounded"], [True, "pinned", True, True], got)
+        self.assertEqual(got["warmBounded"], [True, "pinned", True], got)
+        self.assertFalse(got["crossed"][0], got)
+        self.assertIn("deadline-exceeded", got["crossed"][1], got)
+        self.assertEqual(got["crossed"][2], 0, got)
+
+    def test_pin_r4_a1_the_venue_module_compiles_the_pin_types_on_a_background_runspace(self) -> None:
+        """r4 (A1 sibling, VenueChain): Invoke-VenueBoundedProcess opens pins under a bound, so it may never compile. The module starts the compile in the background (never waited for), and
+        the type is then loaded for a later call. The call's path only starts it."""
+        module = DV / "VenueChain.psm1"
+        proc = run_pwsh(["-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+            "$cold = $null -eq ('AttrCudaWin32.ProcessPinNative2' -as [type])\n"
+            "& $m { Start-VenuePinNativeCompile }; & $m { Start-VenuePinNativeCompile }\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 60 -and $null -eq ('AttrCudaWin32.ProcessPinNative2' -as [type])) { Start-Sleep -Milliseconds 50 }\n"
+            "[ordered]@{ cold = $cold; loaded = ($null -ne ('AttrCudaWin32.ProcessPinNative2' -as [type])) } | ConvertTo-Json -Compress"], timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1]), {"cold": True, "loaded": True})
+        text = module.read_text(encoding="utf-8")
+        body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
+        self.assertLess(body.index("Start-VenuePinNativeCompile"), body.index("$script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins"))
+        self.assertNotIn("Initialize-AttrCudaProcessPinNative", body)
+        warm = text[text.index("function Initialize-VenueBoundedJobType"):text.index("function Test-VenueBoundedJobReady")]
+        self.assertIn("Start-VenuePinNativeCompile", warm, "the caller's own warm-up starts it long before the first bounded call")
+
+    def test_pin_r4_a2_an_entry_named_keys_or_values_never_hides_a_handle(self) -> None:
+        """r4 (adversary A2 on b910eede, minor): PowerShell reads $dict.Keys as the ENTRY named Keys when there is one, so a record with such an entry was never registered and its handle leaked;
+        Close had the same on a record's Keys and on the pin table's Values. Generated over every dictionary kind and every hiding entry: each handle is disposed exactly once."""
+        got = self.snapshot_and_wait(
+            "$global:disposed = [System.Collections.Generic.List[int64]]::new()\n"
+            "$mkH = { param($Id) $h = [pscustomobject]@{ id = [int64]$Id }; $h | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $global:disposed.Add($this.id) }; $h }\n"
+            "$mk = { param($Kind, $Hide, $Id) $d = $(switch ($Kind) { 'hash' { @{} } 'ordered' { [ordered]@{} } 'generic' { [System.Collections.Generic.Dictionary[string,object]]::new() } 'ordinal' { [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal) } })\n"
+            "  $d['state'] = 'pinned'; $d['Handle'] = (& $mkH $Id); foreach ($n in $Hide) { $d[$n] = @() }; , $d }\n"
+            "$hides = @(@(, 'Keys'), @(, 'Values'), @(, 'Count'), @('Keys', 'Values', 'Count', 'PSObject'))\n"
+            "$out = [ordered]@{ open = @(); close = @() }; $id = 700\n"
+            "foreach ($kind in 'hash', 'ordered', 'generic', 'ordinal') { foreach ($hide in $hides) { $id++\n"
+            "  $global:disposed.Clear(); $global:rec = & $mk $kind $hide $id; $r = Open-AttrCudaProcessBaselinePins -Baseline @{ $id = [int64[]]@(1) } -Elevated $false -OpenPin { param($Id, $Ticks) , $global:rec }\n"
+            "  $out.open += (\"$kind/$($hide -join '+')=$($r.ok)/$($global:disposed -join ',')/$id\")\n"
+            "  $global:disposed.Clear(); $set = [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = @{ ([int64]$id) = (& $mk $kind $hide $id) }; census = [ordered]@{} }\n"
+            "  Close-AttrCudaProcessBaselinePins -Pins $set; Close-AttrCudaProcessBaselinePins -Pins $set; $out.close += (\"$kind/$($hide -join '+')=$($set.closed)/$($global:disposed -join ',')/$id\")\n"
+            "} }\n"
+            "$global:disposed.Clear(); $table = @{ ([int64]900) = [pscustomobject]@{ state = 'pinned'; handle = (& $mkH 900) } }; $table['Values'] = @()\n"
+            "$set = [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $table; census = [ordered]@{} }; Close-AttrCudaProcessBaselinePins -Pins $set; $out['table'] = @($global:disposed)\n"
+            "$out | ConvertTo-Json -Compress -Depth 5", timeout=180)
+        self.assertEqual(len(got["open"]), 16, got)
+        for row in got["open"]:
+            result, want = row.rsplit("/", 1)
+            self.assertTrue(result.endswith(f"=False/{want}"), f"refused, and the one handle is disposed once: {row}")
+        for row in got["close"]:
+            result, want = row.rsplit("/", 1)
+            self.assertTrue(result.endswith(f"=True/{want}"), f"closed, and the one handle is disposed once: {row}")
+        self.assertEqual(got["table"], [900], f"a table entry named Values hides no record: {got}")
+
+    def test_pin_r4_a3_a_privilege_name_is_benign_only_when_every_character_matches(self) -> None:
+        """r4 (adversary A3 on b910eede, minor): -cnotcontains compares by culture and skips ignorable characters, so 'SeChangeNotify' + U+00AD + 'Privilege' read benign. Generated: every benign
+        name with each ignorable (or look-alike) character put at the start, in the middle and at the end, against the exact Python oracle; the same for the SYSTEM SID."""
+        marks = ["", "­", "​", "‍", "\u0000", "́", "﻿", " "]
+        names = []
+        for name in self.PIN_BENIGN_PRIVILEGES:
+            for mark in marks:
+                names += [mark + name, name[:7] + mark + name[7:], name + mark]
+            names += [name.upper(), name.replace("i", "ı"), name[:-1]]
+        cases = [{"sid": "S-1-5-21-1-2-3-1100", "admin": False, "privileges": [n]} for n in names]
+        cases += [{"sid": s, "admin": False, "privileges": []} for s in ("S-1-5-18", "S-1-5­-18", "s-1-5-18", "S-1-5-18​", "S-1-5-181")]
+        payload = base64.b64encode(json.dumps(cases).encode("utf-8")).decode("ascii")
+        got = self.snapshot_and_wait(
+            f"$cases = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}')) | ConvertFrom-Json -NoEnumerate\n"
+            "$out = [System.Collections.Generic.List[object]]::new()\n"
+            "foreach ($c in $cases) { $set = Open-AttrCudaProcessBaselinePins -Baseline @{ 4 = [int64[]]@(1) } -TokenFacts @{ sid = $c.sid; admin = $c.admin; privileges = [string[]]@($c.privileges) }; $out.Add($set.elevated) }\n"
+            "[ordered]@{ elevated = @($out) } | ConvertTo-Json -Compress", timeout=180)
+        self.assertEqual(len(got["elevated"]), len(cases))
+        for case, value in zip(cases, got["elevated"]):
+            self.assertIs(value, self.pin_elevated_oracle(case["sid"], case["admin"], case["privileges"]), f"{case!a} -> {value!r}")
+
+    def test_job_r4_the_wait_confirms_only_a_readable_job_that_holds_this_process_alone(self) -> None:
+        """r4 (the r3 hold): the export root runs inside a job object this process entered first, so the job's own process list is the whole tree, orphans included. Every generated list of pids is
+        checked against the exact oracle: confirmed only when the last read inside the bound is exactly {this process}. Every unreadable shape, a root outside the job, and a closed, refused
+        or foreign job record is unconfirmed with its typed reason."""
+        got = self.snapshot_and_wait(
+            "$job = { param($Ok, $Closed, $Self) [pscustomobject]@{ ok = $Ok; error = $null; closed = $Closed; selfPid = $Self; handle = 'h' } }\n"
+            "$me = [int64]$PID; $o = [ordered]@{}; $in = { $true }\n"
+            "$run = { param($J, $Pids, $Root) $r = Wait-AttrCudaProcessJobEmpty -Job $J -RootHandle 'r' -WaitMs 250 -ReadPids $Pids -RootInJob $Root; \"$($r.confirmed)|$(@($r.survivors) -join ',')|$($r.error)\" }\n"
+            "$good = & $job $true $false $me\n"
+            "$o['empty'] = & $run $good { $me } $in\n"
+            "$o['one'] = & $run $good { $me; [int64]70001 } $in\n"
+            "$o['three'] = & $run $good { [int64]70003; $me; [int64]70001; [int64]70002 } $in\n"
+            "$o['selfMissing'] = & $run $good { [int64]70001 } $in\n"
+            "$o['nothing'] = & $run $good { } $in\n"
+            "$o['null'] = & $run $good { $null } $in\n"
+            "$o['text'] = & $run $good { \"$me\" } $in\n"
+            "$o['double'] = & $run $good { [double]$me } $in\n"
+            "$o['throws'] = & $run $good { throw 'x' } $in\n"
+            "$o['emitThrow'] = & $run $good { $me; throw 'x' } $in\n"
+            "$o['twice'] = & $run $good { $me; $me } $in\n"
+            "$global:n = 0; $o['goesEmpty'] = & $run $good { $global:n++; $me; if ($global:n -lt 2) { [int64]70001 } } $in\n"
+            "$o['rootOut'] = & $run $good { $me } { $false }\n"
+            "$o['rootUnknown'] = & $run $good { $me } { }\n"
+            "$o['rootThrows'] = & $run $good { $me } { throw 'x' }\n"
+            "$o['rootTwo'] = & $run $good { $me } { $true; $true }\n"
+            "$o['notOk'] = & $run (& $job $false $false $me) { $me } $in\n"
+            "$o['okText'] = & $run (& $job 'True' $false $me) { $me } $in\n"
+            "$o['closed'] = & $run (& $job $true $true $me) { $me } $in\n"
+            "$o['foreign'] = & $run (& $job $true $false ([int64]70001)) { [int64]70001 } $in\n"
+            "$o['noJob'] = & $run $null { $me } $in\n"
+            "$o['malformed'] = & $run ([pscustomobject]@{ ok = $true }) { $me } $in\n"
+            "$late = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 50 -ReadPids { Start-Sleep -Milliseconds 200; $me } -RootInJob $in; $o['late'] = \"$($late.confirmed)||$($late.error)\"\n"
+            "$zero = Wait-AttrCudaProcessJobEmpty -Job $good -RootHandle 'r' -WaitMs 0 -ReadPids { $me; [int64]70001 } -RootInJob $in; $o['zero'] = \"$($zero.confirmed)||$($zero.error)\"\n"
+            "$o | ConvertTo-Json -Compress", timeout=180)
+        self.assertEqual(got["empty"], "True||", got)
+        self.assertEqual(got["goesEmpty"], "True||", got)
+        self.assertEqual(got["one"], "False|70001|survivors", got)
+        self.assertEqual(got["three"], "False|70001,70002,70003|survivors", got)
+        for name in ("selfMissing", "nothing", "null", "text", "double", "throws", "emitThrow", "twice"):
+            self.assertEqual(got[name], "False||job-unreadable", (name, got))
+        for name in ("rootOut", "rootUnknown", "rootThrows", "rootTwo"):
+            self.assertEqual(got[name], "False||root-not-in-job", (name, got))
+        for name in ("notOk", "okText", "closed", "foreign", "noJob", "malformed"):
+            self.assertEqual(got[name], "False||job-unavailable", (name, got))
+        self.assertTrue(got["late"].startswith("False|"), f"an answer past the bound confirms nothing: {got}")
+        self.assertTrue(got["zero"].startswith("False|"), got)
+
+    def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
+        """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
+        unconfirmed until it is gone; a process started by something else (WMI) is never listed; a root started before the job was entered is 'root-not-in-job'; Close is idempotent."""
+        got = self.snapshot_and_wait(
+            "$exe = (Get-Process -Id $PID).Path; $mk = { param($Cmd) $psi = [Diagnostics.ProcessStartInfo]::new($exe); foreach ($a in '-NoProfile', '-Command', $Cmd) { [void]$psi.ArgumentList.Add($a) }; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; [Diagnostics.Process]::Start($psi) }\n"
+            "$before = & $mk 'Start-Sleep 60'; $root = $null; $outside = $null; $orphans = @()\n"
+            "try {\n"
+            "  $job = Enter-AttrCudaProcessJob\n"
+            "  $wrong = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $before.SafeHandle -WaitMs 200\n"
+            "  $alone = [bool]$job.ok -and (@([AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)).Count -eq 1)\n"
+            "  $root = & $mk 'cmd.exe /c start /b ping.exe -n 60 127.0.0.1 | Out-Null; Start-Sleep 60'\n"
+            "  $w = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 60 127.0.0.1' }; $outside = [int64]$w.ProcessId\n"
+            "  $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 30) { $orphans = @(foreach ($q in [AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)) { $p = Get-Process -Id ([int]$q) -ErrorAction SilentlyContinue; if ($null -ne $p -and $p.ProcessName -eq 'PING') { [int64]$q } }); if ($orphans.Count -gt 0) { break }; Start-Sleep -Milliseconds 100 }\n"
+            "  $live = @([AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle))\n"
+            "  $root.Kill(); [void]$root.WaitForExit(5000)\n"
+            "  $held = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 1500\n"
+            "  foreach ($q in $orphans) { Stop-Process -Id ([int]$q) -Force -ErrorAction SilentlyContinue }\n"
+            "  $gone = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 15000\n"
+            "  Close-AttrCudaProcessJob -Job $job; Close-AttrCudaProcessJob -Job $job; Close-AttrCudaProcessJob -Job $null\n"
+            "  $after = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 200\n"
+            "} finally { foreach ($p in $before, $root) { if ($null -ne $p -and -not $p.HasExited) { $p.Kill($true) } }; foreach ($q in @($orphans) + @($outside)) { if ($null -ne $q) { Stop-Process -Id ([int]$q) -Force -ErrorAction SilentlyContinue } } }\n"
+            "[ordered]@{ ok = $job.ok; error = $job.error; alone = $alone; wrong = $wrong.error; orphans = $orphans.Count; orphanHeld = ((-not $held.confirmed) -and ($orphans.Count -gt 0) -and ($held.survivors -contains $orphans[0]));\n"
+            "            outsideListed = ($live -contains $outside); gone = $gone.confirmed; closed = $job.closed; after = $after.error } | ConvertTo-Json -Compress", timeout=180)
+        self.assertTrue(got["ok"], got)
+        self.assertTrue(got["alone"], got)
+        self.assertEqual(got["wrong"], "root-not-in-job", got)
+        self.assertEqual(got["orphans"], 1, got)
+        self.assertTrue(got["orphanHeld"], f"an orphan the tree walk cannot reach is a survivor: {got}")
+        self.assertFalse(got["outsideListed"], got)
+        self.assertTrue(got["gone"], got)
+        self.assertTrue(got["closed"], got)
+        self.assertEqual(got["after"], "job-unavailable", got)
+
+    def test_job_r4_the_job_enters_before_the_root_and_decides_alone(self) -> None:
+        """Static. The job is entered after the pins and before Process.Start; on a timeout it decides alone when it was entered (the listing proof is the fallback only); it is closed after the
+        wait and in the outer finally; the ATTR-3 scan's literal list names the four functions."""
+        job = EXPORT_JOB.read_text(encoding="utf-8")
+        enter = job.index("$exportJob = Enter-AttrCudaProcessJob")
+        self.assertLess(job.index("$exportPins = Open-AttrCudaProcessBaselinePins"), enter)
+        self.assertLess(enter, job.index("$exportWatch = [Diagnostics.Stopwatch]::StartNew()\n"))
+        wait = job.index("Wait-AttrCudaProcessJobEmpty -Job $exportJob -RootHandle $app.SafeHandle -WaitMs 15000")
+        self.assertLess(job.index("if (-not $app.WaitForExit(30000)) { $killConfirmed = $false }"), wait)
+        self.assertIn("if (-not $exportInJob) { $exportTree = try { Get-AttrCudaProcessTreeSnapshot", job)
+        self.assertIn("if (-not $exportInJob) { $exportTreeGone = try { Wait-AttrCudaProcessTreeGone", job)
+        self.assertEqual(job.count("try { Close-AttrCudaProcessJob -Job $exportJob } catch { }"), 2)
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        for name in ("Initialize-AttrCudaProcessJobNative", "Enter-AttrCudaProcessJob", "Wait-AttrCudaProcessJobEmpty", "Close-AttrCudaProcessJob"):
+            self.assertIn(f"'{name}'", runner, name)
+
+    def test_job_r4_an_orphan_the_tree_kill_misses_is_exit_48_and_the_fallback_keeps_a_survivor_at_48(self) -> None:
+        """r4: the job's own block, whole tree kill: root -> cmd -> ping, cmd exits, so Kill($true) never reaches ping and it outlives the kill. With the job: exit 48, ping named. With the job
+        refused (an outer job that forbids it): the listing fallback runs, and a survivor of a root-only kill stays 48."""
+        got = self.export_kill_block(survivor=False, root_command=ORPHAN_ROOT_COMMAND)
+        self.assertTrue(got["childAlive"], f"the orphan outlived the tree kill: {got}")
+        self.assertEqual((got["result"], got["exit"], got["outputs"]), ("EXPORT_KILL_UNCONFIRMED", 48, 0), got)
+        self.assertTrue(any("export kill descendants unconfirmed reason=survivors" in line for line in got["trace"]), got)
+        off = self.export_kill_block(survivor=True, job=False)
+        self.assertEqual((off["result"], off["exit"], off["outputs"]), ("EXPORT_KILL_UNCONFIRMED", 48, 0), off)
+        self.assertTrue(any("step export job ok=False" in line for line in off["trace"]), off)
 
     def test_pin_real_host_own_process_and_a_killed_child(self) -> None:
         """Real handles (PowerShell 7). The listing's own $PID is 'pinned' (the microsecond and local-time comparison holds against CIM's CreationDate) and probes 'alive'. A child
