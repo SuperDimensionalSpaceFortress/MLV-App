@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -3057,6 +3058,108 @@ def test_content_filter_r2_pass2_identity_is_ordinal_and_no_reparse_point_is_fol
     year = datetime.now().strftime("%Y")
     subprocess.run(["cmd", "/c", "mklink", "/J", str(parent / year), str(real / year)], check=True, capture_output=True)
     assert _rollout_event_kind(tmp_path, stderr, parent) is None
+
+
+def _rollout_event_kind_child(tmp_path, stderr, root, prelude=None, timeout_ms=None):
+    # r3: the lookup with test-only parameters; returns (kind, elapsed ms of the lookup call, the child pid alive after it)
+    (tmp_path / "ev-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
+    pid_file = tmp_path / "child.pid"
+    if pid_file.exists():
+        pid_file.unlink()
+    extra = ""
+    if prelude is not None:
+        (tmp_path / "ev-prelude.ps1").write_text(prelude, encoding="utf-8", newline="")
+        extra += f" -TestChildPrelude ([IO.File]::ReadAllText('{tmp_path / 'ev-prelude.ps1'}'))"
+    if timeout_ms is not None:
+        extra += f" -TimeoutMs {timeout_ms}"
+    cmd = (f"$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'; "
+           f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); "
+           "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+           f"$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)){extra} -ErrorAction Stop; "
+           "$ms = $sw.ElapsedMilliseconds; "
+           f"$alive = if (Test-Path '{pid_file}') {{ [bool](Get-Process -Id ([int](Get-Content '{pid_file}')) -ErrorAction SilentlyContinue) }} else {{ 'none' }}; "
+           "'KIND=' + [string]$k + '|MS=' + $ms + '|ALIVE=' + $alive")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0 and "KIND=" in out.stdout, out.stderr + out.stdout
+    kind, ms, alive = out.stdout.strip().splitlines()[-1].split("|")
+    return kind[len("KIND="):] or None, int(ms[len("MS="):]), alive[len("ALIVE="):]
+
+
+def test_content_filter_r3_a1_the_rollout_lookup_runs_in_a_child_under_a_hard_deadline(tmp_path):
+    # adversary r2 pass 3 A1 (introduced, major): a check-then-use race. The reparse walk passes, then a concurrent writer
+    # swaps a day folder for a junction before GetFiles / the attribute check / the FileStream open, which can follow the
+    # redirect (to a slow share) and hang the receipt. HUB RULING r3: the whole lookup runs in a CHILD pwsh under a hard
+    # deadline; an overrun, a kill, a non-zero exit or any stdout but a known NO-ANSWER kind reads null (fail-safe).
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, root)
+    assert kind == "provider-content-filter"  # control: the child lookup reads the real shape
+    # (a) a child that overruns the deadline (test seam: a delay in the child, never a real junction to a share) reads
+    # null within the deadline plus a small margin, and its process tree is gone.
+    pid_file = tmp_path / "child.pid"
+    hang = f"[IO.File]::WriteAllText('{pid_file}', [string]$PID); Start-Sleep -Seconds 120"
+    kind, ms, alive = _rollout_event_kind_child(tmp_path, stderr, root, prelude=hang, timeout_ms=3000)
+    assert kind is None, kind
+    assert 3000 <= ms < 3000 + 4000, ms
+    assert alive == "False", alive
+    # (b) a child killed or exiting non-zero reads null, even after printing the kind; so does unparseable stdout or a
+    # kind outside the NO-ANSWER set. Control: the same seam printing the kind and exiting 0 is read (no rollout needed).
+    empty = tmp_path / "no-rollout"
+    empty.mkdir()
+    write_kind = "[Console]::Out.Write('provider-content-filter'); "
+    for prelude in (write_kind + "exit 3",
+                    write_kind + "Stop-Process -Id $PID -Force",
+                    "[Console]::Out.Write('provider-content-filter extra'); exit 0",
+                    "[Console]::Out.Write('provider-content-filter' + [char]10); exit 0",
+                    "[Console]::Out.Write('provider-usage-limit'); exit 0",
+                    "[Console]::Out.Write([char]0xFEFF + 'provider-content-filter'); exit 0"):
+        kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty, prelude=prelude)
+        assert kind is None, (prelude, kind)
+    kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty, prelude=write_kind + "exit 0")
+    assert kind == "provider-content-filter"
+    kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty)
+    assert kind is None  # no rollout, no seam: null
+
+
+def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_1(tmp_path, monkeypatch):
+    # (a) end to end: this run's genuine terminal cyber_policy event, but the child lookup overruns its deadline (the
+    # environment delay seam, which can only make the lookup slower). Ended-incomplete / 1, never refused, within budget.
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS", "120000")
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", "3000")
+    t0 = time.monotonic()
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert time.monotonic() - t0 < 60
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # the environment can lower the deadline but never raise it above the 15 s default
+    for value, want in (("3000", 3000), ("999999", 15000), ("0", 15000), ("-5", 15000), ("abc", 15000), ("", 15000)):
+        monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", value)
+        out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                              f". '{REFUSAL_HELPER}'; 'MS=' + (Get-LaneRolloutLookupTimeoutMs)"], text=True, capture_output=True)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip().splitlines()[-1] == f"MS={want}", (value, out.stdout)
+    # control: without the delay the same run is refused / 125 through the child
+    monkeypatch.delenv("MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS")
+    monkeypatch.delenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert w["state"] == "refused" and w["exit"] == 125, w
+
+
+def test_content_filter_r3_a2_a_one_element_json_array_line_is_not_an_object(tmp_path):
+    # adversary r2 pass 3 A2: ConvertFrom-Json unwraps a one-element array, so `[{"type":"session_meta",...}]` passed.
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    _, text = _content_filter_rollout()
+    rows = [json.loads(r) for r in text.splitlines()]
+    for label, first, last in (("meta as array", [rows[0]], rows[2]), ("event as array", rows[0], [rows[2]]),
+                               ("both as arrays", [rows[0]], [rows[2]])):
+        root = tmp_path / ("arr-" + label.replace(" ", "-"))
+        _write_rollout(root, json.dumps(first) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(last) + "\n")
+        assert _rollout_event_kind(tmp_path, stderr, root) is None, label
+    control = tmp_path / "arr-control"
+    _write_rollout(control, json.dumps(rows[0]) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(rows[2]) + "\n")
+    assert _rollout_event_kind(tmp_path, stderr, control) == "provider-content-filter"
 
 
 def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp_path):
