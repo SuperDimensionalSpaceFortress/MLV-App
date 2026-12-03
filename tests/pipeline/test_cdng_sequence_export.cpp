@@ -1263,7 +1263,8 @@ TEST(CdngSequenceExport, AFinalNameLinkedBackThroughTheAsideDuringTheTakeAwayIsT
 /* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2, take-away sibling): as stage 11, and the removal of the aside
  * name fails without effect (seam stage 16: every removal of a name of this file answers EIO and changes nothing). The
  * aside still names the damaged file, so a name can still be linked through it: the commit never reports the final
- * removed. It fails with the generic 1; the final's name and the aside both remain. */
+ * removed. It fails with the generic 1; the final's name and the aside both remain (and, under the same seam, the
+ * commit's own partial: its cleanup is a checked removal too). */
 TEST(CdngSequenceExport, AnAsideThatCannotBeRemovedIsNeverReportedRemoved)
 {
     QTemporaryDir dir;
@@ -1275,8 +1276,51 @@ TEST(CdngSequenceExport, AnAsideThatCannotBeRemovedIsNeverReportedRemoved)
     ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
     ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(QFileInfo::exists(finalPath));
-    ASSERT_EQ(1, replaceTestPartials(dir.path()));
+    ASSERT_EQ(2, replaceTestPartials(dir.path()));
 }
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary 7c02dc03 A1): a write fails after the truncation, and before the cleanup
+ * removes the aside another process puts its own file under that name (seam stage 17: a new file renamed over it). The
+ * cleanup asks which file the name is before removing it, so that file is never removed; this writer's damaged file is
+ * off every name, the final is absent and the frame fails (generic 1). */
+TEST(CdngSequenceExport, ACleanupNeverRemovesAFileAnotherProcessPutUnderTheAsideName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(17);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    const QStringList partials =
+        QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden);
+    ASSERT_EQ(1, (int)partials.size());
+    ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(QDir(dir.path()).filePath(partials.first())));
+}
+
+#ifndef Q_OS_WIN
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary 7c02dc03 A2): a new final is published by link(), and before the partial's
+ * name is removed another process puts its own file under that name (seam stage 18). The removal is bound to the
+ * partial's identity read on its handle before the link, so that file is never removed: the frame is published (0) and
+ * the other file keeps its bytes. POSIX only (Windows publishes by one atomic move); compiled on Linux/macOS CI. */
+TEST(CdngSequenceExport, APublicationNeverRemovesAFileAnotherProcessPutUnderThePartialName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(18);
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    const QStringList partials =
+        QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden);
+    ASSERT_EQ(1, (int)partials.size());
+    ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(QDir(dir.path()).filePath(partials.first())));
+}
+#endif
 
 #ifndef Q_OS_WIN
 /* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): a new final is published by link(); the removal of the partial's

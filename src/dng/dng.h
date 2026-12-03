@@ -190,9 +190,12 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * that final is put back (adversary 5d26a69f A1).
  * r3 (adversary b8af20ff A1/A2): 15 = as 11, and while the take-away holds the damaged file under the freed aside name,
  * before removing it, the aside gets the final's name back. 16 = as 11, and every checked removal of a name of the file
- * (the aside after a failed rewrite, a partial's name after a link() publication) fails without effect (EIO). */
+ * (the aside after a failed rewrite, a partial's name after a link() publication, the commit's partial cleanup) fails
+ * without effect (EIO). r3 (adversary 7c02dc03 A1/A2): 17 = the first write fails, and before the cleanup removes the
+ * aside another process puts its own file under that name; 18 = a new final is published by link(), and before the
+ * partial's name is removed another process puts its own file under that name. */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 16 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 18 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
