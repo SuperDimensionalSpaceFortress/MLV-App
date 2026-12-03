@@ -377,10 +377,10 @@ _allow("Open-AttrCudaProcessBaselinePins",
        "binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); test-only -OpenPin seam replaces the "
        "native open with a caller block that returns a record; production passes none",
        ("R4", ".GetNewClosure()", 2), ("R3", "& $OpenPin", 1))
-# r1 fix (adversary A2 on 989d3956): the opener reads the caller's -Clock (one read per pid, inside its pure $pinBudgetSpent block) and stops at the caller's absolute -BudgetMs
+# r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 1))
+       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 2))
 _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
        ("R5", "$Pins.closed", 1))
 _allow("Test-AttrCudaBaselinePin",

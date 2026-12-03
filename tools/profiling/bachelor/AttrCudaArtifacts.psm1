@@ -5129,6 +5129,8 @@ function Open-AttrCudaProcessBaselinePins {
     $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
     $pins = @{}
     $opened = [System.Collections.Generic.List[object]]::new()
+    # r1 fix 2 (adversary A4 on 6e97ab25): two baseline keys that name ONE pid (an int key and a string key) would overwrite one record and strand its handle: refused (typed)
+    $seenPins = [System.Collections.Generic.HashSet[int64]]::new()
     try {
         if (-not ($Baseline -is [hashtable]) -or $Baseline.Count -eq 0) { return [pscustomobject]@{ ok = $false; error = 'baseline-unknown'; closed = $false; pins = @{}; census = $census } }
         if ($null -eq $OpenPin) {
@@ -5164,10 +5166,12 @@ function Open-AttrCudaProcessBaselinePins {
             $entry = $Baseline[$bk]
             if ($null -eq $entry) { continue }
             if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
+            if (-not $seenPins.Add($id)) { throw [System.InvalidOperationException]::new("duplicate baseline pid=$id") }
             $listedTicks = [int64]@($entry)[0]
-            $rec = @(& $OpenPin $id $listedTicks)
-            # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one
-            foreach ($emitted in $rec) { if ($null -ne $emitted) { $eh = $emitted.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } }
+            # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one.
+            # r1 fix 2 (adversary A3 on 6e97ab25): registered AS IT IS EMITTED (streamed), so an opener that emits a record and then throws strands nothing either.
+            $rec = [System.Collections.Generic.List[object]]::new()
+            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } }
             if ($rec.Count -ne 1 -or $null -eq $rec[0]) { throw [System.InvalidOperationException]::new("pin record unreadable pid=$id") }
             $rec = $rec[0]
             $rp = $rec.PSObject.Properties
@@ -5182,6 +5186,8 @@ function Open-AttrCudaProcessBaselinePins {
                 default { throw [System.InvalidOperationException]::new("pin state unknown pid=$id state=$state") }
             }
         }
+        # r1 fix 2 (adversary A2 on 6e97ab25): an open that FINISHED past the caller's bound is late too: the set is not ok and every handle is disposed
+        if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
         [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $pins; census = $census }
     } catch {
         foreach ($oh in $opened) { try { $oh.Dispose() } catch { } }

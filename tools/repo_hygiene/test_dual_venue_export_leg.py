@@ -5412,6 +5412,16 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$noisy = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) 'diagnostic'; [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH 600) } }\n"
             "$goneH = Open-AttrCudaProcessBaselinePins -Baseline @{ 601 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = (& $mkH 601) } }\n"
             "$o['noisyOk'] = $noisy.ok; $o['goneOk'] = $goneH.ok; $o['a3Disposed'] = @($global:disposed | Sort-Object)\n"
+            # r1 fix 2 (adversary on 6e97ab25): A2 an open that FINISHES past the bound; A3 an opener that emits its record and then throws; A4 two keys naming one pid
+            "$global:disposed.Clear(); $global:fakeMs = 4999.0\n"
+            "$lastLate = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin $late -BudgetMs 5000 -Clock { $global:fakeMs }\n"
+            "$o['lastLateOk'] = $lastLate.ok; $o['lastLateError'] = $lastLate.error; $o['lastLateDisposed'] = @($global:disposed)\n"
+            "$global:disposed.Clear()\n"
+            "$emitThrow = Open-AttrCudaProcessBaselinePins -Baseline @{ 602 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH 602) }; throw 'after-emission' }\n"
+            "$o['emitThrowOk'] = $emitThrow.ok; $o['emitThrowDisposed'] = @($global:disposed)\n"
+            "$global:disposed.Clear()\n"
+            "$dup = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]603) = [int64[]]@(1); '603' = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "$o['dupOk'] = $dup.ok; $o['dupError'] = $dup.error; $o['dupDisposed'] = @($global:disposed)\n"
             "$o | ConvertTo-Json -Compress -Depth 5",
             timeout=180)
         self.assertFalse(got["spentOk"], got)
@@ -5425,6 +5435,14 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertFalse(got["noisyOk"], got)
         self.assertTrue(got["goneOk"], got)
         self.assertEqual(got["a3Disposed"], [600, 601], f"an emitted handle beside a malformed record, and one inside a gone record, are disposed: {got}")
+        self.assertFalse(got["lastLateOk"], f"an open that finished past the bound is late: {got}")
+        self.assertIn("deadline-exceeded", got["lastLateError"], got)
+        self.assertEqual(got["lastLateDisposed"], [600], got)
+        self.assertFalse(got["emitThrowOk"], got)
+        self.assertEqual(got["emitThrowDisposed"], [602], f"a record emitted before the opener threw is disposed: {got}")
+        self.assertFalse(got["dupOk"], got)
+        self.assertIn("duplicate baseline pid=603", got["dupError"], got)
+        self.assertEqual(got["dupDisposed"], [603], f"the one handle opened before the duplicate key is disposed: {got}")
         venue = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         self.assertIn("Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs", venue)
 
