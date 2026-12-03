@@ -182,9 +182,11 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * r1 (adversary 2a283ffb A2/A3): 11 = the first write fails, and the aside gets the final's name back after the names
  * are read, 12 = as 8, and the final's name then cannot be taken off the written file.
  * r2 (adversary d7fb14c2 A1/A2): 13 = as 11, and right after the aside name is removed another writer creates a new
- * file under that freed name (the hook is called with existing NULL). */
+ * file under that freed name (the hook is called with existing NULL). 14 = as 11, then another writer publishes its own
+ * final under the final's name after the take-away found this file there, and creates a file under the aside name once
+ * that final is put back (adversary 5d26a69f A1). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11, 12 and 13 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11, 12, 13 and 14 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then

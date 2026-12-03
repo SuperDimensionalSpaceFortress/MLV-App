@@ -780,7 +780,21 @@ void replaceTestAddName(const char *existing, const char *newName)
 #ifdef Q_OS_LINUX
         g_replaceTestPinnedAfterRemove = replaceTestDeletedNameStillOpen(newName);
 #endif
-        QFile other(QFile::decodeName(newName));
+        const QString target = QFile::decodeName(newName);
+        if( QFileInfo::exists(target) )
+        {
+            /* stage 14: another writer publishes its own final over this name (a new file, renamed into place) */
+            const QString staged = target + QStringLiteral(".other-staged");
+            replaceTestWriteFile(staged, "other writer's final");
+#ifdef Q_OS_WIN
+            MoveFileExW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(staged).utf16()),
+                        reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(target).utf16()), MOVEFILE_REPLACE_EXISTING);
+#else
+            (void)rename(QFile::encodeName(staged).constData(), newName);
+#endif
+            return;
+        }
+        QFile other(target);
         if( other.open(QIODevice::NewOnly) ) other.write("other writer's partial");
         return;
     }
@@ -1203,6 +1217,28 @@ TEST(CdngSequenceExport, ATakeAwayNeverReplacesAFileCreatedUnderTheFreedAsideNam
 #ifdef Q_OS_LINUX
     ASSERT_EQ(1, g_replaceTestPinnedAfterRemove);
 #endif
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r2 (adversary 5d26a69f A1): the final's name is found on the damaged file, then another
+ * writer publishes its own final under that name before the take-away moves it (seam stage 14). The take-away moves
+ * that other final aside, sees it is not this file and puts it back no-clobber, which consumes the aside name; another
+ * writer then creates a file under the freed aside name. That file is never removed (the base removed the aside name
+ * again after the move). The other writer's final keeps its bytes under the final's name. */
+TEST(CdngSequenceExport, AnAsideNameConsumedByAPublicationIsNeverRemovedAgain)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(14);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(3, g_replaceTestAddNameCalls);
+    ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(finalPath));
+    const QStringList partials =
+        QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden);
+    ASSERT_EQ(1, (int)partials.size());
+    ASSERT_EQ(std::string("other writer's partial"), replaceTestBytes(QDir(dir.path()).filePath(partials.first())));
 }
 
 #ifdef Q_OS_UNIX
