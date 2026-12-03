@@ -3338,6 +3338,7 @@ static int dng_fd_identity(int fd, unsigned long long * id_volume, unsigned long
 }
 static int dng_name_identity(const char * path, unsigned long long * id_volume, unsigned long long * id_file);
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file);
+static void dng_seam_add_name(const char * existing, const char * new_name); /* r4 B1: called above its definition */
 
 FILE * dngOpenPartial(const char * dng_filename, char ** partial_filename)
 {
@@ -3551,6 +3552,8 @@ static int dng_publish_no_clobber(const char * from, const char * to, int have_f
     int ret = 2;
     if(from_w && to_w)
     {
+        if(dng_replace_failure_stage == 20) /* test seam: another process takes the name `from` right before the move */
+            dng_seam_add_name(from, from);
         if(MoveFileExW(from_w, to_w, MOVEFILE_WRITE_THROUGH)) ret = 0;
         else
         {
@@ -3563,6 +3566,8 @@ static int dng_publish_no_clobber(const char * from, const char * to, int have_f
     return ret;
 #else
     if(!have_from_id) have_from_id = dng_name_identity(from, &from_volume, &from_file) == 0; /* r3 A2: before the link */
+    if(dng_replace_failure_stage == 20) /* test seam: another process takes the name `from` right before the link */
+        dng_seam_add_name(from, from);
     int linked = link(from, to);
     if(linked != 0 && errno == ENAMETOOLONG)
     {
@@ -3835,7 +3840,7 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         if(id != 0) return 1;  /* cannot tell */
         if(volume != id_volume || file != id_file) return 0; /* another file's name: never this writer's to remove */
         int removed;
-        if(dng_replace_failure_stage == 16)
+        if(dng_replace_failure_stage == 16 || dng_replace_failure_stage == 25)
         {
             removed = -1; /* test seam: every removal of a name of this file fails without effect */
             errno = EIO;
@@ -4026,6 +4031,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         return vanished ? -1 : 1; /* nothing was moved: the final is untouched */
     }
 #endif
+    if(dng_replace_failure_stage == 24) /* test seam: another process takes the aside name right after the move */
+        dng_seam_add_name(aside, aside);
     /* 2: write the new bytes into the aside, the final's own file */
     int aside_is_link = 0; /* r8 (adversary 1b65e7a6 A1) */
 #if defined(_WIN32) || defined(__WIN32)
@@ -4166,6 +4173,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     int final_name_left = 0; /* r1 (adversary 2a283ffb A3) */
     if(!failed)
     {
+        if(dng_replace_failure_stage == 22) /* test seam: another process takes the aside name before the last rename */
+            dng_seam_add_name(aside, aside);
 #if defined(_WIN32) || defined(__WIN32)
         if(!MoveFileExW(aside_w, final_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) failed = 1;
 #else
@@ -4235,12 +4244,15 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
     /* r3 (adversary 7c02dc03 A1/A2): which file the partial is, read on its handle while it is surely this writer's,
      * so its name is only ever removed (by the publication or the cleanup below) while it still names this file */
     unsigned long long partial_volume = 0, partial_file = 0;
-    const int have_partial_id = dng_fd_identity(fileno(open_partial), &partial_volume, &partial_file) == 0;
+    const int have_partial_id = dng_replace_failure_stage != 21 /* test seam: the identity cannot be read */
+        && dng_fd_identity(fileno(open_partial), &partial_volume, &partial_file) == 0;
     if(fflush(open_partial) != 0 || ferror(open_partial)) ret = 1;
     if(ret)
     {
         fclose(open_partial);
         open_partial = NULL;
+        if(dng_replace_failure_stage == 21) /* test seam: then another process takes the closed partial's name */
+            dng_seam_add_name(partial_filename, partial_filename);
     }
     /* adversary dea6e562 A1: a new final is published only where no final is (dng_publish_no_clobber, F3 wide paths
      * on Windows, 4c5834af A2 long paths on POSIX). When a final appears meanwhile (another writer restored or
@@ -4280,8 +4292,14 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
                 break;
             }
         }
+        if(dng_replace_failure_stage == 19) /* test seam: another process takes the closed partial's name */
+            dng_seam_add_name(partial_filename, partial_filename);
+        if(dng_replace_failure_stage == 23) /* test seam: another writer publishes its final first */
+            dng_seam_add_name(NULL, dng_filename);
         const int published =
             dng_publish_no_clobber(partial_filename, dng_filename, have_partial_id, partial_volume, partial_file);
+        if(dng_replace_failure_stage == 23) /* test seam: then another process takes the closed partial's name */
+            dng_seam_add_name(partial_filename, partial_filename);
         if(published == 1) continue; /* a final appeared: replace it in its own file */
         /* r3 (adversary b8af20ff A2): 4 = published, but the partial's name could not be shown gone (it was asked and
          * retried there): the frame fails (generic 1) and that name is not removed again here */

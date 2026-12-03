@@ -166,6 +166,11 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
  * while an untouched existing final is put back, that final keeps its old bytes under this writer's tokened partial
  * name (never clobbered); a final this writer cannot open for writing is refused before it is moved (return 1). */
 #define DNG_COMMIT_NO_ATOMIC_PUBLISH 3
+/* DNG-PUBLISH-RACE-HARDEN-1 r4 (sol B3, adversary 2d3ca47a A3, 8b16bb02 A4): dngCommitPartial's typed failure that says
+ * the partial file is left under its own name. Either its identity could not be read, so nothing is published and the
+ * name is never removed blind (it may be another process's file by then), or the frame was written into an existing
+ * final but the partial could not be removed afterwards. Errno EIO. */
+#define DNG_COMMIT_PARTIAL_LEFT 4
 /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): the pure rule for publishing without a hard link, any host.
  * `noreplace_rc` and `noreplace_errno` are the atomic no-replace rename's answer (Linux renameat2 RENAME_NOREPLACE,
  * macOS renamex_np/renameatx_np RENAME_EXCL), `primitive_compiled` whether this build has one. Returns 0 published,
@@ -194,9 +199,16 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * without effect (EIO). r3 (adversary 7c02dc03 A1/A2): 17 = the first write fails, and before the cleanup removes the
  * aside another process puts its own file under that name; 18 = a new final is published by link(), and before the
  * partial's name is removed another process puts its own file under that name. At both the hook is called with
- * existing == new_name: it moves the writer's file away from that name and creates a new file under it. */
+ * existing == new_name: it moves the writer's file away from that name and creates a new file under it.
+ * r4 (sol, fable, opus on 2d3ca47a; adversary A2, A3), the same hook form: 19 = another process takes the closed
+ * partial's name before the publication, 20 = the same right before the link or move, after every check of the name
+ * (Windows: the move is by handle and still publishes this writer's file), 21 = the partial's identity cannot be read,
+ * and when the write failed another process then takes its name, 22 = another process takes the aside name before it is
+ * renamed over the final, 23 = another writer publishes its final first and another process then takes the closed
+ * partial's name, 24 = another process takes the aside name right after the final was moved there. 25 = every checked
+ * removal of a name of the file fails without effect (as 16, with no write failure). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 18 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then

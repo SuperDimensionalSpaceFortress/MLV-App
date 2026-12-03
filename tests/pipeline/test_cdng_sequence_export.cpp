@@ -33,7 +33,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QList>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTime>
 #include <QTimeZone>
@@ -677,6 +679,15 @@ std::string replaceTestBytes(const QString &path)
 int replaceTestPartials(const QString &folder)
 {
     return (int)QDir(folder).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden).size();
+}
+
+/* r4: the bytes of the folder's one partial file; "<n partials>" when there is not exactly one. */
+std::string replaceTestOnlyPartialBytes(const QString &folder)
+{
+    const QStringList partials =
+        QDir(folder).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden);
+    if( partials.size() != 1 ) return "<" + std::to_string(partials.size()) + " partials>";
+    return replaceTestBytes(QDir(folder).filePath(partials.first()));
 }
 
 /* Writes `bytes` through dngOpenPartial / dngCommitPartial to finalName; the commit's result, or -1 when no partial. */
@@ -1357,6 +1368,248 @@ TEST(CdngSequenceExport, ANewFinalWhosePartialNameCannotBeRemovedFailsTheFrame)
     ASSERT_EQ(1, replaceTestPartials(dir.path()));
 }
 #endif
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r4 (sol B2, adversary 2d3ca47a A2): another process takes the closed partial's name before it
+ * is published (seam stage 19). Its file is never published as this frame and never removed: the frame fails, no final
+ * appears, and that file keeps its name and bytes. */
+TEST(CdngSequenceExport, AFileSwappedOntoThePartialNameIsNeverPublished)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(19);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(freshPath));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+/* r4 (sol B2, adversary 2d3ca47a A2): the same swap after the last check of the name (seam stage 20). Windows moves the
+ * file by its handle, so this writer's file is published, not the other one. POSIX links by name: the final is then read
+ * back, the name just created for the other file is removed (that file keeps its own name) and the frame fails. */
+TEST(CdngSequenceExport, AFileSwappedOntoThePartialNameAfterTheCheckIsNeverReportedPublished)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(20);
+    const int committed = replaceTestExport(QFile::encodeName(freshPath), "fresh frame");
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+#ifdef Q_OS_WIN
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(0, committed);
+#else
+    ASSERT_EQ(1, committed);
+    ASSERT_TRUE(!QFileInfo::exists(freshPath));
+#endif
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+/* r4 (sol B3, adversary 2d3ca47a A3): the partial's identity cannot be read and the write failed; another process then
+ * takes the closed partial's name (seam stage 21). The name is never removed blind: that file keeps its bytes and the
+ * outcome says a partial is left. */
+TEST(CdngSequenceExport, APartialOfUnknownIdentityIsNeverRemovedByName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QByteArray freshName = QFile::encodeName(QDir(dir.path()).filePath(QStringLiteral("A_000001.dng")));
+    dngSetReplaceFailureForTesting(21);
+    char *partial = nullptr;
+    FILE *f = dngOpenPartial(freshName.constData(), &partial);
+    ASSERT_TRUE(f != nullptr);
+    fputs("fresh frame", f);
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, dngCommitPartial(f, partial, freshName.constData(), 1));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(QFile::decodeName(freshName)));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+/* r4 (sol B2/B3): with no readable identity a complete frame cannot be shown to be the file that would be published, so
+ * nothing is published, a new final stays absent, an existing one keeps its bytes, and the partial is left. */
+TEST(CdngSequenceExport, APartialOfUnknownIdentityIsNeverPublished)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(21);
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_TRUE(!QFileInfo::exists(freshPath));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestOnlyPartialBytes(dir.path()));
+    replaceTestWriteFile(freshPath, "old final bytes");
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, replaceTestExport(QFile::encodeName(freshPath), "new frame"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(freshPath));
+}
+
+/* r4 (class sweep): the finished aside's name is taken by another process before it is renamed over the final (seam stage
+ * 22). The other file is never renamed over the final: the frame fails, the final is absent and that file is kept. */
+TEST(CdngSequenceExport, AFileSwappedOntoTheAsideNameIsNeverRenamedOverTheFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(22);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(finalPath), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+/* r4 (class sweep): another writer publishes its final first, so the closed partial is opened again by name to be copied
+ * into it, and another process has taken that name (seam stage 23). The other file's bytes are never copied: the frame
+ * fails and the other writer's final keeps its bytes. */
+TEST(CdngSequenceExport, AFileSwappedOntoTheClosedPartialIsNeverCopiedIntoAFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(23);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(2, g_replaceTestAddNameCalls);
+    ASSERT_EQ(std::string("other writer's partial"), replaceTestBytes(freshPath));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+/* r4 (class sweep): another process takes the aside name right after the final was moved there (seam stage 24). Its file
+ * is never opened and truncated: the frame fails and that file keeps its bytes. */
+TEST(CdngSequenceExport, AFileSwappedOntoTheAsideNameIsNeverTruncated)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(24);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(finalPath), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+/* r4 (adversary 8b16bb02 A4): the frame is written into the existing final but the partial cannot be removed (seam stage
+ * 25). That is not reported as success: the outcome says a partial is left. */
+TEST(CdngSequenceExport, AReplaceThatLeavesItsPartialBehindIsNotSuccess)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(25);
+    ASSERT_EQ(DNG_COMMIT_PARTIAL_LEFT, replaceTestExport(QFile::encodeName(finalPath), "new frame"));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(std::string("new frame"), replaceTestOnlyPartialBytes(dir.path()));
+}
+
+namespace {
+/* r4 (B1 of all three keys on 2d3ca47a): the static functions of a C source that are called above their first declaration
+ * as one platform compiles it. `windows` picks which side of an `#if _WIN32` style block counts; any other condition
+ * counts as compiled. Comments, strings and directives are left out. */
+QStringList helpersCalledBeforeTheirDeclaration(const QString &source, bool windows)
+{
+    QString text = source;
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    QString code;
+    for( int i = 0; i < text.size(); )
+    {
+        const QChar c = text.at(i);
+        const QChar next = i + 1 < text.size() ? text.at(i + 1) : QChar();
+        if( c == QLatin1Char('/') && ( next == QLatin1Char('*') || next == QLatin1Char('/') ) )
+        {
+            const bool block = next == QLatin1Char('*');
+            const int at = (int)text.indexOf(block ? QStringLiteral("*/") : QStringLiteral("\n"), i + 2);
+            const int end = at < 0 ? (int)text.size() : ( block ? at + 2 : at );
+            for( ; i < end; ++i )
+                if( text.at(i) == QLatin1Char('\n') ) code += QLatin1Char('\n');
+            continue;
+        }
+        if( c == QLatin1Char('"') || c == QLatin1Char('\'') )
+        {
+            for( ++i; i < text.size() && text.at(i) != c && text.at(i) != QLatin1Char('\n'); ++i )
+                if( text.at(i) == QLatin1Char('\\') ) ++i;
+            ++i;
+            code += QLatin1Char('0');
+            continue;
+        }
+        code += c;
+        ++i;
+    }
+    enum { On, Off, Unknown };
+    QList<int> blocks;
+    QHash<QString, int> firstCall, firstDeclaration;
+    const QRegularExpression call(QStringLiteral("\\b([A-Za-z_]\\w*)\\s*\\("));
+    const QRegularExpression declaration(QStringLiteral("^static\\b[^=;{(]*?\\b([A-Za-z_]\\w*)\\s*\\("));
+    const QStringList lines = code.split(QLatin1Char('\n'));
+    bool continued = false;
+    for( int n = 0; n < lines.size(); ++n )
+    {
+        const QString line = lines.at(n).trimmed();
+        const bool directive = continued || line.startsWith(QLatin1Char('#'));
+        if( !continued && directive )
+        {
+            const QString d = line.mid(1).trimmed();
+            if( d.startsWith(QLatin1String("if")) )
+            {
+                const bool aboutWindows = d.contains(QLatin1String("WIN32"));
+                const bool negated = d.startsWith(QLatin1String("ifndef")) || d.contains(QLatin1Char('!'));
+                blocks.append(!aboutWindows ? Unknown : ( negated != windows ? On : Off ));
+            }
+            else if( d.startsWith(QLatin1String("elif")) && !blocks.isEmpty() )
+                blocks.last() = blocks.last() == On ? Off : Unknown;
+            else if( d.startsWith(QLatin1String("else")) && !blocks.isEmpty() )
+                blocks.last() = blocks.last() == On ? Off : ( blocks.last() == Off ? On : Unknown );
+            else if( d.startsWith(QLatin1String("endif")) && !blocks.isEmpty() )
+                blocks.removeLast();
+        }
+        continued = directive && line.endsWith(QLatin1Char('\\'));
+        if( directive || blocks.contains(Off) ) continue;
+        const QRegularExpressionMatch declared = declaration.match(lines.at(n));
+        if( declared.hasMatch() && !firstDeclaration.contains(declared.captured(1)) )
+            firstDeclaration.insert(declared.captured(1), n + 1);
+        QRegularExpressionMatchIterator calls = call.globalMatch(lines.at(n));
+        while( calls.hasNext() )
+        {
+            const QString name = calls.next().captured(1);
+            if( !firstCall.contains(name) ) firstCall.insert(name, n + 1);
+        }
+    }
+    QStringList early;
+    for( auto it = firstDeclaration.constBegin(); it != firstDeclaration.constEnd(); ++it )
+        if( firstCall.value(it.key(), it.value()) < it.value() )
+            early << QStringLiteral("%1 called at line %2, declared at line %3")
+                         .arg(it.key()).arg(firstCall.value(it.key())).arg(it.value());
+    early.sort();
+    return early;
+}
+}
+
+TEST(CdngSequenceExport, EveryStaticHelperOfTheDngWriterIsDeclaredBeforeItsFirstCallOnEveryPlatform)
+{
+    /* controls: the 2d3ca47a shape, and a declaration only the other platform sees, are found; the fix is not */
+    const QString callInElse = QStringLiteral("#if defined(_WIN32) || defined(__WIN32)\nint a(void) { return 0; }\n#else\n"
+                                              "int a(void) { return late(1); }\n#endif\nstatic int late(int x) { return x; }\n");
+    ASSERT_EQ(0, (int)helpersCalledBeforeTheirDeclaration(callInElse, true).size());
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(callInElse, false).size());
+    const QString forward = QStringLiteral("static int late(int x);\n");
+    ASSERT_EQ(0, (int)helpersCalledBeforeTheirDeclaration(forward + callInElse, false).size());
+    const QString forwardOnWindows = QStringLiteral("#ifdef _WIN32\n") + forward + QStringLiteral("#endif\n");
+    ASSERT_EQ(1, (int)helpersCalledBeforeTheirDeclaration(forwardOnWindows + callInElse, false).size());
+    const QString commented = QStringLiteral("/* late(1) */ // late(2)\n") + QStringLiteral("static int late(int x);\n");
+    ASSERT_EQ(0, (int)helpersCalledBeforeTheirDeclaration(commented, false).size());
+
+    QFile file(repo_file_path(QStringLiteral("src/dng/dng.c")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const QString source = QString::fromUtf8(file.readAll());
+    ASSERT_TRUE(source.contains(QStringLiteral("static void dng_seam_add_name(")));
+    ASSERT_EQ(std::string(), helpersCalledBeforeTheirDeclaration(source, true).join(QLatin1String("; ")).toStdString());
+    ASSERT_EQ(std::string(), helpersCalledBeforeTheirDeclaration(source, false).join(QLatin1String("; ")).toStdString());
+}
 
 #ifdef Q_OS_UNIX
 /* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 2a283ffb A1): the same take-away where the aside's path is longer than
