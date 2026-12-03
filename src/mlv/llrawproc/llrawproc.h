@@ -477,7 +477,11 @@ typedef enum
     LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE = 10,
     LLRP_GPU_EXPORT_SKIP_SIZE_MISMATCH = 11,
     LLRP_GPU_EXPORT_SKIP_OUTPUT_ALLOC_FAILED = 12,
-    LLRP_GPU_EXPORT_SKIP_COUNT = 13
+    /* The recon state was refused because the effective Dual-ISO interpolation is
+     * not Mean23 (the CUDA recon runs DISOI_MEAN23 only). Codes are written by number
+     * to the export profile JSON: append new codes only, never renumber. */
+    LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION = 13,
+    LLRP_GPU_EXPORT_SKIP_COUNT = 14
 } llrpGpuExportSkipCode_t;
 
 void llrpGetLastGpuExportTelemetry(llrpGpuExportTelemetry_t * telemetry);
@@ -575,6 +579,20 @@ void llrpResetLastRunTimingForCurrentThread(void);
 void llrpSaveLastRunTimingForCurrentThread(void);
 void llrpRestoreLastRunTimingForCurrentThread(void);
 double llrpGetLastDualIsoMilliseconds(void);
+/* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: whether this thread's last llrawproc run applied dual-ISO.
+ * Thread-local last-run convention, the same reset and save/restore as llrpGetLastDualIsoMilliseconds:
+ * each run entry starts at NOT_ATTEMPTED, a run that enters the dual-ISO block is NOT_APPLIED until its
+ * reconstruction (or preview rowscale) succeeds, then APPLIED. UNKNOWN = no llrawproc run recorded on this
+ * thread since the last llrpResetLastRunTimingForCurrentThread (or none at all). A GPU prepare-only run
+ * counts as APPLIED (its recon state is ready) though no CPU buffer was produced. */
+typedef enum
+{
+    LLRP_DUAL_ISO_OUTCOME_UNKNOWN = 0,
+    LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED = 1,
+    LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED = 2,
+    LLRP_DUAL_ISO_OUTCOME_APPLIED = 3
+} llrpDualIsoOutcome_t;
+int llrpGetLastDualIsoOutcome(void);
 double llrpGetLastChromaSmoothMilliseconds(void);
 /* LLRAWPROC-RESIDUAL-SUBTIMERS-1: the steps inside the llrawproc wall that the
  * seven stage timers above (dark frame .. chroma smooth) do not cover, timed

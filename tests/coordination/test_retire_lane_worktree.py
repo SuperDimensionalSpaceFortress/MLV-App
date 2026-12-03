@@ -4485,6 +4485,11 @@ UNRESOLVED_EXECUTED_SITES = {
          "$script:ClaimRetryReleaseWorker is a { } literal of this file (its only writer), which the AST scans as code: it imports VenueChain.psm1 beside this file and calls "
          "Release-VenueClaim, which deletes the claim file and launches nothing"),
     ],
+    # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-84291577.json A1, adversary-bab29ded.json A2): the row for Invoke-UmRunByHardCutoff's worker runspace in
+    # Wait-VenueQuiet.ps1 ([void]$ps.AddScript($script:UmRunWorker.ToString()), the probe's one um-run call given up on at the caller's -HardCutoffUtc/-HardCutoffTs)
+    # sits in that file's own list further down, beside its identity and telemetry worker rows. Every file has exactly ONE key in this dict: a second key for the
+    # same path is not merged with the first, it silently replaces it (the later literal wins), so a row added under a duplicate key drops every row of the other
+    # list from the census and reports each of those sites as unclassified. Add a new Wait-VenueQuiet.ps1 site to that list, never a second key.
     "tools/profiling/dual-venue/Invoke-VenueStageNightly.ps1": [
         ("[void]$ps.AddScript($Script.ToString())",
          "the same Invoke-Bounded pattern: every caller in this file hands it a { } literal share read, which the AST scans as code"),
@@ -4541,8 +4546,23 @@ UNRESOLVED_EXECUTED_SITES = {
          "and Wait-AttrCudaProcessTreeGone, extracted by a regex from the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1 "
          "($script:VenueProcessTreeModulePath, a literal Join-Path under $PSScriptRoot), which the census scans in its own file. Dot-sourcing them only "
          "defines the two readers (one Win32_Process scan each, Get-CimInstance); nothing here launches a process"),
+        ("[void]$ps.AddScript($script:VenueBoundedJobCompileScript)",
+         "VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2 on 5feffadf; classified r2, adversary A1 on c901ad63): Start-VenueBoundedJobCompile "
+         "runs $script:VenueBoundedJobCompileScript, the single-quoted literal assigned once at top level beside it (its only writer), on a background "
+         "runspace of this process: it Add-Types $script:VenueBoundedJobSource (the single-quoted here-string C# job type just above, CreateJobObjectW / "
+         "TerminateJobObject / QueryInformationJobObject / CloseHandle only) and calls Create / Active / Close once to warm them. It compiles a type and "
+         "opens and closes one empty job object; nothing here launches a process"),
     ],
     "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": [
+        ("[void]$ps.AddScript($script:UmRunWorker.ToString())",
+         "BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-84291577.json A1, adversary-bab29ded.json A2): Invoke-UmRunByHardCutoff runs the probe's one um-run call on a worker "
+         "runspace it gives up on at the caller's -HardCutoffUtc/-HardCutoffTs. $script:UmRunWorker is a { } literal of this file (its only writer), which the AST scans as code: it "
+         "calls um-run.ps1 beside this folder ($umRun) with the probe job this script wrote and the cut waits, the same call the script makes in-process without a hard cutoff, "
+         "and nothing else"),
+        ("[void]$ps.AddScript($script:GateLogAppender.ToString())",
+         "BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 pass 2 (adversary-fbf2a25e.json A1): with a hard cutoff Add-GateLogLineByHardCutoff appends one gate-log line on a worker "
+         "runspace it gives up on at the caller's -HardCutoffUtc/-HardCutoffTs. $script:GateLogAppender is a { } literal of this file (its only writer), which the AST scans as "
+         "code: it calls [IO.File]::AppendAllText on -GateLog (bound at startup to the run's -WorkDir or a .claude-state directory, never a venue share) and launches nothing"),
         ("[void]$pp.AddScript($IdentityWorkerPrelude)",
          "r4 rule V: $IdentityWorkerPrelude is assigned '' at script scope (:733) and read inside Get-IdentWorker, another scope. Empty in "
          "production (and guarded by `if ($IdentityWorkerPrelude)`); only test_dual_venue_evidence.py rewrites that literal in its own "

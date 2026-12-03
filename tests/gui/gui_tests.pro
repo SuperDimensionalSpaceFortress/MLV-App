@@ -27,7 +27,8 @@ SOURCES += \
     $$REPO_ROOT/tests/gui/raw_processing_gpu_preview_stubs.cpp \
     $$REPO_ROOT/tests/gui/gpu_field_telemetry_stub.cpp \
     $$REPO_ROOT/tests/gui/test_gui_smoke.cpp \
-    $$REPO_ROOT/platform/qt/FullscreenControlBar.cpp
+    $$REPO_ROOT/platform/qt/FullscreenControlBar.cpp \
+    $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp
 
 HEADERS += \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
@@ -61,4 +62,6 @@ HEADERS += \
     $$REPO_ROOT/tests/common/repo_paths.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
     $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h \
-    $$REPO_ROOT/platform/qt/FullscreenControlBar.h
+    $$REPO_ROOT/platform/qt/FullscreenControlBar.h \
+    $$REPO_ROOT/platform/qt/GraphicsZoomView.h \
+    $$REPO_ROOT/tests/gui/look_label_lift_view_check.h

@@ -1984,11 +1984,219 @@ class StagedBuildNeverReplacedTests(_PwshCase):
             self.assertIn("'Get-AttrCudaBuildManifestClaimSha256'", text, f"{path.name} does not embed the predicate")
         self.assertIn("Get-AttrCudaBuildManifestClaimSha256", self.VENUE_CHAIN.read_text(encoding="utf-8"))
 
+    # STAGE-JOB-MANIFEST-DLLPAIR-SHA-1: the stage job judges the INCOMING manifest with the leg job's own rule (Assert-AttrCudaBuildManifest) before its first
+    # cache write. Exit 8 / STAGE_REFUSED_INCOMING_MANIFEST sha=<12> reason=<code>; nothing is written and the inbox is left as it was.
+    INCOMING_UNSOUND_DLLPAIR = (
+        ("no dllPairManifestSha256", lambda m: m.pop("dllPairManifestSha256")),
+        ("63 hex", lambda m: m.update(dllPairManifestSha256="b" * 63)),
+        ("64 non-hex", lambda m: m.update(dllPairManifestSha256="g" * 64)),
+        ("null", lambda m: m.update(dllPairManifestSha256=None)),
+        ("a number", lambda m: m.update(dllPairManifestSha256=12345)),
+    )
+
+    def agent_tree(self) -> dict:
+        """Every entry under the agent root (inbox, cache, work, outbox, journals) with its bytes, so 'wrote nothing' is a whole-root statement."""
+        return {str(p.relative_to(self.agent)): (None if p.is_dir() else p.read_bytes()) for p in sorted(self.agent.rglob("*"))}
+
+    def emit_with_swapped_inbox_manifest(self, suffix: str, swap, rebake: bool = True, neutralize_binding: bool = False, skip_arrival_hash: bool = False) -> Path:
+        """Generate a job from a SOUND build, then swap the inbox manifest after generation (the generator refuses a wrong commit and a non-boolean symbol flag at bake time).
+
+        rebake: re-bake $ManifestSha256 to the swapped bytes (else the job still expects the original bytes).
+        neutralize_binding: the pre-lock manifestBinding refusals (exit 5) become prints, so the judge is what is under test.
+        skip_arrival_hash: the pre-lock arrival hash check is stepped over, so swapped bytes reach the judge under the original baked hash."""
+        job = self.emit("ad005766", suffix)
+        inbox_manifest = self.inbox / self.manifest_name
+        old = inbox_manifest.read_bytes()
+        manifest = json.loads(old.decode("utf-8"))
+        raw = swap(manifest)  # a swap edits the dict in place, or returns the raw bytes to put in the inbox instead
+        new = raw if isinstance(raw, bytes) else json.dumps(manifest, indent=4).encode("utf-8")
+        inbox_manifest.write_bytes(new)
+        text = job.read_text(encoding="utf-8")
+        if rebake:
+            line = f"$ManifestSha256 = '{hashlib.sha256(old).hexdigest()}'"
+            self.assertEqual(text.count(line), 1, "the baked manifest sha256 line moved")
+            text = text.replace(line, f"$ManifestSha256 = '{hashlib.sha256(new).hexdigest()}'")
+        if neutralize_binding:
+            self.assertGreaterEqual(text.count("Complete-Failed 5 'manifestBinding' "), 4, "the manifestBinding refusals moved")
+            text = text.replace("Complete-Failed 5 'manifestBinding' ", "Write-Output ")
+        if skip_arrival_hash:
+            self.assertEqual(text.count("if ($manifestActualSha -ne $ManifestSha256) {"), 1, "the arrival hash check moved")
+            text = text.replace("if ($manifestActualSha -ne $ManifestSha256) {", "if ($false) {")
+        job.write_text(text, encoding="utf-8")
+        return job
+
+    def assert_incoming_manifest_refused(self, out: subprocess.CompletedProcess, reason: str, label: str) -> None:
+        self.assertEqual(out.returncode, 8, f"{label}: {out.stdout}\n{out.stderr}")
+        self.assertRegex(out.stdout, rf"(?m)^STAGE_REFUSED_INCOMING_MANIFEST sha={SHA_FIXTURE[:12]} reason={reason}\s*$", label)
+        self.assertIn("RESULT=STAGE_FAILED STEP=incomingManifestJudge EXIT=8", out.stdout, label)
+
+    def test_an_incoming_manifest_with_an_unbound_dll_pair_is_refused_at_stage_time_against_an_empty_cache(self) -> None:
+        # cases (a) and (b) of the card, end to end through the real generator: the leg job refuses each of these as ATTRCUDA_BUILD_MANIFEST_DLLPAIR_UNBOUND AFTER
+        # staging reported success, and the leg is lost. The stage job now says so first, with the leg job's own rule, and writes nothing.
+        for i, (label, mutate) in enumerate(self.INCOMING_UNSOUND_DLLPAIR):
+            with self.subTest(case=label):
+                job = self.emit("ad005766", suffix=f"unsound{i}", mutate=mutate)
+                before = self.agent_tree()
+
+                out = _run_job(job)
+
+                self.assert_incoming_manifest_refused(out, "ATTRCUDA_BUILD_MANIFEST_DLLPAIR_UNBOUND", label)
+                self.assertEqual(self.agent_tree(), before, f"{label}: a refused incoming manifest changed the agent root")
+                self.assertEqual(list(self.cache.iterdir()), [], f"{label}: something reached the cache")
+
+    def test_an_unsound_incoming_manifest_leaves_a_cache_that_holds_a_build_untouched(self) -> None:
+        # The judge runs BEFORE the same-sha guard reads the cache: against a SOUND cached build the guard would say exit 7 (STAGE_REFUSED_STAGED_OTHER_MANIFEST),
+        # against an UNSOUND one it would retire that build and publish the incoming one (exit 0). Both are the incoming manifest's refusal first (exit 8), and
+        # the cached build, sound or not, is left byte for byte.
+        for cache_state in ("sound", "unsound"):
+            for i, (label, mutate) in enumerate(self.INCOMING_UNSOUND_DLLPAIR[:2]):
+                with self.subTest(cache=cache_state, case=label):
+                    for e in list(self.cache.iterdir()):
+                        e.unlink()
+                    first = self.stage("ad005766", suffix=f"first-{cache_state}{i}")
+                    self.assertEqual(first.returncode, 0, f"{first.stdout}\n{first.stderr}")
+                    if cache_state == "unsound":
+                        planted = json.loads((self.cache / self.manifest_name).read_text(encoding="utf-8"))
+                        planted.pop("dllPairManifestSha256")
+                        (self.cache / self.manifest_name).write_text(json.dumps(planted), encoding="utf-8")
+                    job = self.emit("f8fc75a2", suffix=f"second-{cache_state}{i}", mutate=mutate)
+                    cache_before, tree_before = self.snapshot(), self.agent_tree()
+
+                    out = _run_job(job)
+
+                    self.assert_incoming_manifest_refused(out, "ATTRCUDA_BUILD_MANIFEST_DLLPAIR_UNBOUND", f"{cache_state}/{label}")
+                    self.assertEqual(self.snapshot(), cache_before, f"{cache_state}/{label}: the cached build was rewritten")
+                    self.assertEqual(self.agent_tree(), tree_before, f"{cache_state}/{label}: the agent root changed")
+
+    def test_the_judge_itself_refuses_a_wrong_commit_and_a_non_boolean_symbol_flag(self) -> None:
+        # cases (c) and (d) of the card. The generator refuses both at bake time and the emitted job's pre-lock manifestBinding refuses them with exit 5, so a real
+        # stage never reaches the judge with them. The judge is the second line: here the inbox manifest is swapped after generation, its sha256 re-baked, and the
+        # four exit-5 refusals turned into prints, so what refuses is Assert-AttrCudaBuildManifest and nothing else.
+        other_commit = "1" * 40
+        rows = (
+            ("a wrong sourceCommit", lambda m: m.update(sourceCommit=other_commit), "ATTRCUDA_BUILD_MANIFEST_COMMIT_MISMATCH"),
+            ("a non-boolean pendingSymbolPresence", lambda m: m.update(pendingSymbolPresence="yes"), "ATTRCUDA_BUILD_MANIFEST_SYMBOL_PRESENCE_INVALID"),
+            ("an absent pendingSymbolPresence", lambda m: m.pop("pendingSymbolPresence"), "ATTRCUDA_BUILD_MANIFEST_SYMBOL_PRESENCE_INVALID"),
+        )
+        for i, (label, swap, reason) in enumerate(rows):
+            with self.subTest(case=label):
+                job = self.emit_with_swapped_inbox_manifest(f"judge{i}", swap, neutralize_binding=True)
+                before = self.agent_tree()
+
+                out = _run_job(job)
+
+                self.assert_incoming_manifest_refused(out, reason, label)
+                self.assertEqual(self.agent_tree(), before, f"{label}: a refused incoming manifest changed the agent root")
+                self.assertEqual(list(self.cache.iterdir()), [], f"{label}: something reached the cache")
+
+    def test_an_incoming_manifest_that_is_not_the_judged_bytes_is_never_read_as_sound(self) -> None:
+        # Not a content verdict: the inbox bytes differ from the baked sha256 at the judge (the arrival check is stepped over here, standing in for a swap after it).
+        # Assert-AttrCudaBuildManifest hashes the bytes it parses against -ExpectedSha256 and says SHA_MISMATCH; the job refuses as unreadable (exit 7), never as sound and
+        # never with the content code (exit 8). This is also what makes the judged bytes the published bytes: the publish copy is verified against the same baked sha256.
+        job = self.emit_with_swapped_inbox_manifest("judge-bytes", lambda m: None, rebake=False, skip_arrival_hash=True)
+        before = self.agent_tree()
+
+        out = _run_job(job)
+
+        self.assertEqual(out.returncode, 7, f"{out.stdout}\n{out.stderr}")
+        self.assertRegex(out.stdout, rf"(?m)^STAGE_REFUSED_INCOMING_UNREADABLE sha={SHA_FIXTURE[:12]} ATTRCUDA_BUILD_MANIFEST_SHA_MISMATCH ")
+        self.assertIn("RESULT=STAGE_FAILED STEP=incomingManifestJudge EXIT=7", out.stdout)
+        self.assertNotIn("STAGE_REFUSED_INCOMING_MANIFEST", out.stdout)
+        self.assertEqual(self.agent_tree(), before)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_an_arrived_manifest_that_is_not_json_is_a_typed_refusal_before_the_lock(self) -> None:
+        # SIBLING_SWEEP OPEN of r1 (stage job :330): the arrival read of the manifest was an uncaught ConvertFrom-Json, so an inbox manifest swapped to unparseable JSON
+        # with a re-baked sha256 died untyped (exit 1, no RESULT line). It is the existing manifestBinding refusal now (exit 5), typed, writing nothing.
+        job = self.emit_with_swapped_inbox_manifest("not-json", lambda m: b"{ this is not json", skip_arrival_hash=False)
+        before = self.agent_tree()
+
+        out = _run_job(job)
+
+        self.assertEqual(out.returncode, 5, f"{out.stdout}\n{out.stderr}")
+        self.assertIn("RESULT=STAGE_FAILED STEP=manifestBinding EXIT=5", out.stdout)
+        self.assertEqual(self.agent_tree(), before)
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_an_inbox_manifest_consumed_while_the_job_waited_on_the_lock_is_judged_in_the_cache(self) -> None:
+        # Two stagers of one sha and one set of bytes share the inbox names; the one that waited on the lock finds the other has published and consumed them.
+        # The inbox manifest is removed here after the pre-lock checks (exactly what the first stager's inboxCleanup does). With the same bytes in the cache the judge
+        # reads them there (pinned by the baked sha256) and the guard reuses them: exit 0. With nothing in the cache there are no bytes to judge: exit 7, nothing written.
+        first = self.stage("ad005766", suffix="published")
+        self.assertEqual(first.returncode, 0, f"{first.stdout}\n{first.stderr}")
+        for label, cache_holds_it in (("the cache holds the same bytes", True), ("the cache holds nothing", False)):
+            with self.subTest(case=label):
+                if not cache_holds_it:
+                    for e in list(self.cache.iterdir()):
+                        e.unlink()
+                job = self.emit("ad005766", suffix="consumed-" + ("reuse" if cache_holds_it else "empty"))
+                text = job.read_text(encoding="utf-8")
+                self.assertEqual(text.count("$StepLog['manifestBinding'] = 0\n"), 1)
+                job.write_text(text.replace("$StepLog['manifestBinding'] = 0\n", "$StepLog['manifestBinding'] = 0\nRemove-Item -LiteralPath $manifestSide -Force\n"), encoding="utf-8")
+                cache_before = self.snapshot()
+
+                out = _run_job(job)
+
+                self.assertEqual(self.snapshot(), cache_before, f"{label}: the cache changed")
+                if cache_holds_it:
+                    self.assertEqual(out.returncode, 0, f"{out.stdout}\n{out.stderr}")
+                    self.assertRegex(out.stdout, rf"(?m)^STAGE_REUSED_EXISTING sha={SHA_FIXTURE[:12]} ")
+                else:
+                    self.assertEqual(out.returncode, 7, f"{out.stdout}\n{out.stderr}")
+                    self.assertRegex(out.stdout, rf"(?m)^STAGE_REFUSED_INCOMING_UNREADABLE sha={SHA_FIXTURE[:12]} ATTRCUDA_BUILD_MANIFEST_MISSING ")
+                    self.assertIn("RESULT=STAGE_FAILED STEP=incomingManifestJudge EXIT=7", out.stdout)
+
+    def test_the_incoming_manifest_judge_sits_between_the_lock_rebind_and_the_cache_read(self) -> None:
+        text = STAGE_GENERATOR.read_text(encoding="utf-8")
+        template = text[text.index("$template = @'"):]
+        rebind = template.index("$AgentRoot = [string]$StageLock.root")
+        judge_call = "Assert-AttrCudaBuildManifest -Path $judgePath -ExpectedSha256 $ManifestSha256 -ExpectedSourceCommit $SourceCommit"
+        judge = template.index(judge_call)
+        guard = template.index("if (Test-Path -LiteralPath $manifestCachePath) {")
+        paths_rebuilt = template.index('$manifestPartialPath = Assert-AttrCudaDirectChild -Root $Cache -Path (Join-Path $Cache "$ManifestName.partial")', rebind)
+        # after the lock is held and the paths are rebuilt on the locked root, before the guard reads the cache
+        self.assertLess(paths_rebuilt, judge)
+        self.assertLess(judge, guard)
+        region = template[judge:guard]
+        # the leg job's own rule, never a second parser of build.json; the new code is used once and nowhere else in the script
+        self.assertNotIn("ConvertFrom-Json", region)
+        self.assertEqual(template.count(judge_call), 1)
+        self.assertEqual(template.count("Complete-Failed 8 "), 1)
+        self.assertIn("STAGE_REFUSED_INCOMING_MANIFEST sha=", region)
+        self.assertIn("'incomingManifestJudge'", region)
+        # adversary A1 (34f21923): the inbox probe that picks the judged path is inside the try, so an access error there is the typed unreadable refusal (exit 7),
+        # not an untyped terminating error under $ErrorActionPreference = 'Stop'
+        probe = template.index("Test-Path -LiteralPath $manifestSide -PathType Leaf)) { $judgePath", rebind)
+        try_open = template.rindex("try {", rebind, judge)
+        self.assertLess(try_open, probe, "the inbox probe runs outside the judge's try")
+        self.assertLess(probe, judge)
+        self.assertNotIn("} catch", template[try_open:judge], "the try that holds the probe closes before the judge call")
+        # nothing is written to the cache, the work tree or the outbox before the judge
+        before = template[:judge]
+        for writer in ("Publish-AttrCudaFileCopy -", "Publish-AttrCudaFileMove -", "New-AttrCudaDirectory -", "New-AttrCudaOwnedRoot -", "Remove-AttrCudaInputFileByContent -"):
+            self.assertNotIn(writer, before, f"{writer.strip(' -')} runs before the incoming manifest is judged")
+
+    def test_a_sound_incoming_manifest_is_still_staged(self) -> None:
+        # the control of the table above: the judge refuses nothing the leg job accepts
+        out = self.stage("ad005766")
+        self.assertEqual(out.returncode, 0, f"{out.stdout}\n{out.stderr}")
+        self.assertNotIn("STAGE_REFUSED_INCOMING_MANIFEST", out.stdout)
+        self.assertEqual(self.manifest_sha(), hashlib.sha256((self.tmp / "build-ad005766" / self.manifest_name).read_bytes()).hexdigest())
+
     def test_a_staged_build_the_leg_job_refuses_for_its_dll_pair_binding_is_replaced(self) -> None:
         # adversary A3 (b47fcfbc): Assert-AttrCudaBuildManifest refuses a build.json with no dllPairManifestSha256 (DLLPAIR_UNBOUND), so no leg can
         # run it; a corrected stage must be able to replace it, not be refused.
-        first = self.stage("ad005766", mutate=lambda m: m.pop("dllPairManifestSha256"))
+        # STAGE-JOB-MANIFEST-DLLPAIR-SHA-1: the unsound manifest can no longer ARRIVE through a stage (the stage job refuses it, exit 8, before its first cache write); it is
+        # planted in the cache below, the way an older stage job left it, and the corrected stage replaces it exactly as before.
+        refused = self.stage("ad005766", suffix="refused", mutate=lambda m: m.pop("dllPairManifestSha256"))
+        self.assertEqual(refused.returncode, 8, f"{refused.stdout}\n{refused.stderr}")
+        self.assertRegex(refused.stdout, rf"(?m)^STAGE_REFUSED_INCOMING_MANIFEST sha={SHA_FIXTURE[:12]} reason=ATTRCUDA_BUILD_MANIFEST_DLLPAIR_UNBOUND\s*$")
+        self.assertEqual(list(self.cache.iterdir()), [], "a refused incoming manifest reached the cache")
+        first = self.stage("ad005766")
         self.assertEqual(first.returncode, 0, f"{first.stdout}\n{first.stderr}")
+        planted = json.loads((self.cache / self.manifest_name).read_text(encoding="utf-8"))
+        planted.pop("dllPairManifestSha256")
+        (self.cache / self.manifest_name).write_text(json.dumps(planted), encoding="utf-8")
 
         second = self.stage("f8fc75a2", suffix="repair")
 
@@ -7202,8 +7410,15 @@ class DisplayWakeKeepAlivePerTickScreensaverGateTests(unittest.TestCase):
         self.tmp = _long_path(Path(self._tmp.name))
         self.addCleanup(self._tmp.cleanup)
 
+    # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1: a generous bound that only ever fails closed. The
+    # helper no longer sleeps a fixed wall-clock margin before Stop- (that raced the loop on slow
+    # hosted runners: Stop- reads .nudgeState BEFORE it stops the loop, and a nudge tick bumps
+    # .count before its up-to-2s post-nudge poll publishes .failureCount, so a 4500ms margin read
+    # nudgeCount=1 failureCount=0 on run 46394126118). It waits for COMPLETED ticks instead.
+    _COMPLETED_TICK_DEADLINE_MS = 60000
+
     def _run_with_probe_overrides(self, *, running_script: str, secure_script: str,
-                                   interval_seconds: int = 1, sleep_ms: int = 1500) -> dict:
+                                   interval_seconds: int = 1, completed_ticks: int = 1) -> dict:
         extract_script = self.tmp / "extract.ps1"
         extract_script.write_text(
             "$ErrorActionPreference = 'Stop'\n"
@@ -7232,13 +7447,36 @@ class DisplayWakeKeepAlivePerTickScreensaverGateTests(unittest.TestCase):
                 # own tests, SessionLockedKeepAliveTests).
                 "function Get-AttrCudaSessionLocked { $false }\n"
                 f"$h = Start-AttrCudaDisplayWakeKeepAlive -IntervalSeconds {interval_seconds}\n"
-                f"Start-Sleep -Milliseconds {sleep_ms}\n"
+                # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1: a counted step, not a wall-clock margin.
+                # Every tick branch writes successCount or failureCount as its LAST step, so their
+                # sum is the number of fully published ticks.
+                "$waitClock = [System.Diagnostics.Stopwatch]::StartNew()\n"
+                "$waitTimedOut = $false\n"
+                f"while (([int]$h.nudgeState.successCount + [int]$h.nudgeState.failureCount) -lt {completed_ticks}) {{\n"
+                f"    if ($waitClock.ElapsedMilliseconds -ge {self._COMPLETED_TICK_DEADLINE_MS}) {{ $waitTimedOut = $true; break }}\n"
+                "    Start-Sleep -Milliseconds 50\n"
+                "}\n"
+                # Quiesce: stop the loop and wait for any in-flight later tick to finish publishing,
+                # so Stop- reads settled counters (it reads them before its own stopEvent.Set()).
+                "$quiesced = $false\n"
+                "if ($h.stopEvent -and $h.asyncResult) {\n"
+                "    $h.stopEvent.Set()\n"
+                f"    $quiesced = $h.asyncResult.AsyncWaitHandle.WaitOne({self._COMPLETED_TICK_DEADLINE_MS})\n"
+                "}\n"
                 "$r = Stop-AttrCudaDisplayWakeKeepAlive -Handle $h\n"
+                "$r['waitTimedOut'] = $waitTimedOut\n"
+                "$r['quiesced'] = $quiesced\n"
+                "$r['waitedMilliseconds'] = $waitClock.ElapsedMilliseconds\n"
                 f"[IO.File]::WriteAllText('{(self.tmp / 'r.json')}', ($r | ConvertTo-Json -Depth 5))\n"
             )
         proc = _run_pwsh_file(probe_script)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads((self.tmp / "r.json").read_text(encoding="utf-8"))
+        result = json.loads((self.tmp / "r.json").read_text(encoding="utf-8"))
+        # Fail closed: a loop that never completed the counted ticks (or never stopped) is a red
+        # test with the whole result in the message, never a pass on whatever was read.
+        self.assertIs(result["waitTimedOut"], False, result)
+        self.assertIs(result["quiesced"], True, result)
+        return result
 
     def test_secure_screensaver_mid_leg_blocks_injection_and_is_typed(self) -> None:
         result = self._run_with_probe_overrides(running_script="$true", secure_script="$true")
@@ -7271,15 +7509,28 @@ class DisplayWakeKeepAlivePerTickScreensaverGateTests(unittest.TestCase):
         # $null, thread joined). Because Get-AttrCudaScreensaverRunning is stubbed to ALWAYS read
         # running=true, the post-nudge confirmation can never see a $false -- exactly the "SendInput
         # delivered but the screen saver never actually reacted" class fable's r2 hardening targets.
-        # sleep_ms=4500 gives margin over the worst case per tick (1s interval wait + the up-to-2s
-        # bounded post-nudge poll, which always maxes out here since running never reads $false) so
-        # the first tick's failureCount write is not still in flight when Stop- reads it.
-        result = self._run_with_probe_overrides(
-            running_script="$true", secure_script="$false", sleep_ms=4500)
+        # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1: the helper waits for a COMPLETED tick (the
+        # up-to-2s post-nudge poll always maxes out here, since running never reads $false) rather
+        # than a fixed 4500ms margin that a slow runner overran.
+        result = self._run_with_probe_overrides(running_script="$true", secure_script="$false")
         self.assertGreaterEqual(result["nudgeCount"], 1)
         self.assertEqual(result["successCount"], 0)
         self.assertGreater(result["failureCount"], 0)
         self.assertIn("ATTRCUDA_KEEPALIVE_STILL_RUNNING", result["lastError"])
+
+    def test_still_running_is_still_counted_when_every_running_probe_stalls(self) -> None:
+        # CI-FLAKE-KEEPALIVE-STILL-RUNNING-NUDGE-1 regression: a slow runner, reproduced. Each
+        # running read stalls 1500ms (inside the 3000ms probe bound, so it still answers $true),
+        # which pushes the first tick's failureCount write past the old fixed 4500ms margin: the
+        # old helper read nudgeCount=1 failureCount=0 here, the hosted failure of run 46394126118.
+        # The counted wait must still see the failure counted, and no success.
+        result = self._run_with_probe_overrides(
+            running_script="Start-Sleep -Milliseconds 1500; $true", secure_script="$false")
+        self.assertGreaterEqual(result["nudgeCount"], 1)
+        self.assertEqual(result["successCount"], 0)
+        self.assertGreater(result["failureCount"], 0)
+        self.assertIn("ATTRCUDA_KEEPALIVE_STILL_RUNNING", result["lastError"])
+        self.assertGreater(result["waitedMilliseconds"], 4500)
 
 
 # --------------------------------------------------------------------------------------------

@@ -1096,10 +1096,10 @@ TEST(LookAssistFilmGrade, DumpTablesWhenAsked)
     }
 }
 
-TEST(LookAssistFilmGrade, FilmKeepsTheBalanceAndCinematicsToneOnTheFixtures)
+TEST(LookAssistFilmGrade, FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures)
 {
     // Same analysis, same scene verdict, same white balance and exposure as Classic (master's rows); the five tone
-    // sliders are Cinematic's (Classic + the one table); the receipt carries the scene's Film curve; the headless (CDNG)
+    // sliders are Classic + Film's own row (LOOK-ASSIST-FLAVOR-DISTINCT-1; they were Cinematic's); the receipt carries the scene's Film curve; the headless (CDNG)
     // picture is master's byte for byte (headless never pushes the curve); reported on the applied line and receipt.
     FlavorEnv env( "film" );
     for( const FixtureCase &c : fixtureCases() )
@@ -1119,7 +1119,7 @@ TEST(LookAssistFilmGrade, FilmKeepsTheBalanceAndCinematicsToneOnTheFixtures)
         ASSERT_EQ( classic.value( QStringLiteral("tint") ), film.value( QStringLiteral("tint") ) );
         ASSERT_EQ( classic.value( QStringLiteral("exp") ), film.value( QStringLiteral("exp") ) );
         ASSERT_EQ( classic.value( QStringLiteral("chromaSmooth") ), film.value( QStringLiteral("chromaSmooth") ) );
-        const LookAssistFlavorDeltas d = lookAssistCinematicDeltasForScene( sceneByName( scene ) );
+        const LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( sceneByName( scene ), LookAssistFlavor::Film );
         ASSERT_EQ( clampInt( -100, classic.value( QStringLiteral("contrast") ) + d.contrast, 100 ), film.value( QStringLiteral("contrast") ) );
         ASSERT_EQ( clampInt( 0, classic.value( QStringLiteral("pivot") ) + d.pivot, 100 ), film.value( QStringLiteral("pivot") ) );
         ASSERT_EQ( clampInt( -100, classic.value( QStringLiteral("shadows") ) + d.shadows, 100 ), film.value( QStringLiteral("shadows") ) );
@@ -1341,7 +1341,9 @@ TEST(LookAssistFilmGrade, FilmIsADifferentGradedPictureFromCinematic)
         filmAgain = run( c, true, true );
     }
     ASSERT_TRUE( cine.ok && film.ok && filmAgain.ok );
-    ASSERT_TRUE( film.receipt == cine.receipt );            // the same sliders: the difference is the grade
+    // LOOK-ASSIST-FLAVOR-DISTINCT-1: Film no longer lays Cinematic's tone row, so its sliders differ too (each flavor's
+    // sliders are pinned as Classic + its own row by FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures).
+    ASSERT_TRUE( film.receipt != cine.receipt );
     ASSERT_TRUE( film.sha256 != cine.sha256 );
     ASSERT_TRUE( film.sha256 == filmAgain.sha256 );
 }
@@ -1605,15 +1607,22 @@ TEST(LookAssistFlavorsFixture, Vision50dIsCrisperAndRicherThanCinematic)
         ASSERT_TRUE( row.vision.appliedLine.endsWith( QStringLiteral(" flavor=vision50d grade=vision50d-v1") ) );
         ASSERT_TRUE( row.vision.flavorOnReceipt == QLatin1String( "vision50d" ) );
         ASSERT_TRUE( row.vision.gradationCurve == QLatin1String( kVision50dCurve ) );
-        // F1
+        // F1 (LOOK-ASSIST-FLAVOR-DISTINCT-1): the same solve -- exposure, temperature and tint are Cinematic's exactly --
+        // with Vision50d's own tone row, whose vibrance carries D, laid over the same Classic preset Cinematic's row is.
         ASSERT_EQ( row.cine.exposure, row.vision.exposure );
         ASSERT_EQ( row.cine.temperature, row.vision.temperature );
         ASSERT_EQ( row.cine.tint, row.vision.tint );
-        ASSERT_EQ( row.cine.contrast, row.vision.contrast );
-        ASSERT_EQ( row.cine.pivot, row.vision.pivot );
-        ASSERT_EQ( row.cine.shadows, row.vision.shadows );
-        ASSERT_EQ( row.cine.highlights, row.vision.highlights );
-        ASSERT_EQ( clampInt( -100, row.cine.vibrance + D, 100 ), row.vision.vibrance );
+        {
+            const LookAssistScene scene = sceneByName( appliedField( row.vision.appliedLine, QStringLiteral("scene") ) );
+            const LookAssistFlavorDeltas c = lookAssistCinematicDeltasForScene( scene );
+            const LookAssistFlavorDeltas v = lookAssistFlavorDeltasForScene( scene, LookAssistFlavor::Vision50d );
+            ASSERT_TRUE( v.vibrance >= c.vibrance + D );
+            ASSERT_EQ( clampInt( -100, row.cine.contrast - c.contrast + v.contrast, 100 ), row.vision.contrast );
+            ASSERT_EQ( clampInt( 0, row.cine.pivot - c.pivot + v.pivot, 100 ), row.vision.pivot );
+            ASSERT_EQ( clampInt( -100, row.cine.shadows - c.shadows + v.shadows, 100 ), row.vision.shadows );
+            ASSERT_EQ( clampInt( -100, row.cine.highlights - c.highlights + v.highlights, 100 ), row.vision.highlights );
+            ASSERT_EQ( clampInt( -100, row.cine.vibrance - c.vibrance + v.vibrance, 100 ), row.vision.vibrance );
+        }
         // F2
         ASSERT_TRUE( row.v.spread - row.c.spread >= 2.0 );
         // F3

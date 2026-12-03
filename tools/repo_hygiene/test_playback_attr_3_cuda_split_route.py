@@ -847,6 +847,7 @@ class OwnerDecisionOrderingAstTests(unittest.TestCase):
             "$repoRootIndex = -1\n"
             "$resolverCallIndex = -1\n"
             "$ownerAgentRootIndex = -1\n"
+            "$lookFlavorIndex = -1\n"
             "for ($i = 0; $i -lt $statements.Count; $i++) {\n"
             "    $stmt = $statements[$i]\n"
             "    if ($stmt -is [System.Management.Automation.Language.FunctionDefinitionAst]) { continue }\n"
@@ -869,10 +870,12 @@ class OwnerDecisionOrderingAstTests(unittest.TestCase):
             "    # post-resolver AgentRoot check -- the fixture arm's own copy lives earlier, nested\n"
             "    # inside the owner/fixture flag-refusal if/else.\n"
             "    if ($stmt.Extent.Text -like '*PLAYBACK_ATTR3_AGENTROOT_INVALID*') { $ownerAgentRootIndex = $i }\n"
+            "    # LOOK-ASSIST-FLAVOR-DISTINCT-1 r7: the -LookFlavor canonical refusal's own statement.\n"
+            "    if ($lookFlavorIndex -lt 0 -and $stmt.Extent.Text -like '*LOOK_FLAVOR_NOT_CANONICAL*') { $lookFlavorIndex = $i }\n"
             "}\n"
             "[pscustomobject]@{ forbiddenIndex = $forbiddenIndex; throwIndex = $throwIndex; "
             "repoRootIndex = $repoRootIndex; resolverCallIndex = $resolverCallIndex; "
-            "ownerAgentRootIndex = $ownerAgentRootIndex } | ConvertTo-Json -Compress\n"
+            "ownerAgentRootIndex = $ownerAgentRootIndex; lookFlavorIndex = $lookFlavorIndex } | ConvertTo-Json -Compress\n"
         )
         with tempfile.TemporaryDirectory(prefix="attr3-ast-order-") as tmp:
             script_path = Path(tmp) / "census.ps1"
@@ -920,6 +923,43 @@ class OwnerDecisionOrderingAstTests(unittest.TestCase):
             census["ownerAgentRootIndex"],
             "the owner arm's AgentRoot validation precedes the resolver invocation",
         )
+
+    def test_the_look_flavor_canonical_refusal_follows_the_whole_owner_decision(self) -> None:
+        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r7 (hosted CI red on 74d6c336): the -LookFlavor canonical check
+        # was a top-level statement ahead of the owner-footage CLIPPATH refusal, which made it the first
+        # throw-capable statement. It must run after the flag refusals (throwIndex), RepoRoot resolution,
+        # the resolver call and the owner arm's AgentRoot check, so none of those refusals is ever masked
+        # by a flavor refusal. The consent pin (FirstThrowCapableStatementAstTests) is not weakened.
+        census = self._census()
+        self.assertGreaterEqual(census["lookFlavorIndex"], 0, "LOOK_FLAVOR_NOT_CANONICAL statement not found")
+        for name in ("throwIndex", "repoRootIndex", "resolverCallIndex", "ownerAgentRootIndex"):
+            self.assertGreaterEqual(census[name], 0, name)
+            self.assertLess(census[name], census["lookFlavorIndex"], f"the LookFlavor refusal precedes {name}")
+        # and it still runs before the module import / embedded-function extraction and everything built on $LookFlavor
+        self.assertGreaterEqual(census["forbiddenIndex"], 0)
+        self.assertLess(census["lookFlavorIndex"], census["forbiddenIndex"])
+
+    def test_a_bad_look_flavor_does_not_mask_the_owner_clippath_refusal(self) -> None:
+        # Behavioural twin: an owner id with a typed -ClipPath AND a non-canonical flavor reports the consent refusal.
+        import tempfile
+
+        if PWSH is None:
+            self.skipTest("pwsh is not on PATH")
+        head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "owner-badflavor.job.ps1"
+            proc = subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ATTRIBUTION_JOB),
+                 "-SourceCommit", head, "-BuildManifestSha256", "0" * 64, "-ClipId", "M16-1243",
+                 "-ClipPath", "C:\\synthetic-cache\\M16-1243", "-ForceLookAssist", "-ContactSheet",
+                 "-LookFlavor", "ALEXA\u200b", "-OutFile", str(out_file)],
+                capture_output=True, text=True,
+            )
+            text = normalize_pwsh_message_text(proc.stdout + proc.stderr)
+            self.assertNotEqual(proc.returncode, 0, text)
+            self.assertIn("PLAYBACK_ATTR3_CLIPPATH_REFUSED", text)
+            self.assertNotIn("LOOK_FLAVOR_NOT_CANONICAL", text)
+            self.assertFalse(out_file.exists())
 
 
 class FirstThrowCapableStatementAstTests(unittest.TestCase):

@@ -53,6 +53,17 @@ enum { MLV_STAGE_TIMING_SNAPSHOT_CAPACITY = 32 };
  * once per clip on its last frame (src/batch/BatchRunner.cpp). Every caller notes them only while
  * mlv_stage_timing_enabled(): the note functions below write the snapshot before they check the flag. */
 #define MLV_STAGE_LLRAWPROC_DUAL_ISO  "llrawproc_dual_iso"
+/* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: whether that llrawproc run applied dual-ISO (llrpGetLastDualIsoOutcome,
+ * llrawproc.h). A marker record, not a timing: ms is always 0.000. Exactly one is written right after each
+ * llrawproc_dual_iso record (video_mlv.c mlv_note_llrawproc_stage_group, one write with it: mlv_stage_timing_note_group
+ * below); none when the outcome is UNKNOWN. */
+#define MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED        "llrawproc_dual_iso_applied"
+#define MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_APPLIED    "llrawproc_dual_iso_not_applied"
+#define MLV_STAGE_LLRAWPROC_DUAL_ISO_NOT_ATTEMPTED  "llrawproc_dual_iso_not_attempted"
+/* r5 (adversary 22d1a0a7 A1): the render-decode mark. One 0.000 record written right after the outcome marker, and
+ * only for a llrawproc run made while the render's getMlvProcessedFrame16 entry is on this thread (video_mlv.c). A cache
+ * prefetch thread never enters that entry, so its runs carry no mark: the reader binds a frame's outcome to the marked run. */
+#define MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER         "llrawproc_dual_iso_render"
 #define MLV_STAGE_EXPORT_SCALE        "export_scale"
 #define MLV_STAGE_EXPORT_PIPE_WRITE   "export_pipe_write"
 #define MLV_STAGE_EXPORT_PIPE_DRAIN   "export_pipe_drain"
@@ -222,6 +233,48 @@ static inline void mlv_stage_timing_note_elapsed(const char * stage, uint64_t fr
     FILE * stream = mlv_stage_timing_stream();
     fprintf(stream, "[mlv-stage-timing] frame=%llu stage=%s ms=%.3f\n",
             (unsigned long long)frameIndex, stage, elapsed_ms);
+    fflush(stream);
+}
+
+/* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): records that the reader reads by their
+ * ADJACENCY (video_mlv.c: one llrawproc run's llrawproc, llrawproc_dual_iso, outcome marker and render mark) are written
+ * as ONE unit. Each record is formatted into a local buffer, and the buffer goes to the stream in a single fwrite,
+ * which the C runtime runs under the stream's own lock. A record another thread writes to that stream therefore lands
+ * before or after the group, never inside it. No lock is held across any work but that one write. The record text is
+ * the note functions' text above (a stage name is at most 47 characters, the snapshot's limit), so the reader sees the
+ * same lines in the same order. Snapshots are written as each note writes them, before the enabled check. */
+enum { MLV_STAGE_TIMING_GROUP_CAPACITY = 4, MLV_STAGE_TIMING_GROUP_RECORD_BYTES = 512 };
+
+typedef struct
+{
+    const char * stage;
+    double elapsed_ms;
+} mlv_stage_timing_record_t;
+
+static inline void mlv_stage_timing_note_group(uint64_t frameIndex, const mlv_stage_timing_record_t * records, int count)
+{
+    if (!records || count <= 0) return;
+    if (count > MLV_STAGE_TIMING_GROUP_CAPACITY) count = MLV_STAGE_TIMING_GROUP_CAPACITY;
+    for (int index = 0; index < count; ++index)
+    {
+        mlv_stage_timing_note_snapshot(records[index].stage, frameIndex, records[index].elapsed_ms);
+    }
+    if (!mlv_stage_timing_enabled()) return;
+    /* 512 bytes per record holds the longest one (418): 37 fixed characters, 20 frame digits, 47 stage characters and
+     * %.3f of the largest double (a sign, 309 integer digits, a point and 3 decimals). */
+    char text[MLV_STAGE_TIMING_GROUP_CAPACITY * MLV_STAGE_TIMING_GROUP_RECORD_BYTES];
+    size_t used = 0;
+    for (int index = 0; index < count; ++index)
+    {
+        if (!records[index].stage || !records[index].stage[0]) continue;
+        const int length = snprintf(text + used, sizeof(text) - used, "[mlv-stage-timing] frame=%llu stage=%.47s ms=%.3f\n",
+                                    (unsigned long long)frameIndex, records[index].stage, records[index].elapsed_ms);
+        if (length < 0 || (size_t)length >= sizeof(text) - used) break;   /* unreachable by the bound above */
+        used += (size_t)length;
+    }
+    if (used == 0) return;
+    FILE * stream = mlv_stage_timing_stream();
+    fwrite(text, 1, used, stream);
     fflush(stream);
 }
 

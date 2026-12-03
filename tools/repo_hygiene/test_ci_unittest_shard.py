@@ -202,7 +202,8 @@ MAX_CAP_SHARE_USED = 0.85
 # workflow `run:` step. A change of either count has to change these constants in the same commit as
 # the workflow and the heavy set.
 WINDOWS_LIGHT_SHARDS = 7
-WINDOWS_HEAVY_PARTS = 14
+# CI-TESTS-WALL-TIME-1: 14 -> 23 with the windows rows re-derived from hosted logs (see ci_unittest_heavy_set.json).
+WINDOWS_HEAVY_PARTS = 23
 # CI-UBUNTU-UNITTEST-SHARD-HEADROOM-1: the ubuntu analogue. Three light shards held 1274 s of weight each
 # (hosted jobs measured 14.5-30.3 min, median 18 / 20.6 / 22.1 min for shards 1-3, 20 runs), so shard 3/4
 # hit its 30 min cap on #928 71ef6f07 (job 140856692786). The ubuntu suite weighs 3822 s, so six light
@@ -768,7 +769,9 @@ class HeavySetTests(unittest.TestCase):
         # One step runs the tool, on the matrix's own part, unconditionally.
         self.assertEqual(plain.count("ci_unittest_shard"), 1)
         self.assertIn(f"        run: {HEAVY_RUN}\n", job)
-        self.assertNotRegex(plain, r"(?m)^\s+if:")
+        # Its only condition is the dispatch-order gate (CI-TESTS-WALL-TIME-1); no step is conditional.
+        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", plain),
+                         ["    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"])
         self.assertNotRegex(plain, r"--heavy-part\s+(?!\$\{\{ matrix\.part \}\})")
         self.assertIn("    runs-on: windows-latest\n", job)
 

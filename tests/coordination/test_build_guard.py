@@ -8,6 +8,7 @@ needed. The last class is the hygiene pin: CLAUDE.md and the routed launchers mu
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -58,19 +59,26 @@ def _env(exempt=None, heavy_slot: Path = NO_HEAVY_SLOT, extra: dict = None) -> d
     for name in [name for name in env if name.upper().startswith("STUB_HEAVY_SLOT_")]:
         del env[name]
     env["MLV_HEAVY_SLOT_CMD"] = str(heavy_slot)
+    # The one explicit test-only switch that lets -HostLogicalProcessors / -PerJobPeakGB LOOSEN the job count (adversary 656d1dde-A1):
+    # on for every guard these tests start, off only in the cases that prove the public path (extra value None removes a variable).
+    env["MLV_BUILD_GUARD_TEST_SEAM"] = "1"
     if exempt is not None:
         env["MLV_BUILD_GUARD_EXEMPT"] = exempt
-    env.update(extra or {})
+    for name, value in (extra or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
     return env
 
 
-def _ps(args: list, timeout: int = 90, exempt_env=None) -> subprocess.CompletedProcess:
+def _ps(args: list, timeout: int = 90, exempt_env=None, env_extra=None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=_env(exempt_env),
+        env=_env(exempt_env, extra=env_extra),
         check=False,
     )
 
@@ -97,9 +105,31 @@ def _write_argv_echo(tmp_path: Path) -> Path:
     return script
 
 
-def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -> subprocess.CompletedProcess:
+# En dash, em dash, horizontal bar: built from code points so this file stays ASCII.
+_PS_UNICODE_DASHES = (chr(0x2013), chr(0x2014), chr(0x2015))
+
+
+def _default_host_procs(*caller_args) -> list:
+    # PowerShell parameter names are case-insensitive: a caller's own -hostlogicalprocessors replaces the default and is never doubled
+    # (adversary pass 4 A3, which named the case-sensitive check and its sibling helpers).
+    # PowerShell also binds any unambiguous prefix of a parameter name, and -Name:value as one token (adversary pass 6 A3): "-ho" is the
+    # shortest prefix that only this parameter has (-HeavySlot* share "-he", and nothing else starts with "-ho").
+    def _is_host_procs(arg) -> bool:
+        # PowerShell also accepts an en dash, an em dash or a horizontal bar as the parameter's leading dash (adversary c8a3bc0d-A2).
+        name = str(arg).lower().split(":", 1)[0]
+        name = "-" + name[1:] if name[:1] in _PS_UNICODE_DASHES else name
+        return len(name) >= 3 and "-hostlogicalprocessors".startswith(name)
+
+    given = any(_is_host_procs(a) for args in caller_args for a in args)
+    return [] if given else ["-HostLogicalProcessors", "32"]
+
+
+def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None, env_extra=None) -> subprocess.CompletedProcess:
     memory_file = _write_json(box["dir"] / "memory.json", memory)
     table_file = _write_json(box["dir"] / "table.json", table)
+    # The job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): a fixed processor count keeps every case here independent
+    # of the machine that runs the suite. A case that tests the scaling passes its own -HostLogicalProcessors.
+    procs = _default_host_procs(extra, mode)
     return _ps(
         [
             "-File", str(GUARD),
@@ -107,15 +137,17 @@ def _guard(box: dict, memory, table, extra: list, mode: list, exempt_env=None) -
             "-ProcessTableFile", table_file,
             "-LockPath", str(box["lock"]),
             "-ExemptLogPath", str(box["exempt_log"]),
+            *procs,
             *extra,
             *mode,
         ],
         exempt_env=exempt_env,
+        env_extra=env_extra,
     )
 
 
-def _print_jobs(box: dict, memory, table, extra: list = ()) -> subprocess.CompletedProcess:
-    return _guard(box, memory, table, list(extra), ["-PrintJobs"])
+def _print_jobs(box: dict, memory, table, extra: list = (), env_extra=None) -> subprocess.CompletedProcess:
+    return _guard(box, memory, table, list(extra), ["-PrintJobs"], env_extra=env_extra)
 
 
 def _marker_command(box: dict) -> str:
@@ -134,7 +166,7 @@ def test_memory_pass_prints_the_default_job_count(box) -> None:
 def test_memory_at_exactly_the_floor_passes(box) -> None:
     done = _print_jobs(box, [{"freePhysGB": 6, "freeCommitGB": 8}], [])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() == "-j4"
+    assert done.stdout.strip() == "-j2", "6 GB free is floor(6 / 2.5) = 2 jobs now that the count scales to free memory"
 
 
 def test_memory_wait_then_pass(box) -> None:
@@ -168,7 +200,7 @@ def test_exempt_reason_skips_the_memory_floor_and_is_logged(box) -> None:
         ["-PrintJobs"],
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() == "-j4"
+    assert done.stdout.strip() == "-j2", "5.9 GB free: floor(5.9 / 2.5) = 2 jobs"
     assert "BUILD_GUARD_EXEMPT" in done.stderr
     assert "hub ruling 2026-10-13 test" in box["exempt_log"].read_text(encoding="ascii")
 
@@ -176,8 +208,12 @@ def test_exempt_reason_skips_the_memory_floor_and_is_logged(box) -> None:
 def test_real_probes_are_bounded_and_still_answer(box) -> None:
     # BUILD-GUARD-CIM-TIMEOUT-1: a wedged WMI provider must not hold the guard past its deadline.
     text = GUARD.read_text(encoding="ascii")
-    assert text.count("Get-CimInstance") == text.count("Get-CimInstance Win32_") == 2
-    assert text.count("-OperationTimeoutSec $script:BuildGuardCimTimeoutSec") == 2
+    # Three probes: Win32_OperatingSystem (memory), Win32_Process (peers) and Win32_ComputerSystem (the OS's own processor count,
+    # which DOTNET_PROCESSOR_COUNT cannot raise); every one is bounded.
+    assert text.count("Get-CimInstance") == text.count("Get-CimInstance Win32_") == 3
+    # Each one takes its timeout from what is left of the admission deadline (at most the fixed 30 s): adversary pass 4 A1.
+    assert text.count("-OperationTimeoutSec $cimSec") == 3
+    assert text.count("$cimSec = Get-BuildGuardCimTimeoutSec $Options") == 3
     # The real probes (no injected files); exempt so the host's live memory cannot refuse the run.
     done = _ps(
         [
@@ -189,7 +225,8 @@ def test_real_probes_are_bounded_and_still_answer(box) -> None:
         ]
     )
     assert done.returncode == 0, done.stdout + done.stderr
-    assert done.stdout.strip() in ("-j2", "-j4"), done.stdout + done.stderr
+    # Scaled to the live host: anywhere in the [2, 16] clamp (it was -j2 or -j4 before the job count scaled).
+    assert re.fullmatch(r"-j(\d+)", done.stdout.strip()) and 2 <= int(done.stdout.strip()[2:]) <= 16, done.stdout + done.stderr
 
 
 @pytest.mark.parametrize("value", ["0", "false", "OFF", "no", " ", ""], ids=repr)
@@ -269,7 +306,7 @@ def test_a_make_that_launched_the_guard_is_not_a_peer(box, make_parent, expected
         ")\n"
         "ConvertTo-Json -InputObject $rows | Set-Content -LiteralPath $Table -Encoding ascii\n"
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; PollSeconds = 0.2 }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; PollSeconds = 0.2 }\n"
         "Invoke-BuildGuard -Label 'ancestor-test' -NoSlot -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
         encoding="ascii",
     )
@@ -285,6 +322,485 @@ def test_a_make_that_launched_the_guard_is_not_a_peer(box, make_parent, expected
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert expected in done.stdout, done.stdout + done.stderr
+
+
+# --- job count scales to the host (BUILD-GUARD-JOBS-SCALE-TO-HOST-1) ---------------------------
+#
+# jobs = clamp(min(logical processors, floor(free physical GB / per-job GB)), 2, JobsCap), halved (floor, never below 2) beside
+# another live compiler. The per-job budget is 2.5 GB (1.5 GB measured cc1plus, see the comment above the constant in the guard)
+# and the cap is 16. The decision is a pure function, so these cases never read the host: -HostLogicalProcessors is the seam
+# for the processor count and the memory probe file is the seam for free memory.
+
+
+def _scaled(box, free_phys_gb, procs, peers=(), extra=()):
+    memory = [{"freePhysGB": free_phys_gb, "freeCommitGB": 40}]
+    return _print_jobs(box, memory, list(peers), ["-HostLogicalProcessors", str(procs), *extra])
+
+
+def test_a_big_host_with_free_memory_scales_well_above_four(box) -> None:
+    done = _scaled(box, 60, 32)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "-j16", "min(32 threads, 24 by memory) = 24, held to the 16 cap"
+    assert int(done.stdout.strip()[2:]) > 4
+
+
+def test_a_host_with_fewer_threads_than_memory_allows_is_thread_bound(box) -> None:
+    done = _scaled(box, 60, 12)
+    assert done.stdout.strip() == "-j12", done.stdout + done.stderr
+    assert "bound=threads" in done.stderr, done.stderr
+
+
+def test_low_free_memory_binds_below_the_thread_count(box) -> None:
+    done = _scaled(box, 20, 32)
+    assert done.stdout.strip() == "-j8", "floor(20 / 2.5) = 8 on a 32 thread host: " + done.stderr
+    assert "bound=memory" in done.stderr, done.stderr
+    # Just above the 6 GB floor the budget allows two jobs, not four.
+    assert _scaled(box, 6, 32).stdout.strip() == "-j2"
+
+
+def test_another_live_compiler_halves_the_scaled_count(box) -> None:
+    peer = [_row(4242, "cc1plus.exe", "2026-10-13T20:05:06Z")]
+    done = _scaled(box, 60, 32, peer)
+    assert done.stdout.strip() == "-j8", "16 halved: " + done.stderr
+    assert "4242@2026-10-13T20:05:06" in done.stderr
+    assert _scaled(box, 20, 32, peer).stdout.strip() == "-j4", "memory-bound 8 halved"
+    assert _scaled(box, 20, 32, [_row(7, "mingw32-make.exe")]).stdout.strip() == "-j4"
+
+
+@pytest.mark.parametrize("procs", [1, 2, 3])
+def test_a_tiny_host_never_goes_below_two_jobs(box, procs) -> None:
+    peer = [_row(4242, "cc1plus.exe")]
+    assert _scaled(box, 60, procs).stdout.strip() == ("-j3" if procs == 3 else "-j2")
+    assert _scaled(box, 60, procs, peer).stdout.strip() == "-j2", "halving never goes below two"
+
+
+def test_an_explicit_requested_job_count_still_wins_and_never_raises(box) -> None:
+    assert _scaled(box, 60, 32, extra=["-RequestedJobs", "3"]).stdout.strip() == "-j3"
+    assert _scaled(box, 60, 32, extra=["-RequestedJobs", "1"]).stdout.strip() == "-j1", "a caller may build smaller than the floor of two"
+    assert _scaled(box, 60, 32, extra=["-RequestedJobs", "99"]).stdout.strip() == "-j16", "a request is a cap, never a raise"
+    assert _scaled(box, 20, 32, extra=["-RequestedJobs", "99"]).stdout.strip() == "-j8"
+
+
+def test_the_admitted_line_names_the_inputs_and_the_bound(box) -> None:
+    done = _scaled(box, 20, 32)
+    line = next((l for l in done.stderr.splitlines() if "[build-guard] admitted label=" in l), "")
+    assert re.search(r"jobs=8 reason=default peers=\[\] freePhysGB=20", line), line
+    assert "hostProcs=32" in line and "perJobGB=2.5" in line and "jobsCap=16" in line and "bound=memory" in line, line
+
+
+@pytest.mark.parametrize(
+    "procs, free, peers, expected_jobs, expected_bound",
+    [
+        (32, 94.0, "false", 16, "cap"),
+        (32, 60.0, "false", 16, "cap"),
+        (32, 40.0, "false", 16, "memory"),
+        (32, 20.0, "false", 8, "memory"),
+        (32, 10.0, "false", 4, "memory"),
+        (4, 94.0, "false", 4, "threads"),
+        (1, 94.0, "false", 2, "min"),
+        (32, 1.0, "false", 2, "min"),
+        (32, 94.0, "true", 8, "cap"),
+        (32, 20.0, "true", 4, "memory"),
+        (4, 94.0, "true", 2, "threads"),
+        (2, 94.0, "true", 2, "min"),
+    ],
+)
+def test_the_job_choice_is_a_pure_function_of_its_four_inputs(box, procs, free, peers, expected_jobs, expected_bound) -> None:
+    done = _library_driver(
+        box,
+        f"$c = Get-BuildGuardJobChoice -LogicalProcessors {procs} -FreePhysGB {free} -PeersLive ${peers} -PerJobGB 2.5\n"
+        "Write-Output \"choice jobs=$($c.Jobs) bound=$($c.Bound)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"choice jobs={expected_jobs} bound={expected_bound}" in done.stdout, done.stdout + done.stderr
+
+
+def test_the_live_path_reads_the_host_and_stays_within_the_clamp(box) -> None:
+    # No -HostLogicalProcessors: the guard reads [Environment]::ProcessorCount and the live free memory. Exempt so the host's
+    # own free memory cannot refuse the run; the answer must lie in [2, 16] and never exceed the processor count unless that is 1.
+    done = _ps(
+        ["-File", str(GUARD), "-LockPath", str(box["lock"]), "-ExemptLogPath", str(box["exempt_log"]),
+         "-ExemptReason", "test of the live job-count path", "-PrintJobs"]
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    jobs = int(done.stdout.strip()[2:])
+    assert 2 <= jobs <= max(2, os.cpu_count() or 2) and jobs <= 16, done.stdout + done.stderr
+    # The count is the lower of the environment's and the OS's (an inherited DOTNET_PROCESSOR_COUNT may only lower it).
+    match = re.search(r"hostProcs=(\d+) ", done.stderr)
+    assert match and 1 <= int(match.group(1)) <= (os.cpu_count() or 1), done.stderr
+
+
+# adversary pass 1 (sol) on 34f0c9c4: A1 the live memory probe rounds to 2 decimals, so the job count must scale to the unrounded
+# figure; A2 the -HostLogicalProcessors / -PerJobPeakGB overrides must only tighten outside a test seam.
+
+
+@pytest.mark.parametrize(
+    "free_kib, expected",
+    [(20971519, 7), (20971520, 8), (10485759, 3), (41943039, 15), (41943040, 16), (62914559, 16)],
+)
+def test_a1_the_live_probe_figure_is_floored_not_rounded_before_it_scales_the_jobs(box, free_kib, expected) -> None:
+    # 20971519 KiB is 19.999999 GiB: rounded to 2 decimals it reads 20 and scaled to 8 jobs, one more than 2.5 GB each allows.
+    done = _library_driver(
+        box,
+        f"$m = ConvertTo-BuildGuardMemory -FreePhysicalKiB {free_kib} -FreeVirtualKiB 41943040\n"
+        "Write-Output \"shown=$($m.PhysGB)\"\n"
+        "$c = Get-BuildGuardJobChoice -LogicalProcessors 32 -FreePhysGB (Get-BuildGuardJobsFreeGB $m) -PeersLive $false -PerJobGB 2.5\n"
+        "Write-Output \"choice jobs=$($c.Jobs)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"choice jobs={expected}" in done.stdout, done.stdout + done.stderr
+
+
+def test_a1_invoke_buildguard_scales_to_the_unrounded_figure_of_the_admission_sample(box) -> None:
+    # The probe reports the rounded 20 for the floor and display, and the unrounded 19.999999 beside it; the guard scales to the latter.
+    done = _library_driver(
+        box,
+        "$opts.HostLogicalProcessors = 32\n"
+        "function Get-BuildGuardMemory([hashtable]$Options) { @{ PhysGB = 20.0; CommitGB = 40.0; RawPhysGB = 19.999999 } }\n"
+        "Invoke-BuildGuard -Label 'a1' -NoSlot -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "jobs=7" in done.stdout, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "env_count, cim_count, expected",
+    [(64, 32, 32), (4, 32, 4), (32, 32, 32), (64, "$null", 4), (2, "$null", 2), (1000, 16, 16)],
+)
+def test_b1_the_actual_processor_count_is_not_raised_by_an_environment_variable(box, env_count, cim_count, expected) -> None:
+    # adversary pass 2 (ff409d9f) A1: DOTNET_PROCESSOR_COUNT=64 made [Environment]::ProcessorCount read 64 on a 4 processor host. The host
+    # count is the lower of that and the OS's own (Win32_ComputerSystem); an unreadable OS count fails closed to the old default of 4.
+    done = _library_driver(
+        box,
+        f"Write-Output \"actual=$(Resolve-BuildGuardActualProcessors -EnvironmentCount {env_count} -OsCount {cim_count})\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"actual={expected}" in done.stdout, done.stdout + done.stderr
+
+
+def test_b1_the_live_path_ignores_a_dotnet_processor_count_override(box) -> None:
+    env = _env(extra={"DOTNET_PROCESSOR_COUNT": "1000"})
+    done = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(GUARD), "-LockPath", str(box["lock"]),
+         "-ExemptLogPath", str(box["exempt_log"]), "-ExemptReason", "test of the processor count", "-PrintJobs"],
+        capture_output=True, text=True, timeout=90, env=env, check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    match = re.search(r"hostProcs=(\d+) ", done.stderr)
+    assert match and int(match.group(1)) <= (os.cpu_count() or 1), done.stderr
+
+
+# adversary pass 4 (sol) on e4fa3319: A1 the new processor probe (and the two older CIM probes) got a fixed 30 s timeout, so a positive
+# -DeadlineMinutes did not bound the admission while WMI answered slowly. The timeout is now what is left of the deadline, in whole
+# seconds rounded up, at least 1 (OperationTimeoutSec takes whole seconds; 0 means the default) and at most 30.
+def _expected_cim_timeout(remaining_ms: int, cap: int = 30) -> int:
+    from fractions import Fraction
+
+    # 0 = the deadline has passed: the probe is not started (one clock read decides both, adversary 5f29e404-A1).
+    return 0 if remaining_ms <= 0 else min(cap, max(1, math.ceil(Fraction(remaining_ms, 1000))))
+
+
+@pytest.mark.parametrize("remaining_ms", [-60000, -1, 0, 1, 600, 999, 1000, 1001, 5000, 5001, 29000, 29001, 30000, 30001, 100000, 10**9])
+def test_c1_the_cim_timeout_is_what_is_left_of_the_deadline(box, remaining_ms) -> None:
+    done = _library_driver(
+        box,
+        "$now = [DateTime]::UtcNow\n"
+        f"Write-Output \"t=$(Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $now.AddMilliseconds({remaining_ms}) -NowUtc $now)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert f"t={_expected_cim_timeout(remaining_ms)}\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_c1_a_call_with_no_deadline_keeps_the_fixed_timeout(box) -> None:
+    done = _library_driver(
+        box,
+        "Write-Output \"t=$(Resolve-BuildGuardCimTimeoutSec -DeadlineUtc $null -NowUtc ([DateTime]::UtcNow))\"\n"
+        "Write-Output \"o=$(Get-BuildGuardCimTimeoutSec @{})\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "t=30\n" in done.stdout and "o=30\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_c1_invoke_buildguard_gives_every_cim_probe_the_time_left_of_a_short_deadline(box) -> None:
+    # The adversary's input: a 0.6 s deadline, the file seams for memory and processes, no -HostLogicalProcessors, so the OS processor
+    # probe runs. A stand-in Get-CimInstance records the timeout each probe was given (a function wins over the cmdlet).
+    done = _library_driver(
+        box,
+        "$opts.Remove('HostLogicalProcessors')\n"
+        "$opts.DeadlineMinutes = 0.01\n"
+        "$global:cimSeen = @()\n"
+        # [Parameter] makes it an advanced function, which already has -ErrorAction: declaring it again fails the call.
+        "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+        "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
+        "    [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }\n"
+        # Printed from inside the action: Invoke-BuildGuard ends the driver with an exit, so nothing after it would run.
+        "Invoke-BuildGuard -Label 'c1' -NoSlot -Options $opts -Action { param($Jobs); Write-Output \"jobs=$Jobs\";"
+        " foreach ($s in $global:cimSeen) { Write-Output \"cim-seen:$s\" } }\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "cim-seen:" in done.stdout, ("the stand-in probe was never called", done.stdout, done.stderr)
+    seen = dict(line[len("cim-seen:"):].split("=") for line in done.stdout.split() if line.startswith("cim-seen:"))
+    assert seen.get("Win32_ComputerSystem") == "1", (seen, done.stdout, done.stderr)
+    assert "cim-seen:Win32_ComputerSystem=1" in done.stdout, (done.stdout, done.stderr)
+
+
+def test_c3_a_caller_s_own_host_processors_option_is_not_doubled_in_any_case(box) -> None:
+    # adversary pass 4 A3: PowerShell parameter names are case-insensitive, so the helper's check for a caller's own option must be too,
+    # in every helper that prepends the default (a duplicate binding is a parameter error, not a result).
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-hostlogicalprocessors", "4"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.strip() == "-j4", done.stdout + done.stderr
+    done = _heavy(box, "run", ["-hostlogicalprocessors", "8", "-PrintJobs"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    # The _heavy fixture's 10 GB of free memory caps the count at -j4, so the 8 the caller asked for shows in the admission log.
+    assert "hostProcs=8" in done.stderr, done.stdout + done.stderr
+    # adversary pass 6 A3: an unambiguous abbreviation and the -Name:value form bind to the same parameter, so neither is doubled either.
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-HostLog", "4"])
+    assert done.returncode == 0 and done.stdout.strip() == "-j4", done.stdout + done.stderr
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-HostLogicalProcessors:4"])
+    assert done.returncode == 0 and done.stdout.strip() == "-j4", done.stdout + done.stderr
+
+
+def test_c1_every_cim_probe_site_takes_its_timeout_from_the_deadline() -> None:
+    # Sweep guard: a probe written with the fixed constant again would read as the same defect.
+    text = GUARD.read_text(encoding="ascii")
+    assert text.count("Get-CimInstance Win32_") == 3
+    assert text.count("-OperationTimeoutSec $cimSec") == 3
+    assert text.count("$cimSec = Get-BuildGuardCimTimeoutSec $Options") == 3
+    assert "-OperationTimeoutSec $script:BuildGuardCimTimeoutSec" not in text
+
+
+# adversary pass 5 (sol) on 95501547: A1 an expired deadline still got a 1 s timeout, so the probe that runs after a slow earlier probe
+# (the process census, then the processor count) started a fresh blocking call after the deadline had passed. No CIM probe starts once
+# a positive deadline has passed: it reads as unreadable (memory 0, no peers, the old default of 4 processors) and the gate refuses.
+_STAND_IN_CIM = (
+    "$global:cimSeen = @()\n"
+    "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+    "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
+    "    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreePhysicalMemory = 62914560; FreeVirtualMemory = 41943040 } }\n"
+    "    if ($ClassName -eq 'Win32_Process') { return @() }\n"
+    "    [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }\n"
+)
+
+
+def test_c4_no_cim_probe_starts_after_the_deadline_has_passed(box) -> None:
+    done = _library_driver(
+        box,
+        _STAND_IN_CIM
+        + "$late = @{ DeadlineUtc = [DateTime]::UtcNow.AddSeconds(-1); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+        # (not $mem: the driver's own [string]$Mem parameter is the same variable, and would turn the result into a string)
+        "$memory = Get-BuildGuardMemory $late\n"
+        "$n = Get-BuildGuardActualProcessors $late\n"
+        "$null = Get-BuildGuardJobs $late $PID\n"
+        "Write-Output \"late seen=$($global:cimSeen.Count) mem=$($memory.PhysGB) procs=$n\"\n"
+        "$global:cimSeen = @()\n"
+        "$early = @{ DeadlineUtc = [DateTime]::UtcNow.AddSeconds(60); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+        "$memory = Get-BuildGuardMemory $early\n"
+        "$n = Get-BuildGuardActualProcessors $early\n"
+        "$null = Get-BuildGuardJobs $early $PID\n"
+        "Write-Output \"early seen=$($global:cimSeen.Count) mem=$($memory.PhysGB)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    # Past the deadline: none of the three probes is called; each reads as unreadable (fail closed).
+    assert "late seen=0 mem=0 procs=" in done.stdout, done.stdout + done.stderr
+    # The processor count then is the unreadable-OS fallback, min(the environment's count, 4): a lower DOTNET_PROCESSOR_COUNT is a supported input.
+    late = re.search(r"late seen=0 mem=0 procs=(\d+)\n", done.stdout)
+    assert late and 1 <= int(late.group(1)) <= 4, done.stdout + done.stderr
+    # Control, a deadline still ahead: memory, processors, then the census and its own processor count are all asked.
+    assert "early seen=4 mem=60\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_c4_a_slow_process_census_does_not_start_the_processor_probe_after_the_deadline(box) -> None:
+    # The adversary's input: -DeadlineMinutes 0.01 (0.6 s), no seams, memory answers at once, the process census takes 0.8 s.
+    log = box["dir"] / "cim-c4.log"
+    done = _library_driver(
+        box,
+        "$opts.Remove('HostLogicalProcessors'); $opts.Remove('MemoryProbeFile'); $opts.Remove('ProcessTableFile')\n"
+        "$opts.DeadlineMinutes = 0.01\n"
+        "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+        f"    [IO.File]::AppendAllText('{log}', $ClassName + [Environment]::NewLine)\n"
+        "    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreePhysicalMemory = 62914560; FreeVirtualMemory = 41943040 } }\n"
+        "    if ($ClassName -eq 'Win32_Process') { Start-Sleep -Milliseconds 800; return @([pscustomobject]@{ ProcessId = 4242; ParentProcessId = 1; Name = 'notepad.exe'; CreationDate = [DateTime]::UtcNow }) }\n"
+        "    [pscustomobject]@{ NumberOfLogicalProcessors = 32 } }\n"
+        "Invoke-BuildGuard -Label 'c4' -NoSlot -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
+        str(box["lock"]),
+    )
+    seen = log.read_text(encoding="ascii").split() if log.exists() else []
+    assert "Win32_ComputerSystem" not in seen, (seen, done.stdout, done.stderr)
+    assert done.returncode == 3, (seen, done.stdout, done.stderr)
+    assert "BUILD_SLOT_BUSY" in done.stdout + done.stderr or "BUILD_MEM_REFUSED" in done.stdout + done.stderr, (seen, done.stdout, done.stderr)
+
+
+def test_a2_overrides_only_tighten_outside_the_explicit_test_seam(box) -> None:
+    # adversary 656d1dde-A1: a non-empty -MemoryProbeFile / -ProcessTableFile used to switch the tightening off. The seam is now ONE explicit
+    # test-only switch (env MLV_BUILD_GUARD_TEST_SEAM=1); a probe file is never it.
+    done = _library_driver(
+        box,
+        "function Show($what, $o, $actual) { $r = Resolve-BuildGuardJobInputs -Options $o -ActualProcessors $actual\n"
+        "    Write-Output \"$what procs=$($r.Procs) perJobGB=$($r.PerJobGB)\" }\n"
+        "$env:MLV_BUILD_GUARD_TEST_SEAM = $null\n"
+        "Show 'prod-loosen' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
+        "Show 'prod-tighten' @{ HostLogicalProcessors = 2; PerJobPeakGB = 5 } 4\n"
+        "Show 'prod-none' @{ HostLogicalProcessors = 0; PerJobPeakGB = 0 } 4\n"
+        "Show 'file-mem' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json' } 4\n"
+        "Show 'file-table' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; ProcessTableFile = 'x.json' } 4\n"
+        "Show 'file-both' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json'; ProcessTableFile = 'y.json' } 4\n"
+        "$env:MLV_BUILD_GUARD_TEST_SEAM = '0'\n"
+        "Show 'switch-0' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
+        "$env:MLV_BUILD_GUARD_TEST_SEAM = '1'\n"
+        "Show 'seam-bare' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1 } 4\n"
+        "Show 'seam-mem' @{ HostLogicalProcessors = 32; PerJobPeakGB = 0.1; MemoryProbeFile = 'x.json' } 4\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    out = done.stdout
+    assert "prod-loosen procs=4 perJobGB=2.5" in out, out
+    assert "prod-tighten procs=2 perJobGB=5" in out, out
+    assert "prod-none procs=4 perJobGB=2.5" in out, out
+    for name in ("file-mem", "file-table", "file-both", "switch-0"):
+        assert f"{name} procs=4 perJobGB=2.5" in out, out
+    assert "seam-bare procs=32 perJobGB=0.1" in out, out
+    assert "seam-mem procs=32 perJobGB=0.1" in out, out
+
+
+def test_a1_the_public_print_jobs_path_cannot_loosen_the_job_count_with_a_probe_file(box) -> None:
+    # adversary 656d1dde-A1, the exact input: -PrintJobs with a non-empty memory file, an empty process table, -HostLogicalProcessors 32
+    # and -PerJobPeakGB 0.1 on a 4 processor host. DOTNET_PROCESSOR_COUNT=4 makes the host 4 (or fewer) on any machine that runs the suite;
+    # the test switch is removed, so this is the public path.
+    public = {"MLV_BUILD_GUARD_TEST_SEAM": None, "DOTNET_PROCESSOR_COUNT": "4"}
+    memory = [{"freePhysGB": 60, "freeCommitGB": 40}]
+    done = _print_jobs(box, memory, [], ["-HostLogicalProcessors", "32", "-PerJobPeakGB", "0.1"], env_extra=public)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert 2 <= int(done.stdout.strip()[2:]) <= 4, ("never above the host's own processors", done.stdout, done.stderr)
+    host = re.search(r"hostProcs=(\d+) perJobGB=([0-9.]+) ", done.stderr)
+    assert host and int(host.group(1)) <= 4 and host.group(2) == "2.5", done.stderr
+    # The per-job floor on its own: 6 GB free is floor(6 / 2.5) = 2 jobs; a loosened 0.1 GB each would read 60 and give 4.
+    low = _print_jobs(box, [{"freePhysGB": 6, "freeCommitGB": 40}], [], ["-HostLogicalProcessors", "32", "-PerJobPeakGB", "0.1"], env_extra=public)
+    assert low.returncode == 0 and low.stdout.strip() == "-j2", (low.stdout, low.stderr)
+    # Control: the explicit test switch still loosens, so the two answers above are the switch's absence, not a broken seam.
+    seam = _print_jobs(box, memory, [], ["-HostLogicalProcessors", "32", "-PerJobPeakGB", "0.1"], env_extra={"DOTNET_PROCESSOR_COUNT": "4"})
+    assert seam.returncode == 0 and seam.stdout.strip() == "-j16", (seam.stdout, seam.stderr)
+
+
+# adversary pass 6 (r3b, sol) on 656d1dde: A2 a probe must not start after the deadline has passed. adversary pass 8 (r5, sol) on c8a3bc0d: A1
+# a second look that only said go/no-go left the timeout from the EARLIER read (30 s given with 1 s left). Each probe site now reads the
+# clock ONCE, as the last thing before Get-CimInstance, and that one read gives both the timeout and the go/no-go. The clock is injectable
+# (Get-BuildGuardUtcNow), so the pause is exact: the stub clock stands wherever the test puts it when the site reads it.
+_PAUSED_CLOCK = (
+    "$t0 = [DateTime]::UtcNow\n"
+    "$global:clockReads = 0\n"
+    "$global:now = $t0\n"
+    "function Get-BuildGuardUtcNow { $global:clockReads++; return $global:now }\n"
+    "$o = @{ DeadlineUtc = $t0.AddSeconds(30); MemoryProbeFile = ''; ProcessTableFile = ''; HostLogicalProcessors = 0 }\n"
+    "$global:cimSeen = @()\n"
+    "function Get-CimInstance { param([Parameter(Position=0)]$ClassName, $OperationTimeoutSec)\n"
+    "    $global:cimSeen += \"$ClassName=$OperationTimeoutSec\"\n"
+    "    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ FreePhysicalMemory = 62914560; FreeVirtualMemory = 41943040 } }\n"
+    "    if ($ClassName -eq 'Win32_Process') { return @() }\n"
+    "    [pscustomobject]@{ NumberOfLogicalProcessors = 8 } }\n"
+)
+
+
+def test_a2_no_cim_probe_starts_after_the_clock_moved_past_the_deadline_between_the_read_and_the_call(box) -> None:
+    done = _library_driver(
+        box,
+        _PAUSED_CLOCK
+        + "function Run($what, $block) { $global:clockReads = 0; $global:cimSeen = @(); $global:last = & $block\n"
+        "    Write-Output \"$what seen=$($global:cimSeen -join ',') reads=$($global:clockReads)\" }\n"
+        # The host stood still 29 s before the site read the clock: 1 s is left, so each probe gets 1 s, not the 30 s the deadline allowed at the start.
+        "$global:now = $t0.AddSeconds(29)\n"
+        "Run 'late-memory' { Get-BuildGuardMemory $o }\n"
+        "Run 'late-procs' { Get-BuildGuardActualProcessors $o }\n"
+        "Run 'late-jobs' { Get-BuildGuardJobs $o $PID }\n"
+        # 31 s in: the deadline has passed, no probe starts (a memory probe that did not start fails closed to 0).
+        "$global:now = $t0.AddSeconds(31)\n"
+        "Run 'expired-memory' { Get-BuildGuardMemory $o }\n"
+        "Write-Output \"expired-memory-phys=$($global:last.PhysGB)\"\n"
+        "Run 'expired-procs' { Get-BuildGuardActualProcessors $o }\n"
+        "Run 'expired-jobs' { Get-BuildGuardJobs $o $PID }\n"
+        # At the start the same three calls get the full 30 s (control, so the stub is not inert).
+        "$global:now = $t0\n"
+        "Run 'start-memory' { Get-BuildGuardMemory $o }\n"
+        "Write-Output \"start-memory-phys=$($global:last.PhysGB)\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    # One clock read per site, and the timeout is what that read saw left (the jobs census also asks the OS for the processor count: 2 reads).
+    assert "late-memory seen=Win32_OperatingSystem=1 reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "late-procs seen=Win32_ComputerSystem=1 reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "late-jobs seen=Win32_Process=1,Win32_ComputerSystem=1 reads=2\n" in done.stdout, done.stdout + done.stderr
+    assert "expired-memory seen= reads=1\n" in done.stdout and "expired-memory-phys=0\n" in done.stdout, done.stdout + done.stderr
+    assert "expired-procs seen= reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "expired-jobs seen= reads=2\n" in done.stdout, done.stdout + done.stderr
+    assert "start-memory seen=Win32_OperatingSystem=30 reads=1\n" in done.stdout and "start-memory-phys=60\n" in done.stdout, done.stdout + done.stderr
+
+
+def test_a2_the_timeout_and_the_go_decision_come_from_one_clock_read(box) -> None:
+    # Resolve-BuildGuardCimTimeoutSec is pure: for any (deadline, now) the same read gives both 0 (do not start) and the whole-second timeout.
+    done = _library_driver(
+        box,
+        "$now = [DateTime]::UtcNow\n"
+        "$reads = 0\n"
+        "function Get-BuildGuardUtcNow { $script:reads++; return $now }\n"
+        "$s = Get-BuildGuardCimTimeoutSec @{ DeadlineUtc = $now.AddMilliseconds(600) }\n"
+        "Write-Output \"one-read sec=$s reads=$script:reads\"\n"
+        "$s = Get-BuildGuardCimTimeoutSec @{ DeadlineUtc = $now.AddMilliseconds(-1) }\n"
+        "Write-Output \"expired sec=$s\"\n"
+        # There is no second, separate go/no-go look (adversary c8a3bc0d-A1): a look that is not the timeout's own read can disagree with it.
+        "Write-Output \"separate-look=$([bool](Get-Command Test-BuildGuardDeadlinePassed -ErrorAction SilentlyContinue))\"\n"
+        "$s = Get-BuildGuardCimTimeoutSec @{}\n"
+        "Write-Output \"no-deadline sec=$s\"\n",
+        str(box["lock"]),
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "one-read sec=1 reads=1\n" in done.stdout, done.stdout + done.stderr
+    assert "expired sec=0\n" in done.stdout, done.stdout + done.stderr
+    assert "separate-look=False\n" in done.stdout and "no-deadline sec=30\n" in done.stdout, done.stdout
+
+
+def test_a2_every_cim_probe_site_reads_the_clock_once_just_before_the_call() -> None:
+    # Sweep guard: a fourth probe, or one of the three with a separate look beside its timeout read, would read as the same defect.
+    text = GUARD.read_text(encoding="ascii")
+    assert text.count("Get-CimInstance Win32_") == 3
+    assert text.count("Test-BuildGuardDeadlinePassed") == 0
+    # The three calls are each guarded by the timeout read and nothing else: the one read gives the timeout and the go/no-go.
+    assert len(re.findall(r"\$cimSec = Get-BuildGuardCimTimeoutSec \$Options\n\s*if \(\$cimSec -(?:lt|ge) 1\) \{", text)) == 3
+    assert "[DateTime]::UtcNow" not in text.split("function Get-BuildGuardUtcNow", 1)[1].split("function Get-BuildGuardCimDeadline", 1)[0].replace("return [DateTime]::UtcNow", "")
+
+
+def test_a2_the_default_processor_helper_sees_a_caller_parameter_with_any_leading_dash() -> None:
+    # adversary c8a3bc0d-A2: PowerShell binds -HostLogicalProcessors with an en dash, an em dash or a horizontal bar as well as "-".
+    for dash in ("-",) + _PS_UNICODE_DASHES:
+        assert _default_host_procs([dash + "HostLogicalProcessors", "4"], []) == [], dash
+        assert _default_host_procs([dash + "ho:4"], []) == [], dash
+    assert _default_host_procs(["-PerJobPeakGB", "3"], []) == ["-HostLogicalProcessors", "32"]
+
+
+def test_a2_each_cim_probe_is_preceded_by_its_timeout_read_and_takes_that_timeout() -> None:
+    # Sweep guard, a second angle on the same defect class: every probe line is bounded by the timeout from the ONE clock read, and that
+    # read sits within the few lines before it (so a later edit cannot move a probe away from the read that gave its timeout).
+    lines = GUARD.read_text(encoding="ascii").splitlines()
+    probes = [i for i, line in enumerate(lines) if "Get-CimInstance Win32_" in line and not line.lstrip().startswith("#")]
+    assert len(probes) == 3, probes
+    assert all("-OperationTimeoutSec $cimSec" in lines[i] for i in probes)
+    assert all(any("$cimSec = Get-BuildGuardCimTimeoutSec $Options" in lines[j] for j in range(max(0, i - 7), i)) for i in probes)
+    # The probe gate reads the clock through the one injectable function, and only the timeout helper calls it.
+    assert sum(1 for line in lines if "(Get-BuildGuardUtcNow)" in line and not line.lstrip().startswith("#")) == 1
+
+
+def test_a1_the_job_ceiling_and_real_host_bound_hold_on_the_public_path(box) -> None:
+    # Tightening still works there: a caller may ask for fewer processors and a bigger per-job budget.
+    public = {"MLV_BUILD_GUARD_TEST_SEAM": None, "DOTNET_PROCESSOR_COUNT": "4"}
+    done = _print_jobs(box, [{"freePhysGB": 60, "freeCommitGB": 40}], [], ["-HostLogicalProcessors", "3", "-PerJobPeakGB", "20"], env_extra=public)
+    assert done.returncode == 0 and done.stdout.strip() == "-j3", (done.stdout, done.stderr)
 
 
 # --- quoting -----------------------------------------------------------------------------------
@@ -539,7 +1055,7 @@ def test_library_mode_keeps_the_quoted_token_and_script_scope_results(box) -> No
     driver.write_text(
         "param([string]$Guard, [string]$Echo, [string]$Py, [string]$Lock, [string]$Mem, [string]$Table)\n"
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; PollSeconds = 0.2 }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; PollSeconds = 0.2 }\n"
         "Invoke-BuildGuard -Label 'lib-test' -Options $opts -Action {\n"
         "    param($Jobs)\n"
         "    $script:seen = $Jobs\n"
@@ -707,7 +1223,7 @@ def test_two_contenders_for_one_stale_slot_admit_exactly_one_owner(box) -> None:
         )
         contenders.append(subprocess.Popen(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(GUARD),
-             "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"]),
+             "-HostLogicalProcessors", "32", "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"]),
              "-ExemptLogPath", str(box["exempt_log"]), "-MutexName", mutex, *FAST, "-DeadlineMinutes", "0.1",
              "-Command", fragment],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(),
@@ -808,7 +1324,7 @@ def _heavy(box: dict, mode: str, mode_args: list, sha: str = None, shim: Path = 
     })
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GUARD),
-         "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
+         *_default_host_procs(mode_args), "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
          "-ExemptLogPath", str(box["exempt_log"]), "-HeavySlotSha256", _stub_sha() if sha is None else sha, *mode_args],
         capture_output=True, text=True, timeout=120, env=env, check=False,
     )
@@ -886,7 +1402,7 @@ def _library_driver(box: dict, body: str, lock: str, cwd: Path = None, extra: di
         "param([string]$Guard, [string]$Lock, [string]$Mem, [string]$Table, [string]$Sha)\n"
         + prelude +
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HeavySlotSha256 = $Sha; PollSeconds = 0.2 }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; HeavySlotSha256 = $Sha; PollSeconds = 0.2 }\n"
         + body,
         encoding="ascii",
     )
@@ -1238,7 +1754,10 @@ def test_the_assembler_takes_no_deadline_parameter_so_no_caller_default_can_supp
     assert [p for p in params if "deadline" in p.lower()] == [], params
     text = ATTR3_ASSEMBLE.read_text(encoding="utf-8")
     assert "HeavySlotDeadlineUtc" not in text and "caller-parameter-default" not in text
-    assert re.search(r"\$guardOptions = @\{\}\r?\nInvoke-BuildGuard -Label \"attr3-assemble:\$\(\$names\.shortSha\)\" -RequestedJobs \$MakeJobs "
+    # VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1: the table carries the heavy-slot class and its eta (exclusive-short, 12 min), and still no
+    # deadline key: the pin is on the table's exact two entries, so a deadline option added here is a red test, as before.
+    assert re.search(r"\$guardOptions = @\{ HeavySlotClass = 'exclusive-short'; HeavySlotEtaMinutes = 12 \}\r?\n"
+                     r"Invoke-BuildGuard -Label \"attr3-assemble:\$\(\$names\.shortSha\)\" -RequestedJobs \$MakeJobs "
                      r"-Options \$guardOptions -Action", text), "the build runs under the guard with no deadline option of its own"
 
 
@@ -1539,7 +2058,7 @@ _FIX_ASSEMBLER = (
     # r6: like the tracked assembler, no deadline parameter; the guard reads the inherited MLV_HEAVY_SLOT_DEADLINE_UTC.
     "param([string]$SourceCommit, [string]$DllPairDir, [string]$OutDir, [switch]$SkipLaunchProbe)\n"
     ". $env:FIX_GUARD -Library\n"
-    "$guardOptions = @{ LockPath = $env:FIX_LOCK; MemoryProbeFile = $env:FIX_MEM; ProcessTableFile = $env:FIX_TABLE; HeavySlotSha256 = $env:FIX_SHA; PollSeconds = 0.2 }\n"
+    "$guardOptions = @{ LockPath = $env:FIX_LOCK; MemoryProbeFile = $env:FIX_MEM; ProcessTableFile = $env:FIX_TABLE; HostLogicalProcessors = 32; HeavySlotSha256 = $env:FIX_SHA; PollSeconds = 0.2 }\n"
     "Invoke-BuildGuard -Label 'attr3-assemble:0123456789ab' -Options $guardOptions -Action { param($Jobs) "
     "Write-Output \"RESULT=ASSEMBLE_OK SOURCE=$SourceCommit\" }\n"
 )
@@ -1956,7 +2475,7 @@ def test_library_mode_builds_are_wrapped_too(box) -> None:
     driver.write_text(
         "param([string]$Guard, [string]$Lock, [string]$Mem, [string]$Table, [string]$Sha)\n"
         ". $Guard -Library\n"
-        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HeavySlotSha256 = $Sha }\n"
+        "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; HeavySlotSha256 = $Sha }\n"
         "Invoke-BuildGuard -Label 'lib-heavy' -Options $opts -Action { param($Jobs) Write-Output \"jobs=$Jobs\" }\n",
         encoding="ascii",
     )
@@ -2227,7 +2746,11 @@ def test_a_stop_file_that_cannot_be_written_still_ends_the_holder(box) -> None:
     )
     assert "holder-ended=True" in done.stdout, done.stdout + done.stderr
     assert "stop file not written" in done.stderr, done.stderr
-    assert "BUILD_HEAVY_SLOT_" not in done.stdout, "admitted and built, never refused"
+    # The informational BUILD_HEAVY_SLOT_CLASS and BUILD_HEAVY_SLOT_TICKET lines (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1) are printed
+    # on every admission; any OTHER BUILD_HEAVY_SLOT_ line is a refusal or a requeue.
+    typed = [l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_")
+             and not l.startswith(("BUILD_HEAVY_SLOT_CLASS ", "BUILD_HEAVY_SLOT_TICKET "))]
+    assert typed == [], "admitted and built, never refused: " + repr(typed)
 
 
 def test_a_heavy_slot_lost_while_waiting_for_memory_is_a_requeue_before_the_action(box) -> None:
@@ -2936,6 +3459,29 @@ def test_only_a_held_record_for_slot_0_of_one_counts_as_the_canonical_slot(tmp_p
         assert re.search(rf"^{re.escape(p)} -> \S", done.stdout, re.M), out
 
 
+def test_r15_pass16_a2_a_held_record_field_that_is_an_array_is_not_the_scalar_it_contains(tmp_path) -> None:
+    # Adversary a83b407f A2 siblings :711/:712: [string]@('Global\HeavySlot') is 'Global\HeavySlot' and [string]@(1) is '1', so a record whose
+    # slotName or slotCount was a one-element array passed as the canonical slot; a root ARRAY holding the record was unwrapped by ConvertFrom-Json.
+    canon = {"slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]}
+    records = {
+        "canon": canon,
+        "nameArr": {**canon, "slotName": ["Global\\HeavySlot"]},
+        "countArr": {**canon, "slotCount": [1]},
+        "rootArr": [canon],
+        "nameObj": {**canon, "slotName": {"n": "Global\\HeavySlot"}},
+    }
+    for ticket, rec in records.items():
+        _write_json(tmp_path / f"{ticket}.json", rec)
+    probes = list(records)
+    done = _ps(["-Command",
+                f". '{GUARD}' -Library\n$script:HeavySlotHeldDir = '{tmp_path}'\n"
+                + "".join(f"Write-Output ('{p}:1 -> ' + [string](Test-HeavySlotHeldCanonical '{p}:1'))\n" for p in probes)])
+    out = done.stdout + done.stderr
+    assert re.search(r"^canon:1 -> $", done.stdout, re.M), out
+    for p in probes[1:]:
+        assert re.search(rf"^{re.escape(p)}:1 -> \S", done.stdout, re.M), out
+
+
 def test_a_heavy_slot_wrapper_that_ends_before_admission_still_leaves_the_stop_file(box) -> None:
     # r7b adversary 01aa4e7b-A1: heavy-slot's cmd wrapper ends (exit 1, no marker, no ready file) while the heavy-slot child it
     # started may still be queued. That child could admit a holder later, which a persistent host would never stop; the stop
@@ -3060,6 +3606,11 @@ _MARKER_SHAPES = {
     "scalar": "'75'",
     "no-reason": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_.Remove('reason'); $_ } | ConvertTo-Json -Compress)",
     "one-element-array": "('[' + $text.Trim() + ']')",
+    # r15 pass 16 A2 (sibling :845): a field that holds a one-element ARRAY is not the scalar it contains.
+    "source-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['source'] = @($_['source']); $_ } | ConvertTo-Json -Compress)",
+    "ticket-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['ticket'] = @($_['ticket']); $_ } | ConvertTo-Json -Compress)",
+    "nonce-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['nonce'] = @($_['nonce']); $_ } | ConvertTo-Json -Compress)",
+    "code-array": "($text | ConvertFrom-Json -AsHashtable | ForEach-Object { $_['code'] = @($_['code']); $_ } | ConvertTo-Json -Compress)",
 }
 
 
@@ -3079,6 +3630,10 @@ def _marker_shape_seam(shape: str) -> str:
     ("null", 75, "could-not-check"),
     ("scalar", 75, "could-not-check"),
     ("one-element-array", 75, "could-not-check"),
+    ("source-array", 75, "could-not-check"),
+    ("ticket-array", 75, "could-not-check"),
+    ("nonce-array", 75, "could-not-check"),
+    ("code-array", 75, "could-not-check"),
     ("no-reason", 75, "requeue"),
     ("as-written", 75, "requeue"),
     ("as-written", 76, "requeue"),
@@ -3133,7 +3688,7 @@ def test_the_other_json_records_read_in_a_strict_mode_host_never_throw(box, text
     done = _ps(["-Command",
                 f". '{GUARD}' -Library\nSet-StrictMode -Version Latest\n"
                 f"$o = @{{ LockPath = '{lock}'; MutexName = 'Local\\MLV-BuildGuardTest-{os.getpid()}-{abs(hash(text))}'; LockExpiryMinutes = 90; "
-                f"MemoryProbeFile = '{mem}'; ProcessTableFile = '{table}' }}\n"
+                f"MemoryProbeFile = '{mem}'; ProcessTableFile = '{table}'; HostLogicalProcessors = 32 }}\n"
                 "try { $r = Invoke-BuildSlotAcquire -Options $o -Label t; Write-Output \"fresh acquired=$($r.Acquired) held=$($r.Held)\" }"
                 " catch { Write-Output \"threw=$($_.Exception.GetType().Name)\" }\n"
                 f"(Get-Item -LiteralPath '{lock}').LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-5)\n"
@@ -3207,7 +3762,7 @@ def _heavy_popen(box: dict, mode_args: list, memory: list = None, sha: str = Non
                                              **(env_extra or {})})
     return subprocess.Popen(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GUARD),
-         "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
+         *_default_host_procs(mode_args), "-MemoryProbeFile", memory_file, "-ProcessTableFile", table_file, "-LockPath", str(box["lock"] if lock is None else lock),
          "-ExemptLogPath", str(box["exempt_log"]), "-HeavySlotSha256", _stub_sha() if sha is None else sha, *mode_args],
         stdout=streams.get("stdout", subprocess.DEVNULL), stderr=streams.get("stderr", subprocess.DEVNULL), env=env,
     )
@@ -4414,7 +4969,7 @@ def test_the_slot_functions_write_no_error_record_under_continue(box) -> None:
     done = _ps(["-Command",
                 f". '{GUARD}' -Library\n$ErrorActionPreference = 'Continue'\n"
                 f"$o = @{{ LockPath = '{lock}'; MutexName = '{name}'; LockExpiryMinutes = 90; "
-                f"MemoryProbeFile = '{missing}'; ProcessTableFile = '{missing}' }}\n"
+                f"MemoryProbeFile = '{missing}'; ProcessTableFile = '{missing}'; HostLogicalProcessors = 32 }}\n"
                 f"$h = [IO.File]::Open('{lock}', 'Open', 'Read', 'Read')\n"
                 "function Show($what, $out) {\n"
                 "    $errs = @($out | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })\n"
@@ -4494,3 +5049,453 @@ class TestLocalLaunchersRouteThroughTheGuard:
             ]
         )
         assert done.returncode == 0, done.stdout + done.stderr
+
+
+# --- VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1: Options.HeavySlotClass ---------------------------------------------
+# A venue stage assemble asks heavy-slot for --class exclusive-short (promoted at the next job boundary ahead of shared tickets younger
+# than 60 min; README.md:103-109). Everything else stays shared, byte for byte (the argv pin in
+# test_heavy_slot_is_outermost_and_the_build_exit_passes_through is untouched). The class is an explicit option only.
+
+CLASS_LANE_ENV = {"MLV_LANE_RUN_DIR": "lane-CARD-HS-1-r2-20261027T1420Z"}
+CLASS_LINE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS label=(\S+) class=(\S+) eta=(\S+) demoted=(?:true|false|unknown|na) utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+DEMOTED_STATE = re.compile(r"^BUILD_HEAVY_SLOT_CLASS .* demoted=(true|false|unknown|na) utc=")
+DEMOTED_LINE = re.compile(r"^BUILD_HEAVY_SLOT_DEMOTED key=(\S+) label=(\S+) class=(\S+) record=names-key utc=\d{4}-\d\d-\d\dT[\d:.]+Z$")
+NO_FILE = object()      # the state dir exists, heavy-slot has never demoted anything (no demoted.json yet)
+NO_STATE_DIR = object()  # not even heavy-slot's state dir exists
+ACL_DENIED = object()    # the file exists with a demoted key, but ACLs deny this user its data, its attributes and the listing of its dir (r4 adversary A1)
+
+
+def _deny_read(path: Path) -> str:
+    # Denying the file alone is not enough: Windows still answers File.Exists from the parent's listing. With the file's data/attributes AND the
+    # parent's listing denied, [IO.File]::Exists and [IO.Directory]::Exists both read false for a file that is there, and a read throws
+    # UnauthorizedAccessException (measured on this host); the parent itself still reads as a directory from the grandparent's listing.
+    user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ['USERNAME']}".lstrip("\\")
+    subprocess.run(["icacls", str(path), "/deny", f"{user}:(RD,REA,RA)"], capture_output=True, check=True)
+    subprocess.run(["icacls", str(path.parent), "/deny", f"{user}:(RD)"], capture_output=True, check=True)
+    return user
+
+
+def _open_with_delete_access(path: Path):
+    # What heavy-slot's own atomic replace of demoted.json holds while it moves a new copy over the old one: a handle with DELETE access (and
+    # full sharing). A reader that does not share DELETE gets a sharing violation, and a replace that meets such a reader gives up (r4 adversary A1').
+    import ctypes
+    from ctypes import wintypes
+    create = ctypes.windll.kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    handle = create(str(path), 0x00010000, 0x7, None, 3, 0x80, None)   # DELETE; share read|write|delete; OPEN_EXISTING; FILE_ATTRIBUTE_NORMAL
+    assert handle not in (None, wintypes.HANDLE(-1).value), ctypes.GetLastError()
+    return handle
+
+
+def _class_attempt(box: dict, opts_line: str = "", extra: dict = None, demoted=NO_FILE, hold_delete_handle: bool = False) -> subprocess.CompletedProcess:
+    # The demotion record the guard reads is a scratch one under the box (the seam $script:HeavySlotDemotedFile), never the machine's:
+    # a str is the file's exact text, a Path is a path that is no file (a directory), NO_FILE leaves the state dir without the file,
+    # NO_STATE_DIR points at a file under a dir that does not exist. Default: the state dir with no demotion recorded.
+    state = box["dir"] / "hs-state"
+    state.mkdir(exist_ok=True)
+    target = state / "demoted.json"
+    if demoted is NO_STATE_DIR:
+        target = box["dir"] / "no-such-state-dir" / "demoted.json"
+    elif isinstance(demoted, str):
+        target.write_bytes(demoted.encode("utf-8"))
+    elif isinstance(demoted, Path):
+        target.mkdir()
+    elif demoted is ACL_DENIED:
+        target.write_bytes(b'{"mlv:venue-stage":"2026-11-27T01:00:00Z"}')
+    seam = "$script:HeavySlotDemotedFile = '" + str(target).replace("'", "''") + "'\n"
+    user = _deny_read(target) if demoted is ACL_DENIED else None
+    held = _open_with_delete_access(target) if hold_delete_handle else None
+    try:
+        return _library_driver(
+            box,
+            f"{seam}{opts_line}"
+            f"Invoke-BuildGuard -Label 'build' -Options $opts -Action {{ param($Jobs) Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii }}\n",
+            str(box["lock"]),
+            extra={**CLASS_LANE_ENV, **(extra or {})},
+        )
+    finally:
+        if held is not None:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(held)
+        if user is not None:
+            subprocess.run(["icacls", str(target.parent), "/remove:d", user], capture_output=True, check=False)
+            subprocess.run(["icacls", str(target), "/remove:d", user], capture_output=True, check=False)
+
+
+def _class_line(done: subprocess.CompletedProcess) -> re.Match:
+    [line] = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_CLASS ")]
+    found = CLASS_LINE.match(line)
+    assert found, line
+    return found
+
+
+def _argv_head(call: dict) -> list:
+    return call["argv"][:call["argv"].index("--exit-file")]
+
+
+def test_the_default_class_is_shared_and_the_class_line_says_so(box) -> None:
+    done = _class_attempt(box)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists()
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "shared", "--label", "mlv:CARD-HS-1:build", "--eta", "20m", "--wait", "60m"]
+
+
+TICKET_LINE = re.compile(r"^BUILD_HEAVY_SLOT_TICKET ticket=(\S+) class=(shared|exclusive-short)$")
+
+
+@pytest.mark.parametrize("klass_opts, klass", [("", "shared"), ("$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n", "exclusive-short")])
+def test_the_admit_path_prints_the_ticket_id_the_order_proof_takes_as_ticketid(box, klass_opts, klass) -> None:
+    # G6 (Grok, r9): heavy-slot-order-proof.ps1 -TicketId needs the id, and the build's stdout is the one place cleanup never reaches (the
+    # lease .log / .ready / .stop / .exit.json files are deleted; stdout is not). One line, the id heavy-slot itself logged, the class asked.
+    done = _class_attempt(box, klass_opts)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists(), "the build ran after the line"
+    lines = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_TICKET ")]
+    assert len(lines) == 1, done.stdout
+    found = TICKET_LINE.match(lines[0])
+    assert found and found.group(2) == klass, lines[0]
+    assert f"HEAVY-SLOT TICKET {found.group(1)} " in done.stderr, "the id is the one on heavy-slot's own HEAVY-SLOT TICKET line"
+    assert found.group(1).startswith("stub-"), found.group(1)
+    leftovers = [p.name for p in box["dir"].rglob("*") if p.is_file() and p.name.endswith((".ready", ".stop", ".exit.json"))]
+    assert leftovers == [], f"cleanup removed the lease files, and the line is still on stdout: {leftovers}"
+
+
+def test_a_requeue_or_a_refusal_before_admission_prints_no_ticket_line(box) -> None:
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 16\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_TICKET" not in done.stdout
+
+
+def test_exclusive_short_with_a_12_minute_eta_is_the_venue_stage_key(box) -> None:
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert box["marker"].exists()
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "12m")
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "12m", "--wait", "60m"]
+    assert "heavy-slot: waiting label=mlv:venue-stage:CARD-HS-1 " in done.stderr, done.stderr
+
+
+def test_command_mode_takes_the_class_from_its_parameter_and_prints_the_class_line(box) -> None:
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "10", "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    argv = call["argv"]
+    sep = argv.index("--")
+    assert argv[:sep] == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "10m", "--wait", "60m",
+                          "--exit-file", argv[sep - 1]]
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "10m")
+
+
+def test_command_mode_defaults_to_shared_and_prints_the_class_line(box) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+
+
+# r2 (Grok CoS G1, #931): the class line reported only the class ASKED. A demoted key makes heavy-slot order the ticket as shared, so the
+# line also carries the state got, read-only from heavy-slot's demoted.json before the launch: demoted=true|false|unknown (na: shared).
+
+EXCLUSIVE = "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 12\n"
+
+
+def _demotion_of(done: subprocess.CompletedProcess) -> tuple:
+    state = DEMOTED_STATE.match([l for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_CLASS ")][0].strip()).group(1)
+    lines = [l.strip() for l in done.stdout.splitlines() if l.startswith("BUILD_HEAVY_SLOT_DEMOTED ")]
+    return state, lines
+
+
+def test_a_demoted_stage_key_is_named_on_the_class_line_and_in_a_typed_demoted_line(box) -> None:
+    seeded = '{"mlv:EXPORT-KILL-1":"2026-11-26T02:53:03.7835213Z","mlv:venue-stage":"2026-11-27T01:00:00.0000000Z"}'
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:venue-stage:CARD-HS-1", "exclusive-short", "12m")
+    state, lines = _demotion_of(done)
+    assert state == "true"
+    [line] = lines
+    assert DEMOTED_LINE.match(line).groups() == ("mlv:venue-stage", "mlv:venue-stage:CARD-HS-1", "exclusive-short"), line
+    # The class is still the one asked for: the demotion is reported, never silently turned into a shared request.
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "exclusive-short", "--label", "mlv:venue-stage:CARD-HS-1", "--eta", "12m", "--wait", "60m"]
+    # Read-only: the record is exactly what was seeded.
+    assert (box["dir"] / "hs-state" / "demoted.json").read_bytes() == seeded.encode("utf-8")
+
+
+@pytest.mark.parametrize("seeded", [
+    '{"mlv:EXPORT-KILL-1":"2026-11-26T02:53:03.7835213Z"}',          # another key
+    "{}",                                                            # an empty record
+    '{"mlv:hub":"2026-11-27T01:00:00Z"}',                            # a sibling lane's key
+    '{"mlv:venue-stage:CARD-HS-1":"2026-11-27T01:00:00Z"}',          # the key is two segments, never the whole label
+    NO_FILE,                                                         # heavy-slot has never demoted anything
+])
+def test_a_stage_key_that_is_not_demoted_reads_false(box, seeded) -> None:
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _demotion_of(done) == ("false", [])
+    assert not (box["dir"] / "hs-state" / "demoted.json").exists() or seeded is not NO_FILE
+
+
+@pytest.mark.parametrize("seeded", [
+    "{ this is not json",                  # unparsable
+    "",                                   # an empty file
+    "[]",                                 # JSON, but not one object
+    "null",
+    '"mlv:venue-stage"',
+    "[{}]",                               # ConvertFrom-Json unwraps a one-element array to its object (r3 adversary A2)
+    '[{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',   # the same, carrying the key: must not read true
+    '[{"mlv:hub":"2026-11-27T01:00:00Z"},{"mlv:venue-stage":"2026-11-27T01:00:00Z"}]',
+    Path("a-directory-where-the-file-should-be"),   # the path is no file
+    NO_STATE_DIR,                         # heavy-slot's state dir is not there at all
+    ACL_DENIED,                           # the file is there, but an ACL denies reading it AND its attributes (r4 adversary A1: Exists() reads false)
+])
+def test_a_state_the_guard_cannot_read_reads_unknown_never_false(box, seeded) -> None:
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr   # fail open as before: the build still goes
+    assert box["marker"].exists()
+    assert _demotion_of(done) == ("unknown", [])
+    assert "heavy-slot: demotion of key mlv:venue-stage unknown (" in done.stderr, done.stderr
+
+
+@pytest.mark.parametrize("seeded, expected", [
+    ('{"mlv:venue-stage":"2026-11-27T01:00:00Z"}', "true"),
+    ('{"mlv:hub":"2026-11-27T01:00:00Z"}', "false"),
+])
+def test_the_demotion_record_is_read_sharing_delete_so_heavy_slots_replace_is_never_blocked(box, seeded, expected) -> None:
+    # r4 adversary A1': [IO.File]::ReadAllText opens with FileShare.Read, so while the guard held the record a venue unit's atomic replace of it
+    # (a DELETE-access handle) hit a sharing violation, gave up, and the demotion was never written. The read shares DELETE (as
+    # Read-BuildGuardText does): with such a handle held, the record still reads, and the read is not an "unknown".
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded, hold_delete_handle=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _demotion_of(done)[0] == expected, done.stdout + done.stderr
+
+
+def _json_demotion_oracle(text: str) -> str:
+    # The exact oracle (Python's json module): the key counts only when the ROOT is one JSON object; any other root is unknown.
+    try:
+        root = json.loads(text)
+    except ValueError:
+        return "unknown"
+    if not isinstance(root, dict):
+        return "unknown"
+    return "true" if "mlv:venue-stage" in root else "false"
+
+
+_ORACLE_BODIES = ['{}', '{"mlv:hub":"2026-11-27T01:00:00Z"}', '{"mlv:venue-stage":"2026-11-27T01:00:00Z","mlv:hub":"2026-11-27T01:00:00Z"}']
+_ORACLE_WRAPPERS = ["{b}", " {b}", "\n\t{b} \r\n", "[{b}]", "[{b},{b}]", "[ {b} ]", "[[{b}]]"]
+_ORACLE_ROOTS = [w.format(b=b) for b in _ORACLE_BODIES for w in _ORACLE_WRAPPERS]
+
+
+@pytest.mark.parametrize("seeded", _ORACLE_ROOTS)
+def test_the_demotion_state_matches_a_json_oracle_for_generated_roots(box, seeded) -> None:
+    # r3 adversary A2, the class: generated roots (an object bare or padded, and arrays of one, two or nested objects) against json.loads.
+    done = _class_attempt(box, EXCLUSIVE, demoted=seeded)
+    assert done.returncode == 0, done.stdout + done.stderr
+    state, lines = _demotion_of(done)
+    assert state == _json_demotion_oracle(seeded), (seeded, state)
+    assert (len(lines) == 1) == (state == "true")
+
+
+def test_a_shared_ticket_reports_na_and_never_reads_the_demotion_record(box) -> None:
+    done = _class_attempt(box, "", demoted='{"mlv:CARD-HS-1":"2026-11-27T01:00:00Z","mlv:venue-stage":"2026-11-27T01:00:00Z"}')
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    assert _demotion_of(done) == ("na", [])
+
+
+def test_command_mode_prints_the_demotion_state_too(box) -> None:
+    # Command mode reads the machine record (no seam there): whatever it holds, the line is typed and the class is the one asked for.
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "10", "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    state, lines = _demotion_of(done)
+    assert state in ("true", "false", "unknown")
+    assert (len(lines) == 1) == (state == "true")
+
+
+@pytest.mark.parametrize("eta, arg", [("15", "15m"), ("0.5", "0.5m"), ("10", "10m")])
+def test_exclusive_short_accepts_every_eta_up_to_15_minutes(box, eta, arg) -> None:
+    done = _class_attempt(box, f"$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["argv"][call["argv"].index("--eta") + 1] == arg
+    assert call["argv"][call["argv"].index("--class") + 1] == "exclusive-short"
+
+
+@pytest.mark.parametrize("eta", ["0", "16", "45"])
+def test_a_shared_class_keeps_its_own_eta_range(box, eta) -> None:
+    # The 15 min cap is exclusive-short's (heavy-slot promotes no longer unit); a shared build keeps the 0..10080 range it always had.
+    done = _class_attempt(box, f"$opts.HeavySlotClass = 'shared'; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).group(2) == "shared"
+
+
+@pytest.mark.parametrize("klass, eta, shown", [
+    ("'bulk'", "20", "HeavySlotClass=bulk "),
+    ("'Exclusive-Short'", "10", "HeavySlotClass=Exclusive-Short "),
+    ("'SHARED'", "20", "HeavySlotClass=SHARED "),
+    ("' shared'", "20", "HeavySlotClass= shared "),
+    ("'exclusive-short '", "10", "HeavySlotClass=exclusive-short  "),
+    ("('shared' + [char]0x00AD)", "20", "HeavySlotClass=shared"),
+    ("('exclusive-short' + [char]0x00AD)", "10", "HeavySlotClass=exclusive-short"),
+    ("''", "20", "HeavySlotClass= "),
+    ("$null", "20", "HeavySlotClass= "),
+    ("'exclusive-short'", "16", "HeavySlotClass=exclusive-short "),
+    ("'exclusive-short'", "15.01", "HeavySlotClass=exclusive-short "),
+    ("'exclusive-short'", "0", "HeavySlotClass=exclusive-short "),
+    ("'exclusive-short'", "-1", "HeavySlotClass=exclusive-short "),
+])
+def test_a_class_or_class_eta_pair_heavy_slot_would_not_promote_is_refused_before_heavy_slot_starts(box, klass, eta, shown) -> None:
+    # Never clamped and never a silent fall-back to shared: a typed refusal, exit 2, heavy-slot never started, nothing built.
+    done = _class_attempt(box, f"$opts.HeavySlotClass = {klass}; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option HeavySlotWaitMinutes=60 HeavySlotEtaMinutes=" in done.stdout, done.stdout
+    assert shown in done.stdout, done.stdout
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("klass, eta", [
+    ("@('exclusive-short')", "12"),   # the adversary's literal input: a singleton array cast to the string it holds
+    ("@('shared')", "20"),
+    ("@('exclusive-short', 'shared')", "12"),
+    ("@(,@('shared'))", "20"),
+    ("@($null)", "20"),
+    ("@()", "20"),
+    ("5", "20"),
+    ("$true", "20"),
+    ("[pscustomobject]@{ a = 1 }", "20"),
+])
+def test_r15_pass16_a2_a_class_that_is_not_a_scalar_string_is_refused_never_cast(box, klass, eta) -> None:
+    done = _class_attempt(box, f"$opts.HeavySlotClass = {klass}; $opts.HeavySlotEtaMinutes = {eta}\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert "is not a scalar string" in done.stdout, done.stdout
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("klass", ["@('exclusive-short')", "@('shared')", "@('exclusive-short','shared')"])
+def test_r15_pass17_a2_the_script_parameter_does_not_cast_an_array_class_to_its_text(box, klass) -> None:
+    # The adversary's literal input (pass 17 A2): `& build-guard.ps1 -HeavySlotClass @('exclusive-short') -HeavySlotEtaMinutes 12 -Command ...`.
+    # The [string] parameter bound the array to 'exclusive-short' before Invoke-BuildGuard could judge its type.
+    memory_file = _write_json(box["dir"] / "memory.json", OK_MEMORY)
+    table_file = _write_json(box["dir"] / "table.json", [])
+    env = _env(heavy_slot=HEAVY_STUB, extra={"STUB_HEAVY_SLOT_MODE": "run", "STUB_HEAVY_SLOT_LOG": str(box["dir"] / "stub.log")})
+    done = subprocess.run(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+         f"& '{GUARD}' -MemoryProbeFile '{memory_file}' -ProcessTableFile '{table_file}' -LockPath '{box['lock']}' -ExemptLogPath '{box['exempt_log']}' "
+         f"-HeavySlotSha256 '{_stub_sha()}' -HeavySlotClass {klass} -HeavySlotEtaMinutes 12 -Command 'cmd /c exit 0'; exit $LASTEXITCODE"],
+        capture_output=True, text=True, timeout=120, env=env, check=False)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout and "is not a scalar string" in done.stdout, done.stdout
+    assert _stub_calls(box) == []
+
+
+@pytest.mark.parametrize("name", ["HEAVY_SLOT_CLASS", "MLV_HEAVY_SLOT_CLASS", "HeavySlotClass", "MLV_HEAVY_SLOT_ETA_MINUTES", "BUILD_GUARD_HEAVY_SLOT_CLASS"])
+def test_an_environment_variable_named_like_the_option_has_no_effect(box, name) -> None:
+    # The class comes ONLY from explicit Options: an env value would leak into every nested or sibling guard call.
+    done = _class_attempt(box, extra={name: "exclusive-short"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _class_line(done).groups() == ("mlv:CARD-HS-1:build", "shared", "20m")
+    [call] = _stub_calls(box)
+    assert _argv_head(call) == ["run", "--class", "shared", "--label", "mlv:CARD-HS-1:build", "--eta", "20m", "--wait", "60m"]
+
+
+def test_an_invalid_environment_value_is_not_judged_at_all(box) -> None:
+    done = _class_attempt(box, extra={"HEAVY_SLOT_CLASS": "bogus", "MLV_HEAVY_SLOT_CLASS": "bogus"})
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED" not in done.stdout
+
+
+# Adversary e6b3762c, A1 (a class judged after the fail-open returns) and A2/A3 (an [int] parameter rounds the eta before any check sees it).
+
+
+@pytest.mark.parametrize("klass, eta", [
+    ("bulk", "12"), ("Exclusive-Short", "12"), ("exclusive-short", "16"), ("exclusive-short", "15.49"), ("exclusive-short", "0"),
+])
+def test_a_refused_class_is_refused_on_a_host_without_heavy_slot_too(box, klass, eta) -> None:
+    # A1: with no heavy-slot shim the guard fails open and builds WITHOUT the slot. The class (and exclusive-short's eta cap) is judged before
+    # that, so the refusal does not depend on the host having heavy-slot installed. Also the siblings: a shim path with '%', a lease dir
+    # that cannot be made, are fail-open returns of the same function and come after the class check.
+    done = _heavy(box, "run", ["-HeavySlotClass", klass, "-HeavySlotEtaMinutes", eta, "-Command", _marker_command(box)], shim=NO_HEAVY_SLOT)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert f"HeavySlotClass={klass} " in done.stdout, done.stdout
+    assert not box["marker"].exists(), "the build action never ran"
+    assert _stub_calls(box) == []
+
+
+def test_a_refused_class_is_refused_when_the_shim_path_holds_a_percent_sign(box) -> None:
+    pct = box["dir"] / "100%" / "heavy-slot.cmd"
+    done = _heavy(box, "run", ["-HeavySlotClass", "bulk", "-Command", _marker_command(box)], shim=pct)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout
+    assert not box["marker"].exists()
+
+
+@pytest.mark.parametrize("eta", ["15.49", "15.5", "15.01"])
+def test_command_mode_never_rounds_an_exclusive_short_eta_into_promotion(box, eta) -> None:
+    # A2: [int]$HeavySlotEtaMinutes bound 15.49 as 15, so the stub saw --eta 15m. The parameter is a [double] now.
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", eta, "-Command", _marker_command(box)])
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert f"HeavySlotEtaMinutes={eta} " in done.stdout, done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+@pytest.mark.parametrize("eta, arg", [("15", "15m"), ("14.99", "14.99m"), ("0.5", "0.5m")])
+def test_command_mode_passes_a_fractional_eta_through_unrounded(box, eta, arg) -> None:
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", eta, "-Command", "cmd /c exit 0"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["argv"][call["argv"].index("--eta") + 1] == arg
+
+
+@pytest.mark.parametrize("option, value", [
+    ("HeavySlotEtaMinutes", "10080.49"), ("HeavySlotWaitMinutes", "10080.49"), ("HeavySlotWaitMinutes", "-0.49"), ("HeavySlotEtaMinutes", "-0.49"),
+])
+def test_command_mode_refuses_a_shared_minutes_value_that_integer_binding_used_to_round_into_range(box, option, value) -> None:
+    # A3 (pre-existing sibling, same binding): 10080.49 bound as 10080 and -0.49 as 0, skipping the 0..10080 refusal.
+    done = _heavy(box, "run", [f"-{option}", value, "-Command", _marker_command(box)])
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+def test_an_exclusive_short_eta_that_formats_as_zero_is_refused(box) -> None:
+    # Precision note of the same pass: 1e-12 is above 0 but goes to heavy-slot as '0m'; exclusive-short needs 0 < eta as SENT.
+    done = _class_attempt(box, "$opts.HeavySlotClass = 'exclusive-short'; $opts.HeavySlotEtaMinutes = 1e-12\n")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert _stub_calls(box) == [] and not box["marker"].exists()
+
+
+# Adversary db7a9734, A1/A2: the durations were judged after the fail-open returns too, and a [double] parameter lets NaN and 1e100 reach them.
+
+
+@pytest.mark.parametrize("args", [
+    ["-HeavySlotEtaMinutes", "NaN"], ["-HeavySlotWaitMinutes", "NaN"],
+    ["-HeavySlotEtaMinutes", "1e100"], ["-HeavySlotWaitMinutes", "1e100"],
+    ["-HeavySlotEtaMinutes", "-1"], ["-HeavySlotWaitMinutes", "10081"],
+    ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "NaN"],
+    ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "1e-12"],
+], ids=lambda a: " ".join(a))
+def test_a_duration_heavy_slot_cannot_hold_is_refused_on_a_host_without_heavy_slot_too(box, args) -> None:
+    # The shim is absent, so every fail-open return of Enter-HeavySlot is reachable: the build would run WITHOUT the slot on a figure heavy-slot
+    # (or the guard's own range) would have refused. The durations are judged before the shim is looked for, like the deadline and the class.
+    done = _heavy(box, "run", [*args, "-Command", _marker_command(box)], shim=NO_HEAVY_SLOT)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=invalid-option" in done.stdout, done.stdout
+    assert not box["marker"].exists(), "the build action never ran"
+    assert _stub_calls(box) == []
+
+
+def test_a_valid_exclusive_short_request_on_a_host_without_heavy_slot_still_fails_open(box) -> None:
+    # The refusal is for what is WRONG with the request; a good one on a host without heavy-slot keeps today's fail-open (one WARN, builds).
+    done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "12", "-Command", _marker_command(box)], shim=NO_HEAVY_SLOT)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "HEAVY_SLOT_WARN" in done.stderr and "fail open" in done.stderr, done.stderr
+    assert box["marker"].exists()
+    assert "BUILD_HEAVY_SLOT_CLASS" not in done.stdout, "no heavy-slot was started, so there is no class to name"

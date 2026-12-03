@@ -15,8 +15,10 @@
 #      when it has expired. A slot still held at the deadline prints  BUILD_SLOT_BUSY ...  and exits 3.
 #      The slot is held ONLY around the build command, is released in finally, and must never be held
 #      across a venue leg (Bachelor / Ultra-Magnus jobs are not gated by this script).
-#   3. Job count: -j4 by default; -j2 when another live cc1plus or mingw32-make process exists on this
-#      host. Peers are identified by pid + start time (reported as pid@startUtc).
+#   3. Job count (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): scaled to the host, min(logical processors, floor(free physical GB / 2.5)),
+#      clamped to [2, 16] (the old fixed -j4 came from a much smaller host); halved (never below 2) when another live cc1plus or
+#      mingw32-make process exists on this host. The inputs and the binding one are on the "admitted" log line. See
+#      Get-BuildGuardJobChoice for the per-job budget's source. Peers are identified by pid + start time (reported as pid@startUtc).
 #   4. -ExemptReason "<text>" (or env MLV_BUILD_GUARD_EXEMPT) skips ONLY the memory floor, for a hub
 #      ruling, mirroring HOST_COMMIT_EXEMPT. The reason is written to stderr and appended to the
 #      exemption log. The slot and the job count still apply. An empty, whitespace or false-y value
@@ -83,6 +85,44 @@
 #     just before launch, so the queue timeout is bounded by that sampled remaining budget plus the shim's start latency. A zone-less deadline, text or [DateTime] of Kind Unspecified, is UTC. An unparsable deadline is
 #     BUILD_HEAVY_SLOT_REFUSED reason=invalid-option, exit 2, nothing launched, checked before the shim is even looked for.
 #     The machine HeavySlot itself is not touched (it admits oldest first already).
+#   - VENUE STAGE ASSEMBLES ARE exclusive-short (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1): Options.HeavySlotClass is 'shared'
+#     (the default, everything else) or 'exclusive-short' (only tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1 passes it,
+#     with an eta of 12 min, its newest-40 hub build holds peaking at 8.4 min). It is read ONLY from Options (-HeavySlotClass in Command
+#     mode), never from an environment variable, so it cannot leak into a nested or sibling guard call. Only the exact strings 'shared'
+#     and 'exclusive-short' are accepted (ordinal: 'Exclusive-Short', ' shared', a trailing U+00AD are refused), and exclusive-short needs
+#     0 < HeavySlotEtaMinutes <= 15 (heavy-slot's promotion limit, README.md:103-109): anything else is BUILD_HEAVY_SLOT_REFUSED
+#     reason=invalid-option (the line carries HeavySlotClass=<raw>), exit 2, nothing launched, never clamped. The class is judged right
+#     after the deadline and BEFORE the shim is looked for, so a host without heavy-slot (a fail-open build) refuses it too; Command mode's
+#     -HeavySlotEtaMinutes and -HeavySlotWaitMinutes are [double], so 15.49 is never rounded to 15. heavy-slot then admits the
+#     ticket at the next job boundary ahead of shared tickets younger than 60 min (it never preempts the running holder). The label is
+#     mlv:venue-stage:<lane>, so the one demotion key is mlv:venue-stage, and it cannot touch mlv:<lane>:build or mlv:hub:*. heavy-slot
+#     demotes that key only when its overrun check runs: the check sits on the WaitForExit-TIMEOUT path (installed heavy-slot.ps1:732-737,
+#     a 15 s heartbeat), so a unit that is still running when a heartbeat wait times out past 15 min is demoted, and a holder that exits
+#     inside heavy-slot's LAST 15 s wait (the one in which it would have crossed 15 min) is never checked and never demoted, however
+#     long it ran (pass 8 A1). Clearing a demotion is the OWNER's (heavy-slot's demoted.json, never edited
+#     here); until then the stage orders as shared again, which is today's behaviour (fail safe), and the guard says so: it reads
+#     heavy-slot's demoted.json read-only before the launch (r2, Grok G1) and prints
+#     BUILD_HEAVY_SLOT_CLASS label=<heavy label> class=<class> eta=<n>m demoted=<true|false|unknown|na> utc=<o> on stdout after it starts
+#     heavy-slot, for both classes (na: a shared ticket, which no demotion reorders; unknown: state unreadable or absent, never false),
+#     and, when demoted=true, BUILD_HEAVY_SLOT_DEMOTED key=mlv:venue-stage label=<heavy label> class=<class> record=names-key utc=<o>.
+#     demoted=true reports what the RECORD holds, not heavy-slot's effective order: heavy-slot ignores demoted.json while its own state
+#     dir is not writable (it disables its state after a failed write probe, and the guard never writes there to find out) (r3 adversary
+#     A1). The ledger admit line does NOT settle that either: its "class" is the class the ticket ASKED for (heavy-slot.ps1:723-724 writes
+#     $o.class even when :599 sets promotable=false and :301-306 orders the ticket as shared) and "waitedMs" is elapsed wait, not order
+#     (pass 8 A2). The live proof that CAN FAIL needs BOTH: this BUILD_HEAVY_SLOT_CLASS line with demoted=false for the build, AND an
+#     order check over the ledger: tools/coordination/heavy-slot-order-proof.ps1 -LedgerPath <ledger.jsonl> -TicketId <the ticket= value of
+#     the BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class> line this guard prints on stdout at admission (r9, G6)>. The ledger has no enqueue
+#     event, so the script bounds each ticket's enqueue and acquire times from its own admit line (only bounds that follow from heavy-slot's code:
+#     the id stamp is the only lower bound, `at` less settleMs and waitedMs the upper bounds, each widened by a 1 s clock tolerance; no assumed
+#     sampling time, and a number outside 0..31 days reads as absent) and takes the ORDER from the append order of the lines. It prints
+#     verdict=ahead (a HEURISTIC, not a proof, until HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 lands: pass 12 A1 shows a false ahead when the
+#     shared rival enqueued after the stage's admit, because the ledger carries no exact enqueue stamp) only when a shared ticket under 60 min
+#     old that the bounds INDICATE older than the stage was appended after the stage's admit line AND the
+#     stage's and that ticket's heavy-slot receipts (<ledger dir>\receipts|held\<ticket>.json) both name one slotName with slotCount 1.
+#     `not-ahead` is retired (r9 fix 2): the admit line cannot show an older shared ticket was still queued at the stage's enqueue, so that case
+#     prints unknown (exit 4). A competitor the bounds cannot order, a duplicate or early stage line, a missing or mixed slot domain, and an
+#     append order that contradicts the `at` stamps on any admit line from the stage's or a rival's first line to the last all print unknown too. With no competitor it prints ORDER_UNOBSERVED (exit 3). Only ahead
+#     is a success; exact enqueue/acquire stamps are the queued card HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1.
 #   - A heavy-slot call inside a build action does not pass through (the holder is a child of this guard,
 #     not an ancestor of the action), so it would wait for its own guard: do not nest one there.
 #   - heavy-slot's output goes to a log file beside the lock, never a pipe, so it can never block while it
@@ -142,6 +182,8 @@
 #   -MemoryProbeFile   JSON array of {"freePhysGB":n,"freeCommitGB":n}, one sample per poll, last repeats
 #   -ProcessTableFile  JSON array of {"ProcessId":n,"Name":"cc1plus.exe","CreationDate":"<iso>"}
 #   -LockPath / -MutexName / -PollSeconds / -DeadlineMinutes / -LockExpiryMinutes / -ExemptLogPath
+#   -HostLogicalProcessors / -PerJobPeakGB: they LOOSEN the job count only when env MLV_BUILD_GUARD_TEST_SEAM=1 (never inferred from a probe
+#   file); otherwise they can only tighten (processors never above the host's, per-job budget never below 2.5 GB). The 16-job cap always holds.
 #   -HeavySlotCmd / env MLV_HEAVY_SLOT_CMD (a stub heavy-slot.cmd) and -HeavySlotSha256 (that stub's sha)
 # Exit codes: 3 = refused (memory, slot, heavy-slot REQUEUE or pin mismatch), 2 = usage (BUILD_GUARD_PATH_REFUSED included), 1 = the
 # guard itself failed (BUILD_GUARD_ERROR) or the command fragment failed without a non-zero
@@ -165,10 +207,16 @@ param(
     [string]$ExemptLogPath = 'C:\mlvtmp\locks\build-guard-exempt.log',
     [string]$MemoryProbeFile = '',
     [string]$ProcessTableFile = '',
+    # Test seams for the job count (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): 0 = read the live host / use the measured per-job budget.
+    [int]$HostLogicalProcessors = 0,
+    [double]$PerJobPeakGB = 0,
     [string]$HeavySlotCmd = '',
     [string]$HeavySlotSha256 = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534',
-    [int]$HeavySlotEtaMinutes = 20,
-    [int]$HeavySlotWaitMinutes = 60,
+    # [double], never [int]: an [int] parameter binds 15.49 as 15 and 0.5 as 0 before any check can see the figure (adversary e6b3762c-A2/A3),
+    # so exclusive-short's 15 min cap and the 0..10080 range were judged on a rounded value. Whole numbers bind exactly as before.
+    [double]$HeavySlotEtaMinutes = 20,
+    [double]$HeavySlotWaitMinutes = 60,
+    [object]$HeavySlotClass = 'shared',   # r15 pass 17 A2: [string] would bind @('exclusive-short') to its text before any check; Invoke-BuildGuard judges the type
     [string]$Command = ''
 )
 
@@ -184,16 +232,23 @@ $script:BuildGuardDefaults = @{
     ExemptLogPath     = 'C:\mlvtmp\locks\build-guard-exempt.log'
     MemoryProbeFile   = ''
     ProcessTableFile  = ''
+    HostLogicalProcessors = 0
+    PerJobPeakGB      = 0
     HeavySlotCmd         = ''
     HeavySlotSha256      = '691efb4c2cc1b98cd5a7379e03a2bb5b9eebaa1174a03b11ee7a48741fc06534'
     HeavySlotEtaMinutes  = 20
     HeavySlotWaitMinutes = 60
     HeavySlotDeadlineUtc = ''
+    HeavySlotClass       = 'shared'
 }
 $script:BuildGuardCimTimeoutSec = 30
 $script:HeavySlotInstallCmd = 'C:\ProgramData\HeavySlot\bin\heavy-slot.cmd'
 # heavy-slot's held records in its default state dir (a test seam: a Library driver may set it after dot-sourcing).
 $script:HeavySlotHeldDir = [IO.Path]::Combine([string]$env:ProgramData, 'HeavySlot', 'held')
+# heavy-slot's demotion record in the same default state dir, read ONLY (never written or cleared: clearing a demotion is the owner's).
+# The guard strips HEAVY_SLOT_DIR from the heavy-slot it starts, so this is the file that heavy-slot reads. A test seam: a Library
+# driver may set it after dot-sourcing. No ProgramData means no known state dir ('').
+$script:HeavySlotDemotedFile = if ([string]$env:ProgramData) { [IO.Path]::Combine([string]$env:ProgramData, 'HeavySlot', 'demoted.json') } else { '' }
 # The largest --wait / --eta passed to heavy-slot is one week (heavy-slot's own --max-hold is 90 min). It is a literal inside
 # Enter-HeavySlot, never a script variable: in Library mode a caller's read-only variable of that name froze the cap at the
 # caller's value (adversary c0a8936e-A1). The slack the hung-tool bound adds to the wait is a test seam: a Library driver may
@@ -344,6 +399,21 @@ function Get-BuildGuardJsonField($Object, [string]$Name) {
     return $null
 }
 
+function Get-BuildGuardJsonText($Object, [string]$Name) {
+    # r15 pass 16 A2: the text of one JSON scalar field, never a cast of a container. [string]@('x') is 'x' and [string]@(1) is '1', so a record field that
+    # holds a one-element array read as the scalar inside it. The value is judged HERE, in the scope that reads it: Get-BuildGuardJsonField's `return`
+    # enumerates a one-element array and hands back the scalar inside, so it cannot be used to tell an array from a scalar. A string stays itself, an
+    # absent or null field is '', a number or boolean is its invariant text, and anything else (an array, an object) is a marker that equals no identity,
+    # slot name or count a record could carry.
+    if ($Object -isnot [System.Management.Automation.PSCustomObject]) { return '' }
+    $p = $Object.PSObject.Properties[$Name]
+    if (-not $p -or $null -eq $p.Value) { return '' }
+    $v = $p.Value
+    if ($v -is [string]) { return $v }
+    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [bool]) { return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $v) }
+    return '<not-a-scalar>'
+}
+
 function Resolve-BuildGuardPath([string]$Path, [switch]$NeedParent) {
     # r9 (adversary 2ab4b1b6-A1 = 5334fd83-A2): the one resolver for a caller or seam path. Join-Path, Split-Path, Resolve-Path and
     # the provider resolver write an error record or throw on a drive that does not exist or a path of another provider, and the
@@ -437,19 +507,170 @@ function Get-BuildGuardMemory([hashtable]$Options) {
         # A sample without a field reads 0 (fail closed), in a strict-mode host too (r6 sol B2 sweep).
         return @{ PhysGB = [double](Get-BuildGuardJsonField $samples[$i] 'freePhysGB'); CommitGB = [double](Get-BuildGuardJsonField $samples[$i] 'freeCommitGB') }
     }
-    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue
+    # ONE clock read, the last thing before the probe call, gives both the timeout and the go/no-go (adversary c8a3bc0d-A1).
+    $cimSec = Get-BuildGuardCimTimeoutSec $Options
+    if ($cimSec -lt 1) {
+        Write-BuildGuardLog 'memory probe skipped (the admission deadline has passed): reads 0 (fail closed)'
+        return @{ PhysGB = 0.0; CommitGB = 0.0 }
+    }
+    $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
     if (-not $os) {
         Write-BuildGuardLog 'memory probe unreadable (Win32_OperatingSystem returned nothing): reads 0 (fail closed)'
         return @{ PhysGB = 0.0; CommitGB = 0.0 }
     }
+    return ConvertTo-BuildGuardMemory -FreePhysicalKiB $os.FreePhysicalMemory -FreeVirtualKiB $os.FreeVirtualMemory
+}
+
+function ConvertTo-BuildGuardMemory {
+    # PhysGB / CommitGB are rounded to 2 decimals: they are the floor check and the display, as before. RawPhysGB is the same figure
+    # unrounded, which the job count scales to: 19.999999 GiB rounds to 20 and bought one job more than 2.5 GB each allows
+    # (adversary 34f0c9c4-A1). The floor check keeps its rounded compare (a base behaviour, advisory A3, out of this card).
+    param([double]$FreePhysicalKiB, [double]$FreeVirtualKiB)
     return @{
-        PhysGB   = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
-        CommitGB = [math]::Round($os.FreeVirtualMemory / 1MB, 2)
+        PhysGB    = [math]::Round($FreePhysicalKiB / 1MB, 2)
+        CommitGB  = [math]::Round($FreeVirtualKiB / 1MB, 2)
+        RawPhysGB = [double]($FreePhysicalKiB / 1MB)
     }
 }
 
+function Get-BuildGuardJobsFreeGB($Mem) {
+    # The free physical GB the job count scales to: the unrounded sample when the probe gave one (the live path), else PhysGB (a seam file).
+    if ($Mem -is [hashtable] -and $Mem.ContainsKey('RawPhysGB') -and $null -ne $Mem['RawPhysGB']) { return [double]$Mem['RawPhysGB'] }
+    return [double]$Mem.PhysGB
+}
+
+function Resolve-BuildGuardCimTimeoutSec {
+    # Pure. A CIM probe's timeout is what is left of the admission deadline, whole seconds rounded up: the probe cmdlet takes whole
+    # seconds, and 0 would mean the default. At least 1, at most the fixed 30 s ($script:BuildGuardCimTimeoutSec, the bound a
+    # call with no positive deadline keeps). adversary e4fa3319-A1: a fixed 30 s let one slow probe outlast a 0.6 s deadline.
+    # (The cmdlet's own timeout is in whole seconds, so a deadline with less than a second left still gives it 1 s: the gate refuses after.)
+    # 0 means the deadline has PASSED and the probe must not start (adversary 95501547-A1, 5f29e404-A1): the check and the timeout come from
+    # this one clock read, so a probe never starts after a read that saw expiry. The caller reads the probe as unreadable (fails closed).
+    param($DeadlineUtc, [DateTime]$NowUtc)
+    $max = [int]$script:BuildGuardCimTimeoutSec
+    if ($null -eq $DeadlineUtc) { return $max }
+    $leftMs = ([DateTime]$DeadlineUtc - $NowUtc).TotalMilliseconds
+    if ([double]::IsNaN($leftMs)) { return $max }
+    if ($leftMs -le 0) { return 0 }
+    $sec = [math]::Ceiling($leftMs / 1000.0)
+    if ($sec -lt 1) { return 1 }
+    if ($sec -gt $max) { return $max }
+    return [int]$sec
+}
+
+function Get-BuildGuardUtcNow {
+    # The one clock the CIM probe gate reads (a test seam: a test redefines it to pause or jump the clock between two reads).
+    return [DateTime]::UtcNow
+}
+
+function Get-BuildGuardCimDeadline($Options) {
+    if ($Options -is [hashtable] -and $Options.ContainsKey('DeadlineUtc')) { return $Options['DeadlineUtc'] }
+    return $null
+}
+
+function Get-BuildGuardCimTimeoutSec($Options) {
+    # ONE clock read decides both the timeout and whether the probe may start (0 = it may not): see Resolve-BuildGuardCimTimeoutSec.
+    return Resolve-BuildGuardCimTimeoutSec -DeadlineUtc (Get-BuildGuardCimDeadline $Options) -NowUtc (Get-BuildGuardUtcNow)
+}
+
+function Resolve-BuildGuardActualProcessors {
+    # Pure. [Environment]::ProcessorCount honours DOTNET_PROCESSOR_COUNT, so an inherited variable can read 64 on a 4 processor host
+    # (adversary ff409d9f-A1). The host count is the LOWER of it and the OS's own figure; $OsCount = $null means the OS figure could
+    # not be read, which fails closed to the old default of 4 (or fewer, when the environment's count is lower).
+    param([int]$EnvironmentCount, $OsCount)
+    $n = [math]::Max(1, $EnvironmentCount)
+    if ($null -eq $OsCount -or [int]$OsCount -le 0) { return [int][math]::Min($n, [int]$script:BuildGuardUnknownMemoryJobs) }
+    return [int][math]::Min($n, [int]$OsCount)
+}
+
+function Get-BuildGuardActualProcessors([hashtable]$Options) {
+    # Stop-scoped like the other probes that run under both slots: a figure that cannot be read is $null, never an error record.
+    $ErrorActionPreference = 'Stop'
+    $os = $null
+    try {
+        $cimSec = Get-BuildGuardCimTimeoutSec $Options
+        if ($cimSec -ge 1) {
+            $cs =Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue
+            if ($cs) { $os = [int]$cs.NumberOfLogicalProcessors }
+        }
+    } catch { $os = $null }
+    return Resolve-BuildGuardActualProcessors -EnvironmentCount ([Environment]::ProcessorCount) -OsCount $os
+}
+
+function Test-BuildGuardJobSeam {
+    # adversary 656d1dde-A1: the job-input seam is ONE explicit test-only switch, the environment variable MLV_BUILD_GUARD_TEST_SEAM=1
+    # (tests/coordination/test_build_guard.py sets it for every guard it starts). A command-line file parameter (-MemoryProbeFile,
+    # -ProcessTableFile) is NOT the switch: a caller on the public path could pass any non-empty file and so turn the tightening off.
+    return ([string][Environment]::GetEnvironmentVariable('MLV_BUILD_GUARD_TEST_SEAM') -eq '1')
+}
+
+function Resolve-BuildGuardJobInputs {
+    # A2 (adversary 34f0c9c4, 656d1dde-A1): -HostLogicalProcessors and -PerJobPeakGB are test seams. Beside the explicit test-only switch
+    # (Test-BuildGuardJobSeam) they are taken as given. Everywhere else, the public path included, whatever probe files it passes, they can
+    # only TIGHTEN: processors never above the host's own count, the per-job budget never below the measured 2.5 GB. A zero or negative
+    # value is "not given".
+    param([hashtable]$Options, [int]$ActualProcessors)
+    $seam = Test-BuildGuardJobSeam
+    $procs = $ActualProcessors
+    if ($Options.ContainsKey('HostLogicalProcessors') -and $null -ne $Options['HostLogicalProcessors']) {
+        $given = [int]$Options['HostLogicalProcessors']
+        if ($given -gt 0) { $procs = if ($seam) { $given } else { [math]::Min($given, $ActualProcessors) } }
+    }
+    $perJob = [double]$script:BuildGuardPerJobGB
+    if ($Options.ContainsKey('PerJobPeakGB') -and $null -ne $Options['PerJobPeakGB']) {
+        $given = [double]$Options['PerJobPeakGB']
+        if ($given -gt 0) { $perJob = if ($seam) { $given } else { [math]::Max($given, $script:BuildGuardPerJobGB) } }
+    }
+    return @{ Procs = [int]$procs; PerJobGB = [double]$perJob }
+}
+
+# BUILD-GUARD-JOBS-SCALE-TO-HOST-1: the make job count scales to the host instead of a fixed 4 (2 beside another compiler).
+#   jobs = clamp(min(logical processors, floor(free physical GB / per-job GB)), 2, cap)    no other compiler live
+#   jobs = max(2, floor(that / 2))                                                         another cc1plus / mingw32-make live
+# PER-JOB BUDGET 2.5 GB. The measured part is 1.5 GB: the largest cc1plus on the 2026-10-12 VIRTUAL-TEN incident, System Event 2004 at
+# 16:54:14Z, which listed cc1plus 1.5 GB + 1.0 GB (subject-ledger.md 2026-10-12 hub-chat swarm finding), and two live samples of one cc1plus
+# at 1.45 and 1.4 GiB (SESSION-HANDOFF.md). That is the biggest SEEN, not a sampled whole-build peak, so a conservative 1.0 GB goes on top for
+# the as/ld/cmd children that run beside it and for a heavier translation unit. OPEN measure-cc1plus-peak card=owed: replace the constant with
+# a sampled peak (PeakWorkingSet over a whole -j build) and drop the headroom.
+# CAP 16: this host has 16 physical cores (32 SMT threads, which add far less than 2x for compiler work), and a build at the cap still leaves
+# the other half of the threads to the lanes that run tests and agents on the same machine.
+# A caller's -RequestedJobs still only LOWERS the result (see Invoke-BuildGuard); the memory floor, both slots and -ExemptReason are untouched.
+$script:BuildGuardPerJobGB = 2.5
+$script:BuildGuardJobsCap = 16
+$script:BuildGuardJobsMin = 2
+# Free memory the caller could not give (a standalone Get-BuildGuardJobs call): the old fixed default.
+$script:BuildGuardUnknownMemoryJobs = 4
+
+function Get-BuildGuardJobChoice {
+    # A pure function of (logical processors, free physical GB, another compiler live, per-job GB, cap): no host read, no I/O.
+    # $FreePhysGB = $null means "unknown" and bounds the count at the old default of 4. Returns Jobs, Bound (threads | memory | cap | min)
+    # and the inputs, so a receipt shows why.
+    param([int]$LogicalProcessors, $FreePhysGB, [bool]$PeersLive, [double]$PerJobGB = 2.5, [int]$Cap = 16)
+    $ErrorActionPreference = 'Stop'
+    $min = $script:BuildGuardJobsMin
+    if (-not ($PerJobGB -gt 0)) { $PerJobGB = $script:BuildGuardPerJobGB }
+    if ($Cap -lt $min) { $Cap = $min }
+    $procs = [math]::Max(1, $LogicalProcessors)
+    if ($null -eq $FreePhysGB) {
+        $memJobs = [int]$script:BuildGuardUnknownMemoryJobs
+    } else {
+        $free = [double]$FreePhysGB
+        if ([double]::IsNaN($free) -or $free -lt 0) { $free = 0.0 }
+        $memJobs = [int][math]::Min([double]([int]::MaxValue), [math]::Floor($free / $PerJobGB))
+    }
+    $jobs = [math]::Min($procs, $memJobs)
+    $bound = if ($procs -le $memJobs) { 'threads' } else { 'memory' }
+    if ($jobs -gt $Cap) { $jobs = $Cap; $bound = 'cap' }
+    if ($jobs -lt $min) { $jobs = $min; $bound = 'min' }
+    if ($PeersLive) {
+        $jobs = [int][math]::Floor($jobs / 2)
+        if ($jobs -lt $min) { $jobs = $min; $bound = 'min' }
+    }
+    return @{ Jobs = [int]$jobs; Bound = $bound; Procs = $procs; PerJobGB = $PerJobGB; Cap = $Cap; PeersLive = $PeersLive }
+}
+
 function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
-    # 4 by default; 2 when another live cc1plus / mingw32-make exists. Peers are pid@startUtc.
+    # Scaled to the host (see Get-BuildGuardJobChoice); halved when another live cc1plus / mingw32-make exists. Peers are pid@startUtc.
     # It runs while both slots are held: Stop-scoped, and a table that cannot be read is logged (r7, a34e2098-A1).
     $ErrorActionPreference = 'Stop'
     if ($Options.ProcessTableFile) {
@@ -465,9 +686,15 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
                     Name = Get-BuildGuardJsonField $r 'Name'; CreationDate = Get-BuildGuardJsonField $r 'CreationDate' }
             })
     } else {
-        $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec $script:BuildGuardCimTimeoutSec -ErrorAction SilentlyContinue |
-            Select-Object ProcessId, ParentProcessId, Name, CreationDate)
-        if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
+        $cimSec = Get-BuildGuardCimTimeoutSec $Options
+        if ($cimSec -lt 1) {
+            $table = @()
+            Write-BuildGuardLog 'process table skipped (the admission deadline has passed): no peers counted'
+        } else {
+            $table = @(Get-CimInstance Win32_Process -OperationTimeoutSec $cimSec -ErrorAction SilentlyContinue |
+                Select-Object ProcessId, ParentProcessId, Name, CreationDate)
+            if ($table.Count -eq 0) { Write-BuildGuardLog 'process table unreadable (Win32_Process returned nothing): no peers counted' }
+        }
     }
     # This process and its ancestors are not peers (a guard launched from make must not downgrade itself).
     $ancestors = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -482,8 +709,21 @@ function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
     $peers = @($table | Where-Object {
             $_.Name -match '^(cc1plus|mingw32-make)(\.exe)?$' -and -not $ancestors.Contains([int]$_.ProcessId)
         } | ForEach-Object { '{0}@{1}' -f [int]$_.ProcessId, (ConvertTo-BuildGuardUtc $_.CreationDate) })
-    if ($peers.Count -gt 0) { return @{ Jobs = 2; Reason = 'peer-build'; Peers = $peers } }
-    return @{ Jobs = 4; Reason = 'default'; Peers = @() }
+    # The inputs: the seam (a positive -HostLogicalProcessors / -PerJobPeakGB) or the live host. [Environment]::ProcessorCount is a plain
+    # property read (no cmdlet, so no error record can reach stderr while both slots are held).
+    # The OS is asked for its processor count only when the answer can matter: a test seam that also gives the count is taken as given.
+    $seamGiven = (Test-BuildGuardJobSeam) -and [int]$Options['HostLogicalProcessors'] -gt 0
+    $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors $Options }
+    $inputs = Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors $actual
+    $procs = $inputs.Procs
+    $perJob = $inputs.PerJobGB
+    # Free memory is the admission sample Invoke-BuildGuard just took; a caller that gave none leaves it unknown.
+    $free = $null
+    if ($Options.ContainsKey('JobsFreePhysGB') -and $null -ne $Options['JobsFreePhysGB']) { $free = [double]$Options['JobsFreePhysGB'] }
+    $c = Get-BuildGuardJobChoice -LogicalProcessors $procs -FreePhysGB $free -PeersLive ($peers.Count -gt 0) -PerJobGB $perJob -Cap $script:BuildGuardJobsCap
+    $c.Reason = if ($peers.Count -gt 0) { 'peer-build' } else { 'default' }
+    $c.Peers = @($peers)
+    return $c
 }
 
 function Test-BuildGuardOwnerAlive([int]$OwnerPid, [long]$StartTicks) {
@@ -661,9 +901,11 @@ function Test-HeavySlotHeldCanonical([string]$Held) {
     $dir = Resolve-BuildGuardPath $script:HeavySlotHeldDir
     if ($dir.Why) { return "no readable held record: held dir $($script:HeavySlotHeldDir) unusable ($($dir.Why))" }
     $path = [IO.Path]::Combine($dir.Full, $ticket + '.json')
-    try { $rec = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { return "no readable held record at $path" }
-    $name = [string](Get-BuildGuardJsonField $rec 'slotName')
-    $count = [string](Get-BuildGuardJsonField $rec 'slotCount')
+    # r15 pass 16 A2 (siblings :711/:712): -NoEnumerate keeps a root array an array (Get-BuildGuardJsonField then reads it as no record), and
+    # slotName / slotCount are read as scalars: [string]@('Global\HeavySlot') is 'Global\HeavySlot', so an array field must not pass.
+    try { $rec = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { return "no readable held record at $path" }
+    $name = Get-BuildGuardJsonText $rec 'slotName'
+    $count = Get-BuildGuardJsonText $rec 'slotCount'
     $slots = @(Get-BuildGuardJsonField $rec 'slots')
     if ($name -cne 'Global\HeavySlot' -or $count -cne '1' -or $slots.Count -ne 1 -or [string]$slots[0] -cne '0') {
         return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not Global\HeavySlot x1 slot 0"
@@ -678,6 +920,43 @@ function Get-HeavySlotLane {
     $leaf = [IO.Path]::GetFileName($run)
     if ($leaf -match '^lane-(.+)-r\d+-\d{8}T\d{4,6}Z$') { $leaf = $Matches[1] }
     return ($leaf -replace '[^A-Za-z0-9._-]', '-')
+}
+
+function Get-HeavySlotDemotion([string]$Key) {
+    # READ-ONLY (VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1 r2, Grok G1): is $Key (the first two segments of the heavy label, as
+    # heavy-slot's Get-LabelKey makes it) in heavy-slot's demoted.json? Returns @{ State = 'true'|'false'|'unknown'; Why }. A demoted
+    # exclusive-short ticket orders as shared, so a stage assemble that asked for the class and got the demotion must say so.
+    # 'false' only when the record was read and has no such key, or when the state dir exists and the file does not (heavy-slot
+    # creates demoted.json at the first demotion and never earlier). Anything else (no state dir, a path that is no file, an
+    # unreadable or unparsable file, JSON that is not one object) is 'unknown', never 'false'. Never throws and writes no record.
+    $r = @{ State = 'unknown'; Why = '' }
+    try {
+        $file = Resolve-BuildGuardPath ([string]$script:HeavySlotDemotedFile)
+        if ($file.Why) { $r.Why = "demoted file unusable ($($file.Why))"; return $r }
+        # r4 adversary A1: absence is NEVER decided from Exists(): with the file's attributes and its dir's listing denied, Exists() reads false for a
+        # file that is there. The read is the proof: only a read that fails as file-not-found / dir-not-found counts as absent; any other failure
+        # (UnauthorizedAccess, IO, a path that is a directory) falls to the outer catch and is 'unknown'.
+        $text = $null
+        $absent = $false
+        # The read shares DELETE (Read-BuildGuardText): heavy-slot replaces demoted.json by an atomic move, and a reader that did not share DELETE
+        # made that replace give up, so the demotion was never written (r4 adversary A1').
+        try { $text = Read-BuildGuardText $file.Full }
+        catch [System.IO.FileNotFoundException] { $absent = $true }
+        catch [System.IO.DirectoryNotFoundException] { $absent = $true }
+        if ($absent) {
+            if ([IO.Directory]::Exists($file.Parent)) { $r.State = 'false' } else { $r.Why = 'heavy-slot state dir not found' }
+        } else {
+            $d = $text | ConvertFrom-Json -ErrorAction Stop
+            # ConvertFrom-Json unwraps a one-element array to its element, so the parsed value cannot tell [{}] from {}: the ROOT TEXT must
+            # open an object (r3 adversary A2). A bare whitespace pad is fine; an array root, however many objects it holds, is unknown.
+            if ($text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n")[0] -cne '{' -or $d -isnot [System.Management.Automation.PSCustomObject]) { $r.Why = 'demoted.json is not one JSON object'; return $r }
+            $r.State = if ($d.PSObject.Properties[$Key]) { 'true' } else { 'false' }
+        }
+    } catch {
+        $r.State = 'unknown'
+        $r.Why = ($_.Exception.Message -replace '\s+', ' ')
+    }
+    return $r
 }
 
 function New-HeavySlotHolder([string]$ReadyFile, [string]$StopFile) {
@@ -759,7 +1038,7 @@ function Test-HeavySlotMarker($Lease, [int]$Code) {
     try {
         if ($m -isnot [System.Management.Automation.PSCustomObject]) { return 'the exit marker is not one JSON object' }
         $f = @{}
-        foreach ($n in 'source', 'code', 'ticket', 'nonce', 'reason') { $f[$n] = [string](Get-BuildGuardJsonField $m $n) }
+        foreach ($n in 'source', 'code', 'ticket', 'nonce', 'reason') { $f[$n] = Get-BuildGuardJsonText $m $n }   # r15 A2 (:845): never a cast
         if ($f['source'] -ne 'heavy-slot' -or $f['code'] -ne [string]$Code -or $f['ticket'] -ne $ticket -or $f['nonce'] -ne $nonce) {
             return ('the exit marker does not name this run (source={0} code={1} ticket={2})' -f $f['source'], $f['code'], $f['ticket'])
         }
@@ -998,7 +1277,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # (a caller's $PSDefaultParameterValues cannot bend it) and assigns nothing.
     @('Options', 'Label', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
         'why', 'id', 'lease', 'giveUp', 'inv', 'boundNote', 'waitMin', 'etaMin', 'd', 'waitArg', 'etaArg', 'a', 'e', 'psi', 'v', 'heldDropped',
-        'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back').Where(
+        'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classVal', 'classArg', 'classWhy', 'etaProbe', 'demotion', 'demoteKey').Where(
         { $null -ne $ExecutionContext.SessionState.PSVariable.Get($_) -and ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [System.Management.Automation.ScopedItemOptions]::AllScope) }, 'First').ForEach(
         { Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=caller-allscope-variable name={1} utc={2}' -f $Label, $_, [DateTime]::UtcNow.ToString('o')); exit 2 })
     @('HeavySlotGiveUpSlackMinutes', 'BuildGuardDefaults').Where(
@@ -1031,6 +1310,95 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     }
     if ($deadline.Why) {
         Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=invalid-option HeavySlotWaitMinutes={1} HeavySlotEtaMinutes={2} ({3}) utc={4}' -f $Label, $Options.HeavySlotWaitMinutes, $Options.HeavySlotEtaMinutes, ($deadline.Why -replace '\s+', ' '), [DateTime]::UtcNow.ToString('o'))
+        exit 2
+    }
+    # VENUE-STAGE-HEAVY-SLOT-RESERVE-FOR-VENUE-CHAINS-1: the class is judged right after the deadline and BEFORE the shim is looked for, like
+    # it: every fail-open return below (no shim, a path with '%', a lease directory or log that cannot be made) builds WITHOUT the slot, so a
+    # class judged after them was never refused on a host without heavy-slot (adversary e6b3762c-A1). It comes ONLY from Options.HeavySlotClass,
+    # never from an environment variable (an env value would reach every nested or sibling guard call), is read as text, and is accepted only when
+    # it is, byte for byte (ordinal: 'Exclusive-Short', ' shared' or a trailing U+00AD is a refusal, never a shared fallback), 'shared' or
+    # 'exclusive-short'. heavy-slot promotes exclusive-short only for an eta of 15 min or less (its $ExclusiveShortLimit), so exclusive-short with
+    # an eta not above 0 and at most 15 is refused too, never clamped. $classRaw is what the refusal line shows.
+    $classRaw = ''
+    $classArg = ''
+    $classWhy = ''
+    try {
+        # A key that is absent is the default (Invoke-BuildGuard merges the defaults, so only a direct caller of this function can omit it);
+        # one that is present is judged as given, '' and $null included.
+        # r15 pass 16 A2: the value is NEVER cast. [string]@('exclusive-short') is 'exclusive-short', so a one-element array (or any value that is not
+        # a string) used to pass as the class it holds. A $null stays the empty class below; anything else that is not a [string] is refused by type.
+        # (Plain assignments, not `$x = if {...}`: a statement's output is enumerated, which would unwrap a one-element array before the type test.)
+        $classVal = 'shared'
+        if ($Options.ContainsKey('HeavySlotClass')) { $classVal = $Options['HeavySlotClass'] }
+        if ($null -eq $classVal) { $classRaw = '' }
+        elseif ($classVal -isnot [string]) { $classRaw = '<' + $classVal.GetType().Name + '>'; $classWhy = 'HeavySlotClass is not a scalar string' }
+        else { $classRaw = $classVal }
+        if (-not $classWhy) {
+            if ([string]::Equals($classRaw, 'shared', [StringComparison]::Ordinal)) { $classArg = 'shared' }
+            elseif ([string]::Equals($classRaw, 'exclusive-short', [StringComparison]::Ordinal)) { $classArg = 'exclusive-short' }
+            else { $classWhy = "HeavySlotClass is not 'shared' or 'exclusive-short'" }
+        }
+        if ($classArg -ceq 'exclusive-short') {
+            $etaProbe = [double]$Options.HeavySlotEtaMinutes
+            if (-not ($etaProbe -gt 0 -and $etaProbe -le 15)) { $classWhy = 'exclusive-short needs HeavySlotEtaMinutes above 0 and at most 15 (heavy-slot promotes no longer unit)' }
+        }
+    } catch { $classWhy = 'HeavySlotClass or HeavySlotEtaMinutes is not readable: ' + $_.Exception.Message }
+    if ($classWhy) {
+        Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=invalid-option HeavySlotWaitMinutes={1} HeavySlotEtaMinutes={2} HeavySlotClass={3} ({4}) utc={5}' -f $Label, $Options.HeavySlotWaitMinutes, $Options.HeavySlotEtaMinutes, ($classRaw -replace '\s+', ' '), ($classWhy -replace '\s+', ' '), [DateTime]::UtcNow.ToString('o'))
+        exit 2
+    }
+    # The durations are judged here too, BEFORE the shim is looked for (adversary db7a9734-A1/A2): every fail-open return below builds
+    # WITHOUT the slot, so a wait or eta that was judged after them (NaN, 1e100, an exclusive-short eta that formats as 0) was never refused
+    # on a host without heavy-slot. Nothing below this block is needed to judge them.
+    # heavy-slot ends its own wait (a marked 75) and its admit cap; this bound only catches a hung tool. It is numeric even
+    # when a Library caller passes the minutes as a string, and monotonic, so a wall-clock step cannot move it. It is
+    # computed BEFORE heavy-slot starts: a value it cannot hold (an overflow, NaN, text) is a typed refusal with nothing
+    # launched, never a throw after the launch that skips the stop file (r2 adversary A3).
+    # --wait and --eta are written in the invariant culture: heavy-slot reads only plain decimals ('0.5m'), never the
+    # '0,5m' a de-DE culture writes. An eta that is not a finite number >= 0 is refused here too (r4 adversary A1).
+    # heavy-slot reads both with ^\d+(\.\d+)?m$ into TimeSpan.FromMinutes, so a negative wait, or either one past
+    # TimeSpan's range, fails its parser after the launch; both must be 0..$maxMin (r5b adversary A2).
+    $giveUp = $null
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $boundNote = ''
+    try {
+        $waitMin = [double]$Options.HeavySlotWaitMinutes
+        $etaMin = [double]$Options.HeavySlotEtaMinutes
+        # STAGE-BUILD-HEAVY-SLOT-TIMEOUT-LOSES-TURN-1: a staging driver that has its own deadline passes it here, and the wait is what
+        # is left of it (0 once it has passed; one week at most), not the 60 min default. A refusal at 60 min threw the ticket's age
+        # away: the driver re-queued as the youngest ticket, behind newer work, for as long as the queue stayed deeper than 60 min.
+        # The deadline was read and refused at the top of this function; here it only sets the first wait, which
+        # is checked like any other. The wait actually launched is computed again right before the launch (adversary cd45eeb5-A3).
+        if ($deadline.At) {
+            $waitMin = [Math]::Min([Math]::Max(($deadline.At - [DateTime]::UtcNow).TotalMinutes, 0.0), $maxMin)
+            $boundNote = [string]::Concat('deadline=', [string]::Format($inv, '{0:o}', $deadline.At))
+        }
+        foreach ($d in @(@('HeavySlotWaitMinutes', $waitMin), @('HeavySlotEtaMinutes', $etaMin))) {
+            if (-not ($d[1] -ge 0 -and $d[1] -le $maxMin)) { throw ('{0} is not a number from 0 to {1}' -f $d[0], $maxMin) }
+        }
+        # -0.0 is in range but formats as '-0' (r5b pass 2 A1); Abs makes it 0. Each value then goes out only in the form
+        # heavy-slot's parser reads.
+        # Written with the static [string]::Format, never $x.ToString(): a Library caller's Update-TypeData can replace a method PowerShell
+        # calls on a value, so the text was '20000' for a 240 min wait (adversary 84f4e8af-A2). Each text is then read back with the static
+        # [double]::TryParse and must be the minutes computed (within 0.01) and within the cap; anything else is a refusal.
+        $waitMin = [Math]::Abs($waitMin); $etaMin = [Math]::Abs($etaMin)
+        $num = [string]::Format($inv, '{0:0.##########}', $waitMin)
+        $back = 0.0
+        if (-not ($num -cmatch '^\d+(\.\d+)?$' -and [double]::TryParse($num, [Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$back) -and
+                [Math]::Abs($back - $waitMin) -le 0.01 -and $back -le $maxMin)) { throw "'$num' is not the wait of $waitMin min in a form heavy-slot reads" }
+        $waitArg = [string]::Concat($num, 'm')
+        $num = [string]::Format($inv, '{0:0.##########}', $etaMin)
+        $back = 0.0
+        if (-not ($num -cmatch '^\d+(\.\d+)?$' -and [double]::TryParse($num, [Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$back) -and
+                [Math]::Abs($back - $etaMin) -le 0.01 -and $back -le $maxMin)) { throw "'$num' is not the eta of $etaMin min in a form heavy-slot reads" }
+        $etaArg = [string]::Concat($num, 'm')
+        # The class was judged on the raw eta before the shim was looked for; the text heavy-slot is given must hold it too: a tiny
+        # positive eta formats as '0' (exclusive-short needs 0 < eta <= 15 as sent), never promoted on a figure it was not given.
+        if ($classArg -ceq 'exclusive-short' -and -not ($back -gt 0 -and $back -le 15)) { throw "exclusive-short eta '$num' is not above 0 and at most 15 min as sent to heavy-slot" }
+        $giveUp = [TimeSpan]::FromMinutes($waitMin + $slackMin)
+    } catch { $why = $_.Exception.Message }
+    if ($null -eq $giveUp) {
+        Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=invalid-option HeavySlotWaitMinutes={1} HeavySlotEtaMinutes={2} HeavySlotClass={3} ({4}) utc={5}' -f $Label, $Options.HeavySlotWaitMinutes, $Options.HeavySlotEtaMinutes, ($classRaw -replace '\s+', ' '), ($why -replace '\s+', ' '), [DateTime]::UtcNow.ToString('o'))
         exit 2
     }
     $cmd = Resolve-HeavySlotCmd $Options
@@ -1088,54 +1456,6 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         Log = [IO.Path]::Combine($dir, "$id.log"); Lines = [System.Collections.Generic.List[string]]::new(); Process = $null; Ticket = ''; Reason = ''; LogUnread = $false; Holder = $null
         Owner = $null; Gone = ''; Tail = ''; StopHolder = $null; StopSent = $false
     }
-    # heavy-slot ends its own wait (a marked 75) and its admit cap; this bound only catches a hung tool. It is numeric even
-    # when a Library caller passes the minutes as a string, and monotonic, so a wall-clock step cannot move it. It is
-    # computed BEFORE heavy-slot starts: a value it cannot hold (an overflow, NaN, text) is a typed refusal with nothing
-    # launched, never a throw after the launch that skips the stop file (r2 adversary A3).
-    # --wait and --eta are written in the invariant culture: heavy-slot reads only plain decimals ('0.5m'), never the
-    # '0,5m' a de-DE culture writes. An eta that is not a finite number >= 0 is refused here too (r4 adversary A1).
-    # heavy-slot reads both with ^\d+(\.\d+)?m$ into TimeSpan.FromMinutes, so a negative wait, or either one past
-    # TimeSpan's range, fails its parser after the launch; both must be 0..$maxMin (r5b adversary A2).
-    $giveUp = $null
-    $inv = [Globalization.CultureInfo]::InvariantCulture
-    $boundNote = ''
-    try {
-        $waitMin = [double]$Options.HeavySlotWaitMinutes
-        $etaMin = [double]$Options.HeavySlotEtaMinutes
-        # STAGE-BUILD-HEAVY-SLOT-TIMEOUT-LOSES-TURN-1: a staging driver that has its own deadline passes it here, and the wait is what
-        # is left of it (0 once it has passed; one week at most), not the 60 min default. A refusal at 60 min threw the ticket's age
-        # away: the driver re-queued as the youngest ticket, behind newer work, for as long as the queue stayed deeper than 60 min.
-        # The deadline was read and refused at the top of this function; here it only sets the first wait, which
-        # is checked like any other. The wait actually launched is computed again right before the launch (adversary cd45eeb5-A3).
-        if ($deadline.At) {
-            $waitMin = [Math]::Min([Math]::Max(($deadline.At - [DateTime]::UtcNow).TotalMinutes, 0.0), $maxMin)
-            $boundNote = [string]::Concat('deadline=', [string]::Format($inv, '{0:o}', $deadline.At))
-        }
-        foreach ($d in @(@('HeavySlotWaitMinutes', $waitMin), @('HeavySlotEtaMinutes', $etaMin))) {
-            if (-not ($d[1] -ge 0 -and $d[1] -le $maxMin)) { throw ('{0} is not a number from 0 to {1}' -f $d[0], $maxMin) }
-        }
-        # -0.0 is in range but formats as '-0' (r5b pass 2 A1); Abs makes it 0. Each value then goes out only in the form
-        # heavy-slot's parser reads.
-        # Written with the static [string]::Format, never $x.ToString(): a Library caller's Update-TypeData can replace a method PowerShell
-        # calls on a value, so the text was '20000' for a 240 min wait (adversary 84f4e8af-A2). Each text is then read back with the static
-        # [double]::TryParse and must be the minutes computed (within 0.01) and within the cap; anything else is a refusal.
-        $waitMin = [Math]::Abs($waitMin); $etaMin = [Math]::Abs($etaMin)
-        $num = [string]::Format($inv, '{0:0.##########}', $waitMin)
-        $back = 0.0
-        if (-not ($num -cmatch '^\d+(\.\d+)?$' -and [double]::TryParse($num, [Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$back) -and
-                [Math]::Abs($back - $waitMin) -le 0.01 -and $back -le $maxMin)) { throw "'$num' is not the wait of $waitMin min in a form heavy-slot reads" }
-        $waitArg = [string]::Concat($num, 'm')
-        $num = [string]::Format($inv, '{0:0.##########}', $etaMin)
-        $back = 0.0
-        if (-not ($num -cmatch '^\d+(\.\d+)?$' -and [double]::TryParse($num, [Globalization.NumberStyles]::AllowDecimalPoint, $inv, [ref]$back) -and
-                [Math]::Abs($back - $etaMin) -le 0.01 -and $back -le $maxMin)) { throw "'$num' is not the eta of $etaMin min in a form heavy-slot reads" }
-        $etaArg = [string]::Concat($num, 'm')
-        $giveUp = [TimeSpan]::FromMinutes($waitMin + $slackMin)
-    } catch { $why = $_.Exception.Message }
-    if ($null -eq $giveUp) {
-        Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=invalid-option HeavySlotWaitMinutes={1} HeavySlotEtaMinutes={2} ({3}) utc={4}' -f $Label, $Options.HeavySlotWaitMinutes, $Options.HeavySlotEtaMinutes, ($why -replace '\s+', ' '), [DateTime]::UtcNow.ToString('o'))
-        exit 2
-    }
     # cmd opens the log for its own redirect and, when it cannot, writes that diagnostic to the stderr it inherited, past the
     # bounded writer (r9 adversary 353c9a42-A2: a lease directory that denies creating files). The guard makes the log first,
     # so a lease directory it cannot write fails open here with nothing launched.
@@ -1178,8 +1498,21 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # (a test reads the syntax tree).
     # Every argument is made a [string] here too, before the sample: an object whose ToString is slow (a caller's) would otherwise run that
     # conversion after it (adversary 9b7006d5-A2).
+    # An exclusive-short ticket is labelled mlv:venue-stage:<lane>: heavy-slot demotes the label's first two segments when its overrun check
+    # (only on its WaitForExit-timeout path) sees a unit past 15 min, so the single stable key mlv:venue-stage is the only one a demotion can reach (never mlv:<lane>:build or
+    # mlv:hub:*). The class and the label are final here, before the deadline sample below.
+    $demotion = @{ State = 'na'; Why = ''; Key = '' }
+    if ($classArg -ceq 'exclusive-short') {
+        $lease.Label = [string]::Concat('mlv:venue-stage:', (Get-HeavySlotLane))
+        # What heavy-slot will see for this ticket, read once, read-only, before the launch (r2 Grok G1): a demoted key orders the ticket as
+        # shared, and the class line below must say so instead of printing only the class asked for. Only this class reads it (a shared
+        # ticket is never ordered by a demotion), and the read is outside the deadline sample below.
+        $demoteKey = (@($lease.Label -split ':') | Select-Object -First 2) -join ':'
+        $demotion = Get-HeavySlotDemotion $demoteKey
+        $demotion.Key = $demoteKey
+    }
     $holderCmd = [string](New-HeavySlotHolder $lease.Ready $lease.Stop)
-    $head = [string[]]@($cmd, 'run', '--class', 'shared', '--label', $lease.Label, '--eta', $etaArg, '--wait')
+    $head = [string[]]@($cmd, 'run', '--class', $classArg, '--label', $lease.Label, '--eta', $etaArg, '--wait')
     $tail = [string[]]@('--exit-file', $lease.ExitFile, '--', $exe, '-NoProfile', '-NonInteractive', '-EncodedCommand', $holderCmd)
     $logArg = [string]$lease.Log
     if ($deadline.At) {
@@ -1208,6 +1541,22 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         # The wait printed is the one heavy-slot was given, never the raw option (fable r6b note).
         Write-BuildGuardLog ('heavy-slot: waiting label={0} wait={1} exit-file={2} shim={3}' -f $lease.Label, $waitArg, $lease.ExitFile, $cmd)
         if ($heldDropped) { Write-BuildGuardLog $heldDropped }
+        # The class ASKED of heavy-slot, named once per guarded call (both classes). It is not the effective order: the first staged build
+        # after the change is evidenced (a heuristic indication, not a proof, until HEAVY-SLOT-ORDER-PROOF-ENQUEUE-BOUNDS-1 lands; pass 12 A1)
+        # by this line with demoted=false PLUS heavy-slot-order-proof.ps1's verdict=ahead over the ledger, run with
+        # -TicketId taken from the BUILD_HEAVY_SLOT_TICKET ticket=<id> class=<class> line printed at admission (the admit line's class and
+        # waitedMs are the ask and the wait; the script judges order from the append order plus the bounds those fields give, never from
+        # an id stamp alone. Only ahead is a success and it needs heavy-slot's receipts to show one slot; `not-ahead` is retired, and every
+        # pair the bounds cannot order prints unknown.)
+        # demoted= is the state of the label's demotion key in the RECORD, read before the launch: true (the record names the key; heavy-slot
+        # orders the ticket as shared while its state dir is writable), false, unknown
+        # (state unreadable or absent: never read as false), or na for a shared ticket, which a demotion never reorders.
+        Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_CLASS label={0} class={1} eta={2} demoted={3} utc={4}' -f $lease.Label, $classArg, $etaArg, $demotion.State, [DateTime]::UtcNow.ToString('o'))
+        if ($demotion.State -ceq 'true') {
+            Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_DEMOTED key={0} label={1} class={2} record=names-key utc={3}' -f $demotion.Key, $lease.Label, $classArg, [DateTime]::UtcNow.ToString('o'))
+        } elseif ($demotion.State -ceq 'unknown') {
+            Write-BuildGuardLog ('heavy-slot: demotion of key {0} unknown ({1}); read as unknown, not as false' -f $demotion.Key, $demotion.Why)
+        }
         # The bound actually used, named once per guarded call and only when a deadline set it: the first staged build after the change
         # is read from this line (wait=, deadline=, and the 60 min default it replaced). After the launch, like every diagnostic here.
         if ($boundNote) {
@@ -1273,6 +1622,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
             Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_REFUSED label={0} reason=pin-mismatch-at-run cli={1} utc={2}' -f $Label, $cli, [DateTime]::UtcNow.ToString('o'))
             exit 3
         }
+        Write-HeavySlotTicketLine $lease $classArg
         Write-BuildGuardLog ('heavy-slot: admitted label={0} held={1}' -f $lease.Label, ((Get-Content -LiteralPath $lease.Ready -Raw -ErrorAction SilentlyContinue) -replace '\s', ''))
         $admitted = $true
         return $lease
@@ -1284,6 +1634,15 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
         # holder is proven gone, Remove-HeavySlotFiles), and nothing deletes it on this path.
         if (-not $admitted -and -not $lease['StopSent'] -and (Test-HeavySlotStopNeeded $lease)) { Send-HeavySlotStop $lease }
     }
+}
+
+function Write-HeavySlotTicketLine($Lease, [string]$Class) {
+    # G6 (Grok, r9): the id heavy-slot-order-proof.ps1 takes as -TicketId, printed once on stdout at admission, where no lease-file cleanup
+    # reaches it (Remove-HeavySlotFiles / Remove-HeavySlotLeaseFiles delete the .log, .ready, .stop and .exit.json beside the lock, never stdout).
+    # The id is on heavy-slot's own "HEAVY-SLOT TICKET <id> <nonce>" stderr line; without that line it is 'unknown', never guessed.
+    foreach ($l in $Lease.Lines) { if ($l -match '^HEAVY-SLOT TICKET (\S+) ') { $Lease.Ticket = $Matches[1] } }
+    $id = if ($Lease.Ticket) { $Lease.Ticket } else { 'unknown' }
+    Write-BuildGuardTyped ('BUILD_HEAVY_SLOT_TICKET ticket={0} class={1}' -f $id, $Class)
 }
 
 function Exit-HeavySlot($Lease, [switch]$ActionStarted) {
@@ -1426,6 +1785,8 @@ function Invoke-BuildGuard {
         # r12 (sol r11 B2): a positive deadline bounds the whole admission, the last look included. A deadline of 0 or less
         # is one look, admitted or refused, as before.
         $bounded = [double]$o.DeadlineMinutes -gt 0
+        # The CIM probes (memory, processes, the OS processor count) take their timeout from what is left of it (adversary e4fa3319-A1).
+        $o['DeadlineUtc'] = if ($bounded) { $deadline } else { $null }
         $ticket = $null
         $mem = @{ PhysGB = 0.0; CommitGB = 0.0 }
         while ($true) {
@@ -1468,6 +1829,8 @@ function Invoke-BuildGuard {
             Start-Sleep -Milliseconds ([int][math]::Min($sleepMs, [int]::MaxValue))
         }
         try {
+            # The admission sample is the memory the job count scales to (BUILD-GUARD-JOBS-SCALE-TO-HOST-1).
+            $o['JobsFreePhysGB'] = Get-BuildGuardJobsFreeGB $mem
             $choice = Get-BuildGuardJobs -Options $o -SelfPid $PID
             $jobs = $choice.Jobs
             if ($RequestedJobs -gt 0) { $jobs = [math]::Min($jobs, $RequestedJobs) }
@@ -1497,7 +1860,7 @@ function Invoke-BuildGuard {
                     exit 3
                 }
                 if ($check -eq 1) {
-                    Write-BuildGuardLog ('admitted label={0} jobs={1} reason={2} peers=[{3}] freePhysGB={4} freeCommitGB={5} slot={6}' -f $Label, $jobs, $choice.Reason, ($choice.Peers -join ','), $mem.PhysGB, $mem.CommitGB, $(if ($ticket) { 'held' } else { 'none' }))
+                    Write-BuildGuardLog ('admitted label={0} jobs={1} reason={2} peers=[{3}] freePhysGB={4} freeCommitGB={5} slot={6} hostProcs={7} perJobGB={8} jobsCap={9} bound={10} requested={11}' -f $Label, $jobs, $choice.Reason, ($choice.Peers -join ','), $mem.PhysGB, $mem.CommitGB, $(if ($ticket) { 'held' } else { 'none' }), ($choice.Procs ?? 'na'), [string]($choice.PerJobGB ?? 'na'), ($choice.Cap ?? 'na'), ($choice.Bound ?? 'na'), $RequestedJobs)
                 }
             }
             $actionStarted = $true
@@ -1550,10 +1913,13 @@ $guardOptions = @{
     ExemptLogPath     = $ExemptLogPath
     MemoryProbeFile   = $MemoryProbeFile
     ProcessTableFile  = $ProcessTableFile
+    HostLogicalProcessors = $HostLogicalProcessors
+    PerJobPeakGB      = $PerJobPeakGB
     HeavySlotCmd         = $HeavySlotCmd
     HeavySlotSha256      = $HeavySlotSha256
     HeavySlotEtaMinutes  = $HeavySlotEtaMinutes
     HeavySlotWaitMinutes = $HeavySlotWaitMinutes
+    HeavySlotClass       = $HeavySlotClass
 }
 if ($PrintJobs) {
     try { Invoke-BuildGuard -Label $Label -RequestedJobs $RequestedJobs -ExemptReason $ExemptReason -NoSlot -Options $guardOptions -Action {

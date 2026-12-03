@@ -1823,7 +1823,20 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
     {
         scratch->last_regression_ms = (mlv_stage_timing_now() - regression_start) * 1000.0;
     }
-    
+
+    /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 (adversary 25ae968d A6): when no histogram point passes the
+     * outlier filter above, data_num and weight are 0, the means are 0/0 (NaN), and so are a and b. Rowscaling
+     * with them writes undefined pixels and returned 1, which llrawproc.c reports as APPLIED. No fit is no
+     * preview: return 0 before the rowscale, and the run is NOT_APPLIED. This function leaves the frame as it
+     * received it: after the caller's earlier raw corrections (dark frame, stripes, pixel fixes; adversary
+     * 47510cb1 A2), and on a restricted-range (LJ92) frame also after the caller's range pre-scale
+     * (llrawproc.c scale_restricted_range) with the reset levels (sol r10 A2). It is the decode only when none
+     * of those changed it. No restore is made on refusal. */
+    if( !(weight > 0) || !isfinite(a) || !isfinite(b) )
+    {
+        return 0;
+    }
+
     //TODO: what's a better way to pick a value for this?
     uint16_t shadow = (uint16_t)(black + 1 / (a * a) + b);
     const double rowscale_start = mlv_stage_timing_now();
@@ -2913,6 +2926,72 @@ static inline void build_ev2raw_lut(int * raw2ev, int * ev2raw_0, int black, int
     //~ printf("%d %d %d %d %d %d %d *%d* %d %d %d %d %d\n", ev2raw[raw2ev[0]], ev2raw[raw2ev[16000]], ev2raw[raw2ev[32000]], ev2raw[raw2ev[131068]], ev2raw[raw2ev[131069]], ev2raw[raw2ev[131070]], ev2raw[raw2ev[131071]], ev2raw[raw2ev[131072]], ev2raw[raw2ev[131073]], ev2raw[raw2ev[131074]], ev2raw[raw2ev[131075]], ev2raw[raw2ev[131076]], ev2raw[raw2ev[132000]]);
 }
 
+/* DUALISO-EV2RAW-LUT-STALE-WHITE-1: the process-wide raw2ev/ev2raw pair of one
+ * interpolation site (AMaZE edge pass, Mean23 fallback), kept across calls.
+ * The site's mutex is held for as long as the tables are read. */
+typedef struct
+{
+    int black;
+    int white;
+    int raw2ev[DUALISO_RAW2EV_LUT_COUNT];   /* EV x EV_RESOLUTION */
+    int ev2raw_0[DUALISO_EV2RAW_LUT_COUNT]; /* ev2raw = ev2raw_0 + 10*EV_RESOLUTION (sub-black, negative EV) */
+} dualiso_static_ev_lut_t;
+
+static pthread_mutex_t g_dualiso_amaze_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dualiso_static_ev_lut_t g_dualiso_amaze_ev_lut = { -1, -1, { 0 }, { 0 } };
+static pthread_mutex_t g_dualiso_mean23_ev_lut_mutex = PTHREAD_MUTEX_INITIALIZER;
+static dualiso_static_ev_lut_t g_dualiso_mean23_ev_lut = { -1, -1, { 0 }, { 0 } };
+
+/* Caller holds the site's mutex. Returns ev2raw (ev2raw_0 + 10*EV_RESOLUTION).
+ * Keyed on every input of build_ev2raw_lut: black, and white (ev2raw clamps to
+ * white from raw2ev[white] up), so a clip with the same black and a different
+ * white never reads the previous clip's table. */
+static int * dualiso_static_ev_lut_ensure_locked(dualiso_static_ev_lut_t * lut, int black, int white)
+{
+    if (black != lut->black || white != lut->white)
+    {
+        build_ev2raw_lut(lut->raw2ev, lut->ev2raw_0, black, white);
+        lut->black = black;
+        lut->white = white;
+    }
+    return lut->ev2raw_0 + 10 * EV_RESOLUTION;
+}
+
+/* Test-only (DUALISO-EV2RAW-LUT-STALE-WHITE-1): serve `site`'s cached tables
+ * (0 = AMaZE edge pass, 1 = Mean23 fallback) for (black, white) through the same
+ * ensure step production uses, and copy them out (DUALISO_RAW2EV_LUT_COUNT and
+ * DUALISO_EV2RAW_LUT_COUNT ints). Returns 0 on a bad argument. */
+int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out);
+int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out)
+{
+    if ((site != 0 && site != 1) || !raw2ev_out || !ev2raw_0_out
+        || black < 0 || white <= black || (uint32_t)white >= DUALISO_RAW2EV_LUT_COUNT)
+    {
+        return 0;
+    }
+    pthread_mutex_t * mutex = site == 0 ? &g_dualiso_amaze_ev_lut_mutex : &g_dualiso_mean23_ev_lut_mutex;
+    dualiso_static_ev_lut_t * lut = site == 0 ? &g_dualiso_amaze_ev_lut : &g_dualiso_mean23_ev_lut;
+    pthread_mutex_lock(mutex);
+    (void)dualiso_static_ev_lut_ensure_locked(lut, black, white);
+    memcpy(raw2ev_out, lut->raw2ev, sizeof(lut->raw2ev));
+    memcpy(ev2raw_0_out, lut->ev2raw_0, sizeof(lut->ev2raw_0));
+    pthread_mutex_unlock(mutex);
+    return 1;
+}
+
+/* Test-only: a fresh build_ev2raw_lut(black, white) into caller buffers (same sizes). */
+int dualisoDebugBuildEvLutForTesting(int black, int white, int * raw2ev_out, int * ev2raw_0_out);
+int dualisoDebugBuildEvLutForTesting(int black, int white, int * raw2ev_out, int * ev2raw_0_out)
+{
+    if (!raw2ev_out || !ev2raw_0_out
+        || black < 0 || white <= black || (uint32_t)white >= DUALISO_RAW2EV_LUT_COUNT)
+    {
+        return 0;
+    }
+    build_ev2raw_lut(raw2ev_out, ev2raw_0_out, black, white);
+    return 1;
+}
+
 static int ensure_scratch_ev_lut(dualiso_full20bit_scratch_t * scratch,
                                  int black,
                                  int white,
@@ -3258,10 +3337,28 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         dualiso_debug_elapsed_ms(amaze_stage_start);
 
     amaze_stage_start = mlv_stage_timing_now();
+    /* The dark rows pack from their first row's index and the bright rows from h/4*2,
+     * so the last dark rows and the first bright rows share squeezed rows (h/2 and
+     * h/2+1 for h=512 and is_bright {1,1,0,0}). In row order the later row writes
+     * last; under an OpenMP team the two writes raced, so the output depended on the
+     * team and changed from run to run (DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 r2:
+     * 1299 px at team 16). Only the last row that maps to a squeezed row writes it,
+     * which is the row-order (team 1) result. */
+    unsigned char squeezed_claimed[h];
+    unsigned char row_writes_squeezed[h];
+    memset(squeezed_claimed, 0, (size_t)h);
+    for (int y = h - 1; y >= 0; y--)
+    {
+        row_writes_squeezed[y] = 0;
+        if (squeezed[y] < 0 || squeezed_claimed[squeezed[y]])
+            continue;
+        squeezed_claimed[squeezed[y]] = 1;
+        row_writes_squeezed[y] = 1;
+    }
     #pragma omp parallel for
     for (int y = 0; y < h; y ++)
     {
-        if (squeezed[y] < 0)
+        if (!row_writes_squeezed[y])
             continue;
 
         const uint32_t * src_row = raw_buffer_32 + (size_t)y * (size_t)w;
@@ -3292,23 +3389,18 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     // Multithreaded debayer
     double demosaic_stage_start = mlv_stage_timing_now();
     amaze_stage_start = demosaic_stage_start;
-    int* startchunk_y = scratch->amaze_startchunk_y;
-    int* endchunk_y = scratch->amaze_endchunk_y;
-
-    int chunk_height = h / threads;
-    chunk_height -= chunk_height % 2;
-
-    while(chunk_height <= 32 && threads > 1) {
-        threads--;
-        chunk_height = h / threads;
-        chunk_height -= chunk_height % 2;
-    }
-
-    for (int thread = 0; thread < threads; ++thread) {
-        startchunk_y[thread] = chunk_height * thread;
-        endchunk_y[thread] = chunk_height * (thread + 1);
-    }
-    endchunk_y[threads-1] = h;
+    /* Every worker runs AMaZE over the whole frame and takes every threads-th tile of
+     * its 160x160 tile grid (step 128), so the workers compute exactly the tiles one
+     * call computes and the output is the threads=1 bytes for any thread count
+     * (DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1). Row chunks used to make each chunk
+     * edge an image edge: AMaZE reflects its tile border there and its in-place Nyquist
+     * smoothing (amaze_demosaic.c) depends on where a tile starts. No more workers than
+     * tiles. */
+    const int amaze_tile_count = ((h + 16 + 127) / 128) * ((w + 16 + 127) / 128);
+    if (threads > amaze_tile_count)
+        threads = amaze_tile_count;
+    if (threads < 1)
+        threads = 1;
 
     pthread_t* thread_id = (pthread_t*)scratch->amaze_thread_id;
     amazeinfo_t* amaze_arguments = (amazeinfo_t*)scratch->amaze_arguments;
@@ -3333,10 +3425,11 @@ static inline int amaze_interpolate(struct raw_info raw_info,
             red,
             green,
             blue,
-            0, startchunk_y[thread],
-            w, (endchunk_y[thread] - startchunk_y[thread]),
+            0, 0,
+            w, h,
             0,
-            0
+            0,
+            thread, threads   /* tile share */
         };
         demosaic_thread_args[thread] = (amaze_demosaic_thread_arg_t) {
             &amaze_arguments[thread],
@@ -3444,15 +3537,10 @@ static inline int amaze_interpolate(struct raw_info raw_info,
     
     //~ printf("Cross-correlation...\n");
     
-    /* for fast EV - raw conversion */
-    static int raw2ev[1<<20];   /* EV x EV_RESOLUTION */
-    static int ev2raw_0[24*EV_RESOLUTION];
-    static int previous_black = -1;
-    
-    /* handle sub-black values (negative EV) */
-    int* ev2raw = ev2raw_0 + 10*EV_RESOLUTION;
-    
-    LOCK(ev2raw_mutex)
+    /* for fast EV - raw conversion (g_dualiso_amaze_ev_lut, read under its mutex) */
+    int * raw2ev = g_dualiso_amaze_ev_lut.raw2ev;
+
+    pthread_mutex_lock(&g_dualiso_amaze_ev_lut_mutex);
     {
         int semi_overexposed = 0;
         int not_overexposed = 0;
@@ -3467,11 +3555,8 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         uint64_t edge_scalar_pixels = 0;
 
         amaze_stage_start = mlv_stage_timing_now();
-        if(black != previous_black)
-        {
-            build_ev2raw_lut(raw2ev, ev2raw_0, black, white);
-            previous_black = black;
-        }
+        /* handle sub-black values (negative EV) */
+        int * ev2raw = dualiso_static_ev_lut_ensure_locked(&g_dualiso_amaze_ev_lut, black, white);
         g_dualiso_full20bit_timing.interp_amaze_lut_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
 #ifdef DUALISO_AVX2_AVAILABLE
@@ -3689,7 +3774,7 @@ static inline int amaze_interpolate(struct raw_info raw_info,
         g_dualiso_full20bit_timing.interp_amaze_actual_interp_ms +=
             dualiso_debug_elapsed_ms(amaze_stage_start);
     }
-    UNLOCK(ev2raw_mutex)
+    pthread_mutex_unlock(&g_dualiso_amaze_ev_lut_mutex);
 
     return 1;
 }
@@ -3786,29 +3871,19 @@ static inline void mean23_interpolate(struct raw_info raw_info, uint32_t * raw_b
     }
 
     /* Fallback for callers without reusable scratch storage. */
-    static int raw2ev[1<<20];   /* EV x EV_RESOLUTION */
-    static int ev2raw_0[24*EV_RESOLUTION];
-    static int previous_black = -1;
-    
-    int* ev2raw = ev2raw_0 + 10*EV_RESOLUTION;
-    
-    LOCK(ev2raw_mutex)
+    pthread_mutex_lock(&g_dualiso_mean23_ev_lut_mutex);
     {
-        if(black != previous_black)
-        {
-            build_ev2raw_lut(raw2ev, ev2raw_0, black, white);
-            previous_black = black;
-        }
+        int * ev2raw = dualiso_static_ev_lut_ensure_locked(&g_dualiso_mean23_ev_lut, black, white);
         mean23_interpolate_with_lut(raw_info,
                                     raw_buffer_32,
                                     dark,
                                     bright,
                                     white_darkened,
                                     is_bright,
-                                    raw2ev,
+                                    g_dualiso_mean23_ev_lut.raw2ev,
                                     ev2raw);
     }
-    UNLOCK(ev2raw_mutex)
+    pthread_mutex_unlock(&g_dualiso_mean23_ev_lut_mutex);
 }
 
 static inline void border_interpolate(struct raw_info raw_info, uint32_t * raw_buffer_32, uint32_t* dark, uint32_t* bright, int * is_bright)

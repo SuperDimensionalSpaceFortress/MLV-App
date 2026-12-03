@@ -222,14 +222,27 @@ QSize GpuDisplayWindow::displaySize()
     return win ? win->size() : QSize();
 }
 
-bool GpuDisplayWindow::setLookLabelIfActive(const QString &text)
+bool GpuDisplayWindow::setLookLabelIfActive(const QString &text, bool repaintNow)
 {
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     if ( !win || QThread::currentThread() != win->thread() ) return false;
-    if ( win->m_lookLabelText == text ) return true;
+    if ( win->m_lookLabelText == text )
+    {
+        // LOOK-LABEL-PLAYBACK-INFO-1 r3: a text stored for the next frame's paint that never came (frames stalled) is painted now.
+        if ( repaintNow && win->m_lookLabelDrawnText != text ) win->update();
+        return true;
+    }
     win->m_lookLabelText = text;
-    win->update();
+    if ( repaintNow ) win->update();
     return true;
+}
+
+void GpuDisplayWindow::requestLookLabelRepaintIfActive()
+{
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() ) return;
+    if ( win->m_lookLabelText.isEmpty() ) return;
+    win->update();
 }
 
 QString GpuDisplayWindow::lookLabelDrawnTextIfActive()
@@ -280,6 +293,9 @@ void GpuDisplayWindow::resetSwapTelemetry(quint64 sessionId)
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     if ( !win ) return;
     win->m_swapTelemetryCounters = GpuWindowSwapTelemetryCounters();
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: a frame accepted before this session and still
+    // open gets its fate inside it; carrying it in keeps the session's fate balance exact.
+    win->m_swapTelemetryCounters.fateCarriedInOpen = win->m_presentFateSlot.open ? 1 : 0;
     win->m_tailWindow.dropQtPaintStamp();   // PLAYBACK-PRESENT-TAIL-TIMING-1 r4 (G2)
 }
 
@@ -325,7 +341,7 @@ GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()
     win->m_tailWindow.dropQtPaintStamp();   // PLAYBACK-PRESENT-TAIL-TIMING-1 r4 (G2)
     snapshot.windowActive = true;
     snapshot.summary = GpuWindowSwapTelemetryPolicy::summarize(
-        win->m_swapTelemetryCounters, g_swapTelemetrySessionBeginQpcMs, gateQpcMs );
+        win->m_swapTelemetryCounters, g_swapTelemetrySessionBeginQpcMs, gateQpcMs, &win->m_presentFateSlot );
     return snapshot;
 }
 
@@ -427,33 +443,79 @@ void GpuDisplayWindow::noteSwapCall(double swapCallMs)
 void GpuDisplayWindow::noteSupersededBeforePaint(quint64 supersedingSerial)
 {
     if ( !swapTelemetryEnabled() ) return;
-    // Closed session (past the gate, or no session begun yet): mirrors noteRealSwap()'s
-    // own gating, so a submission made outside a playback-smoke session (e.g. a single
-    // scrub/edit present after the gate) is never attributed to a finished session.
-    if ( !g_swapTelemetrySessionActive ) return;
-    // The window holds exactly one pending frame (m_pendingPresentationSerial), not a
-    // queue: a submission only overwrites something lost if that pending slot (a) came
-    // from a route that supplied a real serial, and (b) has not yet been promoted by a
-    // real paintGL() draw (m_texturePresentationActive, set true by paintGL() and false
-    // again by every submit -- see the header doc comment on grabPresentedFramebufferIfActive
-    // and paintGL() itself). Neither condition holds on the very first submission of a
-    // session (m_pendingPresentationSerialValid is still false), so frame 1 is correctly
-    // never counted as superseding anything.
-    if ( !m_pendingPresentationSerialValid || m_texturePresentationActive ) return;
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the window holds exactly one pending frame, not a
+    // queue. Its fate lives in m_presentFateSlot, which only the fate hooks write: a frame
+    // still open there was accepted and never seen by a paint, so this submission supersedes
+    // it. (The old test, the texture-presentation flag paintGL sets, is also dropped by refusals,
+    // clears, staged-slot adoption and texture loss, so a painted frame read as superseded.) The slot
+    // moves even outside a session, so a frame accepted and painted (or cleared) between sessions
+    // is closed and cannot be counted as superseded in the next one; a frame still open at the next
+    // session begin is carried in (fateCarriedInOpen) and its fate counts there. Only the counting
+    // is session-gated (counters == nullptr).
+    GpuWindowSwapTelemetryCounters *counters =
+        g_swapTelemetrySessionActive ? &m_swapTelemetryCounters : nullptr;
+    const quint64 supersededSerial = m_presentFateSlot.serial;
+    const GpuWindowPresentFate closed =
+        GpuWindowSwapTelemetryPolicy::noteSubmitAccepted( m_presentFateSlot, counters, supersedingSerial );
 
-    ++m_swapTelemetryCounters.supersededCount;
-    m_swapTelemetryCounters.lastSupersededSerial = m_pendingPresentationSerial;
-    m_swapTelemetryCounters.lastSupersededBySerial = supersedingSerial;
-
-    if ( swapTelemetryPerEventLogEnabled() )
+    if ( counters && closed == GpuWindowPresentFate::SupersededBeforePaint && swapTelemetryPerEventLogEnabled() )
     {
         qInfo().noquote()
             << QStringLiteral(
                    "gpu_window.present_fate session=%1 fate=superseded_before_paint "
                    "superseded_serial=%2 superseded_by_serial=%3" )
                    .arg( static_cast<qulonglong>( g_swapTelemetrySessionId ) )
-                   .arg( static_cast<qulonglong>( m_pendingPresentationSerial ) )
+                   .arg( static_cast<qulonglong>( supersededSerial ) )
                    .arg( static_cast<qulonglong>( supersedingSerial ) );
+    }
+}
+
+void GpuDisplayWindow::noteRefusedAtSubmit(quint64 serial)
+{
+    if ( !swapTelemetryEnabled() ) return;
+    // A refused submit never reaches the pending slot: whatever frame it holds keeps its own
+    // fate. The free-text refusal reason stays out of this line.
+    if ( !g_swapTelemetrySessionActive ) return;
+    GpuWindowSwapTelemetryPolicy::noteSubmitRefused( &m_swapTelemetryCounters, serial );
+    if ( swapTelemetryPerEventLogEnabled() )
+    {
+        qInfo().noquote()
+            << QStringLiteral( "gpu_window.present_fate session=%1 fate=refused_at_submit serial=%2" )
+                   .arg( static_cast<qulonglong>( g_swapTelemetrySessionId ) )
+                   .arg( static_cast<qulonglong>( serial ) );
+    }
+}
+
+void GpuDisplayWindow::notePaintFate(bool drew)
+{
+    if ( !swapTelemetryEnabled() ) return;
+    GpuWindowSwapTelemetryCounters *counters =
+        g_swapTelemetrySessionActive ? &m_swapTelemetryCounters : nullptr;
+    const quint64 serial = m_presentFateSlot.serial;
+    const GpuWindowPresentFate closed =
+        GpuWindowSwapTelemetryPolicy::notePaint( m_presentFateSlot, counters, drew );
+    if ( counters && closed == GpuWindowPresentFate::RefusedAtPaint && swapTelemetryPerEventLogEnabled() )
+    {
+        qInfo().noquote()
+            << QStringLiteral( "gpu_window.present_fate session=%1 fate=refused_at_paint serial=%2" )
+                   .arg( static_cast<qulonglong>( g_swapTelemetrySessionId ) )
+                   .arg( static_cast<qulonglong>( serial ) );
+    }
+}
+
+void GpuDisplayWindow::noteClearFate()
+{
+    if ( !swapTelemetryEnabled() ) return;
+    GpuWindowSwapTelemetryCounters *counters =
+        g_swapTelemetrySessionActive ? &m_swapTelemetryCounters : nullptr;
+    const quint64 serial = m_presentFateSlot.serial;
+    const GpuWindowPresentFate closed = GpuWindowSwapTelemetryPolicy::noteClear( m_presentFateSlot, counters );
+    if ( counters && closed == GpuWindowPresentFate::ClearedBeforePaint && swapTelemetryPerEventLogEnabled() )
+    {
+        qInfo().noquote()
+            << QStringLiteral( "gpu_window.present_fate session=%1 fate=cleared_before_paint serial=%2" )
+                   .arg( static_cast<qulonglong>( g_swapTelemetrySessionId ) )
+                   .arg( static_cast<qulonglong>( serial ) );
     }
 }
 
@@ -1111,6 +1173,8 @@ void GpuDisplayWindow::setPresentedImage(const QImage &image,
 
 void GpuDisplayWindow::clearPresented()
 {
+    // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: a frame still open is dropped unpainted
+    if ( swapTelemetryEnabled() ) noteClearFate();
     m_pendingImage = QImage();
     m_pendingTextureWidth = 0;
     m_pendingTextureHeight = 0;
@@ -1155,6 +1219,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_texturePresentationActive = false;
         // PLAYBACK-PRESENT-TAIL-TIMING-1 r3 (G1): a window still open here would span this refused call
         m_tailWindow.abandon();
+        // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: this frame's fate; the pending slot is untouched
+        if ( swapTelemetryEnabled() ) noteRefusedAtSubmit(presentationSerial);
         return false;
     };
     // PLAYBACK-GL-PRESENT-SETUP-STALL-1: this call's setup split; never a previous call's.
@@ -2152,6 +2218,15 @@ void GpuDisplayWindow::initializeGL()
     }
     // PLAYBACK-VSYNC-DEFAULT-1: refreshed on every (re)initialization, read with the context current.
     m_wglGetSwapIntervalExt = context() ? context()->getProcAddress("wglGetSwapIntervalEXT") : nullptr;
+    // LOOK-LABEL-PLAYBACK-INFO-2 r6 (adversary pass-8 A9): rendererDescription() feeds presented-frame renderer telemetry, so it
+    // follows every (re)initialized context; only the log line below is once per window.
+    if ( context() )
+    {
+        const GLubyte *currentRenderer = glGetString(GL_RENDERER);
+        m_rendererDescription = currentRenderer
+            ? QString::fromLatin1(reinterpret_cast<const char *>(currentRenderer))
+            : QStringLiteral("unknown");
+    }
 
     if ( m_loggedContext ) return;
 
@@ -2390,7 +2465,7 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
     if ( m_lookLabelText.isEmpty() || fbw <= 0 || fbh <= 0 ) return;
 
     // Rasterise only when the text or the size changes; every other paint reuses the texture.
-    const int fontPx = look_label::fontPixels(fbh);
+    const int fontPx = look_label::fontPixels(fbh, look_label::activeSizePreset());
     if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx )
     {
         m_lookLabelImage = renderLookLabelOverlayImage(m_lookLabelText, fontPx)
@@ -2402,6 +2477,16 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
     if ( m_lookLabelImage.isNull() ) return;
     ensureProgram();
     if ( !m_program ) return;
+    // LOOK-LABEL-PLAYBACK-INFO-1: the info lines change at up to 4 Hz while playing; a same-size image is uploaded into
+    // the existing texture. It is reallocated only on a size change or after a context loss (the texture was deleted).
+    if ( m_lookLabelTextureDirty && m_lookLabelTexture
+         && m_lookLabelTexture->width() == m_lookLabelImage.width()
+         && m_lookLabelTexture->height() == m_lookLabelImage.height() )
+    {
+        m_lookLabelTexture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8,
+                                    m_lookLabelImage.constBits());
+        m_lookLabelTextureDirty = false;
+    }
     if ( m_lookLabelTextureDirty || !m_lookLabelTexture )
     {
         delete m_lookLabelTexture;
@@ -2418,8 +2503,10 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
         m_lookLabelTextureDirty = false;
     }
 
-    const QRect rect = look_label::overlayRect(QSize(fbw, fbh), m_lookLabelImage.size(),
-                                               look_label::marginPixels(fontPx));
+    // PLAYER-FULLSCREEN-CONTROL-BAR-LABEL-LIFT-1: lifted above the shown bar, keyed on the same bool the bar's draw tests.
+    const QRect rect = look_label::overlayRectAbove(QSize(fbw, fbh), m_lookLabelImage.size(),
+                                                    look_label::marginPixels(fontPx),
+                                                    look_label::barInsetPixels(m_controlBar.shown(), fbh));
     if ( rect.isEmpty() ) return;
     const float left = 2.0f * rect.x() / fbw - 1.0f;
     const float right = 2.0f * (rect.x() + rect.width()) / fbw - 1.0f;
@@ -2503,6 +2590,8 @@ void GpuDisplayWindow::paintGL()
         }
         if ( !m_loggedPaint )
         { qInfo() << "gpu_window paintGL: no texture/program yet (clearing)."; m_loggedPaint = true; }
+        // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the open frame's fate is this refused paint
+        if ( swapTelemetryEnabled() ) notePaintFate(false);
         // PLAYER-FULLSCREEN-CONTROL-BAR-1 (adversary r1 A4): the bar's clicks are routed with or without a frame, so
         // it is drawn here too; returns at once while hidden.
         drawControlBar(fbw, fbh);
@@ -2582,6 +2671,7 @@ void GpuDisplayWindow::paintGL()
     // HFR-NATIVE-60FPS-FULLRES-1 r29 (adversary A1 on cf403dba): this paint drew that serial; the conform tracker credits it now
     if ( m_presentedSerialValid ) playback_paint_credit::notePainted( m_presentedSerial );
     m_composedPaint.notePaint( m_presentedSerialValid ? m_presentedSerial : 0 );   // r30: the gate's paint check; not inside the capture's scope
+    if ( swapTelemetryEnabled() ) notePaintFate(true);   // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the open frame was painted
 
     if ( !m_loggedPresented )
     {

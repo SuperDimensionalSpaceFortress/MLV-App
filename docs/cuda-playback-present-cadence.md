@@ -222,3 +222,29 @@ Both rules refuse a wait that is not a measurement: under `stale-discard-180` as
 string or bool admission wait is typed `NOT_COUNTED_INVALID_MEASUREMENT` and never reaches the <= 180 s path. A missing or NaN wait
 stays `QUIET_PRELOAD_UNVERIFIED_ADMISSION`, and a NaN, infinite, negative, string or bool in-lease pre-load is also
 `NOT_COUNTED_INVALID_MEASUREMENT`.
+
+## Typed present fates (GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1)
+
+Every serialed frame the GPU window accepts gets exactly one fate, kept in a one-frame fate slot
+(`GpuWindowPresentFateSlot`) that only the fate hooks write. The superseded test used to read
+`m_texturePresentationActive`, which refusals, clears, staged-slot adoption and texture loss also
+drop, so painted N, refused N+1, accepted N+2 counted N as superseded and gave N+1 no fate.
+
+| Fate | When |
+|---|---|
+| `painted` | the first paint that sees the open frame drew it |
+| `superseded_before_paint` | a newer accepted submit found the frame still open |
+| `refused_at_paint` | the first paint that sees the open frame refused it (no texture, no program, empty window, recon LUTs not ready) |
+| `cleared_before_paint` | `clearPresented()` dropped the open frame |
+| `pending_at_gate` | still open when the session closed |
+| `refused_at_submit` | the recon route refused the submit before it reached the slot (the slot keeps its frame) |
+
+Balance rule, printed as `balanced=` on `playback_smoke.gpu_window_present_fates`:
+`accepted + carried_in_open == painted + superseded_before_paint + refused_at_paint + cleared_before_paint + pending_at_gate`.
+`carried_in_open` is 1 when a frame accepted before the session was still open at its start.
+`refused_at_submit` is outside the balance because the frame never entered the slot. Serial 0 never
+opens the slot. Outside a session the slot still moves and nothing is counted, so a frame accepted
+and then painted or cleared between sessions is closed and is not counted as superseded in the next
+session. A frame still open when the next session begins is carried in (`carried_in_open=1`) and its
+fate, superseded or otherwise, counts in that session. With telemetry off no hook does any work.
+The `playback_smoke.gpu_window_swaps` line is unchanged.

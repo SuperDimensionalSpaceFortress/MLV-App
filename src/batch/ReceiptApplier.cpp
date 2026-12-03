@@ -2,6 +2,7 @@
 #include "BatchContext.h"
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
+#include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
@@ -13,7 +14,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <vector>
 
 namespace
 {
@@ -48,7 +52,8 @@ static bool headlessDualIsoEnabled( ReceiptSettings *receipt, mlvObject_t *mlvOb
     return receipt
         && mlvObject
         && llrpGetDualIsoValidity( mlvObject ) != DISO_INVALID
-        && receipt->dualIso() > 0;
+        /* r3 (adversary 9a8772dd A3): only modes 1 and 2 are dual-ISO; llrpSetDualIsoMode stores any other value as 0 */
+        && ( receipt->dualIso() == 1 || receipt->dualIso() == 2 );
 }
 
 static uint16_t headlessAutoCorrectRawWhiteLevel( ReceiptSettings *receipt, mlvObject_t *mlvObject )
@@ -103,10 +108,11 @@ static uint16_t headlessRestrictedLosslessDualIsoOutputWhiteLevel( ReceiptSettin
     return static_cast<uint16_t>( qBound( 0, qMax( originalWhite, scaledWhite ), 16383 ) );
 }
 
-// The Film grade's curve baseline: non-empty only while the Film grade replaced the receipt's (default) curve. Restoring
-// puts that curve back and clears the field, so every analysis starts from the user's own curve and a receipt that is
-// later graded Classic (or has Look Assist switched off) carries no trace of the Film grade. The curve goes back only
-// while Film still owns it; a user's edit of the laid curve is kept and the cleared field retires Film's ownership.
+// The grade's curve baseline (Film, Kodak Vision3 50D or ARRI Alexa): non-empty only while a grade replaced the receipt's
+// (default) curve. Restoring puts that curve back and clears the field, so every analysis starts from the user's own curve
+// and a receipt that is later graded Classic (or has Look Assist switched off) carries no trace of the grade. The curve
+// goes back only while a grade still owns it (by shape, across flavors: lookAssistGradeOwnsGradationCurve); a user's edit
+// of the laid curve is kept and the cleared field retires the grade's ownership.
 static void restoreHeadlessLookAssistGradationCurve( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->lookAssistBaselineGradationCurve().isEmpty() ) return;
@@ -115,7 +121,7 @@ static void restoreHeadlessLookAssistGradationCurve( ReceiptSettings *receipt )
     receipt->setLookAssistBaselineGradationCurve( QString() );
 }
 
-// Lays the grade's curve (Film's or Kodak Vision3 50D's) over a default curve (never over a user's) and returns the
+// Lays the grade's curve (Film's, Kodak Vision3 50D's or ARRI Alexa's) over a default curve (never over a user's) and returns the
 // grade=... decision.
 static QString applyHeadlessLookAssistFilmGrade( ReceiptSettings *receipt, LookAssistScene scene, LookAssistFlavor flavor )
 {
@@ -211,8 +217,108 @@ static void applyHeadlessRawLevelsAutoFix( ReceiptSettings *receipt,
     llrpResetDngBWLevels( mlvObject );
 }
 
+/* Everything applyHeadlessRawLevelsAutoFix changes, taken just before it, so a Look Assist pass that skips after it
+ * leaves the levels exactly as the receipt applied them: a skipped pass is no grade, and a rendered export renders
+ * with these levels (EXPORT-PRORES-LOOK-ASSIST-1, adversary A2 on 76653777). */
+struct HeadlessRawLevels
+{
+    int receiptBlack = 0;
+    int receiptWhite = 0;
+    int32_t mlvBlack = 0;
+    int32_t mlvWhite = 0;
+    int dngBlack = 0;
+    int dngWhite = 0;
+    float processingBlack = 0.0f;
+    int processingWhite = 0;
+};
+
+static HeadlessRawLevels captureHeadlessRawLevels( ReceiptSettings *receipt,
+                                                   mlvObject_t *mlvObject,
+                                                   processingObject_t *processingObject )
+{
+    HeadlessRawLevels levels;
+    levels.receiptBlack = receipt->rawBlack();
+    levels.receiptWhite = receipt->rawWhite();
+    levels.mlvBlack = getMlvBlackLevel( mlvObject );
+    levels.mlvWhite = getMlvWhiteLevel( mlvObject );
+    if( mlvObject->llrawproc )
+    {
+        levels.dngBlack = mlvObject->llrawproc->dng_black_level;
+        levels.dngWhite = mlvObject->llrawproc->dng_white_level;
+    }
+    levels.processingBlack = processingObject->black_level;
+    levels.processingWhite = processingObject->white_level;
+    return levels;
 }
 
+static void restoreHeadlessRawLevels( const HeadlessRawLevels &levels,
+                                      ReceiptSettings *receipt,
+                                      mlvObject_t *mlvObject,
+                                      processingObject_t *processingObject )
+{
+    receipt->setRawBlack( levels.receiptBlack );
+    receipt->setRawWhite( levels.receiptWhite );
+    setMlvBlackLevel( mlvObject, levels.mlvBlack );
+    setMlvWhiteLevel( mlvObject, levels.mlvWhite );
+    if( mlvObject->llrawproc )
+    {
+        mlvObject->llrawproc->dng_black_level = levels.dngBlack;
+        mlvObject->llrawproc->dng_white_level = levels.dngWhite;
+    }
+    processingObject->black_level = levels.processingBlack;
+    processingObject->white_level = levels.processingWhite;
+    // -1 / -1: keep both levels as set above and rebuild the levels table from them.
+    processingSetBlackAndWhiteLevel( processingObject, -1, -1, getMlvBitdepth( mlvObject ) );
+    llrpResetFpmStatus( mlvObject );
+    llrpResetBpmStatus( mlvObject );
+    resetMlvCache( mlvObject );
+    resetMlvCachedFrame( mlvObject );
+}
+
+}
+
+void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
+{
+    using namespace receipt_grade;
+    if( !r ) return;
+    r->setExposure( clampToSlider( r->exposure(), kExposureRange ) );
+    r->setContrast( clampToSlider( r->contrast(), kContrastRange ) );
+    r->setPivot( clampToSlider( r->pivot(), kPivotRange ) );
+    /* sol r4b A1: temperature, tint, the deflicker target, vignette radius and the four CA values are left as
+     * they are. setSliders puts them on their widgets and then calls the handler with the receipt value itself
+     * (MainWindow.cpp on_horizontalSliderTemperature_valueChanged( receipt->temperature() ) and its siblings),
+     * so the GUI processes the unclamped value. */
+    r->setClarity( clampToSlider( r->clarity(), kClarityRange ) );
+    r->setVibrance( clampToSlider( r->vibrance(), kVibranceRange ) );
+    r->setSaturation( clampToSlider( r->saturation(), kSaturationRange ) );
+    r->setDs( clampToSlider( r->ds(), kDsRange ) );
+    r->setDr( clampToSlider( r->dr(), kDrRange ) );
+    r->setLs( clampToSlider( r->ls(), kLsRange ) );
+    r->setLr( clampToSlider( r->lr(), kLrRange ) );
+    r->setLightening( clampToSlider( r->lightening(), kLighteningRange ) );
+    r->setShadows( clampToSlider( r->shadows(), kShadowsRange ) );
+    r->setHighlights( clampToSlider( r->highlights(), kHighlightsRange ) );
+    r->setGradientExposure( clampToSlider( r->gradientExposure(), kGradientExposureRange ) );
+    r->setGradientContrast( clampToSlider( r->gradientContrast(), kGradientContrastRange ) );
+    r->setGradientAngle( clampToSlider( r->gradientAngle(), kGradientAngleRange ) );
+    r->setGradientLength( clampToSlider( r->gradientLength(), kGradientLengthRange ) );
+    r->setSharpen( clampToSlider( r->sharpen(), kSharpenRange ) );
+    r->setShMasking( clampToSlider( r->shMasking(), kShMaskingRange ) );
+    r->setChromaBlur( clampToSlider( r->chromaBlur(), kChromaBlurRange ) );
+    r->setGamma( clampToSlider( r->gamma(), kGammaRange ) );
+    r->setDenoiserStrength( clampToSlider( r->denoiserStrength(), kDenoiserStrengthRange ) );
+    r->setRbfDenoiserLuma( clampToSlider( r->rbfDenoiserLuma(), kRbfLumaRange ) );
+    r->setRbfDenoiserChroma( clampToSlider( r->rbfDenoiserChroma(), kRbfChromaRange ) );
+    r->setRbfDenoiserRange( clampToSlider( r->rbfDenoiserRange(), kRbfRangeRange ) );
+    r->setGrainStrength( clampToSlider( r->grainStrength(), kGrainStrengthRange ) );
+    r->setGrainLumaWeight( clampToSlider( r->grainLumaWeight(), kGrainLumaWeightRange ) );
+
+    r->setToningStrength( (uint8_t)clampToSlider( r->toningStrength(), kToningStrengthRange ) );
+    r->setLutStrength( (uint8_t)clampToSlider( r->lutStrength(), kLutStrengthRange ) );
+    r->setFilterStrength( clampToSlider( r->filterStrength(), kFilterStrengthRange ) );
+    r->setVignetteStrength( clampToSlider( r->vignetteStrength(), kVignetteStrengthRange ) );
+    r->setVignetteShape( clampToSlider( r->vignetteShape(), kVignetteShapeRange ) );
+}
 /* -----------------------------------------------------------------------
  * applyToMlv()
  *
@@ -230,6 +336,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
                                  processingObject_t *processingObject)
 {
+    /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
+    clampToGuiRanges( receipt );
+
     /* ---- Raw fixes enable/disable ---- */
     llrpSetFixRawMode( mlvObject, (int)receipt->rawFixesEnabled() );
 
@@ -453,6 +562,11 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         }
         else
         {
+            /* fable key3 B5: say so instead of turning the stage off silently. A rendered export refuses this
+             * receipt before it gets here (ReceiptGradeApplier, "dark-frame-missing"). */
+            if( receipt->darkFrameEnabled() == 1 )
+                BatchLogger::err( QStringLiteral("[BATCH] WARNING dark frame file not found, subtraction off: %1\n")
+                                      .arg( dfName ) );
             llrpFreeDarkFrameExtFileName( mlvObject );
         }
 
@@ -808,11 +922,19 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                    static_cast<int>( analysisFrame ),
                                    totalFrames - 1 );
 
+    // The receipt's raw levels as they were on entry, before the baseline restore below rewrites them: a skip gives these
+    // back, so the receipt agrees with the live levels it restores (adversary A4 on 16d54744).
+    const int entryReceiptRawBlack = receipt->rawBlack();
+    const int entryReceiptRawWhite = receipt->rawWhite();
+
     if( receipt->lookAssistBaselineValid() )
         restoreHeadlessLookAssistBaseline( receipt );
     else
         captureHeadlessLookAssistBaseline( receipt, mlvObject );
 
+    HeadlessRawLevels levelsBeforeAutoFix = captureHeadlessRawLevels( receipt, mlvObject, processingObject );
+    levelsBeforeAutoFix.receiptBlack = entryReceiptRawBlack;
+    levelsBeforeAutoFix.receiptWhite = entryReceiptRawWhite;
     applyHeadlessRawLevelsAutoFix( receipt, mlvObject, processingObject );
 
     // The flavor: MLVAPP_LOOK_ASSIST_FLAVOR (runs) over the receipt's lookAssistFlavor element; neither = Classic.
@@ -835,6 +957,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             "[BATCH] WARNING LOOK_ASSIST skipped: invalid raw size width=%1 height=%2\n" )
             .arg( raw_w )
             .arg( raw_h ) );
+        restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
         return false;
     }
 
@@ -854,6 +977,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( downscaleFactor )
             .arg( width )
             .arg( height ) );
+        restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
         return false;
     }
 
@@ -877,6 +1001,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( frameIndex )
             .arg( width )
             .arg( height ) );
+        restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
         return false;
     }
 
@@ -1085,6 +1210,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( processingGetWhiteBalanceTint( processingObject ), 0, 'f', 9 )
             .arg( cachedFrameBefore )
             .arg( mlvObject->current_cached_frame_active ) );
+        // Master's pass starts from the raw levels this pass found on entry, not from this pass's auto-fix, so a skip in
+        // it gives back the levels the receipt applied (r3, r2 adversary A6 on 40efaff7). Its own auto-fix reads only the
+        // clip's original levels and the baseline it restores, so a pass that does not skip ends on the same levels.
+        restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
         return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true );
     }
     // The window-lit check runs on copies (the GUI does the same; see there): by colour alone it only logs; it APPLIES
@@ -1179,7 +1308,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // Film's colour grade, after the preset (its tone is already in the sliders above). The baseline restore at the top of
     // this pass put the user's curve back, so the decision is made against the user's own curve.
     const QString filmGrade = applyHeadlessLookAssistFilmGrade( receipt, scene, flavor );
-    // Appended after flavor=, and only for Film and Vision50d, so a Classic or Cinematic line stays byte-identical. No '%'
+    // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
     const QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();
 
@@ -1231,6 +1360,114 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
         .arg( lookAssistFlavorName( flavor ) ) );
 
+    return true;
+}
+
+/* The one warning applyLookAssistGradeToProcessing writes when the curve is not pushed. It cannot throw: an allocation
+ * failure while writing it loses the line, never the job (r3, r2 adversary A7 on 40efaff7). */
+static void logLookAssistCurveNotApplied( const char *reason ) noexcept
+{
+    try
+    {
+        BatchLogger::err( QStringLiteral( "[BATCH] WARNING LOOK_ASSIST curve not applied: %1\n" )
+            .arg( QLatin1String( reason ) ) );
+    }
+    catch( ... )
+    {
+    }
+}
+
+bool ReceiptApplier::applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
+                                                      processingObject_t *processingObject)
+{
+    if( !receipt || !processingObject ) return false;
+
+    /* Values outside a GUI slider's range grade as the slider's end, as in the GUI (INAPP-BATCH-SPLIT-A-ENGINE-1 sol r3
+     * A7): headless Look Assist may have rewritten grade fields since applyToMlv clamped them, as applyGrade notes. */
+    clampToGuiRanges( receipt );
+
+    processingSetExposureStops( processingObject, receipt->exposure() / 100.0 + 1.2 );
+    processingSetSimpleContrast( processingObject, receipt->contrast() / 100.0 );
+    processingSetPivot( processingObject, receipt->pivot() / 100.0 );
+    // The vibrance slider's own range (-100..100; adversary A11 on 76653777): an out-of-range receipt value can neither
+    // overflow the int sum nor hand pow a negative base.
+    const double vibrance = qBound( -100, receipt->vibrance(), 100 );
+    processingSetVibrance( processingObject,
+                           std::pow( ( vibrance + 100.0 ) / 200.0 * 2.0, std::log( 3.6 ) / std::log( 2.0 ) ) );
+    processingSetShadows( processingObject, receipt->shadows() * 1.5 / 100.0 );
+    processingSetHighlights( processingObject, receipt->highlights() * 1.5 / 100.0 );
+
+    // The curve is all four channels or none: every C++ allocation (the string, the parse, the knot arrays) happens inside
+    // one try before any table moves, so a std::bad_alloc leaves the tables as they were and never escapes the rendered
+    // job's own error paths (r3, r2 adversary A7 on 40efaff7). The snapshot below is a malloc, checked.
+    std::vector<float> xs[4], ys[4];
+    try
+    {
+        // A default curve is left alone, so a grade without one renders exactly as before.
+        const QString curve = receipt->gradationCurve();
+        if( lookassist::lookAssistIsDefaultGradationCurve( curve ) ) return true;
+        std::vector<lookassist::LookAssistGradationPoint> lines[4];
+        bool wellFormed = false;
+        // Curves::setConfiguration returns before pushing any table when the string runs out before its fourth line, so a
+        // partial curve pushes nothing here either (adversary A3 on 76653777); nor does a line with an x and no y or a
+        // token that is no number (r2 adversary A4 on 40efaff7).
+        if( lookassist::lookAssistParseGradationCurve( curve, lines, &wellFormed ) != 4 || !wellFormed )
+        {
+            logLookAssistCurveNotApplied( "malformed gradation curve" );
+            return false;
+        }
+        // Every line the widget draws has its two end points at least; a line with fewer is not a curve, so nothing is
+        // pushed rather than a mix of graded and reset channels (adversary A2 on 16d54744).
+        for( const std::vector<lookassist::LookAssistGradationPoint> &line : lines )
+            if( line.size() < 2 )
+            {
+                logLookAssistCurveNotApplied( "a line has fewer than two points" );
+                return false;
+            }
+        // Copies: the spline helper nudges equal x values in place, as it does on the widget's own arrays.
+        for( int channel = 0; channel < 4; ++channel )
+        {
+            xs[channel].reserve( lines[channel].size() );
+            ys[channel].reserve( lines[channel].size() );
+            for( const lookassist::LookAssistGradationPoint &point : lines[channel] )
+            {
+                xs[channel].push_back( point.x );
+                ys[channel].push_back( point.y );
+            }
+        }
+    }
+    catch( const std::bad_alloc & )
+    {
+        logLookAssistCurveNotApplied( "out of memory" );
+        return false;
+    }
+
+    // The four tables as they are, so a channel the setter refuses (a knot the spline cannot use) or cannot build (an
+    // allocation) puts all four back: never Y, R and G graded over the old B (r3, r2 adversary A5 on 40efaff7).
+    const size_t tableBytes = sizeof( processingObject->gcurve_y );
+    uint16_t *snapshot = static_cast<uint16_t *>( malloc( tableBytes * 4 ) );
+    if( !snapshot )
+    {
+        logLookAssistCurveNotApplied( "out of memory" );
+        return false;
+    }
+    uint16_t *tables[4] = { processingObject->gcurve_y, processingObject->gcurve_r,
+                            processingObject->gcurve_g, processingObject->gcurve_b };
+    for( int channel = 0; channel < 4; ++channel )
+        memcpy( snapshot + channel * ( tableBytes / sizeof( uint16_t ) ), tables[channel], tableBytes );
+    for( int channel = 0; channel < 4; ++channel )
+    {
+        if( processingSetGCurve( processingObject, static_cast<int>( xs[channel].size() ), xs[channel].data(),
+                                 ys[channel].data(), static_cast<uint8_t>( channel ) ) != 0 )
+        {
+            for( int restore = 0; restore < 4; ++restore )
+                memcpy( tables[restore], snapshot + restore * ( tableBytes / sizeof( uint16_t ) ), tableBytes );
+            free( snapshot );
+            logLookAssistCurveNotApplied( "a channel's curve was refused; all four tables restored" );
+            return false;
+        }
+    }
+    free( snapshot );
     return true;
 }
 

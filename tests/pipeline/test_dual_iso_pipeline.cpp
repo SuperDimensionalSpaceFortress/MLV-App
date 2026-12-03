@@ -686,6 +686,12 @@ extern "C" int llrpGpuExportLastMismatchFirstCpuForTesting(void);
 extern "C" int llrpGpuExportLastMismatchFirstGpuForTesting(void);
 extern "C" int llrpGpuExportLastMismatchMaxAbsForTesting(void);
 extern "C" int llrpGpuExportLastSkipCodeForTesting(void);
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1: the skip code an export reports when the
+// recon state was refused, for the effective interpolation (T3).
+extern "C" int llrpGpuExportReconStateSkipCodeForTesting(int interp_method);
+// The code T4 expects for an AMaZE frame. A literal so the pre-fix head compiles
+// T4 and fails it at run time; T2 binds it to the enum.
+static const int kGpuExportSkipUnsupportedInterpolationCode = 13;
 extern "C" void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 extern "C" int llrpResetGpuPlaybackReconRunForTesting(void);
 extern "C" int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
@@ -961,6 +967,47 @@ static const GpuExportDualIsoConfig kGpuExportSupportedDualIsoConfig = {
 
 static const GpuExportDualIsoConfig kGpuPlaybackChromaDualIsoConfig = {
     DISOI_MEAN23, FR_ON, FR_ON, CS_2x2
+};
+
+// GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: the Dual-ISO GPU export eligibility table, in one
+// place. The code admits a GPU recon state for interp Mean23, full-res on and chroma
+// off or 2x2, with alias map 0 or 1 (diso_prepare_gpu_recon_state, dualiso.c:7320; the
+// verify-mode capture, dualiso.c:6881, uses the same predicate; llrawproc.c:736-746).
+// GpuExportParityMatrixIsByteExactAcrossEligibleConfigs and
+// GpuExportParityMatrixIneligibleConfigsFallBackToCpu (4090-gated) iterate these rows;
+// GpuExportEligibilityTableMatchesReconStateGate checks every row against that gate on
+// any host.
+struct GpuExportEligibleRow {
+    const char * name;
+    GpuExportDualIsoConfig cfg;
+};
+static const GpuExportEligibleRow kGpuExportEligibleRows[] = {
+    { "alias-on-fr-on",  { DISOI_MEAN23, FR_ON,  FR_ON,  CS_OFF } },
+    // Alias map off engages the GPU too: the CUDA backend runs alias-off as the CPU
+    // does (igpu_recon_cuda.cu STAGE 7). Ultra-Magnus 4090 2026-12-01: run_attempted=1
+    // replaced=1 mismatch=0, byte-equal DNGs (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1).
+    { "alias-off-fr-on", { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
+};
+
+// Each ineligible row pins the skip code the export reports. AMaZE reports
+// unsupported_interpolation. The Mean23 rows report missing_recon_state on the
+// Ultra-Magnus 4090 (2026-12-01, DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1), because the
+// verify-mode state capture (dualiso.c:6881) publishes no state for full-res off or
+// chroma above 2x2.
+struct GpuExportIneligibleRow {
+    const char * name;
+    GpuExportDualIsoConfig cfg;
+    int expected_skip_code;
+};
+static const GpuExportIneligibleRow kGpuExportIneligibleRows[] = {
+    { "alias-off-fr-off", { DISOI_MEAN23, FR_OFF, FR_OFF, CS_OFF },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+    { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
+    { "amaze",            { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF },
+      kGpuExportSkipUnsupportedInterpolationCode },
+    { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 },
+      LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE },
 };
 
 static void configure_gpu_export_dual_iso(MlvPipelineFixture & fixture,
@@ -1300,6 +1347,16 @@ static void assert_profiler_json_valid_for_raw_state(const QString & profile_pat
     ASSERT_TRUE(root.contains(QStringLiteral("gpu_export_max_allocated_bytes")));
     ASSERT_TRUE(root.contains(QStringLiteral("gpu_export_skipped_frames")));
     ASSERT_TRUE(root.value(QStringLiteral("gpu_export_skip_reason_counts")).isObject());
+    // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T1): dng.c lists every skip reason, zero
+    // counts included, so the AMaZE reason is always a key, and no code is unnamed.
+    // The count itself depends on the caller's GPU-export environment (an AMaZE fixture
+    // with GPU export on counts its frames here), so only its type is pinned.
+    const QJsonObject skip_reason_counts =
+        root.value(QStringLiteral("gpu_export_skip_reason_counts")).toObject();
+    ASSERT_TRUE(skip_reason_counts.contains(QStringLiteral("invalid_recon_state")));
+    ASSERT_TRUE(skip_reason_counts.contains(QStringLiteral("unsupported_interpolation")));
+    ASSERT_TRUE(skip_reason_counts.value(QStringLiteral("unsupported_interpolation")).toInt(-1) >= 0);
+    ASSERT_FALSE(skip_reason_counts.contains(QStringLiteral("unknown")));
     ASSERT_TRUE(root.contains(QStringLiteral("dng_compress_bytes_valid_frames")));
     ASSERT_TRUE(root.contains(QStringLiteral("dng_compress_input_bytes_total")));
     ASSERT_TRUE(root.contains(QStringLiteral("dng_compress_output_bytes_total")));
@@ -3355,9 +3412,10 @@ TEST(DualIsoPipeline, GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossCo
 // mismatch==0). Slice 1 keeps the recon config at the E1-proven configuration and
 // broadens coverage only along the recon-invariant Look-Assist override axis (the
 // overrides write metadata tags 50714/50717/50730/50728 and do not change the recon
-// payload) plus the existing {tiny,large} x {uncompressed,compressed} axes. Alias /
-// full-res config variations are added in a later slice once the 4090 confirms each
-// one still replaces. Gated on MLVAPP_GPU_EXPORT_TEST_DLL so it SKIPs on llvmpipe.
+// payload) plus the existing {tiny,large} x {uncompressed,compressed} axes. The recon
+// configs are the rows of kGpuExportEligibleRows (GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1):
+// a config joins that table once the 4090 confirms it replaces byte-exactly.
+// Gated on MLVAPP_GPU_EXPORT_TEST_DLL so it SKIPs on llvmpipe.
 TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
 {
     const QByteArray dll_env = qgetenv("MLVAPP_GPU_EXPORT_TEST_DLL");
@@ -3390,11 +3448,24 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
             "tests/fixtures/receipts/large_dual_iso_hq.marxml",
         },
     };
-    const GpuExportDualIsoConfig cfg = kGpuExportSupportedDualIsoConfig;
     const int raw_states[] = { UNCOMPRESSED_RAW, COMPRESSED_RAW };
     const dngExportOverrides_t look_assist = make_gpu_export_test_overrides();
 
+    struct EligibleCase {
+        const EligibleClip * clip;
+        const GpuExportEligibleRow * row;
+    };
+    std::vector<EligibleCase> cases;
     for (const EligibleClip & clip : clips) {
+        for (const GpuExportEligibleRow & row : kGpuExportEligibleRows) {
+            cases.push_back({ &clip, &row });
+        }
+    }
+
+    for (const EligibleCase & eligible_case : cases) {
+        const EligibleClip & clip = *eligible_case.clip;
+        const GpuExportEligibleRow & row = *eligible_case.row;
+        const GpuExportDualIsoConfig & cfg = row.cfg;
         for (int override_on = 0; override_on <= 1; ++override_on) {
             const dngExportOverrides_t * overrides = override_on ? &look_assist : nullptr;
             for (int raw_state : raw_states) {
@@ -3402,6 +3473,7 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIsByteExactAcrossEligibleConfigs)
                     ? QStringLiteral("compressed")
                     : QStringLiteral("uncompressed");
                 const QString suffix = QString::fromLatin1(clip.name)
+                    + QStringLiteral("-") + QString::fromLatin1(row.name)
                     + QStringLiteral("-")
                     + (override_on ? QStringLiteral("la") : QStringLiteral("nola"))
                     + QStringLiteral("-") + raw_name;
@@ -3503,9 +3575,10 @@ TEST(DualIsoPipeline, GpuExportDllIgnoresBadPlaybackReconDllOverride)
 }
 
 // Lane A E2 (slice 3): GPU-INELIGIBLE configs must fall back to CPU cleanly. The GPU
-// export shadow path only ENGAGES for the base HQ config (MEAN23 + alias-on + full-res-
-// on + chroma-off); turning alias-map or full-res off, selecting AMAZE, or enabling
-// chroma smoothing disengages it (4090 finding 2026-06-17). For every such config the
+// export shadow path only ENGAGES for MEAN23 + full-res-on + chroma off or 2x2, alias
+// map on or off; turning full-res off, selecting AMAZE, or chroma smoothing above 2x2
+// disengages it (4090 finding 2026-06-17; alias-map off alone does NOT, 4090
+// 2026-12-01). The rows are kGpuExportIneligibleRows. For every such config the
 // export must keep the CPU output authoritative: replaced==0, cpu_bytes==gpu_bytes, and
 // a valid (non-empty) DNG. The per-config (backend_attempted, run_attempted, replaced,
 // mismatch) signature is logged for diagnostics, and failures do NOT abort mid-loop, so
@@ -3526,23 +3599,17 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
     QTemporaryDir temp_dir;
     ASSERT_TRUE(temp_dir.isValid());
 
-    struct IneligibleConfig {
-        const char * name;
-        GpuExportDualIsoConfig cfg;
-    };
-    const IneligibleConfig configs[] = {
-        { "alias-off-fr-off", { DISOI_MEAN23, FR_OFF, FR_OFF, CS_OFF } },
-        { "alias-off-fr-on",  { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
-        { "alias-on-fr-off",  { DISOI_MEAN23, FR_ON,  FR_OFF, CS_OFF } },
-        { "amaze",            { DISOI_AMAZE,  FR_ON,  FR_ON,  CS_OFF } },
-        { "chroma-3x3",       { DISOI_MEAN23, FR_ON,  FR_ON,  CS_3x3 } },
-    };
+    // DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T4): each row also pins the skip code the
+    // export reports (kGpuExportIneligibleRows). The former "alias-off-fr-on" row is
+    // GPU-ELIGIBLE (Ultra-Magnus 4090 2026-12-01: run_attempted=1 replaced=1 mismatch=0,
+    // byte-equal DNGs) and lives in kGpuExportEligibleRows
+    // (GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1).
     const int raw_states[] = { UNCOMPRESSED_RAW, COMPRESSED_RAW };
     const QString clip = QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv");
     const QString receipt = QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml");
 
     bool all_ok = true;
-    for (const IneligibleConfig & ic : configs) {
+    for (const GpuExportIneligibleRow & ic : kGpuExportIneligibleRows) {
         for (int raw_state : raw_states) {
             const QString raw_name = raw_state == COMPRESSED_RAW
                 ? QStringLiteral("compressed")
@@ -3562,6 +3629,8 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
             const int run_attempted = llrpGpuExportLastRunAttemptedForTesting();
             const int replaced = llrpGpuExportLastReplacedForTesting();
             const int mismatch = llrpGpuExportLastMismatchForTesting();
+            const int skip_code = llrpGpuExportLastSkipCodeForTesting();
+            const bool skip_code_ok = (skip_code == ic.expected_skip_code);
             const bool bytes_equal = (cpu_bytes == gpu_bytes);
             // Fail closed: the backend must be genuinely loaded + attempted (so a silent
             // CUDA dropout can't make every case pass for the wrong reason), and the GPU
@@ -3571,12 +3640,14 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
             // export" from "GPU backend never came up".
             const bool ok = (backend_attempted == 1 && backend_unavailable == 0
                              && run_attempted == 0 && replaced == 0
+                             && skip_code_ok
                              && bytes_equal && !gpu_bytes.isEmpty());
             if (!ok) { all_ok = false; }
             const QByteArray sb = suffix.toLocal8Bit();
             std::fprintf(stderr,
                          "[gpu-export-parity-negative] case=%s backend_attempted=%d "
                          "backend_unavailable=%d run_attempted=%d replaced=%d mismatch=%d "
+                         "skip_code=%d expected_skip_code=%d "
                          "bytes_equal=%d gpu_len=%lld ok=%d\n",
                          sb.constData(),
                          backend_attempted,
@@ -3584,11 +3655,61 @@ TEST(DualIsoPipeline, GpuExportParityMatrixIneligibleConfigsFallBackToCpu)
                          run_attempted,
                          replaced,
                          mismatch,
+                         skip_code,
+                         ic.expected_skip_code,
                          bytes_equal ? 1 : 0,
                          static_cast<long long>(gpu_bytes.size()),
                          ok ? 1 : 0);
         }
     }
+
+    // T4 TRUSTED variant: MLVAPP_GPU_EXPORT_TRUSTED=1 skips the CPU recon only when the
+    // GPU state is prepared. AMaZE is refused at prepare, so the frame stays on the CPU,
+    // reports unsupported_interpolation, is not trusted, and its DNG equals the CPU one.
+    const GpuExportDualIsoConfig amaze_cfg = { DISOI_AMAZE, FR_ON, FR_ON, CS_OFF };
+    for (int raw_state : raw_states) {
+        const QString raw_name = raw_state == COMPRESSED_RAW
+            ? QStringLiteral("compressed")
+            : QStringLiteral("uncompressed");
+        const QString cpu_dng =
+            temp_dir.filePath(QStringLiteral("amaze-trusted-") + raw_name + QStringLiteral("-cpu.dng"));
+        const QString gpu_dng =
+            temp_dir.filePath(QStringLiteral("amaze-trusted-") + raw_name + QStringLiteral("-gpu.dng"));
+        const QByteArray cpu_bytes = export_dng_for_gpu_export_gate_cfg(
+            raw_state, false, QString(), cpu_dng, clip, receipt, amaze_cfg, nullptr);
+        const QByteArray gpu_bytes = export_dng_for_gpu_export_gate_cfg(
+            raw_state, true, dll_path, gpu_dng, clip, receipt, amaze_cfg, nullptr,
+            /*gpu_trusted=*/true);
+        const int backend_attempted = llrpGpuExportBackendAttemptedForTesting();
+        const int backend_unavailable = llrpGpuExportBackendUnavailableForTesting();
+        const int run_attempted = llrpGpuExportLastRunAttemptedForTesting();
+        const int replaced = llrpGpuExportLastReplacedForTesting();
+        const int trusted = llrpGpuExportLastTrustedForTesting();
+        const int skip_code = llrpGpuExportLastSkipCodeForTesting();
+        const bool bytes_equal = (cpu_bytes == gpu_bytes);
+        const bool ok = (backend_attempted == 1 && backend_unavailable == 0
+                         && run_attempted == 0 && replaced == 0 && trusted == 0
+                         && skip_code == kGpuExportSkipUnsupportedInterpolationCode
+                         && bytes_equal && !gpu_bytes.isEmpty());
+        if (!ok) { all_ok = false; }
+        const QByteArray rb = raw_name.toLocal8Bit();
+        std::fprintf(stderr,
+                     "[gpu-export-parity-negative] case=amaze-trusted-%s backend_attempted=%d "
+                     "backend_unavailable=%d run_attempted=%d replaced=%d trusted=%d "
+                     "skip_code=%d expected_skip_code=%d bytes_equal=%d gpu_len=%lld ok=%d\n",
+                     rb.constData(),
+                     backend_attempted,
+                     backend_unavailable,
+                     run_attempted,
+                     replaced,
+                     trusted,
+                     skip_code,
+                     kGpuExportSkipUnsupportedInterpolationCode,
+                     bytes_equal ? 1 : 0,
+                     static_cast<long long>(gpu_bytes.size()),
+                     ok ? 1 : 0);
+    }
+    qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
     ASSERT_TRUE(all_ok);
 
     qunsetenv("MLVAPP_GPU_EXPORT");
@@ -3659,6 +3780,242 @@ TEST(DualIsoPipeline, GpuExportTelemetryIsIdleWhenGpuExportIsDisabled)
                                           profile_path);
     ASSERT_TRUE(!bytes.isEmpty());
     assert_gpu_export_telemetry_idle(LLRP_GPU_EXPORT_SKIP_DISABLED);
+}
+
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T2): the per-frame profile JSON writes skip
+// codes by number (dng.c "gpu_export_skip_code"), so the enum is append-only.
+static_assert(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE == 10, "skip codes are append-only");
+static_assert(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION == 13, "skip codes are append-only");
+static_assert(LLRP_GPU_EXPORT_SKIP_COUNT == 14, "skip codes are append-only");
+
+TEST(DualIsoPipeline, GpuExportSkipCodesAreAppendOnly)
+{
+    ASSERT_EQ(0, LLRP_GPU_EXPORT_SKIP_NONE);
+    ASSERT_EQ(1, LLRP_GPU_EXPORT_SKIP_DISABLED);
+    ASSERT_EQ(2, LLRP_GPU_EXPORT_SKIP_NOT_DUAL_ISO);
+    ASSERT_EQ(3, LLRP_GPU_EXPORT_SKIP_EMPTY_RAW_IMAGE);
+    ASSERT_EQ(4, LLRP_GPU_EXPORT_SKIP_BACKEND_UNAVAILABLE);
+    ASSERT_EQ(5, LLRP_GPU_EXPORT_SKIP_INPUT_ALLOC_FAILED);
+    ASSERT_EQ(6, LLRP_GPU_EXPORT_SKIP_PLAYBACK_RECON_USED);
+    ASSERT_EQ(7, LLRP_GPU_EXPORT_SKIP_DUAL_ISO_RECON_FAILED);
+    ASSERT_EQ(8, LLRP_GPU_EXPORT_SKIP_MISSING_INPUT);
+    ASSERT_EQ(9, LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE);
+    ASSERT_EQ(10, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
+    ASSERT_EQ(11, LLRP_GPU_EXPORT_SKIP_SIZE_MISMATCH);
+    ASSERT_EQ(12, LLRP_GPU_EXPORT_SKIP_OUTPUT_ALLOC_FAILED);
+    ASSERT_EQ(13, LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION);
+    ASSERT_EQ(14, LLRP_GPU_EXPORT_SKIP_COUNT);
+    // T4 compares against a literal so it compiles on the pre-fix head; bind it here.
+    ASSERT_EQ(kGpuExportSkipUnsupportedInterpolationCode,
+              LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION);
+}
+
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3): the CUDA recon admits interp_method 1
+// (DISOI_MEAN23) only, so a recon state refused under any other effective
+// interpolation is reported as unsupported_interpolation. Mean23 keeps
+// invalid_recon_state (fullres off and chroma above 2x2 are r1-unchanged).
+TEST(DualIsoPipeline, GpuExportReconStateSkipCodeNamesUnsupportedInterpolation)
+{
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeForTesting(DISOI_AMAZE));
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE,
+              llrpGpuExportReconStateSkipCodeForTesting(DISOI_MEAN23));
+    // Not a known interpolation: the GPU cannot run it either.
+    ASSERT_EQ(LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION,
+              llrpGpuExportReconStateSkipCodeForTesting(2));
+}
+
+// DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T5): pin the CPU fact a bit-exact CUDA AMaZE
+// port depends on. amaze_interpolate (dualiso.c:3311-3324) splits the squeezed frame
+// into `threads` horizontal chunks of h/threads rows (rounded to even), and AMaZE
+// reflects its tile border about each CHUNK edge (amaze_demosaic.c:392-430) instead of
+// reading the real neighbouring rows. So the output depended on the partition: the same
+// `threads` twice is byte-equal, and threads=1 differed from threads=4 only near a seam.
+// DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 removed the chunks (one shared tile grid),
+// so the pin below now asserts threads=4 == threads=1 (0 differing pixels).
+// The frame is the oracle's closed form (tools/gpu/oracle/vectors/README.txt) at
+// 512x512, is_bright {1,1,0,0}. The OpenMP team is pinned to 1 so only the AMaZE
+// pthread partition varies between runs.
+static struct raw_info amaze_partition_raw_info(int width, int height)
+{
+    struct raw_info raw = {};
+    raw.width = width;
+    raw.height = height;
+    raw.pitch = width;
+    raw.frame_size = width * height * 14 / 8;
+    raw.bits_per_pixel = 14;
+    raw.black_level = 2047;
+    raw.white_level = 15000;
+    raw.active_area.x1 = 0;
+    raw.active_area.y1 = 0;
+    raw.active_area.x2 = width;
+    raw.active_area.y2 = height;
+    raw.cfa_pattern = 0x02010100;
+    return raw;
+}
+
+static std::vector<uint16_t> amaze_partition_oracle_frame(const struct raw_info & raw)
+{
+    static const int kIsBright[4] = { 1, 1, 0, 0 };
+    const int black = raw.black_level;
+    const int white = raw.white_level;
+    const double span = static_cast<double>(white - black);
+    const double pi = 3.14159265358979323846;
+    std::vector<uint16_t> frame(static_cast<size_t>(raw.width) * static_cast<size_t>(raw.height));
+    for (int y = 0; y < raw.height; y++)
+    {
+        for (int x = 0; x < raw.width; x++)
+        {
+            const double gx = static_cast<double>(x) / static_cast<double>(raw.width - 1);
+            const double gy = static_cast<double>(y) / static_cast<double>(raw.height - 1);
+            const double grad = 0.5 * (gx + gy);
+            const double tex = 0.18 * std::sin(x * (2.0 * pi / 64.0) + y * (2.0 * pi / 48.0));
+            const double s = std::min(1.0, std::max(0.0, grad + tex));
+            const double v = kIsBright[y & 3] ? black + s * span : black + s * (span / 8.0);
+            const double p = std::min(static_cast<double>(white),
+                                      std::max(static_cast<double>(black), std::floor(v + 0.5)));
+            frame[static_cast<size_t>(y) * static_cast<size_t>(raw.width) + static_cast<size_t>(x)] =
+                static_cast<uint16_t>(p);
+        }
+    }
+    return frame;
+}
+
+static std::vector<uint16_t> amaze_partition_run(const struct raw_info & raw,
+                                                 const std::vector<uint16_t> & source,
+                                                 int threads,
+                                                 int * iso_pattern_out)
+{
+    std::vector<uint16_t> image = source;
+    dualiso_full20bit_scratch_t scratch = {};
+    int iso_pattern = 0;
+    int auto_correction = -1;
+    double ev_correction = 1.0;
+    int black_delta = -1;
+    const int rc = diso_get_full20bit(raw,
+                                      image.data(),
+                                      0,
+                                      100,
+                                      800,
+                                      &iso_pattern,
+                                      &auto_correction,
+                                      &ev_correction,
+                                      &black_delta,
+                                      DISOI_AMAZE,
+                                      1,   /* use_alias_map */
+                                      1,   /* use_fullres */
+                                      CS_OFF,
+                                      0,   /* playback_preview_scale_factor */
+                                      threads,
+                                      &scratch);
+    free_dualiso_full20bit_scratch(&scratch);
+    *iso_pattern_out = iso_pattern;
+    if (rc != 1) image.clear();
+    return image;
+}
+
+TEST(DualIsoPipeline, DualIsoAmazeOutputIsDeterministicPerChunkPartition)
+{
+    OpenMpThreadCountScope omp_scope(1);
+    const int w = 512;
+    const int h = 512;
+    const struct raw_info raw = amaze_partition_raw_info(w, h);
+    const std::vector<uint16_t> source = amaze_partition_oracle_frame(raw);
+
+    int pattern_a = 0, pattern_b = 0, pattern_one = 0;
+    const std::vector<uint16_t> four_a = amaze_partition_run(raw, source, 4, &pattern_a);
+    const std::vector<uint16_t> four_b = amaze_partition_run(raw, source, 4, &pattern_b);
+    const std::vector<uint16_t> one = amaze_partition_run(raw, source, 1, &pattern_one);
+    // -(i+1) = auto-detected iso_patterns[i]; iso_patterns[0] is {1,1,0,0} (the oracle
+    // README records -1 for this closed form). The squeeze map below assumes it.
+    ASSERT_EQ(-1, pattern_a);
+    ASSERT_EQ(-1, pattern_b);
+    ASSERT_EQ(-1, pattern_one);
+    ASSERT_EQ(source.size(), four_a.size());
+    ASSERT_EQ(source.size(), four_b.size());
+    ASSERT_EQ(source.size(), one.size());
+    ASSERT_TRUE(four_a != source);  // the recon ran and changed the frame
+
+    // Same partition twice: byte-equal.
+    ASSERT_EQ(0, std::memcmp(four_a.data(), four_b.data(), four_a.size() * sizeof(uint16_t)));
+
+    // The squeeze of amaze_interpolate (dualiso.c:3243-3269) for is_bright {1,1,0,0}:
+    // dark rows pack from the first dark row's index, bright rows from h/4*2 + the
+    // first bright row's index.
+    static const int kIsBright[4] = { 1, 1, 0, 0 };
+    std::vector<int> squeezed(static_cast<size_t>(h), -1);
+    int yh = -1;
+    for (int y = 0; y < h; y++)
+    {
+        if (kIsBright[y % 4]) continue;
+        if (yh < 0) yh = y;
+        squeezed[static_cast<size_t>(y)] = yh++;
+    }
+    yh = -1;
+    for (int y = 0; y < h; y++)
+    {
+        if (!kIsBright[y % 4]) continue;
+        if (yh < 0) yh = h / 4 * 2 + y;
+        squeezed[static_cast<size_t>(y)] = yh++;
+        if (yh >= h) break;
+    }
+    for (int & s : squeezed) if (s < 0) s = 0;
+
+    // threads=4 seams in squeezed rows (dualiso.c:3311-3323): chunk = h/4 rounded to even.
+    int chunk = h / 4;
+    chunk -= chunk % 2;
+    ASSERT_EQ(128, chunk);
+    const int seams[3] = { chunk, 2 * chunk, 3 * chunk };
+    auto seam_distance = [&](int y) {
+        const int s = squeezed[static_cast<size_t>(y)];
+        int best = INT_MAX;
+        for (int seam : seams) best = std::min(best, std::abs(s - seam));
+        return best;
+    };
+
+    size_t differing = 0;
+    size_t far_from_seam = 0;
+    int max_seam_distance = 0;
+    int max_own_row_seam_distance = 0;
+    int first_far_x = -1;
+    int first_far_y = -1;
+    for (int y = 0; y < h; y++)
+    {
+        for (int x = 0; x < w; x++)
+        {
+            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+            if (one[i] == four_a[i]) continue;
+            differing++;
+            max_own_row_seam_distance = std::max(max_own_row_seam_distance, seam_distance(y));
+            // A differing output row depends on the AMaZE planes at its own squeezed row
+            // and at the rows the stages after AMaZE read (edge-directed interpolation of
+            // the other exposure, alias map, full-res blend): a few original rows either
+            // side. Take the nearest of those rows to a seam.
+            int d = INT_MAX;
+            for (int dy = -8; dy <= 8; dy++)
+            {
+                const int yy = y + dy;
+                if (yy < 0 || yy >= h) continue;
+                d = std::min(d, seam_distance(yy));
+            }
+            max_seam_distance = std::max(max_seam_distance, d);
+            if (d > 16)
+            {
+                if (far_from_seam == 0) { first_far_x = x; first_far_y = y; }
+                far_from_seam++;
+            }
+        }
+    }
+    std::fprintf(stderr,
+                 "[amaze-chunk-partition] w=%d h=%d chunk=%d differing_pixels_1_vs_4=%zu "
+                 "max_squeezed_seam_distance=%d (own row %d) far_from_seam=%zu first_far=(%d,%d)\n",
+                 w, h, chunk, differing, max_seam_distance, max_own_row_seam_distance,
+                 far_from_seam, first_far_x, first_far_y);
+    // DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 superseded the PARTITION-DEPENDENT pin
+    // (threads=1 and threads=4 differed near a threads=4 seam): the AMaZE workers now
+    // share one full-frame tile grid, so threads=4 gives the threads=1 bytes.
+    ASSERT_EQ(static_cast<size_t>(0), differing);
+    ASSERT_EQ(static_cast<size_t>(0), far_from_seam);
 }
 
 TEST(DualIsoPipeline, ExportStageProfilerIsByteInertForCompressedAndUncompressedDng)
@@ -6873,6 +7230,104 @@ static int synthetic_dual_iso_prepare_state(struct raw_info raw,
                                         state);
 }
 
+// GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: ask the code's GPU recon admission gate about one
+// config. diso_prepare_gpu_recon_state is the trusted-export gate (llrawproc.c:6243);
+// the verify-mode capture (dualiso.c:6881) applies the same predicate. CPU only.
+static bool gpu_export_recon_gate_admits(const GpuExportDualIsoConfig & cfg,
+                                         int * state_use_alias_map)
+{
+    const struct raw_info raw = synthetic_dual_iso_phase_raw_info();
+    std::vector<uint16_t> frame = synthetic_dual_iso_phase_frame(raw, 0);
+    dualiso_full20bit_scratch_t scratch = {};
+    dualiso_gpu_recon_state_t state = {};
+    int iso_pattern = 0;
+    int auto_correction = -1;
+    double ev_correction = 1.0;
+    int black_delta = -1;
+    const int rc = diso_prepare_gpu_recon_state(raw,
+                                                frame.data(),
+                                                0,
+                                                100,
+                                                200,
+                                                &iso_pattern,
+                                                &auto_correction,
+                                                &ev_correction,
+                                                &black_delta,
+                                                cfg.interp,
+                                                cfg.alias,
+                                                cfg.fullres,
+                                                cfg.chroma,
+                                                0,
+                                                1,
+                                                &scratch,
+                                                &state);
+    *state_use_alias_map = state.use_alias_map;
+    const bool admitted = rc != 0 && state.valid == 1;
+    free_dualiso_full20bit_scratch(&scratch);
+    return admitted;
+}
+
+static bool same_gpu_export_dual_iso_config(const GpuExportDualIsoConfig & a,
+                                            const GpuExportDualIsoConfig & b)
+{
+    return a.interp == b.interp && a.alias == b.alias
+        && a.fullres == b.fullres && a.chroma == b.chroma;
+}
+
+// GPU-EXPORT-ALIAS-OFF-ELIGIBLE-ROW-1: the GPU export eligibility table must agree with
+// the code's admission gate, on any host (no DLL, no GPU). Every eligible row must be
+// admitted with its alias flag carried into the recon state, every ineligible row must
+// be refused, and every Mean23 alias x full-res config (chroma off) must sit in exactly
+// one table, so a config the code admits cannot drop out of both 4090 matrices again.
+TEST(DualIsoPipeline, GpuExportEligibilityTableMatchesReconStateGate)
+{
+    ScopedDualIsoPhaseEnv phase_env;
+    phase_env.unset();
+
+    bool all_ok = true;
+    for (const GpuExportEligibleRow & row : kGpuExportEligibleRows) {
+        int state_alias = -1;
+        const bool admitted = gpu_export_recon_gate_admits(row.cfg, &state_alias);
+        const bool ok = admitted && state_alias == row.cfg.alias;
+        if (!ok) { all_ok = false; }
+        std::fprintf(stderr,
+                     "[gpu-export-eligibility] table=eligible row=%s admitted=%d "
+                     "state_alias=%d ok=%d\n",
+                     row.name, admitted ? 1 : 0, state_alias, ok ? 1 : 0);
+    }
+    for (const GpuExportIneligibleRow & row : kGpuExportIneligibleRows) {
+        int state_alias = -1;
+        const bool admitted = gpu_export_recon_gate_admits(row.cfg, &state_alias);
+        const bool ok = !admitted;
+        if (!ok) { all_ok = false; }
+        std::fprintf(stderr,
+                     "[gpu-export-eligibility] table=ineligible row=%s admitted=%d ok=%d\n",
+                     row.name, admitted ? 1 : 0, ok ? 1 : 0);
+    }
+
+    const int toggles[] = { FR_OFF, FR_ON };
+    for (int alias : toggles) {
+        for (int fullres : toggles) {
+            const GpuExportDualIsoConfig cfg = { DISOI_MEAN23, alias, fullres, CS_OFF };
+            int eligible_hits = 0;
+            int ineligible_hits = 0;
+            for (const GpuExportEligibleRow & row : kGpuExportEligibleRows) {
+                if (same_gpu_export_dual_iso_config(row.cfg, cfg)) { ++eligible_hits; }
+            }
+            for (const GpuExportIneligibleRow & row : kGpuExportIneligibleRows) {
+                if (same_gpu_export_dual_iso_config(row.cfg, cfg)) { ++ineligible_hits; }
+            }
+            const bool ok = (eligible_hits + ineligible_hits) == 1;
+            if (!ok) { all_ok = false; }
+            std::fprintf(stderr,
+                         "[gpu-export-eligibility] grid mean23 alias=%d fullres=%d chroma=off "
+                         "eligible_rows=%d ineligible_rows=%d ok=%d\n",
+                         alias, fullres, eligible_hits, ineligible_hits, ok ? 1 : 0);
+        }
+    }
+    ASSERT_TRUE(all_ok);
+}
+
 TEST(DualIsoPipeline, AmazeMinimumGeometryExecutesWithoutCrossingCanaries)
 {
     ScopedDualIsoPhaseEnv phase_env;
@@ -7658,6 +8113,23 @@ TEST(DualIsoPipeline, MixChromaAvx2RenderProofIsFrameScoped)
         ++publishes;
     }
     ASSERT_EQ(1, publishes);
+}
+
+// LOOK-LABEL-PLAYBACK-INFO-1 r16 (adversary pass 17 A2 on 06faad35): HQ Dual-ISO, AMaZE, CPU 8-bit presentation, GPU recon
+// on, texture presentation off. A GPU-reconstructed Full frame left this thread's "last recon used CUDA" flag at 1, then a
+// Half preview frame ran the CPU x1 proxy recon (applyLLRawProcObject_with_dims) and kept it, so the info label refused the
+// proxy's route tag 7 and read "AMaZE", not "AMaZE->Bilinear (Half proxy)". Every with-dimensions recon is a CPU recon of
+// THIS frame (the recon worker's entry already reset it), so both entries clear it, even one that returns early.
+TEST(DualIsoPipeline, WithDimsCpuReconClearsTheLastGpuReconUsedFlag)
+{
+    llrpSetGpuPlaybackReconLastUsedForTesting(1);
+    ASSERT_EQ(1, llrpGpuPlaybackReconLastUsedForTesting());
+    (void)applyLLRawProcObject_with_dims(nullptr, nullptr, 0, 0, 0);
+    ASSERT_EQ(0, llrpGpuPlaybackReconLastUsedForTesting());
+    llrpSetGpuPlaybackReconLastUsedForTesting(1);
+    (void)applyLLRawProcObjectWorker_with_dims(nullptr, nullptr, 0, 0, 0, nullptr, 0);
+    ASSERT_EQ(0, llrpGpuPlaybackReconLastUsedForTesting());
+    llrpSetGpuPlaybackReconLastUsedForTesting(0);
 }
 
 // DUALISO-FULL20-PUBLISH-FRAME-SCOPED-1 (Dot G1, bus eeb4b6e, cos-feedback/mlv-app/pr-785.md): #785
@@ -13091,7 +13563,13 @@ TEST(DualIsoPipeline, Phase4B_NonDualIsoScaleEightWorks)
     const std::vector<uint8_t> scaled8 = fixture.renderFrame8Scaled(0, 1, 8);
     ASSERT_EQ(static_cast<std::size_t>(full_w / 8) * (full_h / 8) * 3u, scaled8.size());
     ASSERT_EQ(8, fixture.video()->playback_scale_factor_active);
-    ASSERT_EQ(3, mlv_phase4bv2_last_path_taken());
+    /* The non-HQ x8 route is the full-recon post-downsample fallback
+     * (mlv_render_scaled_rgb16), which never writes the thread-local route
+     * tag: 0 = "v2 entry not invoked / rejected before path selection". This
+     * used to assert 3, which was only the tag the previous test on this
+     * thread (the x4 test) left behind; the scale-1 render above now clears
+     * the tag (LOOK-LABEL-PLAYBACK-INFO-1 r13), so it reads 0 on any order. */
+    ASSERT_EQ(0, mlv_phase4bv2_last_path_taken());
     ASSERT_EQ(std::string("not HQ Dual ISO; full-recon post-downsample fallback"),
               std::string(mlv_phase4bv2_last_fallback_reason()));
 

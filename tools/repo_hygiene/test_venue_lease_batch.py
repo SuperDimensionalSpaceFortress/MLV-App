@@ -36,6 +36,7 @@ import threading
 import time
 import unittest
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -224,6 +225,9 @@ $mode = $modes[[Math]::Min($n, $modes.Count - 1)]
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} QUIET {1} until={3} maxWait={2}" -f [DateTime]::UtcNow.Ticks, $mode, $MaxWaitSec, $(if ($WaitUntilUtc) { $WaitUntilUtc } else { '-' }))
 # r4 pass 2 (adversary A1): FAKE_QUIET_SLOW_SEC = the probe child's own time around its agent jobs (a slow gate-log append), which the runner cannot see
 if ($env:FAKE_QUIET_SLOW_SEC) { Start-Sleep -Seconds ([int]$env:FAKE_QUIET_SLOW_SEC) }
+# BENCH-THERMAL-GATE-APPLY-TO-EVERY-LEG-1 r2: every probe prints a CLEAR heat reading (50 C, 0 throttled rows: under the 66 C / 0-row start ceiling), as Wait-VenueQuiet prints the
+# agent's feed. While the gate is on, an unreadable reading is never counted on ANY leg, so a case that is not about heat gets a clear one; a heat case owns its reading (FAKE_HEAT).
+if (-not $env:FAKE_HEAT) { '  tele heat source=C:\temp\hwinfo-log-adapter.csv age=1.7s hottest=45.0C max15=55.0C mean=50.0C throttled=0/60 W=12.3' }
 switch ($mode) {
     'QUIET' { "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
     'COOLDOWN' { "COOLDOWN_UNMET mean=32.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0 }
@@ -580,6 +584,103 @@ def _wait_pid_gone(pid: int, timeout_s: float) -> bool:
     while _pid_alive(pid) and time.monotonic() < end:
         time.sleep(0.1)
     return not _pid_alive(pid)
+
+
+class OwnedProcess:
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 (adversary A3 on 5feffadf): a fixture process held by HANDLE. It is opened only when its creation time equals the one the fixture
+    printed (StartTime.ToFileTimeUtc()), so neither the liveness read nor the cleanup kill can reach a later holder of its pid: a pid already reused, or a process already gone, holds
+    no handle and reads gone. The kill is TerminateProcess on that handle, never `taskkill /PID`."""
+
+    def __init__(self, pid: int, creation_filetime: int) -> None:
+        from ctypes import wintypes
+        self.pid, self.handle = pid, None
+        k = self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype, k.OpenProcess.argtypes = wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+        k.WaitForSingleObject.restype, k.WaitForSingleObject.argtypes = wintypes.DWORD, [wintypes.HANDLE, wintypes.DWORD]
+        k.TerminateProcess.argtypes, k.CloseHandle.argtypes = [wintypes.HANDLE, wintypes.UINT], [wintypes.HANDLE]
+        # r2 fix 2 (adversary A2 on ca536acd): only PROOF of absence reads gone -- no process holds the pid (ERROR_INVALID_PARAMETER) or the one holding it was created at
+        # another time (the pid was reused). An open or a read that fails for any other reason (access denied) is UNKNOWN, and every read of an unknown process fails the test.
+        self.unknown = None
+        h = k.OpenProcess(0x00100000 | 0x0001 | 0x1000, False, pid)   # SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            err = ctypes.get_last_error()
+            if err != 87:
+                self.unknown = f"OpenProcess({pid}) failed with error {err}"
+            return
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k.GetProcessTimes(h, *[ctypes.byref(t) for t in times]):
+            self.unknown = f"GetProcessTimes({pid}) failed with error {ctypes.get_last_error()}"
+            k.CloseHandle(h)
+        elif times[0].value == int(creation_filetime):
+            self.handle = h
+        else:
+            k.CloseHandle(h)
+
+    def _known(self) -> None:
+        if self.unknown is not None:
+            raise AssertionError(f"fixture process {self.pid}: its identity could not be read, so whether it is gone is UNKNOWN: {self.unknown}")
+
+    def alive(self) -> bool:
+        self._known()
+        return self.handle is not None and self._k.WaitForSingleObject(self.handle, 0) == 0x102   # WAIT_TIMEOUT: still running
+
+    def wait_gone(self, timeout_s: float) -> bool:
+        self._known()
+        return self.handle is None or self._k.WaitForSingleObject(self.handle, int(timeout_s * 1000)) == 0   # WAIT_OBJECT_0: exited
+
+    def close(self) -> None:
+        if self.handle is not None:
+            if self.alive():
+                self._k.TerminateProcess(self.handle, 1)
+            self._k.CloseHandle(self.handle)
+            self.handle = None
+
+
+class HostProcessChurn:
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: a busy host at test scale. Every `period_s` this (long-lived) test process starts `cmd /c ping` (a child that lives
+    `life_s` and itself starts ping.exe), so for as long as the context is open there are UNRELATED processes started after any listing a bounded call takes, each the grandchild
+    of a process that is not in that listing. The listing proof (Wait-AttrCudaProcessTreeGone) cannot prove such a grandchild an outsider, so on fork/master every healthy kill
+    read killConfirmed=False under it (measured on the dev host, where other lanes' cmd->pwsh->pwsh chains did the same); the job proof is not moved by it."""
+
+    def __init__(self, period_s: float = 1.5, life_s: int = 10) -> None:
+        self.period_s, self.life_s = period_s, life_s
+        self._stop = threading.Event()
+        self._procs: list[subprocess.Popen] = []
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._procs.append(subprocess.Popen(["cmd.exe", "/d", "/c", f"ping -n {self.life_s + 1} 127.0.0.1 >nul"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+            self._stop.wait(self.period_s)
+
+    def __enter__(self) -> "HostProcessChurn":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(10)
+        for p in self._procs:
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            p.wait(10)
+
+
+LEASE_END_LEG_SLACK_SEC = 5 # what legSec may read past the leg's bound plus its cleanup budget; see lease_end_leg_sec_ceiling
+
+
+def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
+    """The most legSec a leg killed at its lease's end may read: its bound, ONE cleanup budget, and a fixed slack for the things legSec cannot separate from the kill itself.
+
+    sol r1 B-03 (5715604a): this is a ceiling on wall time, NOT a refusal of every over-budget kill. A kill that runs `slack` seconds past its cleanup budget (legSec 79 for a
+    62 s bound and a 15 s budget, Kill($true) taking 17 s, both processes gone) reads inside the ceiling and passes. It cannot be refused from legSec alone: the module's
+    killConfirmed is the signal that does. VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: it used to read False on a healthy run (the listing proof could not tell an unrelated host
+    process from an orphan), and the runner ignored it; the root is now in a job object (killConfirmed True on a healthy kill, asserted by the hang-fixture case), and the timedOut
+    branch types an unconfirmed kill LEASE_EXPIRED_KILL_UNCONFIRMED (a kill past its budget confirms nothing, so it lands there). The
+    slack is the headroom the module's own comments name (each CIM scan has a 1 s floor; the tree wait's clock starts after its -WaitMs was read) plus legSec's int truncation."""
+    return int(bound_sec) + int(cleanup_sec) + LEASE_END_LEG_SLACK_SEC
 
 
 PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenizer treats as a single quote
@@ -1783,7 +1884,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         mono = [ln for ln in wvq.replace("\r\n", "\n").splitlines() if not ln.strip().startswith("#") and "(Get-WaitNowUtc) - $t0).TotalSeconds" in ln]
         tags = []
         for ln in mono:
-            m = re.search(r'Write-Gate "(\$verdict|[A-Z_]+)', ln)
+            # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): a refusal report is written by Write-GateRefusal (stdout only under a hard cutoff), a verdict by Write-Gate
+            m = re.search(r'Write-Gate(?:Refusal)? "(\$verdict|[A-Z_]+)', ln)
             self.assertIsNotNone(m, ln)
             tag = m.group(1)
             if tag == "GATE_CUTOFF":
@@ -1791,6 +1893,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             tags.append(tag)
         self.assertEqual(sorted(tags), sorted([
             "GATE_CUTOFF:before-write", "GATE_CUTOFF:before-submit", "GATE_CUTOFF:after-probe",
+            "GATE_CUTOFF:before-verdict",   # r8 (adversary-0058c874.json A1): Stop-AtHardCutoffBeforeVerdict, one report spelling shared by both verdict asks
+            "GATE_CUTOFF:um-run-waits",     # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r9 (adversary-c270ccf0.json A1): too little left before the hard cutoff for um-run's cut waits
+            "GATE_CUTOFF:gate-read",        # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r11 (sol S1, adversary-6b6d0739.json A1): the queue gate's share reads reached the hard cutoff
+            "GATE_CUTOFF:startup",          # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-2 r1 (adversary-23f9e1d1.json A2): an expired hard cutoff creates nothing (the work dir's creation is behind the ask)
+            "GATE_CUTOFF:before-job-write", # LEGS-2 r1 (adversary-915c99c5.json A1): the cutoff passed while the job file was being prepared, nothing written
             "VENUE_QUIET_UNKNOWN", "FOREIGN_FLOOR", "$verdict",
         ]), mono)
         # every other waitedSec report (GATE_BUSY) subtracts $t0 from $now, which is itself Get-WaitNowUtc (asserted above): no third spelling
@@ -2681,12 +2788,32 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # past the lease's end. It is killed by the lease's end with its whole process tree, typed LEASE_EXPIRED (uncounted), its agent job is asked to
         # cancel, and it is never re-run.
         self.addCleanup(self._kill_fake_leg_pids)
-        r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 (a): on a busy host (HostProcessChurn) the healthy kill is CONFIRMED, and the confirmed row keeps today's typing exactly (c)
+        with HostProcessChurn():
+            r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         [b] = self.batches()
         [leg] = b["legs"]
         self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED", "INVALID", False, "LEASE_EXPIRED"))
-        self.assertLessEqual(leg["legSec"], 66, "the leg ran past the lease's end")
+        self.assertIs(leg.get("killConfirmed"), True, f"a healthy hang fixture killed at the lease's end reports its kill confirmed: {leg}")
+        self.assertIn("killed with its process tree;", b["endDetail"])
+        self.assertNotIn("UNCONFIRMED", b["endDetail"])
+        self.assertEqual(batch_result(r.stdout).get("leaseExpiredKillUnconfirmed"), 0)
+        # CI-FLAKE-VENUE-LEASE-BATCH-LEASE-END-LEGSEC-1: legSec is REAL wall time, launch to the return of Invoke-VenueBoundedProcess (VenueChain.psm1), and the old flat
+        # `<= 66` assumed the kill and the reap were free. They are not: on a loaded hosted runner two runs read legSec 75 and 76 (the runs of #955 head 0433ce51, 46509616568 attempt 1
+        # and job 142214376715). Its terms, each read from the runner and the module:
+        #   legBoundSec   the lease room read AT THE LAUNCH (Floor(leaseEnd - now), the runner's -TimeoutSec for the leg): the 63 s the open published, less what the guards
+        #                 between the open and the launch spent. The receipt records it, so the test reads the bound the run used, not a figure that guard time moves.
+        #   kill + reap   after the bound, ONE -CleanupWaitMs budget (15 s default, read from the module below) is shared by Kill($true), the process-tree wait and both stream waits.
+        #   slack         int truncation of legSec, and the child's clock starting after tLeg (process listing, Process.Start): 5 s.
+        # So legSec <= legBoundSec + CleanupWaitMs + 5 (lease_end_leg_sec_ceiling). A kill that does not come (the leg hangs 150 s) or comes more than the slack past its cleanup budget fails this and
+        # the checks below. A kill up to the slack past the budget is ACCEPTED (sol r1 B-03: legSec alone cannot tell it from legitimate overshoot; the helper's docstring says why and what stays open).
+        bound = leg["legBoundSec"]
+        self.assertGreaterEqual(bound, 1, f"the leg's bound is the lease room read at launch: {bound}")   # no upper clamp: a host clock step between the open and the launch moves it, and legSec is judged against it either way
+        cleanup = re.search(r"\[int\]\$CleanupWaitMs = (\d+)", MODULE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(cleanup, "Invoke-VenueBoundedProcess no longer declares its [int]$CleanupWaitMs default: re-derive this bound")
+        cleanup_sec = int(cleanup.group(1)) // 1000
+        self.assertLessEqual(leg["legSec"], lease_end_leg_sec_ceiling(bound, cleanup_sec), f"the leg ran past the lease's end ({bound} s) plus its kill budget ({cleanup_sec} s) plus {LEASE_END_LEG_SLACK_SEC} s of slack")
         self.assertEqual((b["legsAttempted"], b["legsRan"], b["legsCounted"]), (1, 0, 0))
         leg_pid, gc_pid, job = (self.share / "fake-leg-pids.txt").read_text(encoding="utf-8").split()
         for pid in (int(leg_pid), int(gc_pid)):
@@ -2696,6 +2823,36 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         res = batch_result(r.stdout)
         self.assertEqual((res["ran"], res["counted"], res["notRun"], res["leaseExpired"]), (0, 0, 0, 1))
         self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:")]), 1, "a leg killed at the lease's end is never re-run")
+
+    def test_timedout_killconfirmed_an_unconfirmed_lease_end_kill_is_its_own_class_never_read_as_a_confirmed_one(self) -> None:
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 (b; adversary A2 on b299694a): Invoke-VenueBoundedProcess says the kill was NOT confirmed (injected in a copy of the tree: the
+        # result's killConfirmed is forced $false on a timeout). The timedOut branch used to ignore it and log "killed with its process tree". It is now LEASE_EXPIRED_KILL_UNCONFIRMED
+        # (status LEASE_EXPIRED: uncounted, never re-run, exit 7), and the row, the batch's endDetail, the LEG line and the result line all name it.
+        self.addCleanup(self._kill_fake_leg_pids)
+        tree = self.case / "tree" / "tools" / "profiling"
+        shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
+        (tree / "bachelor").mkdir()
+        shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
+        copy_cross_tree_modules(MODULE, tree / "dual-venue")
+        mod = tree / "dual-venue" / "VenueChain.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "killConfirmed = $(if ($timedOut) { (-not $killErrored)"
+        self.assertEqual(text.count(anchor), 1, "Invoke-VenueBoundedProcess's killConfirmed expression moved: update this fixture")
+        mod.write_text(text.replace(anchor, "killConfirmed = $(if ($timedOut) { $false -and (-not $killErrored)"), encoding="utf-8")
+        self.runner = tree / "dual-venue" / RUNNER.name
+        r = self.run_batch([self.specs[0]], FAKE_LEASE_REMAIN="63", FAKE_LEG_MODES="hang")
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        [b] = self.batches()
+        [leg] = b["legs"]
+        self.assertEqual((leg["status"], leg["class"], leg["outcome"], leg["counted"], b["endReason"]), ("LEASE_EXPIRED", "LEASE_EXPIRED_KILL_UNCONFIRMED", "INVALID", False, "LEASE_EXPIRED"))
+        self.assertIs(leg.get("killConfirmed"), False, leg)
+        self.assertIn("kill UNCONFIRMED", b["endDetail"])
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        self.assertRegex(log, r"LEG \S*fx-a\S* LEASE_EXPIRED_KILL_UNCONFIRMED batch=1 .*killConfirmed=False .*kill UNCONFIRMED")
+        self.assertNotRegex(log, r"LEG \S+ LEASE_EXPIRED batch=")
+        res = batch_result(r.stdout)
+        self.assertEqual((res["ran"], res["counted"], res["leaseExpired"], res["leaseExpiredKillUnconfirmed"]), (0, 0, 1, 1))
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("LEG:")]), 1, "a leg killed at the lease's end is never re-run, confirmed or not")
 
     def test_r3_a_leg_the_agent_stopped_at_its_lease_bound_is_typed_and_uncounted(self) -> None:
         # The agent's own bound (lease-batch r3): a batch job still running at its lease's end, or on a demoted lease, is stopped and says why.
@@ -2983,8 +3140,10 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # CI-FLAKE-LEASE-BATCH-CLAIM-READ-RACE-HARDEN-1 (b): read_claim_json is only a fix while the flaky test calls it. Reverting its c0/c1 reads to
         # json.loads(path.read_text()) stayed green, so pin the call site by source: c0 and c1 are assigned from read_claim_json and the method has no raw read_text.
         name = "test_a_long_foreign_refusal_wait_does_not_let_the_live_claim_expire"
+        # The class whose body holds the method in source: the crc32 split (_odd_name) moves cases onto an empty *OddTests subclass at import.
+        home = getattr(type(self), self._testMethodName).__qualname__.split(".")[0]
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == type(self).__name__ for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        fns = [n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == home for n in c.body if isinstance(n, ast.FunctionDef) and n.name == name]
         self.assertEqual(len(fns), 1, f"{name} was renamed or removed: re-point this pin at the test that reads the live claim")
         fn = fns[0]
         via_helper = {t.id for a in ast.walk(fn) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call) and isinstance(a.value.func, ast.Name) and a.value.func.id == "read_claim_json"
@@ -10096,6 +10255,25 @@ for _name in [n for n in vars(VenueLeaseBatchRunnerTests) if n.startswith("test_
 del _name
 
 
+# CI-TESTS-WALL-TIME-1: re-derived from hosted windows logs (runs 46321472619, 46316249390, 46322725183) VenueLeaseBatchRunnerTests weighs about 1375 s and
+# VenueLeaseBatchArtifactPreflightTests about 1600 s, each past the 1074 s one windows shard or heavy part holds under ShardDurationBudgetTests, so no part count
+# could place them and the part that held each ran 30-45 min. Each splits in two the way LegPlan already does: a case's home is chosen by the CRC-32 of its name
+# (stable as cases are added, no reorder of the file), every case runs once, in one class, on the same fixtures.
+def _odd_name(name: str) -> bool:
+    return zlib.crc32(name.encode("utf-8")) % 2 == 1
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchRunnerOddTests(VenueLeaseBatchRunnerTests):
+    """The VenueLeaseBatchRunnerTests cases whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1)."""
+
+
+for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchRunnerTests).items() if n.startswith("test_") and callable(f)]:
+    setattr(VenueLeaseBatchRunnerOddTests, _name, _case if _odd_name(_name) else None)
+    setattr(VenueLeaseBatchRunnerTests, _name, None if _odd_name(_name) else _case)
+del _name, _case
+
+
 # CI-WINDOWS-UNITTEST-HEAVY-PARTS-3-1: ci_unittest_shard places whole classes, and VenueLeaseBatchLegPlanTests measured 1039-1121 s on hosted windows (master
 # runs 40858861385, 40864893269, 40871917397, 40878296653), past the 1074 s one windows shard or heavy part holds under ShardDurationBudgetTests. Its test_r1_* ..
 # test_r8_* cases move, unchanged, into a sibling class on the same fixtures (the split #705 r13 staged), so no class is too heavy to place. Each case runs once.
@@ -10107,21 +10285,31 @@ class VenueLeaseBatchArtifactPreflightTests(VenueLeaseBatchLegPlanTests):
 
 
 @requires_windows_pwsh
+class VenueLeaseBatchArtifactPreflightOddTests(VenueLeaseBatchLegPlanTests):
+    """The test_artifact_preflight_* cases whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1)."""
+
+
+@requires_windows_pwsh
+class VenueLeaseBatchLegPlanOddTests(VenueLeaseBatchLegPlanTests):
+    """The LegPlan cases left in VenueLeaseBatchLegPlanTests whose name has an odd CRC-32 (CI-TESTS-WALL-TIME-1: about 1037 s, near the 1074 s a part holds)."""
+
+
+@requires_windows_pwsh
 class VenueLeaseBatchLegPlanEarlyRoundTests(VenueLeaseBatchLegPlanTests):
     """The LegPlan cases named test_r1_* through test_r8_* (letter suffixes included)."""
 
 
 def _leg_plan_home(name: str) -> type:
     if name.startswith("test_artifact_preflight_"):
-        return VenueLeaseBatchArtifactPreflightTests
+        return VenueLeaseBatchArtifactPreflightOddTests if _odd_name(name) else VenueLeaseBatchArtifactPreflightTests
     lettered = re.match(r"test_r(\d+)", name)
     if lettered and int(lettered.group(1)) <= 8:
         return VenueLeaseBatchLegPlanEarlyRoundTests
-    return VenueLeaseBatchLegPlanTests
+    return VenueLeaseBatchLegPlanOddTests if _odd_name(name) else VenueLeaseBatchLegPlanTests
 
 
 for _name, _case in [(n, f) for n, f in vars(VenueLeaseBatchLegPlanTests).items() if n.startswith("test_") and callable(f)]:
-    for _cls in (VenueLeaseBatchLegPlanTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchLegPlanEarlyRoundTests):
+    for _cls in (VenueLeaseBatchLegPlanTests, VenueLeaseBatchLegPlanOddTests, VenueLeaseBatchArtifactPreflightTests, VenueLeaseBatchArtifactPreflightOddTests, VenueLeaseBatchLegPlanEarlyRoundTests):
         setattr(_cls, _name, _case if _cls is _leg_plan_home(_name) else None)
 del _name, _case, _cls
 
@@ -11312,6 +11500,258 @@ class ScalarSpecGuardSeamTests(unittest.TestCase):
         for seam in ("claim", "open"):
             with self.subTest(seam=seam):
                 self.assertEqual(self._guard(seam, 30.0)["code"], "SPEC_CHANGED_AFTER_PREFLIGHT")
+
+
+class LeaseEndLegSecCeilingTests(unittest.TestCase):
+    """sol r1 B-03 on 5715604a: the lease-end timing check is a ceiling, and these rows say exactly what it takes and what it leaves to other checks."""
+
+    def test_the_ceiling_takes_the_measured_runs_and_refuses_a_kill_past_the_slack(self) -> None:
+        bound, cleanup = 62, 15
+        self.assertEqual(lease_end_leg_sec_ceiling(bound, cleanup), 82)
+        for legsec in (75, 76, 77, 82):   # 75 and 76: the two hosted-runner reads of #955 head 0433ce51; 77 = bound + budget; 82 = the ceiling
+            with self.subTest(legSec=legsec):
+                self.assertLessEqual(legsec, lease_end_leg_sec_ceiling(bound, cleanup))
+        for legsec in (83, 100, 150):   # a Kill($true) of 21 s (bound + 21 = 83), and a leg that was never killed (150 s hang)
+            with self.subTest(legSec=legsec):
+                self.assertGreater(legsec, lease_end_leg_sec_ceiling(bound, cleanup))
+
+    def test_an_over_budget_kill_inside_the_slack_is_a_known_gap_not_a_claimed_refusal(self) -> None:
+        # Kill($true) taking 16 s or 17 s against a 15 s budget (legSec 78 and 79) reads inside the ceiling: the check cannot refuse it, and its comment and docstring must not say it does.
+        self.assertLessEqual(62 + 17, lease_end_leg_sec_ceiling(62, 15))
+        # The row that would refuse it is the module's killConfirmed. While the runner's timedOut branch does not read it, the gap stays open and this pin says so; the day the runner
+        # reads it, this fails and the ceiling's docstring is re-derived (and the oracle can then use the signal, once it is true on a healthy run).
+        # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: that day came. The branch reads killConfirmed and an unconfirmed kill is its own class (BoundedProcessKillConfirmedTests and the
+        # runner cases test_r3_a_leg_still_running_* / test_timedout_killconfirmed_* prove both sides), so the over-budget kill this ceiling passes is no longer silent.
+        text = RUNNER.read_text(encoding="utf-8")
+        start = text.index("if ($lp.timedOut) {")
+        branch = text[start:text.index("# Did it run on THIS batch's lease?", start)]
+        self.assertIn("$killOk = ($lp.killConfirmed -is [bool]) -and $lp.killConfirmed", branch, "the runner's timedOut branch no longer reads killConfirmed: re-derive lease_end_leg_sec_ceiling's docstring and the oracle")
+        self.assertIn("'LEASE_EXPIRED_KILL_UNCONFIRMED'", branch)
+
+
+@requires_windows_pwsh
+class BoundedProcessKillConfirmedTests(unittest.TestCase):
+    """VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: Invoke-VenueBoundedProcess's killConfirmed on the real hang fixture (a pwsh root that starts a pwsh grandchild and sleeps).
+
+    Cause (measured on fork/master 97f01e8b0): the confirmation was Wait-AttrCudaProcessTreeGone over a process listing, and any process started on the host after the listing whose
+    parent was not in it (a grandchild of a new process) cannot be proved an outsider, so it was a 'survivor' and the wait spent the whole 15 s cleanup budget: killConfirmed=False on a
+    healthy kill (legSec = bound + 15). The root is now in a job object, and the job reading no active process is the proof."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bounded-kill-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fixture = self.tmp / "hang.ps1"
+        # r2 (adversary A3): each pid is printed with its creation time, so the test holds the processes by handle (OwnedProcess) and never reads or kills a bare pid
+        self.fixture.write_text(
+            "$gc = Start-Process -FilePath ([Environment]::ProcessPath) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 300' -PassThru -NoNewWindow\n"
+            "[Console]::Out.WriteLine(\"PIDS $PID $((Get-Process -Id $PID).StartTime.ToFileTimeUtc()) $($gc.Id) $($gc.StartTime.ToFileTimeUtc())\"); [Console]::Out.Flush()\n"
+            "Start-Sleep -Seconds 150\n", encoding="utf-8")
+
+    def own(self, pid: int, creation: int) -> OwnedProcess:
+        owned = OwnedProcess(pid, creation)
+        self.addCleanup(owned.close)
+        return owned
+
+    # the runner starts the job type's background compile when it loads (Invoke-VenueLeaseBatch.ps1, after the VenueChain import) and its first leg comes seconds later: the same here
+    WARM = ("[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }); $wsw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "while (-not (& (Get-Module VenueChain) { Initialize-VenueBoundedJobType }) -and $wsw.ElapsedMilliseconds -lt 60000) { Start-Sleep -Milliseconds 50 }\n")
+
+    def bounded(self, seam: str = "", module: Path = MODULE) -> dict:
+        script = (
+            f"Import-Module '{psq(module)}' -Force -DisableNameChecking\n"
+            f"{seam}\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-File', '{psq(self.fixture)}') -TimeoutSec 8\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; stdout = [string]$r.stdout; ms = [int]$sw.Elapsed.TotalMilliseconds } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        m = re.search(r"PIDS (\d+) (\d+) (\d+) (\d+)", got["stdout"])
+        self.assertIsNotNone(m, got)
+        got["owned"] = (self.own(int(m.group(1)), int(m.group(2))), self.own(int(m.group(3)), int(m.group(4))))
+        return got
+
+    def test_a_healthy_hang_fixture_on_a_busy_host_is_killed_and_confirmed_inside_its_budget(self) -> None:
+        with HostProcessChurn():
+            got = self.bounded(self.WARM)
+        self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
+        self.assertIs(got["killConfirmed"], True, f"a healthy kill reads confirmed (fork/master: False after the whole cleanup budget): {got}")
+        self.assertLess(got["ms"], 8000 + 15000, got)
+        for owned in got["owned"]:
+            self.assertTrue(owned.wait_gone(5), f"pid {owned.pid} of the killed tree is still alive")
+
+    # r2 (adversary A1 on 5feffadf), the json's input: the root starts `cmd /c start /b ping`, cmd exits, and the root sleeps. ping is then an orphan that names a dead parent.
+    ORPHAN_ROOT = (
+        "$c = Start-Process \"$env:WINDIR\\System32\\cmd.exe\" -ArgumentList '/d /c start \"\" /b ping.exe -n 301 127.0.0.1 >nul 2>&1' -NoNewWindow -PassThru\n"
+        "$c.WaitForExit()\n"
+        "$q = $null; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "while ($null -eq $q -and $sw.ElapsedMilliseconds -lt 30000) { $q = Get-CimInstance Win32_Process -Filter \"Name='ping.exe' AND ParentProcessId=$($c.Id)\" | Select-Object -First 1; if ($null -eq $q) { Start-Sleep -Milliseconds 50 } }\n"
+        "Set-Content -LiteralPath '{pid_file}' -Value ('' + $q.ProcessId + ' ' + (Get-Process -Id $q.ProcessId).StartTime.ToFileTimeUtc())\n"
+        "Set-Content -LiteralPath '{ready_file}' -Value 'ready'\n"
+        "Start-Sleep -Seconds 300\n")
+
+    def test_r2_adversary_a1_an_orphan_started_before_the_job_assignment_dies_with_the_job_never_a_false_confirmation(self) -> None:
+        # r1 put the root in its job right AFTER Process.Start and checked only its direct children. The window is opened with a SEAM, not a sleep: the job type is replaced by the
+        # module's own source with a gate in Create() (r1 calls it after Process.Start, inside the window; r2 calls it before the root exists), and the same gate is DualVenueRunner's
+        # DvStartGate (r2 runs it between the root's creation and its assignment). The gate waits for the orphan only while the root is RUNNING: a suspended root (r2) cannot start one, so
+        # the gate records that and returns at once. On 0f47e9d1b the orphan is outside the job, the job reads empty, and killConfirmed=True while ping lives; here the root was created
+        # suspended, ping is in the job, the job's terminate kills it, and the kill is confirmed.
+        pid_file, ready_file = self.tmp / "orphan.pid", self.tmp / "orphan.ready"
+        root = self.tmp / "orphan-root.ps1"
+        root.write_text(self.ORPHAN_ROOT.replace("{pid_file}", psq(pid_file)).replace("{ready_file}", psq(ready_file)), encoding="utf-8")
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$anchor = 'public static IntPtr Create() { return CreateJobObjectW(IntPtr.Zero, IntPtr.Zero); }'\n"
+            "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Create() this seam gates' }\n"
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<bool> Gate; ' + $anchor.Replace('{ return', '{ if (Gate != null) { Gate(); } return'))\n"
+            "$global:gateSaw = [Collections.Generic.List[string]]::new()\n"
+            "$gate = {\n"
+            "  $r = @(Get-Process -Name pwsh -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.Parent -and $_.Parent.Id -eq $PID }) | Select-Object -First 1\n"
+            "  if ($null -eq $r) { $global:gateSaw.Add('no-root'); return $true }\n"
+            "  if (@($r.Threads | Where-Object { $_.ThreadState -ne 'Wait' -or $_.WaitReason -ne 'Suspended' }).Count -eq 0) { $global:gateSaw.Add('root-suspended'); return $true }\n"
+            "  $w = [Diagnostics.Stopwatch]::StartNew()\n"
+            f"  while (-not (Test-Path -LiteralPath '{psq(ready_file)}') -and $w.ElapsedMilliseconds -lt 60000) {{ Start-Sleep -Milliseconds 20 }}\n"
+            f"  $global:gateSaw.Add($(if (Test-Path -LiteralPath '{psq(ready_file)}') {{ 'orphan-ready-before-assignment' }} else {{ 'orphan-not-ready' }})); $true\n"
+            "}\n"
+            "[MlvVenueBoundedJob]::Gate = [Func[bool]]$gate\n"
+            "[void](& $m { Initialize-VenueBoundedJobType })\n"
+            "$dvr = & $m { if ($null -ne (Get-Variable -Name VenueDvRunner -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueDvRunner } }\n"
+            "if ($null -ne $dvr) { & $dvr { param($g) $script:DvStartGate = $g } $gate }\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-File', '{psq(root)}') -TimeoutSec 8 -CleanupWaitMs 3000\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; gate = ($global:gateSaw -join ',') } | ConvertTo-Json -Compress\n")
+        # The harness writes to FILES, not pipes: an orphan that escaped the job inherits the harness's standard handles (Process.Start passes every inheritable handle on), and a
+        # pipe would then hold this test until ping's own 300 s end instead of failing on the assertion below.
+        out_path, err_path = self.tmp / "harness.out.txt", self.tmp / "harness.err.txt"
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            rc = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], stdin=subprocess.DEVNULL, stdout=out, stderr=err, timeout=180).returncode
+        stdout, stderr = out_path.read_text(encoding="utf-8", errors="replace"), err_path.read_text(encoding="utf-8", errors="replace")
+        self.assertEqual(rc, 0, stdout + stderr)
+        got = json.loads(stdout.strip().splitlines()[-1])
+        self.assertTrue(pid_file.exists(), f"the root never started its orphan: {got}")
+        ping_pid, ping_created = (int(x) for x in pid_file.read_text(encoding="utf-8").split())
+        ping = self.own(ping_pid, ping_created)
+        self.assertEqual((got["timedOut"], got["started"]), (True, True), got)
+        orphan_alive = not ping.wait_gone(3)
+        self.assertFalse(got["killConfirmed"] is True and orphan_alive, f"the kill was CONFIRMED while the orphan ping {ping_pid} still runs (adversary A1): {got}")
+        self.assertFalse(orphan_alive, f"the orphan ping {ping_pid} outlived the kill: it was outside the job: {got}")
+        self.assertIs(got["killConfirmed"], True, got)
+        self.assertIn("root-suspended", got["gate"].split(","), f"the gate never saw the root suspended between its creation and its job assignment: {got}")
+
+    # r3 (adversary A1 on 2670eaa9): Wait-VenueBoundedJobEmpty on its own. The job type is the module's own source with a hook in Active() (the seam the orphan test uses in Create()), so
+    # every query records the call's clock when it is made; the hook returns the active count it is scripted to.
+    def job_wait(self, after_first_query_ms: str, counts: str, bound_ms: int) -> dict:
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$anchor = 'public static long Active(IntPtr job) {'\n"
+            "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Active() this seam hooks' }\n"
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<long> Hook; ' + $anchor + ' if (Hook != null) { return Hook(); }')\n"
+            "$global:sw = [Diagnostics.Stopwatch]::StartNew(); $global:offset = 0.0; $global:pin = $false\n"
+            f"$global:counts = @({counts}); $global:queries = [Collections.Generic.List[double]]::new()\n"
+            # the first clock read after the first query reads exactly after_first_query_ms (pinned at the read, so no harness overhead moves it); later reads run on from there
+            f"$clock = {{ $now = $global:sw.Elapsed.TotalMilliseconds; if ($global:pin) {{ $global:offset = {after_first_query_ms} - $now; $global:pin = $false }}; $now + $global:offset }}\n"
+            "[MlvVenueBoundedJob]::Hook = [Func[long]]{\n"
+            "  $global:queries.Add($global:sw.Elapsed.TotalMilliseconds + $global:offset)\n"
+            "  if ($global:queries.Count -eq 1) { $global:pin = $true }\n"
+            "  [long]$global:counts[[Math]::Min($global:queries.Count, $global:counts.Count) - 1]\n"
+            "}\n"
+            f"$r = & $m {{ param($c) Wait-VenueBoundedJobEmpty -Job ([IntPtr]::Zero) -Clock $c -BoundMs {bound_ms} }} $clock\n"
+            "[ordered]@{ confirmed = [bool]$r; queries = @($global:queries) } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return json.loads(p.stdout.strip().splitlines()[-1])
+
+    def test_r3_adversary_a1_no_job_query_is_made_past_the_cleanup_bound(self) -> None:
+        # the json's input: -CleanupWaitMs 100 and a job that still reads Active=1 when the cleanup clock reads 99.5 ms (here 99.9: the 1 ms sleep then lands past the bound on any
+        # timer). 2670eaa9 slept Max(1, Floor(0.1)) = 1 ms and queried the job again past the bound; here the clock is read before every query and the wait ends with less than 1 ms left.
+        got = self.job_wait("99.9", "1", 100)
+        self.assertIs(got["confirmed"], False, got)
+        self.assertGreaterEqual(len(got["queries"]), 1, f"the hooked job was never queried: {got}")
+        late = [q for q in got["queries"] if q > 100.0]
+        self.assertEqual(late, [], f"a job query was made past the 100 ms cleanup bound (adversary A1 on 2670eaa9): {got}")
+
+    def test_r3_a_job_that_empties_inside_the_bound_is_still_confirmed(self) -> None:
+        # the control: the clock untouched (0 ms after the first query), the job reads 1, 1, then 0: the wait keeps polling inside its bound and confirms
+        got = self.job_wait("0.0", "1, 1, 0", 5000)
+        self.assertIs(got["confirmed"], True, got)
+        self.assertEqual(len(got["queries"]), 3, got)
+        self.assertTrue(all(q <= 5000.0 for q in got["queries"]), got)
+
+    def test_r3_adversary_a2_a_start_hook_that_outputs_a_value_leaves_the_start_object_whole(self) -> None:
+        # the json's input (advisory A2 on 2670eaa9): warm job path, DvStartGate = { $true }, a child that exits 0 at once, -TimeoutSec 8 -CleanupWaitMs 3000. 2670eaa9 returned the
+        # hook's $true and the start object as one array, and the normal-exit reader (Get-DvExitCode, strict mode) threw on its .Handle; here the hook's output is discarded.
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            "& $dvr { $script:DvStartGate = { $true } }\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSec 8 -CleanupWaitMs 3000\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual((got["started"], got["timedOut"], got["exit"], got["killConfirmed"]), (True, False, 0, True), got)
+
+    # r2 fix 2 (adversary A1 on ca536acd): the call's clock is the module's own seam (New-VenueBoundedClock) and DualVenueRunner's DvStartGate moves it past the allowance while the root
+    # is suspended, so "the start was held up past the bound" is placed exactly, with no sleep
+    FAKE_CLOCK = ("$global:fakeMs = 0.0\n"
+                  "& (Get-Module VenueChain) { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed "
+                  "-Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c } }\n")
+
+    def held_start(self, dv_seams: str) -> dict:
+        marker = self.tmp / "root-ran.txt"
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM + self.FAKE_CLOCK +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            f"& $dvr {{ {dv_seams}; $script:DvStartGate = {{ $global:fakeMs = 6000.0 }} }}\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', \"Set-Content -LiteralPath '{psq(marker)}' -Value ran\") -TimeoutSec 5 -CleanupWaitMs 100\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        got["ran"] = marker.exists()
+        return got
+
+    def test_r2_fix2_a_start_held_past_the_allowance_never_resumes_the_root(self) -> None:
+        # the json's input: warm job path, -TimeoutSec 5 -CleanupWaitMs 100, the start held between the suspended creation and the resume until past the bound. ca536acd resumed the
+        # root anyway (started=True); here the resume is refused and the call is the typed not-started refusal.
+        got = self.held_start("$null = 0")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"a root resumed after its allowance: {got}")
+        self.assertFalse(got["ran"], got)
+
+    def test_r2_fix2_an_assignment_failure_past_the_allowance_starts_no_fallback(self) -> None:
+        # the json's variant: the assignment fails (the child is created outside the job and terminated), and the clock is past the bound by then. ca536acd started the fallback
+        # Process.Start after the allowance (started=True); here the fallback re-reads the clock and starts nothing.
+        got = self.held_start("$script:DvNativeFault = @{ AssignProcessToJobObject = $false }; $script:DvNativeSkipCall = @{ AssignProcessToJobObject = $true }")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"the fallback started a root after its allowance: {got}")
+        self.assertFalse(got["ran"], got)
+
+    def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
+        # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill
+        got = self.bounded(self.WARM + "& (Get-Module VenueChain) { Set-Item function:script:Wait-VenueBoundedJobEmpty -Value { $false } }")
+        self.assertEqual(got["timedOut"], True, got)
+        self.assertIs(got["killConfirmed"], False, got)
+
+    def test_r1_fix1_adversary_a2_a_slow_job_type_compile_never_holds_a_call_past_its_bound(self) -> None:
+        # adversary A2 on 5feffadf: the compile (Add-Type, synchronous, no bound) ran on the call's path, so a cold compile of 7 s held a 5 s call (-CleanupWaitMs 100) past its
+        # 5.1 s allowance. The compile is made 7 s slow both ways it can be reached (a module-scope Add-Type, and the background body); the call must still end inside its bound.
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+            "& (Get-Module VenueChain) { function script:Add-Type { Start-Sleep -Seconds 7; Microsoft.PowerShell.Utility\\Add-Type @args }\n"
+            "  if ($null -ne (Get-Variable -Name VenueBoundedJobCompileScript -Scope Script -ErrorAction SilentlyContinue)) { $script:VenueBoundedJobCompileScript = 'Start-Sleep -Seconds 7; ' + $script:VenueBoundedJobCompileScript } }\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5 -CleanupWaitMs 100\n"
+            "[ordered]@{ timedOut = $r.timedOut; exit = $r.exit; ms = [int]$sw.Elapsed.TotalMilliseconds } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertLessEqual(got["ms"], 5100, f"the call outlived its -TimeoutSec 5 plus -CleanupWaitMs 100: {got}")
+        self.assertEqual((got["timedOut"], got["exit"]), (False, 0), got)
 
 
 @requires_windows_pwsh

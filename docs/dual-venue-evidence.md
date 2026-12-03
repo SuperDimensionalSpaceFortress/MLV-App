@@ -370,7 +370,7 @@ The job composes a one-backend sheet; `New-VenueSheetPair.ps1` then pairs the tw
 into one `cuda | cpu` sheet, by frame index. Each receipt's `look` block carries the sheet's sha256 and
 path; the pair is its own record (`mlv-app/dual-venue-sheet-pair/v1`) because receipts are never edited.
 
-* `lookFlavor` (`classic` default | `cinematic` | `film` | `vision50d`) is in the leg spec and the receipt subject and is passed
+* `lookFlavor` (`classic` default | `cinematic` | `film` | `vision50d` | `alexa`) is in the leg spec and the receipt subject and is passed
   to the app as `MLVAPP_LOOK_ASSIST_FLAVOR`. The app reads it (LOOK-ASSIST-FLAVORS-1,
   [docs/look-assist-flavors.md](look-assist-flavors.md)) and reports the flavor it applied on
   `gui_smoke.visual_state` (`look_assist_flavor`). The job copies that report into its summary as
@@ -393,8 +393,10 @@ path; the pair is its own record (`mlv-app/dual-venue-sheet-pair/v1`) because re
   (`LOOK_RECEIPT_SHA_MISMATCH`, exit 31, before the app launches), and passes them to the GUI smoke as `-Receipt`, so the app applies
   them before playback. The success summary records `lookReceiptSha256`, and the receipt validator accepts it only when the committed
   spec names the same hash. It is a **measurement instrument, not a product setting**. `look-receipts/agx-off.marxml` (Look Assist on,
-  AgX, LUT and filter off, default curve) makes a Cinematic capture re-gradable frame-locked by `look-flavor-diff.py regrade`, because
-  gradation is followed only by AgX, the LUT and the filter. The legs `m16-1243-look-scale2-{cinematic,film}-agxoff` are byte copies of
+  AgX, LUT and filter off, default curve) was made so a Cinematic capture could be re-graded frame-locked by `look-flavor-diff.py regrade`, because
+  gradation is followed only by AgX, the LUT and the filter. Since LOOK-ASSIST-FLAVOR-DISTINCT-1 Film lays its own tone row, so that tool
+  refuses every Film re-grade (`REGRADE_INVALID film-tone-unbound`) until a capture-bound input exists (LOOK-REGRADE-CAPTURE-BOUND-STATE-1);
+  only its `--illustrative` strip, `valid=false`, is composed. The legs `m16-1243-look-scale2-{cinematic,film}-agxoff` are byte copies of
   their scale-2 sources plus that receipt.
 * The sheet copy (`-SheetCopyDir`) and the pair files carry the **leg id** --
   `sheet-<legId>-<venue>-<backend>-<flavor>.png`, `sheet-<legId>-<venue>-cuda-vs-cpu-<flavor>.png`,
@@ -515,6 +517,25 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     dual-ISO leg the shipped `dualIsoClassAgrees eq true` then fails on that typed reason, and no ProRes leg can PASS until successor
     `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1` adds the applied signal. A run timed 0 on every frame ran no reconstruction: the class is readable (a dual-ISO leg is
     `CLIP_CLASS_MISMATCH`). A no-dual-ISO leg whose run attempted dual-ISO stays `CLIP_CLASS_MISMATCH`. The CDNG profile's `active = ms > 0` rule above is unchanged.
+    **The producer's applied signal (`EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1`, writer only).** The stage log now records whether each `llrawproc` run applied dual-ISO.
+    `llrawproc.c` keeps the outcome of the thread's last run (`llrpGetLastDualIsoOutcome`, `llrawproc.h`). Each run starts at `not_attempted`. A run that enters the
+    dual-ISO block (only `dual_iso` 1, full, or 2, preview) is `not_applied` until its reconstruction or preview rowscale succeeds, and then `applied`.
+    `llrpResetLastRunTimingForCurrentThread` sets it to unknown. `video_mlv.c` (`mlv_note_llrawproc_stage_group`) writes one marker record right after each
+    `llrawproc_dual_iso` record: `llrawproc_dual_iso_applied`, `llrawproc_dual_iso_not_applied` or `llrawproc_dual_iso_not_attempted`, always `ms=0.000`. It writes
+    none when the outcome is unknown. For a run made while the render's `getMlvProcessedFrame16` entry is on the thread (a thread-local depth), it then writes one
+    render-decode mark, `llrawproc_dual_iso_render ms=0.000`. A cache prefetch thread never enters that entry, so its runs carry no mark. The stage names are the
+    `StageTiming.h` macros `MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED` / `_NOT_APPLIED` / `_NOT_ATTEMPTED` and `MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER`.
+    One run's records (`llrawproc`, `llrawproc_dual_iso`, the outcome marker and the render-decode mark) reach the stream in one write
+    (`StageTiming.h` `mlv_stage_timing_note_group`, r12, adversary b6751c6b A1), so a run on another thread, such as the cache worker beside the render, lands before
+    or after them and never between them. The lines and their order are as above.
+    On the producer side, `llrpSetDualIsoMode`, the playback runtime setter and `ReceiptApplier.cpp` treat any `dual_iso` value other than 1 or 2 as 0. In
+    `dualiso.c`, a preview with no regression sample (weight 0, so `a` and `b` are NaN) returns 0 before the rowscale: the run is `not_applied` and no rowscale
+    is written. The refusal writes nothing, so the frame stays as it reached the preview, after the run's earlier raw corrections (dark frame, stripes,
+    pixel fixes; adversary 47510cb1 A2): that is the decode only when none of them changed it. On a restricted-range lossless (LJ92, white below 15000) frame
+    `llrawproc.c` has also run the mode-2 range pre-scale (`scale_restricted_range`) and reset the output levels to it before the preview, so the refused frame
+    stays range-scaled with those levels (for example 2457/2867 over black 2048, white 4095 become 4911/7781, white 16376), still `not_applied`. No restore is
+    made on that refusal. The evidence reader does not consume these records yet: it reads the untabled stage names as other stages' records (held to the record shape and the frame order, never summed), so the reading above is unchanged.
+    Reading them is successor `EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2`.
     From r5 a run timed `0.000` on every frame is not read as agreement on a **no**-dual-ISO leg either: the figure is rounded to the microsecond (`StageTiming.h` `%.3f`),
     so an attempt under half a microsecond prints it too. That leg's `dualIsoClassAgrees` is null with `DUALISO_APPLIED_UNKNOWN`, while a dual-ISO leg's all-zero run is still
     `CLIP_CLASS_MISMATCH` (no reconstruction takes under half a microsecond).
@@ -697,6 +718,12 @@ pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueStageNightly.ps1 [-
   enforces this on the host for every stager: when the cache already holds a sound build of the sha, it reuses identical manifest bytes (exit 0)
   and refuses any other manifest with `STAGE_REFUSED_STAGED_OTHER_MANIFEST`, exit 7. Neither case writes the cache. Only a staged build that
   is not sound is replaced.
+- The incoming manifest is judged before the cache is read (STAGE-JOB-MANIFEST-DLLPAIR-SHA-1). Once the stage lock is held, the stage job runs the
+  leg job's own `Assert-AttrCudaBuildManifest` on the manifest it is about to publish. One the leg would refuse (no well-formed
+  `dllPairManifestSha256`, another `sourceCommit`, a non-boolean `pendingSymbolPresence`, unparseable) prints
+  `STAGE_REFUSED_INCOMING_MANIFEST sha=<12> reason=<code>` and exits 8 (step `incomingManifestJudge`), before any cache write and whatever the cache
+  holds. Bytes that are not the ones the job was baked for are `STAGE_REFUSED_INCOMING_UNREADABLE`, exit 7, never a pass. A manifest that is not JSON at
+  all never reaches the judge: the arrival read refuses it first as `manifestBinding`, exit 5, with nothing written.
 - The receipt row (`<main checkout>\.claude-state\dual-venue\stage-nightly.jsonl`, schema `mlv-app/venue-stage-nightly/v1`) records
   `buildManifestSha256` as that by-name hash. It is the exact file `Invoke-VenueBaseline.ps1` and `Invoke-VenueLeg.ps1` hash.
 - The night is reserved before it is spent. Before the first staging step, the driver appends a `STAGE_RESERVED` row (venue, `nightKey`,
@@ -725,7 +752,7 @@ adapters and display device the venue reported cannot show whether its display r
 BACHELOR-1457-NATIVE-GUI-LATE-ENV-DIFF-1, is the case that raised the question; that investigation left the cause open, recorded a cadence change on
 identical app inputs and a later display-route sample, and established no earlier adapter route, so this block does not say an adapter caused it).
 A receipt therefore carries ONE display-path block, written by ONE writer and read by ONE reader. It replaces the closed PR #904 (VENUE-LEG-DISPLAY-PATH-RECEIPT-1), whose wider collector and
-timing work were not carried over: this block adds no venue read, no CIM query, no clock and no wait.
+timing work were not carried over: the v2 block adds no venue read, no CIM query, no clock and no wait. (The v3 block below adds eight bounded readings to the same probe job.)
 
 **Writer.** `New-DvDisplayPathBlock -ProbeStdout <the health probe job's stdout>` (`DualVenueRunner.psm1`), called once by `Invoke-VenueLeg.ps1`
 right after the health probe job returns and BEFORE the probe's other fields are parsed and copied (so the block is attached even when
@@ -734,7 +761,7 @@ right after the health probe job returns and BEFORE the probe's other fields are
 
 | Field | Type | Value |
 |---|---|---|
-| `schema` | string | exactly `mlv-app/venue-display-path/v2` (`v1` was the closed #904 shape; it reads malformed) |
+| `schema` | string | exactly `mlv-app/venue-display-path/v2` (`v1` was the closed #904 shape; it reads malformed). The writer now writes `v3`, which adds `displayState` (see below); a `v2` block still reads as described here |
 | `source` | string | exactly `health-probe`: the probe's sample, taken before the measurement job is submitted, never re-read during the run |
 | `adapters` | list of strings | the probe's `gpuNames` (every `Win32_VideoController` name, in probe order), 1 to 64 of them |
 | `firstAdapterDriverVersion` | string or null | the probe's `driverVersion` (the first video controller's driver) |
@@ -790,6 +817,52 @@ no `ConvertFrom-Json` fallback and no recovery rewrite. It returns `{ state; blo
 trailing commas, reads a lone surrogate and turns `2026-11-24T00:00:00Z` into a `[datetime]`. That is why the block is read with one grammar
 only (pass-2 A3 of #904). `tools/repo_hygiene/test_venue_leg_display_path.py` pins the four rows: grammar parity, malformed, legacy `NO_SIGNAL`
 and the round trip through `Write-DvReceipt` and `Invoke-VenueLeg`.
+
+### The v3 block: `displayState` (VENUE-LEG-DISPLAY-STATE-FIELDS-1)
+
+The v2 block above names the adapters and the primary display device but not which adapter drives the panel, its driver date, the display mode, the
+Windows build or the boot, so a cadence change between two legs could not be attributed from the receipt alone. **#915's NARROW cut dropped these
+fields because the closed #904's collector read the registry and CIM without a bound (A1, a blocker) and NARROW-2 promised "no change to CIM
+sampling"; that reason does not cover a bounded read**, so this card adds them. The writer now writes `mlv-app/venue-display-path/v3`: the five v2 fields
+plus one member, `displayState`, of eight readings the health probe takes in the same job (`New-DvDisplayStateProbeText`, appended to the probe job: no
+new job, process, write, network call or elevation). A **v2 block (every receipt written before this card) reads exactly as before**: the block's own
+`schema` text picks the field set, and only the exact v3 schema reads the six-field set.
+
+Each reading is `{ "value": <typed>, "unknown": null }` or `{ "value": null, "unknown": "<reason>" }`: exactly one is non-null. A read that fails,
+times out or returns nothing is a typed unknown, never a guess and never a missing member.
+
+| `displayState` field | Value | Source |
+|---|---|---|
+| `displayAdapterName` | text | `Win32_VideoController.Name` of the first controller that reports a current mode (width, height and refresh each a whole number from 1 to 2147483647; a null, a 0 or the uint32 sentinel 4294967295 is not usable, so a controller with a resolution and no usable refresh is skipped, like a headless render adapter): the adapter driving a display |
+| `displayAdapterDriverVersion` | text | the same controller's `DriverVersion` |
+| `displayAdapterDriverDate` | `yyyy-MM-dd` | the same controller's `DriverDate`, the calendar date as reported: CIM hands over a local-kind `DateTime` (the instant shown in the host's zone), so it is converted back to UTC before it is cut to a date, and a driver dated `20240514000000.000000-000` reads `2024-05-14` on a UTC-6 host too. Limit: CIM keeps the instant and not the DMTF offset, so a date reported with a positive offset (`+120`) reads as the UTC day, the day before; Windows reports driver dates as `-000` midnight |
+| `displays` | 1 to 64 of `{ adapter; width; height; refreshHz }` | every controller with a current mode (the same rule as the adapter's): `CurrentHorizontalResolution`, `CurrentVerticalResolution`, `CurrentRefreshRate`. One entry per video controller (adapter), not per monitor: a second monitor on the same adapter is not listed (follow-up VENUE-LEG-DISPLAY-STATE-PER-MONITOR-MODES-1) |
+| `windowsBuild` | digits | `Win32_OperatingSystem.BuildNumber` |
+| `windowsUbr` | int | the registry value `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\UBR` (CIM carries no UBR; an in-process read-only registry read) |
+| `lastBootUtc` | `yyyy-MM-ddTHH:mm:ssZ` | `Win32_OperatingSystem.LastBootUpTime`, in UTC |
+| `hotfixCount` | int | the number of `Win32_QuickFixEngineering` records: the one new CIM read, with its own `-OperationTimeoutSec` (at most 15 s; a 30 s budget gates the start of each of the fragment's two reads, this and the UBR; all inside the probe job's own 120 s deadline) |
+
+The adapter, display, build and boot readings reuse the `Win32_VideoController` and `Win32_OperatingSystem` reads the probe already made. A video-controller
+read that errors keeps its error (`-ErrorVariable`), so a failed read is typed `CIM_ERROR` or `CIM_TIMEOUT` and not `CIM_EMPTY`; an error recorded beside
+returned controllers makes the enumeration incomplete, so the four adapter readings carry the failure and never a partial list. **Known limit (OPEN, not
+introduced here):** the block's `adapters` list keeps its v2 rule (empty is malformed: a sample with no video controller is a failed read), so when the
+controller read returns no controller at all the whole block is not written and the receipt reads `NO_SIGNAL`, with the OS readings lost with it.
+
+Typed unknown reasons: `CIM_ERROR` (the read threw), `CIM_TIMEOUT` (the operation timed out), `CIM_EMPTY` (it returned nothing, or a record without the
+property; an empty hotfix list is never read as "zero hotfixes"), `NO_ACTIVE_OUTPUT` (no controller reports a current mode: the three adapter readings; `displays` too, unless a controller did report a resolution and no usable refresh, when `displays` is `CIM_EMPTY` and no list is guessed), `REGISTRY_ERROR` (the UBR
+value is missing or not a number), `DEADLINE` (the fragment's budget was spent before the read started, so the read was never made), `NOT_REPORTED` (the probe
+carried no such reading: an older probe, or the fragment's own catch-all left `displayState` null) and `MALFORMED` (the probe reported the reading in a shape the
+reader's rule refuses). Any failure inside the fragment leaves `displayState` null and never fails the probe or the leg.
+
+**Escaping.** A control character (C0, DEL, C1 including U+0085) or U+2028 / U+2029 in a name (`adapters`, `firstAdapterDriverVersion`,
+`primaryDisplayDevice`, the adapter and display names of `displayState`) is written as the six characters `\uXXXX`, never raw, so no record line can be split
+by one. The v3 reader refuses a name that still holds one (`malformed`). A v2 block's names are read as they always were.
+
+**Reader (v3).** The same one reader, `Read-DvReceiptDisplayPath`, with the same grammar. A v3 block is `malformed` when `displayState` is missing,
+doubled or not an object, holds an unknown or missing field, or any reading is not exactly `{ value, unknown }` with one non-null, an `unknown` outside the
+typed reasons, a value of the wrong type (text not plain, a date or time that does not parse, a negative or fractional count, an empty or more than 64
+display list, a non-positive width, height or refresh), or carries U+FFFD or `?`. `NO_SIGNAL` and `DISPLAY_PATH_UNBOUND` semantics are unchanged, and the
+block stays a recorded, unbound claim: never a verdict input.
 
 ## How to read the evidence
 

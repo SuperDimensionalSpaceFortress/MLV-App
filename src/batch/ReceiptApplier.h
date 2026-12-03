@@ -20,6 +20,11 @@ public:
     /* Apply all CDNG-relevant receipt settings to the MLV pipeline.
      * receipt is non-const because the GUI logic mutates certain fields
      * (e.g. dualIsoForced, dualIso) during application. */
+    /* sol r3 A7: clamp every slider-backed receipt value to its GUI slider range (receipt_grade::kSliderRanges),
+     * as setSliders does by putting the value on the slider. A temperature of -1 (as shot) is kept. Called by
+     * applyToMlv and ReceiptGradeApplier::applyGrade; idempotent. */
+    static void clampToGuiRanges(ReceiptSettings *receipt);
+
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject);
@@ -41,6 +46,19 @@ public:
                                         processingObject_t *processingObject,
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
+
+    /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
+     * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the
+     * app's slider handlers map them (MainWindow.cpp on_horizontalSlider*_valueChanged; curve channels Y = 0, R = 1,
+     * G = 2, B = 3, as the Curves widget pushes them; a curve string with fewer than four lines pushes nothing, as the
+     * widget does). A rendered frame shows only processing-object state, so a rendered export calls this after
+     * applyHeadlessLookAssist returned true. (A CDNG export carries only Look Assist's exposure, raw levels and white
+     * balance, as DNG metadata; it has no carrier for these sliders or the curve.) White balance is not touched
+     * (applyHeadlessLookAssist already set it). Null-safe. The curve is all four channels or none: false (with a
+     * WARNING line) when a non-default curve was not pushed, because it is malformed, a channel's setter refused it (all
+     * four tables are then restored) or memory ran out; the sliders are pushed either way. Never throws. */
+    static bool applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
+                                                 processingObject_t *processingObject);
 
     /* The clip's recorded (as-shot) white balance as the app's temperature / tint controls
      * (tint in receipt units), decoded by WBAL.wb_mode: kelvin only in WB_KELVIN, the wbgain_* neutral

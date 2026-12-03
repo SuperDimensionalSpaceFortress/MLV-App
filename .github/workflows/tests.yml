@@ -69,6 +69,36 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows-dispatch-order:
+    # CI-TESTS-WALL-TIME-1. Hosted Windows runners are one pool shared by every pull_request and
+    # merge_group run in flight, and queued jobs are dispatched roughly first in, first out. The
+    # product-oracle parts and the GUI pilot need protected-check-route, so they used to be queued
+    # about a minute after the 27 Windows hygiene jobs and waited behind them: in run 46328059179 part
+    # 2/3 waited 21.4 min for a runner and was the critical path (57.6 min wall), and in ten runs of
+    # 2026-11-29 the oracle parts started 1-84 min after the run did. The Windows hygiene jobs and
+    # Batch Compile need this job instead, which starts when the route finishes (the moment the oracle
+    # and GUI jobs are queued) and takes a few seconds, so those jobs are queued after them. It runs
+    # whatever the route's result is (`if: always()`): the hygiene jobs never depended on the route.
+    # A job's default success() condition looks at its whole upstream chain, so a failed or cancelled
+    # route would skip every job behind this one even when this one succeeds. Each of them therefore
+    # runs on `!cancelled() && needs.windows-dispatch-order.result == 'success'`, which depends on
+    # this job alone and still stops on a cancelled run (test_repo_hygiene pins it). If this job does
+    # not succeed, the six hygiene jobs are skipped and their required aggregate fails, which is
+    # closed. Batch Compile is itself a required check with no aggregate, and GitHub accepts a
+    # skipped required check, so it is not skipped: it runs under `always()` and its first step
+    # fails unless this job succeeded.
+    name: Windows Dispatch Order
+    needs: protected-check-route
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Release the Windows hygiene jobs after the oracle parts are queued
+        env:
+          ROUTE_RESULT: ${{ needs.protected-check-route.result }}
+        run: |
+          echo "protected-check route result: $ROUTE_RESULT; the oracle and GUI jobs are queued, the Windows hygiene jobs follow"
+
   repo-hygiene-python-ubuntu-shard:
     name: Repo Hygiene Python ubuntu shard ${{ matrix.shard }}/7
     runs-on: ubuntu-latest
@@ -158,6 +188,9 @@ jobs:
 
   repo-hygiene-python-windows-shard:
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # One Windows runner took 39-61 min for the whole suite (73.5 min on PR #225, cap 75).
     # Shards 1-7 each run a seventh of the unittest classes, weighted by measured seconds
@@ -233,6 +266,9 @@ jobs:
             --ignore=tests\coordination\test_doctrine_outbox_hooks.py `
             --ignore=tests\coordination\test_retire_lane_worktree.py `
             --ignore=tests\coordination\test_build_guard.py `
+            --ignore=tests\coordination\test_heavy_slot_ab.py `
+            --ignore=tests\coordination\test_heavy_slot_order_proof.py `
+            --ignore=tests\coordination\test_lane_dirty_save.py `
             -q
 
       - name: Run demote-factory-bridge refusal-path tests
@@ -258,6 +294,9 @@ jobs:
     # collected in exactly one job. The aggregate `Repo Hygiene Python (windows-latest)` below
     # requires this job, so a failed, cancelled or skipped run still fails the required check.
     name: Repo Hygiene Python windows lane containment
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 15-20 min measured; 45 leaves more than 2x for runner variance.
     timeout-minutes: 45
@@ -292,6 +331,9 @@ jobs:
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
     name: Repo Hygiene Python windows coordination heavy
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 16-20 min expected (14.4 min of tests plus setup); 45 leaves more than 2x for runner
     # variance, the same margin as the lane containment job.
@@ -324,6 +366,49 @@ jobs:
             tests\coordination\test_retire_lane_worktree.py `
             -q
 
+  repo-hygiene-python-windows-slot-heavy:
+    # CI-TESTS-WALL-TIME-1. Shard 8's guardrails step ran 25-34 min (1500-2056 s over three green runs of
+    # 2026-11-29) and shard 8 was the longest job of run 46328059179 (39.3 min). Mapping its `-q` progress
+    # lines onto the collection order: test_heavy_slot_ab.py about 464 s, test_heavy_slot_order_proof.py
+    # about 340 s and test_lane_dirty_save.py about 267 s, about 18 min together. They run here, in parallel
+    # with the shard matrix, and shard 8 ignores exactly these three files, so each is collected in exactly
+    # one job. The aggregate `Repo Hygiene Python (windows-latest)` below requires this job, so a failed,
+    # cancelled or skipped run still fails the required check.
+    name: Repo Hygiene Python windows slot heavy
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
+    runs-on: windows-latest
+    # About 20 min expected (18 min of tests plus setup); 45 leaves more than 2x for runner variance, the
+    # same cap as the other split-out coordination jobs.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: ".python-version"
+
+      - name: Install repo hygiene test dependencies
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: |
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/pip.txt
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r .github/requirements/repo-hygiene.txt
+          python -m pip check
+
+      - name: Run heavy slot and dirty-save tests
+        shell: pwsh
+        run: |
+          python -m pytest `
+            tests\coordination\test_heavy_slot_ab.py `
+            tests\coordination\test_heavy_slot_order_proof.py `
+            tests\coordination\test_lane_dirty_save.py `
+            -q
+
   repo-hygiene-python-windows-guardrails-heavy:
     # CI-SHARD8-GUARDRAILS-COST-2 r2. Shard 8's "Run coordination and self-healing guardrails" step
     # was 38-48 min of a 42-51 min job with a 50 min cap (merge_group run 41756920548 was cancelled
@@ -334,6 +419,9 @@ jobs:
     # `Repo Hygiene Python (windows-latest)` below requires this job, so a failed, cancelled or
     # skipped run still fails the required check.
     name: Repo Hygiene Python windows guardrails heavy
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # About 24-27 min expected (21-23 min of tests plus setup); 45 leaves more than 1.6x for runner
     # variance, the same cap as the other two split-out coordination jobs.
@@ -381,14 +469,21 @@ jobs:
     # 42597216 left 57 s of slack across 7 shards plus 11 parts at the 85 % limit (19275 s of weight).
     # Fourteen parts since CI-WINDOWS-UNITTEST-SHARD-HEADROOM-3 r2: seven light shards and twelve parts sat
     # on the limit with no headroom, so eight light classes moved into the heavy set and parts went 12 -> 14.
-    name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/14
+    # Twenty-three parts since CI-TESTS-WALL-TIME-1: re-derived from hosted logs the windows suite weighs about 28300 s,
+    # not the 20400 s the table held, so jobs expected at 24 min ran 33-43 min (heavy part 2/14 up to 45). Three
+    # venue-lease-batch classes that alone exceeded one part were split in two, 19 more classes moved here, and
+    # parts went 14 -> 23: every part and light shard is expected at or under 92 % of the 1074 s limit.
+    name: Repo Hygiene Python windows unittest heavy ${{ matrix.part }}/23
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
+    needs: windows-dispatch-order
+    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
     runs-on: windows-latest
     # The shard job's cap and budget: each part is expected at about 16-18 min including setup.
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
 
     steps:
       - name: Record the job start for the shard budget clock
@@ -426,7 +521,7 @@ jobs:
     # (not `!cancelled()`) keeps it running when the whole run is cancelled, so a cancel
     # leaves the required check failed rather than condition-skipped, which GitHub accepts.
     name: Repo Hygiene Python (windows-latest)
-    needs: [repo-hygiene-python-windows-shard, repo-hygiene-python-windows-containment, repo-hygiene-python-windows-coordination-heavy, repo-hygiene-python-windows-guardrails-heavy, repo-hygiene-python-windows-unittest-heavy]
+    needs: [repo-hygiene-python-windows-shard, repo-hygiene-python-windows-containment, repo-hygiene-python-windows-coordination-heavy, repo-hygiene-python-windows-guardrails-heavy, repo-hygiene-python-windows-slot-heavy, repo-hygiene-python-windows-unittest-heavy]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -458,6 +553,13 @@ jobs:
         run: |
           echo "windows guardrails heavy result: $GUARDRAILS_HEAVY_RESULT"
           test "$GUARDRAILS_HEAVY_RESULT" = "success"
+
+      - name: Require the heavy slot job to have passed
+        env:
+          SLOT_HEAVY_RESULT: ${{ needs.repo-hygiene-python-windows-slot-heavy.result }}
+        run: |
+          echo "windows slot heavy result: $SLOT_HEAVY_RESULT"
+          test "$SLOT_HEAVY_RESULT" = "success"
 
       - name: Require the heavy unittest job to have passed
         env:
@@ -594,6 +696,8 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "QT_ROOT_DIR=$qtRoot"
           Add-Content -Path $env:GITHUB_ENV -Value "MINGW_ROOT=$mingwRoot"
 
+      # CI-TESTS-WALL-TIME-1: hosted windows-latest runners have 4 vCPUs, so every build here runs make -j4 (was -j2; the
+      # pipeline_tests build took 3.0-3.4 min of each oracle part).
       - name: Build console_tests
         if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 1
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -602,7 +706,7 @@ jobs:
           New-Item -ItemType Directory -Force tests\build-ci-console | Out-Null
           Push-Location tests\build-ci-console
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\console\console_tests.pro"
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
       - name: Run console_tests --check-golden
@@ -619,7 +723,7 @@ jobs:
           New-Item -ItemType Directory -Force tests\build-ci-pipeline | Out-Null
           Push-Location tests\build-ci-pipeline
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\pipeline\pipeline_tests.pro"
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
       - name: Run pipeline_tests --check-golden (bounded shards)
@@ -665,7 +769,7 @@ jobs:
           # IsByteInertAcrossConfigs is about 70 % of exact-08 (101 of 143 s), and DngFramePayloadMatchesSave
           # DngFrameForPipelinePrep about 27 % of exact-05 (34 of 127 s). Each runs alone, like the fixture
           # renders above, so the shared remainder of its window stops inheriting that cost.
-          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndCinematicsToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
+          $soloPattern = '^(LookAssistFixtureScene|LookAssistFlavorsFixture|LookAssistAnalysisRenderRace)\.|^DualIsoPipeline\.(GpuExportParityMatrixMissingDllFallbackIsByteInertAcrossConfigs|DngFramePayloadMatchesSaveDngFrameForPipelinePrep)$|^Debayered16ReconReuse\.|^LookAssistFilmGrade\.(AUserCurveIsKeptAndReported|TheBaselineRoundTripLeavesNoTraceOfTheGrade|AUserEditAfterTheFilmGradeIsKeptByAClassicReRunAndByLookAssistOff|AV1ReceiptReRunAsFilmLaysV3|AV2ReceiptReRunAsFilmLaysV3|FilmKeepsTheBalanceAndLaysItsOwnToneOnTheFixtures|FilmIsADifferentGradedPictureFromCinematic)$'
           $shards = @()
           for ($offset = 0; $offset -lt $testNames.Count; $offset += $testsPerShard) {
             $end = [Math]::Min($offset + $testsPerShard, $testNames.Count)
@@ -1131,7 +1235,7 @@ jobs:
           New-Item -ItemType Directory -Force tests\build-ci-gui | Out-Null
           Push-Location tests\build-ci-gui
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\gui\gui_tests.pro"
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location
 
       - name: Run gui_tests (offscreen)
@@ -1158,6 +1262,12 @@ jobs:
 
   batch-compile:
     name: Batch Compile
+    # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order. This is a required
+    # check with no aggregate, and GitHub counts a skipped required check as passing, so it runs
+    # under `always()` and the first step fails it unless the gate succeeded (a failed or cancelled
+    # gate leaves it red, never skipped).
+    needs: windows-dispatch-order
+    if: ${{ always() }}
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -1170,6 +1280,13 @@ jobs:
       QT_OUTPUT_DIR: ${{ github.workspace }}\qt
 
     steps:
+      - name: Require the Windows dispatch gate to have succeeded
+        env:
+          DISPATCH_RESULT: ${{ needs.windows-dispatch-order.result }}
+        run: |
+          Write-Output "windows dispatch gate result: $env:DISPATCH_RESULT"
+          if ($env:DISPATCH_RESULT -ne 'success') { throw "windows-dispatch-order did not succeed: $env:DISPATCH_RESULT" }
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -1228,5 +1345,5 @@ jobs:
           Push-Location platform\qt\build-ci-batch
           & "$env:QT_ROOT_DIR\bin\qmake.exe" "..\MLVApp.pro"
           if ($LASTEXITCODE -ne 0) { Pop-Location; throw "qmake failed for MLVApp.pro (exit=$LASTEXITCODE)" }
-          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j2
+          & "$env:MINGW_ROOT\bin\mingw32-make.exe" -j4
           Pop-Location

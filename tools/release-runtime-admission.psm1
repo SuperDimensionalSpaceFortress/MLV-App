@@ -415,6 +415,10 @@ function Install-PinnedVendoredPayload {
         # (the path the extractor, the report check and any recovery used). An install whose folder was not pinned never starts a child.
         outputPinned  = $false
         outputDir     = ''
+        # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary e9d903be-A3): the stable typed token of a refusal that is about the extractor
+        # itself, not the payload. Empty unless one applies: 'extractor-contract-unsupported', or 'git-ownership-refused' (r2: the -RepoRoot
+        # checkout belongs to another account; the reason names `git config --global --add safe.directory <path>`).
+        refusal       = ''
     }
     # Every step fills $result; anything that throws (a locked installed file, an unreadable report) is a
     # typed ok=false here, never an exception past the caller's own failure branch.
@@ -534,6 +538,11 @@ function Invoke-PinnedPayloadInstall {
     # No inherited GIT_* variable reaches the manifest validator's git children (adversary 32bf39a9-A1): GIT_TRACE2_EVENT
     # naming a tracked file appends to it, and GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE would aim git ls-files at another
     # repository. git then reads only RepoRoot, the working directory.
+    # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 r2 STOP RULE: that is EVERY GIT_* variable, GIT_CONFIG_COUNT / KEY_n / VALUE_n included, and the
+    # same prefix tools.repo_hygiene.git_env strips (r1 carried inherited `safe.directory` entries across this strip, adversary 4703cce6-A1,
+    # and four adversary passes found four ways for that hand-written config parsing to disagree with git; it is gone, in both places).
+    # A -RepoRoot checkout owned by another account is refused by the extractor with `git-ownership-refused` and the remedy
+    # `git config --global --add safe.directory <path>`; the wrapper reports that as its `refusal` token below.
     foreach ($name in @($psi.Environment.Keys)) {
         if ([string]$name -like 'GIT_*') { [void]$psi.Environment.Remove([string]$name) }
     }
@@ -588,6 +597,33 @@ function Invoke-PinnedPayloadInstall {
     # re-read in the very folder the child installed into (it cannot be renamed and replaced in between); released in the finally at
     # the end of this function.
     if ($result.exitCode -ne 0) {
+        # PINNED-EXTRACTOR-INVOCATION-CONTRACT-1 (adversary e9d903be-A3, PR 862 r11 Grok G12): a -RepoRoot checkout whose extractor
+        # predates --transaction-id / --record-only / --verify-installed makes argparse print its usage and exit 2 before anything runs.
+        # That is a refusal about the EXTRACTOR, so it carries one stable token, the extractor's path and the flags it was asked to honour,
+        # instead of a bare exit code. Fail-closed as before: ok stays $false, nothing was installed, the exit code is still reported.
+        # A current extractor's own failures exit 1 (or run on), so they never take this branch. Adversary 4703cce6-A2: argparse also exits 2
+        # on a CURRENT extractor for a bad VALUE (`--archive-reference -x`: "expected one argument"), so exit 2 plus a usage line is not
+        # enough; the token needs argparse's own `unrecognized arguments:` line NAMING one of the contract flags as a whole token.
+        $stderrTrim = ([string]$result.stderr).Trim()
+        $unrecognized = @($stderrTrim -split "`r?`n" | Where-Object { $_ -match 'error: unrecognized arguments: (?:.*\s)?--(?:transaction-id|record-only|verify-installed)(?:\s|$)' } | Select-Object -First 1)
+        if ($result.exitCode -eq 2 -and $unrecognized.Count -gt 0) {
+            $extractorPath = Join-Path $RepoRoot 'tools\repo_hygiene\extract_vendored_native_payload.py'
+            $errorLine = $unrecognized
+            $result.refusal = 'extractor-contract-unsupported'
+            $result.reason = "extractor-contract-unsupported: the extractor $extractorPath rejected the arguments this wrapper must pass (--transaction-id, --record-only, --verify-installed): that RepoRoot checkout predates the extractor contract; nothing was installed; use a RepoRoot whose extractor accepts them$(if ($errorLine) { " [$([string]$errorLine[0])]" })"
+            return [pscustomobject]$result
+        }
+        # r3 (adversary a9b9404e-A2, the class: a failure classified by TEXT an attacker-influenced string can reach): a -RepoRoot checkout
+        # owned by another account ("dubious ownership") makes the extractor exit with ITS DEDICATED CODE, git_env.OWNERSHIP_EXIT_CODE, which
+        # it returns only when a GitOwnershipRefusal ended the run (decided by exception TYPE). The token is keyed on that code and on nothing
+        # in stderr: a manifest path that quotes `git-ownership-refused:` is an ordinary exit 1. `reason` carries the extractor's message,
+        # which names `git config --global --add safe.directory "<path>"`. A test pins this number to the Python constant.
+        $ownershipExitCode = 75
+        if ($result.exitCode -eq $ownershipExitCode) {
+            $result.refusal = 'git-ownership-refused'
+            $result.reason = "git-ownership-refused: the extractor exited $ownershipExitCode (its ownership exit code) and nothing was installed: $stderrTrim"
+            return [pscustomobject]$result
+        }
         $result.reason = "the extractor exited $($result.exitCode): $($result.stderr.Trim())"
         return [pscustomobject]$result
     }
