@@ -24,6 +24,14 @@
 #           kind -- the terminal task_complete error in the codex session rollout (Get-CodexRolloutProviderEventKind).
 #           Text alone never suffices: a tool can print the whole historical refusal tail (r2, adversary A1). Residual:
 #           no rollout (moved, unwritten, renamed field) reads NOT refused -- ended-incomplete, never success.
+#           BOUND (r3, adversary r2 pass 3 A1, HUB RULING): every filesystem touch of that lookup runs in a CHILD pwsh under a
+#           hard deadline (15 s by default; Invoke-LaneBoundedChild kills the child's whole tree on overrun). The reparse walk
+#           inside the child is a cheap first filter only: a day folder swapped for a junction after the walk can redirect
+#           the child, but it can extend the runner's wall clock by at most the deadline plus a 2 s output grace, and change
+#           its answer only to NULL (a timeout, kill, non-zero exit, or stdout that is not exactly a known NO-ANSWER kind
+#           reads NOT refused -- ended-incomplete, never refused). Residual: a local writer inside the user's codex home can
+#           FORGE a rollout (and so a refusal); that writer can equally forge any file Invoke-Lane reads, so it is outside
+#           this classifier's threat model.
 #   claude: the JSON envelope's own is_error / api_error_status fields decide; vocabulary names the KIND.
 # The prompt is removed as a WHOLE BLOCK, never line by line, so a genuine refusal identical to an
 # echoed line is still seen (sol R2 finding 2).
@@ -902,12 +910,139 @@ function Get-CodexStderrSessionId {
     return $null
 }
 
+$script:LANE_PROVIDER_REFUSAL_SCRIPT = $PSCommandPath
+$script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS = 15000
+$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = 2000
+
+# r3 (adversary r2 pass 3 A1): the deadline of the child rollout lookup. MLV_ROLLOUT_LOOKUP_TIMEOUT_MS can LOWER it (a
+# positive integer below the default); any other value, or one above the default, reads the default.
+function Get-LaneRolloutLookupTimeoutMs {
+    $v = 0
+    if ([int]::TryParse([string]$env:MLV_ROLLOUT_LOOKUP_TIMEOUT_MS, [Globalization.NumberStyles]::None,
+            [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -gt 0 -and $v -lt $script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS) {
+        return $v
+    }
+    return $script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS
+}
+
+# r3 (adversary r2 pass 3 A1): run a child process with every stream redirected and a hard deadline. Returns its stdout,
+# or $null when it cannot start, overruns $TimeoutMs (its whole tree is killed), exits non-zero, or its stdout does not
+# close within the output grace. The caller's wall clock is bounded by $TimeoutMs + the grace, whatever the child touches.
+function Invoke-LaneBoundedChild {
+    param(
+        [Parameter(Mandatory)][string]$Exe,
+        [Parameter(Mandatory)][string[]]$ArgumentList,
+        [AllowEmptyString()][string]$StdinText = '',
+        [Parameter(Mandatory)][int]$TimeoutMs
+    )
+    $p = $null
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+        foreach ($a in $ArgumentList) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardErrorEncoding = [System.Text.UTF8Encoding]::new($false)
+        $p = [System.Diagnostics.Process]::Start($psi)
+        # stdout is read as RAW BYTES: a StreamReader would silently drop a leading byte-order mark, so a child printing
+        # BOM + kind would read as the bare kind. The bytes are decoded strictly below (an invalid sequence reads $null).
+        $outBuf = [System.IO.MemoryStream]::new()
+        $out = $p.StandardOutput.BaseStream.CopyToAsync($outBuf)
+        $null = $p.StandardError.ReadToEndAsync()   # drained so a chatty child never blocks on a full pipe
+        # the request goes in asynchronously under the same deadline: a child that never reads stdin cannot block a write
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $inBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($StdinText)
+        $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
+        $wrote = $in.Wait($TimeoutMs)
+        if ($wrote) { $p.StandardInput.Close() }
+        $left = [int][Math]::Max(0, $TimeoutMs - $sw.ElapsedMilliseconds)
+        if (-not $wrote -or -not $p.WaitForExit($left)) {
+            try { $p.Kill($true) } catch { }
+            try { $null = $p.WaitForExit($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS) } catch { }   # reap, bounded
+            return $null
+        }
+        # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open
+        if (-not $out.Wait($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS)) { return $null }
+        if ($p.ExitCode -ne 0) { return $null }
+        return [System.Text.UTF8Encoding]::new($false, $true).GetString($outBuf.ToArray())
+    } catch {
+        if ($null -ne $p) {
+            try { if (-not $p.HasExited) { $p.Kill($true); $null = $p.WaitForExit($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS) } } catch { }
+        }
+        return $null
+    } finally {
+        if ($null -ne $p) { $p.Dispose() }
+    }
+}
+
+# The filesystem half of the lookup. It runs ONLY inside the bounded child (Get-CodexRolloutProviderEventKind), never in
+# the runner: every directory listing, attribute read and file open below can follow a redirect a concurrent writer
+# installed after the reparse walk checked the path (r2 pass 3 A1), so none of it may touch the runner's wall clock.
+function Find-CodexRolloutProviderEventKind {
+    param(
+        [Parameter(Mandatory)][string]$SessionId,
+        [Parameter(Mandatory)][datetime]$NotBefore,
+        [Parameter(Mandatory)][string]$Root
+    )
+    $sid = $SessionId
+    $root = $Root
+    $nb = $NotBefore.ToUniversalTime()
+    try {
+        # A2: a local fixed drive only; a UNC path or a network / removable drive is never touched.
+        if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
+        if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root)).DriveType -ne [System.IO.DriveType]::Fixed) { return $null }
+        # r2 pass 2 A1: no reparse point on the root, its ancestors, a day folder, or the rollout file itself. A cheap first
+        # filter only (r3): a swap after it is bounded by the child's deadline, not by this check.
+        if ((Get-LaneLocalPathState -Path $root) -cne 'ok') { return $null }
+        $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+        # codex names the day folder by LOCAL date; bound the search to the run's days (+/- 1 for midnight and zone).
+        for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
+            $dir = Join-Path $root ('{0:yyyy}\{0:MM}\{0:dd}' -f $d)
+            $state = Get-LaneLocalPathState -Path $dir
+            if ($state -ceq 'missing') { continue }
+            if ($state -cne 'ok') { return $null }
+            foreach ($f in [System.IO.DirectoryInfo]::new($dir).GetFiles("rollout-*-$sid.jsonl")) { $files.Add($f) }
+        }
+        if ($files.Count -ne 1) { return $null }
+        if (($files[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        $ends = Read-LaneFileEndLines -Path $files[0].FullName -Cap $script:LANE_ROLLOUT_READ_CAP
+        if ($null -eq $ends) { return $null }
+        # r3 (r2 pass 3 A2): ConvertFrom-Json unwraps a one-element array unless -NoEnumerate; each line must be an OBJECT.
+        $meta = $ends.first | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if ($meta -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if (-not (Test-LaneOrdinalEq $meta.type 'session_meta') -or -not (Test-LaneOrdinalEq $meta.payload.id $sid)) { return $null }
+        $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+        if ($started -lt $nb.AddDays(-1)) { return $null }
+        # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
+        $last = $ends.last | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        if ($last -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if (-not (Test-LaneOrdinalEq $last.type 'event_msg') -or -not (Test-LaneOrdinalEq $last.payload.type 'task_complete')) { return $null }
+        if ($null -ne $last.payload.last_agent_message) { return $null }
+        $err = $last.payload.PSObject.Properties['error']
+        if ($null -eq $err -or $null -eq $err.Value) { return $null }
+        $info = $err.Value.PSObject.Properties['codex_error_info']
+        if ($null -eq $info -or $info.Value -isnot [string]) { return $null }
+        foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if (Test-LaneOrdinalEq $info.Value $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
+        return $null
+    } catch { return $null }
+}
+
+# r3 (adversary r2 pass 3 A1, HUB RULING): the session-rollout lookup. The in-memory filters (an answer, no ERROR line
+# naming a NO-ANSWER kind, no session id in codex's own header, a UNC or relative root) run here; everything that
+# touches the filesystem runs in a CHILD pwsh under a hard deadline (Find-CodexRolloutProviderEventKind). The child's
+# stdout carries only the kind or nothing. An overrun (the tree is killed), a non-zero exit, a start failure, or stdout
+# that is not EXACTLY a known NO-ANSWER kind reads $null: fail-safe, the run books ended-incomplete, never refused.
 function Get-CodexRolloutProviderEventKind {
     [CmdletBinding()]
     param(
         [AllowEmptyString()][AllowNull()][string]$Text,   # the run's stderr (its header carries the session id)
         [Parameter(Mandatory)][datetime]$NotBefore,       # the runner's own start; a session a day older is not this run
-        [AllowEmptyString()][AllowNull()][string]$Answer = ''  # the answer Get-ProviderRefusal judges: one means no lookup
+        [AllowEmptyString()][AllowNull()][string]$Answer = '',  # the answer Get-ProviderRefusal judges: one means no lookup
+        [int]$TimeoutMs = 0,                              # 0: Get-LaneRolloutLookupTimeoutMs (15 s unless lowered)
+        [string]$TestChildPrelude = ''                    # test seam only: PowerShell run in the child before the lookup
     )
     # A2: look only when the event could change the verdict -- a NO-ANSWER kind is never read beside an answer, and never
     # without an ERROR-framed stderr line naming it.
@@ -924,40 +1059,38 @@ function Get-CodexRolloutProviderEventKind {
     $root = if ($env:MLV_CODEX_SESSIONS_DIR) { $env:MLV_CODEX_SESSIONS_DIR }
             elseif ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'sessions' }
             else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex\sessions' }
-    $nb = $NotBefore.ToUniversalTime()
     try {
-        # A2: a local fixed drive only; a UNC path or a network / removable drive is never touched.
+        # A2: a UNC or relative root never even starts the child (the child re-checks it, and the drive type).
         if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
-        if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root)).DriveType -ne [System.IO.DriveType]::Fixed) { return $null }
-        # r2 pass 2 A1: no reparse point on the root, its ancestors, a day folder, or the rollout file itself.
-        if ((Get-LaneLocalPathState -Path $root) -cne 'ok') { return $null }
-        $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
-        # codex names the day folder by LOCAL date; bound the search to the run's days (+/- 1 for midnight and zone).
-        for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
-            $dir = Join-Path $root ('{0:yyyy}\{0:MM}\{0:dd}' -f $d)
-            $state = Get-LaneLocalPathState -Path $dir
-            if ($state -ceq 'missing') { continue }
-            if ($state -cne 'ok') { return $null }
-            foreach ($f in [System.IO.DirectoryInfo]::new($dir).GetFiles("rollout-*-$sid.jsonl")) { $files.Add($f) }
+        $helper = $script:LANE_PROVIDER_REFUSAL_SCRIPT
+        if ([string]::IsNullOrEmpty($helper)) { return $null }
+        $deadline = if ($TimeoutMs -gt 0) { $TimeoutMs } else { Get-LaneRolloutLookupTimeoutMs }
+        $exe = [Environment]::ProcessPath
+        if ([string]::IsNullOrEmpty($exe) -or [System.IO.Path]::GetFileNameWithoutExtension($exe) -notin @('pwsh')) {
+            $exe = Join-Path $PSHOME 'pwsh.exe'
         }
-        if ($files.Count -ne 1) { return $null }
-        if (($files[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-        $ends = Read-LaneFileEndLines -Path $files[0].FullName -Cap $script:LANE_ROLLOUT_READ_CAP
-        if ($null -eq $ends) { return $null }
-        $meta = $ends.first | ConvertFrom-Json -ErrorAction Stop
-        if (-not (Test-LaneOrdinalEq $meta.type 'session_meta') -or -not (Test-LaneOrdinalEq $meta.payload.id $sid)) { return $null }
-        $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
-        if ($started -lt $nb.AddDays(-1)) { return $null }
-        # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
-        $last = $ends.last | ConvertFrom-Json -ErrorAction Stop
-        if (-not (Test-LaneOrdinalEq $last.type 'event_msg') -or -not (Test-LaneOrdinalEq $last.payload.type 'task_complete')) { return $null }
-        if ($null -ne $last.payload.last_agent_message) { return $null }
-        $err = $last.payload.PSObject.Properties['error']
-        if ($null -eq $err -or $null -eq $err.Value) { return $null }
-        $info = $err.Value.PSObject.Properties['codex_error_info']
-        if ($null -eq $info -or $info.Value -isnot [string]) { return $null }
-        foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if (Test-LaneOrdinalEq $info.Value $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
+        $request = [pscustomobject]@{
+            helper = $helper; sid = $sid; root = $root
+            notBeforeTicks = $NotBefore.ToUniversalTime().Ticks; prelude = $TestChildPrelude
+        } | ConvertTo-Json -Compress
+        # The child reads its request from stdin, so no path or id is ever re-parsed from a command line. Its stdout is
+        # set to UTF-8 without a BOM, and it writes the kind with Write (no newline); nothing else reaches stdout.
+        $child = @'
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$q = [Console]::In.ReadToEnd() | ConvertFrom-Json -NoEnumerate
+. $q.helper
+if ($env:MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS) }
+if ($q.prelude) { . ([scriptblock]::Create([string]$q.prelude)) }
+$k = Find-CodexRolloutProviderEventKind -SessionId $q.sid -Root $q.root -NotBefore ([datetime]::new([long]$q.notBeforeTicks, [System.DateTimeKind]::Utc))
+if ($k) { [Console]::Out.Write([string]$k) }
+exit 0
+'@
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($child))
+        $out = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $deadline -StdinText $request -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        if ($null -eq $out) { return $null }
+        foreach ($k in $script:LANE_NO_ANSWER_REFUSAL_KINDS) { if (Test-LaneOrdinalEq $out $k) { return $k } }
         return $null
     } catch { return $null }
 }
