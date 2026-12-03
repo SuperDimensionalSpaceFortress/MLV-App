@@ -1321,6 +1321,7 @@ def test_live_unexpired_lock_blocks_the_build_with_slot_busy(box) -> None:
 # Every case reads injected processors and memory, never the host, and is bounded by _ps's timeout or its own.
 
 NO_SLOT_PIN = {"MLV_BUILD_SLOTS": None}
+BIG_MEMORY = [{"freePhysGB": 94, "freeCommitGB": 60}]  # memory for 8 slots of 6 GB, so only the case under test binds N
 
 
 def _slot_lock(box: dict, k: int) -> Path:
@@ -1383,7 +1384,7 @@ def test_n_slots_is_computed_from_injected_processors_and_memory(box, procs, fre
 )
 def test_n_slots_override_from_parameter_or_environment(box, param, env, expected, basis) -> None:
     extra = ["-HostLogicalProcessors", "32"] + (["-BuildSlots", param] if param is not None else [])
-    done = _print_jobs(box, [{"freePhysGB": 10, "freeCommitGB": 40}], [], extra, env_extra={"MLV_BUILD_SLOTS": env})
+    done = _print_jobs(box, [{"freePhysGB": 94, "freeCommitGB": 40}], [], extra, env_extra={"MLV_BUILD_SLOTS": env})
     assert done.returncode == 0, done.stdout + done.stderr
     assert _slots_of(done) == expected, _admitted_line(done)
     assert f"slotBasis={basis}" in _admitted_line(done)
@@ -1509,14 +1510,14 @@ def test_n_slots_seeded_live_slot_locks_fill_n_and_refuse(box) -> None:
     try:
         _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
         _seed_lock(_slot_lock(box, 2), holder.pid, ticks)
-        done = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        done = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
         assert done.returncode == 3, done.stdout + done.stderr
         assert "BUILD_SLOT_BUSY" in done.stdout and f"pid={holder.pid}" in done.stdout
         assert not box["marker"].exists()
         assert _slot_lock(box, 1).exists() and _slot_lock(box, 2).exists(), "live owners' locks survive a refused contender"
         # One more slot admits it, in slot 3.
         fragment = f"Write-Output \"held3=$(Test-Path -LiteralPath '{_slot_lock(box, 3)}')\""
-        ok = _guard(box, OK_MEMORY, [], ["-BuildSlots", "3"], ["-Command", fragment])
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "3"], ["-Command", fragment])
         assert ok.returncode == 0, ok.stdout + ok.stderr
         assert "held3=True" in ok.stdout and "slotIndex=3" in _admitted_line(ok)
         assert not _slot_lock(box, 3).exists()
@@ -1530,11 +1531,11 @@ def test_n_slots_a_slot_above_n_held_by_a_wider_guard_still_counts(box) -> None:
     holder, ticks = _live_holder()
     try:
         _seed_lock(_slot_lock(box, 4), holder.pid, ticks)
-        ok = _guard(box, OK_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
         assert ok.returncode == 0, ok.stdout + ok.stderr
         assert "slotIndex=1" in _admitted_line(ok)
         _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
-        busy = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
         assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
         assert "slot4" in busy.stdout, busy.stdout
     finally:
@@ -1548,13 +1549,13 @@ def test_n_slots_a_live_legacy_lock_counts_as_one_slot_in_use(box) -> None:
         _write_lock(box, holder.pid, ticks, expires_in_minutes=60)
         # N = 2: the legacy holder is one, so this build takes slot 1 and leaves the legacy lock alone.
         fragment = f"Write-Output \"held1=$(Test-Path -LiteralPath '{_slot_lock(box, 1)}')\""
-        ok = _guard(box, OK_MEMORY, [], ["-BuildSlots", "2"], ["-Command", fragment])
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", fragment])
         assert ok.returncode == 0, ok.stdout + ok.stderr
         assert "held1=True" in ok.stdout
         assert box["lock"].exists(), "a live legacy lock is never removed"
         # N = 2 with the legacy holder and slot 1 held: refused, and the refusal names the legacy holder.
         _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
-        busy = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
         assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
         assert "legacy" in busy.stdout and f"pid={holder.pid}" in busy.stdout, busy.stdout
         assert not box["marker"].exists()
@@ -1568,7 +1569,7 @@ def test_n_slots_an_expired_legacy_lock_does_not_count(box) -> None:
     holder, ticks = _live_holder()
     try:
         _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
-        ok = _guard(box, OK_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
         assert ok.returncode == 0, ok.stdout + ok.stderr
         assert "slotIndex=2" in _admitted_line(ok)
     finally:
@@ -1578,11 +1579,76 @@ def test_n_slots_an_expired_legacy_lock_does_not_count(box) -> None:
 
 def test_n_slots_a_stale_slot_lock_is_reclaimed_per_slot(box) -> None:
     _seed_lock(_slot_lock(box, 1), _dead_pid(), 1)
-    done = _guard(box, OK_MEMORY, [], ["-BuildSlots", "2"], ["-Command", _marker_command(box)])
+    done = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", _marker_command(box)])
     assert done.returncode == 0, done.stdout + done.stderr
     assert f"reclaiming stale build slot (owner-dead): {_slot_lock(box, 1)}" in done.stderr
     assert "slotIndex=1" in _admitted_line(done)
     assert box["marker"].exists() and not _slot_lock(box, 1).exists()
+
+
+def _seed_slots_record(path: Path, owner_pid: int, start_ticks: int, slots, expires_ticks: int = None) -> None:
+    now_ticks = 621355968000000000 + int(time.time() * 10_000_000)
+    rec = {"ownerPid": owner_pid, "startTicks": start_ticks, "startUtc": "test",
+           "expiresTicks": now_ticks + 60 * 60 * 10_000_000 if expires_ticks is None else expires_ticks,
+           "label": "seeded-slot", "host": "test"}
+    if slots is not None:
+        rec["slots"] = slots
+    path.write_text(json.dumps(rec), encoding="ascii")
+
+
+def test_n_slots_adversary_a1_a_holder_that_took_the_whole_share_admits_nobody_beside_it(box) -> None:
+    # d060c362-A1: A ran at N = 1 (16 jobs); B at N = 2 must not join it, or the host runs 24 jobs.
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 1)
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+        assert "1 of 1 slots in use" in busy.stdout, busy.stdout
+        assert not box["marker"].exists()
+        # A holder that divided by 2 admits one more.
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 2)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0 and "slotIndex=2" in _admitted_line(ok), ok.stdout + ok.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_n_slots_adversary_a1_the_slot_record_carries_its_n(box) -> None:
+    fragment = f"Write-Output (Get-Content -LiteralPath '{_slot_lock(box, 1)}' -Raw)"
+    done = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "3"], ["-Command", fragment])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1])["slots"] == 3
+
+
+@pytest.mark.parametrize("free, override, expected", [(10, "8", 1), (13, "8", 2), (46, "8", 7), (94, "8", 8)])
+def test_n_slots_adversary_a2_an_override_never_goes_past_the_memory_bound(box, free, override, expected) -> None:
+    done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], [], ["-HostLogicalProcessors", "32", "-BuildSlots", override])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == expected, _admitted_line(done)
+    if expected < int(override):
+        assert "slotBasis=override-memory-capped" in _admitted_line(done)
+    # Each build's share keeps the per-job budget: N x jobs x 2.5 GB never exceeds the free memory sampled (jobs >= 2 floor aside).
+    jobs = int(done.stdout.strip()[2:])
+    assert expected * jobs * 2.5 <= max(free, expected * 2 * 2.5), _admitted_line(done)
+
+
+def test_n_slots_adversary_a3_a_slot_record_with_an_out_of_range_expiry_is_a_held_slot_not_a_guard_error(box) -> None:
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 8), holder.pid, ticks, None, expires_ticks=9223372036854775807)
+        done = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "1"], ["-Command", "cmd /c exit 0"])
+        assert done.returncode == 3, done.stdout + done.stderr
+        assert "BUILD_GUARD_ERROR" not in done.stdout and "BUILD_SLOT_BUSY" in done.stdout, done.stdout
+        assert "expiresUtc=unreadable" in done.stdout, done.stdout
+        # The legacy lock with the same record is read the same way.
+        _slot_lock(box, 8).unlink()
+        _seed_slots_record(box["lock"], holder.pid, ticks, None, expires_ticks=9223372036854775807)
+        legacy = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03"], ["-Command", "cmd /c exit 0"])
+        assert legacy.returncode == 3 and "BUILD_GUARD_ERROR" not in legacy.stdout, legacy.stdout + legacy.stderr
+    finally:
+        holder.kill()
+        holder.wait()
 
 
 def test_n_slots_print_jobs_takes_no_slot(box) -> None:

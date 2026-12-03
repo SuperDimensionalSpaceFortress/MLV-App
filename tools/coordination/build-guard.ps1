@@ -18,10 +18,13 @@
 #      still finds its own floor of free memory (the memory pre-flight above runs for every build, unchanged). An explicit
 #      -BuildSlots N (Options.BuildSlots), else env MLV_BUILD_SLOTS, replaces the computed N; only a whole number 1..8 counts:
 #      anything else (blank is "not given") prints one BUILD_SLOTS_OVERRIDE_REFUSED line on stderr and FAILS CLOSED to the
-#      computed N (a refused parameter never falls through to the environment). The N in force and its basis are on the
-#      "admitted" line (slots=<N> slotBasis=computed|override slotIndex=<k>|none).
+#      computed N (a refused parameter never falls through to the environment). An override never goes past the memory bound,
+#      floor(free GB / floor) (slotBasis=override-memory-capped), so each of its builds keeps its own floor. The N in force and its
+#      basis are on the "admitted" line (slots=<N> slotBasis=computed|override|override-memory-capped slotIndex=<k>|none).
 #      Every slot file 1..8 is looked at under the one slot mutex, not only 1..N: a slot above this guard's N held by a guard that
-#      computed a larger N counts as in use, and a guard is admitted only while the slots in use stay below its own N.
+#      computed a larger N counts as in use. Each slot record carries the N its holder divided its jobs by ("slots"), and a guard
+#      is admitted only while the slots in use stay below the SMALLEST N among itself and every live holder that recorded one
+#      (a build at N = 1 took the whole share, so nobody joins it).
 #      A lock is reclaimed (per slot) when its owner pid is dead (pid + start time must both match, so a reused pid does not hold
 #      it), or when it has expired. No slot freed by the deadline prints  BUILD_SLOT_BUSY ... heldBy=[slot<k> ...; ...]  and
 #      exits 3. A slot is held ONLY around the build command, is released in finally, and must never be held
@@ -842,7 +845,12 @@ function Get-BuildSlotLockState([string]$Path) {
         $recOwner = Get-BuildGuardJsonField $rec 'ownerPid'
         if ($recOwner) {
             $info = @{ ownerPid = [int]$recOwner; startTicks = [long](Get-BuildGuardJsonField $rec 'startTicks')
-                expiresTicks = [long](Get-BuildGuardJsonField $rec 'expiresTicks'); label = [string](Get-BuildGuardJsonField $rec 'label') }
+                expiresTicks = [long](Get-BuildGuardJsonField $rec 'expiresTicks'); label = [string](Get-BuildGuardJsonField $rec 'label'); slots = 0 }
+            # The holder's N, when it is a whole number 1..8; anything else is "not recorded".
+            try {
+                $s = [int](Get-BuildGuardJsonField $rec 'slots')
+                if ($s -ge 1 -and $s -le $script:BuildGuardSlotsMax) { $info.slots = $s }
+            } catch { }
         }
     } catch { $info = $null }
     $nowTicks = [DateTime]::UtcNow.Ticks
@@ -859,8 +867,15 @@ function Get-BuildSlotLockState([string]$Path) {
         $reclaim = 'owner-dead'
     }
     if (-not $reclaim) {
-        $held = if ($info -and $info.ownerPid) { 'pid={0} label={1} expiresUtc={2}' -f $info.ownerPid, $info.label, ([datetime]::new([long]$info.expiresTicks, 'Utc').ToString('o')) } else { 'lock-being-written' }
-        return @{ Free = $false; Held = $held; Refused = '' }
+        # The expiry is shown only when it is a real instant (adversary d060c362-A3: a record any process can write held
+        # expiresTicks = [long]::MaxValue, and the DateTime built from it threw outside every catch, so one bad slot file failed the guard).
+        $exp = 'unreadable'
+        if ($info -and $info.ownerPid) { try { $exp = [datetime]::new([long]$info.expiresTicks, 'Utc').ToString('o') } catch { $exp = 'unreadable' } }
+        $held = if ($info -and $info.ownerPid) { 'pid={0} label={1} expiresUtc={2}' -f $info.ownerPid, $info.label, $exp } else { 'lock-being-written' }
+        # The N its holder divided its job share by (adversary d060c362-A1); 0 = not recorded (a legacy guard, or unreadable).
+        $recSlots = 0
+        if ($info) { $recSlots = $info.slots }
+        return @{ Free = $false; Held = $held; Refused = ''; Slots = $recSlots }
     }
     Write-BuildGuardLog "reclaiming stale build slot ($reclaim): $Path"
     try { Remove-Item -LiteralPath $Path -Force -WhatIf:$false -Confirm:$false } catch {
@@ -901,6 +916,9 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
         if ($legacy.Refused) { return @{ Acquired = $false; Held = ''; Refused = $legacy.Refused } }
         if (-not $legacy.Free) { $inUse++; $helds.Add('legacy ' + $legacy.Held) }
         $index = 0
+        # adversary d060c362-A1: a holder took its job share assuming at most ITS N concurrent builds, so the limit is the smallest N
+        # among this guard and every live holder that recorded one (a guard at N = 1 with 16 jobs admits nobody beside it).
+        $limit = $n
         for ($k = 1; $k -le $script:BuildGuardSlotsMax; $k++) {
             $st = Get-BuildSlotLockState (Get-BuildSlotPath ([string]$Options.LockPath) $k)
             if ($st.Refused) { return @{ Acquired = $false; Held = ''; Refused = $st.Refused } }
@@ -908,11 +926,12 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
                 if ($index -eq 0 -and $k -le $n) { $index = $k }
             } else {
                 $inUse++
+                if ([int]$st['Slots'] -ge 1 -and [int]$st['Slots'] -lt $limit) { $limit = [int]$st['Slots'] }
                 $helds.Add(('slot{0} {1}' -f $k, $st.Held))
             }
         }
-        if ($inUse -ge $n -or $index -eq 0) {
-            return @{ Acquired = $false; Held = ('{0} of {1} slots in use: {2}' -f $inUse, $n, ($helds -join '; ')) }
+        if ($inUse -ge $limit -or $index -eq 0) {
+            return @{ Acquired = $false; Held = ('{0} of {1} slots in use: {2}' -f $inUse, $limit, ($helds -join '; ')) }
         }
         $path = Get-BuildSlotPath ([string]$Options.LockPath) $index
         $self = Get-Process -Id $PID
@@ -924,6 +943,7 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
             expiresTicks = [DateTime]::UtcNow.AddMinutes($Options.LockExpiryMinutes).Ticks
             label        = $Label
             host         = $env:COMPUTERNAME
+            slots        = $n
         }
         $bytes = [System.Text.Encoding]::ASCII.GetBytes(($record | ConvertTo-Json -Compress))
         try {
@@ -1921,12 +1941,16 @@ function Invoke-BuildGuard {
             $mem = Get-BuildGuardMemory -Options $o
             $memOk = [bool]$exempt -or ($mem.PhysGB -ge $o.MinFreePhysGB -and $mem.CommitGB -ge $o.MinFreeCommitGB)
             # N from this admission sample (header item 2). The processor count is read once, and only when memory alone allows N >= 2.
+            $slotFree = Get-BuildGuardJobsFreeGB $mem
+            $floorGB = [double]$o.MinFreePhysGB
             if ($slotOverride.Slots -gt 0) {
+                # adversary d060c362-A2: an override never goes past the memory bound, so every one of its N builds keeps its own floor
+                # of the admission sample (8 slots on 10 GB gave 8 x -j2 against 10 GB). It may still go past the processor bound.
                 $slotCount = $slotOverride.Slots
                 $slotBasis = 'override'
+                $memCap = (Resolve-BuildGuardSlotCount -LogicalProcessors ($script:BuildGuardSlotsMax * $script:BuildGuardProcsPerSlot) -FreePhysGB $slotFree -FloorGB $floorGB).Slots
+                if ($memCap -lt $slotCount) { $slotCount = $memCap; $slotBasis = 'override-memory-capped' }
             } else {
-                $slotFree = Get-BuildGuardJobsFreeGB $mem
-                $floorGB = [double]$o.MinFreePhysGB
                 if ($null -eq $slotProcs -and (-not ($floorGB -gt 0) -or [math]::Floor([math]::Max(0.0, $slotFree) / $floorGB) -ge 2)) { $slotProcs = Get-BuildGuardSlotProcs $o }
                 $slotCount = (Resolve-BuildGuardSlotCount -LogicalProcessors ([int]($slotProcs ?? 0)) -FreePhysGB $slotFree -FloorGB $floorGB).Slots
             }
