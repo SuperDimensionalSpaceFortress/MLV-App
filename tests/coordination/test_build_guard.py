@@ -1862,6 +1862,94 @@ def test_r2_adversary_a3_a_lower_host_processor_count_never_loosens_the_job_coun
     assert _slots_of(lower) == _slots_of(default), (_admitted_line(default), _admitted_line(lower))
 
 
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r3 (adversary bc7014fd A1, A2) ----------------------------------------------------------------
+# A1: "under the heavy slot" was read from a nonblank inherited HEAVY_SLOT_HELD, or from any lease, so a build that runs WITHOUT
+# the slot (shim missing, a bogus or non-canonical inherited holder, heavy-slot's own owner=none fail-open) took the heavy-slot
+# cap: N collapsed to the count (1) while the job share stayed the single-build one (16). Only a canonical holder applies the cap.
+
+
+@pytest.mark.parametrize("held", ["bogus", "r3-no-such-ticket-7f1c:4242"])
+def test_r3_adversary_a1_a_non_canonical_inherited_holder_without_a_shim_is_not_under_the_heavy_slot(box, held) -> None:
+    env = {"HEAVY_SLOT_HELD": held, "MLV_BUILD_SLOTS": None}
+    printed = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra=env)
+    assert printed.returncode == 0 and printed.stdout.strip() == "-j4", printed.stdout + printed.stderr
+    assert " slots=4 slotBasis=computed " in _admitted_line(printed) + " ", _admitted_line(printed)
+    built = _guard(box, BIG_MEMORY, [], [], ["-Command", "cmd /c exit 0"], env_extra=env)
+    assert built.returncode == 0, built.stdout + built.stderr
+    line = _admitted_line(built)
+    assert " slots=4 slotBasis=computed " in line + " " and "jobs=4 " in line, line
+
+
+def test_r3_adversary_a1_only_a_canonical_inherited_holder_applies_the_count_without_a_shim(box) -> None:
+    held_dir = box["dir"] / "held"
+    held_dir.mkdir()
+    _write_json(held_dir / "t-3.json", {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]})
+    _write_json(held_dir / "t-2.json", {"slotName": "Global\\HeavySlot", "slotCount": 2, "slots": [1]})
+    big = _write_json(box["dir"] / "big-memory.json", BIG_MEMORY)
+    for ticket, basis in (("t-3", " slots=3 slotBasis=heavy-slot-count:3:user+computed "), ("t-2", " slots=4 slotBasis=computed ")):
+        done = _library_driver(
+            box,
+            f"$script:HeavySlotHeldDir = '{held_dir}'\n$opts.MemoryProbeFile = '{big}'\n"
+            "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+            str(box["lock"]),
+            extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(NO_HEAVY_SLOT), "HEAVY_SLOT_HELD": f"{ticket}:4242"},
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert basis in _admitted_line(done) + " ", (ticket, _admitted_line(done))
+
+
+def test_r3_adversary_a1_a_lease_heavy_slot_ran_without_its_slot_is_not_under_the_heavy_slot(box) -> None:
+    # heavy-slot's own fail-open (M6): it runs the holder unguarded, so the holder writes owner=none. That build holds no slot.
+    done = _heavy(box, "unguarded", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = _admitted_line(done)
+    assert " slots=4 slotBasis=computed " in line + " " and "jobs=4 " in line, line
+    # Control: the same stub WITH its slot (owner=<pid>@<ticks>) is under the count.
+    held = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(held) + " ", _admitted_line(held)
+
+
+# A2: the slot and job limits were script variables. A Library caller that froze one (ReadOnly) before dot-sourcing kept its
+# value, because the guard's own assignment failed nonterminating under ErrorActionPreference=Continue: 16 slots, 2 jobs each.
+_FROZEN_LIMITS = (
+    "$ErrorActionPreference = 'Continue'\n"
+    "Set-Variable -Scope Script -Name BuildGuardSlotsMax -Value 16 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardProcsPerSlot -Value 4 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardJobsCap -Value 64 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardJobsMin -Value 1 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardPerJobGB -Value 0.1 -Option ReadOnly\n"
+    "Set-Variable -Scope Script -Name BuildGuardUnknownMemoryJobs -Value 64 -Option ReadOnly\n"
+)
+
+
+def test_r3_adversary_a2_a_caller_cannot_pre_set_the_slot_and_job_limits(box) -> None:
+    done = _library_driver(
+        box,
+        "Write-Output ('ov=' + (Resolve-BuildGuardSlotOverride '16' $null).Slots)\n"
+        "Write-Output ('cnt=' + (Resolve-BuildGuardSlotCount -LogicalProcessors 32 -FreePhysGB 94 -FloorGB 6).Slots)\n"
+        "Write-Output ('max=' + (Resolve-BuildGuardSlotCount -LogicalProcessors 512 -FreePhysGB 10000 -FloorGB 6).Slots)\n"
+        "Write-Output ('act=' + (Resolve-BuildGuardActualProcessors -EnvironmentCount 64 -OsCount $null))\n"
+        "Write-Output ('unk=' + (Get-BuildGuardJobChoice -LogicalProcessors 64 -FreePhysGB $null -PeersLive $false).Jobs)\n"
+        "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+        str(box["lock"]),
+        prelude=_FROZEN_LIMITS,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    out = done.stdout
+    assert "ov=0" in out, out + done.stderr  # 16 is outside 1..8: refused, the computed N is used
+    assert "cnt=4" in out and "max=8" in out, out  # 8 processors per slot, at most 8 slots
+    assert "act=4" in out and "unk=4" in out, out  # the unknown-figure default stays 4
+    # 32 processors, 10 GB free, N = 1: floor(10 / 2.5) = 4 jobs, never 10 / 0.1 capped at 64.
+    assert "built=4" in out, out + done.stderr
+
+
+def test_r3_adversary_a2_the_limits_are_literals_no_caller_can_seed() -> None:
+    text = GUARD.read_text(encoding="utf-8")
+    for name in ("BuildGuardSlotsMax", "BuildGuardProcsPerSlot", "BuildGuardJobsCap", "BuildGuardJobsMin", "BuildGuardPerJobGB",
+                 "BuildGuardUnknownMemoryJobs"):
+        assert f"$script:{name}" not in text, name
+
+
 def test_n_slots_adversary2_a2_a_numbered_slot_whose_record_cannot_be_read_limits_n_to_one(box) -> None:
     # 4921c603-A2: a live holder's record held open without a read share read as "no N", so a second build joined a build at N = 1.
     holder, ticks = _live_holder()

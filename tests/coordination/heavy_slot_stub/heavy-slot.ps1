@@ -1,6 +1,8 @@
 # Test stub of the machine heavy-slot CLI (C:\ProgramData\HeavySlot\bin\heavy-slot.ps1), for test_build_guard.py.
 # It never touches a kernel mutex or the real state directory. STUB_HEAVY_SLOT_MODE picks the behaviour:
 #   run        print the ticket line, run the command after '--', return its exit code (the real run path)
+#   unguarded  as run, but export no HEAVY_SLOT_HELD / HEAVY_SLOT_HELD_START: heavy-slot's own fail-open (M6) that runs the holder
+#              without its slot, so the holder writes owner=none
 #   marked75   print the ticket line, write a marker that names this run to --exit-file, exit 75
 #   unmarked75 print the ticket line, exit 75 with no marker
 #   forged75   print the ticket line, write a marker with another nonce, exit 75
@@ -112,9 +114,14 @@ switch ($mode) {
     default {
         if ($env:STUB_HEAVY_SLOT_DELAY_S) { Start-Sleep -Seconds ([int]$env:STUB_HEAVY_SLOT_DELAY_S) }
         $record.childStart = [DateTime]::UtcNow.ToString('o')
-        $env:HEAVY_SLOT_HELD = "${ticket}:$PID"
-        # Like the real CLI, the owner's start time goes beside it; STUB_HEAVY_SLOT_HELD_START stands in for a reused pid.
-        $env:HEAVY_SLOT_HELD_START = if ($env:STUB_HEAVY_SLOT_HELD_START) { $env:STUB_HEAVY_SLOT_HELD_START } else { (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+        if ($mode -eq 'unguarded') {
+            # heavy-slot's own fail-open (M6): the holder runs WITHOUT the slot, so nothing is exported and it writes owner=none.
+            $env:HEAVY_SLOT_HELD = $null; $env:HEAVY_SLOT_HELD_START = $null
+        } else {
+            $env:HEAVY_SLOT_HELD = "${ticket}:$PID"
+            # Like the real CLI, the owner's start time goes beside it; STUB_HEAVY_SLOT_HELD_START stands in for a reused pid.
+            $env:HEAVY_SLOT_HELD_START = if ($env:STUB_HEAVY_SLOT_HELD_START) { $env:STUB_HEAVY_SLOT_HELD_START } else { (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
+        }
         $exe = $command[0]
         $rest = @(if ($command.Count -gt 1) { $command[1..($command.Count - 1)] })
         & $exe @rest
