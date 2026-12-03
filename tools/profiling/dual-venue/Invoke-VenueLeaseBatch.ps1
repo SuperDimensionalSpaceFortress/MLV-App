@@ -159,7 +159,7 @@
 #      subProcessorSha256 (sha256 of `powercfg /qh SCHEME_CURRENT SUB_PROCESSOR`), lastBootUpTimeUtc, acOnline, cpuLoopIterations and cpuLoopMs (one 600000000-iteration single-thread loop).
 #      pre is taken after the lease opens and before the first probe; post after the last leg and before the close. Both are read-only (venue-host-snapshot.job.ps1, a light job) and take at
 #      most -HostSnapshotBoundSec (60) each. A capture that fails, hangs or has no room is state UNREADABLE with a reason, and never changes the batch. post is taken after a leg, so the CPU is
-#      warm: compare pre with pre. One HOST_SNAPSHOT line per phase is in batch.log.
+#      warm: compare pre with pre. Each phase of a batch that got a lease has one HOST_SNAPSHOT line in batch.log; a batch that never got one has only the receipt's two UNREADABLE entries.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -2121,7 +2121,8 @@ function Get-BatchHostSnapshot([string]$Phase, [double]$RoomSec) {
         $call = @{ um = $UmRunScript; a = @{ ScriptPath = $jobFile; JobId = $jobId; AgentShare = $AgentShare; TimeoutSec = $jobSec; MaxQueueWaitSec = $queueSec; MaxClaimedWaitSec = 5; MaxAdmissionWaitSec = $queueSec
             NotAfterUtc = [DateTime]::UtcNow.AddSeconds($HostSnapshotBoundSec - $jobSec).ToString('o') } }
         $body = 'param($c) $ErrorActionPreference = "Stop"; $k = $c.a; $o = @(& $c.um @k 6>$null); $r = $(if ($o.Count -gt 0) { $o[-1] }); if ($null -eq $r) { throw "um-run returned nothing" }; [pscustomobject]@{ exit = [string]$r.exitCode; text = [string](@($r.stdout) -join "`n") }'
-        $read = & (Get-Module VenueChain) { param($b, $a, $s) Invoke-VenueBoundedRead -ScriptText $b -Argument $a -TimeoutSec $s } $body $call ([double]$HostSnapshotBoundSec)
+        # adversary-53b1c659.json A1: the bound counts from this function's own start (-Clock / -EndSec), so a slow worker setup spends it and then starts nothing, never a second allowance
+        $read = & (Get-Module VenueChain) { param($b, $a, $s, $k) Invoke-VenueBoundedRead -ScriptText $b -Argument $a -TimeoutSec $s -Clock $k -EndSec $s -EndIsBoundEnd } $body $call ([double]$HostSnapshotBoundSec) $clock
         $took = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
         if (-not $read.answered) { return (New-HostSnapshotUnreadable "no answer inside $HostSnapshotBoundSec s: $(([string]$read.error) -replace '\s+', ' ')" $jobId $took) }
         $got = @($read.value)[-1]
@@ -2143,8 +2144,9 @@ function Get-BatchHostSnapshot([string]$Phase, [double]$RoomSec) {
             subProcessorSha256 = & $asMatch $j.subProcessorSha256 '^[0-9a-f]{64}\z'
             lastBootUpTimeUtc = & $asUtc $j.lastBootUpTimeUtc
             acOnline = $(if ($j.acOnline -is [bool]) { $j.acOnline })
-            cpuLoopIterations = $(if ($j.cpuLoopIterations -is [long] -or $j.cpuLoopIterations -is [int]) { $j.cpuLoopIterations })
-            cpuLoopMs = $(if (($j.cpuLoopMs -is [double] -or $j.cpuLoopMs -is [decimal] -or $j.cpuLoopMs -is [long]) -and [double]::IsFinite([double]$j.cpuLoopMs) -and [double]$j.cpuLoopMs -gt 0) { [double]$j.cpuLoopMs })
+            # adversary-53b1c659.json A4: a loop time is comparable only for the one fixed count, so any other count drops both
+            cpuLoopIterations = $(if (($j.cpuLoopIterations -is [long] -or $j.cpuLoopIterations -is [int]) -and $j.cpuLoopIterations -eq 600000000) { $j.cpuLoopIterations })
+            cpuLoopMs = $(if (($j.cpuLoopIterations -is [long] -or $j.cpuLoopIterations -is [int]) -and $j.cpuLoopIterations -eq 600000000 -and ($j.cpuLoopMs -is [double] -or $j.cpuLoopMs -is [decimal] -or $j.cpuLoopMs -is [long]) -and [double]::IsFinite([double]$j.cpuLoopMs) -and [double]$j.cpuLoopMs -gt 0) { [double]$j.cpuLoopMs })
         }
         $bad = @($f.Keys | Where-Object { $null -eq $f[$_] } | ForEach-Object { $e = $(if ($null -ne $j.errors -and $null -ne $j.errors.PSObject.Properties[$_]) { [string]$j.errors.$_ } else { 'missing or not valid' }); "${_}: $(if ($e.Length -gt 200) { $e.Substring(0, 200) } else { $e })" })
         if ($bad.Count -eq $f.Count) { return (New-HostSnapshotUnreadable "no field could be read: $($bad -join '; ')" $jobId $took) }
@@ -2981,14 +2983,19 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $idleAnchorTs = Get-AgentJobEndTs $(if ($null -ne $openResultTs) { $openResultTs } else { $openReadTs }) $openSubmitTs
             # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: before the first probe, so no leg is running. Sent only with room for the capture AND the first leg before both the lease's end and the
             # deadline (10 s spare for the steps between), and when the agent's idle bound is at least two captures long, so it cannot cost the batch its first leg. The idle anchor is not moved.
+            $snapRoom = $null
             if ($null -eq $b.endReason -and -not $script:RunOutputAliased) {
                 $snapRoom = [Math]::Min([double](($leaseEnd - [DateTime]::UtcNow).TotalSeconds - $LeaseMarginSec), [double]($deadline - [DateTime]::UtcNow).TotalSeconds) - $legBudget - 10.0
                 if ($batchIdleSec -lt 2 * $HostSnapshotBoundSec) { $snapRoom = 0.0 }
-                $b.hostSnapshot.pre = Get-BatchHostSnapshot 'pre' $snapRoom
+                # adversary-53b1c659.json A2: no capture on a claim that is lost or past its last good expiry (the leg loop's own check below then ends the batch CLAIM_LOST)
+                $snapClaim = Get-VenueClaimKeeperLoss -Keeper $claimKeeper -ClaimExpiresUtc $claim.expiresUtc
+                $b.hostSnapshot.pre = $(if ($snapClaim) { New-HostSnapshotUnreadable "not captured: the venue claim is not known to be held ($($snapClaim.detail))" } else { Get-BatchHostSnapshot 'pre' $snapRoom })
                 LogBest (Format-HostSnapshotLine $batchNo 'pre' $b.hostSnapshot.pre)
             }
             $attempt = 0
-            $launchShort = $false
+            # adversary-53b1c659.json A1: the room was there before the capture, so a batch that is short after it was made short by this host's stall: not a leg budget no lease can hold
+            # ($launchShort, as for room the guards ate at the launch): the leg goes to the next batch
+            $launchShort = $null -ne $snapRoom -and $snapRoom -ge $HostSnapshotBoundSec -and ([int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec) -lt $legBudget
             while ($pending.Count -gt 0 -and $null -eq $b.endReason) {
                 $leg = $pending[0]; $inFlightLeg = $null
                 if ($script:RunOutputAliased) { Stop-BatchOnSuppression $b; break }   # r7: a write refused anywhere in the batch: no probe or leg runs after it
