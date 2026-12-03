@@ -1705,6 +1705,18 @@ static void free_retained_device_outputs(igpu_recon_backend* b) {
     b->retained_device_output_allocated_bytes = 0;
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3: the bytes of the LUT buffers that exist now. */
+static uint64_t lut_live_bytes(const igpu_recon_backend* b) {
+    uint64_t s = 0;
+    if (b->dd_raw2ev)  s += (uint64_t)RAW2EV_COUNT * sizeof(int);
+    if (b->dd_ev2raw)  s += (uint64_t)EV2RAW_COUNT * sizeof(int);
+    if (b->dd_mix)     s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->dd_frc_f)   s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->dd_frc_d)   s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->df_randn05) s += 1024ull * sizeof(float);
+    return s;
+}
+
 static void free_lut_buffers(igpu_recon_backend* b) {
     if (!b) return;
     if (b->dd_raw2ev) cudaFree(b->dd_raw2ev);
@@ -1858,22 +1870,26 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
     const size_t n = (size_t)b->width * (size_t)b->height;
     if (!same_dims) {
         igpu_lt::SyncScope lt_alloc("set_clip:alloc_buffers");
-        CK(cudaMalloc(&b->d_in,      n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_out,     n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_alias,   n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_aliasaux,n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_over,    n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_overaux, n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_raw32,   n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_dark,    n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_bright,  n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_fullres, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_halfres, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_fullres_smooth, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_halfres_smooth, n*sizeof(uint32_t)));
-        b->clip_allocated_bytes =
-            (uint64_t)n * (6ull * (uint64_t)sizeof(uint16_t)
-                         + 7ull * (uint64_t)sizeof(uint32_t));
+        /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3 (sibling): each buffer is counted as it
+         * is allocated, so a failed cudaMalloc leaves clip_allocated_bytes equal to what is live.
+         * On success the total is n * (6 * 2 + 7 * 4) bytes, as before. */
+        b->clip_allocated_bytes = 0;
+#define IGPU_CLIP_ALLOC(ptr, bytes) do { CK(cudaMalloc(&(ptr), (bytes))); \
+        b->clip_allocated_bytes += (uint64_t)(bytes); } while (0)
+        IGPU_CLIP_ALLOC(b->d_in,      n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_out,     n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_alias,   n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_aliasaux,n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_over,    n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_overaux, n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_raw32,   n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_dark,    n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_bright,  n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_fullres, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_halfres, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_fullres_smooth, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_halfres_smooth, n*sizeof(uint32_t));
+#undef IGPU_CLIP_ALLOC
     }
 
     /* push the static per-clip constants to __constant__.
@@ -1922,15 +1938,20 @@ int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
     /* The blocking H2D LUT uploads below (tens of MB) wait for the copies. */
     igpu_lt::SyncScope lt_luts("set_luts:upload");
 
-    /* allocate LUT buffers if not already present */
-    if (!b->dd_raw2ev) CK(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));
-    if (!b->dd_ev2raw) CK(cudaMalloc(&b->dd_ev2raw, (size_t)EV2RAW_COUNT*sizeof(int)));
-    if (!b->dd_mix)    CK(cudaMalloc(&b->dd_mix,    (size_t)RAW2EV_COUNT*sizeof(double)));
-    if (!b->dd_frc_f)  CK(cudaMalloc(&b->dd_frc_f,  (size_t)RAW2EV_COUNT*sizeof(double)));
-    if (!b->dd_frc_d)  CK(cudaMalloc(&b->dd_frc_d,  (size_t)RAW2EV_COUNT*sizeof(double)));
-    b->lut_allocated_bytes =
-        (uint64_t)RAW2EV_COUNT * ((uint64_t)sizeof(int) + 3ull * (uint64_t)sizeof(double))
-      + (uint64_t)EV2RAW_COUNT * (uint64_t)sizeof(int);
+    /* allocate LUT buffers if not already present. DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3
+     * (sibling): lut_allocated_bytes is re-derived from the live buffers after EVERY allocation,
+     * a failed one included, so it never omits a buffer that exists. */
+#define IGPU_LUT_ALLOC(call) do { const cudaError_t _le = (call); \
+        b->lut_allocated_bytes = lut_live_bytes(b); \
+        if (_le != cudaSuccess) { IGPU_CUDA_ERROR_NOTE(_le, #call); \
+            fprintf(stderr,"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\n",#call,__FILE__,__LINE__, \
+                    cudaGetErrorString(_le)); return -1; } } while (0)
+    if (!b->dd_raw2ev) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));
+    if (!b->dd_ev2raw) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_ev2raw, (size_t)EV2RAW_COUNT*sizeof(int)));
+    if (!b->dd_mix)    IGPU_LUT_ALLOC(cudaMalloc(&b->dd_mix,    (size_t)RAW2EV_COUNT*sizeof(double)));
+    if (!b->dd_frc_f)  IGPU_LUT_ALLOC(cudaMalloc(&b->dd_frc_f,  (size_t)RAW2EV_COUNT*sizeof(double)));
+    if (!b->dd_frc_d)  IGPU_LUT_ALLOC(cudaMalloc(&b->dd_frc_d,  (size_t)RAW2EV_COUNT*sizeof(double)));
+    b->lut_allocated_bytes = lut_live_bytes(b);
 
     /* NULL pointer means "unchanged since last set" per the ABI contract. */
     if (luts->raw2ev)
@@ -1949,12 +1970,11 @@ int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
         CK(cudaMemcpy(b->dd_frc_d, luts->fullres_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice));
     }
     if (luts->randn05) {
-        if (!b->df_randn05) CK(cudaMalloc(&b->df_randn05, (size_t)1024*sizeof(float)));
+        if (!b->df_randn05) IGPU_LUT_ALLOC(cudaMalloc(&b->df_randn05, (size_t)1024*sizeof(float)));
         CK(cudaMemcpy(b->df_randn05, luts->randn05, (size_t)1024*sizeof(float), cudaMemcpyHostToDevice));
     }
-    if (b->df_randn05) {
-        b->lut_allocated_bytes += 1024ull * (uint64_t)sizeof(float);
-    }
+#undef IGPU_LUT_ALLOC
+    b->lut_allocated_bytes = lut_live_bytes(b);
 
     b->have_luts = 1;
     return 0;
@@ -2176,10 +2196,12 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
                                    unsigned int gl_texture)
 {
     (void)gl_texture;
-    if (!b || !frame || !in_bayer14) return -1;
-    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE frame serves exactly one run; every run consumes it. */
+    if (!b) return -1;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE frame serves exactly one run; EVERY run consumes it,
+     * one refused for a NULL frame or input included (r2 adversary A4). */
     const int amaze_frame_ready = b->amaze_frame_ready;
     b->amaze_frame_ready = 0;
+    if (!frame || !in_bayer14) return -1;
     if (!b->have_clip || !b->have_luts) {
         fprintf(stderr, "[igpu_recon_cuda] run() before set_clip/set_luts\n");
         return -1;
@@ -2779,18 +2801,31 @@ int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_fra
         CK(cudaMalloc(&b->d_amaze_mask, (size_t)RAW2EV_COUNT*sizeof(uint8_t)));
         b->amaze_allocated_bytes += (uint64_t)RAW2EV_COUNT;
     }
+    /* r2 adversary A3: each plane buffer is counted the moment it exists and uncounted the moment
+     * it is freed, so a failed cudaMalloc leaves allocated_bytes equal to what is live. A plane is
+     * (re)allocated when missing or smaller than this frame needs; amaze_plane_cells is the size
+     * every live plane has (all three are allocated at the same size). */
     if (b->amaze_plane_cells < cells) {
-        if (b->d_amaze_red)   { cudaFree(b->d_amaze_red);   b->d_amaze_red = NULL; }
-        if (b->d_amaze_green) { cudaFree(b->d_amaze_green); b->d_amaze_green = NULL; }
-        if (b->d_amaze_blue)  { cudaFree(b->d_amaze_blue);  b->d_amaze_blue = NULL; }
-        if (b->amaze_allocated_bytes >= 3ull * (uint64_t)b->amaze_plane_cells * sizeof(float))
-            b->amaze_allocated_bytes -= 3ull * (uint64_t)b->amaze_plane_cells * sizeof(float);
-        b->amaze_plane_cells = 0;
-        CK(cudaMalloc(&b->d_amaze_red,   cells*sizeof(float)));
-        CK(cudaMalloc(&b->d_amaze_green, cells*sizeof(float)));
-        CK(cudaMalloc(&b->d_amaze_blue,  cells*sizeof(float)));
+        float** planes[3] = { &b->d_amaze_red, &b->d_amaze_green, &b->d_amaze_blue };
+        for (int i = 0; i < 3; ++i) {
+            if (*planes[i]) {
+                cudaFree(*planes[i]);
+                *planes[i] = NULL;
+                const uint64_t old_bytes = (uint64_t)b->amaze_plane_cells * sizeof(float);
+                b->amaze_allocated_bytes = b->amaze_allocated_bytes >= old_bytes
+                    ? b->amaze_allocated_bytes - old_bytes : 0;
+            }
+        }
         b->amaze_plane_cells = cells;
-        b->amaze_allocated_bytes += 3ull * (uint64_t)cells * sizeof(float);
+    }
+    {
+        float** planes[3] = { &b->d_amaze_red, &b->d_amaze_green, &b->d_amaze_blue };
+        for (int i = 0; i < 3; ++i) {
+            if (!*planes[i]) {
+                CK(cudaMalloc(planes[i], b->amaze_plane_cells*sizeof(float)));
+                b->amaze_allocated_bytes += (uint64_t)b->amaze_plane_cells * sizeof(float);
+            }
+        }
     }
     CK(cudaMemcpy(b->d_amaze_red,   frame->red,   cells*sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(b->d_amaze_green, frame->green, cells*sizeof(float), cudaMemcpyHostToDevice));

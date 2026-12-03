@@ -53,6 +53,7 @@ extern "C" uint64_t llrpFakeGpuBackendAmazeStateForTesting(int * last_run_interp
 extern "C" int dualisoDebugStaticEvLutForTesting(int site, int black, int white, int * raw2ev_out, int * ev2raw_0_out);
 extern "C" void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 extern "C" int llrpResetGpuPlaybackReconRunForTesting(void);
+extern "C" void llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(int rc, int cuda_code, const char * name);
 
 namespace
 {
@@ -142,6 +143,7 @@ struct AmazeExportOptions
     bool symbol_present = true;
     const char * amaze_env = nullptr;   // MLVAPP_GPU_EXPORT_AMAZE, nullptr = unset
     int cores = 0;                      // setMlvCpuCores, 0 = the fixture's default
+    int inject_amaze_cuda_code = 0;     // r2 adversary A2: the fake's set_amaze_frame fails noting this code
 };
 
 void clearGpuExportEnv()
@@ -193,6 +195,9 @@ QByteArray exportAmazeDng(GpuMode mode,
     {
         ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
         ASSERT_EQ(1, llrpSetFakeGpuBackendAmazeFrameSymbolForTesting(opt.symbol_present ? 1 : 0));
+        if (opt.inject_amaze_cuda_code != 0)
+            llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(-1, opt.inject_amaze_cuda_code,
+                                                               "cudaErrorLaunchTimeout");
         qputenv("MLVAPP_GPU_EXPORT", QByteArrayLiteral("1"));
         if (mode == GpuMode::Trusted)
             qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArrayLiteral("1"));
@@ -526,6 +531,71 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeFakeBackendReceivesPlanes)
         ASSERT_EQ(static_cast<uint64_t>(0), unseen.interp0_runs);
         ASSERT_TRUE(absent_bytes == cpu);
     }
+}
+
+// r2 adversary A2 (8965a8a7): a device-loss code noted by igpu_recon_set_amaze_frame must reach the
+// suppression scan before the backend mutex is released, as every other captured call's does. Before
+// the fix the setter had no capture event: the run was skipped, nothing was scanned, and the next
+// export submitted CUDA work with suppression still off.
+namespace
+{
+std::vector<std::string> g_amaze_sink_stages;
+std::vector<int> g_amaze_sink_codes;
+void amazeTelemetrySink(const char * stage, int rc, double, int cuda_code, const char *,
+                        const char *, const char *, unsigned long long, double)
+{
+    (void)rc;
+    g_amaze_sink_stages.push_back(stage ? stage : "");
+    g_amaze_sink_codes.push_back(cuda_code);
+}
+int classifyLaunchTimeout(int cuda_code) { return cuda_code == 702 ? 1 : 0; }
+struct SuppressionScope
+{
+    SuppressionScope()
+    {
+        g_amaze_sink_stages.clear();
+        g_amaze_sink_codes.clear();
+        llrpSetGpuCudaSuppressed(0);
+        llrpSetGpuDeviceLossClassifier(&classifyLaunchTimeout);
+        llrpSetGpuStageTelemetrySink(&amazeTelemetrySink);
+    }
+    ~SuppressionScope()
+    {
+        llrpSetGpuStageTelemetrySink(nullptr);
+        llrpSetGpuDeviceLossClassifier(nullptr);
+        llrpSetGpuCudaSuppressed(0);
+    }
+};
+} // namespace
+
+TEST(DualIsoGpuAmazeExport, AmazeFrameDeviceLossSuppressesBeforeTheUnlock)
+{
+    FakeScope fake_scope;
+    SuppressionScope suppression_scope;
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    AmazeExportOptions opt;
+    opt.inject_amaze_cuda_code = 702;
+    const QByteArray bytes = exportAmazeDng(GpuMode::Trusted, UNCOMPRESSED_RAW, QLatin1String(kTinyClip),
+                                            QLatin1String(kTinyReceipt),
+                                            temp_dir.filePath(QStringLiteral("amaze-loss.dng")), opt);
+    const FakeAmazeFrame seen = takeFakeAmazeFrame();
+    bool amaze_stage_reported = false;
+    for (size_t i = 0; i < g_amaze_sink_stages.size(); ++i)
+    {
+        if (g_amaze_sink_stages[i] == "recon:set_amaze_frame" && g_amaze_sink_codes[i] == 702)
+            amaze_stage_reported = true;
+    }
+    std::fprintf(stderr, "AmazeFrameDeviceLossSuppressesBeforeTheUnlock suppressed=%d set_calls=%llu "
+                         "interp0_runs=%llu sink_records=%zu amaze_stage_reported=%d\n",
+                 llrpGpuCudaSuppressed(), static_cast<unsigned long long>(seen.set_calls),
+                 static_cast<unsigned long long>(seen.interp0_runs), g_amaze_sink_stages.size(),
+                 amaze_stage_reported ? 1 : 0);
+    ASSERT_EQ(static_cast<uint64_t>(1), seen.set_calls);       // the setter was reached and failed
+    ASSERT_EQ(static_cast<uint64_t>(0), seen.interp0_runs);    // no run after the failed handoff
+    ASSERT_EQ(1, llrpGpuCudaSuppressed());                     // suppressed under the lock
+    ASSERT_TRUE(amaze_stage_reported);                         // the sink got the setter's own record
+    ASSERT_TRUE(!bytes.isEmpty());                             // the frame fell back to the CPU
 }
 
 // d. MLVAPP_GPU_EXPORT_AMAZE=0 keeps AMaZE on the CPU even with the symbol present.

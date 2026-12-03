@@ -1352,6 +1352,10 @@ static uint64_t g_llrawproc_fake_gpu_backend_amaze_set_calls = 0;
 static uint64_t g_llrawproc_fake_gpu_backend_interp0_runs = 0;
 static int g_llrawproc_fake_gpu_backend_last_run_interp = -1;
 static int g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame = 0;
+/* r2 adversary A2: one-shot set_amaze_frame failure injection (llrpFakeGpuBackendInjectAmazeFrameFailureForTesting). */
+static int g_llrawproc_fake_gpu_backend_inject_amaze_rc = 0;
+static int g_llrawproc_fake_gpu_backend_inject_amaze_cuda_code = 0;
+static char g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name[48] = {0};
 
 static void llrawproc_fake_gpu_backend_free_amaze_frame(void)
 {
@@ -1539,6 +1543,17 @@ static int llrawproc_fake_gpu_backend_set_amaze_frame(igpu_recon_backend * b,
     (void)b;
     ++g_llrawproc_fake_gpu_backend_amaze_set_calls;
     llrawproc_fake_gpu_backend_free_amaze_frame();
+    llrawproc_fake_gpu_backend_note_armed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
+    if(g_llrawproc_fake_gpu_backend_inject_amaze_rc != 0)
+    {
+        const int injected_rc = g_llrawproc_fake_gpu_backend_inject_amaze_rc;
+        g_llrawproc_fake_gpu_backend_inject_amaze_rc = 0;
+        llrawproc_fake_gpu_backend_note_cuda_error(IGPU_CUDA_ERROR_CHANNEL_RENDER,
+                                                   g_llrawproc_fake_gpu_backend_inject_amaze_cuda_code,
+                                                   g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name,
+                                                   "fake:set_amaze_frame");
+        return injected_rc;
+    }
     if(!frame || !frame->red || !frame->green || !frame->blue || !frame->squeezed
      || !frame->fullres_mask || w <= 0 || h <= 0
      || frame->plane_rows != h || frame->plane_stride < w + 2)
@@ -1732,6 +1747,10 @@ static int llrawproc_fake_gpu_backend_run(igpu_recon_backend * b,
 {
     const size_t pixel_count = (size_t)g_llrawproc_fake_gpu_backend_clip.width
         * (size_t)g_llrawproc_fake_gpu_backend_clip.height;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A4): an AMaZE frame is one-shot and EVERY run
+     * consumes it, a refused or failing run included, before any return. */
+    const int had_amaze_frame = g_llrawproc_fake_gpu_backend_amaze_frame_pending;
+    g_llrawproc_fake_gpu_backend_amaze_frame_pending = 0;
     (void)b;
     (void)gl_texture;
     if(!in_bayer14 || pixel_count == 0) return -1;
@@ -1749,9 +1768,6 @@ static int llrawproc_fake_gpu_backend_run(igpu_recon_backend * b,
         return injected_rc;
     }
     {
-        /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE frame is one-shot; any run consumes it. */
-        const int had_amaze_frame = g_llrawproc_fake_gpu_backend_amaze_frame_pending;
-        g_llrawproc_fake_gpu_backend_amaze_frame_pending = 0;
         g_llrawproc_fake_gpu_backend_last_run_interp = frame ? frame->interp_method : -1;
         g_llrawproc_fake_gpu_backend_last_run_had_amaze_frame = had_amaze_frame;
         if(frame && frame->interp_method == 0)
@@ -1972,6 +1988,19 @@ void llrpFakeGpuBackendInjectRunFailureForTesting(int rc, int cuda_code, const c
              "%s", name ? name : "");
 }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 (adversary A2) test-only: the fake's next set_amaze_frame
+ * returns rc (non-zero) and, when cuda_code is non-zero, first notes (cuda_code, name) on the
+ * RENDER channel (site "fake:set_amaze_frame"), as the CUDA setter's CK failure branch does. */
+void llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(int rc, int cuda_code, const char * name);
+void llrpFakeGpuBackendInjectAmazeFrameFailureForTesting(int rc, int cuda_code, const char * name)
+{
+    g_llrawproc_fake_gpu_backend_inject_amaze_rc = rc;
+    g_llrawproc_fake_gpu_backend_inject_amaze_cuda_code = cuda_code;
+    snprintf(g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name,
+             sizeof(g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name),
+             "%s", name ? name : "");
+}
+
 /* Test-only: the fake's next preupload_frame returns rc (non-zero) and, when
  * cuda_code is non-zero, first notes it on the PREUPLOAD channel (site
  * fake:preupload). */
@@ -2136,6 +2165,9 @@ int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install)
     g_llrawproc_fake_gpu_backend_inject_preupload_rc = 0;
     g_llrawproc_fake_gpu_backend_inject_preupload_cuda_code = 0;
     g_llrawproc_fake_gpu_backend_inject_preupload_cuda_name[0] = '\0';
+    g_llrawproc_fake_gpu_backend_inject_amaze_rc = 0;
+    g_llrawproc_fake_gpu_backend_inject_amaze_cuda_code = 0;
+    g_llrawproc_fake_gpu_backend_inject_amaze_cuda_name[0] = '\0';
     if(install)
     {
         g->backend = (igpu_recon_backend *)&g_llrawproc_fake_gpu_backend_sentinel;
@@ -3142,7 +3174,12 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     double set_luts_ms = 0.0;
     const size_t pixel_count = raw_image_size / sizeof(uint16_t);
     const llrpGpuStageTelemetrySink_t telemetry_sink = g_llrawproc_gpu_stage_telemetry_sink;
-    llrawprocGpuStageTelemetryEvent_t telemetry_events[3];
+    /* set_clip, set_luts, set_amaze_frame, run, retain (DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A2:
+     * every CUDA-touching call made under this lock is captured, so a device-loss code it notes reaches
+     * the suppression scan before the unlock). telemetry_emit_call[i] == 0 keeps a SUCCESSFUL retain
+     * out of the sink (its records are unchanged from before); a failed one is emitted. */
+    llrawprocGpuStageTelemetryEvent_t telemetry_events[5];
+    int telemetry_emit_call[5] = { 1, 1, 1, 1, 1 };
     llrawprocGpuStageTelemetryEvent_t * run_event = NULL;
     int telemetry_event_count = 0;
     int run_called = 0;
@@ -3431,6 +3468,8 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         }
         else
         {
+            llrawprocGpuStageTelemetryEvent_t * amaze_event = NULL;
+            double amaze_start_s = 0.0;
             memset(&amaze_frame, 0, sizeof(amaze_frame));
             amaze_frame.red = state->amaze_red;
             amaze_frame.green = state->amaze_green;
@@ -3440,7 +3479,18 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
             amaze_frame.plane_rows = state->amaze_plane_rows;
             amaze_frame.fullres_mask = state->amaze_fullres_mask;
             amaze_frame.fullres_mask_generation = state->amaze_fullres_mask_generation;
+            if(telemetry_sink)
+            {
+                amaze_event = &telemetry_events[telemetry_event_count++];
+                llrawproc_gpu_stage_telemetry_enter(g, amaze_event, IGPU_CUDA_ERROR_CHANNEL_RENDER);
+            }
+            amaze_start_s = mlv_stage_timing_now();
             rc = g->set_amaze_frame(g->backend, &amaze_frame);
+            if(amaze_event)
+                llrawproc_gpu_stage_telemetry_capture(g, amaze_event,
+                                                      "recon:set_amaze_frame",
+                                                      IGPU_CUDA_ERROR_CHANNEL_RENDER, rc,
+                                                      (mlv_stage_timing_now() - amaze_start_s) * 1000.0);
         }
     }
     if(rc == 0)
@@ -3557,12 +3607,30 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         int retained_width = 0;
         int retained_height = 0;
         uint64_t retained_token = 0;
+        llrawprocGpuStageTelemetryEvent_t * retain_event = NULL;
+        const double retain_start_s = mlv_stage_timing_now();
+        if(telemetry_sink)
+        {
+            /* adversary A2 sibling: the retain copies device memory (cudaMalloc/cudaMemcpy). */
+            retain_event = &telemetry_events[telemetry_event_count];
+            telemetry_emit_call[telemetry_event_count] = 0;
+            telemetry_event_count++;
+            llrawproc_gpu_stage_telemetry_enter(g, retain_event, IGPU_CUDA_ERROR_CHANNEL_RENDER);
+        }
         const int retained_rc =
             g->retain_last_device_output(g->backend,
                                          &retained_device_bayer16,
                                          &retained_width,
                                          &retained_height,
                                          &retained_token);
+        if(retain_event)
+        {
+            llrawproc_gpu_stage_telemetry_capture(g, retain_event,
+                                                  "recon:retain",
+                                                  IGPU_CUDA_ERROR_CHANNEL_RENDER, retained_rc,
+                                                  (mlv_stage_timing_now() - retain_start_s) * 1000.0);
+            if(retained_rc != 0) telemetry_emit_call[telemetry_event_count - 1] = 1;
+        }
         if(retained_rc == 0
         && retained_device_bayer16
         && retained_width == state->width
@@ -3689,7 +3757,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         int i;
         for(i = 0; i < telemetry_event_count; ++i)
         {
-            llrawproc_gpu_stage_telemetry_emit(telemetry_sink, &telemetry_events[i], 1);
+            llrawproc_gpu_stage_telemetry_emit(telemetry_sink, &telemetry_events[i], telemetry_emit_call[i]);
         }
     }
 
@@ -4219,6 +4287,12 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     int rc = -1;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A2 sibling: the copy is a CUDA call made under the
+     * backend mutex, so it is captured and scanned for a device-loss code before the unlock, like
+     * run_backend's calls. A successful copy emits nothing new (its sink records are unchanged). */
+    const llrpGpuStageTelemetrySink_t telemetry_sink = g_llrawproc_gpu_stage_telemetry_sink;
+    llrawprocGpuStageTelemetryEvent_t copy_event;
+    int copy_captured = 0;
     if(rc_out) *rc_out = -1;
     if(llrpGpuCudaSuppressed())
     {
@@ -4236,13 +4310,26 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
     }
     else if(g->backend && !g->unavailable && g->copy_last_device_output_to_gl_texture)
     {
+        const double copy_start_s = mlv_stage_timing_now();
+        if(telemetry_sink)
+            llrawproc_gpu_stage_telemetry_enter(g, &copy_event, IGPU_CUDA_ERROR_CHANNEL_RENDER);
         rc = g->copy_last_device_output_to_gl_texture(g->backend, gl_texture_id);
+        if(telemetry_sink)
+        {
+            llrawproc_gpu_stage_telemetry_capture(g, &copy_event, "recon:copy_to_gl",
+                                                  IGPU_CUDA_ERROR_CHANNEL_RENDER, rc,
+                                                  (mlv_stage_timing_now() - copy_start_s) * 1000.0);
+            copy_captured = 1;
+            llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);
+        }
     }
     else
     {
         rc = -3;
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(copy_captured)
+        llrawproc_gpu_stage_telemetry_emit(telemetry_sink, &copy_event, rc != 0);
 
     if(rc_out) *rc_out = rc;
     return rc == 0;

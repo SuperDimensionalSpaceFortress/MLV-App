@@ -341,6 +341,12 @@ int main(int argc, char** argv)
             return 2;
         }
     }
+    /* r2 adversary A5: --amaze runs its own CPU16 check and returns; it has no GL leg, so the pair
+     * is refused rather than accepted and skipped. --dump is honoured (the AMaZE CPU16 result). */
+    if (amaze_mode && run_gl_texture) {
+        fprintf(stderr, "[dll_test] --amaze does not support --gl-texture\n");
+        return 2;
+    }
     auto P = [&](const char* n) { return vdir + "\\" + n; };
     VectorScalars scalars;
     const bool loaded_scalars = parse_scalars_file(P("scalars.txt"), &scalars);
@@ -523,6 +529,16 @@ int main(int argc, char** argv)
         const int rc_amaze = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
         if (rc_amaze != 0) { fprintf(stderr, "[dll_test] AMaZE run() returned %d\n", rc_amaze); return 4; }
         const long long amaze_maxabs = compare_to_oracle("CPU16 AMaZE", result, h_out, n, (size_t)aw);
+        if (!dump_path.empty()) {
+            FILE* df = fopen(dump_path.c_str(), "wb");
+            if (!df || fwrite(result, sizeof(uint16_t), n, df) != n) {
+                fprintf(stderr, "[dll_test] cannot write --dump %s\n", dump_path.c_str());
+                if (df) fclose(df);
+                return 4;
+            }
+            fclose(df);
+            printf("[dll_test] wrote AMaZE CPU16 result to %s\n", dump_path.c_str());
+        }
         /* The frame was consumed by that run: the next interp-0 run is refused again. */
         const int rc_again = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
         /* A bad frame (plane_rows != H) is refused and arms nothing. */
