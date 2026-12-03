@@ -66,6 +66,10 @@ def _env(exempt=None, heavy_slot: Path = NO_HEAVY_SLOT, extra: dict = None) -> d
     # would compute from the injected memory and processors never changes what those cases measure. The N-slot cases below
     # remove it (extra value None) or set their own.
     env["MLV_BUILD_SLOTS"] = "1"
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the guard reads the canonical HEAVY_SLOT_COUNT from the registry (Machine, then User). No test
+    # reads the real registry: this seam (honoured only under MLV_BUILD_GUARD_TEST_SEAM=1) stands for it, absent in both scopes by
+    # default, so heavy-slot's count is 1 as before. The r2 cases below set their own.
+    env["MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG"] = json.dumps({"Machine": None, "User": None})
     if exempt is not None:
         env["MLV_BUILD_GUARD_EXEMPT"] = exempt
     for name, value in (extra or {}).items():
@@ -1669,6 +1673,157 @@ def test_n_slots_adversary2_a1_print_jobs_answers_for_a_build_under_the_heavy_sl
     # Without a usable heavy-slot (fail open) the computed N applies.
     open_ = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra=NO_SLOT_PIN)
     assert "slots=4 slotBasis=computed" in _admitted_line(open_), open_.stderr
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r2: the canonical heavy-slot count ------------------------------------------------------------
+# The hub set HEAVY_SLOT_COUNT=3 at user scope (ledger 2026-12-01T17:48:34Z), so heavy-slot admits three units, but every guarded
+# build stayed on slot 0: the guard stripped the count (heavy-slot's default 1) and forced N = 1. The guard still strips every
+# INHERITED HEAVY_SLOT_* variable, and now gives heavy-slot the count read fresh from the registry (Machine scope first, then User;
+# a whole number 1..16; anything else, or absent, is 1), never from its own environment, and caps N at that count
+# (slotBasis=heavy-slot-count:<n>:<scope>+<the other basis>).
+
+
+def _reg(machine=None, user=None) -> dict:
+    return {"MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG": json.dumps({"Machine": machine, "User": user})}
+
+
+def test_r2_a_registry_count_of_3_reaches_heavy_slot_and_caps_n_at_3(box) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == "3", call["slotEnv"]
+    line = _admitted_line(done)
+    # Computed N is 4 (32 procs / 8, 94 GB / 6); the count caps it at 3, and the host share is divided by 3:
+    # threads floor(32 / 3) = 10, memory floor(94 / 3 / 2.5) = 12, cap max(2, floor(16 / 3)) = 5.
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in line + " ", line
+    assert "jobs=5 " in line, line
+
+
+def test_r2_the_count_caps_an_override_and_memory_still_caps_the_count(box) -> None:
+    over = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "8"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None},
+                  memory=BIG_MEMORY)
+    assert over.returncode == 0, over.stdout + over.stderr
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+override " in _admitted_line(over) + " ", _admitted_line(over)
+    # 13 GB free: the memory bound (floor(13 / 6) = 2) is below the count, so N = 2 and both caps are named.
+    low = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None},
+                 memory=[{"freePhysGB": 13, "freeCommitGB": 60}])
+    assert low.returncode == 0, low.stdout + low.stderr
+    assert " slots=2 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(low) + " ", _admitted_line(low)
+
+
+def test_r2_print_jobs_answers_with_the_canonical_count(box) -> None:
+    done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"],
+                       env_extra={**_reg(machine="2"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
+    assert done.returncode == 0 and done.stdout.strip() == "-j8", done.stdout + done.stderr
+    assert " slots=2 slotBasis=heavy-slot-count:2:machine+computed " in _admitted_line(done) + " ", _admitted_line(done)
+
+
+@pytest.mark.parametrize("machine, user, count, scope", [
+    (None, "1", "1", "user"), (None, "3", "3", "user"), ("1", None, "1", "machine"), ("3", None, "3", "machine"),
+    # Machine scope first: a machine value decides even when the user value differs.
+    ("1", "3", "1", "machine"), ("3", "1", "3", "machine"), (" 16 ", None, "16", "machine"), ("03", None, "3", "machine"),
+])
+def test_r2_an_inherited_count_is_ignored_and_the_registry_decides(box, machine, user, count, scope) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "1"],
+                  extra={**_reg(machine=machine, user=user), "HEAVY_SLOT_COUNT": "2"}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == count, call["slotEnv"]
+    assert f"slotBasis=heavy-slot-count:{count}:{scope}+" in _admitted_line(done), _admitted_line(done)
+
+
+@pytest.mark.parametrize("machine, user, scope", [
+    (None, None, "none"), (None, "", "none"), (None, "   ", "none"), ("", None, "none"),
+    (None, "0", "user-invalid"), (None, "17", "user-invalid"), (None, "abc", "user-invalid"), (None, "3.0", "user-invalid"),
+    (None, "+3", "user-invalid"), (None, "-1", "user-invalid"), (None, "0x3", "user-invalid"), (None, "3 3", "user-invalid"),
+    (None, "99999999999999999999", "user-invalid"), (None, "٣", "user-invalid"), (None, "３", "user-invalid"),
+    # A machine value that is not a count fails closed to 1; it never falls through to a valid user value.
+    ("garbage", "3", "machine-invalid"), ("0", "3", "machine-invalid"), ("17", "3", "machine-invalid"),
+])
+def test_r2_a_count_that_is_absent_or_not_a_whole_number_1_to_16_is_1(box, machine, user, scope) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"],
+                  extra={**_reg(machine=machine, user=user), "HEAVY_SLOT_COUNT": "3", "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == "1", call["slotEnv"]
+    assert " slots=1 " in _admitted_line(done) and f"slotBasis=heavy-slot-count:1:{scope}+computed" in _admitted_line(done), _admitted_line(done)
+
+
+@pytest.mark.parametrize("seam", ["{", "[3]", "\"3\"", "{\"Machine\": [3]}", "{\"User\": {\"n\": 3}}"])
+def test_r2_an_unreadable_registry_seam_is_1(box, seam) -> None:
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"],
+                  extra={"MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG": seam, "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    [call] = _stub_calls(box)
+    assert call["slotEnv"]["count"] == "1", call["slotEnv"]
+    assert " slots=1 " in _admitted_line(done), _admitted_line(done)
+
+
+def test_r2_the_registry_seam_counts_only_under_the_test_switch_and_a_failed_read_is_1() -> None:
+    reader = (f". '{GUARD}' -Library\n"
+              "function Get-HeavySlotRegistryText { param($Scope) if ($Scope -eq 'User') { '2' } else { $null } }\n"
+              "$c = Get-HeavySlotCanonicalCount; Write-Output ('count=' + $c.Count + ' scope=' + $c.Scope)\n")
+    off = _ps(["-Command", reader], env_extra={**_reg(user="7"), "MLV_BUILD_GUARD_TEST_SEAM": None})
+    assert "count=2 scope=user" in off.stdout, off.stdout + off.stderr
+    on = _ps(["-Command", reader], env_extra=_reg(user="7"))
+    assert "count=7 scope=user" in on.stdout, on.stdout + on.stderr
+    failing = (f". '{GUARD}' -Library\n"
+               "function Get-HeavySlotRegistryText { param($Scope) throw 'registry read denied' }\n"
+               "$c = Get-HeavySlotCanonicalCount; Write-Output ('count=' + $c.Count + ' scope=' + $c.Scope)\n")
+    denied = _ps(["-Command", failing], env_extra={"MLV_BUILD_GUARD_TEST_SEAM": None})
+    assert "count=1 scope=machine-unreadable" in denied.stdout, denied.stdout + denied.stderr
+
+
+def test_r2_a_held_record_is_canonical_for_one_slot_below_the_canonical_count(tmp_path) -> None:
+    records = {
+        "zeroOfOne": {"slotName": "Global\\HeavySlot", "slotCount": 1, "slots": [0]},
+        "zeroOfThree": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [0]},
+        "twoOfThree": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]},
+        "oneOfTwo": {"slotName": "Global\\HeavySlot", "slotCount": 2, "slots": [1]},
+        "threeOfThree": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [3]},
+        "twoSlots": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [0, 1]},
+        "negative": {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [-1]},
+        "otherSet": {"slotName": "Global\\HeavySlotTest", "slotCount": 3, "slots": [1]},
+    }
+    for ticket, rec in records.items():
+        _write_json(tmp_path / f"{ticket}.json", rec)
+    passes = {1: {"zeroOfOne"}, 3: {"zeroOfThree", "twoOfThree"}}
+    for count, ok in passes.items():
+        done = _ps(["-Command",
+                    f". '{GUARD}' -Library\n$script:HeavySlotHeldDir = '{tmp_path}'\n"
+                    + "".join(f"Write-Output ('{p}:1 -> ' + [string](Test-HeavySlotHeldCanonical '{p}:1' {count}))\n" for p in records)])
+        out = done.stdout + done.stderr
+        for p in records:
+            if p in ok:
+                assert re.search(rf"^{p}:1 -> $", done.stdout, re.M), (count, out)
+            else:
+                assert re.search(rf"^{p}:1 -> \S", done.stdout, re.M), (count, out)
+
+
+def test_r2_an_ancestor_on_a_slot_of_the_canonical_count_is_passed_through(box) -> None:
+    # A nested guarded build under a holder of slot 2 of the canonical three runs under that slot; dropping it would make the chain
+    # wait for a second slot (all three nested chains would then deadlock). A holder of slot 1 of two is still not canonical.
+    held_dir = box["dir"] / "held"
+    held_dir.mkdir()
+    _write_json(held_dir / "t-3.json", {"slotName": "Global\\HeavySlot", "slotCount": 3, "slots": [2]})
+    _write_json(held_dir / "t-2.json", {"slotName": "Global\\HeavySlot", "slotCount": 2, "slots": [1]})
+    for ticket, passed in (("t-3", True), ("t-2", False)):
+        log = box["dir"] / "stub.log"
+        if log.exists():
+            log.unlink()
+        held = f"{ticket}:4242"
+        done = _library_driver(
+            box,
+            f"$script:HeavySlotHeldDir = '{held_dir}'\n"
+            "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
+            str(box["lock"]),
+            extra={**_reg(user="3"), "HEAVY_SLOT_HELD": held, "HEAVY_SLOT_HELD_START": "2026-12-03T00:00:00.0000000Z",
+                   "HEAVY_SLOT_HELD_NAME": "Global\\HeavySlot"},
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        [call] = _stub_calls(box)
+        assert call["slotEnv"]["count"] == "3", call["slotEnv"]
+        assert (call["slotEnv"]["held"] == held) is passed, (ticket, call["slotEnv"], done.stderr)
 
 
 def test_n_slots_adversary2_a2_a_numbered_slot_whose_record_cannot_be_read_limits_n_to_one(box) -> None:
