@@ -483,8 +483,9 @@ try {
         foreach ($file in $diskFiles) {
             [void]$entries.Add((Add-PacketFileEntry -Zip $zip -RelativePath (Get-RelativeArtifactPath -Root $runRootResolved -Path $file.FullName) -SourcePath $file.FullName))
         }
-        foreach ($name in $heldBytes.Keys) {
-            [void]$entries.Add((Add-PacketFileEntry -Zip $zip -RelativePath $name -Bytes $heldBytes[$name]))
+        # r17 (adversary afadb234 A1, dictionary-member-shadow): the held names are user-chosen, so they are enumerated, never read through `$heldBytes.Keys`, which a report named Keys shadows.
+        foreach ($heldEntry in $heldBytes.GetEnumerator()) {
+            [void]$entries.Add((Add-PacketFileEntry -Zip $zip -RelativePath ([string]$heldEntry.Key) -Bytes $heldEntry.Value))
         }
         $sortedEntries = @($entries | Sort-Object relativePath)
 

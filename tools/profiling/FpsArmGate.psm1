@@ -283,7 +283,8 @@ function Get-FpsArmObjectShapeProblem {
     # observerControls entry, a forwarded switch) is outside that shape, so the object is not proof of LIGHT. A plain arm word has no shape to check. Returns the problem text, else $null.
     param([AllowNull()]$Field)
     if ($null -eq $Field -or $Field -is [string]) { return $null }
-    $names = if ($Field -is [System.Collections.IDictionary]) { @($Field.Keys) } else { @($Field.PSObject.Properties | ForEach-Object { $_.Name }) }
+    # r17 (adversary afadb234 A2, dictionary-member-shadow): the entries are enumerated, never read through `$Field.Keys`, which an entry named Keys shadows on an IDictionary.
+    $names = if ($Field -is [System.Collections.IDictionary]) { @(foreach ($entry in $Field.GetEnumerator()) { $entry.Key }) } else { @($Field.PSObject.Properties | ForEach-Object { $_.Name }) }
     foreach ($name in $names) {
         if (-not (Test-FaTextIn ([string]$name) @('arm', 'source', 'reason'))) { return "its telemetryArm object carries '$name', outside the arm object shape (arm, source, reason)" }
     }

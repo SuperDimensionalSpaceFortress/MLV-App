@@ -3672,6 +3672,60 @@ class EnvelopePreemptR1ResidueTests(_Probe):
         with zipfile.ZipFile(packet) as archive:
             self.assertIn(odd, archive.namelist())
 
+    # ---- r17 (adversary afadb234 A1, A2): a user-chosen name equal to a dictionary member (Keys, Values, Count) hides that member ----
+
+    @requires_pwsh
+    def test_r17_afadb234_a1_a_report_named_like_a_dictionary_member_is_packaged_under_its_own_name(self) -> None:
+        # adversary afadb234 A1: -ReportPath <run>\Keys. The held names were listed through $heldBytes.Keys, which PowerShell resolves to the ENTRY named Keys (the report's bytes) before the member,
+        # so every byte became an entry name and the packet was never built.
+        import hashlib, zipfile
+        for leaf in ("Keys", "keys", "Values", "Count", "GetEnumerator"):
+            for extra in ((), ("-DryRun",)):
+                with self.subTest(leaf=leaf, extra=extra):
+                    repo, run, original = self._pkg_fixture()
+                    for stale in (run / leaf, run / f"{leaf}.json", run / "local-cuda-proof-packet-manifest.json", self.tmp / "out" / "packet.zip"):
+                        stale.unlink(missing_ok=True)
+                    packet = self.tmp / "out" / "packet.zip"
+                    proc = self._package(repo, "-RunRoot", str(run), "-SummaryPath", str(run / "summary.json"), "-ReportPath", str(run / leaf), "-PacketPath", str(packet), *extra)
+                    try:
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        listed = {entry["relativePath"]: entry["sha256"].lower() for entry in json.loads(proc.stdout)["files"]}
+                        self.assertEqual(sorted(listed), sorted(["logs/a.txt", leaf, f"{leaf}.json", "summary.json"]))
+                        self.assertEqual(listed["summary.json"], hashlib.sha256(original).hexdigest())
+                        for name in (leaf, f"{leaf}.json"):
+                            self.assertEqual(listed[name], hashlib.sha256((run / name).read_bytes()).hexdigest(), name)
+                        if not extra:
+                            with zipfile.ZipFile(packet) as archive:
+                                self.assertEqual(sorted(archive.namelist()), sorted([*listed, "local-cuda-proof-packet-manifest.json"]))
+                                for name, digest in listed.items():
+                                    self.assertEqual(hashlib.sha256(archive.read(name)).hexdigest(), digest, name)
+                        self.assertEqual(self._private_dirs(), [])
+                    finally:
+                        for made in (run / leaf, run / f"{leaf}.json"):
+                            made.unlink(missing_ok=True)
+
+    def test_r17_afadb234_a2_an_arm_dictionary_with_a_member_named_key_hides_nothing(self) -> None:
+        # adversary afadb234 A2: a telemetryArm DICTIONARY with an entry Keys=@('arm','source','reason') beside observerControls read LIGHT and the pair was allowed: the shape check listed $Field.Keys,
+        # which PowerShell resolves to that entry. Both callers of the check (the leg record and the smoke record) are asked, over a plain, an ordered and a case-sensitive dictionary.
+        ga = "legType = 'speed'; generatorArgs = [pscustomobject]@{ telemetryArm = 'LIGHT' }; hostLoadState = 'quiet'"
+        base = "arm = 'LIGHT'; source = 'record'; reason = 'fixture'"
+        good = {"GOOD_PLAIN": f"@{{ {base} }}", "GOOD_ORDERED": f"[ordered]@{{ {base} }}", "GOOD_HASHTABLE": f"[hashtable]::new(@{{ {base} }}, [StringComparer]::Ordinal)",
+                "GOOD_OBJECT": f"[pscustomobject]@{{ {base} }}"}
+        bad = {}
+        for shadow in ("Keys", "keys", "Values", "Count", "GetEnumerator"):
+            for kind in ("", "[ordered]", "[pscustomobject]"):
+                label = f"BAD_{shadow}_{kind.strip('[]')}"
+                bad[label] = f"{kind}@{{ {base}; {shadow} = @('arm', 'source', 'reason'); observerControls = @{{ utilSample = $true }} }}"
+                bad[label + "_ALONE"] = f"{kind}@{{ {base}; {shadow} = @('arm', 'source', 'reason') }}"
+        body = ""
+        for label, arm in {**good, **bad}.items():
+            body += (f"$leg = [pscustomobject]@{{ {ga}; telemetryArm = {arm} }}\n"
+                     f"$smoke = [pscustomobject]@{{ telemetryArm = {arm}; {RECORDED_LIGHT_LAUNCH} }}\n"
+                     f"Write-Host ('{label}=' + (Get-FpsArmFromLegRecord $leg).arm + '|' + (Get-FpsArmFromSmokeRecord $smoke).arm + '|' + "
+                     "(Get-FpsPairVerdict -Baseline (Get-FpsArmFromLegRecord $leg) -Candidate 'LIGHT').allowed)\n")
+        out = dict(line.split("=", 1) for line in self.ok(body).split())
+        self.assertEqual(out, {**{label: "LIGHT|LIGHT|True" for label in good}, **{label: "UNKNOWN|UNKNOWN|False" for label in bad}})
+
 
 if __name__ == "__main__":
     unittest.main()
