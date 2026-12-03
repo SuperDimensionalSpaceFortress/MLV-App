@@ -3197,16 +3197,19 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     ASSERT_FALSE(handling.contains(QStringLiteral("restartDropFrameRunCount")));
     ASSERT_EQ(1, static_cast<int>(handling.count(QStringLiteral("m_dropFrameRun"))));
 
-    // the restart helper: one relabel only when a STOPPED label loses its count
-    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed )"));
+    // the restart helper: one relabel (through the playing gate) only when the overlay's DF text changes and the caller does
+    // not relabel itself (r1 iteration 2, adversary pass 2 A1 on c5a17f60)
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )"));
     ASSERT_TRUE(restart.contains(QStringLiteral("const bool hadShown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(restart.contains(QStringLiteral("const qint64 hadDropped = m_dropFrameRun.dropped;")));
     ASSERT_TRUE(restart.contains(QStringLiteral("m_dropFrameRun.restart( armed );")));
-    ASSERT_TRUE(restart.contains(QStringLiteral("hadShown && !armed && !ui->actionPlay->isChecked()")));
+    ASSERT_TRUE(restart.contains(QStringLiteral(
+        "if( !callerRelabels && m_fileLoaded && playback_info_label::dropRunRestartChangesShownText( hadShown, hadDropped, armed ) )")));
     ASSERT_EQ(1, static_cast<int>(restart.count(QStringLiteral("updatePlaybackInfoLabel();"))));
 
-    // Play start arms it BEFORE the toggle's relabel; Stop does not reset it
+    // Play start arms it BEFORE the toggle's relabel (which it leaves to the toggle); Stop does not reset it
     const QString play = functionBody(source, QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)"));
-    const int playRestartAt = play.indexOf(QStringLiteral("if( checked ) restartDropFrameRunCount( true );"));
+    const int playRestartAt = play.indexOf(QStringLiteral("if( checked ) restartDropFrameRunCount( true, true );"));
     ASSERT_TRUE(playRestartAt >= 0);
     ASSERT_TRUE(play.indexOf(QStringLiteral("updatePlaybackInfoLabel();")) > playRestartAt);
     ASSERT_EQ(1, static_cast<int>(play.count(QStringLiteral("restartDropFrameRunCount"))));
@@ -3238,7 +3241,7 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     ASSERT_TRUE(dfConnectAt >= 0);
     const int dfLambdaEnd = source.indexOf(QStringLiteral("} );"), dfConnectAt);
     const QString dfLambda = source.mid(dfConnectAt, dfLambdaEnd - dfConnectAt);
-    const int dfRestartAt = dfLambda.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+    const int dfRestartAt = dfLambda.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked(), true );"));
     ASSERT_TRUE(dfRestartAt >= 0);
     ASSERT_TRUE(dfLambda.indexOf(QStringLiteral("updatePlaybackInfoLabel();")) > dfRestartAt);
 
@@ -3257,7 +3260,39 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     // the header declares the member and the helper
     const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("playback_info_label::DropFrameRunCount m_dropFrameRun;")));
-    ASSERT_TRUE(header.contains(QStringLiteral("void restartDropFrameRunCount( bool armed );")));
+    ASSERT_TRUE(header.contains(QStringLiteral("void restartDropFrameRunCount( bool armed, bool callerRelabels = false );")));
+}
+
+// r1 iteration 2 (adversary pass 2 A1 on c5a17f60, introduced major): 24 fps fullscreen, DF on, 8 dropped shown, frames presented
+// 800 ms apart (the fps meter resets every 500 ms, so its gate never marks the label dirty), then Home while playing: the run
+// restarted to 0 but nothing relabelled, so the overlay kept the previous run's "8 dropped" indefinitely. A restart whose overlay
+// text changes relabels once through the playing gate (a user event, never per frame); one that leaves the text alone adds nothing.
+TEST(PlaybackInfoLabel, DfCountR1I2ARestartThatChangesTheTextRelabels)
+{
+    using playback_info_label::dropRunRestartChangesShownText;
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, 8, true));     // the adversary's row: Home while playing, "(8)" -> "(0)"
+    ASSERT_FALSE(dropRunRestartChangesShownText(true, 0, true));    // "(0)" -> "(0)": scrubbing a clean run adds no relabel
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, 0, false));    // "(0)" -> "DF on": a seek while stopped, a clip change
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, 8, false));
+    ASSERT_TRUE(dropRunRestartChangesShownText(false, 0, true));    // "DF on" -> "(0)": a seek while playing after a disarm
+    ASSERT_FALSE(dropRunRestartChangesShownText(false, 0, false));  // "DF on" -> "DF on"
+    ASSERT_TRUE(dropRunRestartChangesShownText(true, std::numeric_limits<qint64>::max(), true));
+    // the text it decides on is the overlay's own
+    playback_info_label::Facts before = ownerFacts();
+    before.dropCountKnown = true;
+    before.droppedFrames = 8;
+    playback_info_label::Facts after = before;
+    after.droppedFrames = 0;
+    ASSERT_FALSE(playback_info_label::dropFrameField(before, true) == playback_info_label::dropFrameField(after, true));
+    // the playing relabel goes through the one gate (deferred within 250 ms, flushed by the timer tick), never around it
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )"));
+    ASSERT_FALSE(restart.contains(QStringLiteral("updatePlaybackInfoLabel( true )")));
+    ASSERT_FALSE(restart.contains(QStringLiteral("m_playbackInfoInputsDirty")));
+    ASSERT_FALSE(restart.contains(QStringLiteral("isChecked()")));   // no longer stopped-only
+    // the seeks reach it with the default (they do not relabel themselves)
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"))
+                    .contains(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );")));
 }
 
 // r1 iteration 1 (adversary pass 1 A1 on daa62fee, introduced major): a seek that lands on the slider's CURRENT value emits no
