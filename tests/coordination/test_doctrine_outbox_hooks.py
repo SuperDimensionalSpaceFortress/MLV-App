@@ -1464,6 +1464,26 @@ def test_the_superseding_item_is_read_through_the_guarded_item_reader(ob, repo, 
     assert reads and all(r == {"lazy": "1", "replace": "1"} for r in reads), reads
 
 
+def test_a_sent_item_edit_whose_read_is_refused_is_not_silently_allowed(ob, repo, tmp_path, monkeypatch, capsys):
+    """Adversary A1 (adversary-3144d818.json): on an old git in a partial clone the guarded item read is refused (rc 128),
+    and _item_key turned that refusal into None, "not a valid item", so check_sent_item_edits skipped the edit and passed it.
+    A modified path exists at both revisions, so a failed read there is a read failure, never absence: it now raises, and
+    check-commits fails closed (exit 2) naming the guard's code."""
+    ledger = tmp_path / "sent.jsonl"
+    key = _record_sent(ob, repo, ledger)
+    base = git(repo, "rev-parse", "HEAD")
+    head = commit(repo, {SENT_ITEM: item_text(body="### A finding\nWhat happened and a different fix.\n")},
+                  "edit the sent card\n\nDoctrine-Export: none maintenance changes with no new lesson\n")
+    assert ob.check_sent_item_edits(repo, head, {key}) != []   # control: a readable edit is named
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(repo, "config", "remote.review.promisor", "true")
+    with pytest.raises(ob.GitError) as caught:
+        ob.check_sent_item_edits(repo, head, {key})
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+    assert _check_commits(ob, repo, base, ledger) == 2
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in capsys.readouterr().err
+
+
 def test_a_new_item_that_does_not_name_the_sent_one_does_not_excuse_the_edit(ob, repo, tmp_path, capsys):
     ledger = tmp_path / "sent.jsonl"
     key = _record_sent(ob, repo, ledger)

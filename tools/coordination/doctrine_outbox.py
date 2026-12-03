@@ -2684,10 +2684,13 @@ def _item_paths(paths: Iterable[str]) -> list[str]:
 
 
 def _item_key(repo: pathlib.Path, rev: str, path: str) -> tuple[dict, str] | None:
-    """(item, idempotency key) for `path` as it stands at `rev`; None when it is not a valid item (the other checks name that)."""
-    rc, text, _err, lone_cr = git_show_item_text(repo, f"{rev}:{path}")
+    """(item, idempotency key) for `path` as it stands at `rev`; None when it is not a valid item (the other checks name that).
+    A read that FAILS raises GitError (adversary A1 of adversary-3144d818.json): the one caller passes a path the commit
+    MODIFIES, present at both revisions, so a failed read (the old-git guard's refusal, a missing blob) is never "not an item".
+    None there skipped the sent-item check and passed the edit; the raise fails it closed (exit 2), naming git's error."""
+    rc, text, err, lone_cr = git_show_item_text(repo, f"{rev}:{path}")
     if rc != 0:
-        return None
+        raise GitError(f"git show {rev}:{path} (in {repo}): {err}")
     try:
         item = parse_item(text + "\n", lone_cr)
     except Refusal:

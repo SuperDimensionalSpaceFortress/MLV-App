@@ -1238,7 +1238,10 @@ def test_an_old_git_in_a_partial_clone_refuses_an_item_read_when_the_range_holds
     assert _reasons(ob.check_commits(src, f"{base}..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_MISSING_AT_COMMIT"]
     with pytest.raises(ob.GitError):
         ob.load_outbox_items(src, "HEAD")
-    assert ob._item_key(src, "HEAD", EDIT_ITEM) is None
+    # adversary A1 (adversary-3144d818.json): a refused read is a read failure, never "not an item" (None skipped the check).
+    with pytest.raises(ob.GitError) as caught:
+        ob._item_key(src, "HEAD", EDIT_ITEM)
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0.windows.4\n")
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
 
