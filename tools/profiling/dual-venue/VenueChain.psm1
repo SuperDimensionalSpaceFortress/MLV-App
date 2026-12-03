@@ -2677,13 +2677,16 @@ function Test-VenueBoundedJobReady { (Start-VenueBoundedJobCompile) -and ($null 
 # Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
 function Wait-VenueBoundedJobEmpty {
     param([Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs)
+    # r3 (adversary A1 on 2670eaa9): the clock is read before EVERY query, so no query is made past -BoundMs, and the wait ends once less than 1 ms is left (Start-Sleep's smallest wait):
+    # 2670eaa9 slept Max(1, Floor(left)) = 1 ms with 0.5 ms left and then queried the job past the bound.
     while ($true) {
+        if ([double](& $Clock) -gt $BoundMs) { return $false }
         $active = [MlvVenueBoundedJob]::Active($Job)
         if ($active -eq 0) { return ([double](& $Clock) -le $BoundMs) }
         if ($active -lt 0) { return $false }
         $leftMs = $BoundMs - [double](& $Clock)
-        if ($leftMs -le 0.0) { return $false }
-        Start-Sleep -Milliseconds ([int][Math]::Max(1.0, [Math]::Min(25.0, [Math]::Floor($leftMs))))
+        if ($leftMs -lt 1.0) { return $false }
+        Start-Sleep -Milliseconds ([int][Math]::Min(25.0, [Math]::Floor($leftMs)))
     }
 }
 

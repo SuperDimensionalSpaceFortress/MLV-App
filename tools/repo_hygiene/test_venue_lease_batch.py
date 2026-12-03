@@ -11265,6 +11265,63 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         self.assertIs(got["killConfirmed"], True, got)
         self.assertIn("root-suspended", got["gate"].split(","), f"the gate never saw the root suspended between its creation and its job assignment: {got}")
 
+    # r3 (adversary A1 on 2670eaa9): Wait-VenueBoundedJobEmpty on its own. The job type is the module's own source with a hook in Active() (the seam the orphan test uses in Create()), so
+    # every query records the call's clock when it is made; the hook returns the active count it is scripted to.
+    def job_wait(self, after_first_query_ms: str, counts: str, bound_ms: int) -> dict:
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{psq(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+            "$src = & $m { $script:VenueBoundedJobSource }\n"
+            "$anchor = 'public static long Active(IntPtr job) {'\n"
+            "if (-not $src.Contains($anchor)) { throw 'SEAM_ANCHOR_MISSING: the job type no longer has the Active() this seam hooks' }\n"
+            "Add-Type -TypeDefinition $src.Replace($anchor, 'public static Func<long> Hook; ' + $anchor + ' if (Hook != null) { return Hook(); }')\n"
+            "$global:sw = [Diagnostics.Stopwatch]::StartNew(); $global:offset = 0.0; $global:pin = $false\n"
+            f"$global:counts = @({counts}); $global:queries = [Collections.Generic.List[double]]::new()\n"
+            # the first clock read after the first query reads exactly after_first_query_ms (pinned at the read, so no harness overhead moves it); later reads run on from there
+            f"$clock = {{ $now = $global:sw.Elapsed.TotalMilliseconds; if ($global:pin) {{ $global:offset = {after_first_query_ms} - $now; $global:pin = $false }}; $now + $global:offset }}\n"
+            "[MlvVenueBoundedJob]::Hook = [Func[long]]{\n"
+            "  $global:queries.Add($global:sw.Elapsed.TotalMilliseconds + $global:offset)\n"
+            "  if ($global:queries.Count -eq 1) { $global:pin = $true }\n"
+            "  [long]$global:counts[[Math]::Min($global:queries.Count, $global:counts.Count) - 1]\n"
+            "}\n"
+            f"$r = & $m {{ param($c) Wait-VenueBoundedJobEmpty -Job ([IntPtr]::Zero) -Clock $c -BoundMs {bound_ms} }} $clock\n"
+            "[ordered]@{ confirmed = [bool]$r; queries = @($global:queries) } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return json.loads(p.stdout.strip().splitlines()[-1])
+
+    def test_r3_adversary_a1_no_job_query_is_made_past_the_cleanup_bound(self) -> None:
+        # the json's input: -CleanupWaitMs 100 and a job that still reads Active=1 when the cleanup clock reads 99.5 ms (here 99.9: the 1 ms sleep then lands past the bound on any
+        # timer). 2670eaa9 slept Max(1, Floor(0.1)) = 1 ms and queried the job again past the bound; here the clock is read before every query and the wait ends with less than 1 ms left.
+        got = self.job_wait("99.9", "1", 100)
+        self.assertIs(got["confirmed"], False, got)
+        self.assertGreaterEqual(len(got["queries"]), 1, f"the hooked job was never queried: {got}")
+        late = [q for q in got["queries"] if q > 100.0]
+        self.assertEqual(late, [], f"a job query was made past the 100 ms cleanup bound (adversary A1 on 2670eaa9): {got}")
+
+    def test_r3_a_job_that_empties_inside_the_bound_is_still_confirmed(self) -> None:
+        # the control: the clock untouched (0 ms after the first query), the job reads 1, 1, then 0: the wait keeps polling inside its bound and confirms
+        got = self.job_wait("0.0", "1, 1, 0", 5000)
+        self.assertIs(got["confirmed"], True, got)
+        self.assertEqual(len(got["queries"]), 3, got)
+        self.assertTrue(all(q <= 5000.0 for q in got["queries"]), got)
+
+    def test_r3_adversary_a2_a_start_hook_that_outputs_a_value_leaves_the_start_object_whole(self) -> None:
+        # the json's input (advisory A2 on 2670eaa9): warm job path, DvStartGate = { $true }, a child that exits 0 at once, -TimeoutSec 8 -CleanupWaitMs 3000. 2670eaa9 returned the
+        # hook's $true and the start object as one array, and the normal-exit reader (Get-DvExitCode, strict mode) threw on its .Handle; here the hook's output is discarded.
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            "& $dvr { $script:DvStartGate = { $true } }\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSec 8 -CleanupWaitMs 3000\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual((got["started"], got["timedOut"], got["exit"], got["killConfirmed"]), (True, False, 0, True), got)
+
     # r2 fix 2 (adversary A1 on ca536acd): the call's clock is the module's own seam (New-VenueBoundedClock) and DualVenueRunner's DvStartGate moves it past the allowance while the root
     # is suspended, so "the start was held up past the bound" is placed exactly, with no sleep
     FAKE_CLOCK = ("$global:fakeMs = 0.0\n"

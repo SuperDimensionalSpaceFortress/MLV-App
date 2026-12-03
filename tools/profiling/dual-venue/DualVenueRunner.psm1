@@ -428,7 +428,7 @@ function Start-DvGitInJob {
         $suspendedProcess = $m::ReadIntPtr($pi, 0); $suspendedThread = $m::ReadIntPtr($pi, 8); $childPid = $m::ReadInt32($pi, 16)
         $created = $true
         $proc = [System.Diagnostics.Process]::GetProcessById($childPid)
-        if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
+        if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }   # r3 (adversary A2 on 2670eaa9): a hook's output never joins the start object this function returns
         $step = 'DV_GIT_JOB_ASSIGN_FAILED'
         if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
         if ($null -ne $BeforeResume) {
@@ -458,7 +458,7 @@ function Start-DvGitInJob {
             # one unwatched): terminate it and everything in its job, close the streams and the Process, and report a typed failure. Never a null,
             # which would make the caller start another git beside this one.
             $detail = $_.Exception.Message
-            if ($null -ne $script:DvCleanupGate) { try { & $script:DvCleanupGate $childPid $suspendedProcess $Job } catch { $null = $_ } }
+            if ($null -ne $script:DvCleanupGate) { try { [void](& $script:DvCleanupGate $childPid $suspendedProcess $Job) } catch { $null = $_ } }
             try { if ($null -ne $proc) { $proc.Kill($true) } else { [System.Diagnostics.Process]::GetProcessById($childPid).Kill($true) } } catch { $null = $_ }
             [void]$Native::TerminateJobObject($Job, [uint32]1)
             try { if ($null -ne $proc) { [void]$proc.WaitForExit(5000) } } catch { $null = $_ }
@@ -559,7 +559,7 @@ function Invoke-DvGit {
         } else {
             try { $proc = [System.Diagnostics.Process]::Start($psi) }
             catch { return [pscustomobject]@{ exitCode = -1; bytes = [byte[]]@(); stderr = "DV_GIT_START_FAILED git could not be started: $($_.Exception.Message)" } }
-            if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
+            if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }
             # Everything git starts from here on is in the job. A child git started in the window before this call would escape it, but the
             # refusals below do not depend on the kill: a timeout or a straggler is exit -1 whether or not its processes could be killed.
             if ($job -ne [IntPtr]::Zero) { [void]$native::AssignProcessToJobObject($job, $proc.Handle) }
