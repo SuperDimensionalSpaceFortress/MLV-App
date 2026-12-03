@@ -709,6 +709,58 @@ TEST(BatchWorkerPool, AChildDiesWithTheWindowThatStartedIt)
     CloseHandle(child);
     ASSERT_TRUE(waited == WAIT_OBJECT_0);
 }
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A3): a rendered export is a child with an encoder of its own. Stopping
+ * the job (pause or cancel) ends both, and the job's slot is free only once both are gone, so the next job never starts
+ * beside an encoder that still writes. The child is this executable in "tree" mode (test_main.cpp). */
+TEST(BatchWorkerPool, StoppingAJobEndsItsEncoderBeforeTheSlotIsFree)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString jobFile = QDir(dir.path()).filePath(QStringLiteral("job.json"));
+    {
+        QFile file(jobFile);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write("{}");
+    }
+    qputenv("MLVAPP_TEST_BATCH_SLEEPER", "tree");
+    qputenv("MLVAPP_TEST_BATCH_EXE", QCoreApplication::applicationFilePath().toLocal8Bit());
+    BatchWorkerPool pool;
+    DWORD encoderPid = 0;
+    bool finished = false;
+    bool stoppedFlag = false;
+    QObject::connect(&pool, &BatchWorkerPool::jobEvent, [&](const QString &, const QJsonObject &event) {
+        if (event.value(QStringLiteral("event")).toString() == QStringLiteral("encoder"))
+            encoderPid = static_cast<DWORD>(event.value(QStringLiteral("pid")).toDouble());
+    });
+    QObject::connect(&pool, &BatchWorkerPool::jobFinished, [&](const QString &, int, bool stopped) {
+        finished = true;
+        stoppedFlag = stopped;
+    });
+    QString error;
+    const bool started = pool.start(QStringLiteral("tree"), jobFile, &error);
+    qunsetenv("MLVAPP_TEST_BATCH_SLEEPER");
+    qunsetenv("MLVAPP_TEST_BATCH_EXE");
+    ASSERT_TRUE(started);
+    QElapsedTimer timer;
+    timer.start();
+    while (!encoderPid && !finished && timer.elapsed() < 60000)
+        QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents | QEventLoop::AllEvents, 100);
+    ASSERT_TRUE(encoderPid != 0);
+    HANDLE encoder = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, encoderPid);
+    ASSERT_TRUE(encoder != nullptr);
+
+    pool.stop(QStringLiteral("tree"));
+    timer.restart();
+    while (!finished && timer.elapsed() < 30000) QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    const DWORD waited = WaitForSingleObject(encoder, 0); /* gone at the moment the slot was given back */
+    if (waited != WAIT_OBJECT_0) TerminateProcess(encoder, 1); /* never leave the RED case's orphan running */
+    CloseHandle(encoder);
+    ASSERT_TRUE(finished);
+    ASSERT_TRUE(stoppedFlag);
+    ASSERT_TRUE(waited == WAIT_OBJECT_0);
+    ASSERT_TRUE(pool.hasFreeSlot());
+}
 #endif
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG

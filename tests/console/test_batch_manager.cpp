@@ -734,3 +734,31 @@ TEST(BatchManager, JobIdsThatDifferOnlyInCaseAreOneJob)
     ASSERT_TRUE(bytes.contains( "\"id\": \"A\"" ));
     ASSERT_TRUE(!bytes.contains( "\"id\": \"a\"" ));
 }
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A4, the json's input with placeholder paths): a job whose id is "."
+ * is refused, and the cleanup after that refusal must not delete jobs/. (every queued job's document and receipts). */
+TEST(BatchManager, ARefusedJobWithAnUnsafeIdDeletesNothing)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/clips/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 0, &error ));
+    const QString document = m.store().jobFilePath( QStringLiteral("a") );
+    const QString receipt = QDir( store.path() ).filePath( QStringLiteral("jobs/a/clip1.marxml") );
+    ASSERT_TRUE(QDir().mkpath( QFileInfo( receipt ).absolutePath() ));
+    {
+        QFile f( receipt );
+        ASSERT_TRUE(f.open( QIODevice::WriteOnly ));
+        f.write( "<receipt/>" );
+    }
+    for( const QString &id : { QStringLiteral("."), QStringLiteral(".."), QStringLiteral("a/..") } )
+    {
+        error.clear();
+        ASSERT_TRUE(!m.addJob( cdngJob( id, QStringLiteral("C:/clips/B"), QStringLiteral("B"), QStringLiteral("D:/out") ), 0, &error ));
+        ASSERT_TRUE(!error.isEmpty());
+        ASSERT_TRUE(QFileInfo::exists( document ));
+        ASSERT_TRUE(QFileInfo::exists( receipt ));
+    }
+}

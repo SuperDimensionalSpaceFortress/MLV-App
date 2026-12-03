@@ -638,6 +638,67 @@ TEST(BatchWorkerPoolWiring, AUnixChildExitsWhenItsWindowIsGone)
     ASSERT_TRUE( main.contains( QStringLiteral( "::getppid()" ) ) );
 }
 
+// INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): nobody answers a dialog in --receipt-parity. Every dialog on its path
+// (open the clip, apply the receipt) is asked through reportUnattended first, and a receipt problem ends the run with exit 5.
+TEST(ReceiptParityWiring, NoDialogOpensOnTheUnattendedReceiptPath)
+{
+    const QString source = mainWindowSource();
+    const char *sites[] = { "bool MainWindow::importNewMlv(QString fileName)", "int MainWindow::openMlvForPreview(QString fileName)",
+                            "int MainWindow::openMlv( QString fileName )", "void MainWindow::deleteFileFromSession( void )",
+                            "void MainWindow::on_lineEditDarkFrameFile_textChanged(", "void MainWindow::on_lineEditLutName_textChanged(",
+                            "void MainWindow::focusPixelCheckAndInstallation()" };
+    for( const char *site : sites )
+    {
+        const QString body = functionBody( source, QString::fromLatin1( site ) );
+        ASSERT_TRUE( !body.isEmpty() );
+        const int dialogs = static_cast<int>( body.count( QStringLiteral( "QMessageBox::critical(" ) ) + body.count( QStringLiteral( "QMessageBox::warning(" ) )
+                                            + body.count( QStringLiteral( "QMessageBox::information(" ) ) );
+        const bool firstLine = body.indexOf( QStringLiteral( "reportUnattended(" ) ) >= 0
+            && ( body.indexOf( QStringLiteral( "QMessageBox msg;" ) ) < 0
+              || body.indexOf( QStringLiteral( "reportUnattended(" ) ) < body.indexOf( QStringLiteral( "QMessageBox msg;" ) ) );
+        ASSERT_TRUE( firstLine );
+        if( body.contains( QStringLiteral( "QMessageBox msg;" ) ) ) continue; // the early return covers the whole dialog
+        ASSERT_EQ( dialogs, static_cast<int>( body.count( QStringLiteral( "if( !reportUnattended(" ) ) ) );
+    }
+    const QString parity = functionBody( source, QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    const int scope = parity.indexOf( QStringLiteral( "UnattendedScope " ) );
+    ASSERT_TRUE( scope >= 0 && scope < parity.indexOf( QStringLiteral( "importNewMlv( clipPath );" ) ) );
+    const int refused = parity.indexOf( QStringLiteral( "return 5;" ), parity.indexOf( QStringLiteral( "setSliders( ACTIVE_RECEIPT, false );" ) ) );
+    ASSERT_TRUE( refused > 0 );
+    ASSERT_TRUE( refused < parity.indexOf( QStringLiteral( "getMlvProcessedFrame16(" ) ) );
+    for( const char *caller : { "int MainWindow::runHeadlessPlaybackProfile(", "int MainWindow::runGuiPlaybackSmoke(" } )
+    {
+        const QString body = functionBody( source, QString::fromLatin1( caller ) );
+        const int at = body.indexOf( QStringLiteral( "UnattendedScope " ) );
+        ASSERT_TRUE( at >= 0 && at < body.indexOf( QStringLiteral( "setSliders( ACTIVE_RECEIPT, false );" ) ) );
+    }
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A2): the parent watch polls, so an old worker can write for a moment after
+// its window died. Every worker holds a shared lock named by its window, and takes every other window's lock exclusively
+// before it exports anything; the encoder inherits the lock, so a surviving encoder counts as a surviving worker.
+TEST(BatchWorkerPoolWiring, AUnixWorkerWaitsForAnEarlierWindowsWorkers)
+{
+    auto read = []( const char *relative ) {
+        const QString path = repo_file_path( QString::fromLatin1( relative ) );
+        QFile file( path );
+        if( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString pool = read( "platform/qt/BatchWorkerPool.cpp" );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "QStringLiteral(\"MLVAPP_BATCH_WORKER_LOCK\")" ) ) );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "::kill( -child.pid, SIGKILL )" ) ) );
+    const QString main = read( "platform/qt/main.cpp" );
+    const QString watch = functionBody( main, QStringLiteral( "static void exitWithBatchParent()" ) );
+    ASSERT_TRUE( watch.contains( QStringLiteral( "takeBatchWorkerLock(" ) ) );
+    ASSERT_TRUE( watch.contains( QStringLiteral( "::setpgid( 0, 0 )" ) ) );
+    const QString lock = functionBody( main, QStringLiteral( "static bool takeBatchWorkerLock(" ) );
+    const int shared = lock.indexOf( QStringLiteral( "LOCK_SH" ) );
+    const int parentCheck = lock.indexOf( QStringLiteral( "::getppid()" ) );
+    const int exclusive = lock.indexOf( QStringLiteral( "LOCK_EX | LOCK_NB" ) );
+    ASSERT_TRUE( shared >= 0 && parentCheck > shared && exclusive > parentCheck );
+}
+
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code
 // outside the pump's Qt 6 branch names clone, and a Qt 5 build takes the inline route, so no session opens there.
 TEST(LookAssistAnalysisPumpWiring, AQt5BuildAnalysesInlineAndNeverClonesAnEvent)

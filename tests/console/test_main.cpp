@@ -12,6 +12,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QProcess>
 #include <QSettings>
 #include <QStringList>
 #include <QVariant>
@@ -60,6 +61,17 @@ static int run_pipeline_match_helper()
  * (--batch --job ... --progress-json) with MLVAPP_TEST_BATCH_SLEEPER set, and only sleeps. */
 static int run_batch_sleeper()
 {
+    /* r6 (adversary b5b3d699 A3): "tree" stands for a rendered export. This child starts its own child (the encoder),
+     * says its pid as a progress event, and sleeps; the encoder only sleeps. */
+    if (qgetenv("MLVAPP_TEST_BATCH_SLEEPER") == "tree") {
+        qputenv("MLVAPP_TEST_BATCH_SLEEPER", "1");
+        QProcess *encoder = new QProcess;
+        encoder->start(QString::fromLocal8Bit(qgetenv("MLVAPP_TEST_BATCH_EXE")), QStringList() << QStringLiteral("--batch"));
+        if (!encoder->waitForStarted(30000)) {
+            return 10;
+        }
+        std::cout << "{\"event\":\"encoder\",\"pid\":" << encoder->processId() << "}" << std::endl;
+    }
     QThread::sleep(120);
     return 0;
 }
