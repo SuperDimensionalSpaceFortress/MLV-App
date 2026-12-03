@@ -35098,12 +35098,16 @@ void MainWindow::on_toolButtonLumaVsSatReset_clicked()
 void MainWindow::on_actionNextFrame_triggered()
 {
     ui->horizontalSliderPosition->setValue( ui->horizontalSliderPosition->value() + 1 );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 iteration 2 (adversary 89b317d6 A1): a seek clamped to the current value emits no
+    // valueChanged, so every seek handler restarts the run itself (as Home and End do; a second restart changes no text)
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );
 }
 
 //Goto previous frame
 void MainWindow::on_actionPreviousFrame_triggered()
 {
     ui->horizontalSliderPosition->setValue( ui->horizontalSliderPosition->value() - 1 );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r2 iteration 2 (adversary 89b317d6 A1): as Next Frame
 }
 
 //Jump back one second (one clip-framerate's worth of frames, clamped to the slider range;
@@ -35114,6 +35118,7 @@ void MainWindow::on_actionSeekBackwardOneSecond_triggered()
     ui->horizontalSliderPosition->setValue( PlayerShortcutBinding::oneSecondSeekTarget(
         ui->horizontalSliderPosition->value(), getMlvFramerate( m_pMlvObject ), -1,
         ui->horizontalSliderPosition->minimum(), ui->horizontalSliderPosition->maximum() ) );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r2 iteration 2 (adversary 89b317d6 A1): Back 1 s at the start is a same-value seek
 }
 
 //Jump forward one second
@@ -35123,6 +35128,7 @@ void MainWindow::on_actionSeekForwardOneSecond_triggered()
     ui->horizontalSliderPosition->setValue( PlayerShortcutBinding::oneSecondSeekTarget(
         ui->horizontalSliderPosition->value(), getMlvFramerate( m_pMlvObject ), +1,
         ui->horizontalSliderPosition->minimum(), ui->horizontalSliderPosition->maximum() ) );
+    restartDropFrameRunCount( ui->actionPlay->isChecked() );   // r2 iteration 2 (adversary 89b317d6 A1): as Back 1 s, at the end
 }
 
 //Help > Keyboard Shortcuts: generated from the live actions (PlayerShortcutBinding.h)
