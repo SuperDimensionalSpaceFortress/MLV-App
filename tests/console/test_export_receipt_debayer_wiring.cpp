@@ -68,11 +68,19 @@ QString startExportAVFoundationBody()
         QStringLiteral("int MainWindow::askToSaveCurrentSession()"));
 }
 
+// IN-APP-BATCH-PROCESSING-1: the batch rendered export picks its debayer through the shared receipt engine
+// (ReceiptGradeApplier::applyDebayer). The switch is pinned there, and only while the rendered export still
+// calls it: an export that stops calling the shared engine is empty here and every pin below fails.
 QString batchRenderedExportBody()
 {
-    return functionBody(readRepoFile(QStringLiteral("src/batch/BatchRunner.cpp")),
+    const QString exportBody = functionBody(readRepoFile(QStringLiteral("src/batch/BatchRunner.cpp")),
         QStringLiteral("int BatchRunner::exportRenderedVideoFile("),
         QStringLiteral("int BatchRunner::run(const QString &inputPath, const QString &outputPath)"));
+    if (!exportBody.contains(QStringLiteral("ReceiptGradeApplier::applyDebayer( receipt, mlvObject );")))
+        return QString();
+    return functionBody(readRepoFile(QStringLiteral("src/batch/ReceiptGradeApplier.cpp")),
+        QStringLiteral("void ReceiptGradeApplier::applyDebayer("),
+        QStringLiteral("ReceiptGradeResult ReceiptGradeApplier::applyGrade("));
 }
 
 // The text between "case ReceiptSettings::<name>:" and the next case or default label (or the body end). Empty when

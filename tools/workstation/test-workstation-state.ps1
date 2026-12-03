@@ -4644,6 +4644,97 @@ if ($fnLoaded -and (Test-Has 'Invoke-PhaseImport' 'r7 import staging')) {
     $script:Failures.Clear()
 }
 
+# ---------------------------------------------------------------- MINI3-CUTOVER-CREDENTIAL-KEY-NONASCII-NAME-1 (successor of #844, r2 pass 6 A4)
+# A non-ASCII letter, mark or digit next to a credential core never hides the key. The name classifier (Get-CredentialKeyClass) split a key into parts with ASCII-only
+# classes, so 'alphaPwd', 'authEtat' (E acute) and '[eAuth]' (e acute) named no secret to the XML element, XML attribute pair and table header rules, which call the classifier
+# directly. Every row is DETECTED; the prose rows (no ':' / '=' after the word) stay unflagged, as before. The non-ASCII characters are built from code points so this file stays ASCII.
+if ($fnLoaded -and (Test-Has 'Get-CredentialHitLine' 'KEY-NONASCII-NAME-1') -and (Test-Has 'Test-CredentialNamePresent' 'KEY-NONASCII-NAME-1')) {
+    $naE = [string][char]0xE9; $naEu = [string][char]0xC9; $naAlpha = [string][char]0x3B1; $naAlphaU = [string][char]0x391; $naDe = [string][char]0x434; $naZhe = [string][char]0x416
+    $naComb = [string][char]0x301; $naCjk = [string][char]0x4E2D; $naArDigit = [string][char]0x663
+    $naRows = [ordered]@{
+        'Latin-1 letter after the core (ini)'                  = "password${naE}=hunter2"
+        'Latin-1 letter before the core (ini)'                 = "${naE}password=hunter2"
+        'Cyrillic letter inside the run (YAML)'                = "db${naDe}password: hunter2"
+        'Greek letter before api_key (YAML)'                   = "${naAlpha}api_key: hunter2"
+        'combining mark before _token (ini)'                   = "a${naComb}_token=hunter2"
+        'r2 pass 6 A4 input: decoded é after the core'    = '{"passwordé":"hunter2"}'
+        'decoded é before Auth (JSON)'                    = '{"éAuth": "hunter2"}'
+        'Cyrillic capital before Pwd (ini)'                    = "${naZhe}Pwd=hunter2"
+        'Greek letter before Pwd (XML element)'                = "<${naAlpha}Pwd>hunter2</${naAlpha}Pwd>"
+        'Latin-1 capital after auth (XML element)'             = "<auth${naEu}tat>hunter2</auth${naEu}tat>"
+        'combining mark before pwd (XML element)'              = "<x${naComb}pwd>hunter2</x${naComb}pwd>"
+        'Greek letter before Auth (XML attribute pair)'        = "<add key=""${naAlpha}Auth"" value=""hunter2"" />"
+        'Latin-1 capital after auth (XML attribute pair)'      = "<add key=""auth${naEu}tat"" value=""hunter2"" />"
+        'decoded &#233; before Auth (XML attribute pair)'      = '<add key="&#233;Auth" value="hunter2" />'
+        'CJK letter before Pwd (XML attribute pair)'           = "<add name=""${naCjk}Pwd"" value=""hunter2"" />"
+        'Arabic-Indic digit after auth (XML attribute pair)'   = "<add key=""auth${naArDigit}"" value=""hunter2"" />"
+        'Latin-1 letter before Auth (table header)'            = "[${naE}Auth]`nkey = hunter2"
+        'Latin-1 capital after auth (table header)'            = "[auth${naEu}tat]`nkey = hunter2"
+        'Greek capital before Auth (table header)'             = "[${naAlphaU}Auth]`nkey = hunter2"
+        'decoded é before Auth (quoted table header)'     = "[""éAuth""]`nkey = hunter2"
+        # a case-insensitive '[^\x00-\x7F]' does not match these two: .NET folds U+212A to 'k' and U+0130 to 'i' (the r1 differential found it)
+        'Kelvin sign U+212A after auth (XML attribute pair)'   = "<add key=""auth$([char]0x212A)"" value=""hunter2"" />"
+        'dotted capital I U+0130 before Pwd (table header)'    = "[$([char]0x130)Pwd]`nkey = hunter2"
+        'dotted capital I U+0130 after auth (ini)'             = "auth$([char]0x130)=hunter2"
+        # r1 adversary A1 (introduced by r1's Unicode key run): the key START decides the value framing. A run that took the accented letter started the key right after
+        # '{', read the line as a flow element and cut the value at ',' ('null', exempt). The key starts after the non-ASCII letter, as on the base: the value is 'null,hunter2'.
+        'r1 A1: accented letter after an unclosed { (ini)'     = "[DEFAULT]`n{${naE}auth=null,hunter2"
+        'r1 A1: accented letter after a closed { (ini)'        = "{${naE}auth=null,hunter2}"
+        'r1 A1 sibling: segment after an accent in the suffix' = "{author/x${naE}auth=null,hunter2"
+        'r1 A1 sibling: Greek letter after a , in braces'      = "{a=1,${naAlpha}Pwd=null,hunter2"
+    }
+    foreach ($nk in $naRows.Keys) {
+        $nt = $naRows[$nk]
+        $nh = Get-CredentialHitLine $nt
+        Assert-That ($nh -gt 0) "KEY-NONASCII-NAME-1: $nk is a credential" "hitLine=$nh"
+        Assert-That (Test-CredentialNamePresent $nt) "KEY-NONASCII-NAME-1: $nk names a secret to the Import role guard"
+    }
+    # prose that merely contains a core and has no ':' / '=' after it is not a key/value hit (unchanged)
+    $naProse = [ordered]@{
+        'accented word before auth'   = "the ${naE}auth is long"
+        'accented word after password' = "the password${naE} is long"
+        'Greek word before Auth'      = "the ${naAlpha}Auth header is set"
+        'accented word then authority' = "caf${naE} authority"
+    }
+    foreach ($nk in $naProse.Keys) {
+        $nh = Get-CredentialHitLine $naProse[$nk]
+        Assert-That ($nh -eq 0) "KEY-NONASCII-NAME-1 prose: $nk is not a key/value hit" "hitLine=$nh"
+    }
+    # DIFFERENTIAL (generated, seeded): random mixes of ASCII and non-ASCII letters and marks around each credential core, in six key forms. Oracle: the core is present
+    # and followed by ':' / '=' (or is an XML element / naming attribute / table header name), so the text is a credential. For the PART cores ('auth', 'pwd'), whose
+    # ASCII-lowercase neighbours make another word by design ('author', 'xauth'), the character right next to the core is non-ASCII; every other position is any mix.
+    $naRng = [System.Random]::new(20261202)
+    $naAscii = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    $naNon = @(0xE9, 0xC9, 0xF1, 0xFC, 0xDF, 0xF8, 0x3B1, 0x3A9, 0x434, 0x416, 0x4E2D, 0x627, 0x301, 0x308, 0x663, 0x1F0, 0x212A, 0x130, 0xFF41, 0xB2) | ForEach-Object { [string][char]$_ }
+    $naPick = { param([bool]$NonOnly) if ($NonOnly -or $naRng.Next(2) -eq 0) { $naNon[$naRng.Next($naNon.Count)] } else { [string]$naAscii[$naRng.Next($naAscii.Length)] } }
+    $naRun = { param([int]$Len, [bool]$NearCoreNonAscii, [bool]$Before) $s = [System.Text.StringBuilder]::new(); for ($i = 0; $i -lt $Len; $i++) { $near = $(if ($Before) { $i -eq $Len - 1 } else { $i -eq 0 }); [void]$s.Append((& $naPick ($NearCoreNonAscii -and $near))) }; $s.ToString() }
+    $naCores = @(@('password', $false), @('Passwd', $false), @('secret', $false), @('credential', $false), @('apikey', $false), @('api_key', $false), @('privateKey', $false), @('access.key', $false), @('token', $false), @('auth', $true), @('Auth', $true), @('pwd', $true), @('Pwd', $true))
+    $naForms = [ordered]@{
+        'ini'         = { param($k) $k + '=hunter2' }
+        'yaml'        = { param($k) $k + ': hunter2' }
+        'json'        = { param($k) '{"' + $k + '": "hunter2"}' }
+        'xml element' = { param($k) '<' + $k + '>hunter2</' + $k + '>' }
+        'xml pair'    = { param($k) '<add key="' + $k + '" value="hunter2" />' }
+        'table'       = { param($k) '[' + $k + "]`nkey = hunter2" }
+    }
+    $naMiss = [System.Collections.Generic.List[string]]::new(); $naN = 0
+    foreach ($nc in $naCores) {
+        foreach ($nf in $naForms.Keys) {
+            for ($t = 0; $t -lt 4; $t++) {
+                # at least one non-ASCII character next to or around the core in every key (that is what the card is about)
+                $pl = $naRng.Next(0, 4); $sl = $naRng.Next(0, 4); if ($pl + $sl -eq 0) { $pl = 1 }
+                $pre = & $naRun $pl $nc[1] $true; $suf = & $naRun $sl $nc[1] $false
+                if (-not ([regex]::IsMatch($pre + $suf, '[^\x00-\x7F]'))) { $pre = $naNon[$naRng.Next($naNon.Count)] + $pre }
+                $key = $pre + $nc[0] + $suf
+                $txt = & $naForms[$nf] $key
+                $naN++
+                if ((Get-CredentialHitLine $txt) -le 0) { $naMiss.Add("$nf '" + (($key.ToCharArray() | ForEach-Object { if ([int]$_ -gt 0x7E) { '\u{0:x4}' -f [int]$_ } else { [string]$_ } }) -join '') + "'") }
+            }
+        }
+    }
+    Assert-That ($naMiss.Count -eq 0 -and $naN -eq 312) "KEY-NONASCII-NAME-1 differential: every one of $naN generated non-ASCII-neighbour keys is a credential" "missed=$($naMiss.Count) first: $((@($naMiss) | Select-Object -First 8) -join '; ')"
+}
+
 $gb = Invoke-Setup (New-Scratch 'home-bogus') @('-Phase', 'Bogus', '-StateRoot', (New-Scratch 'state-bogus'), '-Workspace', (New-Scratch 'ws-bogus'))
 Assert-That ($gb.Exit -eq 64 -and $gb.Out -match "Unknown phase 'Bogus'") 'phases: an unknown phase exits 64 (it used to exit 1: Write-Error under ErrorActionPreference Stop threw before the exit)' "exit=$($gb.Exit)`n$($gb.Out)"
 

@@ -460,7 +460,32 @@ typedef struct
     int allocated_bytes_valid;
     uint64_t allocated_bytes;
     int skip_code;
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this export run's GPU Dual-ISO recon configure outcome (all 0 when
+     * the run never reached the configure decision: CPU-only, skipped, backend unavailable). configure_evaluated:
+     * the decision was reached. cache_hit: evaluated and no configure call was made (set_iso_pattern, set_clip,
+     * set_luts or set_reduced_iso_notch). set_iso_pattern / set_luts / set_reduced_iso_notch: that call was made.
+     * set_clip_reason: llrpGpuReconSetClipReason_t (NONE when set_clip was not called). configure_failed: a
+     * configure call made by this run returned non-zero. */
+    int configure_evaluated;
+    int cache_hit;
+    int set_iso_pattern;
+    int set_clip_reason;
+    int set_luts;
+    int configure_failed;
+    int set_reduced_iso_notch;
 } llrpGpuExportTelemetry_t;
+
+/* Why a GPU recon run called set_clip. The numbers are fixed (the export profile JSON writes each one's name):
+ * append only. */
+typedef enum
+{
+    LLRP_GPU_RECON_SET_CLIP_REASON_NONE = 0,
+    LLRP_GPU_RECON_SET_CLIP_REASON_FIRST = 1,
+    LLRP_GPU_RECON_SET_CLIP_REASON_DIMS = 2,
+    LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN = 3,
+    LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS = 4,
+    LLRP_GPU_RECON_SET_CLIP_REASON_COUNT = 5
+} llrpGpuReconSetClipReason_t;
 
 typedef enum
 {

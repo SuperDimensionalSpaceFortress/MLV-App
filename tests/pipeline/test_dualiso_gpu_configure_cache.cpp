@@ -256,6 +256,303 @@ TEST(DualIsoGpuConfigureCache, ClipGeometryInputsForceSetClipAndSetLuts)
     ASSERT_EQ(1u, d.setLuts);
 }
 
+// EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 (T1): the export route's own configure outcome, per run, read back
+// through llrpGetLastGpuExportTelemetry. --batch has no MainWindow, so the recon event logger is never installed
+// there, and the process-wide set_clip / set_luts / set_iso_pattern counts are cumulative and shared with playback:
+// before this card no export artifact could say whether the configure cache fired. Driven through the real
+// llrawproc_gpu_export_try_trusted on the in-process fake (llrpGpuExportTryTrustedProbeForTesting).
+extern "C" int llrpGpuExportTryTrustedProbeForTesting(const llrpGpuPlaybackReconState_t * state,
+                                                      const uint16_t * raw_input_bayer14,
+                                                      size_t raw_image_size,
+                                                      uint16_t * output_bayer16);
+
+namespace
+{
+
+// The trusted export route's opt-ins (llrawproc_gpu_export_enabled / _trusted_enabled), cleared on exit.
+struct ExportTrustedEnvScope
+{
+    explicit ExportTrustedEnvScope(bool enabled = true)
+    {
+        if (enabled)
+        {
+            qputenv("MLVAPP_GPU_EXPORT", QByteArray("1"));
+            qputenv("MLVAPP_GPU_EXPORT_TRUSTED", QByteArray("1"));
+        }
+        else
+        {
+            qunsetenv("MLVAPP_GPU_EXPORT");
+            qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        }
+    }
+    ~ExportTrustedEnvScope()
+    {
+        qunsetenv("MLVAPP_GPU_EXPORT");
+        qunsetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+    }
+};
+
+struct ExportRun
+{
+    int used;
+    llrpGpuExportTelemetry_t t;
+};
+
+ExportRun exportRun(const llrpGpuPlaybackReconState_t & state)
+{
+    std::vector<uint16_t> input(size_t(state.width) * size_t(state.height), 100);
+    std::vector<uint16_t> output(input.size());
+    ExportRun r = {};
+    r.used = llrpGpuExportTryTrustedProbeForTesting(&state, input.data(), input.size() * sizeof(uint16_t),
+                                                    output.data());
+    llrpGetLastGpuExportTelemetry(&r.t);
+    return r;
+}
+
+void printExportRun(const char * label, const ExportRun & r)
+{
+    std::printf("[export-recon-cache] %s: used=%d attempted=%d evaluated=%d hit=%d set_iso_pattern=%d "
+                "set_clip_reason=%d set_luts=%d notch=%d failed=%d\n",
+                label, r.used, r.t.attempted, r.t.configure_evaluated, r.t.cache_hit, r.t.set_iso_pattern,
+                r.t.set_clip_reason, r.t.set_luts, r.t.set_reduced_iso_notch, r.t.configure_failed);
+}
+
+void assertNoConfigureOutcome(const ExportRun & r)
+{
+    ASSERT_EQ(0, r.t.configure_evaluated);
+    ASSERT_EQ(0, r.t.cache_hit);
+    ASSERT_EQ(0, r.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, r.t.set_clip_reason);
+    ASSERT_EQ(0, r.t.set_luts);
+    ASSERT_EQ(0, r.t.set_reduced_iso_notch);
+    ASSERT_EQ(0, r.t.configure_failed);
+}
+
+} // namespace
+
+// T1 a-e: first run, identical run, pattern-only change, dims change, levels change.
+TEST(DualIsoGpuConfigureCache, TheExportTelemetryNamesEachRunsConfigureOutcome)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+
+    // a. a fresh backend: the full configure, set_clip reason "first"
+    const ExportRun first = exportRun(configureState(1));
+    printExportRun("first", first);
+    ASSERT_EQ(1, first.used);
+    ASSERT_EQ(1, first.t.attempted);
+    ASSERT_EQ(1, first.t.configure_evaluated);
+    ASSERT_EQ(0, first.t.cache_hit);
+    ASSERT_EQ(0, first.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_FIRST, first.t.set_clip_reason);
+    ASSERT_EQ(1, first.t.set_luts);
+    ASSERT_EQ(0, first.t.configure_failed);
+
+    // b. the same state again: a cache hit, no configure call
+    const uint64_t clipBefore = llrpGpuPlaybackReconSetClipCount();
+    const uint64_t lutsBefore = llrpGpuPlaybackReconSetLutsCount();
+    const uint64_t patternBefore = llrpGpuPlaybackReconSetIsoPatternCount();
+    const ExportRun hit = exportRun(configureState(2));
+    printExportRun("hit", hit);
+    ASSERT_EQ(1, hit.used);
+    ASSERT_EQ(1, hit.t.configure_evaluated);
+    ASSERT_EQ(1, hit.t.cache_hit);
+    ASSERT_EQ(0, hit.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, hit.t.set_clip_reason);
+    ASSERT_EQ(0, hit.t.set_luts);
+    ASSERT_EQ(0, hit.t.configure_failed);
+    ASSERT_EQ(clipBefore, llrpGpuPlaybackReconSetClipCount());
+    ASSERT_EQ(lutsBefore, llrpGpuPlaybackReconSetLutsCount());
+    ASSERT_EQ(patternBefore, llrpGpuPlaybackReconSetIsoPatternCount());
+
+    // c. only is_bright moves: one set_iso_pattern, no set_clip, no set_luts
+    llrpGpuPlaybackReconState_t pattern = configureState(3);
+    pattern.is_bright[1] = 0;
+    pattern.is_bright[3] = 1;
+    const ExportRun patternRun = exportRun(pattern);
+    printExportRun("pattern", patternRun);
+    ASSERT_EQ(1, patternRun.used);
+    ASSERT_EQ(1, patternRun.t.configure_evaluated);
+    ASSERT_EQ(0, patternRun.t.cache_hit);
+    ASSERT_EQ(1, patternRun.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, patternRun.t.set_clip_reason);
+    ASSERT_EQ(0, patternRun.t.set_luts);
+    ASSERT_EQ(0, patternRun.t.configure_failed);
+
+    // d. width/height move: set_clip reason "dims" and the LUT upload with it
+    const ExportRun dims = exportRun(configureState(4, 8, 4));
+    printExportRun("dims", dims);
+    ASSERT_EQ(1, dims.used);
+    ASSERT_EQ(1, dims.t.configure_evaluated);
+    ASSERT_EQ(0, dims.t.cache_hit);
+    ASSERT_EQ(0, dims.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_DIMS, dims.t.set_clip_reason);
+    ASSERT_EQ(1, dims.t.set_luts);
+    ASSERT_EQ(0, dims.t.configure_failed);
+
+    // e. white_level moves at the same dims: set_clip reason "levels" and the LUT upload with it
+    llrpGpuPlaybackReconState_t levels = configureState(5, 8, 4);
+    levels.white_level = 60000;
+    const ExportRun levelsRun = exportRun(levels);
+    printExportRun("levels", levelsRun);
+    ASSERT_EQ(1, levelsRun.used);
+    ASSERT_EQ(1, levelsRun.t.configure_evaluated);
+    ASSERT_EQ(0, levelsRun.t.cache_hit);
+    ASSERT_EQ(0, levelsRun.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS, levelsRun.t.set_clip_reason);
+    ASSERT_EQ(1, levelsRun.t.set_luts);
+    ASSERT_EQ(0, levelsRun.t.configure_failed);
+}
+
+// T1 f: a skipped export (GPU export disabled) reports no configure outcome, and a skip right after a GPU run does
+// not keep the previous run's outcome.
+TEST(DualIsoGpuConfigureCache, ASkippedExportReportsNoConfigureOutcome)
+{
+    FakeBackendScope scope;
+    {
+        ExportTrustedEnvScope env;
+        const ExportRun gpu = exportRun(configureState(1));
+        ASSERT_EQ(1, gpu.used);
+        ASSERT_EQ(1, gpu.t.configure_evaluated);
+    }
+    ExportTrustedEnvScope disabled(false);
+    const ExportRun skipped = exportRun(configureState(2));
+    printExportRun("disabled", skipped);
+    ASSERT_EQ(0, skipped.used);
+    ASSERT_EQ(0, skipped.t.attempted);
+    ASSERT_EQ((int)LLRP_GPU_EXPORT_SKIP_DISABLED, skipped.t.skip_code);
+    assertNoConfigureOutcome(skipped);
+}
+
+// T1 g: a playback-route recon on the same thread between two export frames leaves the export telemetry alone, and
+// the next export frame reports only its own run (here: the playback moved the backend's pattern, so the export
+// frame pays a set_iso_pattern although its state equals the previous export frame's).
+TEST(DualIsoGpuConfigureCache, APlaybackReconBetweenExportFramesDoesNotChangeTheExportTelemetry)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+    ASSERT_EQ(1, exportRun(configureState(1)).used);
+    const ExportRun hit = exportRun(configureState(2));
+    ASSERT_EQ(1, hit.t.cache_hit);
+
+    llrpGpuPlaybackReconState_t playback = configureState(3);
+    playback.is_bright[1] = 0;
+    playback.is_bright[3] = 1;
+    ASSERT_EQ(1, runState(playback));
+
+    llrpGpuExportTelemetry_t afterPlayback = {};
+    llrpGetLastGpuExportTelemetry(&afterPlayback);
+    ASSERT_EQ(1, afterPlayback.configure_evaluated);
+    ASSERT_EQ(1, afterPlayback.cache_hit);
+    ASSERT_EQ(0, afterPlayback.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, afterPlayback.set_clip_reason);
+    ASSERT_EQ(0, afterPlayback.set_luts);
+
+    const ExportRun next = exportRun(configureState(4));
+    printExportRun("after-playback", next);
+    ASSERT_EQ(1, next.used);
+    ASSERT_EQ(1, next.t.configure_evaluated);
+    ASSERT_EQ(0, next.t.cache_hit);
+    ASSERT_EQ(1, next.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, next.t.set_clip_reason);
+    ASSERT_EQ(0, next.t.set_luts);
+}
+
+// T1 h: a refused configure. The fake's set_iso_pattern refuses a pattern value other than 0/1 (its failure seam);
+// run_backend then configures in full through set_clip (reason "pattern"). Both calls are recorded and the refusal is
+// configure_failed.
+TEST(DualIsoGpuConfigureCache, ARefusedSetIsoPatternIsAConfigureFailureThatFallsBackToSetClip)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+    ASSERT_EQ(1, exportRun(configureState(1)).used);
+    llrpGpuPlaybackReconState_t refused = configureState(2);
+    refused.is_bright[1] = 2;
+    const ExportRun r = exportRun(refused);
+    printExportRun("refused-pattern", r);
+    ASSERT_EQ(1, r.t.attempted);
+    ASSERT_EQ(1, r.t.configure_evaluated);
+    ASSERT_EQ(0, r.t.cache_hit);
+    ASSERT_EQ(1, r.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN, r.t.set_clip_reason);
+    ASSERT_EQ(0, r.t.set_luts);
+    ASSERT_EQ(1, r.t.configure_failed);
+}
+
+// Adversary pass a6c336c1 A1: the reduced-ISO notch flag is configure work too. A reduced playback run tells the
+// backend notch=1; the next export run on the same clip and LUTs tells it notch=0. That run is not a cache hit.
+TEST(DualIsoGpuConfigureCache, AnExportRunThatTellsTheNotchFlagIsNotACacheHit)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+    llrpGpuPlaybackReconState_t s = configureState(1);
+    std::vector<uint16_t> input(16, 100);
+    int rc = -99;
+    ASSERT_EQ(1, llrpGpuPlaybackReconRunReducedNotchProbeForTesting(&s, input.data(),
+                                                                     input.size() * sizeof(uint16_t), &rc));
+    ASSERT_EQ(0, rc);
+    uint64_t notchSetsBefore = 0;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(nullptr, nullptr, nullptr, &notchSetsBefore);
+
+    const ExportRun r = exportRun(configureState(2));
+    printExportRun("notch", r);
+    uint64_t notchSetsAfter = 0;
+    llrpFakeGpuBackendReducedIsoNotchStateForTesting(nullptr, nullptr, nullptr, &notchSetsAfter);
+    ASSERT_EQ(notchSetsBefore + 1u, notchSetsAfter);
+    ASSERT_EQ(1, r.used);
+    ASSERT_EQ(1, r.t.configure_evaluated);
+    ASSERT_EQ(0, r.t.set_iso_pattern);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_NONE, r.t.set_clip_reason);
+    ASSERT_EQ(0, r.t.set_luts);
+    ASSERT_EQ(1, r.t.set_reduced_iso_notch);
+    ASSERT_EQ(0, r.t.cache_hit);
+    ASSERT_EQ(0, r.t.configure_failed);
+
+    // and the next identical export run tells nothing: a hit
+    const ExportRun again = exportRun(configureState(3));
+    ASSERT_EQ(0, again.t.set_reduced_iso_notch);
+    ASSERT_EQ(1, again.t.cache_hit);
+}
+
+// Adversary pass a6c336c1 A2: the recon event logger runs after the unlock, inside the export's run. A logger that runs
+// a playback recon there (a nested run_backend on the same thread) must not replace the export run's own outcome.
+namespace
+{
+int g_nestedPlaybackRuns = 0;
+void runPlaybackInsideLogger(const char * line)
+{
+    (void)line;
+    llrpSetGpuReconEventLogger(nullptr);
+    ++g_nestedPlaybackRuns;
+    (void)runState(configureState(2));
+}
+} // namespace
+
+TEST(DualIsoGpuConfigureCache, APlaybackRunInsideTheEventLoggerDoesNotReplaceTheExportOutcome)
+{
+    FakeBackendScope scope;
+    ExportTrustedEnvScope env;
+    g_nestedPlaybackRuns = 0;
+    llrpSetGpuReconEventLogger(&runPlaybackInsideLogger);
+    const ExportRun r = exportRun(configureState(1));
+    llrpSetGpuReconEventLogger(nullptr);
+    printExportRun("nested-logger", r);
+    ASSERT_EQ(1, g_nestedPlaybackRuns);
+    ASSERT_EQ(1, r.used);
+    ASSERT_EQ(1, r.t.configure_evaluated);
+    ASSERT_EQ(0, r.t.cache_hit);
+    ASSERT_EQ((int)LLRP_GPU_RECON_SET_CLIP_REASON_FIRST, r.t.set_clip_reason);
+    ASSERT_EQ(1, r.t.set_luts);
+}
+
+// T1: the set_clip reason codes are fixed numbers (the export profile JSON writes their names): append-only.
+static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_NONE == 0, "set_clip reasons are append-only");
+static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_FIRST == 1, "set_clip reasons are append-only");
+static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_DIMS == 2, "set_clip reasons are append-only");
+static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN == 3, "set_clip reasons are append-only");
+static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS == 4, "set_clip reasons are append-only");
+static_assert(LLRP_GPU_RECON_SET_CLIP_REASON_COUNT == 5, "set_clip reasons are append-only");
+
 // A recreated backend (device-loss recovery, DLL reload, a new session) holds nothing: it is configured in full again.
 TEST(DualIsoGpuConfigureCache, ARecreatedBackendIsConfiguredInFullAgain)
 {
