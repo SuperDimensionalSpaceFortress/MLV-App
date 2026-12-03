@@ -6578,6 +6578,10 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, self.log("look_assist_enabled=0 reason=transform (upside down) p=C:/x look_assist_enabled /y look_assist_flavor=none (C:/b/MainWindow.cpp:1)"),
              "NOT_HONOURED", "text cut at its location"),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/a b=c look_assist_enabled d/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
+            # r4 pass 9 A1 (its input): a location path that itself holds ' (' is one span (it opens at the first ' (' after the last '=' or quote), so its
+            # whole word stays path text; a field-shaped mention inside it still counts
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/b (x) look_assist_enabled:1 /y/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
             # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
             (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
              "NOT_HONOURED", "text cut at its location"),
@@ -6690,6 +6694,9 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0 (C:/a b=c look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 (C:/a 'b look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 p=C:/x look_assist_enabled /y (C:/b/x.cpp:1)", False, "named 2 times"),
+            # r4 pass 9 A1 (its input): a location path that holds ' (' is one span, so its whole word stays path text
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files (x)/MainWindow.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/b (x) look_assist_enabled:1 /y/x.cpp:1)", False, "named 2 times"),
             # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
@@ -6779,11 +6786,13 @@ class LookAssistEvidenceTests(unittest.TestCase):
                         start -= 1
                     path = any(c in "/\\" for c in text[start:at]) or nxt in ("/", "\\")
                     # r3 pass 7 A1, narrowed by r4 (pass 8 A2): or a whole word of a path with spaces -- whitespace on both sides, inside the final
-                    # location span (from the last ' (' to a closing ':<digits>)' that ends the text, holding no '=', U+001A or quote), with a '/' or
-                    # '\\' between the span's '(' and the mention and another between the mention and the span's ':'
-                    open_ = text.rfind(" (")
+                    # location span (from the FIRST ' (' after the last '=', U+001A or quote to a closing ':<digits>)' that ends the text; r4 pass 9 A1:
+                    # never the last ' (', which cuts a path holding ' (' in two), with a '/' or '\\' between the span's '(' and the mention and another
+                    # between the mention and the span's ':'
+                    bad = max((i for i, c in enumerate(text) if c in "=\x1a\"'"), default=-1)
+                    open_ = text.find(" (", bad + 1)
                     tail = re.search(r":[0-9]+\)\Z", text)
-                    if (not path and open_ >= 0 and at > open_ + 1 and tail is not None and not any(c in "=\x1a\"'" for c in text[open_:])
+                    if (not path and open_ >= 0 and at > open_ + 1 and tail is not None
                             and prev.isspace() and nxt.isspace()):
                         path = any(c in "/\\" for c in text[open_ + 2:at]) and any(c in "/\\" for c in text[end:tail.start()])
                     if nxt in ("", "=", ")", "\x1a") or not path:
@@ -6792,9 +6801,11 @@ class LookAssistEvidenceTests(unittest.TestCase):
             return n
 
         rng = random.Random(20261203)
-        pieces = ["/", "\\", key, key.upper(), "Look_Assist_Enabled", "-", ".", " ", "x", "=1", "_", "d"]
+        # r4 pass 9 A1: " (x)" puts a ' (' inside the location path itself
+        pieces = ["/", "\\", key, key.upper(), "Look_Assist_Enabled", "-", ".", " ", "x", "=1", "_", "d", " (x)"]
         paths = ["C:/build/" + "".join(rng.choice(pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
-        paths += ["C:/build/look_assist_enabled-build", "C:/b/x-look_assist_enabled-y", "C:/b/look_assist_enabled=1/x", "C:/b/look_assist_enabled files"]
+        paths += ["C:/build/look_assist_enabled-build", "C:/b/x-look_assist_enabled-y", "C:/b/look_assist_enabled=1/x", "C:/b/look_assist_enabled files",
+                  "C:/build/my look_assist_enabled files (x)", "C:/b (x) look_assist_enabled y"]
         body = "look_assist_enabled=0 look_assist_flavor=none"
         locs = [f" ({p}/MainWindow.cpp:10716)" for p in paths]
         gui_lines = ["interaction_trace event=gui_smoke.visual_state " + body + loc for loc in locs]

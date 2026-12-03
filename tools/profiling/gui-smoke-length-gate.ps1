@@ -758,18 +758,20 @@ function Test-GuiSmokePathMention {
     }
     # r4 (adversary pass 8 A2, its input: `look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none`): r3's scan for a
     # separator on each side crossed field boundaries and erased a field-shaped body mention. The whole-word rule now holds ONLY inside the line's final
-    # Qt location span (Test-DvLocationWordMention in DualVenueRunner.psm1 states the same five conditions): the line ends with `:<ASCII digits>)`, the
-    # mention starts after the LAST ' (', that span holds no '=', U+001A, '"' or "'", whitespace sits on both sides of the mention, and a '/' or '\'
-    # sits between the span's '(' and the mention and another between the mention and the tail's ':'.
+    # Qt location span (Test-DvLocationWordMention in DualVenueRunner.psm1 states the same four conditions): the line ends with `:<ASCII digits>)`, the
+    # mention starts inside the span that opens at the FIRST ' (' after the line's last '=', U+001A, '"' or "'" (r4 pass 9 A1: a path that itself holds
+    # ' (' stays one span), whitespace sits on both sides of the mention, and a '/' or '\' sits between the span's '(' and the mention and another
+    # between the mention and the tail's ':'.
     if ($At -lt 1 -or -not [char]::IsWhiteSpace($Text[$At - 1]) -or -not [char]::IsWhiteSpace($Text[$end])) { return $false }
-    $open = $Text.LastIndexOf(' (', [StringComparison]::Ordinal)
-    if ($open -lt 0 -or $At -le $open + 1) { return $false }
     $last = $Text.Length - 1
     if ([int]$Text[$last] -ne 41) { return $false }
     $colon = $last - 1
     while ($colon -gt $end -and [int]$Text[$colon] -ge 48 -and [int]$Text[$colon] -le 57) { $colon-- }
     if ($colon -ge $last - 1 -or [int]$Text[$colon] -ne 58) { return $false }
-    for ($k = $open; $k -le $last; $k++) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { return $false } }
+    $bad = -1
+    for ($k = $last; $k -ge 0; $k--) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { $bad = $k; break } }
+    $open = $Text.IndexOf(' (', $bad + 1, [StringComparison]::Ordinal)
+    if ($open -lt 0 -or $At -le $open + 1) { return $false }
     $left = $false
     for ($k = $open + 2; $k -lt $At; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break } }
     if (-not $left) { return $false }
