@@ -3487,3 +3487,48 @@ TEST(PlaybackInfoLabel, DfCountR2I1ARestartedRunThatRegrowsToTheCachedCountStill
     ASSERT_FALSE(stop.contains(QStringLiteral("m_dropFrameRunGeneration")));
     ASSERT_FALSE(functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)")).contains(QStringLiteral("m_dropFrameRunGeneration")));
 }
+
+// r2 iteration 2 (adversary pass 5 A1 on 89b317d6, introduced major): 50-frame 24 fps clip, DF on, 8 dropped, Stop with Cut In 1
+// (slider 0, the run kept), then Back 1 Second: the target clamps to 0, setValue emits no valueChanged, and the stopped overlay kept
+// "DF on (8 dropped)" instead of "DF on". The same holds for Next/Previous Frame and Forward 1 Second at the clip's ends. Every
+// user seek handler that moves the slider restarts the run in its own body, after its setValue (as Home, End and Stop do).
+TEST(PlaybackInfoLabel, DfCountR2I2AEverySeekHandlerRestartsTheRunItself)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    for ( const char *slot : { "void MainWindow::on_actionNextFrame_triggered()",
+                               "void MainWindow::on_actionPreviousFrame_triggered()",
+                               "void MainWindow::on_actionSeekBackwardOneSecond_triggered()",
+                               "void MainWindow::on_actionSeekForwardOneSecond_triggered()" } )
+    {
+        const QString body = functionBody(source, QString::fromLatin1(slot));
+        ASSERT_FALSE(body.isEmpty());
+        const int seekAt = body.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue("));
+        const int restartAt = body.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+        ASSERT_TRUE(seekAt >= 0);
+        ASSERT_TRUE(restartAt > seekAt);
+    }
+    // the class: every user action slot (on_*) that moves the position slider restarts or restores the run in its own body
+    const QRegularExpression slotDecl(QStringLiteral("\\nvoid MainWindow::(on_[A-Za-z0-9_]+)\\(([^)\\n]*)\\)\\n\\{"));
+    QRegularExpressionMatchIterator it = slotDecl.globalMatch(source);
+    int seekSlots = 0;
+    while ( it.hasNext() )
+    {
+        const QRegularExpressionMatch m = it.next();
+        const QString body = functionBody(source, m.captured(0).mid(1, m.captured(0).indexOf(QLatin1Char('(')) ));
+        if ( !body.contains(QStringLiteral("ui->horizontalSliderPosition->setValue(")) ) continue;
+        if ( m.captured(1) == QStringLiteral("on_horizontalSliderPosition_valueChanged") ) continue;
+        ASSERT_TRUE(body.contains(QStringLiteral("restartDropFrameRunCount(")) || body.contains(QStringLiteral("m_dropFrameRun")));
+        ++seekSlots;
+    }
+    ASSERT_TRUE(seekSlots >= 7);   // Home, End, Stop, Next, Previous, Back 1 s, Forward 1 s
+    // the adversary's row: Back 1 s at slider 0 targets 0 (no valueChanged), so only the handler's own restart disarms the run
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(8);
+    run.restart(false);   // the handler's restart while stopped
+    playback_info_label::Facts f = ownerFacts();
+    f.dropFrame = true;
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_TRUE(playback_info_label::dropFrameField(f, true) == QStringLiteral("DF on"));
+}
