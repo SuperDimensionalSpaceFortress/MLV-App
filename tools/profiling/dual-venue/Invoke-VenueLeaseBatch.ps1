@@ -3521,7 +3521,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             }
         } catch { $b.hostSnapshot.post = New-HostSnapshotUnreadable "the capture threw: $(([string]$_.Exception.Message) -replace '\s+', ' ')" }
         if ($openSent) {
-            $b.closeJobId ="lease-batch-close-$stamp-lb$token"
+            $b.closeJobId = "lease-batch-close-$stamp-lb$token"
             $cl = Submit-AgentJob $b.closeJobId "Write-Output 'LEASE_BATCH_CLOSE token=$token'" 60 300
             $b.closeOutcome = $cl.outcome
             if ($b.leaseId) {
