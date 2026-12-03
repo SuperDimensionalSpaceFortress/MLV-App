@@ -5176,8 +5176,10 @@ function Open-AttrCudaProcessBaselinePins {
             $listedTicks = [int64]@($entry)[0]
             # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one.
             # r1 fix 2 (adversary A3 on 6e97ab25): registered AS IT IS EMITTED (streamed), so an opener that emits a record and then throws strands nothing either.
+            # r3 (ADVISORY A1 on fabebeac): a dictionary record (hashtable, ordered) carries its handle as a KEY, which PSObject.Properties does not show: it is read as a key, so it is registered too
+            # (the record is then refused below, its state being unreadable, and the catch disposes the handle).
             $rec = [System.Collections.Generic.List[object]]::new()
-            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } }
+            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { $ev = $(if ($_ -is [System.Collections.IDictionary]) { $_['handle'] } else { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh) { $eh.Value } else { $null } }); if ($null -ne $ev) { $opened.Add($ev) } } }
             if ($rec.Count -ne 1 -or $null -eq $rec[0]) { throw [System.InvalidOperationException]::new("pin record unreadable pid=$id") }
             $rec = $rec[0]
             $rp = $rec.PSObject.Properties
@@ -5213,7 +5215,8 @@ function Close-AttrCudaProcessBaselinePins {
         $table = $pp['pins'].Value
         if ($table -is [hashtable]) {
             foreach ($r in @($table.Values)) {
-                try { if ($null -ne $r) { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp -and $null -ne $hp.Value) { $hp.Value.Dispose() } } } catch { }
+                # r3 (ADVISORY A1 on fabebeac, sibling): a dictionary record's handle is a key, not a property
+                try { if ($null -ne $r) { $hv = $(if ($r -is [System.Collections.IDictionary]) { $r['handle'] } else { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp) { $hp.Value } else { $null } }); if ($null -ne $hv) { $hv.Dispose() } } } catch { }
             }
         }
         try { $Pins.closed = $true } catch { }

@@ -5649,6 +5649,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$objRec = Open-AttrCudaProcessBaselinePins -Baseline @{ 602 = [int64[]]@(1) } -Elevated $false -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
             "$o['objOk'] = $objRec.ok; $o['objState'] = $objRec.pins[[int64]602].state; $o['objDisposedBeforeClose'] = @($global:disposed)\n"
             "Close-AttrCudaProcessBaselinePins -Pins $objRec; $o['objDisposedAfterClose'] = @($global:disposed)\n"
+            # sibling: Close reads a dictionary record's handle as a key too
+            "$global:disposed.Clear()\n"
+            "$handMade = [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = @{ ([int64]603) = @{ state = 'pinned'; handle = (& $mkH 603) } }; census = [ordered]@{} }\n"
+            "Close-AttrCudaProcessBaselinePins -Pins $handMade; Close-AttrCudaProcessBaselinePins -Pins $handMade; $o['closeDictDisposed'] = @($global:disposed); $o['closeDictClosed'] = $handMade.closed\n"
             "$o | ConvertTo-Json -Compress -Depth 5",
             timeout=180)
         self.assertFalse(got["hashOk"], got)
@@ -5660,6 +5664,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["objState"], "pinned", got)
         self.assertEqual(got["objDisposedBeforeClose"], [], got)
         self.assertEqual(got["objDisposedAfterClose"], [602], got)
+        self.assertEqual(got["closeDictDisposed"], [603], f"Close disposes a dictionary record's handle exactly once: {got}")
+        self.assertTrue(got["closeDictClosed"], got)
 
     def test_pin_real_host_own_process_and_a_killed_child(self) -> None:
         """Real handles (PowerShell 7). The listing's own $PID is 'pinned' (the microsecond and local-time comparison holds against CIM's CreationDate) and probes 'alive'. A child
