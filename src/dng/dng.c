@@ -3207,11 +3207,15 @@ static wchar_t * dng_long_path_w(const char * path, size_t * full_chars)
     return out;
 }
 
-static void dng_remove_partial(const char * partial)
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): 0 removed, -1 not (the caller that relies on the name being
+ * gone checks it: dng_remove_name_of_file) */
+static int dng_remove_partial(const char * partial)
 {
     wchar_t * wide = dng_long_path_w(partial, NULL);
-    if(wide) { _wremove(wide); free(wide); }
-    else remove(partial);
+    int rc;
+    if(wide) { rc = _wremove(wide); free(wide); }
+    else rc = remove(partial);
+    return rc == 0 ? 0 : -1;
 }
 #else
 /* adversary 4c5834af A2: a partial's path is longer than its final's by the .<pid>-<n>.partial token, so a final whose
@@ -3260,14 +3264,20 @@ static void dng_close_dir(int dirfd)
     if(dirfd >= 0) close(dirfd);
 }
 
-static void dng_remove_partial(const char * partial)
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): 0 removed, -1 not, with errno (the caller that relies on the
+ * name being gone checks it: dng_remove_name_of_file) */
+static int dng_remove_partial(const char * partial)
 {
-    if(remove(partial) == 0 || errno != ENAMETOOLONG) return;
+    if(remove(partial) == 0) return 0;
+    if(errno != ENAMETOOLONG) return -1;
     int dirfd = -1;
     const char * leaf = NULL;
-    if(dng_open_dir_of(partial, &dirfd, &leaf)) return;
-    unlinkat(dirfd, leaf, 0);
+    if(dng_open_dir_of(partial, &dirfd, &leaf)) return -1;
+    const int rc = unlinkat(dirfd, leaf, 0);
+    const int at_errno = errno;
     dng_close_dir(dirfd);
+    errno = at_errno;
+    return rc == 0 ? 0 : -1;
 }
 
 /* r7 (adversary c5d51302 A1/A2): opened read-write, so a re-export can copy the finished partial into an existing final
@@ -3490,7 +3500,13 @@ static int dng_path_is_link(const char * path)
  * (dng_rename_noreplace), and 3 where there is none. DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): the r8 fallback
  * (an lstat of `to`, then a rename that replaces) is gone: a final published between the two was clobbered. No path
  * here renames over an existing name. Windows: MoveFileExW without MOVEFILE_REPLACE_EXISTING, atomic and no-replace on
- * every volume type (NTFS, FAT, exFAT, SMB), so it never answers 3. */
+ * every volume type (NTFS, FAT, exFAT, SMB), so it never answers 3.
+ * r3 (adversary b8af20ff A2): 4 when `to` was published by link() but `from` still names the file (its removal failed,
+ * checked by dng_remove_name_of_file): the base hid that failure and answered 0, leaving the partial as the final's
+ * second name, so every later re-export of that final was refused. The caller fails the frame and removes nothing by
+ * the name `from` again (it was asked and retried there). Windows never answers 4 (one atomic move). */
+static int dng_name_identity(const char * path, unsigned long long * id_volume, unsigned long long * id_file);
+static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file);
 static int dng_publish_no_clobber(const char * from, const char * to)
 {
     if(dng_replace_failure_stage == 5) return 3; /* test seam: no hard links and no atomic no-replace rename */
@@ -3531,8 +3547,13 @@ static int dng_publish_no_clobber(const char * from, const char * to)
     }
     if(linked == 0)
     {
-        dng_remove_partial(from); /* r2 (adversary 5d26a69f A1): `from` goes here, so every path consumes it */
-        return 0;
+        /* r2 (adversary 5d26a69f A1): `from` goes here, so every path consumes it. r3 (adversary b8af20ff A2): and that
+         * is checked: removed while it still names the published file, retried, and 4 when it cannot be shown gone. */
+        unsigned long long from_volume = 0, from_file = 0;
+        const int from_id = dng_name_identity(from, &from_volume, &from_file);
+        if(from_id == 1) return 0; /* the name is already gone */
+        if(from_id == 0) return dng_remove_name_of_file(from, from_volume, from_file) == 0 ? 0 : 4;
+        return dng_remove_partial(from) == 0 ? 0 : 4; /* identity unknown: still this writer's own name */
     }
     if(errno == EEXIST) return 1;
     if(errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS || errno == EMLINK
@@ -3760,6 +3781,31 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
 #endif
 }
 
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): removes the name `path` of the file id_volume/id_file and shows
+ * it gone. A failed removal (EIO, ...) is never taken as done: the name is asked again and the removal retried while it
+ * still names that file, at most 8 tries. Returns 0 when `path` no longer names that file (removed, absent, or by now
+ * another file's name, which is never removed), 1 when it still does or that cannot be told. */
+static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file)
+{
+    for(int attempt = 0; attempt < 8; attempt++)
+    {
+        int removed;
+        if(dng_replace_failure_stage == 16)
+        {
+            removed = -1; /* test seam: every removal of a name of this file fails without effect */
+            errno = EIO;
+        }
+        else removed = dng_remove_partial(path);
+        if(removed == 0) return 0;
+        unsigned long long volume = 0, file = 0;
+        const int id = dng_name_identity(path, &volume, &file);
+        if(id == 1) return 0;  /* gone after all */
+        if(id != 0) return 1;  /* cannot tell */
+        if(volume != id_volume || file != id_file) return 0; /* another file's name now: not this writer's to remove */
+    }
+    return 1;
+}
+
 /* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1; 2a283ffb A1-A3): after a failed rewrite, takes the final's own
  * name off the written (possibly incomplete) file `id_volume`/`id_file`, which another process may have given it at
  * any time (a hard link through the aside name). The caller removes its aside name FIRST, so from then on no process
@@ -3769,45 +3815,60 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * when that is still this file; another writer's final is put back with no clobber, and an unknown answer leaves the
  * moved file under the aside name, never back under the final's name. Returns 0 when the final's name is not (or no
  * longer) on this file, 1 when it is or cannot be shown not to be (the commit then never reports it removed);
- * *was_this_file is set when the final's name was found on this file. */
+ * *was_this_file is set when the final's name was found on this file.
+ * r3 (adversary b8af20ff A1): while the moved file is under the aside name, a process can link that name back to the
+ * final's name; the base removed the aside and answered 0 without asking again, so the commit reported the final removed
+ * while its name was on the damaged file. Now the final's name is asked again after every take-away, and only an answer
+ * that it is off this file (absent, or another file) ends with 0; at most 8 tries, then 1. r3 (A2): the aside's removal
+ * is checked (dng_remove_name_of_file); while the aside still names this file the answer is 1. */
 static int dng_take_final_name_off_file(const char * dng_filename, const char * aside, unsigned long long id_volume,
                                         unsigned long long id_file, int * was_this_file)
 {
     *was_this_file = 0;
-    unsigned long long final_volume = 0, final_file = 0;
-    const int final_id = dng_name_identity(dng_filename, &final_volume, &final_file);
-    if(final_id == 1) return 0;  /* no final */
-    if(final_id != 0) return 1;  /* cannot tell */
-    if(final_volume != id_volume || final_file != id_file) return 0; /* another file: another writer's final */
-    *was_this_file = 1;
-    if(dng_replace_failure_stage == 12) return 1; /* test seam: the name cannot be taken away */
-    if(dng_replace_failure_stage == 14) /* test seam: another writer publishes its final here, after the check */
-        dng_seam_add_name(NULL, dng_filename);
-#if defined(_WIN32) || defined(__WIN32)
-    wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
-    wchar_t * aside_w = dng_long_path_w(aside, NULL);
-    const int moved = final_w && aside_w && MoveFileExW(final_w, aside_w, 0);
-    free(final_w);
-    free(aside_w);
-#else
-    /* r2 (adversary d7fb14c2 A2): an atomic no-replace rename only, never a replacing one: the aside name was freed, so
-     * another writer may have created a file under it meanwhile, and that file is never overwritten. Where none exists
-     * (or the name is taken) the final's name stays, and the commit never reports it removed. */
-    const int moved = dng_rename_noreplace(dng_filename, aside) == 0;
-#endif
-    if(!moved) return 1;
-    unsigned long long moved_volume = 0, moved_file = 0;
-    const int moved_id = dng_name_identity(aside, &moved_volume, &moved_file);
-    if(moved_id == 0 && moved_volume == id_volume && moved_file == id_file)
-        dng_remove_partial(aside); /* this file: the final's name is now absent */
-    else if(moved_id == 0 && dng_publish_no_clobber(aside, dng_filename) == 0)
+    for(int attempt = 0; attempt < 8; attempt++)
     {
-        /* another writer's final, published in between: back under its name, which consumed the aside name (r2,
-         * adversary 5d26a69f A1: never removed again, it may already be another writer's) */
-        if(dng_replace_failure_stage == 14) /* test seam: another writer now creates a file under the freed aside name */
-            dng_seam_add_name(NULL, aside);
+        unsigned long long final_volume = 0, final_file = 0;
+        const int final_id = dng_name_identity(dng_filename, &final_volume, &final_file);
+        if(final_id == 1) return 0;  /* no final */
+        if(final_id != 0) return 1;  /* cannot tell */
+        if(final_volume != id_volume || final_file != id_file) return 0; /* another file: another writer's final */
+        *was_this_file = 1;
+        if(dng_replace_failure_stage == 12) return 1; /* test seam: the name cannot be taken away */
+        if(dng_replace_failure_stage == 14 && attempt == 0) /* test seam: another writer publishes its final here */
+            dng_seam_add_name(NULL, dng_filename);
+#if defined(_WIN32) || defined(__WIN32)
+        wchar_t * final_w = dng_long_path_w(dng_filename, NULL);
+        wchar_t * aside_w = dng_long_path_w(aside, NULL);
+        const int moved = final_w && aside_w && MoveFileExW(final_w, aside_w, 0);
+        free(final_w);
+        free(aside_w);
+#else
+        /* r2 (adversary d7fb14c2 A2): an atomic no-replace rename only, never a replacing one: the aside name was freed,
+         * so another writer may have created a file under it meanwhile, and that file is never overwritten. Where none
+         * exists (or the name is taken) the final's name stays, and the commit never reports it removed. */
+        const int moved = dng_rename_noreplace(dng_filename, aside) == 0;
+#endif
+        if(!moved) return 1;
+        unsigned long long moved_volume = 0, moved_file = 0;
+        const int moved_id = dng_name_identity(aside, &moved_volume, &moved_file);
+        if(moved_id == 0 && moved_volume == id_volume && moved_file == id_file)
+        {
+            if(dng_replace_failure_stage == 15 && attempt == 0)
+                dng_seam_add_name(aside, dng_filename); /* test seam: linked back to the final's name through the aside */
+            /* this file: the aside name goes, checked (r3 A2): while it still names this file, a name can be linked
+             * through it, so the final is not shown off */
+            if(dng_remove_name_of_file(aside, id_volume, id_file) != 0) return 1;
+        }
+        else if(moved_id == 0 && dng_publish_no_clobber(aside, dng_filename) == 0)
+        {
+            /* another writer's final, published in between: back under its name, which consumed the aside name (r2,
+             * adversary 5d26a69f A1: never removed again, it may already be another writer's) */
+            if(dng_replace_failure_stage == 14) /* test seam: another writer now creates a file under the freed aside name */
+                dng_seam_add_name(NULL, aside);
+        }
+        /* r3 (A1): the final's name is asked again: it may have been linked back to this file through the aside */
     }
-    return 0;
+    return 1;
 }
 
 /* r7 (adversary c5d51302 A1/A2, redesigned for e44e3d87 A1-A4): publishes the finished partial (an open read-write
@@ -4030,6 +4091,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
             if(dng_replace_failure_stage == 2 /* test seam: a write into the final's file fails */
                || dng_replace_failure_stage == 9 || dng_replace_failure_stage == 11
                || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
+               || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16
                || dng_write_all(fd, buffer, got) != 0)
                 failed = 1;
         }
@@ -4044,7 +4106,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         if(dng_replace_failure_stage == 4) links_after = 2; /* test seam: a name was added during the write */
         if(unreadable || links_after != 1) failed = 1;
         if(!unreadable && links_after > 1) has_other_names = 1;
-        if(dng_replace_failure_stage == 11 || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14)
+        if(dng_replace_failure_stage == 11 || dng_replace_failure_stage == 13 || dng_replace_failure_stage == 14
+           || dng_replace_failure_stage == 15 || dng_replace_failure_stage == 16)
             /* test seam: linked back after the last count */
             dng_seam_add_name(aside, dng_filename);
     }
@@ -4067,14 +4130,19 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     }
     else if(truncated || damaged)
     {
-        dng_remove_partial(aside); /* damaged: the final's name stays absent, never damaged, resume redoes it */
+        /* damaged: the final's name stays absent, never damaged, resume redoes it. r3 (adversary b8af20ff A2): the
+         * removal is checked: while the aside still names this file a name can be linked through it, so the final is
+         * then never reported removed (the frame fails with the generic 1). */
+        int aside_left = 1;
+        if(have_file_id) aside_left = dng_remove_name_of_file(aside, file_volume, file_id) != 0;
+        else dng_remove_partial(aside);
         if(dng_replace_failure_stage == 13) /* test seam: another writer now creates a file under the freed aside name */
             dng_seam_add_name(NULL, aside);
         /* r1 (adversary 550fbb1f A1; 2a283ffb A1-A3): the aside name is gone, so no name can be added through it any
          * more; now the final's own name, if any process linked it to this file at any time, is taken off it. Asked
          * on every damaged failure, not only after a second name was counted (a link can follow the last count). */
         int final_was_this_file = 0;
-        if(!have_file_id
+        if(aside_left
            || dng_take_final_name_off_file(dng_filename, aside, file_volume, file_id, &final_was_this_file) != 0)
             final_name_left = 1;
         if(final_was_this_file) has_other_names = 1;
@@ -4082,7 +4150,9 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     else
     {
         /* untouched: back under the final's name, unless another writer published a final meanwhile (no clobber) */
-        const int restored = dng_publish_no_clobber(aside, dng_filename); /* 0 consumed the aside name (r2) */
+        /* 0 consumed the aside name (r2); 4 (r3, adversary b8af20ff A2): the old final is back but the aside still names
+         * it; the frame fails here anyway (failed is set) and the aside is not removed again */
+        const int restored = dng_publish_no_clobber(aside, dng_filename);
         /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): no atomic no-replace publication here: the aside keeps
          * the old bytes under this writer's tokened name rather than risk replacing a final published meanwhile */
         if(restored == 3) restore_refused = 1;
@@ -4160,7 +4230,9 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
         }
         const int published = dng_publish_no_clobber(partial_filename, dng_filename);
         if(published == 1) continue; /* a final appeared: replace it in its own file */
-        if(published == 0) partial_consumed = 1;
+        /* r3 (adversary b8af20ff A2): 4 = published, but the partial's name could not be shown gone (it was asked and
+         * retried there): the frame fails (generic 1) and that name is not removed again here */
+        if(published == 0 || published == 4) partial_consumed = 1;
         /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): 3 = no hard links and no atomic no-replace rename here:
          * nothing was published, never by a rename that could replace a final published meanwhile */
         ret = published == 0 ? 0 : (published == 3 ? DNG_COMMIT_NO_ATOMIC_PUBLISH : 1);

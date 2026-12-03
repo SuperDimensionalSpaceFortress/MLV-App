@@ -148,7 +148,10 @@ int dngPartialWriterAliveFromWin32Query(int opened, unsigned long open_error, un
 int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
 /* r7 (adversary c5d51302 A1/A2, supersedes 6689da93 A2's mode/group copy): a commit over an EXISTING final copies the
  * finished bytes into the final's own file, so it keeps its owner, group, mode and ACL; a new final is published by
- * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial. */
+ * moving the partial over the name. Every failure fails the frame (non-zero) and deletes the partial.
+ * DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): one exception: a new final published by link() whose partial
+ * name cannot then be removed (checked and retried) fails the frame with 1, and the partial's name is left (it still
+ * names the published final). */
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): dngCommitPartial's typed refusal of an existing final that
  * has more than one name (a hard link): writing into its file would write under the other name too, so nothing is
@@ -184,9 +187,12 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * r2 (adversary d7fb14c2 A1/A2): 13 = as 11, and right after the aside name is removed another writer creates a new
  * file under that freed name (the hook is called with existing NULL). 14 = as 11, then another writer publishes its own
  * final under the final's name after the take-away found this file there, and creates a file under the aside name once
- * that final is put back (adversary 5d26a69f A1). */
+ * that final is put back (adversary 5d26a69f A1).
+ * r3 (adversary b8af20ff A1/A2): 15 = as 11, and while the take-away holds the damaged file under the freed aside name,
+ * before removing it, the aside gets the final's name back. 16 = as 11, and every checked removal of a name of the file
+ * (the aside after a failed rewrite, a partial's name after a link() publication) fails without effect (EIO). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11, 12, 13 and 14 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 16 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
