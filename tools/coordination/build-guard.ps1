@@ -24,7 +24,14 @@
 #      Every slot file 1..8 is looked at under the one slot mutex, not only 1..N: a slot above this guard's N held by a guard that
 #      computed a larger N counts as in use. Each slot record carries the N its holder divided its jobs by ("slots"), and a guard
 #      is admitted only while the slots in use stay below the SMALLEST N among itself and every live holder that recorded one
-#      (a build at N = 1 took the whole share, so nobody joins it).
+#      (a build at N = 1 took the whole share, so nobody joins it); a numbered slot whose record cannot be read has an unknown N
+#      and limits the count to 1 (fail closed).
+#      HEAVY SLOT FIRST: the machine heavy slot below is one slot for every build (the guard strips HEAVY_SLOT_COUNT, so heavy-slot's
+#      default of 1 applies) and is taken before the build slot. While a build holds it (or an ancestor does), N is 1
+#      (slotBasis=heavy-slot-serial) whatever the computation or the override says: no other guarded build can run beside it, and
+#      dividing the share would only shrink the one that runs. -PrintJobs answers the same way when a heavy-slot shim resolves. So
+#      N > 1 takes effect on the fail-open path today, and on every build once the machine heavy slot admits more than one build
+#      (an owner change to C:\ProgramData\HeavySlot, never made here, plus the one $heavySerial line in Invoke-BuildGuard).
 #      A lock is reclaimed (per slot) when its owner pid is dead (pid + start time must both match, so a reused pid does not hold
 #      it), or when it has expired. No slot freed by the deadline prints  BUILD_SLOT_BUSY ... heldBy=[slot<k> ...; ...]  and
 #      exits 3. A slot is held ONLY around the build command, is released in finally, and must never be held
@@ -846,11 +853,9 @@ function Get-BuildSlotLockState([string]$Path) {
         if ($recOwner) {
             $info = @{ ownerPid = [int]$recOwner; startTicks = [long](Get-BuildGuardJsonField $rec 'startTicks')
                 expiresTicks = [long](Get-BuildGuardJsonField $rec 'expiresTicks'); label = [string](Get-BuildGuardJsonField $rec 'label'); slots = 0 }
-            # The holder's N, when it is a whole number 1..8; anything else is "not recorded".
-            try {
-                $s = [int](Get-BuildGuardJsonField $rec 'slots')
-                if ($s -ge 1 -and $s -le $script:BuildGuardSlotsMax) { $info.slots = $s }
-            } catch { }
+            # The holder's N, when it is a whole number 1..8 written as one (adversary 4921c603-A3: [int]1.6 is 2); anything else is "not recorded".
+            $s = Get-BuildGuardJsonText $rec 'slots'
+            if ($s -match '^[1-8]$') { $info.slots = [int]$s }
         }
     } catch { $info = $null }
     $nowTicks = [DateTime]::UtcNow.Ticks
@@ -872,10 +877,12 @@ function Get-BuildSlotLockState([string]$Path) {
         $exp = 'unreadable'
         if ($info -and $info.ownerPid) { try { $exp = [datetime]::new([long]$info.expiresTicks, 'Utc').ToString('o') } catch { $exp = 'unreadable' } }
         $held = if ($info -and $info.ownerPid) { 'pid={0} label={1} expiresUtc={2}' -f $info.ownerPid, $info.label, $exp } else { 'lock-being-written' }
-        # The N its holder divided its job share by (adversary d060c362-A1); 0 = not recorded (a legacy guard, or unreadable).
+        # The N its holder divided its job share by (adversary d060c362-A1); 0 = not recorded (a legacy guard's record has none).
+        # A record that cannot be read at all (held open without a read share, or not yet whole) has an UNKNOWN N, which fails closed
+        # to 1 (adversary 4921c603-A2): its holder may have taken the whole share. Invoke-BuildSlotAcquire applies that only to a numbered slot.
         $recSlots = 0
         if ($info) { $recSlots = $info.slots }
-        return @{ Free = $false; Held = $held; Refused = ''; Slots = $recSlots }
+        return @{ Free = $false; Held = $held; Refused = ''; Slots = $recSlots; Unreadable = (-not $info) }
     }
     Write-BuildGuardLog "reclaiming stale build slot ($reclaim): $Path"
     try { Remove-Item -LiteralPath $Path -Force -WhatIf:$false -Confirm:$false } catch {
@@ -927,6 +934,7 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
             } else {
                 $inUse++
                 if ([int]$st['Slots'] -ge 1 -and [int]$st['Slots'] -lt $limit) { $limit = [int]$st['Slots'] }
+                if ($st['Unreadable']) { $limit = 1 }
                 $helds.Add(('slot{0} {1}' -f $k, $st.Held))
             }
         }
@@ -1937,13 +1945,23 @@ function Invoke-BuildGuard {
         $slotCount = 1
         $slotBasis = 'computed'
         $slotProcs = $null
+        # adversary 4921c603-A1: the machine heavy slot is ONE slot for every build (the guard strips HEAVY_SLOT_COUNT from the heavy-slot
+        # it starts, so heavy-slot's default of 1 applies), and it is taken before the build slot. While a build runs under it (its own
+        # lease, or an ancestor's exported HEAVY_SLOT_HELD) no other guarded build can run, so N is 1: dividing the share by N would only
+        # shrink the one build that runs. -PrintJobs takes no slot, so it answers for the build it stands for: under the heavy slot when
+        # a shim resolves. N > 1 applies on the fail-open path (no usable heavy-slot), and wherever heavy-slot admits more than one build
+        # in the future, by changing this one line.
+        $heavySerial = if ($NoSlot) { [bool](Resolve-HeavySlotCmd $o) -or (Test-BuildGuardAncestorSlot) } else { ($null -ne $heavy) -or (Test-BuildGuardAncestorSlot) }
         while ($true) {
             $mem = Get-BuildGuardMemory -Options $o
             $memOk = [bool]$exempt -or ($mem.PhysGB -ge $o.MinFreePhysGB -and $mem.CommitGB -ge $o.MinFreeCommitGB)
             # N from this admission sample (header item 2). The processor count is read once, and only when memory alone allows N >= 2.
             $slotFree = Get-BuildGuardJobsFreeGB $mem
             $floorGB = [double]$o.MinFreePhysGB
-            if ($slotOverride.Slots -gt 0) {
+            if ($heavySerial) {
+                $slotCount = 1
+                $slotBasis = 'heavy-slot-serial'
+            } elseif ($slotOverride.Slots -gt 0) {
                 # adversary d060c362-A2: an override never goes past the memory bound, so every one of its N builds keeps its own floor
                 # of the admission sample (8 slots on 10 GB gave 8 x -j2 against 10 GB). It may still go past the processor bound.
                 $slotCount = $slotOverride.Slots

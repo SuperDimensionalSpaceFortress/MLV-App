@@ -1651,6 +1651,58 @@ def test_n_slots_adversary_a3_a_slot_record_with_an_out_of_range_expiry_is_a_hel
         holder.wait()
 
 
+def test_n_slots_adversary2_a1_a_build_under_the_one_slot_machine_heavy_slot_runs_at_n_1(box) -> None:
+    # 4921c603-A1: heavy-slot is one slot for every build (the guard strips HEAVY_SLOT_COUNT), taken before the build slot, so builds
+    # are serial there; dividing by a computed N = 4 gave the one build that runs 4 jobs instead of 16.
+    done = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={"MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert done.returncode == 0, done.stdout + done.stderr
+    line = _admitted_line(done)
+    assert "slots=1 slotBasis=heavy-slot-serial" in line and "jobs=16" in line, line
+    over = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "4"], memory=BIG_MEMORY, extra={"MLV_BUILD_SLOTS": None})
+    assert "slots=1 slotBasis=heavy-slot-serial" in _admitted_line(over), over.stdout + over.stderr
+
+
+def test_n_slots_adversary2_a1_print_jobs_answers_for_a_build_under_the_heavy_slot(box) -> None:
+    done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra={"MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
+    assert done.returncode == 0 and done.stdout.strip() == "-j16", done.stdout + done.stderr
+    assert "slots=1 slotBasis=heavy-slot-serial" in _admitted_line(done)
+    # Without a usable heavy-slot (fail open) the computed N applies.
+    open_ = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra=NO_SLOT_PIN)
+    assert "slots=4 slotBasis=computed" in _admitted_line(open_), open_.stderr
+
+
+def test_n_slots_adversary2_a2_a_numbered_slot_whose_record_cannot_be_read_limits_n_to_one(box) -> None:
+    # 4921c603-A2: a live holder's record held open without a read share read as "no N", so a second build joined a build at N = 1.
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 1)
+        fragment = "cmd /c exit 0"
+        done = _ps(["-Command",
+                    f"$h = [IO.File]::Open('{_slot_lock(box, 1)}', 'Open', 'Read', 'None'); "
+                    f"try {{ & '{GUARD}' -MemoryProbeFile '{_write_json(box['dir'] / 'memory.json', BIG_MEMORY)}' "
+                    f"-ProcessTableFile '{_write_json(box['dir'] / 'table.json', [])}' -LockPath '{box['lock']}' -ExemptLogPath '{box['exempt_log']}' "
+                    f"-HostLogicalProcessors 32 -PollSeconds 0.2 -DeadlineMinutes 0.03 -BuildSlots 2 -Command '{fragment}'; Write-Output \"rc=$LASTEXITCODE\" }} "
+                    "finally { $h.Dispose() }"], env_extra=NO_SLOT_PIN)
+        assert "rc=3" in done.stdout and "BUILD_SLOT_BUSY" in done.stdout, done.stdout + done.stderr
+        assert "1 of 1 slots in use" in done.stdout, done.stdout
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.parametrize("value", [1.6, 0, 9, True, [1]])
+def test_n_slots_adversary2_a3_a_slots_field_that_is_not_a_whole_number_1_to_8_is_not_recorded(box, value) -> None:
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, value)
+        _seed_slots_record(_slot_lock(box, 2), holder.pid, ticks, value)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "8"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0 and "slotIndex=3" in _admitted_line(ok), ok.stdout + ok.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
 def test_n_slots_print_jobs_takes_no_slot(box) -> None:
     done = _print_jobs(box, [{"freePhysGB": 46, "freeCommitGB": 60}], [], ["-HostLogicalProcessors", "32"], env_extra=NO_SLOT_PIN)
     assert done.returncode == 0 and done.stdout.strip() == "-j4", done.stdout + done.stderr
