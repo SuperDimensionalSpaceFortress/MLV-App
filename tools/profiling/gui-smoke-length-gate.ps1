@@ -744,6 +744,9 @@ function Test-GuiSmokePathMention {
     it, and what follows it is none of '=' (a value: Convert-PlaybackLogLineToObject reads `[A-Za-z0-9_]+=` anywhere), U+001A (a masked '='), ')' or
     the end of the text. So a mention any reader can take a value from is never path text. Same rule as Remove-DvKeyPathSegments (DualVenueRunner.psm1).
     #>
+    # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a mention that is a whole word of a path with spaces
+    # is path text too: a '/' or '\' on its LEFT and one on its RIGHT, neither side crossing an '=' or U+001A first. A bare mention after another
+    # field (`look_assist_flavor=none look_assist_enabled (C:/b/x.cpp:1)`) meets that field's '=' on its left, so it still counts.
     param([string]$Text, [int]$At, [int]$Length)
     $end = $At + $Length
     if ($end -ge $Text.Length) { return $false }
@@ -752,6 +755,18 @@ function Test-GuiSmokePathMention {
     if ($next -eq 47 -or $next -eq 92) { return $true }
     for ($k = $At - 1; $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) {
         if ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) { return $true }
+    }
+    $left = $false
+    for ($k = $At - 1; $k -ge 0; $k--) {
+        $c = [int]$Text[$k]
+        if ($c -eq 47 -or $c -eq 92) { $left = $true; break }
+        if ($c -eq 61 -or $c -eq 26) { break }
+    }
+    if (-not $left) { return $false }
+    for ($k = $end; $k -lt $Text.Length; $k++) {
+        $c = [int]$Text[$k]
+        if ($c -eq 47 -or $c -eq 92) { return $true }
+        if ($c -eq 61 -or $c -eq 26) { return $false }
     }
     return $false
 }
@@ -817,7 +832,8 @@ function Test-GuiSmokeLookAssistOff {
     $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object {
         $k = [string]$_.key
         if ($k.Length -le 15 -or -not $k.EndsWith('_assist_enabled', $oic)) { return $false }
-        Test-GuiSmokeLookPrefix -Prefix $k.Substring(0, $k.Length - 15)
+        # r3 pass 7 A1: a field-shaped word that is path text (Test-GuiSmokePathMention) is no key either
+        (Test-GuiSmokeLookPrefix -Prefix $k.Substring(0, $k.Length - 15)) -and -not (Test-GuiSmokePathMention -Text $Line -At ([int]$_.start) -Length $k.Length)
     })
     if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
     $named = [Math]::Max($lookCount, $fieldKeys.Count)

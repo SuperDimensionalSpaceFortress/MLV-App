@@ -6563,8 +6563,11 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/loo\u212a_assist_enabled-x/MainWindow.cpp:10716)"), "HONOURED", None),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled:10716)"), "HONOURED", None),
             (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled-y look_assist_flavor=none"), "HONOURED", None),
-            # ...but a path mention that '=' follows is a key=value to the parser, so it still counts
+            # r3 pass 7 A1 (its input): a whole word of a path with spaces ('/' on both sides, no '=' crossed) is path text too
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)"), "HONOURED", None),
+            # ...but a path mention that '=' follows is a key=value to the parser, so it still counts, and so does a bare word after another field
             (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none look_assist_enabled (C:/b/MainWindow.cpp:10716)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
             # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
             (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
              "NOT_HONOURED", "text cut at its location"),
@@ -6665,6 +6668,10 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=0 (C:/b/x-look_assist_enabled-y/x.cpp:1)", True, ""),
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled:10)", True, ""),
             (rec + "look_assist_enabled=0 caf\u00e9_assist_enabled=1", True, ""),
+            # r3 pass 7 A1 (its input): a whole word of a path with spaces, plain or U+212A Kelvin spelled, is path text
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/my loo\u212a_assist_enabled dir/x.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 look_assist_enabled (C:/b/x.cpp:1)", False, "named 2 times"),
             # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
@@ -6753,6 +6760,15 @@ class LookAssistEvidenceTests(unittest.TestCase):
                     while start > 0 and not text[start - 1].isspace():
                         start -= 1
                     path = any(c in "/\\" for c in text[start:at]) or nxt in ("/", "\\")
+                    # r3 pass 7 A1: or a separator on BOTH sides, neither side crossing '=' or U+001A first (a whole word of a path with spaces)
+                    def meets_separator(chars) -> bool:
+                        for c in chars:
+                            if c in "/\\":
+                                return True
+                            if c in "=\x1a":
+                                return False
+                        return False
+                    path = path or (meets_separator(reversed(text[:at])) and meets_separator(text[end:]))
                     if nxt in ("", "=", ")", "\x1a") or not path:
                         n += 1
                 at = low.find(key, at + 1)

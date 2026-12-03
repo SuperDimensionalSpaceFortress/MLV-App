@@ -2822,6 +2822,13 @@ function Remove-DvKeyPathSegments {
         if ($next -eq -1 -or $next -eq 61 -or $next -eq 26 -or $next -eq 41) { continue }
         $path = ($next -eq 47 -or $next -eq 92)
         for ($k = $at - 1; -not $path -and $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) { $path = ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) }
+        # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a whole word of a path with spaces is path text too --
+        # a '/' or '\' on its left AND on its right, neither side crossing an '=' or U+001A first (Test-GuiSmokePathMention, gui-smoke-length-gate.ps1)
+        if (-not $path) {
+            $left = $false
+            for ($k = $at - 1; $k -ge 0; $k--) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break }; if ($c -eq 61 -or $c -eq 26) { break } }
+            for ($k = $end; $left -and $k -lt $Text.Length; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $path = $true; break }; if ($c -eq 61 -or $c -eq 26) { break } }
+        }
         if ($path) {
             [void]$sb.Append($Text, $from, $at - $from)
             $from = $end
