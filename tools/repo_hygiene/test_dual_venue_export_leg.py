@@ -6374,6 +6374,69 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
             if c["seq"][-1] in ("define", "undef"):
                 self.assertEqual(got[c["name"]], "defined" if c["seq"][-1] == "define" else "undefined", c["text"])
 
+    def test_s6_adversary_09ae7d0e_a1_text_after_an_unread_include_may_invoke_its_pragma_macro(self) -> None:
+        """adversary r6 09ae7d0e A1: '#include "dve-restore.h"' / '#undef M' / 'DVE_RESTORE', where the included file pushes M defined and defines
+        DVE_RESTORE as _Pragma("pop_macro(\\"M\\")"), read 'undefined': the include unsettled M, the #undef settled it again, and the invocation, an ordinary
+        identifier in a text line, was never read, though gcc restores M. The reader cannot see a macro the file defines, so after an include that unsettles the
+        macro, a live or undecided text line that carries an identifier makes the macro 'undecidable' again; a later live #define / #undef still decides, and a
+        line of punctuation or string literals only, a dead branch, or a toolchain include (which defines no _Pragma alias of an MLV_ name) changes nothing.
+        Property (FIX-ROUND-CLASS-SWEEP-1 item 4): 30 seeded headers of define / undef / include / push / pop / alias-invocation over a generated included file
+        that may define the alias as a push or pop _Pragma, against `gcc -E -dM -std=c99 -I <dir>`: the reader is gcc's answer or 'undecidable'."""
+        import random
+        dual, pipe = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE"
+        real = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        cases = []
+        for macro, short in ((dual, "dual"), (pipe, "pipe")):
+            cases += [{"name": f"a1_adversary_{short}", "macro": macro, "want": "undecidable", "text": f'#include "dve-restore.h"\n#undef {macro}\nDVE_RESTORE\n'},
+                      {"name": f"a1_adversary_appended_{short}", "macro": macro, "want": "undecidable", "text": real + f'\n#include "dve-restore.h"\n#undef {macro}\nDVE_RESTORE\n'},
+                      {"name": f"a1_undecided_text_{short}", "macro": macro, "want": "undecidable",
+                       "text": f'#include "dve.h"\n#undef {macro}\n#ifdef DVE_X\nDVE_RESTORE;\n#endif\n'},
+                      {"name": f"a1_ucn_identifier_{short}", "macro": macro, "want": "undecidable", "text": f'#include "dve.h"\n#undef {macro}\n\\u00e9;\n'},
+                      {"name": f"control_punctuation_only_{short}", "macro": macro, "want": "undefined", "text": f'#include "dve.h"\n#undef {macro}\n}};\n'},
+                      {"name": f"control_string_only_{short}", "macro": macro, "want": "undefined", "text": f'#include "dve.h"\n#undef {macro}\n"DVE_RESTORE";\n'},
+                      {"name": f"control_dead_branch_{short}", "macro": macro, "want": "undefined", "text": f'#include "dve.h"\n#undef {macro}\n#if 0\nDVE_RESTORE\n#endif\n'},
+                      {"name": f"control_undef_after_text_{short}", "macro": macro, "want": "undefined", "text": f'#include "dve.h"\nDVE_RESTORE\n#undef {macro}\n'},
+                      {"name": f"control_toolchain_include_{short}", "macro": macro, "want": "undefined", "text": f'#include <stdio.h>\n#undef {macro}\nDVE_RESTORE\n'}]
+        cases += [{"name": "control_real_header_dual", "text": real, "macro": dual, "want": "defined"},
+                  {"name": "control_real_header_pipe", "text": real, "macro": pipe, "want": "defined"}]
+        rng = random.Random(202612039)
+        ops = {"define": f'#define {dual} "m"\n', "undef": f"#undef {dual}\n", "include": "#include \"{inc}.h\"\n",
+               "push": f'#pragma push_macro("{dual}")\n', "pop": f'#pragma pop_macro("{dual}")\n', "alias": "DVE_ALIAS\n", "punct": ";\n"}
+        prop = []
+        for i in range(30):
+            seq = [rng.choice(list(ops)) for _ in range(rng.randint(3, 7))]
+            if "include" not in seq:
+                seq.insert(rng.randint(0, len(seq)), "include")
+            inc = rng.choice([f'#define DVE_ALIAS _Pragma("pop_macro(\\"{dual}\\")")\n', f'#define {dual} "i"\n#pragma push_macro("{dual}")\n#define DVE_ALIAS _Pragma("pop_macro(\\"{dual}\\")")\n',
+                              f'#define DVE_ALIAS _Pragma("push_macro(\\"{dual}\\")")\n', "#define DVE_ALIAS\n", ""])
+            name = f"r{i:02d}"
+            prop.append({"name": name, "macro": dual, "inc": inc, "seq": seq, "text": "".join(ops[o].format(inc=name) for o in seq)})
+        with tempfile.TemporaryDirectory() as d:
+            gcc = shutil.which("gcc")
+            if gcc:
+                for c in cases[:1] + prop:
+                    (Path(d) / (f"{c['name']}.h" if "inc" in c else "dve-restore.h")).write_bytes(
+                        (c["inc"] if "inc" in c else f'#define {dual} "llrawproc_dual_iso_applied"\n#pragma push_macro("{dual}")\n'
+                         f'#define DVE_RESTORE _Pragma("pop_macro(\\"{dual}\\")")\n').encode())
+                    src = Path(d) / f"{c['name']}.main.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-I", d, "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    if out.returncode == 0:
+                        c["gcc"] = "defined" if re.search(rf"^#define {dual}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases + prop), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual({c["name"]: got[c["name"]] for c in cases}, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"][-160:] for c in cases})
+        # (no pin on gcc's answer for the adversary row: `gcc -E -dM` reads it 'undefined', while the adversary traced the compiler restoring M through the
+        # alias; the two modes disagree, which is why the reader's answer there is 'undecidable')
+        for c in prop:
+            allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable", "defined", "undefined"}
+            self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r} including {c['inc']!r}")
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal

@@ -6209,11 +6209,18 @@ function Get-DvRenderPipeMarkerState {
     # (r3, adversary 4cd5d57c A2: a macro name ends where the C identifier ends, and GCC continues an identifier with '$', a UCN (\uXXXX, \UXXXXXXXX) or any
     # extended character, so '#undef MACROé' is another macro and never clears MACRO; the include-guard match reads the same boundary)
     $idEnd = '(?![A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
+    # (r6, adversary 09ae7d0e A1: a text line can invoke a macro an unread include defined -- 'DVE_RESTORE' expanding to _Pragma("pop_macro(\"M\")") -- so each
+    # directive records whether a text line carrying an identifier (outside string and character literals) sits before it, and $textAtEnd whether one follows
+    # the last; the loop below reads them only after an include that unsettles the macro)
+    $textBefore = $false
     foreach ($line in ($code -split '\r\n|\r|\n')) {
         # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r4 fix 1, adversary 25ae968d A5: '%:' is the C digraph of '#', so '%:define' is a directive too)
         $m = [regex]::Match($line, '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*([A-Za-z_]+)(.*)$')
-        if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim())) }
+        if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim(), $textBefore)); $textBefore = $false }
+        elseif ([regex]::IsMatch([regex]::Replace($line, '"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''', ''), '[A-Za-z_$]|\\[uU]|[^\x00-\x7F]')) { $textBefore = $true }
     }
+    $textAtEnd = $textBefore
+    $opaque = $false   # (r6, 09ae7d0e A1: an include that unsettled the macro has run, so a later identifier in a text line may be one of its macros)
     # (r6, adversary ad6c705b A2: '#if 18446744073709551616' read 'on' from an unbounded [1-9][0-9]* and ran its '#undef', though gcc evaluates the overflowing
     # constant as 0. A decimal literal decides only while it fits intmax_t, 1 .. 9223372036854775807, which gcc reads with no warning; a larger one, an octal
     # one, or a parenthesis that is not one balanced pair -- '(0', '1)', which gcc refuses -- is 'unknown'.)
@@ -6246,6 +6253,7 @@ function Get-DvRenderPipeMarkerState {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
         $live = 'on'
         foreach ($f in $stack) { if ($f.state -ceq 'off') { $live = 'off'; break } elseif ($f.state -ceq 'unknown') { $live = 'unknown' } }
+        if ($opaque -and $directives[$i][2] -and $live -cne 'off') { $state = 'undecidable'; $known[$Macro] = 'undecidable'; foreach ($kk in @($known.Keys)) { $known[$kk] = 'undecidable' } }
         if ($dir -ceq 'if') { $s = & $literal $arg; $stack.Add(@{ state = $s; literal = ($s -cne 'unknown'); taken = ($s -ceq 'on') }) }
         elseif ($dir -ceq 'ifdef' -or $dir -ceq 'ifndef') {
             $nm = $(if ($arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $arg } else { $null })
@@ -6284,7 +6292,7 @@ function Get-DvRenderPipeMarkerState {
             # omp.h and windows.h, the only ones any StageTiming.h revision includes -- for a project MLV_ macro: no toolchain header names MLV_, and this repo
             # tracks no file of those names that a -I path could put in front of the toolchain's (test_s6 pins both). A quoted name, any other name, or a
             # macro-expanded include still unsettles the macro.)
-            if (-not $inert) { $state = 'undecidable'; $known[$Macro] = 'undecidable'; $poisoned = $true }
+            if (-not $inert) { $state = 'undecidable'; $known[$Macro] = 'undecidable'; $poisoned = $true; $opaque = $true }
         }
         elseif ($dir -ceq 'define' -or $dir -ceq 'undef') {
             $dn = [regex]::Match($arg, '^([A-Za-z_][A-Za-z0-9_]*)' + $idEnd)
@@ -6318,6 +6326,7 @@ function Get-DvRenderPipeMarkerState {
         }
     }
     if ($stack.Count -ne 0) { return 'undecidable' }
+    if ($opaque -and $textAtEnd) { $state = 'undecidable' }
     # (r4, adversary d77f207b A2: a push or pop through the _Pragma operator -- written out, inside a macro body, or stringized by a macro such as
     # '#define P(x) _Pragma(#x)' -- may stand anywhere and may name the macro through another macro, so ANY push_macro / pop_macro token outside a '#pragma'
     # directive this model parsed above makes the answer 'undecidable'. No window: a 40-character window missed a pop 56 characters on, and a stale definite state
