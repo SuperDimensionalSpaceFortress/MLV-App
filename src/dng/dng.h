@@ -152,11 +152,30 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno);
 int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_filename, int write_failed);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r8 (adversary dea6e562 A2): dngCommitPartial's typed refusal of an existing final that
  * has more than one name (a hard link): writing into its file would write under the other name too, so nothing is
- * written, the final and every other name keep their bytes, and the partial is deleted (errno EMLINK). */
+ * written, the final and every other name keep their bytes, and the partial is deleted (errno EMLINK).
+ * DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): also returned when a second name was added to the final's file
+ * after the check right before its truncation (a gap no check can close); then the final's name is absent (nothing is
+ * published, --resume exports the frame again) and the other name holds the complete new frame. */
 #define DNG_COMMIT_FINAL_HAS_LINKS 2
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): dngCommitPartial's typed refusal where the file system has neither
+ * hard links nor an atomic no-replace rename, so a final could only be published by a rename that would replace a final
+ * another writer published meanwhile. Nothing is published, the partial is deleted, errno ENOTSUP. When this happens
+ * while an untouched existing final is put back, that final keeps its old bytes under this writer's tokened partial
+ * name (never clobbered); a final this writer cannot open for writing is refused before it is moved (return 1). */
+#define DNG_COMMIT_NO_ATOMIC_PUBLISH 3
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): the pure rule for publishing without a hard link, any host.
+ * `noreplace_rc` and `noreplace_errno` are the atomic no-replace rename's answer (Linux renameat2 RENAME_NOREPLACE,
+ * macOS renamex_np/renameatx_np RENAME_EXCL), `primitive_compiled` whether this build has one. Returns 0 published,
+ * 1 the target exists, 2 another failure, 3 no atomic no-replace rename (none compiled, ENOSYS, EINVAL, ENOTSUP,
+ * EOPNOTSUPP). */
+int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive_compiled);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
- * 2 = a write into the existing final fails. */
+ * 2 = a write into the existing final fails.
+ * DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1/A3): 3 = the link count read right before the truncation is 2,
+ * 4 = the link count read after the last write is 2, 5 = every no-clobber publication (a new final, or an untouched
+ * final put back) answers that no atomic no-replace rename exists, 6 = the truncation takes effect and then reports
+ * failure, 7 = the truncation reports failure without taking effect. */
 void dngSetReplaceFailureForTesting(int stage);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
