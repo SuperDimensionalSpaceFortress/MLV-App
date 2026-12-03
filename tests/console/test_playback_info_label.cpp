@@ -3431,3 +3431,59 @@ TEST(PlaybackInfoLabel, DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughT
     ASSERT_FALSE(handling.contains(QStringLiteral("m_playbackInfoInputs")));
     ASSERT_EQ(1, static_cast<int>(handling.count(QStringLiteral("m_dropFrameRun"))));
 }
+
+// r2 iteration 1 (adversary pass 4 A1 on bdd2c06a, introduced major): the key held (armed, 18) from the last presented frame; Home
+// restarts the run and relabels "DF on (0 dropped)", but the cached key keeps (armed, 18). One 800 ms tick then advances 0 -> 19.2
+// and adds 18 drops, the frame is presented, and the key rebuilds (armed, 18): equal, so nothing marks the info dirty and the
+// overlay keeps "(0 dropped)" over a run of 18. The key carries a run generation, bumped by every restart (a MainWindow member,
+// never part of the run struct, so the transport Stop's restore of the playing run cannot roll it back and repeat an older value).
+TEST(PlaybackInfoLabel, DfCountR2I1ARestartedRunThatRegrowsToTheCachedCountStillRelabels)
+{
+    // the adversary's row on the value: (armed, dropped) alone repeats across the restart
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(18);
+    const playback_info_label::DropFrameRunCount cached = run;   // what the key last saw
+    run.restart(true);                                           // Home while playing
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(playback_frame_range::dropFrameTickSkippedFrames(
+        playback_frame_range::advanceDropFrameTick(0.0, 19.2, 1, 10000, true, false)));
+    ASSERT_EQ(static_cast<qint64>(18), run.dropped);
+    ASSERT_TRUE(run.armed == cached.armed && run.dropped == cached.dropped);   // why the count alone cannot key the run
+
+    // the key carries the generation and compares it
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const int structEnd = header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt);
+    ASSERT_TRUE(structEnd > structAt);
+    const QString key = header.mid(structAt, structEnd - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("quint64 dropRunGeneration = 0;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("dropRunGeneration == o.dropRunGeneration")));
+    // the generation is a MainWindow member beside the run, not a field of the run struct (the Stop restore copies the struct)
+    ASSERT_TRUE(header.contains(QStringLiteral("quint64 m_dropFrameRunGeneration = 0;")));
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    const int runAt = policy.indexOf(QStringLiteral("struct DropFrameRunCount"));
+    ASSERT_TRUE(runAt >= 0);
+    ASSERT_FALSE(policy.mid(runAt, policy.indexOf(QStringLiteral("};"), runAt) - runAt).contains(QStringLiteral("eneration")));
+
+    // every restart goes through the one helper, which bumps the generation after the restart
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dropFrameRun.restart("))));
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )"));
+    const int restartAt = restart.indexOf(QStringLiteral("m_dropFrameRun.restart( armed );"));
+    const int bumpAt = restart.indexOf(QStringLiteral("++m_dropFrameRunGeneration;"));
+    ASSERT_TRUE(restartAt >= 0);
+    ASSERT_TRUE(bumpAt > restartAt);
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("++m_dropFrameRunGeneration;"))));
+    ASSERT_FALSE(source.contains(QStringLiteral("m_dropFrameRunGeneration =")));   // never assigned back (only the header's initialiser)
+    // the refresh keys it before its equality return
+    const QString refresh = functionBody(source, QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    const int genAt = refresh.indexOf(QStringLiteral("inputs.dropRunGeneration = m_dropFrameRunGeneration;"));
+    ASSERT_TRUE(genAt >= 0);
+    ASSERT_TRUE(genAt < refresh.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;")));
+    // the Stop restore copies the run struct only, so the generation the seek's restart bumped stays bumped
+    const QString stop = functionBody(source, QStringLiteral("void MainWindow::on_actionStop_triggered()"));
+    ASSERT_FALSE(stop.contains(QStringLiteral("m_dropFrameRunGeneration")));
+    ASSERT_FALSE(functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)")).contains(QStringLiteral("m_dropFrameRunGeneration")));
+}
