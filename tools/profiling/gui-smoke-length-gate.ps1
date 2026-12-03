@@ -768,10 +768,16 @@ function Test-GuiSmokePathMention {
     $colon = $last - 1
     while ($colon -gt $end -and [int]$Text[$colon] -ge 48 -and [int]$Text[$colon] -le 57) { $colon-- }
     if ($colon -ge $last - 1 -or [int]$Text[$colon] -ne 58) { return $false }
-    $bad = -1
-    for ($k = $last; $k -ge 0; $k--) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { $bad = $k; break } }
-    $open = $Text.IndexOf(' (', $bad + 1, [StringComparison]::Ordinal)
+    # r4 pass 10 A1: the span opens at the '(' the FINAL ')' balances (parens counted right to left), preceded by a space, never at an earlier body
+    # ' (' such as the unquoted reject reason `transform (upside down)`; it holds no '=', U+001A or quote
+    $open = -1; $depth = 0
+    for ($k = $last; $k -ge 0; $k--) {
+        $c = [int]$Text[$k]
+        if ($c -eq 41) { $depth++ }
+        elseif ($c -eq 40) { $depth--; if ($depth -eq 0) { if ($k -ge 1 -and [int]$Text[$k - 1] -eq 32) { $open = $k - 1 }; break } }
+    }
     if ($open -lt 0 -or $At -le $open + 1) { return $false }
+    for ($k = $open; $k -le $last; $k++) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { return $false } }
     $left = $false
     for ($k = $open + 2; $k -lt $At; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break } }
     if (-not $left) { return $false }
