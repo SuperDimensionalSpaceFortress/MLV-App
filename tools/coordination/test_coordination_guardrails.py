@@ -3029,6 +3029,36 @@ def test_content_filter_r2_pass1_rollout_lookup_is_bounded_and_skipped_when_it_c
     assert _rollout_event_kind(tmp_path, stderr, clock, not_before=nb) == "provider-content-filter"
 
 
+def test_content_filter_r2_pass2_identity_is_ordinal_and_no_reparse_point_is_followed(tmp_path):
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    # adversary r2 pass 2 A2 (blocker): culture -cne ignores an embedded NUL, so a lying session_meta id matched.
+    _, text = _content_filter_rollout()
+    rows = [json.loads(r) for r in text.splitlines()]
+    for label, mutate in (("meta id", lambda m, d: m["payload"].__setitem__("id", sid[:9] + "\u0000" + sid[9:])),
+                          ("meta type", lambda m, d: m.__setitem__("type", "session\u0000_meta")),
+                          ("event type", lambda m, d: d["payload"].__setitem__("type", "task\u0000_complete")),
+                          ("error info", lambda m, d: d["payload"]["error"].__setitem__("codex_error_info", "cyber\u0000_policy")),
+                          ("id not a string", lambda m, d: m["payload"].__setitem__("id", [sid]))):
+        m, d = json.loads(json.dumps(rows[0])), json.loads(json.dumps(rows[2]))
+        mutate(m, d)
+        root = tmp_path / ("nul-" + label.replace(" ", "-"))
+        _write_rollout(root, json.dumps(m) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(d) + "\n")
+        assert _rollout_event_kind(tmp_path, stderr, root) is None, label
+    # adversary r2 pass 2 A1 (major): a local-looking root (or a day folder) that is a junction is never followed.
+    real = tmp_path / "real-sessions"
+    _write_rollout(real, text)
+    assert _rollout_event_kind(tmp_path, stderr, real) == "provider-content-filter"  # control
+    link = tmp_path / "linked-root"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], check=True, capture_output=True)
+    assert _rollout_event_kind(tmp_path, stderr, link) is None
+    parent = tmp_path / "linked-year"
+    parent.mkdir()
+    year = datetime.now().strftime("%Y")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(parent / year), str(real / year)], check=True, capture_output=True)
+    assert _rollout_event_kind(tmp_path, stderr, parent) is None
+
+
 def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp_path):
     # r2: rows 6 and 7 pass the provider event too, so each still proves its own rule with the signal present.
     CF = "provider-content-filter"
