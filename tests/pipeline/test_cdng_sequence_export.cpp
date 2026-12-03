@@ -12,6 +12,7 @@
 #include <system_error>
 #ifdef Q_OS_UNIX
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -864,6 +865,146 @@ TEST(CdngSequenceExport, AReplaceWhoseWriteFailsFailsTheFrameAndLeavesNoDamagedF
     ASSERT_TRUE(!QFileInfo::exists(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
+
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): any process that can see the aside name can give it a second name
+ * (POSIX link(); Windows CreateHardLinkW, which a deny-all handle does not block) after the open-time count. The count
+ * is read again under the held handle right before the truncation; a second name found there (seam stage 3) refuses
+ * the frame with nothing written: the final keeps its bytes and its file, and no partial is left. */
+TEST(CdngSequenceExport, AReExportRefusesAFinalLinkedAfterTheOpenTimeCheck)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const std::string identity = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identity.empty());
+    dngSetReplaceFailureForTesting(3);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): a second name added between the check and the truncation (the gap
+ * no check can close) is found after the last write (seam stage 4). The frame fails typed, nothing is published: the
+ * written file never goes back under the final's name (the final's name is absent, --resume exports it again). */
+TEST(CdngSequenceExport, AReExportThatGainsASecondNameDuringTheWriteFailsTyped)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(4);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): a truncation that reports failure after it took effect (seam
+ * stage 6) has damaged the final's file: the size read again differs, so the file is removed, never put back under
+ * the final's name. */
+TEST(CdngSequenceExport, ATruncateThatFailsAfterTakingEffectNeverRestoresADamagedFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(6);
+    ASSERT_NE(0, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A3): a truncation that fails without effect (seam stage 7: the size
+ * read again is unchanged) leaves the final untouched: it goes back under its name with its bytes and its file. */
+TEST(CdngSequenceExport, ATruncateThatFailsWithoutEffectKeepsTheFinal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const std::string identity = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identity.empty());
+    dngSetReplaceFailureForTesting(7);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): where the file system has no hard links, a final is published only
+ * by an atomic no-replace rename. The rule over that rename's answer: published, the name exists, refused because the
+ * system has no such rename (no primitive compiled, ENOSYS, EINVAL, ENOTSUP, EOPNOTSUPP), or another failure. No answer
+ * leads to a rename that replaces. */
+TEST(CdngSequenceExport, NoLinkPublishOutcomeRefusesWithoutAnAtomicNoReplaceRename)
+{
+    ASSERT_EQ(0, dngNoLinkPublishOutcome(0, 0, 1));
+    ASSERT_EQ(1, dngNoLinkPublishOutcome(-1, EEXIST, 1));
+    ASSERT_EQ(3, dngNoLinkPublishOutcome(-1, ENOSYS, 1));
+    ASSERT_EQ(3, dngNoLinkPublishOutcome(-1, EINVAL, 1));
+#ifdef ENOTSUP
+    ASSERT_EQ(3, dngNoLinkPublishOutcome(-1, ENOTSUP, 1));
+#endif
+#ifdef EOPNOTSUPP
+    ASSERT_EQ(3, dngNoLinkPublishOutcome(-1, EOPNOTSUPP, 1));
+#endif
+    ASSERT_EQ(2, dngNoLinkPublishOutcome(-1, EACCES, 1));
+    ASSERT_EQ(2, dngNoLinkPublishOutcome(-1, EROFS, 1));
+    ASSERT_EQ(2, dngNoLinkPublishOutcome(-1, ENOSPC, 1));
+    ASSERT_EQ(2, dngNoLinkPublishOutcome(-1, ENAMETOOLONG, 1)); /* left after the folder-relative form */
+    for( const int err : { 0, EEXIST, ENOSYS, EINVAL, EACCES, EROFS } )
+        ASSERT_EQ(3, dngNoLinkPublishOutcome(err == 0 ? 0 : -1, err, 0)); /* no primitive compiled */
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): a new final that cannot be published without the risk of replacing
+ * a final that appears meanwhile (seam stage 5: no hard links and no atomic no-replace rename) fails typed: nothing is
+ * published, the partial is deleted, errno ENOTSUP. */
+TEST(CdngSequenceExport, ANewFinalWithoutAnAtomicNoReplacePublicationFailsTyped)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(5);
+    errno = 0;
+    ASSERT_EQ(DNG_COMMIT_NO_ATOMIC_PUBLISH, replaceTestExport(freshPath.toLocal8Bit(), "fresh frame"));
+    ASSERT_EQ(ENOTSUP, errno);
+    ASSERT_TRUE(!QFileInfo::exists(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+#ifdef Q_OS_UNIX
+/* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): a final this writer cannot open for writing is refused before it is
+ * moved aside, so it never depends on the restore (which, where no atomic no-replace publication exists, keeps the
+ * aside rather than risk a clobber, and would leave the user's final under a tokened partial name). With seam stage 5
+ * the final is still intact. Compiled on Linux/macOS CI; run only where pipeline_tests runs on a POSIX host. */
+TEST(CdngSequenceExport, AReadOnlyFinalIsRefusedBeforeItIsMoved)
+{
+    if( geteuid() == 0 ) SKIP_TEST("root opens a read-only file for writing");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    const QByteArray finalName = QFile::encodeName(finalPath);
+    ASSERT_EQ(0, chmod(finalName.constData(), 0444));
+    const std::string identity = replaceTestFileIdentity(finalPath);
+    ASSERT_TRUE(!identity.empty());
+    ASSERT_EQ(1, replaceTestExport(finalName, "new frame"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+    dngSetReplaceFailureForTesting(5);
+    ASSERT_EQ(1, replaceTestExport(finalName, "new frame"));
+    ASSERT_EQ(std::string("old final bytes"), replaceTestBytes(finalPath));
+    ASSERT_EQ(identity, replaceTestFileIdentity(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+#endif
 
 #ifdef Q_OS_UNIX
 /* adversary c5d51302 A1: while a re-export's partial is written it holds the new frame, so it is created owner-only
