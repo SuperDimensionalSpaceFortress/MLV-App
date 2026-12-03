@@ -330,6 +330,81 @@ TEST(BatchJobStore, FpsAndEtaCountOnlyFramesProcessedInThisRun)
     ASSERT_EQ(900, (int)BatchJobStore::cumulativeEtaMs(store.jobs()));
 }
 
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B3 (adversary r2 A2, sol r3 B3, sol's literal sequence): a three-clip resumed job,
+ * estimate 300. A: FRAME 1/100 at 100 ms, FRAME 100/100 at 10000 ms, DONE exported=100. B was complete on disk: the
+ * child says RESUME already_complete existing=100 (no credit field) and DONE exported=0 skipped=100. C: FRAME 1/100 at
+ * 10100 ms. This run processed 100 frames in 10 s: 10 fps, and the 99 frames left take 9900 ms. B's 100 frames are
+ * done work (201/300), never speed (not 20 fps / 4950 ms). Sibling: a FAIL's skipped frames and a resume credit are
+ * not speed either. */
+TEST(BatchJobStore, AnAlreadyCompleteResumedClipIsProgressNotSpeed)
+{
+    auto settle = [](const char *kind, double exported, double skipped) {
+        QJsonObject o;
+        o.insert(QStringLiteral("event"), QString::fromLatin1(kind));
+        o.insert(QStringLiteral("clip"), QStringLiteral("A"));
+        o.insert(QStringLiteral("exported"), exported);
+        o.insert(QStringLiteral("skipped"), skipped);
+        return o;
+    };
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    QJsonObject complete;
+    complete.insert(QStringLiteral("event"), QStringLiteral("resume"));
+    complete.insert(QStringLiteral("clip"), QStringLiteral("B"));
+    complete.insert(QStringLiteral("state"), QStringLiteral("already_complete"));
+    complete.insert(QStringLiteral("existing"), 100.0);
+    complete.insert(QStringLiteral("highestSuffix"), 99.0);
+
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("abc"), QStringLiteral("C:/c/A"));
+    job.resume = true;
+    for (const char *path : { "C:/c/B", "C:/c/C" })
+    {
+        BatchJobClip c;
+        c.path = QString::fromLatin1(path);
+        job.clips << c;
+    }
+    ASSERT_TRUE(store.add(job, 300, &error));
+    QueuedJob *q = store.find(QStringLiteral("abc"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 100)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(100, 100, 10000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settle("done", 100.0, 0.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, complete));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settle("done", 0.0, 100.0)));
+    ASSERT_EQ(200, (int)q->framesDone);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 10100)));
+    ASSERT_EQ(201, (int)q->framesDone);
+    ASSERT_EQ(300, (int)q->framesTotal);
+    ASSERT_NEAR(10.0, q->fps, 1e-9);
+    ASSERT_EQ(9900, (int)q->etaMs);
+    ASSERT_EQ(9900, (int)BatchJobStore::cumulativeEtaMs(store.jobs()));
+
+    /* sibling: a clip that fails having skipped 50 frames already on disk adds no speed either */
+    BatchJob two = makeJob(QStringLiteral("two"), QStringLiteral("C:/c/A"));
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/c/B");
+    two.clips << b;
+    BatchJobClip c;
+    c.path = QStringLiteral("C:/c/C");
+    two.clips << c;
+    ASSERT_TRUE(store.add(two, 300, &error));
+    q = store.find(QStringLiteral("two"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 100)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(100, 100, 10000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settle("done", 100.0, 0.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settle("fail", 0.0, 50.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frameEvent(1, 100, 10100)));
+    ASSERT_NEAR(10.0, q->fps, 1e-9);
+}
+
 /* sol r6 A6, the json's input: one session clip with cut 1..100 whose source is gone before the start. The job
  * fails having exported nothing; the queue must show 0 frames done and 0%, not 100/100. A Done job still counts
  * complete. */

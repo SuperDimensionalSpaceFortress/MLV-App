@@ -427,3 +427,205 @@ TEST(BatchManager, AResumedOrRetriedJobKeepsItsClaimOnTheOutputItWrote)
         ASSERT_EQ(0, m.pool().runningCount());
     }
 }
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B2 (adversary r2 A1, sol r3 B2): Windows makes one folder of "shot", "shot." and
+ * "SHOT. ." (it drops a name's trailing dots and spaces and ignores case), so two jobs with those output names in one
+ * destination export into one folder. Compared with the engine's own windowsFolderKey, they are refused at add and
+ * at launch; the same for a destination spelled with a trailing dot. "shot2" is another folder. No child starts. */
+TEST(BatchManager, OutputNamesWindowsMakesOneFolderOfCollide)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("shot"), QStringLiteral("D:/out") ), 0, &error ));
+    int n = 0;
+    for( const char *same : { "shot.", "shot. ", "SHOT. .", "shot.." } )
+    {
+        error.clear();
+        const QString id = QStringLiteral("s%1").arg( n++ );
+        ASSERT_TRUE(!m.addJob( cdngJob( id, QStringLiteral("C:/c/%1").arg( id ), QString::fromLatin1( same ), QStringLiteral("D:/out") ), 0, &error ));
+        ASSERT_TRUE(error.contains( QStringLiteral("already the output") ));
+    }
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("dot"), QStringLiteral("C:/c/D"), QStringLiteral("shot"), QStringLiteral("D:/out.") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("already the output") ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("two"), QStringLiteral("C:/c/T"), QStringLiteral("shot2"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+
+    QTemporaryDir launchStore;
+    writeQueue( launchStore.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j1\",\"clips\":[{\"path\":\"C:/c/A\",\"outputName\":\"shot\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j2\",\"clips\":[{\"path\":\"C:/c/B\",\"outputName\":\"shot.\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j3\",\"clips\":[{\"path\":\"C:/c/C\",\"outputName\":\"shot\"}],\"output\":\"D:/out. \",\"format\":\"cdng\"}}]}") );
+    BatchManager l( launchStore.path() );
+    l.pool().setProgram( QDir( launchStore.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    ASSERT_TRUE(l.loadQueue( &error ));
+    ASSERT_EQ(3, l.store().jobs().size());
+    l.startQueue();
+    for( const char *later : { "j2", "j3" } )
+    {
+        const QueuedJob *q = findJob( l, QString::fromLatin1( later ) );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == QueuedJobState::Failed);
+        ASSERT_TRUE(q->message.contains( QStringLiteral("also the output") ));
+    }
+    ASSERT_EQ(0, l.pool().runningCount());
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B1 (adversary r2 A3, sol r3 B1): queue.json cannot be replaced while job documents
+ * can be written. Adding job b fails to save; the warning the window shows runs an event loop, in which a running
+ * job finishing calls the scheduler (modelled here: the persistFailed handler starts the queue). b was never
+ * accepted, so by the time anyone hears of the failure it is gone: the scheduler never sees it, it is never
+ * launched, and its job document is removed. Sibling (removal, reorder): a removal or a move whose save fails is
+ * already undone when the warning comes, so nobody ever sees the queue without the job or in the new order. */
+TEST(BatchManager, AChangeThatCannotBeSavedIsUndoneBeforeAnyoneHearsOfIt)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("a"), QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 0, &error ));
+    const QString queueFile = QDir( store.path() ).filePath( QStringLiteral("queue.json") );
+    ASSERT_TRUE(QFile::remove( queueFile ));
+    ASSERT_TRUE(QDir().mkpath( queueFile ));
+
+    int warnings = 0;
+    bool inHandler = false;
+    bool startScheduler = true;
+    QStringList seenOrders;
+    int bChanges = 0;
+    auto order = [&m]() {
+        QStringList ids;
+        for( const QueuedJob &q : m.store().jobs() ) ids << q.job.id;
+        return ids.join( QLatin1Char(',') );
+    };
+    QObject::connect( &m, &BatchManager::jobChanged, [&]( const QString &id ) { if( id == QStringLiteral("b") ) ++bChanges; } );
+    QObject::connect( &m, &BatchManager::persistFailed, [&]( const QString & ) {
+        ++warnings;
+        if( inHandler ) return;
+        inHandler = true;
+        seenOrders << order();
+        if( startScheduler ) m.startQueue(); /* a running job finished while the warning was open */
+        inHandler = false;
+    } );
+    const QString bFile = m.store().jobFilePath( QStringLiteral("b") );
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("b"), QStringLiteral("C:/c/B"), QStringLiteral("B"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("could not be saved") ));
+    ASSERT_TRUE(warnings >= 1);
+    ASSERT_TRUE(seenOrders.size() == 1 && seenOrders.at( 0 ) == QStringLiteral("a"));
+    ASSERT_EQ(0, bChanges);
+    ASSERT_TRUE(findJob( m, QStringLiteral("b") ) == nullptr);
+    ASSERT_TRUE(!QFileInfo::exists( bFile ));
+
+    /* removal and reorder of queued jobs whose save fails (the queue stays stopped: a and c only wait) */
+    m.pauseQueue();
+    startScheduler = false;
+    ASSERT_TRUE(QDir( queueFile ).removeRecursively());
+    m.store().find( QStringLiteral("a") )->state = QueuedJobState::Queued;
+    m.store().find( QStringLiteral("a") )->message.clear();
+    ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("c"), QStringLiteral("C:/c/C"), QStringLiteral("C"), QStringLiteral("D:/out") ), 0, &error ));
+    ASSERT_TRUE(QFile::remove( queueFile ));
+    ASSERT_TRUE(QDir().mkpath( queueFile ));
+    seenOrders.clear();
+    m.removeJob( QStringLiteral("c") );
+    m.moveJob( QStringLiteral("c"), -1 );
+    ASSERT_TRUE(seenOrders == QStringList() << QStringLiteral("a,c") << QStringLiteral("a,c"));
+    ASSERT_TRUE(order() == QStringLiteral("a,c"));
+    ASSERT_TRUE(QFileInfo::exists( m.store().jobFilePath( QStringLiteral("c") ) ));
+}
+
+namespace {
+
+QJsonObject event( const char *kind, double frame = -1, double total = -1 )
+{
+    QJsonObject o;
+    o.insert( QStringLiteral("event"), QString::fromLatin1( kind ) );
+    o.insert( QStringLiteral("clip"), QStringLiteral("A") );
+    if( frame >= 0 ) o.insert( QStringLiteral("frame"), frame );
+    if( total >= 0 ) o.insert( QStringLiteral("total"), total );
+    o.insert( QStringLiteral("ms"), 100.0 );
+    return o;
+}
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r4 B4 (adversary r2 A4, sol r3 B4): FRAME events are provisional (the async CDNG writer
+ * reports a frame when it is queued). A one-frame job says FILE, FRAME 1/1 and crashes before any DNG is committed
+ * and before any FAIL line: the job is Failed with 0 frames done and the queue reads 0/1, not 100%. The same for a
+ * non-zero exit without FAIL, and for pause and cancel (the child is killed mid-clip). A clip settled by DONE keeps
+ * its count, and a resumed clip keeps its credit (frames an earlier run committed). */
+TEST(BatchManager, AnAbnormalEndCountsOnlyCommittedFrames)
+{
+    IsolatedSettings settings;
+    struct Case { const char *how; int exitCode; bool stopped; QueuedJobState state; };
+    const Case cases[] = {
+        { "crash", -1, false, QueuedJobState::Failed },
+        { "exit", 3, false, QueuedJobState::Failed },
+        { "pause", -1, true, QueuedJobState::Paused },
+        { "cancel", -1, true, QueuedJobState::Cancelled },
+    };
+    for( const Case &c : cases )
+    {
+        QTemporaryDir store;
+        BatchManager m( store.path() );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_TRUE(m.addJob( cdngJob( QStringLiteral("one"), QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") ), 1, &error ));
+        m.store().find( QStringLiteral("one") )->state = QueuedJobState::Running;
+        emit m.pool().jobEvent( QStringLiteral("one"), event( "file" ) );
+        emit m.pool().jobEvent( QStringLiteral("one"), event( "frame", 1, 1 ) );
+        ASSERT_EQ(1, (int)findJob( m, QStringLiteral("one") )->framesDone);
+        if( QByteArray( c.how ) == "pause" ) m.pauseJob( QStringLiteral("one") );
+        if( QByteArray( c.how ) == "cancel" ) m.cancelJob( QStringLiteral("one") );
+        emit m.pool().jobFinished( QStringLiteral("one"), c.exitCode, c.stopped );
+        const QueuedJob *q = findJob( m, QStringLiteral("one") );
+        ASSERT_TRUE(q != nullptr);
+        ASSERT_TRUE(q->state == c.state);
+        ASSERT_EQ(0, (int)q->framesDone);
+        if( c.state == QueuedJobState::Failed )
+        {
+            ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+            ASSERT_TRUE(BatchJobStore::cumulativeFraction( m.store().jobs() ) < 1.0);
+        }
+        else
+        {
+            ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+            ASSERT_NEAR(0.0, BatchJobStore::cumulativeFraction( m.store().jobs() ), 1e-12);
+        }
+    }
+
+    /* two clips: A settled by DONE exported=10; B resumed with 4 frames credited, FRAME 2/6, then a crash: 10 + 4 */
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    BatchJob two = cdngJob( QStringLiteral("two"), QStringLiteral("C:/c/A"), QStringLiteral("A"), QStringLiteral("D:/out") );
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/c/B");
+    b.outputName = QStringLiteral("B");
+    two.clips << b;
+    ASSERT_TRUE(m.addJob( two, 20, &error ));
+    m.store().find( QStringLiteral("two") )->state = QueuedJobState::Running;
+    QJsonObject done = event( "done" );
+    done.insert( QStringLiteral("exported"), 10.0 );
+    done.insert( QStringLiteral("skipped"), 0.0 );
+    QJsonObject resume = event( "resume" );
+    resume.insert( QStringLiteral("credit"), 4.0 );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "file" ) );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "frame", 10, 10 ) );
+    emit m.pool().jobEvent( QStringLiteral("two"), done );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "file" ) );
+    emit m.pool().jobEvent( QStringLiteral("two"), resume );
+    emit m.pool().jobEvent( QStringLiteral("two"), event( "frame", 2, 6 ) );
+    ASSERT_EQ(16, (int)findJob( m, QStringLiteral("two") )->framesDone);
+    emit m.pool().jobFinished( QStringLiteral("two"), -1, false );
+    const QueuedJob *q = findJob( m, QStringLiteral("two") );
+    ASSERT_TRUE(q->state == QueuedJobState::Failed);
+    ASSERT_EQ(14, (int)q->framesDone);
+    ASSERT_EQ(14, (int)BatchJobStore::cumulativeFramesDone( m.store().jobs() ));
+}
