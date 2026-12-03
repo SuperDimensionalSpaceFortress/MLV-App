@@ -2026,7 +2026,7 @@ def test_an_expired_claude_oauth_session_is_a_provider_auth_refusal(tmp_path):
     assert r429 is not None and r429["kind"] == "provider-rate-limit", r429
 
 
-def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False):
+def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False, provider_event=""):
     src = tmp_path / "lane-stderr.txt"
     src.write_text(text, encoding="utf-8")
     psrc = tmp_path / "lane-prompt.txt"
@@ -2039,7 +2039,8 @@ def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False):
         f"$p = [IO.File]::ReadAllText('{psrc}'); "
         f"$a = [IO.File]::ReadAllText('{asrc}'); "
         f"$r = Get-ProviderRefusal -Text $t -Engine '{engine}' -Prompt $p -Answer $a"
-        + (" -TimedOut" if timed_out else "") + "; "
+        + (" -TimedOut" if timed_out else "")
+        + (f" -ProviderEventKind '{provider_event}'" if provider_event else "") + "; "
         "if ($null -eq $r) { 'NULL' } else { $r | ConvertTo-Json -Compress }"
     )
     out = subprocess.run(
@@ -2485,7 +2486,20 @@ def _receipt_outcome_statements(body):
 
 
 def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
-                                  timed_out=False):
+                                  timed_out=False, rollout=None):
+    # r2 (PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 adversary A1): the codex sessions root is ALWAYS a private tmp dir, so a
+    # wiring row never reads this host's real ~/.codex/sessions; `rollout` = (session id, jsonl text) writes one rollout
+    # into today's local day folder, the shape codex writes.
+    sessions = tmp_path / "codex-sessions"
+    if sessions.exists():
+        shutil.rmtree(sessions)  # a previous call in the same tmp_path must not leave a rollout behind
+    sessions.mkdir()
+    if rollout is not None:
+        sid, text = rollout
+        day = sessions / datetime.now().strftime("%Y") / datetime.now().strftime("%m") / datetime.now().strftime("%d")
+        day.mkdir(parents=True)
+        (day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_text(text, encoding="utf-8",
+                                                                                               newline="")
     body = LANE_RUNNER.read_text(encoding="utf-8")
     block_a, block_b = _sentinel_block(body, "K4-ANSWER"), _sentinel_block(body, "K4-EVIDENCE")
     block_c = _receipt_outcome_statements(body) if receipt else ""
@@ -2513,6 +2527,8 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         f"$Prompt = [IO.File]::ReadAllText('{tmp_path / 'w.prompt.txt'}')\n"
         f"$exitCode = {exit_code}\n"
         f"$timedOut = {'$true' if timed_out else '$false'}\n"
+        f"$env:MLV_CODEX_SESSIONS_DIR = '{sessions}'\n"
+        "$startedUtc = (Get-Date).ToUniversalTime().AddMinutes(-1)\n"
         "$codexAnswerEvidence = ''\n"
         f". '{tmp_path / 'block-a.ps1'}'\n"
         f". '{tmp_path / 'block-b.ps1'}'\n"
@@ -2830,10 +2846,29 @@ REAL_CODEX_CONTENT_FILTER_LINE = (
 REAL_CODEX_CONTENT_FILTER_LINE_ASCII = REAL_CODEX_CONTENT_FILTER_LINE.replace("\u2019", "'")
 REAL_CODEX_CONTENT_FILTER_STDERR = (
     "OpenAI Codex v0.168.0\n--------\nworkdir: C:\\mlvtmp\\lane-LJ92-PRED1-DECODER-ONLY-1-20261121\nmodel: gpt-6.2-sol\n"
-    "provider: openai\napproval: never\nsandbox: read-only\nreasoning effort: high\n--------\nuser\nReview PR #880\n"
+    "provider: openai\napproval: never\nsandbox: read-only\nreasoning effort: high\nreasoning summaries: none\n"
+    "session id: 01a1fd53-87c0-7263-acef-538460993546\n--------\nuser\nReview PR #880\n"
     "codex\n| Python hygiene modules | 137 tests OK |\n                     1\n                     1\n\n\n"
     + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
 )
+REAL_CODEX_CONTENT_FILTER_SID = "01a1fd53-87c0-7263-acef-538460993546"
+
+
+# r2 (adversary A1, HUB RULING): the non-text signal. The codex session rollout of the refused run, shaped verbatim from
+# ~\.codex\sessions\2026\11\21\rollout-2026-11-21T02-57-53-01a1fd53-87c0-7263-acef-538460993546.jsonl (line 1
+# session_meta, line 103 a tool output, line 109 the terminal task_complete with codex_error_info "cyber_policy"); the
+# APP-PLAY-SCAN refusal's rollout (2026\11\30\...01a22d27-...jsonl line 201) ends the same way.
+def _content_filter_rollout(sid=REAL_CODEX_CONTENT_FILTER_SID, started=None, info="cyber_policy", tail=None):
+    started = started or datetime.now(timezone.utc)
+    ts = started.strftime("%Y-%m-%dT%H:%M:%S.") + f"{started.microsecond // 1000:03d}Z"
+    meta = {"timestamp": ts, "ordinal": 0, "type": "session_meta", "payload": {"session_id": sid, "id": sid, "timestamp": ts}}
+    tool = {"timestamp": ts, "ordinal": 103, "type": "response_item", "payload": {
+        "type": "custom_tool_call_output", "call_id": "call_ffa6", "output": [{"type": "input_text", "text": "Output:\n"}]}}
+    done = {"timestamp": ts, "ordinal": 108, "type": "event_msg", "payload": {
+        "type": "task_complete", "turn_id": "01a1fd53-8aee", "last_agent_message": None,
+        "error": {"message": REAL_CODEX_CONTENT_FILTER_LINE[len("ERROR: "):], "codex_error_info": info}}}
+    rows = [meta, tool] + ([done] if tail is None else tail)
+    return sid, "".join(json.dumps(r) + "\n" for r in rows)
 
 
 def _refusal_kinds(tmp_path, line):
@@ -2851,7 +2886,9 @@ def test_content_filter_the_real_pr880_codex_stderr_is_a_provider_content_filter
     for stderr in (REAL_CODEX_CONTENT_FILTER_STDERR,
                    REAL_CODEX_CONTENT_FILTER_STDERR.replace("\u2019", "'"),
                    REAL_CODEX_CONTENT_FILTER_STDERR.replace("\n", "\r\n")):
-        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="")
+        # r2: stderr text alone is never enough for this NO-ANSWER kind (adversary A1); the provider event decides.
+        assert _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="") is None
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
         assert r is not None, "the #880 content-filter refusal must not read as an ordinary incomplete run"
         assert r["kind"] == "provider-content-filter", r
         assert r["engine"] == "codex" and r["retryAfter"] is None, r
@@ -2868,12 +2905,67 @@ def test_content_filter_invoke_lane_wiring_books_the_pr880_shape_refused_exit_12
     # the #880 receipt: exit 1, empty stdout, no last-message answer, the line on stderr. Refused, never ended-incomplete,
     # so the board's terminal-state readers (dispatch-claim Test-ClaimTerminal: 'refused') release and re-dispatch it.
     w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
-                                      exit_code=1, receipt=True)
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
     assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
     assert w["state"] == "refused" and w["complete"] is False and w["exit"] == 125, w
 
 
+def test_content_filter_r2_a1_historical_tail_as_tool_output_then_exit_1_is_ended_incomplete(tmp_path):
+    # adversary r1 pass 3 A1 (introduced, major), its EXACT input: the child prints the WHOLE historical refusal tail (both
+    # ERROR lines, "tokens used", "113,715") as tool output, then crashes at exit 1. No provider event: ended-incomplete / 1.
+    read = "exec\npwsh -Command Get-Content sol-001.err.txt\n"
+    a2_prompt = "Read sol-001.err.txt, then analyze the report."
+    full_read = read + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", full_read, a2_prompt, exit_code=1, receipt=True, timed_out=False)
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # the real #880 stderr bytes, header and all, with NO rollout for its session: ended-incomplete / 1, never refused.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True)
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # tool output that ALSO prints a historical header ("session id: <the refused run>") after codex's own header: the id
+    # is read from codex's own header block only, so the historical rollout is never consulted.
+    own = REAL_CODEX_CONTENT_FILTER_STDERR.split("--------\nuser\n")[0].replace(REAL_CODEX_CONTENT_FILTER_SID,
+                                                                             "01a2ffff-0000-7000-8000-000000000001")
+    forged = own + "--------\nuser\n" + a2_prompt + "\n" + read + "session id: " + REAL_CODEX_CONTENT_FILTER_SID + "\n" + \
+        REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", forged, a2_prompt, exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+
+
+def test_content_filter_r2_only_a_terminal_cyber_policy_event_of_this_run_proves_the_kind(tmp_path):
+    stderr, prompt = REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880"
+    old = datetime.now(timezone.utc).replace(year=2026, month=11, day=21, hour=8, minute=57)
+    task_complete_as_tool_text = {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": [
+        {"type": "input_text", "text": _content_filter_rollout()[1].splitlines()[-1]}]}}
+    not_refused = {
+        "historical session (started before this run)": _content_filter_rollout(started=old),
+        "another session id": _content_filter_rollout(sid="01a2ffff-0000-7000-8000-000000000002"),
+        "another error kind": _content_filter_rollout(info="usage_limit_exceeded"),
+        "the event printed by a tool": _content_filter_rollout(tail=[task_complete_as_tool_text]),
+        "the event is not the run's end": _content_filter_rollout(tail=[
+            json.loads(_content_filter_rollout()[1].splitlines()[-1]), {"type": "event_msg", "payload": {"type": "task_started"}}]),
+        "a successful task_complete": _content_filter_rollout(tail=[{"type": "event_msg", "payload": {
+            "type": "task_complete", "last_agent_message": "done"}}]),
+    }
+    for label, rollout in not_refused.items():
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True, rollout=rollout)
+        assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, (label, w)
+    # the event present, but the runner killed the child at its timeout: the provider did not end the run.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=-1, receipt=True, timed_out=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["exit"] == 124 and w["state"] != "refused", w
+    # positive control on the same harness: the real stderr plus this run's terminal cyber_policy event.
+    for s in (stderr, stderr.replace("\n", "\r\n")):
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", s, prompt, exit_code=1, receipt=True,
+                                          rollout=_content_filter_rollout())
+        assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
+        assert w["state"] == "refused" and w["exit"] == 125, w
+
+
 def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp_path):
+    # r2: rows 6 and 7 pass the provider event too, so each still proves its own rule with the signal present.
+    CF = "provider-content-filter"
     # 1. a lane that ANSWERED, whose stderr carries the line as tool output (the luna r2d shape): not refused.
     stderr_quoting = "exec\npwsh -Command Get-Content sol-001.err.txt\n" + REAL_CODEX_CONTENT_FILTER_LINE_ASCII + "\ntokens used\n"
     assert _classify(tmp_path, stderr_quoting, "codex", prompt="Review", answer=REAL_SIZED_CODEX_ANSWER) is None
@@ -2901,7 +2993,7 @@ def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp
                "request.")
     a1_prompt = "Print the first line of sol-001.err.txt verbatim."
     a1_stderr = "exec\npwsh -Command Get-Content sol-001.err.txt\n" + a1_line + "\ntokens used\n"
-    assert _classify(tmp_path, a1_stderr, "codex", prompt=a1_prompt, answer=a1_line) is None
+    assert _classify(tmp_path, a1_stderr, "codex", prompt=a1_prompt, answer=a1_line, provider_event=CF) is None
     for answer in (a1_line, REAL_CODEX_CONTENT_FILTER_LINE, a1_line + "\n" + REAL_CODEX_CONTENT_FILTER_LINE_ASCII):
         for last, stdout in _r8_deliveries(answer):
             w = _run_invoke_lane_codex_wiring(tmp_path, last, stdout, a1_stderr + REAL_CODEX_CONTENT_FILTER_LINE + "\n",
@@ -2913,10 +3005,10 @@ def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp
     read = "exec\npwsh -Command Get-Content sol-001.err.txt\n"
     a2_stderr = read + a1_line + "\n"
     a2_prompt = "Read sol-001.err.txt, then analyze the report."
-    assert _classify(tmp_path, a2_stderr, "codex", prompt=a2_prompt, answer="", timed_out=True) is None
+    assert _classify(tmp_path, a2_stderr, "codex", prompt=a2_prompt, answer="", timed_out=True, provider_event=CF) is None
     #    (b) the same with the whole historical transcript tail read, footer included: a timeout is never this kind.
     full_read = read + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
-    assert _classify(tmp_path, full_read, "codex", prompt=a2_prompt, answer="", timed_out=True) is None
+    assert _classify(tmp_path, full_read, "codex", prompt=a2_prompt, answer="", timed_out=True, provider_event=CF) is None
     for stderr in (a2_stderr, full_read):
         w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, a2_prompt, exit_code=-1, receipt=True, timed_out=True)
         assert w["refusal"] is None and w["exit"] == 124 and w["state"] != "refused", (stderr, w)
@@ -2925,7 +3017,7 @@ def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp
                    read + REAL_CODEX_CONTENT_FILTER_LINE + "\ncodex\nThe report shows a content-filter refusal.\n",
                    read + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\ncodex\nNow the diff.\n",
                    read + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\nmany\n"):
-        assert _classify(tmp_path, stderr, "codex", prompt=a2_prompt, answer="") is None, stderr
+        assert _classify(tmp_path, stderr, "codex", prompt=a2_prompt, answer="", provider_event=CF) is None, stderr
         w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, a2_prompt, exit_code=1, receipt=True)
         assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, (stderr, w)
     # 5. claude: a SUCCESSFUL envelope that quotes the sentence is not a refusal (text never classifies is_error=false).
