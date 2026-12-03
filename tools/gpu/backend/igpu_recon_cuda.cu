@@ -1940,10 +1940,12 @@ int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
 
     /* allocate LUT buffers if not already present. DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3
      * (sibling): lut_allocated_bytes is re-derived from the live buffers after EVERY allocation,
-     * a failed one included, so it never omits a buffer that exists. */
+     * a failed one included, so it never omits a buffer that exists. r4: the note sits on its own line
+     * inside the rc != cudaSuccess block, as in CK, so the brace-scoped failure census reads it. */
 #define IGPU_LUT_ALLOC(call) do { const cudaError_t _le = (call); \
         b->lut_allocated_bytes = lut_live_bytes(b); \
-        if (_le != cudaSuccess) { IGPU_CUDA_ERROR_NOTE(_le, #call); \
+        if (_le != cudaSuccess) { \
+            IGPU_CUDA_ERROR_NOTE(_le, #call); \
             fprintf(stderr,"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\n",#call,__FILE__,__LINE__, \
                     cudaGetErrorString(_le)); return -1; } } while (0)
     if (!b->dd_raw2ev) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));

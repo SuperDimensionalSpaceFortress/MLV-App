@@ -4349,13 +4349,15 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
                                                   IGPU_CUDA_ERROR_CHANNEL_RENDER, rc,
                                                   (mlv_stage_timing_now() - copy_start_s) * 1000.0);
             copy_captured = 1;
-            llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);
         }
     }
     else
     {
         rc = -3;
     }
+    /* r4 (GPU-LOSS-EMIT-BEFORE-UNLOCK-1 census): the device-loss scan is the one statement just
+     * ahead of the unlock, as in every other capturing section. */
+    if(copy_captured) llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     if(copy_captured)
         llrawproc_gpu_stage_telemetry_emit(telemetry_sink, &copy_event, rc != 0);
