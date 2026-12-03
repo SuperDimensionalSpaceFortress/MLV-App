@@ -918,6 +918,10 @@ private:
         QString debayer;          // INFO-2 r1 (pass 21 A1): the debayer name the label shows (playbackInfoDebayerName)
         bool dualIsoOn = false;   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state (playbackInfoDualIsoOn)
         double playbackRate = 0.0;   // INFO-2 r2 (pass 1 A8): the effective conform rate (getPlaybackFramerate) the fps field shows
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 (adversary ca3839a6 A1): the overlay's DF run (m_dropFrameRun), so a presented frame
+        // whose count grew relabels through the 250 ms gate even when frames come > 500 ms apart and the fps gate never fires.
+        bool dropCountArmed = false;
+        qint64 droppedFrames = 0;
         bool operator==( const PlaybackInfoInputs &o ) const
         {
             return pipelineStatus == o.pipelineStatus && scopeCaveat == o.scopeCaveat && requestedScale == o.requestedScale
@@ -927,7 +931,8 @@ private:
                 && debayerScale == o.debayerScale
                 && debayer == o.debayer
                 && dualIsoOn == o.dualIsoOn
-                && playbackRate == o.playbackRate;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
+                && playbackRate == o.playbackRate
+                && dropCountArmed == o.dropCountArmed && droppedFrames == o.droppedFrames;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
         }
     };
     PlaybackInfoInputs m_playbackInfoInputs;

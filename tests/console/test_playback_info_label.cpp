@@ -3250,7 +3250,8 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     ASSERT_TRUE(facts.contains(QStringLiteral("facts.dropCountKnown = m_dropFrameRun.armed;")));
     ASSERT_TRUE(facts.contains(QStringLiteral("facts.droppedFrames = m_dropFrameRun.dropped;")));
 
-    // the overlay picks the count up through the existing fps gate; no new relabel source while playing
+    // the overlay picks the count up through the existing dirty flag and 250 ms gate (the fps gate, and since r2 the relabel key:
+    // DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughTheGate); no new relabel source while playing
     ASSERT_TRUE(source.contains(QStringLiteral("if( m_lookLabelFullscreenShown && m_playbackInfoToggles.fps ) m_playbackInfoInputsDirty = true;")));
 
     // the policy: compose passes includeFps to the DF field, so the twin (includeFps false) carries no count

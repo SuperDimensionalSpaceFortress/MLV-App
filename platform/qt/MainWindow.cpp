@@ -25872,6 +25872,10 @@ void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus sta
     inputs.debayer = playbackInfoDebayerName();   // INFO-2 r1 (pass 21 A1): the shown name, so a debayer change relabels
     inputs.dualIsoOn = playbackInfoDualIsoOn();   // INFO-2 r2 (pass 1 A5): the displayed image's Dual-ISO state, so the replacement frame relabels
     inputs.playbackRate = m_pMlvObject ? getPlaybackFramerate() : 0.0;   // INFO-2 r2 (pass 1 A8): the conform rate the fps field shows
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r2 (adversary ca3839a6 A1): the run playbackInfoFacts reads, so count growth reaches the
+    // overlay from the next presented frame (dirty while playing, then the one 250 ms gate) though the fps gate never fires.
+    inputs.dropCountArmed = m_dropFrameRun.armed;
+    inputs.droppedFrames = m_dropFrameRun.dropped;
     if( inputs == m_playbackInfoInputs ) return;
     m_playbackInfoInputs = inputs;
     // r1 pass-3 A2: while playing, flushPlaybackInfoIfDue's 250 ms gate relabels, so a per-frame flip stays at most 4 Hz.
@@ -35521,7 +35525,8 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
 }
 
 // PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the overlay's dropped-frame run. While playing, the count's growth reaches the overlay
-// through the existing fps gate (m_playbackInfoInputsDirty at <= 4 Hz, only while frames are presented). r1 iteration 2 (adversary
+// through the relabel key (r2, adversary ca3839a6 A1: refreshPlaybackInfoOnInputChange keys the run, so each presented frame whose
+// count changed marks the info dirty and the one 250 ms gate relabels, <= 4 Hz, only while frames are presented). r1 iteration 2 (adversary
 // pass 2 A1 on c5a17f60): a restart is a user event, so one that changes the overlay's DF text relabels once through the one gate
 // (deferred within 250 ms of the last relabel, flushed by the timer tick): with frames 800 ms apart the fps gate never fires, and
 // Home while playing kept the last run's "8 dropped". `callerRelabels`: Play start and the DF toggle relabel right after. With no
