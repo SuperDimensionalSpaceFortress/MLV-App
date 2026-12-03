@@ -32,7 +32,7 @@ NON-PROMISES:
   is not spelled on one source line, and a command assembled from variables or one joined string,
   are not seen). A script that does not parse cannot be tokenized and fails as could-not-check. Test files are not scanned. A call that
   needs no path text (exit code, emptiness, a count) is listed in GIT_PATHLIST_ALLOW with its
-  reason; git_paths() in tools/coordination/doctrine_outbox.py adds -z itself. Every ls-tree
+  reason; git_paths() and git_paths_committed() in tools/coordination/doctrine_outbox.py add -z themselves. Every ls-tree
   form (long form `ls-tree -r` included; only --object-only is exempt) and `status --short|-s|-sb`
   count, as well as --name-only, --name-status and --porcelain.
   Under tools/repo_hygiene/ and for the Python files directly under tools/ (CHECK-DOC-SIZE-UTF8-1;
@@ -426,8 +426,9 @@ def _git_pathlist_safe(tokens: set[str]) -> bool:
 
 
 _PS_TOKEN = re.compile(r"--?[\w=.:-]+|[\w=.:-]+")
-# Calls to these helpers add `-z` themselves (tools/coordination/doctrine_outbox.py git_paths).
-_GIT_PATHLIST_HELPERS = frozenset(("git_paths",))
+# Calls to these helpers add `-z` themselves (tools/coordination/doctrine_outbox.py git_paths, and
+# git_paths_committed, its replace-refs-ignored twin: both insert -z right after the subcommand).
+_GIT_PATHLIST_HELPERS = frozenset(("git_paths", "git_paths_committed"))
 
 
 _PS_NEWLINE = re.compile(r"\r\n|\n|\r")
@@ -882,6 +883,7 @@ FIXTURES: dict[str, dict[str, dict[str, str]]] = {
                           "    subprocess.run(['git', '-c', 'core.quotepath=false', 'diff-tree', '--name-only', '-r', 'HEAD'])\n"
                           "    git(repo, 'diff', '--name-only', '-z', 'a', 'b')\n"
                           "    git_paths(repo, 'ls-tree', '-r', '--name-only', 'HEAD')\n"
+                          "    git_paths_committed(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')\n"
                           "    run_git(repo, ['ls-files', '--error-unmatch', '--', 'x'])\n"
                           "    run_git(repo, ['worktree', 'list', '--porcelain'])\n"
                           "    run_git(repo, ['blame', '--porcelain', 'f'])\n"
