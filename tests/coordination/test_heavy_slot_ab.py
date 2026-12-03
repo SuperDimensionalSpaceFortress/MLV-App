@@ -1,7 +1,7 @@
 """HEAVY-SLOT-SECOND-SLOT-MEASURED-1: tools/coordination/heavy-slot-ab/ (reader module, driver, evaluator).
 
 PC-MINI3 runs one heavy build slot while its CPU, RAM and (tight) thermals leave room for a second. The card measures a 2-slot setting
-in a bounded A/B window in which ONLY the fast-suites pytest ticket takes a 2-slot set (builds stay at count 1). The driver is the only
+in a bounded A/B window in which ONLY the fast-suites pytest ticket takes a 2-slot set (builds never take the switch's count). The driver is the only
 writer of the switch file; the reader answers 2 only while a live driver says state B. Everything here runs through seams (a scratch
 HeavySlot dir, a scratch feed / memory / disk / event probe, a scratch switch and a per-test mutex name): nothing touches the machine
 heavy slot, C:\\mlvtmp\\locks or the real feed, and no test opens a heavy-slot mutex.

@@ -7,7 +7,7 @@
   Builds never take the switch's count: tools/coordination/build-guard.ps1 strips the inherited HEAVY_SLOT_COUNT from every build
   and gives heavy-slot the canonical registry count instead (BUILD-SLOT-SCALE-TO-HOST-1 r2; 1 when the registry has none). Only the staged
   hub-tools\fast-suites-for-diff.ps1 patch reads the switch (HeavySlotAb.psm1 logic, inlined), so the possible overlaps are
-  build + pytest and pytest + pytest, never two builds.
+  build + pytest and pytest + pytest; two builds only when the canonical registry count is above 1, never because of the switch.
 
   This script never edits, installs or asks anything of heavy-slot itself and never opens, waits on or probes a heavy-slot
   mutex: it reads C:\ProgramData\HeavySlot\{ledger.jsonl, receipts\, held\} read-only. It never calls heavy-slot's reporting verb (that verb sweeps live waiters).

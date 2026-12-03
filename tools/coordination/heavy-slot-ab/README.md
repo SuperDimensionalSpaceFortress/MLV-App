@@ -11,7 +11,8 @@ do before anyone adopts it.
   accepts only an inherited holder of one slot of that canonical set (BUILD-SLOT-SCALE-TO-HOST-1 r2). With a registry count of 1 builds
   stay serial; with a larger one up to that many guarded builds run at once, each in its own MLV build slot.
 * **In B blocks the fast-suites pytest ticket runs with `HEAVY_SLOT_COUNT=2`.** `hub-tools\fast-suites-for-diff.ps1` does not strip the
-  variable, so it inherits it. Possible overlaps: build + pytest, pytest + pytest. Never build + build.
+  variable, so it inherits it. Possible overlaps: build + pytest, pytest + pytest, and build + build only when the canonical registry
+  count is above 1 (the switch never adds one).
 * heavy-slot itself (`C:\ProgramData\HeavySlot\bin`, machine-owned, owner-only install) is never edited, installed or probed. This
   folder reads `C:\ProgramData\HeavySlot\{ledger.jsonl, receipts\, held\}` read-only. No file here calls heavy-slot's reporting verb
   (it sweeps live waiters), opens a slot mutex, or waits on one. A test pins that.

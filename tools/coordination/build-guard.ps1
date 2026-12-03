@@ -765,10 +765,12 @@ function Get-BuildSlotPath([string]$LockPath, [int]$Index) {
 
 function Get-BuildGuardSlotProcs([hashtable]$Options) {
     # The processor count the slot count scales to, read like Get-BuildGuardJobs reads it: the test seam's count as given, else the host's
-    # (the lower of .NET's and the OS's), with -HostLogicalProcessors able only to tighten outside the seam.
+    # (the lower of .NET's and the OS's). r2 adversary a0ef2b66-A3: outside the seam N is the HOST's count, never a tightened
+    # -HostLogicalProcessors: a lower count gave a smaller N and so a LARGER per-build share. The job count still reads the tightened
+    # count, so -HostLogicalProcessors only tightens jobs.
     $seamGiven = (Test-BuildGuardJobSeam) -and [int]$Options['HostLogicalProcessors'] -gt 0
-    $actual = if ($seamGiven) { [Environment]::ProcessorCount } else { Get-BuildGuardActualProcessors $Options }
-    return (Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors $actual).Procs
+    if (-not $seamGiven) { return Get-BuildGuardActualProcessors $Options }
+    return (Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors ([Environment]::ProcessorCount)).Procs
 }
 
 function Get-BuildGuardJobs([hashtable]$Options, [int]$SelfPid) {
@@ -891,7 +893,9 @@ function Get-BuildSlotLockState([string]$Path) {
     try { Remove-Item -LiteralPath $Path -Force -WhatIf:$false -Confirm:$false } catch {
         $why = $_.Exception.Message -replace '\s+', ' '
         Write-BuildGuardLog "stale build slot not removed ($reclaim): $Path ($why)"
-        return @{ Free = $false; Held = "stale-lock-not-removed ($reclaim): $why"; Refused = '' }
+        # r2 adversary a0ef2b66-A1: a slot still in use carries its N like a held one: the record's N, or, when the record could not be
+        # read, an UNKNOWN N that limits the count to 1 (fail closed), so no guard joins a holder that may have taken the whole share.
+        return @{ Free = $false; Held = "stale-lock-not-removed ($reclaim): $why"; Refused = ''; Slots = $(if ($info) { $info.slots } else { 0 }); Unreadable = (-not $info) }
     }
     return @{ Free = $true; Held = ''; Refused = '' }
 }

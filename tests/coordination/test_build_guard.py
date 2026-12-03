@@ -1827,6 +1827,41 @@ def test_r2_an_ancestor_on_a_slot_of_the_canonical_count_is_passed_through(box) 
         assert (call["slotEnv"]["held"] == held) is passed, (ticket, call["slotEnv"], done.stderr)
 
 
+def test_r2_adversary_a1_an_unreadable_slot_that_cannot_be_reclaimed_still_limits_n_to_one(box) -> None:
+    # adversary a0ef2b66-A1: an unreadable numbered slot older than 60 s is reclaimed; when the delete fails (held open with no share)
+    # the state came back without Slots/Unreadable, so it counted as one slot in use but did not lower the limit, and a -BuildSlots 2
+    # guard took slot 2 beside a holder that may have taken the whole share.
+    lock = _slot_lock(box, 1)
+    lock.write_text("{\"ownerPid\": ", encoding="ascii")
+    old = time.time() - 120
+    os.utime(lock, (old, old))
+    holder = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-Command",
+                               f"$f = [IO.File]::Open('{lock}', 'Open', 'Read', 'None'); Write-Output held; [Console]::Out.Flush(); Start-Sleep -Seconds 60; $f.Dispose()"],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        done = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+        assert done.returncode == 3 and "BUILD_SLOT_BUSY" in done.stdout, done.stdout + done.stderr
+        assert "stale-lock-not-removed (unreadable)" in done.stdout, done.stdout
+        assert not box["marker"].exists() and not _slot_lock(box, 2).exists()
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_r2_adversary_a3_a_lower_host_processor_count_never_loosens_the_job_count_outside_the_seam(box) -> None:
+    # adversary a0ef2b66-A3: outside the test seam -HostLogicalProcessors may only tighten. N was computed from the tightened count, so
+    # a lower count gave a smaller N and a LARGER per-build share (32 actual: default N=4 -> 4 jobs; 16 given -> N=2 -> 8 jobs).
+    actual = os.cpu_count() or 1
+    seam_off = {"MLV_BUILD_GUARD_TEST_SEAM": None, "MLV_BUILD_SLOTS": None}
+    default = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "0"], env_extra=seam_off)
+    lower = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", str(max(1, actual // 2))], env_extra=seam_off)
+    assert default.returncode == 0 and lower.returncode == 0, default.stderr + lower.stderr
+    jobs_default, jobs_lower = int(default.stdout.strip()[2:]), int(lower.stdout.strip()[2:])
+    assert jobs_lower <= jobs_default, (_admitted_line(default), _admitted_line(lower))
+    assert _slots_of(lower) == _slots_of(default), (_admitted_line(default), _admitted_line(lower))
+
+
 def test_n_slots_adversary2_a2_a_numbered_slot_whose_record_cannot_be_read_limits_n_to_one(box) -> None:
     # 4921c603-A2: a live holder's record held open without a read share read as "no N", so a second build joined a build at N = 1.
     holder, ticks = _live_holder()
