@@ -26,12 +26,14 @@
 #      is admitted only while the slots in use stay below the SMALLEST N among itself and every live holder that recorded one
 #      (a build at N = 1 took the whole share, so nobody joins it); a numbered slot whose record cannot be read has an unknown N
 #      and limits the count to 1 (fail closed).
-#      HEAVY SLOT FIRST: the machine heavy slot below is one slot for every build (the guard strips HEAVY_SLOT_COUNT, so heavy-slot's
-#      default of 1 applies) and is taken before the build slot. While a build holds it (or an ancestor does), N is 1
-#      (slotBasis=heavy-slot-serial) whatever the computation or the override says: no other guarded build can run beside it, and
-#      dividing the share would only shrink the one that runs. -PrintJobs answers the same way when a heavy-slot shim resolves. So
-#      N > 1 takes effect on the fail-open path today, and on every build once the machine heavy slot admits more than one build
-#      (an owner change to C:\ProgramData\HeavySlot, never made here, plus the one $heavySerial line in Invoke-BuildGuard).
+#      HEAVY SLOT FIRST: the machine heavy slot below is taken before the build slot. The guard strips every INHERITED HEAVY_SLOT_*
+#      variable from the heavy-slot it starts and gives it HEAVY_SLOT_COUNT = the CANONICAL count (r2), read fresh from the registry
+#      (Machine scope first, then User scope; a whole number 1..16; anything else, a failed read, or absent is 1, fail closed), never
+#      from its own environment. While a build holds the heavy slot (or an ancestor does), N is capped at that count
+#      (slotBasis=heavy-slot-count:<n>:<machine|user|none|machine-invalid|...>+<computed|override|override-memory-capped>), with the
+#      memory and processor bounds above as the other caps: no more guarded builds than the count can run at once, and dividing the
+#      share by more would only shrink the ones that run. -PrintJobs answers the same way when a heavy-slot shim resolves. On the
+#      fail-open path (no usable heavy-slot) the count does not apply. Raising the count is the owner's registry setting, never made here.
 #      A lock is reclaimed (per slot) when its owner pid is dead (pid + start time must both match, so a reused pid does not hold
 #      it), or when it has expired. No slot freed by the deadline prints  BUILD_SLOT_BUSY ... heldBy=[slot<k> ...; ...]  and
 #      exits 3. A slot is held ONLY around the build command, is released in finally, and must never be held
@@ -162,8 +164,9 @@
 #   Lane FULL-SUITE runs take the same slot by hand, no new runner: from the lane worktree,
 #      $env:HEAVY_SLOT_EXPECT_SHA256 = '<pin below>'; $env:HEAVY_SLOT_EXPECT_KEEPER = '1'
 #      heavy-slot.cmd run --class shared --label mlv:<lane>:pytest --eta 45m --wait 60m --exit-file <fresh> -- py -3 -m pytest <args>
-#   with HEAVY_SLOT_NAME, HEAVY_SLOT_COUNT, HEAVY_SLOT_DIR and HEAVY_SLOT_KEEPER_OWNER unset (the guard removes them from
-#   its own heavy-slot call: they select other slots or more of them, r5b adversary A1), and judge 75-77 by the same marker rule (matched = REQUEUE, unmatched = COULD-NOT-CHECK); every other
+#   with HEAVY_SLOT_NAME, HEAVY_SLOT_DIR and HEAVY_SLOT_KEEPER_OWNER unset and HEAVY_SLOT_COUNT unset or the canonical registry count
+#   (the guard removes the inherited ones from its own heavy-slot call, as they select other slots or more of them, r5b adversary A1,
+#   and sets the count from the registry, r2), and judge 75-77 by the same marker rule (matched = REQUEUE, unmatched = COULD-NOT-CHECK); every other
 #   code is pytest's own. The hub's fast-suites-for-diff.ps1 -Run wraps each selector the same way. Never
 #   wrap an Invoke-Lane lane, a venue leg or a scheduled beat.
 #
@@ -1040,9 +1043,51 @@ function Resolve-HeavySlotCmd([hashtable]$Options) {
     return ''
 }
 
-function Test-HeavySlotHeldCanonical([string]$Held) {
-    # $null when the holder an inherited HEAVY_SLOT_HELD (<ticket>:<pid>) names holds the canonical machine slot: its held record
-    # in heavy-slot's default state dir (the guard strips HEAVY_SLOT_DIR) says slot set Global\HeavySlot, one slot, slot 0.
+function Get-HeavySlotRegistryText([string]$Scope) {
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: HEAVY_SLOT_COUNT as stored at Machine or User scope (HKLM / HKCU Environment), read fresh on
+    # every call and never from this process's environment, which a caller or an ancestor can set. Read-only: nothing here writes it.
+    return [Environment]::GetEnvironmentVariable('HEAVY_SLOT_COUNT', [EnvironmentVariableTarget]$Scope)
+}
+
+function Get-HeavySlotCanonicalCount {
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the machine heavy slot's canonical count, @{ Count = 1..16; Scope = <where it came from> }.
+    # Machine scope first (only an administrator writes it), then User scope; a blank value is absent. The first present value decides:
+    # a whole number 1..16 in ASCII digits (surrounding whitespace aside) is the count (Scope machine or user); anything else, a read
+    # that throws included, is 1 (Scope <scope>-invalid or <scope>-unreadable) and never falls through to the next scope (fail closed).
+    # Absent in both scopes is 1 (Scope none), heavy-slot's own default. Test seam: under MLV_BUILD_GUARD_TEST_SEAM=1 only, env
+    # MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG (JSON {"Machine": text|null, "User": text|null}) stands for the registry; a seam that is not
+    # that shape is 1 (Scope seam-unreadable). No test reads or writes the real registry.
+    $seam = $null
+    if (Test-BuildGuardJobSeam) {
+        $seamRaw = [Environment]::GetEnvironmentVariable('MLV_BUILD_GUARD_TEST_HEAVY_SLOT_REG')
+        if ($null -ne $seamRaw) {
+            try { $seam = ConvertFrom-Json -InputObject $seamRaw -NoEnumerate -ErrorAction Stop } catch { return @{ Count = 1; Scope = 'seam-unreadable' } }
+            if ($seam -isnot [System.Management.Automation.PSCustomObject]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+        }
+    }
+    foreach ($scope in 'Machine', 'User') {
+        $tag = $scope.ToLowerInvariant()
+        $value = $null
+        if ($null -ne $seam) {
+            $prop = $seam.PSObject.Properties[$scope]
+            if ($prop) { $value = $prop.Value }
+            if ($null -ne $value -and $value -isnot [string]) { return @{ Count = 1; Scope = 'seam-unreadable' } }
+        } else {
+            try { $value = Get-HeavySlotRegistryText $scope } catch { return @{ Count = 1; Scope = "$tag-unreadable" } }
+        }
+        $text = ([string]$value).Trim()
+        if (-not $text) { continue }
+        if ($text -cmatch '^[0-9]{1,2}\z' -and [int]$text -ge 1 -and [int]$text -le 16) { return @{ Count = [int]$text; Scope = $tag } }
+        return @{ Count = 1; Scope = "$tag-invalid" }
+    }
+    return @{ Count = 1; Scope = 'none' }
+}
+
+function Test-HeavySlotHeldCanonical([string]$Held, [int]$CanonicalSlots = 1) {
+    # $null when the holder an inherited HEAVY_SLOT_HELD (<ticket>:<pid>) names holds a canonical machine slot: its held record
+    # in heavy-slot's default state dir (the guard strips HEAVY_SLOT_DIR) says slot set Global\HeavySlot, $CanonicalSlots slots (the
+    # canonical count, Get-HeavySlotCanonicalCount), and exactly one slot k, 0 <= k < $CanonicalSlots (BUILD-SLOT-SCALE-TO-HOST-1 r2: a nested guarded
+    # build under slot 2 of the canonical three runs under it; dropping it would make each chain wait for a second slot).
     # Otherwise why not (r7b adversary 01aa4e7b-A2). The name is compared case-sensitively, as the kernel names its mutexes:
     # Global\HEAVYSLOT-0 is another slot (r7b adversary df03e61e-A1). heavy-slot still verifies the holder's identity and ancestry.
     if ($Held -notmatch '^([0-9A-Za-z-]+):(\d+)$') { return "malformed value '$Held'" }
@@ -1057,8 +1102,10 @@ function Test-HeavySlotHeldCanonical([string]$Held) {
     $name = Get-BuildGuardJsonText $rec 'slotName'
     $count = Get-BuildGuardJsonText $rec 'slotCount'
     $slots = @(Get-BuildGuardJsonField $rec 'slots')
-    if ($name -cne 'Global\HeavySlot' -or $count -cne '1' -or $slots.Count -ne 1 -or [string]$slots[0] -cne '0') {
-        return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not Global\HeavySlot x1 slot 0"
+    # The slot index is a JSON integer, as heavy-slot writes it: [string]@(0) would read a nested array as '0' (pass 16 A2 class).
+    $slotText = if ($slots.Count -eq 1 -and ($slots[0] -is [long] -or $slots[0] -is [int])) { [string]$slots[0] } else { '' }
+    if ($name -cne 'Global\HeavySlot' -or $count -cne [string]$CanonicalSlots -or $slots.Count -ne 1 -or $slotText -cnotmatch '^[0-9]{1,2}\z' -or [int]$slotText -ge $CanonicalSlots) {
+        return "its held record names slot set '$name' x$count slots=[$($slots -join ',')], not one slot of Global\HeavySlot x$CanonicalSlots"
     }
     return $null
 }
@@ -1414,7 +1461,7 @@ function Exit-HeavySlotUnreadable($Lease, [string]$Label, [string]$What = 'ready
     exit 1
 }
 
-function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
+function Enter-HeavySlot([hashtable]$Options, [string]$Label, [hashtable]$CanonicalCount) {
     # Takes the machine heavy slot for one build unit (see the header). Returns the lease, or $null when it fails
     # open. A pin mismatch, a REQUEUE or a COULD-NOT-CHECK prints its typed line and exits here: nothing ran.
     # A deadline that is not an instant is refused FIRST, so a missing shim cannot fail it open into a build that ignores the bound
@@ -1425,7 +1472,7 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # them held AllScope is refused before anything is taken. The second names every script variable it reads: one the caller froze
     # before dot-sourcing (read-only, constant or AllScope) kept the caller's value, so that is refused too. The check calls no cmdlet
     # (a caller's $PSDefaultParameterValues cannot bend it) and assigns nothing.
-    @('Options', 'Label', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
+    @('Options', 'Label', 'CanonicalCount', 'raw', 'at', 'styles', 'deadline', 'maxMin', 'slackMin', 'cmd', 'shim', 'cli', 'actual', 'expected', 'lock', 'dir', 'exe', 'pct',
         'why', 'id', 'lease', 'giveUp', 'inv', 'boundNote', 'waitMin', 'etaMin', 'd', 'waitArg', 'etaArg', 'a', 'e', 'psi', 'v', 'heldDropped',
         'notCanonical', 'holderCmd', 'head', 'tail', 'logArg', 'quoted', 'waitClock', 'admitted', 's', 'holder', 'code', 'i', 'what', 'num', 'back', 'classRaw', 'classVal', 'classArg', 'classWhy', 'etaProbe', 'demotion', 'demoteKey').Where(
         { $null -ne $ExecutionContext.SessionState.PSVariable.Get($_) -and ($ExecutionContext.SessionState.PSVariable.Get($_).Options -band [System.Management.Automation.ScopedItemOptions]::AllScope) }, 'First').ForEach(
@@ -1626,13 +1673,19 @@ function Enter-HeavySlot([hashtable]$Options, [string]$Label) {
     # A guarded build always takes the canonical machine slot: an inherited mutex name, slot count, state dir or keeper
     # owner would let it queue on other slots, or beside the canonical holder (r5b adversary A1).
     foreach ($v in 'HEAVY_SLOT_NAME', 'HEAVY_SLOT_COUNT', 'HEAVY_SLOT_DIR', 'HEAVY_SLOT_KEEPER_OWNER') { $null = $psi.Environment.Remove($v) }
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the inherited count is gone; the count heavy-slot gets is the canonical one, read from the registry
+    # (Get-HeavySlotCanonicalCount: Machine, then User, 1..16, else 1), the same value Invoke-BuildGuard caps N at. It is never the
+    # count of this process's environment. A direct caller that passes none gets a fresh read.
+    if ($null -eq $CanonicalCount) { $CanonicalCount = Get-HeavySlotCanonicalCount }
+    $psi.Environment['HEAVY_SLOT_COUNT'] = [string][int]$CanonicalCount.Count
     # heavy-slot passes an inherited HEAVY_SLOT_HELD through for a live ancestor that holds ANY slot of the set, whatever its
     # slot count, so an ancestor run with HEAVY_SLOT_COUNT=2 on slot 1 would admit this build beside the canonical holder. The
-    # holder is kept only when its held record proves slot 0 of the one-slot set; otherwise heavy-slot takes slot 0 for this
-    # build (r7b adversary 01aa4e7b-A2). The line is logged after the launch, so the hung-tool clock still starts first.
+    # holder is kept only when its held record proves one slot of the canonical set (r2: slot k < the canonical count, of a set of
+    # that count); otherwise heavy-slot takes a canonical slot for this build (r7b adversary 01aa4e7b-A2). The line is logged after
+    # the launch, so the hung-tool clock still starts first.
     $heldDropped = ''
     if ($env:HEAVY_SLOT_HELD) {
-        $notCanonical = Test-HeavySlotHeldCanonical $env:HEAVY_SLOT_HELD
+        $notCanonical = Test-HeavySlotHeldCanonical $env:HEAVY_SLOT_HELD ([int]$CanonicalCount.Count)
         if ($notCanonical) {
             foreach ($v in 'HEAVY_SLOT_HELD', 'HEAVY_SLOT_HELD_START', 'HEAVY_SLOT_HELD_NAME') { $null = $psi.Environment.Remove($v) }
             $heldDropped = 'heavy-slot: inherited HEAVY_SLOT_HELD={0} not passed through ({1}); taking the canonical slot' -f $env:HEAVY_SLOT_HELD, $notCanonical
@@ -1924,11 +1977,14 @@ function Invoke-BuildGuard {
             # receipt can classify, never a silent one (r4 adversary A1).
             Write-BuildGuardLog ('BUILD_GUARD_NO_SLOT label={0} reason=-NoSlot: no machine heavy slot and no build slot taken; for callers that build nothing' -f $Label)
         }
+        # BUILD-SLOT-SCALE-TO-HOST-1 r2: the canonical machine heavy-slot count, read once from the registry (never this process's
+        # environment): heavy-slot gets it as HEAVY_SLOT_COUNT, and it caps N below.
+        $heavyCount = Get-HeavySlotCanonicalCount
         if (-not $NoSlot) {
             # The lock path is resolved once, before anything is taken, and every later use is the full path (r9, 2ab4b1b6-A1):
             # one that cannot be is a typed refusal here, never a throw the host renders past the bounded writer.
             $o.LockPath = (Get-BuildGuardLockPath $o $Label).Full
-            $heavy = Enter-HeavySlot -Options $o -Label $Label
+            $heavy = Enter-HeavySlot -Options $o -Label $Label -CanonicalCount $heavyCount
         }
         $started = [DateTime]::UtcNow
         $deadline = $started.AddMinutes($o.DeadlineMinutes)
@@ -1945,23 +2001,21 @@ function Invoke-BuildGuard {
         $slotCount = 1
         $slotBasis = 'computed'
         $slotProcs = $null
-        # adversary 4921c603-A1: the machine heavy slot is ONE slot for every build (the guard strips HEAVY_SLOT_COUNT from the heavy-slot
-        # it starts, so heavy-slot's default of 1 applies), and it is taken before the build slot. While a build runs under it (its own
-        # lease, or an ancestor's exported HEAVY_SLOT_HELD) no other guarded build can run, so N is 1: dividing the share by N would only
-        # shrink the one build that runs. -PrintJobs takes no slot, so it answers for the build it stands for: under the heavy slot when
-        # a shim resolves. N > 1 applies on the fail-open path (no usable heavy-slot), and wherever heavy-slot admits more than one build
-        # in the future, by changing this one line.
+        # adversary 4921c603-A1, r2: the machine heavy slot is taken before the build slot, and admits at most the canonical count of
+        # builds at once (heavy-slot runs with the registry count, $heavyCount). While a build runs under it (its own lease, or an
+        # ancestor's exported HEAVY_SLOT_HELD) no more than that many guarded builds can run, so N is capped at the count
+        # (slotBasis=heavy-slot-count:<n>:<scope>+<computed|override|override-memory-capped>): dividing the share by more would only
+        # shrink the builds that run. -PrintJobs takes no slot, so it answers for the build it stands for: under the heavy slot when
+        # a shim resolves. Without a usable heavy-slot (fail open) the count does not apply.
         $heavySerial = if ($NoSlot) { [bool](Resolve-HeavySlotCmd $o) -or (Test-BuildGuardAncestorSlot) } else { ($null -ne $heavy) -or (Test-BuildGuardAncestorSlot) }
+        $heavyCap = if ($heavySerial) { [int]$heavyCount.Count } else { 0 }
         while ($true) {
             $mem = Get-BuildGuardMemory -Options $o
             $memOk = [bool]$exempt -or ($mem.PhysGB -ge $o.MinFreePhysGB -and $mem.CommitGB -ge $o.MinFreeCommitGB)
             # N from this admission sample (header item 2). The processor count is read once, and only when memory alone allows N >= 2.
             $slotFree = Get-BuildGuardJobsFreeGB $mem
             $floorGB = [double]$o.MinFreePhysGB
-            if ($heavySerial) {
-                $slotCount = 1
-                $slotBasis = 'heavy-slot-serial'
-            } elseif ($slotOverride.Slots -gt 0) {
+            if ($slotOverride.Slots -gt 0) {
                 # adversary d060c362-A2: an override never goes past the memory bound, so every one of its N builds keeps its own floor
                 # of the admission sample (8 slots on 10 GB gave 8 x -j2 against 10 GB). It may still go past the processor bound.
                 $slotCount = $slotOverride.Slots
@@ -1969,8 +2023,14 @@ function Invoke-BuildGuard {
                 $memCap = (Resolve-BuildGuardSlotCount -LogicalProcessors ($script:BuildGuardSlotsMax * $script:BuildGuardProcsPerSlot) -FreePhysGB $slotFree -FloorGB $floorGB).Slots
                 if ($memCap -lt $slotCount) { $slotCount = $memCap; $slotBasis = 'override-memory-capped' }
             } else {
-                if ($null -eq $slotProcs -and (-not ($floorGB -gt 0) -or [math]::Floor([math]::Max(0.0, $slotFree) / $floorGB) -ge 2)) { $slotProcs = Get-BuildGuardSlotProcs $o }
+                $slotBasis = 'computed'
+                # The processor count is not read when the heavy-slot count is 1: N is 1 whatever it says.
+                if ($null -eq $slotProcs -and $heavyCap -ne 1 -and (-not ($floorGB -gt 0) -or [math]::Floor([math]::Max(0.0, $slotFree) / $floorGB) -ge 2)) { $slotProcs = Get-BuildGuardSlotProcs $o }
                 $slotCount = (Resolve-BuildGuardSlotCount -LogicalProcessors ([int]($slotProcs ?? 0)) -FreePhysGB $slotFree -FloorGB $floorGB).Slots
+            }
+            if ($heavyCap -gt 0) {
+                if ($heavyCap -lt $slotCount) { $slotCount = $heavyCap }
+                $slotBasis = 'heavy-slot-count:{0}:{1}+{2}' -f $heavyCap, $heavyCount.Scope, $slotBasis
             }
             $o['SlotCount'] = $slotCount
             $held = ''

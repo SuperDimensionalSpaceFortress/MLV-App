@@ -1656,20 +1656,21 @@ def test_n_slots_adversary_a3_a_slot_record_with_an_out_of_range_expiry_is_a_hel
 
 
 def test_n_slots_adversary2_a1_a_build_under_the_one_slot_machine_heavy_slot_runs_at_n_1(box) -> None:
-    # 4921c603-A1: heavy-slot is one slot for every build (the guard strips HEAVY_SLOT_COUNT), taken before the build slot, so builds
-    # are serial there; dividing by a computed N = 4 gave the one build that runs 4 jobs instead of 16.
+    # 4921c603-A1: with a canonical heavy-slot count of 1 (absent in the registry seam, _env's default) heavy-slot is one slot for
+    # every build, taken before the build slot, so builds are serial there; dividing by a computed N = 4 gave the one build that runs
+    # 4 jobs instead of 16. r2: the cap is the canonical count, here 1.
     done = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={"MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
     assert done.returncode == 0, done.stdout + done.stderr
     line = _admitted_line(done)
-    assert "slots=1 slotBasis=heavy-slot-serial" in line and "jobs=16" in line, line
+    assert "slots=1 slotBasis=heavy-slot-count:1:none+computed" in line and "jobs=16" in line, line
     over = _heavy(box, "run", ["-Command", "cmd /c exit 0", "-BuildSlots", "4"], memory=BIG_MEMORY, extra={"MLV_BUILD_SLOTS": None})
-    assert "slots=1 slotBasis=heavy-slot-serial" in _admitted_line(over), over.stdout + over.stderr
+    assert "slots=1 slotBasis=heavy-slot-count:1:none+override" in _admitted_line(over), over.stdout + over.stderr
 
 
 def test_n_slots_adversary2_a1_print_jobs_answers_for_a_build_under_the_heavy_slot(box) -> None:
     done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra={"MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
     assert done.returncode == 0 and done.stdout.strip() == "-j16", done.stdout + done.stderr
-    assert "slots=1 slotBasis=heavy-slot-serial" in _admitted_line(done)
+    assert "slots=1 slotBasis=heavy-slot-count:1:none+computed" in _admitted_line(done)
     # Without a usable heavy-slot (fail open) the computed N applies.
     open_ = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32"], env_extra=NO_SLOT_PIN)
     assert "slots=4 slotBasis=computed" in _admitted_line(open_), open_.stderr
@@ -3969,6 +3970,8 @@ def test_inherited_slot_selection_variables_never_reach_heavy_slot(box) -> None:
     # r5b adversary 7cea1a1d-A1: HEAVY_SLOT_NAME picks other mutexes, HEAVY_SLOT_COUNT raises the capacity, HEAVY_SLOT_DIR
     # moves the queue and HEAVY_SLOT_KEEPER_OWNER relaxes the keeper check. A guarded build always takes the canonical
     # machine slot, so none of them is passed on, whichever caller (build-release, qscreen-probe, attr-3) set it.
+    # BUILD-SLOT-SCALE-TO-HOST-1 r2: the count heavy-slot gets is the canonical registry count (absent in _env's seam, so 1), never
+    # the inherited 2.
     done = _library_driver(
         box,
         "Invoke-BuildGuard -Label 'build' -Options $opts -Action { param($Jobs) Write-Output \"built=$Jobs\" }\n",
@@ -3978,7 +3981,7 @@ def test_inherited_slot_selection_variables_never_reach_heavy_slot(box) -> None:
     )
     assert done.returncode == 0 and "built=4" in done.stdout, done.stdout + done.stderr
     [call] = _stub_calls(box)
-    assert call["slotEnv"] == {"name": None, "count": None, "dir": None, "keeperOwner": None,
+    assert call["slotEnv"] == {"name": None, "count": "1", "dir": None, "keeperOwner": None,
                                "held": None, "heldStart": None, "heldName": None}, call["slotEnv"]
 
 
