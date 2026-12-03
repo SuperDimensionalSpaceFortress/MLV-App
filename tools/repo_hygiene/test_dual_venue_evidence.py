@@ -6556,6 +6556,15 @@ class LookAssistEvidenceTests(unittest.TestCase):
             # r2 (adversary pass 4 A1): a source location whose path segment is look_assist_enabled holds no value, so an OFF leg is honoured
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "HONOURED", None),
             (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled/y look_assist_flavor=none"), "HONOURED", None),
+            # r3 (adversary pass 6 A1, its input): a path component that merely CONTAINS the key (a separator earlier in its token, or one right after it)
+            # holds no value unless '=' follows it, whatever else follows (-build, a space, :<line>), and a U+212A Kelvin spelling is the same path text
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled-build/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/x-LOOK_ASSIST_ENABLED.d/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/loo\u212a_assist_enabled-x/MainWindow.cpp:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled:10716)"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled-y look_assist_flavor=none"), "HONOURED", None),
+            # ...but a path mention that '=' follows is a key=value to the parser, so it still counts
+            (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
             # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
             (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
              "NOT_HONOURED", "text cut at its location"),
@@ -6648,6 +6657,18 @@ class LookAssistEvidenceTests(unittest.TestCase):
             ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my assist_enabled files/MainWindow.cpp:10716)", True, ""),
             (rec + "look_assist_enabled=0 my_assist_enabled=1", True, ""),
             (rec + "look_assist_enabled=0 lo\u043ek_assist_enabled=1", False, "named 2 times"),
+            # r3 (adversary pass 6 A1, its inputs): a path component that contains the key, with a separator earlier in its token or right after it, is no
+            # mention unless '=' (a value), ')' or the end follows it; and a key whose prefix is non-ASCII but no spelling of `look` (cafe with e-acute) is no key
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/look_assist_enabled-build/MainWindow.cpp:10716)", True, ""),
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my caf\u00e9_assist_enabled files/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/build/look_assist_enabled files/x.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/b/x-look_assist_enabled-y/x.cpp:1)", True, ""),
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled:10)", True, ""),
+            (rec + "look_assist_enabled=0 caf\u00e9_assist_enabled=1", True, ""),
+            # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
+            (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 lo\u200bok_assist_enabled=1", False, "named 2 times"),
         ]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"
@@ -6710,6 +6731,71 @@ class LookAssistEvidenceTests(unittest.TestCase):
                     self.assertFalse(v["off"])
                 offs += bool(v["off"])
         self.assertGreater(offs, 0, "the generated set never produced an off verdict, so the soundness check proved nothing")
+
+    def test_both_off_readers_match_a_reference_path_mention_rule_on_generated_locations(self) -> None:
+        """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1, generated inputs): a valid OFF record whose Qt source location is built from random
+        path pieces around the key. A mention of look_assist_enabled (any case) is PATH TEXT -- never a second key -- when a '/' or '\\' sits earlier in its
+        whitespace-delimited token or right after it, unless '=' (a value to the parser), ')' or the end of the text follows it. The reference below states that
+        rule; the gui-smoke gate (any occurrence, both cultures) and Get-DvLookAssistEvidence's OFF arm (mentions bounded by non-name characters, as
+        Get-DvLookKeyTokens counts them) must agree with it on every generated line, and a mention that '=' follows is never read as off."""
+        key = "look_assist_enabled"
+
+        def counted(text: str, bounded: bool) -> int:
+            n, low = 0, text.lower()
+            at = low.find(key)
+            while at >= 0:
+                end = at + len(key)
+                prev = text[at - 1] if at > 0 else ""
+                nxt = text[end] if end < len(text) else ""
+                name = lambda c: c != "" and (c.isascii() and (c.isalnum() or c == "_"))
+                if not (bounded and (name(prev) or name(nxt))):
+                    start = at
+                    while start > 0 and not text[start - 1].isspace():
+                        start -= 1
+                    path = any(c in "/\\" for c in text[start:at]) or nxt in ("/", "\\")
+                    if nxt in ("", "=", ")", "\x1a") or not path:
+                        n += 1
+                at = low.find(key, at + 1)
+            return n
+
+        rng = random.Random(20261203)
+        pieces = ["/", "\\", key, key.upper(), "Look_Assist_Enabled", "-", ".", " ", "x", "=1", "_", "d"]
+        paths = ["C:/build/" + "".join(rng.choice(pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
+        paths += ["C:/build/look_assist_enabled-build", "C:/b/x-look_assist_enabled-y", "C:/b/look_assist_enabled=1/x", "C:/b/look_assist_enabled files"]
+        body = "look_assist_enabled=0 look_assist_flavor=none"
+        locs = [f" ({p}/MainWindow.cpp:10716)" for p in paths]
+        gui_lines = ["interaction_trace event=gui_smoke.visual_state " + body + loc for loc in locs]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "lines.json"
+            path.write_text(json.dumps(gui_lines), encoding="utf-8")
+            gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
+            script = (f". '{gate}'\n"
+                      "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
+                      "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+                      "  $lines | ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line ([string]$_)).off } }) | ConvertTo-Json -Compress -AsArray")
+            proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        gui = json.loads(proc.stdout)
+        self.assertEqual(len(gui), 2 * len(gui_lines))
+        off = {"generatorArgs": {"disableLookAssist": True}}
+        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(off, self.log(body + loc)) for loc in locs])
+        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        seen = {True: 0, False: 0}
+        for k, loc in enumerate(locs):
+            want_gui = counted(gui_lines[k], bounded=False) == 1
+            want_dve = counted(loc, bounded=True) == 0
+            seen[want_gui] += 1
+            with self.subTest(loc=loc):
+                self.assertIs(gui[k], want_gui, "invariant culture")
+                self.assertIs(gui[k + len(locs)], want_gui, "tr-TR")
+                self.assertEqual(dve[k]["verdict"], "HONOURED" if want_dve else "NOT_HONOURED", dve[k]["reason"])
+                # soundness: a mention that '=' follows is never path text (the gate counts any occurrence; the DVE arm the bounded ones)
+                if re.search(r"(?i)look_assist_enabled=", loc):
+                    self.assertFalse(gui[k])
+                if re.search(r"(?i)(?<![A-Za-z0-9_])look_assist_enabled=", loc):
+                    self.assertNotEqual(dve[k]["verdict"], "HONOURED")
+        self.assertGreater(seen[True], 20, "too few generated lines read off: the completeness side proved nothing")
+        self.assertGreater(seen[False], 20, "too few generated lines were refused: the soundness side proved nothing")
 
 
 @requires_windows_pwsh

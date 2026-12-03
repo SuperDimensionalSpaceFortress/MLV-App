@@ -2805,21 +2805,27 @@ function Remove-DvKeyPathSegments {
     (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): -Text with every mention of -Key that is a PATH SEGMENT removed -- preceded by '/' or '\' AND
     followed by '/', '\' or '.'. No '=', ':', space or end follows such a mention, so it is no key=value for any reader and removing it never hides a
     value; it only stops a source path reading as a second key. Ordinal, any case. Used by the OFF arm of Get-DvLookAssistEvidence only.
+    r3 (adversary pass 6 A1, its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): the rule is the token, not the two neighbours. A
+    mention is PATH TEXT when a '/' or '\' sits earlier in its whitespace-delimited token or right after it, and what follows it is none of '=' (a
+    value: Convert-PlaybackLogLineToObject reads `[A-Za-z0-9_]+=` anywhere), U+001A (a masked '='), ')' or the end of the text. The mentions are the
+    ones Get-DvLookKeyTokens counts (bounded by non-name characters, $script:DvCi, so a U+212A Kelvin spelling is path text too); removing one bounded by
+    non-name characters on both sides can join no new key.
     #>
-    param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string]$Key)
+    param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Key)
     if ([string]::IsNullOrEmpty($Text)) { return [string]$Text }
     $sb = [System.Text.StringBuilder]::new()
     $from = 0
-    $at = $Text.IndexOf($Key, [StringComparison]::OrdinalIgnoreCase)
-    while ($at -ge 0) {
-        $end = $at + $Key.Length
-        $prev = $(if ($at -gt 0) { [int]$Text[$at - 1] } else { -1 })
+    foreach ($m in [regex]::Matches($Text, ($script:DvLookKeyStart + $Key + '(?!(?-i:[A-Za-z0-9_]))'), $script:DvCi)) {
+        $at = $m.Index
+        $end = $at + $m.Length
         $next = $(if ($end -lt $Text.Length) { [int]$Text[$end] } else { -1 })
-        if (($prev -eq 47 -or $prev -eq 92) -and ($next -eq 47 -or $next -eq 92 -or $next -eq 46)) {
+        if ($next -eq -1 -or $next -eq 61 -or $next -eq 26 -or $next -eq 41) { continue }
+        $path = ($next -eq 47 -or $next -eq 92)
+        for ($k = $at - 1; -not $path -and $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) { $path = ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) }
+        if ($path) {
             [void]$sb.Append($Text, $from, $at - $from)
             $from = $end
         }
-        $at = $Text.IndexOf($Key, $at + 1, [StringComparison]::OrdinalIgnoreCase)
     }
     [void]$sb.Append($Text, $from, $Text.Length - $from)
     $sb.ToString()

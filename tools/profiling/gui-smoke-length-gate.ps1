@@ -736,6 +736,48 @@ function Get-GuiSmokeUnquotedFieldKeys {
     }
 }
 
+function Test-GuiSmokePathMention {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1, its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): is the
+    mention of a key at -At (-Length chars) in -Text PATH TEXT? True when a '/' or '\' sits earlier in its whitespace-delimited token or right after
+    it, and what follows it is none of '=' (a value: Convert-PlaybackLogLineToObject reads `[A-Za-z0-9_]+=` anywhere), U+001A (a masked '='), ')' or
+    the end of the text. So a mention any reader can take a value from is never path text. Same rule as Remove-DvKeyPathSegments (DualVenueRunner.psm1).
+    #>
+    param([string]$Text, [int]$At, [int]$Length)
+    $end = $At + $Length
+    if ($end -ge $Text.Length) { return $false }
+    $next = [int]$Text[$end]
+    if ($next -eq 61 -or $next -eq 26 -or $next -eq 41) { return $false }
+    if ($next -eq 47 -or $next -eq 92) { return $true }
+    for ($k = $At - 1; $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) {
+        if ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) { return $true }
+    }
+    return $false
+}
+
+function Test-GuiSmokeLookPrefix {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1): is -Prefix a spelling of `look`? After NFKC (U+212A KELVIN SIGN folds to K) and
+    dropping format and combining characters (a zero-width space, a combining accent), it is exactly four chars and each one is the ASCII letter of
+    `look` at its place (any case) or a non-ASCII char (a homoglyph such as Cyrillic o). cafe with e-acute, my, a/look are not.
+    #>
+    param([AllowEmptyString()][string]$Prefix)
+    $kept = [System.Text.StringBuilder]::new()
+    foreach ($ch in $Prefix.Normalize([Text.NormalizationForm]::FormKC).ToCharArray()) {
+        $cat = [Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch)
+        if ($cat -ne [Globalization.UnicodeCategory]::Format -and $cat -ne [Globalization.UnicodeCategory]::NonSpacingMark -and
+            $cat -ne [Globalization.UnicodeCategory]::SpacingCombiningMark -and $cat -ne [Globalization.UnicodeCategory]::EnclosingMark) { [void]$kept.Append($ch) }
+    }
+    $q = $kept.ToString()
+    if ($q.Length -ne 4) { return $false }
+    for ($j = 0; $j -lt 4; $j++) {
+        if ([int]$q[$j] -le 127 -and -not [string]::Equals([string]$q[$j], 'look'.Substring($j, 1), [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
+}
+
 function Test-GuiSmokeLookAssistOff {
     <#
     .SYNOPSIS
@@ -758,24 +800,24 @@ function Test-GuiSmokeLookAssistOff {
     $oic = [StringComparison]::OrdinalIgnoreCase
     # r2 pass 4 A1 (its input: `... look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): a PATH-SEGMENT mention -- preceded
     # by '/' or '\' AND followed by '/', '\' or '.' -- can hold no value for any reader (no '=', ':', space or end follows it), so it is not counted
+    # r3 pass 6 A1 (its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): the rule is the token, not the two neighbours
+    # (Test-GuiSmokePathMention): a '/' or '\' earlier in the mention's token or right after it makes it path text, unless '=', ')' or the end follows it
     $mentions = [System.Collections.Generic.List[int]]::new()
     $at = $Line.IndexOf('look_assist_enabled', $oic)
     while ($at -ge 0) {
-        $prev = $(if ($at -gt 0) { [int]$Line[$at - 1] } else { -1 })
-        $next = $(if ($at + 19 -lt $Line.Length) { [int]$Line[$at + 19] } else { -1 })
-        if (-not (($prev -eq 47 -or $prev -eq 92) -and ($next -eq 47 -or $next -eq 92 -or $next -eq 46))) { $mentions.Add($at) }
+        if (-not (Test-GuiSmokePathMention -Text $Line -At $at -Length 19)) { $mentions.Add($at) }
         $at = $Line.IndexOf('look_assist_enabled', $at + 1, $oic)
     }
     $lookCount = $mentions.Count
     $states = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line)
     # r2 pass 5 A1 (its input: `... (C:/build/my assist_enabled files/MainWindow.cpp:10716)`): a field key counts only when it ends in
-    # _assist_enabled and its prefix is `look` after NFKC folding (U+212A KELVIN SIGN folds to K) or carries a non-ASCII char (another homoglyph);
-    # a bare path word assist_enabled or my_assist_enabled is no look_assist_enabled key
+    # _assist_enabled and its prefix is a spelling of `look`; a bare path word assist_enabled or my_assist_enabled is no look_assist_enabled key.
+    # r3 pass 6 A1 (its input: `(C:/build/my caf<U+00E9>_assist_enabled files/...)`): "carries a non-ASCII char" also took cafe with e-acute; the
+    # prefix must now BE look letter for letter (Test-GuiSmokeLookPrefix), a non-ASCII char standing for any one letter
     $fieldKeys = @(Get-GuiSmokeUnquotedFieldKeys -Text $Line -States $states | Where-Object {
         $k = [string]$_.key
         if ($k.Length -le 15 -or -not $k.EndsWith('_assist_enabled', $oic)) { return $false }
-        $prefix = $k.Substring(0, $k.Length - 15)
-        [string]::Equals($prefix.Normalize([Text.NormalizationForm]::FormKC), 'look', $oic) -or [regex]::IsMatch($prefix, '[^\x00-\x7F]')
+        Test-GuiSmokeLookPrefix -Prefix $k.Substring(0, $k.Length - 15)
     })
     if ($lookCount -eq 0 -and $fieldKeys.Count -eq 0) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is absent' } }
     $named = [Math]::Max($lookCount, $fieldKeys.Count)
