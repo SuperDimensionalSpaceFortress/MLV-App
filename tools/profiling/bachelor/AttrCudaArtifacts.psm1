@@ -5123,11 +5123,60 @@ function Open-AttrCudaProcessBaselinePins {
     r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the set also carries elevated, read ONCE here from this token (the token Process.Start hands the child): $true when it is SYSTEM or an
     elevated administrator (either can place a descendant in another session), $false otherwise, $null when unreadable. Test-AttrCudaBaselinePin admits cross-session evidence for a refused
     pid only when elevated is the boolean $false. -Elevated is the test seam (any value is stored as given).
+    r3 (adversary A1 on f9874bb4): SYSTEM-or-administrator missed a non-admin token that holds SeTcbPrivilege (it can set a token's session), SeAssignPrimaryToken, SeImpersonate, SeDebug or
+    SeTakeOwnership (each a route to a process in another session). The token's privileges now count, on an ALLOW-list (fail closed): elevated is $false only when the token is not SYSTEM, not an
+    administrator, and every privilege it holds (enabled or not: a held privilege can be enabled) is one of the five a standard user holds; any other privilege reads $true; a SID, administrator
+    flag or privilege list that cannot be read is $null. -TokenFacts is the test seam: @{ sid = <string>; admin = <bool>; privileges = <string array> } in place of the token read.
     #>
-    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock, [AllowNull()][object]$Elevated)
+    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock, [AllowNull()][object]$Elevated, [AllowNull()][hashtable]$TokenFacts)
     $elevatedRead = $null
     if ($PSBoundParameters.ContainsKey('Elevated')) { $elevatedRead = $Elevated }
-    else { try { $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent(); $elevatedRead = [bool](($tokenId.User.Value -eq 'S-1-5-18') -or ([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) } catch { $elevatedRead = $null } }
+    else {
+        try {
+            $factSid = $null; $factAdmin = $null; $factPrivs = $null
+            if ($PSBoundParameters.ContainsKey('TokenFacts')) {
+                if ($null -ne $TokenFacts) { $factSid = $TokenFacts['sid']; $factAdmin = $TokenFacts['admin']; $factPrivs = $TokenFacts['privileges'] }
+            } else {
+                $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
+                $factSid = [string]$tokenId.User.Value
+                $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                # the held privileges, read from this token inside C# (ONE Add-Type per process under a fixed, versioned name; inline because VenueChain and DualVenueRunner embed this function by name)
+                if (-not ('AttrCudaWin32.TokenPrivNative1' -as [type])) {
+                    Add-Type -Namespace AttrCudaWin32 -Name TokenPrivNative1 -ErrorAction Stop -MemberDefinition (@(
+                            '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int len, out int ret);',
+                            '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool LookupPrivilegeNameW(string sys, ref long luid, System.Text.StringBuilder name, ref int len);',
+                            'public static string[] Names(IntPtr token) {',
+                            '    int need = 0;',
+                            '    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',
+                            '    if (need < 4 || need > 1048576) { return null; }',
+                            '    IntPtr buf = Marshal.AllocHGlobal(need);',
+                            '    try {',
+                            '        int got = 0;',
+                            '        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',
+                            '        int count = Marshal.ReadInt32(buf, 0);',
+                            '        if (count < 0 || 4L + 12L * count > need) { return null; }',
+                            '        string[] names = new string[count];',
+                            '        for (int i = 0; i < count; i++) {',
+                            '            long luid = Marshal.ReadInt64(buf, 4 + i * 12);',
+                            '            int len = 128;',
+                            '            System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 1);',
+                            '            if (!LookupPrivilegeNameW(null, ref luid, sb, ref len)) { return null; }',
+                            '            names[i] = sb.ToString();',
+                            '        }',
+                            '        return names;',
+                            '    } finally { Marshal.FreeHGlobal(buf); }',
+                            '}') -join "`n")
+                }
+                $factPrivs = [AttrCudaWin32.TokenPrivNative1]::Names($tokenId.Token)
+            }
+            $benign = [string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege')
+            $privsReadable = ($factPrivs -is [array]) -and (@($factPrivs | Where-Object { -not ($_ -is [string]) }).Count -eq 0)
+            if (($factSid -is [string]) -and ($factAdmin -is [bool]) -and $privsReadable) {
+                $capable = @($factPrivs | Where-Object { $benign -cnotcontains $_ }).Count -gt 0
+                $elevatedRead = [bool](($factSid -ceq 'S-1-5-18') -or $factAdmin -or $capable)
+            }
+        } catch { $elevatedRead = $null }
+    }
     # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
     # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
     $pinBudgetSpent = { if ($BudgetMs -le 0) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })

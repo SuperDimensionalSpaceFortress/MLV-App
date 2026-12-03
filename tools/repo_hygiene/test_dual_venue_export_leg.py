@@ -5694,7 +5694,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             f"$cases = '{cases_json}' | ConvertFrom-Json -NoEnumerate\n"
             "$out = [System.Collections.Generic.List[object]]::new()\n"
             "foreach ($c in $cases) {\n"
-            "  $pv = $(if ($null -eq $c.privileges) { $null } elseif ($c.privileges -is [string]) { $c.privileges } else { [string[]]@($c.privileges) })\n"
+            # (plain assignments: a $( ) subexpression would unroll an empty or one-element array into $null or a bare string)
+            "  if ($null -eq $c.privileges) { $pv = $null } elseif ($c.privileges -is [string]) { $pv = $c.privileges } else { $pv = [string[]]@($c.privileges) }\n"
             "  $set = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { 'denied' }; handle = $null } } -TokenFacts @{ sid = $c.sid; admin = $c.admin; privileges = $pv }\n"
             "  $out.Add($set.elevated)\n"
             "}\n"
