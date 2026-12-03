@@ -399,8 +399,36 @@ static int parsePositiveBatchInteger(const QString & value, bool * ok)
     return parsed ? result : 0;
 }
 
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#include <chrono>
+#include <thread>
+#endif
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A3): a child the Batch panel started (BatchWorkerPool sets
+ * MLVAPP_BATCH_PARENT_PID) ends when its window is gone, however the window ended, so a reopened queue never starts a
+ * second worker on an output this one still writes. Windows does this with the pool's kill-on-close job object; macOS
+ * has nothing like it, so the child watches its parent. A typed `MLVApp --batch` never has the variable. */
+static void exitWithBatchParent()
+{
+#ifdef Q_OS_UNIX
+    bool ok = false;
+    const qint64 parent = qEnvironmentVariable("MLVAPP_BATCH_PARENT_PID").toLongLong(&ok);
+    qunsetenv("MLVAPP_BATCH_PARENT_PID"); /* never handed on to anything this child starts */
+    if( !ok || parent <= 1 ) return;
+    std::thread( [parent]() {
+        for( ;; )
+        {
+            if( static_cast<qint64>( ::getppid() ) != parent ) ::_exit( 130 );
+            std::this_thread::sleep_for( std::chrono::milliseconds( 250 ) );
+        }
+    } ).detach();
+#endif
+}
+
 static int runBatch(QCoreApplication &app)
 {
+    exitWithBatchParent();
     QCommandLineParser parser;
     parser.setApplicationDescription(
         QStringLiteral("MLVApp batch mode — headless Cinema DNG export"));

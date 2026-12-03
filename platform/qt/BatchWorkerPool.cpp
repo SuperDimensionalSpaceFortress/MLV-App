@@ -123,7 +123,13 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     QProcess *process = new QProcess( this );
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
-    process->setProcessEnvironment( childEnvironment() ); /* the GPU export switches included, as the CLI reads them */
+    QProcessEnvironment environment = childEnvironment(); /* the GPU export switches included, as the CLI reads them */
+#ifndef Q_OS_WIN
+    /* r5 A3 (adversary f8b017a7 A3): no job object here, so the child watches this process itself (main.cpp
+     * exitWithBatchParent) and exits once it is gone, on macOS as on Linux. */
+    environment.insert( QStringLiteral("MLVAPP_BATCH_PARENT_PID"), QString::number( QCoreApplication::applicationPid() ) );
+#endif
+    process->setProcessEnvironment( environment );
     process->setProcessChannelMode( QProcess::SeparateChannels );
     process->setWorkingDirectory( QFileInfo( m_program ).absolutePath() );
 #ifdef Q_OS_WIN
@@ -141,8 +147,8 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     /* r5 A2 sibling: on Linux the kernel kills the child when the thread that started it (the UI thread) ends. */
     const pid_t parentPid = ::getpid();
     process->setChildProcessModifier( [parentPid]() {
-        ::prctl( PR_SET_PDEATHSIG, SIGKILL );
-        if( ::getppid() != parentPid ) ::_exit( 127 ); /* the window already ended before prctl took effect */
+        /* r5 A3 sibling: a PDEATHSIG that did not take, or a window that ended before it did, ends the child here */
+        if( ::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0 || ::getppid() != parentPid ) ::_exit( 127 );
     } );
 #endif
 

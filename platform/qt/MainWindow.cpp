@@ -8608,6 +8608,25 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     guiReceipt.setLookAssistEnabled( false );
     ReceiptSettings headlessReceipt = guiReceipt;
 
+    /* r5 A2 (adversary f8b017a7 A2): the GUI open below shows a modal error for a clip it cannot read, and nobody
+     * dismisses it in an automation run. The clip is first opened the way the headless path below opens it, so a missing
+     * or unreadable clip ends with exit 3 before importNewMlv (and any dialog) is reached. */
+    {
+        int probeErr = MLV_ERR_NONE;
+        char probeMsg[256] = { 0 };
+#ifdef Q_OS_UNIX
+        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_FULL, &probeErr, probeMsg );
+#else
+        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_FULL, &probeErr, probeMsg );
+#endif
+        if( probe ) freeMlvObject( probe );
+        if( probeErr )
+        {
+            err << "[PARITY] ERROR: failed to open clip: " << clipPath << " " << probeMsg << "\n";
+            return 3;
+        }
+    }
+
     /* ---- GUI path: open the clip as a user would, then setSliders (every handler, every widget) ---- */
     importNewMlv( clipPath );
     if( !m_pMlvObject || !m_fileLoaded )

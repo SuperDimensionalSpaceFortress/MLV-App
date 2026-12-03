@@ -620,6 +620,45 @@ TEST(BatchWorkerPool, TheChildGetsTheGpuExportSwitchesOfTheApp)
                                   << QStringLiteral("--progress-json")));
 }
 
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A1, the json's input with placeholder clip paths): a skip-errors
+ * job of clips "1" (receipt missing) and B, one frame each. The child says FAIL clip=1 exported=0 before any FILE,
+ * then FILE B, FRAME B 1/1, and crashes before B's frame is committed. The leading FAIL's clip and B's first
+ * occurrence must never share a key: B is not settled, so the crash drops it back to 0 and the job reads 0, not 1. */
+TEST(BatchJobStore, ALeadingSetupFailureNeverSettlesTheNextClip)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("ab"), QStringLiteral("C:/clips/1"));
+    job.clips[0].outputName = QStringLiteral("1");
+    job.clips[0].receiptPath = QStringLiteral("C:/receipts/missing");
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/clips/B");
+    b.outputName = QStringLiteral("B");
+    job.clips << b;
+    ASSERT_TRUE(store.add(job, 2, &error));
+    QueuedJob *q = store.find(QStringLiteral("ab"));
+    q->state = QueuedJobState::Running;
+    QJsonObject fail;
+    fail.insert(QStringLiteral("event"), QStringLiteral("fail"));
+    fail.insert(QStringLiteral("clip"), QStringLiteral("1"));
+    fail.insert(QStringLiteral("error"), QStringLiteral("job clip setup failed (exit 5)"));
+    fail.insert(QStringLiteral("exported"), 0.0);
+    QJsonObject file;
+    file.insert(QStringLiteral("event"), QStringLiteral("file"));
+    file.insert(QStringLiteral("clip"), QStringLiteral("B"));
+    file.insert(QStringLiteral("frames"), 1.0);
+    QJsonObject frame = frameEvent(1, 1, 100);
+    frame.insert(QStringLiteral("clip"), QStringLiteral("B"));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, fail));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, file));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, frame));
+    ASSERT_EQ(1, (int)q->framesDone);
+    BatchJobStore::settleUncommitted(q);
+    ASSERT_EQ(0, (int)q->framesDone);
+    q->state = QueuedJobState::Failed;
+    ASSERT_EQ(0, (int)BatchJobStore::cumulativeFramesDone(store.jobs()));
+}
+
 #ifdef Q_OS_WIN
 /* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A2, the json's input): a window starts a long batch child, and
  * then only the window is terminated abruptly (no destructor runs). The child must die with it, or a reopened queue

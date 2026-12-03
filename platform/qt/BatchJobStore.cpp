@@ -351,8 +351,10 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     const bool settles = kind == QLatin1String("done") || kind == QLatin1String("fail");
     if( settles && job->clipOccurrence > 0 && !job->clipOpen ) job->clipOccurrence++;
     if( settles ) job->clipOpen = false;
-    const QString clip = job->clipOccurrence > 0 ? QString::number( job->clipOccurrence )
-                                                 : event.value( QStringLiteral("clip") ).toString();
+    /* r5 A1 (adversary f8b017a7 A1): occurrence keys and clip-name keys never share a spelling. A FAIL before any FILE is
+     * keyed by its clip's name; that name ("1") must not be the key of the next clip's first occurrence. */
+    const QString clip = job->clipOccurrence > 0 ? QStringLiteral("#%1").arg( job->clipOccurrence )
+                                                 : QStringLiteral("name:") + event.value( QStringLiteral("clip") ).toString();
     /* r4 B4: a DONE line settles its clip at what was written. A FAIL settles it only with its exported= count; a
      * FAIL without one leaves the clip's frames provisional, so an abnormal end still takes them back. */
     if( kind == QLatin1String("done")

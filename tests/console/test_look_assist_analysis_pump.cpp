@@ -597,6 +597,47 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
 }
 
+// INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A2): MLVApp --receipt-parity with a missing or unreadable --input must end
+// with exit 3, but the GUI clip open shows a modal error that nobody dismisses in an automation run. The clip is opened
+// headlessly first, and a failure returns 3 before importNewMlv (and its dialogs) is reached.
+TEST(ReceiptParityWiring, AClipThatCannotBeOpenedEndsWithExit3BeforeAnyDialog)
+{
+    const QString body = functionBody( mainWindowSource(), QStringLiteral( "int MainWindow::runReceiptParity(" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int probe = body.indexOf( QStringLiteral( "initMlvObjectWithClip(" ) );
+    const int import = body.indexOf( QStringLiteral( "importNewMlv( clipPath );" ) );
+    ASSERT_TRUE( probe >= 0 && import >= 0 );
+    ASSERT_TRUE( probe < import );
+    const QString before = body.left( import );
+    ASSERT_TRUE( before.contains( QStringLiteral( "return 3;" ) ) );
+    ASSERT_TRUE( before.indexOf( QStringLiteral( "return 3;" ) ) > probe );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A3): where Windows has the kill-on-close job object, Linux and macOS
+// have no handle that dies with the window. The pool tells the child its parent's pid, and the batch child exits by itself
+// once its parent is gone (the first thing runBatch does), so a reopened queue never meets a live worker. Linux also checks
+// that PR_SET_PDEATHSIG took effect.
+TEST(BatchWorkerPoolWiring, AUnixChildExitsWhenItsWindowIsGone)
+{
+    auto read = []( const char *relative ) {
+        const QString path = repo_file_path( QString::fromLatin1( relative ) );
+        QFile file( path );
+        if( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+        return QTextStream( &file ).readAll();
+    };
+    const QString pool = read( "platform/qt/BatchWorkerPool.cpp" );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "QStringLiteral(\"MLVAPP_BATCH_PARENT_PID\")" ) ) );
+    ASSERT_TRUE( pool.contains( QStringLiteral( "::prctl( PR_SET_PDEATHSIG, SIGKILL ) != 0" ) ) );
+    const QString main = read( "platform/qt/main.cpp" );
+    const QString batch = functionBody( main, QStringLiteral( "static int runBatch(QCoreApplication &app)" ) );
+    ASSERT_TRUE( !batch.isEmpty() );
+    const int watch = batch.indexOf( QStringLiteral( "exitWithBatchParent();" ) );
+    ASSERT_TRUE( watch >= 0 );
+    ASSERT_TRUE( watch < batch.indexOf( QStringLiteral( "parser.process(batchArgs);" ) ) );
+    ASSERT_TRUE( main.contains( QStringLiteral( "\"MLVAPP_BATCH_PARENT_PID\"" ) ) );
+    ASSERT_TRUE( main.contains( QStringLiteral( "::getppid()" ) ) );
+}
+
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code
 // outside the pump's Qt 6 branch names clone, and a Qt 5 build takes the inline route, so no session opens there.
 TEST(LookAssistAnalysisPumpWiring, AQt5BuildAnalysesInlineAndNeverClonesAnEvent)
