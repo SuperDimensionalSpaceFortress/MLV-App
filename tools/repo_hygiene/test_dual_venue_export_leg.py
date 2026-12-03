@@ -6063,6 +6063,36 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c.get("seq", c["text"]) for c in cases})
 
+    def test_s4_adversary_bb1bbdb1_a1_string_literal_contents_never_make_a_defined_macro_undecidable(self) -> None:
+        """adversary r4 bb1bbdb1 A1: the _Pragma / paste-operator / push_macro scans of r4 matched INSIDE string and character literals, so the build's real
+        src/debug/StageTiming.h plus '#define DVE_NOTE "##"' read the applied macro 'undecidable' (build 'unknown'), and the known-signal-build completeness
+        refusal was skipped (a marker-free 24-frame log read PASS instead of INVALID). A literal is one preprocessing token, so its contents never paste,
+        never name the operator and never push or pop. Rows: the real header plus a note string '##', '%:%:', '_Pragma', 'push_macro', 'pop_macro', a full
+        '_Pragma("push_macro(\\"M\\")")' spelled inside a string, and the character literal '#' '#', for the applied, render and pipe macros. Controls (still
+        undecidable): the same tokens OUTSIDE a literal -- a real paste, a real _Pragma, a stringized push_macro."""
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        real = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        notes = {"paste": '"##"', "digraph_paste": '"%:%:"', "pragma_word": '"_Pragma"', "push_word": '"push_macro"', "pop_word": '"pop_macro"',
+                 "operator_in_string": f'"_Pragma(\\"push_macro(\\\\\\"{dual}\\\\\\")\\")"', "char_hashes": "'#' '#'"}
+        cases = []
+        for tag, note in notes.items():
+            for macro, short in ((dual, "dual"), (render, "render"), (pipe, "pipe")):
+                cases.append({"name": f"a1_{tag}_{short}", "text": real + f"\n#define DVE_NOTE {note}\n", "macro": macro, "want": "defined"})
+        cases += [{"name": "control_real_paste", "text": real + "\n#define DVE_CAT(a,b) a##b\n", "macro": dual, "want": "undecidable"},
+                  {"name": "control_real_operator", "text": real + '\n_Pragma("once")\n', "macro": dual, "want": "undecidable"},
+                  {"name": "control_stringized_push", "text": real + f'\n#define DVE_P(x) DVE_Q(x)\nDVE_P(push_macro("{dual}"))\n', "macro": dual,
+                   "want": "undecidable"},
+                  {"name": "control_real_header", "text": real, "macro": dual, "want": "defined"}]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"][-160:] for c in cases})
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal

@@ -6273,10 +6273,16 @@ function Get-DvRenderPipeMarkerState {
     # (r4 fix 2, adversary d9f84af9 A1: a macro can build the operator or the pragma name by token pasting -- 'PRAGMA(CAT(pop_,macro)("M"))' through
     # '#define PRAGMA_(x) _Pragma(#x)', or 'CAT(_Pra,gma)' -- with no literal token to find, so ANY _Pragma token and ANY paste operator ('##', '%:%:') makes the
     # answer 'undecidable'. The build's StageTiming.h uses neither, so a real header is still decided.)
-    if ($code -cmatch '(?<![A-Za-z0-9_$])_Pragma(?![A-Za-z0-9_$])' -or $code -cmatch '(?:#|%:)(?:#|%:)') { return 'undecidable' }
-    foreach ($line in ($code -split '\r\n|\r|\n')) {
-        if ($line -cnotmatch '(?<![A-Za-z0-9_$])(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') { continue }
-        if ($line -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[A-Za-z_][A-Za-z0-9_]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
+    # (r4 fix 3, adversary bb1bbdb1 A1: a string or character literal is ONE preprocessing token, so its contents never paste, never name the operator and never
+    # push or pop -- '#define NOTE "##"' beside the real header read 'undecidable' and skipped the known-signal-build completeness refusal. The scans read a copy
+    # whose literal contents are blanked by the same lexer as the comment pass; a literal never spans a line, so its lines match the original's one for one.)
+    $bare = [regex]::Replace($code, '"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*''', { param($lm) if ($lm.Value.StartsWith('"', [StringComparison]::Ordinal)) { '""' } else { "''" } })
+    if ($bare -cmatch '(?<![A-Za-z0-9_$])_Pragma(?![A-Za-z0-9_$])' -or $bare -cmatch '(?:#|%:)(?:#|%:)') { return 'undecidable' }
+    $codeLines = $code -split '\r\n|\r|\n'
+    $bareLines = $bare -split '\r\n|\r|\n'
+    for ($k = 0; $k -lt $bareLines.Count; $k++) {
+        if ($bareLines[$k] -cnotmatch '(?<![A-Za-z0-9_$])(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') { continue }
+        if ($k -ge $codeLines.Count -or $codeLines[$k] -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[A-Za-z_][A-Za-z0-9_]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
     }
     return $state
 }
