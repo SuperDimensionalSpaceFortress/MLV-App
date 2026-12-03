@@ -770,6 +770,8 @@ function Get-GuiSmokeLocationCut {
     ':'. An unreadable tail may have cut anything, so the caller refuses it. Ordinal; chars by code.
     #>
     param([AllowEmptyString()][string]$Line, [int[]]$States)
+    # r5 pass 12 A3: a caller that passes no (or a mismatched) -States gets the scan computed here, never a null index
+    if ($null -eq $States -or $States.Count -ne $Line.Length + 1) { $States = [int[]]@(Get-GuiSmokeQuoteStates -Text $Line) }
     $open = -1
     for ($k = 0; $k + 1 -lt $Line.Length; $k++) {
         if ([int]$Line[$k] -eq 32 -and [int]$Line[$k + 1] -eq 40 -and $States[$k] -eq 0) { $open = $k; break }
@@ -855,20 +857,26 @@ function Test-GuiSmokeLookAssistOff {
     # (Get-GuiSmokeLocationCut): an unreadable tail refuses, and any counted mention or look-spelled field key in the cut text refuses OFF (INV-1, as
     # the DVE arm's discarded-text rule); the parser reads the BODY only. A line whose only gui_smoke.visual_state marker sits in the cut text (the
     # runner selects the line by a substring match) is no visual_state record.
+    # r5 pass 12 A1 (its input: `... diagnostic=' (C:/build/' look_assist_enabled=0 /MainWindow.cpp:1)`): a body quote closed inside the path hid
+    # the location opener, so the raw line was parsed. The quote state is the writer's to forge, so the refusal and the parse both stop at the
+    # EARLIEST ' (' of the line, quoted or not ($first): a mention or key at or after it refuses, and the parser reads only the text before it.
+    # r5 pass 12 A2 (its input: `other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)`): the runner's -like selector ignores case,
+    # so a line holding any ' (' must carry gui_smoke.visual_state (OrdinalIgnoreCase) BEFORE that earliest ' (' (a culture quirk only refuses more)
+    $first = $Line.IndexOf(' (', [StringComparison]::Ordinal)
     $cut = Get-GuiSmokeLocationCut -Line $Line -States $states
     $body = $Line
-    if ($cut.open -ge 0) {
-        if (-not $cut.readable) {
+    if ($first -ge 0) {
+        $marker = $Line.IndexOf('gui_smoke.visual_state', $oic)
+        if ($marker -lt 0 -or $marker -ge $first) {
+            return [pscustomobject]@{ off = $false; reason = "the line names gui_smoke.visual_state nowhere before its first ' (' (the text cut at its location), so it is no visual_state record" }
+        }
+        if ($cut.open -ge 0 -and -not $cut.readable) {
             return [pscustomobject]@{ off = $false; reason = "the line holds an unquoted ' (' with no readable Qt location tail (:<line>)), so the location may have cut look_assist_enabled" }
         }
-        if (@($mentions | Where-Object { $_ -ge $cut.open }).Count -gt 0 -or @($fieldKeys | Where-Object { [int]$_.start -ge $cut.open }).Count -gt 0) {
-            return [pscustomobject]@{ off = $false; reason = 'the line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable' }
+        if (@($mentions | Where-Object { $_ -ge $first }).Count -gt 0 -or @($fieldKeys | Where-Object { [int]$_.start -ge $first }).Count -gt 0) {
+            return [pscustomobject]@{ off = $false; reason = "the line names look_assist_enabled in the text cut at its location (at or after its first ' (', quoted or not), so whether Look Assist was off is unreadable" }
         }
-        $marker = $Line.IndexOf('gui_smoke.visual_state', [StringComparison]::Ordinal)
-        if ($marker -ge $cut.open) {
-            return [pscustomobject]@{ off = $false; reason = 'the line names gui_smoke.visual_state only in the text cut at its location, so it is no visual_state record' }
-        }
-        $body = $Line.Substring(0, $cut.open)
+        $body = $Line.Substring(0, $first)
     }
     if ($lookCount -eq 0) { return [pscustomobject]@{ off = $false; reason = "the key is spelled $($fieldKeys[0].key), not look_assist_enabled" } }
     $i = $mentions[0]

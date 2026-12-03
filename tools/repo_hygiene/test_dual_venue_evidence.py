@@ -6736,6 +6736,17 @@ class LookAssistEvidenceTests(unittest.TestCase):
             # ...and a line whose only gui_smoke.visual_state marker sits in its location is no visual_state record (run-release-gui-smoke.ps1 selects
             # the line by a substring match)
             ("other_record look_assist_enabled=0 (C:/gui_smoke.visual_state/x.cpp:1)", False, "visual_state"),
+            # r5 pass 12 A2 (its input verbatim): the runner's selector (-like) is case-insensitive, so an upper-case marker in the location is selected
+            # too; a line holding any ' (' must carry the marker (any case) before it
+            ("other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)", False, "visual_state"),
+            ("other_record look_assist_enabled=0 (C:/b/x.cpp:1) gui_smoke.visual_state", False, "visual_state"),
+            ("INTERACTION_TRACE EVENT=GUI_SMOKE.VISUAL_STATE look_assist_enabled=0 (C:/b/x.cpp:1)", True, ""),
+            # r5 pass 12 A1 (its input verbatim): a body quote hid the location opener (`diagnostic=' (C:/build/'`, closed inside the path), so the raw
+            # line was parsed. Any mention at or after the EARLIEST ' (' -- quoted or not -- refuses, and the parser reads only the text before it
+            ("interaction_trace event=gui_smoke.visual_state diagnostic=' (C:/build/' look_assist_enabled=0 /MainWindow.cpp:1)", False, "location"),
+            (rec + "diagnostic=\" (C:/b/\" look_assist_enabled=0 /x.cpp:1)", False, "location"),
+            (rec + "note=\"a (b\" look_assist_enabled=0", False, "location"),
+            (rec + "look_assist_enabled=0 note=\"a (b\" (C:/b/x.cpp:1)", True, ""),
             # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
@@ -6755,6 +6766,12 @@ class LookAssistEvidenceTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         out = json.loads(proc.stdout)
         self.assertEqual(len(out), 2 * len(cases))
+        # r5 pass 12 A3 (its input): Get-GuiSmokeLocationCut called without -States computes the quote scan itself instead of indexing null
+        cut_script = (f". '{ROOT / 'tools' / 'profiling' / 'gui-smoke-length-gate.ps1'}'\n$ErrorActionPreference = 'Stop'\n"
+                      "@((Get-GuiSmokeLocationCut -Line ' (x:1)'), (Get-GuiSmokeLocationCut -Line \"a=' (x' (C:/b:1)\")) | ConvertTo-Json -Compress -AsArray")
+        cut_proc = run_pwsh(["-Command", cut_script], {})
+        self.assertEqual(cut_proc.returncode, 0, cut_proc.stdout + cut_proc.stderr)
+        self.assertEqual(json.loads(cut_proc.stdout), [{"open": 0, "readable": True}, {"open": 7, "readable": True}])
         for k, v in enumerate(out):
             line, off, needle = cases[k % len(cases)]
             with self.subTest(line=line, culture=("invariant", "tr-TR")[k // len(cases)]):
