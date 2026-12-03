@@ -1288,13 +1288,15 @@ function Get-DvSwapIntervalApplied {
     $rawLines = $LogText -split $script:DvLogLineBreak
     # a mention is the WORD bounded by any non-name character, so `session =2`, `(session=2)` or `wgl_swap_interval_actual =1` counts as one
     $mentions = { param([string]$x, [string]$w) [regex]::Matches($x, '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count }
-    # r2 (sol r1 B1 = adversary A1 on f3a4ed1e, its input `... wgl_swap_interval_actual=0 timed_swap_calls=1270 (C:/build/session/MainWindow.cpp:34279)`): cut
-    # text that is just the source location declares nothing, whatever its directories are named. In any other cut text a word that is a WHOLE path component
-    # (`/session/`) has no value, so it is no declaration either; every other mention counts.
+    # r2 (sol r1 B1 = adversary A1 on f3a4ed1e, its input `... wgl_swap_interval_actual=0 timed_swap_calls=1270 (C:/build/session/MainWindow.cpp:34279)`): the
+    # source location declares nothing, whatever its directories are named, so only the cut text BEFORE it is counted. In that text a word that is a WHOLE path
+    # component is no declaration: one with no value (`/session/`, or last, `/session`), or `/session=2/` while no group has closed (the text is then the start
+    # of a path with an unclosed `(`). Every other mention counts.
     $cutMentions = {
         param([string]$x, [string]$w)
-        if (Test-DvSourceLocationOnly -Text $x) { return 0 }
-        (& $mentions $x $w) - [regex]::Matches($x, '(?<=[\\/])' + $w + '(?=[\\/])', $script:DvCi).Count
+        $before = Get-DvTextBeforeSourceLocation -Text $x
+        $value = $(if ($before.IndexOf([char]')') -lt 0) { '(?:=[^\s\\/(]*)?' } else { '' })
+        (& $mentions $before $w) - [regex]::Matches($before, '(?<=[\\/])' + $w + '(?:' + $value + '(?=[\\/])|\z)', $script:DvCi).Count
     }
     $values = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $bodies.Count; $index++) {
@@ -3392,32 +3394,37 @@ function Get-DvLogRecordDiscardedText {
     $Line.Substring($open)
 }
 
-# VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2: the path of a source location. It starts with a drive (`C:/`), a separator, a first directory or a bare file
-# name with an extension; an unrooted start holds no space, `=` or parenthesis. No later character is one Windows forbids in a name, so a second location or
-# a `key:value` (both hold a `:`) is never part of it.
-$script:DvSourceLocationPath = [regex]::new('\A(?:[A-Za-z]:[\\/]|[\\/]|[^\s=:()\\/]+[\\/]|[^\s=:()\\/]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2: the path of a source location. It starts with a drive (`C:/`), a separator, a first directory (one that holds
+# `=` holds no space) or a bare file name with an extension. No later character is one Windows forbids in a name, so a second location or a `key:value` (both
+# hold a `:`) is never part of it.
+$script:DvSourceLocationPath = [regex]::new('\A(?:[A-Za-z]:[\\/]|[\\/]|[^\s:()\\/]+[\\/]|[^=:(\\/]+[\\/]|[^\s=:()\\/]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
-function Test-DvSourceLocationOnly {
+function Get-DvTextBeforeSourceLocation {
     <#
     .SYNOPSIS
-    VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2 (sol r1 B1): is the text cut from a run-log line (Get-DvLogRecordDiscardedText) the source location and
-    nothing else? True only for ` (<path>:<line>)` (`:%2)` for the old writer, see Get-DvLogRecordBody) whose path matches $script:DvSourceLocationPath and has
-    no group that closes and is then followed by a space (`(C:/x) session=2 (...`: text after a closed group is not the location). Empty text is not one.
+    VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2 (sol r1 B1; adversary A1 and A2 on cf51c441): the part of the text cut from a run-log line
+    (Get-DvLogRecordDiscardedText) that comes BEFORE its source location. Text a reader may not ignore; '' when the cut text is the location and nothing else.
+    The location is ` (<path>:<line>)` at the end of the line (`:%2)` for the old writer, see Get-DvLogRecordBody). It starts at the ` (` that the final `)`
+    closes, counting parentheses from the end, so an unclosed group before it (`(C:/x( key=1) (MainWindow.cpp:123)`) is never part of it. When a directory
+    holds a stray `)` (`(C:/build x) y/MainWindow.cpp:1)`) nothing pairs, and it starts at the LAST ` (`: whatever follows that one is inside the location
+    however the line is read. A location whose path does not match $script:DvSourceLocationPath is not one, and the whole text is returned. Linear.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
-    if ([string]::IsNullOrEmpty($Text)) { return $false }
-    $m = [regex]::Match($Text, '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    if (-not $m.Success -or -not $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value)) { return $false }
-    $path = $m.Groups['p'].Value
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $start = -1
     $depth = 0
-    for ($i = 0; $i -lt $path.Length; $i++) {
-        if ($path[$i] -ceq [char]'(') { $depth++ }
-        elseif ($path[$i] -ceq [char]')') {
-            if ($depth -gt 0) { $depth-- }
-            elseif ($i -lt $path.Length - 1 -and [char]::IsWhiteSpace($path[$i + 1])) { return $false }
+    for ($i = $Text.Length - 1; $i -ge 1; $i--) {
+        if ($Text[$i] -ceq [char]')') { $depth++ }
+        elseif ($Text[$i] -ceq [char]'(') {
+            if ($depth -gt 1) { $depth-- }
+            elseif ($depth -eq 1 -and $Text[$i - 1] -ceq [char]' ') { $start = $i - 1; break }
         }
     }
-    $true
+    if ($start -lt 0) { $start = $Text.LastIndexOf(' (', [StringComparison]::Ordinal) }
+    if ($start -lt 0) { return $Text }
+    $m = [regex]::Match($Text.Substring($start), '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    if (-not $m.Success -or -not $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value)) { return $Text }
+    $Text.Substring(0, $start)
 }
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
