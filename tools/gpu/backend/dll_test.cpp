@@ -391,8 +391,9 @@ static int run_geometry_floor(const std::string& dllpath)
     char what[96];
 
     /* 1. On a fresh backend: clips under the floor are refused (sol's 33 x 1 and 33 x 2 first). */
-    const int small[][2] = { {33, 1}, {33, 2}, {33, 5}, {4, 33}, {0, 33}, {33, 0} };
-    for (const auto& s : small) {
+    /* Not named "small": Windows headers define small as char, so MSVC rejects that name. */
+    const int too_small[][2] = { {33, 1}, {33, 2}, {33, 5}, {4, 33}, {0, 33}, {33, 0} };
+    for (const auto& s : too_small) {
         igpu_recon_clip_t c = clip_of(s[0], s[1]);
         const int rc = f_set_clip(b, &c);
         snprintf(what, sizeof(what), "set_clip %dx%d refused", s[0], s[1]);
