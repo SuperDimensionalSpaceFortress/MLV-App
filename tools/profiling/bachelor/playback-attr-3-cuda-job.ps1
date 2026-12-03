@@ -5171,8 +5171,8 @@ function Get-CorePartitionPlaybackStart([string]$LogText, $LaunchUtcTicks, $Laun
 }
 
 # PURE. r13c (HUB RULING 20261028T0021Z, CP-FEED-START-ANCHOR rule (a)): the feed window's data rows that were sampled at or after the playback
-# start. Each row carries the HWiNFO sampler's own stamp, Date and Time in local time (d.M.yyyy and H:mm:ss with or without .fff, the CSV the
-# adapter writes); it is placed on the job's monotonic clock exactly as the playback start is, at the measured launch's clock pair
+# start. Each row carries the HWiNFO sampler's own stamp, Date and Time in local time (d.M.yyyy and H:m:s with or without .fff, the CSV the
+# adapter writes, minutes and seconds not zero-padded); it is placed on the job's monotonic clock exactly as the playback start is, at the measured launch's clock pair
 # ($Anchor.launchUtcTicks / launchMonoMs), and the comparison is made there: a row counts only at or after $Anchor.startMonoMs plus twice
 # $Anchor.skewMs (the wall clock's measured drift, on each stamp, so a row the drift could have moved past the start is excluded). Every
 # window row was appended before the end read completed ($ReadDoneMs), so a row placed past it (beyond the skew plus $StampResolutionMs) is a
@@ -5192,7 +5192,8 @@ function Select-CorePartitionFeedRowsFromStart([string[]]$Lines, $Anchor, $ReadD
         if ($null -eq $p -or $null -eq $lt -or $lt -le 0 -or $null -eq $lm -or $null -eq $sk -or $sk -lt 0 -or $null -eq $rd) { return & $no 'feed-window-start-unverified' }
         $inv = [Globalization.CultureInfo]::InvariantCulture; $sty = [Globalization.DateTimeStyles]::None
         $tz = $(if ($Zone -is [TimeZoneInfo]) { $Zone } else { [TimeZoneInfo]::Local })
-        $fmt = [string[]]@('d.M.yyyy H:mm:ss', 'd.M.yyyy H:mm:ss.FFFFFFF')
+        # CORE-PARTITION-PKG-FEED-ROW-STAMP-1: the adapter writes minutes and seconds unpadded ('3.12.2026,3:4:5.000'); m and s take one or two digits
+        $fmt = [string[]]@('d.M.yyyy H:m:s', 'd.M.yyyy H:m:s.FFFFFFF')
         $keep = [Collections.Generic.List[string]]::new(); $out = 0; $prevAt = $null
         foreach ($ln in @($Lines)) {
             if ([string]::IsNullOrEmpty($ln)) { continue }
@@ -5767,7 +5768,10 @@ public sealed class MlvCorePartitionLoad {
     # yet (Path goes through MainModule, which cannot read a process whose loader has not run; StartTime can fail on its own) with its real first sight,
     # and every later poll reads it again. Only a Path read late recovers; a start unread at first sight never does (r3). One still unread when it leaves
     # the enumeration or when the helper stops is recorded unidentified ($un).
-    $live = @{}; $seen = @{}; $own = $null
+    # CORE-PARTITION-PKG-FEED-ROW-STAMP-1 (Bachelor leg 48d488e0: the measured pid itself recorded unidentified): $gx keeps, by pid, the process object of
+    # a tracked process whose HELD handle reported its exit, so that handle stays open to the helper's end and the pid cannot be reused; a later listing on
+    # that pid is the same process being torn down (its Path no longer reads), never a competitor, and is skipped. No handle held: unchanged, it refuses.
+    $live = @{}; $seen = @{}; $own = $null; $gx = @{}
     $ns = $dt::UtcNow.AddSeconds(1)
     $t0 = $dt::UtcNow
     # r9 (Dot 1 = adversary r8 aeacec83 A1): each pass polls every tracked process BEFORE it looks for the stop file, so the job's stop (written
@@ -5786,6 +5790,7 @@ public sealed class MlvCorePartitionLoad {
             # A failed query proves neither: the getter's throw reaches here as $null, not through the catch. That is no exit, since the seen key would stop the process
             # being tracked again and the job accepts an observed exit as coverage; and it is no alive stamp, since it can be a successor this user cannot open.
             $gone = $null; try { $q.p.Refresh(); $gone = $q.p.HasExited } catch { }
+            $hx = $gone
             # CORE-PARTITION-HELPER-PID-REUSE-1 (adversary A1 on 74c7d7d3, #696 r14b): for a process tracked with no handle held ($q.r.pinned false: its handle
             # did not open when it was tracked) the query above opens the pid, so once the pid is reused it reads the new process. So every poll that does not see
             # it gone, pinned or not, re-reads the birth identity on the pid AFTER that query, through a fresh process object (StartTime is cached by an object
@@ -5805,6 +5810,8 @@ public sealed class MlvCorePartitionLoad {
                 if ($k -eq $own) { if ($loadOn) { $q.r.loadJoined = $ld.Halt(); $loadOn = $false; & $lc $q.r }; $own = $null }
                 # r5: 2 marks a retired tracked key: its liveness query saw the process exit, or (CORE-PARTITION-HELPER-PID-REUSE-1) the identity re-read
                 # above read another process on its pid. Either way a later listing that carries the key is another process (seen below).
+                # only the held handle's own exit report pins the pid (an identity re-read that saw another process proves no such hold)
+                if ($q.r.pinned -and $hx -eq $true) { $gx[[int]$q.r.pid] = $q.p }
                 $q.r.goneUtcTicks = & $clk; $q.r.goneMs = & $ms; $live.Remove($k); $seen[$k] = 2
             }
         }
@@ -5818,6 +5825,7 @@ public sealed class MlvCorePartitionLoad {
             $me = & $ms
             $ps = @(Get-Process -Name $appName -ea 0)
             foreach ($p in $ps) {
+                if ($gx.ContainsKey([int]$p.Id)) { continue }
                 # The handle is opened before the reads and kept with a pending entry ($pe.o). While the process it holds has not exited, that process holds the pid,
                 # so every read on the pid since the handle opened is its own (adversary pass 4 on 203a5bb1: an equal start is no identity). No handle, no recovery.
                 $h = try { $p.Handle } catch { }
