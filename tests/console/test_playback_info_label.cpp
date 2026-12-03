@@ -3532,3 +3532,70 @@ TEST(PlaybackInfoLabel, DfCountR2I2AEverySeekHandlerRestartsTheRunItself)
     f.droppedFrames = run.dropped;
     ASSERT_TRUE(playback_info_label::dropFrameField(f, true) == QStringLiteral("DF on"));
 }
+
+// r3 (adversary pass 6 A1 on 1fc35084, introduced major): DF on, 8 dropped, Stop at Cut In 1 (slider 0), then a press at the left end of
+// the fullscreen bar: the seek sets the slider's current value 0, no valueChanged, and the stopped overlay kept "DF on (8 dropped)". The
+// same holds for a wheel step or groove click at the slider's end, a receipt's saved position and the smoke runner's seek. Every seek
+// outside the on_* slots restarts the run itself, after its setValue.
+TEST(PlaybackInfoLabel, DfCountR3I1ASameValueSeekOutsideTheActionSlotsRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+
+    // the adversary's row: the fullscreen bar's Seek, before its break
+    const QString bar = functionBody(source, QStringLiteral("bool MainWindow::fullscreenBarInput("));
+    const int barSeekAt = bar.indexOf(QStringLiteral("slider->setValue( slider->minimum() + fullscreen_bar::seekFrameAt("));
+    ASSERT_TRUE(barSeekAt >= 0);
+    const int barBreakAt = bar.indexOf(QStringLiteral("break;"), barSeekAt);
+    const int barRestartAt = bar.indexOf(restartCall, barSeekAt);
+    ASSERT_TRUE(barRestartAt > barSeekAt);
+    ASSERT_TRUE(barRestartAt < barBreakAt);
+
+    // the native slider: QAbstractSlider emits actionTriggered for a wheel, key, groove or drag step even when the value stays
+    const int actionAt = source.indexOf(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered,"));
+    ASSERT_TRUE(actionAt >= 0);
+    ASSERT_TRUE(source.mid(actionAt, source.indexOf(QStringLiteral("} );"), actionAt) - actionAt).contains(restartCall));
+
+    // the receipt's saved position
+    const int receiptAt = source.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );"));
+    ASSERT_TRUE(receiptAt >= 0);
+    const int receiptRestartAt = source.indexOf(restartCall, receiptAt);
+    ASSERT_TRUE(receiptRestartAt > receiptAt);
+    ASSERT_TRUE(receiptRestartAt < source.indexOf(QStringLiteral("ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );"), receiptAt));
+
+    // the smoke runner's seek, before its event pump
+    const int smokeAt = source.indexOf(QStringLiteral("auto seekAndSettleLoadedClip = [&]("));
+    ASSERT_TRUE(smokeAt >= 0);
+    const int smokeSeekAt = source.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( frameIndex );"), smokeAt);
+    const int smokeRestartAt = source.indexOf(restartCall, smokeAt);
+    ASSERT_TRUE(smokeSeekAt > smokeAt);
+    ASSERT_TRUE(smokeRestartAt > smokeSeekAt);
+    ASSERT_TRUE(smokeRestartAt < source.indexOf(QStringLiteral("qApp->processEvents"), smokeSeekAt));
+
+    // the class: every function that moves the slider restarts (or, for Stop, restores) the run. Exempt: the engine's own moves (the
+    // pinned stop and the normalizer are engine corrections) and the headless profiler, which never plays with a label on screen.
+    const QStringList exempt = { QStringLiteral("playbackHandling"), QStringLiteral("notePlaybackSmokePresentedFrame"),
+                                 QStringLiteral("normalizePlaybackRequestedFrame"), QStringLiteral("runHeadlessPlaybackProfile") };
+    const QRegularExpression declaration(QStringLiteral("\\n[A-Za-z][^\\n]*MainWindow::([A-Za-z_0-9]+)\\("));
+    const QRegularExpression seek(QStringLiteral("ui->horizontalSliderPosition->setValue\\("));
+    QRegularExpressionMatchIterator it = seek.globalMatch(source);
+    int sites = 0;
+    while ( it.hasNext() )
+    {
+        const int at = static_cast<int>(it.next().capturedStart());
+        QRegularExpressionMatch fn;
+        const int fnAt = static_cast<int>(source.lastIndexOf(declaration, at, &fn));
+        ASSERT_TRUE(fnAt >= 0);
+        ++sites;
+        if ( exempt.contains(fn.captured(1)) ) continue;
+        const int fnEnd = source.indexOf(QStringLiteral("\n}\n"), at);
+        ASSERT_TRUE(source.mid(at, fnEnd - at).contains(QStringLiteral("restartDropFrameRunCount("))
+                    || source.mid(at, fnEnd - at).contains(QStringLiteral("m_dropFrameRun = runBeforeStopSeek;"))
+                    || fn.captured(1) == QStringLiteral("openMlv"));   // openMlv restarts between its two seeks, so its Cut In seek is disarmed
+    }
+    ASSERT_EQ(22, sites);   // a new seek site must be reviewed here
+    // one local alias moves the slider (the bar above); a second one must be reviewed here too
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("= ui->horizontalSliderPosition;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("const QSlider *slider = ui->horizontalSliderPosition;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QRegularExpression(QStringLiteral("\\bslider->setValue\\(")))));
+}
