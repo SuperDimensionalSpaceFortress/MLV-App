@@ -25735,6 +25735,9 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
             "two sessions in one record": (self.log(self.swap("0").replace("session=1 ", "session=1 session=2 ")), "exactly one plain session"),
             "doubled-space contradicting record": (self.log(self.swap("0"), self.swap("1").replace("gpu_window_swap_calls session=", "gpu_window_swap_calls  session=")), "disagree"),
             "malformed second declaration": (self.log(self.swap("0").replace(" timed_swap_calls=", " wgl_swap_interval_actual =1 timed_swap_calls=")), "more than once"),
+            # r1 fix iteration 2, adversary A1 on edf827bd, its literal inputs: the location cut took the parenthesised second declaration with it
+            "parenthesised second declaration": (self.log(self.swap("0") + " (wgl_swap_interval_actual=1) (C:/src/MainWindow.cpp:123)"), "more than once"),
+            "parenthesised second session": (self.log(self.swap("0") + " (session=2) (C:/src/MainWindow.cpp:123)"), "exactly one plain session"),
         }
         cases = [(log, all_specs, 0) for log, _ in shapes.values()]
         rows = self.judge(cases)
@@ -25756,6 +25759,13 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
         for row in rows:
             with self.subTest(spec=row["spec"], role=row["role"]):
                 self.assertEqual((row["applied"], row["pass"]), (0, True), row)
+
+    def test_a_ten_digit_reported_value_is_an_integer(self) -> None:
+        """r1 fix iteration 2 (adversary A2 on edf827bd): QString::arg(int) prints up to 2147483647; that is a reading, never UNKNOWN."""
+        swap0 = self.specs_requesting(0)
+        for row in self.judge([(self.log(self.swap("2147483647")), swap0, 0)]):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["applied"], row["pass"], row["failures"]), (2147483647, False, ["swapIntervalApplied eq 0 failed (actual 2147483647)"]), row)
 
     def test_any_op_on_unknown_fails(self) -> None:
         """UNKNOWN reaches the criteria as an absent metric with a typed CouldNotCheck, so `ne 1` (which the string UNKNOWN would satisfy) fails too."""

@@ -1271,11 +1271,17 @@ function Get-DvSwapIntervalApplied {
     $pattern = $script:DvRecordStart + 'playback_smoke\.gpu_window_swap_calls(?!' + $script:DvNameChar + ')'
     # Get-DvLogRecordBodies returns ONE array object (`, [string[]]`), so it is assigned before it is filtered (a pipe would hand Where-Object the whole array)
     $bodies = Get-DvLogRecordBodies -LogText $LogText
-    $records = @($bodies | Where-Object { [regex]::IsMatch($_, $pattern, $script:DvCi) })
+    # r1 fix iteration 2 (adversary A1 on edf827bd, its input `... wgl_swap_interval_actual=0 (wgl_swap_interval_actual=1) (C:/src/MainWindow.cpp:123)`): the
+    # body is the line with its location suffix cut at the first unquoted ` (`, which took a second declaration with it. The mentions are counted on the RAW
+    # line (the bodies are the raw lines, line for line, split the same way), so a declaration in the cut tail still makes the reading ambiguous.
+    $rawLines = $LogText -split $script:DvLogLineBreak
     # a mention is the WORD bounded by any non-name character, so `session =2`, `(session=2)` or `wgl_swap_interval_actual =1` counts as one
     $mentions = { param([string]$x, [string]$w) [regex]::Matches($x, '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count }
     $values = [System.Collections.Generic.List[string]]::new()
-    foreach ($record in $records) {
+    for ($index = 0; $index -lt $bodies.Count; $index++) {
+        $record = $bodies[$index]
+        if (-not [regex]::IsMatch($record, $pattern, $script:DvCi)) { continue }
+        $rawRecord = $(if ($index -lt $rawLines.Count) { [string]$rawLines[$index] } else { $record })
         if ($record.IndexOf($script:DvQuotedEqualsMask) -ge 0 -or $record.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
             return (& $unknown 'a playback_smoke.gpu_window_swap_calls record is unreadable, so which session it reports cannot be told')
         }
@@ -1283,21 +1289,22 @@ function Get-DvSwapIntervalApplied {
         # (adversary A1 on 48071c48, its input `session=1 session=2`): the record names the word session exactly once, as one plain decimal token, or it
         # belongs to no session and the reading is UNKNOWN (never bound by its first token)
         $recordSession = $(if ($read.fields.ContainsKey('session')) { [string]$read.fields['session'] } else { '' })
-        if ((& $mentions $record 'session') -ne 1 -or $recordSession -cnotmatch '^[0-9]+\z') {
+        if ((& $mentions $record 'session') -ne 1 -or (& $mentions $rawRecord 'session') -ne 1 -or $recordSession -cnotmatch '^[0-9]+\z') {
             return (& $unknown 'a playback_smoke.gpu_window_swap_calls record does not name exactly one plain session, so which session it reports cannot be told')
         }
         if ($recordSession -cne $Session) { continue }
         # (adversary A3 on 84c7469a, its input `wgl_swap_interval_actual=0 wgl_swap_interval_actual =1`): the word is named exactly once and that one mention
         # is the key=value token; a second declaration in any form is ambiguous
         $fieldMentions = & $mentions $record 'wgl_swap_interval_actual'
-        if ($fieldMentions -gt 1 -or @($read.conflicts) -contains 'wgl_swap_interval_actual') {
+        if ($fieldMentions -gt 1 -or (& $mentions $rawRecord 'wgl_swap_interval_actual') -gt 1 -or @($read.conflicts) -contains 'wgl_swap_interval_actual') {
             return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session names wgl_swap_interval_actual more than once")
         }
         if ($fieldMentions -eq 0 -or -not $read.fields.ContainsKey('wgl_swap_interval_actual')) {
             return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session carries no wgl_swap_interval_actual")
         }
         $raw = [string]$read.fields['wgl_swap_interval_actual']
-        if ($raw -cnotmatch '^(0|[1-9][0-9]{0,8})\z') {
+        # (adversary A2 on edf827bd): QString::arg(int) prints up to ten digits (2147483647); every plain non-negative decimal of that width reads as Int64
+        if ($raw -cnotmatch '^(0|[1-9][0-9]{0,9})\z') {
             $what = $(if ($raw -ceq '-1') { 'the wglGetSwapIntervalEXT entry point was unavailable' } elseif ($raw -ceq '-2') { 'no timed swap happened' } else { 'not one plain non-negative decimal' })
             return (& $unknown "the measured session $Session reports wgl_swap_interval_actual=$raw ($what)")
         }
