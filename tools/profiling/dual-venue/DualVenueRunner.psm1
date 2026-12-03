@@ -6252,7 +6252,9 @@ function Get-DvRenderPipeMarkerState {
         # does not parse (not one plain string literal) is 'undecidable', never a guess)
         elseif ($dir -ceq 'pragma' -and $arg -cmatch '^(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') {
             if ($live -ceq 'off') { continue }
-            $pm = [regex]::Match($arg, '^(push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"([^"\\]*)"[ \t\f\v]*\)[ \t\f\v]*$')
+            # (r4 fix 2, adversary d9f84af9 A2: GCC lexes the LEADING identifier of the string, so push_macro("M!") acts on M; only a string that is exactly one
+            # plain identifier is parsed, and anything else -- 'M!', ' M', 'M$', L"M" -- falls to 'undecidable' below)
+            $pm = [regex]::Match($arg, '^(push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"([A-Za-z_][A-Za-z0-9_]*)"[ \t\f\v]*\)[ \t\f\v]*$')
             # (r4, adversary d77f207b A2 sibling: an unparsed spelling may name the macro through another macro, '#pragma pop_macro(NAME)', so it is 'undecidable'
             # whatever it names, not only when the macro's name is spelled in it)
             if (-not $pm.Success) { return 'undecidable' }
@@ -6268,9 +6270,13 @@ function Get-DvRenderPipeMarkerState {
     # '#define P(x) _Pragma(#x)' -- may stand anywhere and may name the macro through another macro, so ANY push_macro / pop_macro token outside a '#pragma'
     # directive this model parsed above makes the answer 'undecidable'. No window: a 40-character window missed a pop 56 characters on, and a stale definite state
     # was read and cached.)
+    # (r4 fix 2, adversary d9f84af9 A1: a macro can build the operator or the pragma name by token pasting -- 'PRAGMA(CAT(pop_,macro)("M"))' through
+    # '#define PRAGMA_(x) _Pragma(#x)', or 'CAT(_Pra,gma)' -- with no literal token to find, so ANY _Pragma token and ANY paste operator ('##', '%:%:') makes the
+    # answer 'undecidable'. The build's StageTiming.h uses neither, so a real header is still decided.)
+    if ($code -cmatch '(?<![A-Za-z0-9_$])_Pragma(?![A-Za-z0-9_$])' -or $code -cmatch '(?:#|%:)(?:#|%:)') { return 'undecidable' }
     foreach ($line in ($code -split '\r\n|\r|\n')) {
         if ($line -cnotmatch '(?<![A-Za-z0-9_$])(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') { continue }
-        if ($line -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[^"\\]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
+        if ($line -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[A-Za-z_][A-Za-z0-9_]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
     }
     return $state
 }

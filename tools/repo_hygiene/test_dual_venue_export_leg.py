@@ -5979,6 +5979,90 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c.get("seq", c["text"]) for c in cases})
 
+    def test_s4_adversary_d9f84af9_a1_a2_a_pasted_pragma_or_a_name_that_is_not_one_identifier_reads_undecidable(self) -> None:
+        """adversary r4 d9f84af9 A1: 'PRAGMA(CAT(pop_,macro)("M"))' through '#define PRAGMA_(x) _Pragma(#x)' builds a pop by token pasting, with no literal
+        pop_macro token, so the reader read the macro undefined (build 'older', cached; conforming applied markers EXPORT_PROFILE_FOREIGN) where GCC restores it.
+        A2: GCC lexes the push / pop string's LEADING identifier, so '#pragma push_macro("M!")' / pop_macro("M!") act on M, but the reader compared the whole
+        string, skipped both, and read M undefined. Rows: both adversary inputs for the applied, pipe (the default) and render macros; _Pragma itself built by
+        pasting; the digraph paste '%:%:'; the strings 'M!', 'M ', ' M', 'M$', 'M(' and the wide L"M". Controls: a plain push / pop, a push / pop of another
+        whole identifier, a header with no pragma. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded push / pop sequences whose string is the macro, another
+        identifier, or the macro with a generated suffix; a decided expectation must equal `gcc -E -dM -std=c99` both with -DX and without it."""
+        import random
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        a1 = ('#define CAT_(a,b) a##b\n#define CAT(a,b) CAT_(a,b)\n#define PRAGMA_(x) _Pragma(#x)\n#define PRAGMA(x) PRAGMA_(x)\n#define {m} "x"\n'
+              '#pragma push_macro("{m}")\n#undef {m}\nPRAGMA(CAT(pop_,macro)("{m}"))\n')
+        a2 = '#define {m} "x"\n#pragma push_macro("{m}{s}")\n#undef {m}\n#pragma pop_macro("{m}{s}")\n'
+        cases = [{"name": "a1_adversary_applied", "text": a1.format(m=dual), "macro": dual, "want": "undecidable"},
+                 {"name": "a1_adversary_pipe_default", "text": a1.format(m=pipe), "macro": None, "want": "undecidable"},
+                 {"name": "a1_adversary_render", "text": a1.format(m=render), "macro": render, "want": "undecidable"},
+                 {"name": "a1_pragma_itself_pasted", "text": f'#define CAT(a,b) a##b\n#define {dual} "x"\n#pragma push_macro("{dual}")\n#undef {dual}\n'
+                  f'CAT(_Pra,gma)("pop_macro(\\"{dual}\\")")\n', "macro": dual, "want": "undecidable"},
+                 {"name": "a1_digraph_paste", "text": f'#define CAT(a,b) a%:%:b\n#define {dual} "x"\n#pragma push_macro("{dual}")\n#undef {dual}\n'
+                  f'CAT(_Pra,gma)("pop_macro(\\"{dual}\\")")\n', "macro": dual, "want": "undecidable"},
+                 {"name": "a2_adversary_applied", "text": a2.format(m=dual, s="!"), "macro": dual, "want": "undecidable"},
+                 {"name": "a2_adversary_pipe_default", "text": a2.format(m=pipe, s="!"), "macro": None, "want": "undecidable"},
+                 {"name": "a2_adversary_render", "text": a2.format(m=render, s="!"), "macro": render, "want": "undecidable"},
+                 {"name": "a2_trailing_blank", "text": a2.format(m=dual, s=" "), "macro": dual, "want": "undecidable"},
+                 {"name": "a2_leading_blank", "text": f'#define {dual} "x"\n#pragma push_macro(" {dual}")\n#undef {dual}\n#pragma pop_macro(" {dual}")\n',
+                  "macro": dual, "want": "undecidable"},
+                 {"name": "a2_dollar", "text": a2.format(m=dual, s="$"), "macro": dual, "want": "undecidable"},
+                 {"name": "a2_paren", "text": a2.format(m=dual, s="("), "macro": dual, "want": "undecidable"},
+                 {"name": "a2_wide", "text": f'#define {dual} "x"\n#pragma push_macro(L"{dual}")\n#undef {dual}\n#pragma pop_macro(L"{dual}")\n', "macro": dual,
+                  "want": "undecidable"},
+                 {"name": "control_plain_push_pop", "text": a2.format(m=dual, s=""), "macro": dual, "want": "defined"},
+                 {"name": "control_other_identifier", "text": a2.format(m=dual, s="_X"), "macro": dual, "want": "undefined"},
+                 {"name": "control_no_pragma", "text": f'#ifndef G\n#define G\n#define {pipe} "p"\n#define {dual} "x"\n#endif\n', "macro": dual, "want": "defined"}]
+        rng = random.Random(202612035)
+        suffixes = {"": "self", "_X": "other", "0": "other", "!": "undecidable", " ": "undecidable", "$": "undecidable", ".": "undecidable", "-1": "undecidable"}
+        for i in range(30):
+            seq, model, saved, decidable = [], "undefined", [], True
+            text = ""
+            for _ in range(rng.randint(2, 7)):
+                o = rng.choice("DUPOPO")
+                suffix = rng.choice(sorted(suffixes)) if o in "PO" else ""
+                kind = suffixes[suffix] if o in "PO" else "self"
+                seq.append(o + suffix)
+                if o == "D":
+                    text += f'#define {dual} "x"\n'
+                    model = "defined"
+                elif o == "U":
+                    text += f"#undef {dual}\n"
+                    model = "undefined"
+                else:
+                    text += f'#pragma {"push_macro" if o == "P" else "pop_macro"}("{dual}{suffix}")\n'
+                    if kind == "undecidable":
+                        decidable = False
+                    elif kind == "self":
+                        if o == "P":
+                            saved.append(model)
+                        elif saved:
+                            model = saved.pop()
+                        else:
+                            decidable = False
+            cases.append({"name": f"g{i:02d}", "text": text, "macro": dual, "want": model if decidable else "undecidable", "seq": "|".join(seq)})
+        gcc = shutil.which("gcc")
+        with tempfile.TemporaryDirectory() as d:
+            if gcc:
+                for c in cases:
+                    if c["want"] == "undecidable":
+                        continue
+                    src = Path(d) / f"{c['name']}.h"
+                    src.write_bytes(c["text"].encode())
+                    for flags in ([], ["-DX"]):
+                        out = subprocess.run([gcc, "-E", "-dM", "-std=c99", *flags, "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                        self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                        oracle = "defined" if re.search(rf"^#define {c['macro'] or pipe}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+                        self.assertEqual(oracle, c["want"], f"the decided expectation of {c['name']} {flags} disagrees with gcc: {c['text']!r}")
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    if ($null -eq $c.macro) { $o[$c.name] = & $m { param($t) Get-DvRenderPipeMarkerState -Text $t } ([string]$c.text) }\n"
+                                      "    else { $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro) }\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c.get("seq", c["text"]) for c in cases})
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal
