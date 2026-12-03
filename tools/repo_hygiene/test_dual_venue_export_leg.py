@@ -4449,6 +4449,10 @@ ConvertTo-Json -InputObject $out -Compress -Depth 4
 
 
 ARTIFACTS_MODULE = ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
+# VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: Invoke-VenueBoundedProcess proves a kill from its job object when it has one, and falls back to the process-listing proof (the snapshot and
+# Wait-AttrCudaProcessTreeGone) when the job is unavailable. A case that injects a listing failure and asserts its fail-closed result runs on that fallback: this line (after `$m = Import-Module
+# ... -PassThru`) marks the job type unavailable in that process, exactly as a failed compile does. The job path's own cases are in test_venue_lease_batch.BoundedProcessKillConfirmedTests.
+LISTING_PROOF_ONLY = "& $m { $script:VenueBoundedJobType = $false }\n"
 # A root pwsh that starts one child pwsh (its pid goes to the file) and then sleeps: a two-process tree, no app, no clip.
 TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 90' -NoNewWindow -PassThru; "
                      "Set-Content -LiteralPath '{pid_file}' -Value ('' + $c.Id + ' ' + $c.StartTime.ToFileTimeUtc()); Start-Sleep 90")
@@ -4688,7 +4692,11 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             module = dv / "VenueChain.psm1"
             text = module.read_text(encoding="utf-8")
             self.assertEqual(text.count("try { $p.Kill($true) }"), 1, "the survivor seam must apply")
-            module.write_text(text.replace("try { $p.Kill($true) }", "try { $p.Kill() }"), encoding="utf-8")
+            # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the root is in a job object now, and the job is terminated after the kill (it reaches a descendant Kill() leaves), so the
+            # seam turns that off too: the descendant stays alive in the job, and the job's proof must leave the kill unconfirmed
+            job_kill = "try { [void][MlvVenueBoundedJob]::Terminate($job) } catch { }"
+            self.assertEqual(text.count(job_kill), 1, "the job-terminate seam must apply")
+            module.write_text(text.replace("try { $p.Kill($true) }", "try { $p.Kill() }").replace(job_kill, "$null = $job"), encoding="utf-8")
             pid_file = root / "child.pid"
             script = root / "run.ps1"
             script.write_text(
@@ -5156,6 +5164,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         query or sleep runs. Two shapes: the early record (TimeoutSec >= 5, fake clock) and the cleanup record (TimeoutSec < 5, the real cleanup stopwatch, a 1.6 s scan against 1.5 s)."""
         module = DV / "VenueChain.psm1"
         stubs = (
+            LISTING_PROOF_ONLY +
             "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
             "  function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $left = $BoundMs - [double](& $Clock); $global:ev.Add(('exit-wait left=' + [int][Math]::Round($left)))\n"
             "    if ($global:waitJumps.Count -gt 0) { $global:fakeMs = [double]$global:waitJumps[0]; $global:waitJumps.RemoveAt(0) } elseif ($left -gt 0.0) { $global:fakeMs = [double]$global:fakeMs + $left }; $false }\n"
@@ -6031,7 +6040,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         module = DV / "VenueChain.psm1"
         proc = run_pwsh(["-Command",
             "$ErrorActionPreference = 'Stop'\n"
-            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n" + self.FAKE_BOUNDED_SEAMS +
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n" + self.FAKE_BOUNDED_SEAMS + LISTING_PROOF_ONLY +
             "& $m { function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly) if ($BaselineOnly) { return @{ ([int64]4) = [int64]1 } }; "
             "$global:budgetSeen = $BudgetMs; $global:fakeMs = 6044.0; [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = [int64]1; members = @(); error = $null } } }\n"
             "& $m { function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } } }\n"
@@ -6128,6 +6137,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         ABSOLUTE bound (5000) and its own clock; the helper reads that clock at the dispatch, finds 5001, and dispatches nothing. Control: with no suspension (clock 3899) the query is dispatched."""
         module = DV / "VenueChain.psm1"
         stubs = (
+            LISTING_PROOF_ONLY +
             "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
             "  function script:Wait-VenueBoundedExit { param($Process, $Clock, [double]$BoundMs) $global:waitGrants.Add([int]$BoundMs); if ($global:waitGrants.Count -eq 1) { $global:fakeMs = 3899.0; return $false }; $left = $BoundMs - [double](& $Clock); if ($left -gt 0.0) { $global:fakeMs = [double]$global:fakeMs + $left }; $false }\n"
             "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
