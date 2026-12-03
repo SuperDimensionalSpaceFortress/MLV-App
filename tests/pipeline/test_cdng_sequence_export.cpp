@@ -977,6 +977,57 @@ TEST(CdngSequenceExport, ANewFinalWithoutAnAtomicNoReplacePublicationFailsTyped)
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1): another process links the aside back to the FINAL's own name in
+ * the gap no check can close (seam stage 8 makes that real hard link while the new frame is written). The commit fails
+ * typed and the final's name does not stay on the written file: it is taken away (after checking it still names this
+ * file), so the final is absent and --resume exports it again. No partial or tokened name is left. */
+TEST(CdngSequenceExport, AFinalNameLinkedBackDuringTheWriteIsTakenAway)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(8);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A2): a second name added in the gap (seam stage 9 makes a real hard
+ * link `<final>.seam-link` after the truncation) and then a write that fails: the names are still read after the
+ * copy, so the frame fails typed (DNG_COMMIT_FINAL_HAS_LINKS), not with the generic 1; the final is absent and no partial
+ * is left. */
+TEST(CdngSequenceExport, ACopyThatFailsAfterALateSecondNameFailsTyped)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(9);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_TRUE(QFileInfo::exists(finalPath + QStringLiteral(".seam-link")));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A2 sibling): a truncation that took effect and reports failure, with
+ * a second name seen on the size read that follows (seam stage 10), is a typed refusal too, and the damaged file never
+ * goes back under the final's name. */
+TEST(CdngSequenceExport, ATruncateFailureThatSeesASecondNameFailsTyped)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(10);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
 #ifdef Q_OS_UNIX
 /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): a final this writer cannot open for writing is refused before it is
  * moved aside, so it never depends on the restore (which, where no atomic no-replace publication exists, keeps the
