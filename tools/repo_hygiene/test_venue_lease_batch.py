@@ -377,6 +377,8 @@ if ($JobId -like 'lease-batch-open-*') {
     # r6 (adversary-848f6559.json A2): FAKE_OPEN_ENDED_AHEAD_SEC = the agent's clock runs that far ahead of this host's (the open's endedUtc lies in the host's future)
     $openEnded = $now.AddSeconds($(if ($env:FAKE_OPEN_ENDED_AHEAD_SEC) { [int]$env:FAKE_OPEN_ENDED_AHEAD_SEC } else { 0 })).ToString('o')
     $res = [pscustomobject]@{ jobId = $JobId; exitCode = 0; endedUtc = $openEnded; admission = [pscustomobject]$adm; stdout = 'LEASE_BATCH_OPEN' }
+    # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1 (adversary-53b1c659.json A1): FAKE_OPEN_PREBEGIN_MS per open = the runner's own worker setup stalls that long from here (until the close)
+    if ($env:FAKE_OPEN_PREBEGIN_MS) { & (Get-Module VenueChain) { param($ms) $script:VenueTestPreBeginDelayMs = $ms } ([int](Pick $env:FAKE_OPEN_PREBEGIN_MS $n '0')) }
     # r5 pass 3 (adversary r5 pass 2 A1): FAKE_OPEN_ADM_WRAP=array publishes the whole admission inside a one-element array
     if ($env:FAKE_OPEN_ADM_WRAP -eq 'array') { $res.admission = @($res.admission) }
     if ($env:FAKE_OPEN_ADM_WRAP -eq 'empty') { $res.admission = @() }   # r10 (adversary-49bf0ddc.json A1): admission:[]
@@ -413,6 +415,7 @@ if ($JobId -like 'lease-batch-open-*') {
     return $res
 }
 if ($JobId -like 'lease-batch-close-*') {
+    if ($env:FAKE_OPEN_PREBEGIN_MS) { & (Get-Module VenueChain) { $script:VenueTestPreBeginDelayMs = 0 } }
     # r3: FAKE_CLOSE_MODES per close: ok | timeout (um-run's queue ceiling: the close never ran)
     $cf = Join-Path $AgentShare 'fake-close-count.txt'
     $c = $(if (Test-Path -LiteralPath $cf) { [int](Get-Content -LiteralPath $cf) } else { 0 })
@@ -1150,6 +1153,37 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for phase in ("pre", "post"):
             self.assertEqual(b["hostSnapshot"][phase]["state"], "UNREADABLE")
             self.assertTrue(b["hostSnapshot"][phase]["reason"])
+
+    def test_host_snapshot_a1_a_stalled_worker_setup_starts_no_capture_and_never_costs_the_first_leg(self) -> None:
+        # adversary-53b1c659.json A1: 80 s of lease holds the 60 s leg and a 4 s capture, and the capture worker's setup then stalls 25 s. RED: the reader's 4 s started after the stall, the
+        # capture job was sent late, and the batch, now too short for a leg, stopped the whole run as LEG_BUDGET_EXCEEDS_LEASE (exit 2). Now nothing is sent and the leg runs in the next batch.
+        r = self.run_batch(self.specs[:1], "-HostSnapshotBoundSec", "4", FAKE_LEASE_REMAIN="80,2700", FAKE_OPEN_PREBEGIN_MS="25000,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1, b2 = self.batches()
+        self.assertEqual(b1["hostSnapshot"]["pre"]["state"], "UNREADABLE", b1["hostSnapshot"])
+        self.assertFalse([x for x in self.snap_events() if int(x.split(" ", 1)[0]) < int(next(l for l in self.events_raw() if "lease-batch-close-" in l).split(" ", 1)[0])], "a capture job was sent past its bound")
+        self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("LEASE_REMAINING_SHORT", 0), b1)
+        self.assertEqual((b2["endReason"], b2["legsRan"], b2["legsCounted"], b2["hostSnapshot"]["pre"]["state"]), ("ALL_LEGS_DONE", 1, 1, "READ"), b2)
+
+    def test_host_snapshot_a2_no_capture_is_sent_once_the_claim_is_lost(self) -> None:
+        # adversary-53b1c659.json A2: the claim expires during the open (every renewal is refused). RED: the capture, with its CPU loop, ran before the CLAIM_LOST check of the leg loop.
+        r = self.run_batch(self.specs[:1], "-ClaimTtlSec", "60", "-ClaimRenewSec", "20", FAKE_OPEN_SLEEP="66,0", FAKE_OPEN_CLAIM_READONLY="1,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1, b2 = self.batches()
+        self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("CLAIM_LOST", 0), b1)
+        self.assertEqual([b1["hostSnapshot"][p]["state"] for p in ("pre", "post")], ["UNREADABLE", "UNREADABLE"], b1["hostSnapshot"])
+        self.assertIn("claim", b1["hostSnapshot"]["pre"]["reason"])
+        self.assertEqual(len(self.snap_events()), 2, "only the second batch sent captures")
+        self.assertEqual((b2["endReason"], b2["hostSnapshot"]["pre"]["state"]), ("ALL_LEGS_DONE", "READ"))
+
+    def test_host_snapshot_a4_only_the_fixed_loop_count_is_accepted(self) -> None:
+        # adversary-53b1c659.json A4: a loop time is comparable across batches only for the one fixed iteration count. RED: -1 was kept and the snapshot read READ.
+        bad = {**self.SNAP_FIELDS, "schema": "mlv-app/venue-host-snapshot/v1", "capturedUtc": "2026-12-03T00:00:00Z", "cpuLoopIterations": -1}
+        r = self.run_batch(self.specs[:1], FAKE_SNAP_MODES="reply", FAKE_SNAP_JSON=json.dumps(bad))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        pre = b["hostSnapshot"]["pre"]
+        self.assertEqual((pre["state"], pre["cpuLoopIterations"], pre["cpuLoopMs"]), ("PARTIAL", None, None), pre)
 
     def test_host_snapshot_the_venue_script_only_reads(self) -> None:
         text = self.SNAP_JOB.read_text(encoding="ascii")
