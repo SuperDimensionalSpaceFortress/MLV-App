@@ -1841,7 +1841,10 @@ IGPU_API
 int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
 {
     if (!b || !clip) return -1;
-    if (clip->width <= 0 || clip->height <= 0) return -1;
+    /* r5 (sol r4 B2, DC-09): refuse a clip the STAGE 4 border kernels cannot index (igpu_recon.h:
+     * k_border_toprows reads row 4, k_border_botrows row H-6, k_border_cols column W-5), before
+     * any state changes. 33 x 1 used to pass here and k_border_toprows read raw32[66] of 33 cells. */
+    if (clip->width < IGPU_RECON_MIN_WIDTH || clip->height < IGPU_RECON_MIN_HEIGHT) return -1;
 
     CK(cudaSetDevice(b->device));
     igpu_lt::FrameScope lt_frame(clip->width, clip->height);
@@ -2208,8 +2211,21 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         fprintf(stderr, "[igpu_recon_cuda] run() before set_clip/set_luts\n");
         return -1;
     }
+    /* r5 (sol r4 B2): the run re-checks the floors itself (igpu_recon.h) before any upload or
+     * launch, so no kernel ever sees a clip set_clip / set_amaze_frame would refuse. */
+    if (b->width < IGPU_RECON_MIN_WIDTH || b->height < IGPU_RECON_MIN_HEIGHT) {
+        fprintf(stderr, "[igpu_recon_cuda] run() on a %dx%d clip (floor %dx%d)\n",
+                b->width, b->height, IGPU_RECON_MIN_WIDTH, IGPU_RECON_MIN_HEIGHT);
+        return -1;
+    }
     if (frame->interp_method == 0 && !amaze_frame_ready) {
         fprintf(stderr, "[igpu_recon_cuda] AMaZE run without a fresh igpu_recon_set_amaze_frame\n");
+        return 3;
+    }
+    if (frame->interp_method == 0 &&
+        (b->width < IGPU_RECON_AMAZE_MIN_DIM || b->height < IGPU_RECON_AMAZE_MIN_DIM)) {
+        fprintf(stderr, "[igpu_recon_cuda] AMaZE run on a %dx%d clip (floor %dx%d)\n",
+                b->width, b->height, IGPU_RECON_AMAZE_MIN_DIM, IGPU_RECON_AMAZE_MIN_DIM);
         return 3;
     }
     if ((frame->interp_method != 1 && frame->interp_method != 0) ||
@@ -2779,6 +2795,8 @@ int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_fra
     if (!frame || !b->have_clip || !frame->red || !frame->green || !frame->blue ||
         !frame->squeezed || !frame->fullres_mask) return -1;
     const int W = b->width, H = b->height;
+    /* r5 (sol r4 B2): the AMaZE floor (igpu_recon.h), the app prepare's 33 x 33, before any upload. */
+    if (W < IGPU_RECON_AMAZE_MIN_DIM || H < IGPU_RECON_AMAZE_MIN_DIM) return -1;
     if (frame->plane_rows != H || frame->plane_stride < W + 2) return -1;
     for (int y = 0; y < H; ++y) {
         if (frame->squeezed[y] < 0 || frame->squeezed[y] >= frame->plane_rows) return -1;

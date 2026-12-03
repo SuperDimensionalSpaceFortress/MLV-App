@@ -34,6 +34,7 @@
 #include <cstring>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <windows.h>
 #include <GL/gl.h>
 
@@ -302,6 +303,163 @@ static long long compare_to_oracle(const char* label,
     var = (type)GetProcAddress(dll, name); \
     if (!var) { fprintf(stderr, "GetProcAddress failed for %s\n", name); return 4; }
 
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r5 (sol r4 B2, DC-09): --geometry-floor checks, through the ABI and
+ * with no vectors, that the backend itself refuses a clip its kernels cannot index (igpu_recon.h
+ * IGPU_RECON_MIN_WIDTH x IGPU_RECON_MIN_HEIGHT for set_clip; IGPU_RECON_AMAZE_MIN_DIM for
+ * set_amaze_frame and an AMaZE run). Sol's repro: set_clip(33 x 1) and a 35-float plane frame were
+ * accepted and k_border_toprows read raw32[66] of 33 cells. Refusals must leave the last good clip in
+ * place and arm nothing; 5 x 6 (set_clip) and 33 x 33 (AMaZE, with one run) are the controls.
+ * Exit 0 = every check held, 1 = a check failed, 4 = the DLL or a symbol could not be loaded. */
+static int run_geometry_floor(const std::string& dllpath)
+{
+    HMODULE dll = LoadLibraryA(dllpath.c_str());
+    if (!dll) {
+        fprintf(stderr, "[dll_test] --geometry-floor: LoadLibrary('%s') failed (err=%lu)\n",
+                dllpath.c_str(), (unsigned long)GetLastError());
+        return 4;
+    }
+    typedef int (*pfn_set_amaze_frame)(igpu_recon_backend*, const igpu_recon_amaze_frame_t*);
+    pfn_create f_create;
+    pfn_destroy f_destroy;
+    pfn_set_clip f_set_clip;
+    pfn_set_luts f_set_luts;
+    pfn_run f_run;
+    pfn_set_amaze_frame f_amaze;
+    RESOLVE(f_create, pfn_create, "igpu_recon_create");
+    RESOLVE(f_destroy, pfn_destroy, "igpu_recon_destroy");
+    RESOLVE(f_set_clip, pfn_set_clip, "igpu_recon_set_clip");
+    RESOLVE(f_set_luts, pfn_set_luts, "igpu_recon_set_luts");
+    RESOLVE(f_run, pfn_run, "igpu_recon_run");
+    RESOLVE(f_amaze, pfn_set_amaze_frame, "igpu_recon_set_amaze_frame");
+    igpu_recon_backend* b = f_create("cuda");
+    if (!b) { fprintf(stderr, "[dll_test] --geometry-floor: create('cuda') returned NULL\n"); return 4; }
+
+    int failures = 0;
+    auto check = [&](bool ok, const char* what, int rc) {
+        printf("[dll_test] geometry-floor %-44s rc=%d %s\n", what, rc, ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
+    };
+    auto clip_of = [](int w, int h) {
+        igpu_recon_clip_t c;
+        memset(&c, 0, sizeof(c));
+        c.width = w;
+        c.height = h;
+        c.black_level = 2047 * 64;
+        c.white_level = 15000 * 64;
+        c.is_bright[0] = 1; c.is_bright[1] = 1; c.is_bright[2] = 0; c.is_bright[3] = 0;
+        return c;
+    };
+    /* Valid planes for a w x h clip: stride w + 2 (sol's 35 for 33), squeezed[y] = y, a zero mask. */
+    std::vector<float> plane;
+    std::vector<int> squeezed;
+    std::vector<uint8_t> mask((size_t)RAW2EV_COUNT, 0);
+    auto frame_of = [&](int w, int h) {
+        plane.assign((size_t)(w + 2) * (size_t)(h > 0 ? h : 1), 0.0f);
+        squeezed.resize((size_t)(h > 0 ? h : 1));
+        for (int y = 0; y < h; ++y) squeezed[(size_t)y] = y;
+        igpu_recon_amaze_frame_t af;
+        memset(&af, 0, sizeof(af));
+        af.red = plane.data();
+        af.green = plane.data();
+        af.blue = plane.data();
+        af.squeezed = squeezed.data();
+        af.plane_stride = w + 2;
+        af.plane_rows = h;
+        af.fullres_mask = mask.data();
+        af.fullres_mask_generation = 0;
+        return af;
+    };
+    std::vector<int> raw2ev((size_t)RAW2EV_COUNT, 0);
+    std::vector<int> ev2raw((size_t)EV2RAW_COUNT, 0);
+    std::vector<double> curve((size_t)RAW2EV_COUNT, 0.0);
+    igpu_recon_luts_t luts;
+    memset(&luts, 0, sizeof(luts));
+    luts.raw2ev = raw2ev.data();
+    luts.ev2raw = ev2raw.data();
+    luts.mix_curve = curve.data();
+    luts.fullres_curve = curve.data();
+    igpu_recon_frame_t fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.ev_correction = 2.0;
+    fr.white_darkened = 15000 * 64 / 4;
+    fr.dark_noise = 8.0;
+    fr.interp_method = 0;
+    fr.use_alias_map = 1;
+    fr.use_fullres = 1;
+    fr.chroma_smooth_method = 0;
+    std::vector<uint16_t> in((size_t)33 * 33, 0), out((size_t)33 * 33, 0);
+    char what[96];
+
+    /* 1. On a fresh backend: clips under the floor are refused (sol's 33 x 1 and 33 x 2 first). */
+    const int small[][2] = { {33, 1}, {33, 2}, {33, 5}, {4, 33}, {0, 33}, {33, 0} };
+    for (const auto& s : small) {
+        igpu_recon_clip_t c = clip_of(s[0], s[1]);
+        const int rc = f_set_clip(b, &c);
+        snprintf(what, sizeof(what), "set_clip %dx%d refused", s[0], s[1]);
+        check(rc != 0, what, rc);
+    }
+    /* 2. The Mean23 floor itself is accepted; AMaZE on it is refused. */
+    {
+        igpu_recon_clip_t c = clip_of(5, 6);
+        const int rc = f_set_clip(b, &c);
+        check(rc == 0, "set_clip 5x6 accepted (control)", rc);
+        const int rcl = f_set_luts(b, &luts);
+        check(rcl == 0, "set_luts accepted", rcl);
+        igpu_recon_amaze_frame_t af = frame_of(5, 6);
+        const int rca = f_amaze(b, &af);
+        check(rca != 0, "set_amaze_frame on 5x6 refused", rca);
+        const int rcr = f_run(b, &fr, in.data(), IGPU_OUT_CPU16, out.data(), 0);
+        check(rcr == 3, "AMaZE run on 5x6 refused (nothing armed)", rcr);
+    }
+    /* 3. One AMaZE dimension short each way. */
+    const int short_amaze[][2] = { {32, 33}, {33, 32} };
+    for (const auto& s : short_amaze) {
+        igpu_recon_clip_t c = clip_of(s[0], s[1]);
+        const int rc = f_set_clip(b, &c);
+        snprintf(what, sizeof(what), "set_clip %dx%d accepted", s[0], s[1]);
+        check(rc == 0, what, rc);
+        igpu_recon_amaze_frame_t af = frame_of(s[0], s[1]);
+        const int rca = f_amaze(b, &af);
+        snprintf(what, sizeof(what), "set_amaze_frame on %dx%d refused", s[0], s[1]);
+        check(rca != 0, what, rca);
+    }
+    /* 4. 33 x 33 control: accepted, and one AMaZE run executes. */
+    {
+        igpu_recon_clip_t c = clip_of(33, 33);
+        const int rc = f_set_clip(b, &c);
+        check(rc == 0, "set_clip 33x33 accepted (control)", rc);
+        igpu_recon_amaze_frame_t af = frame_of(33, 33);
+        const int rca = f_amaze(b, &af);
+        check(rca == 0, "set_amaze_frame on 33x33 accepted (control)", rca);
+        const int rcr = f_run(b, &fr, in.data(), IGPU_OUT_CPU16, out.data(), 0);
+        check(rcr == 0, "AMaZE run on 33x33 executes (control)", rcr);
+    }
+    /* 5. After a good clip, sol's 33 x 1 / 33 x 2 are still refused and leave 33 x 33 in place. */
+    const int after[][2] = { {33, 1}, {33, 2} };
+    for (const auto& s : after) {
+        igpu_recon_clip_t c = clip_of(s[0], s[1]);
+        const int rc = f_set_clip(b, &c);
+        snprintf(what, sizeof(what), "set_clip %dx%d after 33x33 refused", s[0], s[1]);
+        check(rc != 0, what, rc);
+        igpu_recon_amaze_frame_t bad = frame_of(s[0], s[1]);
+        const int rcb = f_amaze(b, &bad);
+        snprintf(what, sizeof(what), "set_amaze_frame %dx%d planes refused", s[0], s[1]);
+        check(rcb != 0, what, rcb);
+    }
+    {
+        igpu_recon_amaze_frame_t af = frame_of(33, 33);
+        const int rca = f_amaze(b, &af);
+        check(rca == 0, "33x33 clip kept: set_amaze_frame accepted", rca);
+        const int rcr = f_run(b, &fr, in.data(), IGPU_OUT_CPU16, out.data(), 0);
+        check(rcr == 0, "33x33 clip kept: AMaZE run executes", rcr);
+    }
+    f_destroy(b);
+    FreeLibrary(dll);
+    printf("\n[dll_test] RESULT: %s (geometry floor, %d failed check(s), through the ABI)\n",
+           failures == 0 ? "PASS" : "FAIL", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     std::string vdir = "G:\\Temp\\mlv-gpu-profile\\oracle\\vectors";
@@ -317,6 +475,8 @@ int main(int argc, char** argv)
      * the oracle's clamped planes, squeezed map and the DOUBLE fullres curve's > 0.8 mask go in,
      * out.u16 must come back at 0 LSB, and a second run without a fresh frame must return 3. */
     bool amaze_mode = false;
+    /* r5 (sol r4 B2): --geometry-floor [dll_path] runs run_geometry_floor and needs no vectors. */
+    bool geometry_floor_mode = false;
     std::string dump_path;
     int positional = 0;
     for (int i = 1; i < argc; ++i) {
@@ -324,6 +484,8 @@ int main(int argc, char** argv)
             run_gl_texture = true;
         } else if (strcmp(argv[i], "--amaze") == 0) {
             amaze_mode = true;
+        } else if (strcmp(argv[i], "--geometry-floor") == 0) {
+            geometry_floor_mode = true;
         } else if (strcmp(argv[i], "--reduced-iso-notch") == 0) {
             reduced_iso_notch = true;
         } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
@@ -337,9 +499,18 @@ int main(int argc, char** argv)
         } else {
             fprintf(stderr,
                     "usage: dll_test.exe [--gl-texture] [--amaze] [--reduced-iso-notch] [--dump FILE] "
-                    "[vectors_dir] [dll_path]\n");
+                    "[vectors_dir] [dll_path]\n"
+                    "       dll_test.exe --geometry-floor [dll_path]\n");
             return 2;
         }
+    }
+    if (geometry_floor_mode) {
+        if (run_gl_texture || amaze_mode || reduced_iso_notch || !dump_path.empty()) {
+            fprintf(stderr, "[dll_test] --geometry-floor takes no other mode\n");
+            return 2;
+        }
+        /* One positional is the DLL path (no vectors are read). */
+        return run_geometry_floor(positional == 1 ? vdir : dllpath);
     }
     /* r2 adversary A5: --amaze runs its own CPU16 check and returns; it has no GL leg, so the pair
      * is refused rather than accepted and skipped. --dump is honoured (the AMaZE CPU16 result). */

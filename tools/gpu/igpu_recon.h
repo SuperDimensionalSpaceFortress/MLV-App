@@ -115,7 +115,18 @@ void                igpu_recon_destroy(igpu_recon_backend* b);
 int                 igpu_recon_abi_version(igpu_recon_backend* b);
 const char*         igpu_recon_describe(igpu_recon_backend* b); /* e.g. "CUDA / RTX 4090" */
 
-/* Configure (allocates device buffers sized to the clip). Returns 0 on success. */
+/* The smallest clip a backend accepts (DUALISO-GPU-AMAZE-RECON-CUDA-1 r5, DC-09). The border
+ * stage every interpolation shares reads source row 4, row height - 6 and column width - 5, so
+ * width >= 5 and height >= 6: the CPU recon's own floor (dualiso.c
+ * dualiso_checked_full20_frame_geometry). AMaZE (interp_method 0, igpu_recon_set_amaze_frame) also
+ * needs the CPU AMaZE floor, 33 x 33 (diso_get_full20bit: its 16-pixel reflection border reads
+ * index 32). set_clip, set_amaze_frame and run refuse anything smaller before any upload or launch. */
+#define IGPU_RECON_MIN_WIDTH      5
+#define IGPU_RECON_MIN_HEIGHT     6
+#define IGPU_RECON_AMAZE_MIN_DIM  33
+
+/* Configure (allocates device buffers sized to the clip). Returns 0 on success,
+ * -1 for a clip under IGPU_RECON_MIN_WIDTH x IGPU_RECON_MIN_HEIGHT (nothing changes). */
 int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip);
 int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts);
 
@@ -219,7 +230,8 @@ int igpu_recon_set_iso_pattern(igpu_recon_backend* b, const int* is_bright);
  * serves the next igpu_recon_run only and every run clears it. An interp-0 run
  * with no fresh frame returns 3. Call it right before the run, under the same
  * lock as the run. Older DLLs omit the symbol; the host then keeps AMaZE on the
- * CPU. Returns 0 on success, -1 on a bad argument (nothing is kept). */
+ * CPU. Returns 0 on success, -1 on a bad argument, a clip under
+ * IGPU_RECON_AMAZE_MIN_DIM in either dimension included (nothing is kept). */
 typedef struct {
     const float*   red;
     const float*   green;
