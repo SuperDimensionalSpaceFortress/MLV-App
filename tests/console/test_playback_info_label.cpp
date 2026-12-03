@@ -15,6 +15,7 @@
 #include <QDir>
 #include <QFile>
 #include <QList>
+#include <QRegularExpression>
 #include <QString>
 #include <QTextStream>
 #include <QUuid>
@@ -3257,4 +3258,65 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("playback_info_label::DropFrameRunCount m_dropFrameRun;")));
     ASSERT_TRUE(header.contains(QStringLiteral("void restartDropFrameRunCount( bool armed );")));
+}
+
+// r1 iteration 1 (adversary pass 1 A1 on daa62fee, introduced major): a seek that lands on the slider's CURRENT value emits no
+// valueChanged, yet the handler still moves m_newPosDropMode (Home with the slider on 0 after a lapped tick left 0.5 with 8
+// drops counted). Every handler that seeks by setValue followed by a direct m_newPosDropMode write restarts the run itself.
+TEST(PlaybackInfoLabel, DfCountR1A1EverySameValueSeekRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString first = functionBody(source, QStringLiteral("void MainWindow::on_actionGoto_First_Frame_triggered()"));
+    const QString last = functionBody(source, QStringLiteral("void MainWindow::on_actionGoto_Last_Frame_triggered()"));
+    for ( const QString &body : { first, last } )
+    {
+        const int restartAt = body.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+        ASSERT_TRUE(restartAt >= 0);
+        // after both branches' position writes, so it runs whichever branch moved the playhead
+        ASSERT_TRUE(restartAt > body.lastIndexOf(QStringLiteral("m_newPosDropMode = ")));
+    }
+    // the class: every "setValue( x ); m_newPosDropMode = x" seek outside the engine restarts the run in its own body
+    const QRegularExpression seek(QStringLiteral("ui->horizontalSliderPosition->setValue\\([^\\n]*\\);\\n\\s*m_newPosDropMode = "));
+    QRegularExpressionMatchIterator it = seek.globalMatch(source);
+    int sites = 0;
+    while ( it.hasNext() )
+    {
+        const QRegularExpressionMatch m = it.next();
+        const int fnAt = source.lastIndexOf(QRegularExpression(QStringLiteral("\\n[A-Za-z][^\\n]*MainWindow::[A-Za-z_]+\\(")), m.capturedStart());
+        ASSERT_TRUE(fnAt >= 0);
+        const QString body = functionBody(source, source.mid(fnAt + 1, source.indexOf(QLatin1Char('('), fnAt) - fnAt));
+        ASSERT_FALSE(body.contains(QStringLiteral("void MainWindow::playbackHandling(")));
+        ASSERT_TRUE(body.contains(QStringLiteral("restartDropFrameRunCount(")) || body.contains(QStringLiteral("m_dropFrameRun")));
+        ++sites;
+    }
+    ASSERT_TRUE(sites >= 5);   // Home (2 branches), End (2 branches), Stop
+}
+
+// r1 iteration 1 (adversary pass 1 A1 notes: Stop's return-to-cut-in seek vs the Stop retention rule): the transport Stop is a seek
+// to cut-in then a pause. A playing run keeps its count across that seek (Stop never resets: the last run stays shown); a Stop
+// pressed while already stopped is a plain seek, so the stopped label loses its count.
+TEST(PlaybackInfoLabel, DfCountR1A1TransportStopKeepsThePlayingRunsCount)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString stop = functionBody(source, QStringLiteral("void MainWindow::on_actionStop_triggered()"));
+    const int savedAt = stop.indexOf(QStringLiteral("const playback_info_label::DropFrameRunCount runBeforeStopSeek = m_dropFrameRun;"));
+    const int seekAt = stop.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( cutInFrame );"));
+    const int restoredAt = stop.indexOf(QStringLiteral("if( stopWasPlaying ) m_dropFrameRun = runBeforeStopSeek;"));
+    const int stoppedAt = stop.indexOf(QStringLiteral("else restartDropFrameRunCount( false );"));
+    const int pauseAt = stop.indexOf(QStringLiteral("ui->actionPlay->setChecked( false );"));
+    ASSERT_TRUE(savedAt >= 0);
+    ASSERT_TRUE(seekAt > savedAt);
+    ASSERT_TRUE(restoredAt > seekAt);
+    ASSERT_TRUE(stoppedAt > restoredAt);
+    ASSERT_TRUE(pauseAt > stoppedAt);
+    ASSERT_TRUE(stop.contains(QStringLiteral("const bool stopWasPlaying = ui->actionPlay->isChecked();")));
+    // the run struct is plain data, so the restore is exact
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(8);
+    const playback_info_label::DropFrameRunCount saved = run;
+    run.restart(true);   // the seek's valueChanged while playing
+    run = saved;
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(8), run.dropped);
 }
