@@ -2858,7 +2858,7 @@ function Get-DvLookAssistEvidence {
     run with it on? Read from the app's own LAST `gui_smoke.visual_state` line in the run log (look_assist_enabled), never from the spec or the job's
     summary. FAIL CLOSED: `blocks` is true when the leg asked for it and the line is absent, carries no look_assist_enabled, or says anything but 1.
     DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 (#950 fable key3 r2 hardening 2): an OFF leg (generatorArgs.disableLookAssist true, offRequested) is judged
-    from the same record: it counts only when look_assist_enabled is PRESENT, named once and exactly 0; anything else is the typed
+    from the same record: it counts only when look_assist_enabled is PRESENT as the record's first field, named once and exactly 0; anything else is the typed
     LOOK_ASSIST_OFF_UNOBSERVED reason (an absent field is never a silent off). A leg that asks for neither never blocks.
     #>
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
@@ -2952,12 +2952,19 @@ function Get-DvLookAssistEvidence {
             elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
             elseif ($foundEnabledDiscardedOff) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
             else {
-                $m = [regex]::Match($found, '(^|\s)look_assist_enabled=(?<v>\S+)')
-                if (-not $m.Success) { $offWhy = 'the app''s gui_smoke.visual_state line carries no look_assist_enabled, so nothing shows the app ran with Look Assist off' }
+                # r6 (adversary pass 14 A1 on 4864181c, its input: `[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state
+                # look_assist_flavor=none`): the value was read anywhere in the line, so log-prefix text supplied the only look_assist_enabled. The app
+                # writes it as the record's FIRST field (MainWindow.cpp gui_smoke.visual_state, %1; every build that writes the record), so OFF is read
+                # only there: nothing before it (the prefix) or after it (quoted text, a location) can supply it. Mentions are counted in the whole line
+                $headLength = [regex]::Match($found, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_state(\s|$)'), $script:DvCi).Length
+                $m = [regex]::Match($found.Substring($headLength), '\Alook_assist_enabled=(?<v>\S+)')
+                # every bounded mention of the key, plain or masked, any case (Get-DvLookKeyTokens): a second one may say 1, so one token only
+                $enabledMentions = @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $found -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count
+                if ($enabledMentions -eq 0) { $offWhy = 'the app''s gui_smoke.visual_state line carries no look_assist_enabled, so nothing shows the app ran with Look Assist off' }
+                elseif (-not $m.Success) { $offWhy = 'the app''s gui_smoke.visual_state line names look_assist_enabled, but not as the record''s first field (look_assist_enabled=<value>, where the app writes it), so nothing shows the app ran with Look Assist off' }
                 else {
                     $reported = $m.Groups['v'].Value
-                    # every bounded mention of the key, plain or masked, any case (Get-DvLookKeyTokens): a second one may say 1, so one token only
-                    if (@(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $found -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -ne 1) { $offWhy ='the app''s gui_smoke.visual_state line names look_assist_enabled more than once, so whether Look Assist was off is ambiguous' }
+                    if ($enabledMentions -ne 1) { $offWhy = 'the app''s gui_smoke.visual_state line names look_assist_enabled more than once, so whether Look Assist was off is ambiguous' }
                     elseif (-not [string]::Equals($reported, '0', [StringComparison]::Ordinal)) { $offWhy = "the app's gui_smoke.visual_state line says look_assist_enabled=$reported (the leg asks for Look Assist off)" }
                     else { $verdict = 'HONOURED' }
                 }

@@ -814,7 +814,8 @@ function Test-GuiSmokeLookAssistOff {
     exactly ONCE in the line (any case: Convert-PlaybackLogLineToObject keeps the LAST of two keys in a case-insensitive table, so
     "look_assist_enabled=1 look_assist_enabled=0" read as off), its text is exactly "0" (as Get-DvLookAssistEvidence reads it; "00", "-0",
     "0.0" are not the app's spelling), and the runner's parser reads that key as the integer 0. An absent field ([int] of it read 0), a 1 or
-    any other value is not off. Returns [pscustomobject]@{ off; reason }.
+    any other value is not off. r6: the one mention must also be the record's first field, where the app writes it. Returns
+    [pscustomobject]@{ off; reason }.
     #>
     # r1b pass 2 (A1 tr-TR, A2 quoted span, A3 a mention without "="): every count and comparison is ORDINAL (no culture, no regex IgnoreCase),
     # any mention counts whatever follows it (=, :, " =", nothing), and the one mention must be a bare field: preceded by whitespace or the line
@@ -828,8 +829,9 @@ function Test-GuiSmokeLookAssistOff {
     # r5 pass 13 A2 (its input: `interaction_trace event=other diagnostic=gui_smoke.visual_state look_assist_enabled=0 (C:/b/MainWindow.cpp:1)`,
     # which the runner's substring selector picks after a real record): the line counts only when its record STARTS with the visual_state event,
     # after at most three log-prefix bracket groups ($script:DvRecordStart in DualVenueRunner.psm1), any case, culture-free
-    if (-not [regex]::IsMatch($Line, '^(?:\[[^\]]*\] ){0,3}interaction_trace event=gui_smoke\.visual_state(\s|$)',
-            [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) {
+    $head = [regex]::Match($Line, '^(?:\[[^\]]*\] ){0,3}interaction_trace event=gui_smoke\.visual_state(\s|$)',
+        [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+    if (-not $head.Success) {
         return [pscustomobject]@{ off = $false; reason = 'the line is no gui_smoke.visual_state record (it does not start interaction_trace event=gui_smoke.visual_state)' }
     }
     $oic = [StringComparison]::OrdinalIgnoreCase
@@ -891,11 +893,18 @@ function Test-GuiSmokeLookAssistOff {
     if ($states[$i] -ne 0) {
         return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled sits inside a quoted span, so it is no field of the record' }
     }
+    # r6 (adversary pass 14 A1 on 4864181c, its input: `[INFO look_assist_enabled=0 ] interaction_trace event=gui_smoke.visual_state
+    # look_assist_flavor=none`): log-prefix text supplied the only look_assist_enabled. The app writes it as the record's FIRST field
+    # (MainWindow.cpp gui_smoke.visual_state, %1; every build that writes the record), so it is taken only from there: directly after the
+    # record-start match. Nothing before it (the prefix) or after it (quoted text, a location) can supply it
+    if ($i -ne $head.Length) {
+        return [pscustomobject]@{ off = $false; reason = "look_assist_enabled is not the record's first field (where the app writes it)" }
+    }
     $rest = $Line.Substring($i + 19)
     if (-not $rest.StartsWith('=', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = 'look_assist_enabled is not written as key=value' } }
     $text = [regex]::Match($rest.Substring(1), '^\S*').Value
     if (-not [string]::Equals($text, '0', [StringComparison]::Ordinal)) { return [pscustomobject]@{ off = $false; reason = "look_assist_enabled=$text" } }
-    $parsed = (Convert-PlaybackLogLineToObject $body).PSObject.Properties['look_assist_enabled']
+    $parsed = (Convert-PlaybackLogLineToObject $body.Substring($head.Length)).PSObject.Properties['look_assist_enabled']
     if ($null -eq $parsed -or -not (($parsed.Value -is [long]) -and $parsed.Value -eq 0L)) {
         return [pscustomobject]@{ off = $false; reason = 'the parser does not read look_assist_enabled as the integer 0' }
     }

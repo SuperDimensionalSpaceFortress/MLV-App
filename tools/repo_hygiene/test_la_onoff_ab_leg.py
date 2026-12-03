@@ -208,7 +208,8 @@ class LookAssistOffTwinSpecTests(unittest.TestCase):
         # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r1b (adversary A1, LR-01): the gate is EXECUTED, not only found: a record that says 1, says nothing, or says
         # 1 then 0 (the parser keeps the last key) is not off; only look_assist_enabled=0 named once is
         self.assertIn("if (-not (Test-GuiSmokeLookAssistOff -Line $visualStateLine).off) {", smoke)
-        rec = "interaction_trace event=gui_smoke.visual_state look_assist_flavor=cinematic"
+        # r6: the value counts only as the record's first field, where the app writes it
+        rec = "interaction_trace event=gui_smoke.visual_state"
         gate = str(ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
         script = (". '" + gate + "'\n"
                   "@(($env:LA_REC + ' look_assist_enabled=0'), ($env:LA_REC + ' look_assist_enabled=1'), $env:LA_REC, "
@@ -217,13 +218,16 @@ class LookAssistOffTwinSpecTests(unittest.TestCase):
                   # r2 (pass 3 A1, A2): an open '...' span that two parity counts missed is not off; a source path holding assist_enabled is no second field
                   "($env:LA_REC + ' diagnostic=\"''\"'' look_assist_enabled=0 end'''), "
                   "($env:LA_REC + ' look_assist_enabled=0 (C:/build/assist_enabled/MainWindow.cpp:10716)'), "
-                  "($env:LA_REC + ' look_assist_enabled=0 (C:/build/look_assist_enabled/MainWindow.cpp:10716)')) | "
+                  "($env:LA_REC + ' look_assist_enabled=0 (C:/build/look_assist_enabled/MainWindow.cpp:10716)'), "
+                  # r6 (pass 14 A1): a key in the log prefix, or one that is not the first field, shows nothing
+                  "('[INFO look_assist_enabled=0 ] ' + $env:LA_REC + ' look_assist_flavor=none'), "
+                  "($env:LA_REC + ' look_assist_flavor=none look_assist_enabled=0')) | "
                   "ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line $_).off } | ConvertTo-Json -Compress -AsArray\n")
         import os
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
                               capture_output=True, text=True, timeout=300, env={**os.environ, "LA_REC": rec})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), [True, False, False, False, False, False, False, True, True])
+        self.assertEqual(json.loads(proc.stdout), [True, False, False, False, False, False, False, True, True, False, False])
 
     def test_venues_json_gives_the_card_the_roles_of_the_on_arms_card(self) -> None:
         roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
