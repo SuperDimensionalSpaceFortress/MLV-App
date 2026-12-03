@@ -25779,7 +25779,12 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
             paths += [f"C:\\build\\{key}\\MainWindow.cpp", f"C:/build/{key}=2/MainWindow.cpp", f"C:/my {key}/MainWindow.cpp", f"C:/my {key}=2/MainWindow.cpp",
                       f"C:/my {key}=2 old/MainWindow.cpp", f"C:/Program Files (x86)/{key}/MainWindow.cpp", f"C:/build ({key}=2)/MainWindow.cpp",
                       f"C:/build (x/{key}/MainWindow.cpp", f"C:/build x)/{key}/MainWindow.cpp", f"C:/build x) y/{key}/MainWindow.cpp",
-                      f"../../{key}/MainWindow.cpp", f"{key}/MainWindow.cpp", f"/home/{key}/MainWindow.cpp", f"//server/{key}/MainWindow.cpp", f"C:/b/{key}.cpp"]
+                      f"../../{key}/MainWindow.cpp", f"{key}/MainWindow.cpp", f"/home/{key}/MainWindow.cpp", f"//server/{key}/MainWindow.cpp", f"C:/b/{key}.cpp",
+                      # r2 adversary A1 on cf51c441, its literal paths (a stray `)` then a space; a relative path), then more of the same shape
+                      f"C:/build x) y/{key}=2/MainWindow.cpp", f"{key}=2/MainWindow.cpp", f"C:/build x) y/my {key}=2 old/MainWindow.cpp",
+                      f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/my {key}=2/lib (x86)/MainWindow.cpp", f"C:/{key}/build (x/MainWindow.cpp",
+                      f"C:/{key}=2/build (x/MainWindow.cpp", f"C:/{key} (x/MainWindow.cpp", f"C:/build (x y/my {key}=2/MainWindow.cpp", f"C:/q(x/{key}=2/MainWindow.cpp",
+                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp"]
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
         for i, path in enumerate(paths):
@@ -25801,7 +25806,11 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 shapes[(key, where, "in the location group")] = (self.swap("0") + f" ({key}=1 C:/build/{where}/MainWindow.cpp:34279)", why)
                 shapes[(key, where, "before a bare file name")] = (self.swap("0") + f" ({key}=1) (MainWindow.cpp:34279)", why)
                 shapes[(key, where, "leads an unrooted path")] = (self.swap("0") + f" ({key}=1 MainWindow.cpp:34279)", why)
-                shapes[(key, where, "leads an unrooted path with a separator")] = (self.swap("0") + f" ({key}=1/{where}/MainWindow.cpp:34279)", why)
+                # r2 adversary A2 on cf51c441, its literal inputs first: an earlier open parenthesis must not swallow the declaration into the location
+                for name, text in {"A2 open group": f" (C:/x( {key}=1)", "A2 empty group": f" (C:/x() {key}=2", "open, no close": f" (C:/x( {key}=1", "two groups": f" (C:/x (y) {key}=1)",
+                                   "nested group": f" (C:/a ({key}=1)", "path-led": f" (C:/x/{key}=1)", "open path-led": f" (C:/x( y/{key}=1)"}.items():
+                    for ending in (" (MainWindow.cpp:123)", f" (src/{where}/MainWindow.cpp:123)", f" (../{where}/MainWindow.cpp:123)", location):
+                        shapes[(key, where, name, ending)] = (self.swap("0") + text + ending, why)
         swap0 = self.specs_requesting(0)[:1]
         rows = self.judge([(self.log(line), swap0, 0) for line, _ in shapes.values()])
         for i, (name, (line, why)) in enumerate(shapes.items()):
