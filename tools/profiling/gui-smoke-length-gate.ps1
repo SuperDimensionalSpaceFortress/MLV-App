@@ -825,6 +825,13 @@ function Test-GuiSmokeLookAssistOff {
     # FIELD-SHAPED key outside every quoted span whose key part ends in assist_enabled (which keeps a U+212A Kelvin homoglyph key refused).
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
+    # r5 pass 13 A2 (its input: `interaction_trace event=other diagnostic=gui_smoke.visual_state look_assist_enabled=0 (C:/b/MainWindow.cpp:1)`,
+    # which the runner's substring selector picks after a real record): the line counts only when its record STARTS with the visual_state event,
+    # after at most three log-prefix bracket groups ($script:DvRecordStart in DualVenueRunner.psm1), any case, culture-free
+    if (-not [regex]::IsMatch($Line, '^(?:\[[^\]]*\] ){0,3}interaction_trace event=gui_smoke\.visual_state(\s|$)',
+            [System.Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')) {
+        return [pscustomobject]@{ off = $false; reason = 'the line is no gui_smoke.visual_state record (it does not start interaction_trace event=gui_smoke.visual_state)' }
+    }
     $oic = [StringComparison]::OrdinalIgnoreCase
     # r2 pass 4 A1 (its input: `... look_assist_flavor=none (C:/build/look_assist_enabled/MainWindow.cpp:10716)`): a PATH-SEGMENT mention -- preceded
     # by '/' or '\' AND followed by '/', '\' or '.' -- can hold no value for any reader (no '=', ':', space or end follows it), so it is not counted
@@ -860,16 +867,12 @@ function Test-GuiSmokeLookAssistOff {
     # r5 pass 12 A1 (its input: `... diagnostic=' (C:/build/' look_assist_enabled=0 /MainWindow.cpp:1)`): a body quote closed inside the path hid
     # the location opener, so the raw line was parsed. The quote state is the writer's to forge, so the refusal and the parse both stop at the
     # EARLIEST ' (' of the line, quoted or not ($first): a mention or key at or after it refuses, and the parser reads only the text before it.
-    # r5 pass 12 A2 (its input: `other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)`): the runner's -like selector ignores case,
-    # so a line holding any ' (' must carry gui_smoke.visual_state (OrdinalIgnoreCase) BEFORE that earliest ' (' (a culture quirk only refuses more)
+    # r5 pass 12 A2 (its input: `other_record look_assist_enabled=0 (C:/GUI_SMOKE.VISUAL_STATE/x.cpp:1)`): a marker only in the location; refused by
+    # the record-start rule at the top (pass 13 A2), which needs the visual_state event at the record start, before any ' ('
     $first = $Line.IndexOf(' (', [StringComparison]::Ordinal)
     $cut = Get-GuiSmokeLocationCut -Line $Line -States $states
     $body = $Line
     if ($first -ge 0) {
-        $marker = $Line.IndexOf('gui_smoke.visual_state', $oic)
-        if ($marker -lt 0 -or $marker -ge $first) {
-            return [pscustomobject]@{ off = $false; reason = "the line names gui_smoke.visual_state nowhere before its first ' (' (the text cut at its location), so it is no visual_state record" }
-        }
         if ($cut.open -ge 0 -and -not $cut.readable) {
             return [pscustomobject]@{ off = $false; reason = "the line holds an unquoted ' (' with no readable Qt location tail (:<line>)), so the location may have cut look_assist_enabled" }
         }

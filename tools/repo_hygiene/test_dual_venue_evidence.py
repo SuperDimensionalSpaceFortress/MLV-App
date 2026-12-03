@@ -6592,6 +6592,10 @@ class LookAssistEvidenceTests(unittest.TestCase):
             # second mention; with the whole-word clause dropped, every mention outside the leading key=value token refuses OFF
             (off, self.log("look_assist_enabled=0 reason=transform (upside down C:/x look_assist_enabled :1 /tail (C:/b)/MainWindow.cpp:1)"),
              "NOT_HONOURED", "text cut at its location"),
+            # r5 pass 13 A1 (its input verbatim): a quoted ' (' closed inside the path was stepped over, so the location's key stayed in the body;
+            # any mention at or after the raw line's earliest ' (', quoted or not, now refuses OFF
+            (off, "interaction_trace event=gui_smoke.visual_state diagnostic=\" (C:/build/\" look_assist_enabled=0 /MainWindow.cpp:1)\n", "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_flavor=none diagnostic=\" (C:/b/\" look_assist_enabled=0 /x.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
             # r5 (pass 11 A2, the DVE control): a key=value inside the location never supplies the only look_assist_enabled
             (off, self.log("look_assist_flavor=none (C:/build/my look_assist_enabled=0 files/MainWindow.cpp:1)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
             # ...while a path TOKEN (a separator earlier in its token or right after it) is still path text, so these stay honoured
@@ -6635,7 +6639,11 @@ class LookAssistEvidenceTests(unittest.TestCase):
         rec = "interaction_trace event=gui_smoke.visual_state look_assist_flavor=cinematic "
         cases = [
             (rec + "look_assist_enabled=0", True, ""),
-            ("look_assist_enabled=0", True, ""),
+            # r5 pass 13 A2: a line counts only when its record starts with the visual_state event (after at most three log-prefix bracket groups)
+            ("look_assist_enabled=0", False, "no gui_smoke.visual_state record"),
+            ("[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0", True, ""),
+            ("interaction_trace event=other diagnostic=gui_smoke.visual_state look_assist_enabled=0 (C:/b/MainWindow.cpp:1)", False, "no gui_smoke.visual_state record"),
+            ("interaction_trace event=other note=\"interaction_trace event=gui_smoke.visual_state\" look_assist_enabled=0", False, "no gui_smoke.visual_state record"),
             (rec + "look_assist_enabled=1", False, "look_assist_enabled=1"),
             (rec.rstrip(), False, "absent"),
             ("", False, "no gui_smoke.visual_state line"),
@@ -6805,7 +6813,8 @@ class LookAssistEvidenceTests(unittest.TestCase):
                       "$texts = Get-Content -Raw -LiteralPath $env:LA_OFF_TEXTS -Encoding utf8 | ConvertFrom-Json\n"
                       "@(foreach ($culture in @('', 'tr-TR')) { [System.Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
                       "  $texts | ForEach-Object { $t = [string]$_; [pscustomobject]@{ states = @(Get-GuiSmokeQuoteStates -Text $t); "
-                      f"off = [bool](Test-GuiSmokeLookAssistOff -Line ($t + '{token}')).off }} }} }}) | ConvertTo-Json -Compress -Depth 3 -AsArray")
+                      f"off = [bool](Test-GuiSmokeLookAssistOff -Line ('interaction_trace event=gui_smoke.visual_state ' + $t + '{token}')).off }} }} }}) | "
+                      "ConvertTo-Json -Compress -Depth 3 -AsArray")
             proc = run_pwsh(["-Command", script], {"LA_OFF_TEXTS": str(path)})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         out = json.loads(proc.stdout)

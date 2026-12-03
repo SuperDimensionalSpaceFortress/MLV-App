@@ -2932,6 +2932,14 @@ function Get-DvLookAssistEvidence {
                         # C:/build/look_assist_enabled/MainWindow.cpp), which can hold no value; any other discarded mention still makes OFF unreadable
                         $foundEnabledDiscardedOff = (@(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $discarded -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -gt 0)
                     }
+                    # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r5 (adversary pass 13 A1 on f7f3cd1e, its input: `interaction_trace event=gui_smoke.visual_state
+                    # diagnostic=" (C:/build/" look_assist_enabled=0 /MainWindow.cpp:1)`): Get-DvLocationOpenIndex stepped over the quoted ' (' (closed
+                    # inside the path), so the location's key stayed in the body and proved OFF. The quote state is the writer's to forge: the OFF arm
+                    # also refuses any mention (path tokens aside) at or after the RAW line's earliest ' (', quoted or not, as the gui-smoke gate does
+                    $firstParen = $rawLines[$li].IndexOf(' (', [StringComparison]::Ordinal)
+                    if ($firstParen -ge 0 -and @(Get-DvLookKeyTokens -Body (Remove-DvKeyPathSegments -Text $rawLines[$li].Substring($firstParen) -Key 'look_assist_enabled') -Key 'look_assist_enabled').Count -gt 0) {
+                        $foundEnabledDiscardedOff = $true
+                    }
                 }
             }
         }
