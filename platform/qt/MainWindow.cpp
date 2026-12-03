@@ -39754,10 +39754,14 @@ void MainWindow::showBatchQueue( void )
         //sol A4: a queue change that cannot be saved is said once per distinct reason, never silently dropped
         //r4 B1 (adversary r2 A3): queued, so the warning's event loop never runs inside a BatchManager call
         //(a job finishing there would re-enter schedule() mid-change)
+        //r5: a queued delivery to MainWindow (the census in test_look_assist_analysis_pump.cpp), so it is held: the
+        //warning's event loop never opens inside a look-assist analysis turn; the pump runs it once the turn ends
         connect( m_pBatchManager, &BatchManager::persistFailed, this, [this]( const QString &message ) {
-            if( message == m_batchPersistWarning ) return;
-            m_batchPersistWarning = message;
-            QMessageBox::warning( this, tr( "Batch Queue" ), message );
+            m_lookAssistPump.runOrHold( [this, message]() {
+                if( message == m_batchPersistWarning ) return;
+                m_batchPersistWarning = message;
+                QMessageBox::warning( this, tr( "Batch Queue" ), message );
+            } );
         }, Qt::QueuedConnection );
         m_pBatchPanel = new BatchPanel( m_pBatchManager, this );
         addDockWidget( Qt::BottomDockWidgetArea, m_pBatchPanel );

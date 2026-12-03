@@ -86,8 +86,12 @@ public:
     int count() const { return m_jobs.size(); }
     const QueuedJob &at( int index ) const { return m_jobs.at( index ); }
     const QList<QueuedJob> &jobs() const { return m_jobs; }
+    /* r5 A3: ids compare without case (sameJobId), as Windows storage compares the files they name */
     int indexOf( const QString &id ) const;
     QueuedJob *find( const QString &id );
+    /* r5 A3: a listed job or an entry kept verbatim (m_unreadable) has this id, ignoring case: its files are in use */
+    bool idInUse( const QString &id ) const;
+    static bool sameJobId( const QString &a, const QString &b );
 
     /* Append a job (Queued, with framesTotal = estimatedFrames). The id must be set and unique. */
     bool add( const BatchJob &job, qint64 estimatedFrames, QString *error );

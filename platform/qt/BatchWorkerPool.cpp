@@ -5,6 +5,45 @@
 #include <QJsonDocument>
 #include <QJsonParseError>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <vector>
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST 0x0002000D /* ProcThreadAttributeValue( 13, FALSE, TRUE, FALSE ), Windows 10 */
+#endif
+#elif defined(Q_OS_LINUX)
+#include <signal.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+#endif
+
+#ifdef Q_OS_WIN
+namespace {
+
+/* r5 A2 (adversary 09c50a6c A2): a job object that kills every process in it when its last handle closes. This
+ * process holds the only handle (it is not inheritable), so the handle closes when this process ends in any way,
+ * a crash or a TerminateProcess included, and Windows then kills every batch child (and anything a child started). */
+HANDLE createKillOnCloseJob()
+{
+    HANDLE job = CreateJobObjectW( nullptr, nullptr );
+    if( !job ) return nullptr;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    ZeroMemory( &info, sizeof( info ) );
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if( !SetInformationJobObject( job, JobObjectExtendedLimitInformation, &info, sizeof( info ) ) )
+    {
+        CloseHandle( job );
+        return nullptr;
+    }
+    return job;
+}
+
+} // namespace
+#endif
+
 BatchWorkerPool::BatchWorkerPool( QObject *parent )
     : QObject( parent )
     , m_program( QCoreApplication::applicationFilePath() )
@@ -24,6 +63,11 @@ BatchWorkerPool::~BatchWorkerPool()
         delete process;
     }
     m_children.clear();
+#ifdef Q_OS_WIN
+    /* r5 A2: the job's last handle; anything still in it dies here too */
+    if( m_killOnCloseJob ) CloseHandle( static_cast<HANDLE>( m_killOnCloseJob ) );
+    m_killOnCloseJob = nullptr;
+#endif
 }
 
 QStringList BatchWorkerPool::childArguments( const QString &jobFile )
@@ -50,6 +94,32 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
         return false;
     }
 
+#ifdef Q_OS_WIN
+    /* r5 A2 (adversary 09c50a6c A2): the child is created inside the kill-on-close job (PROC_THREAD_ATTRIBUTE_JOB_LIST),
+     * so there is no moment in which it runs outside it. If the job cannot be set up, the child is not started: a
+     * child that could outlive an abruptly ended window could be started a second time on the same output by the
+     * next window that takes the queue. */
+    if( !m_killOnCloseJob ) m_killOnCloseJob = createKillOnCloseJob();
+    HANDLE job = static_cast<HANDLE>( m_killOnCloseJob );
+    SIZE_T attributeBytes = 0;
+    InitializeProcThreadAttributeList( nullptr, 1, 0, &attributeBytes );
+    std::vector<char> attributeStorage( attributeBytes ? attributeBytes : 1 );
+    auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( attributeStorage.data() );
+    const bool listReady = job && attributeBytes > 0 && InitializeProcThreadAttributeList( attributes, 1, 0, &attributeBytes );
+    const bool jobListed = listReady
+        && UpdateProcThreadAttribute( attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof( job ), nullptr, nullptr );
+    if( !jobListed )
+    {
+        const DWORD code = GetLastError();
+        if( listReady ) DeleteProcThreadAttributeList( attributes );
+        if( error ) *error = QStringLiteral("could not tie the export to this window (Windows job object, error %1); "
+                                            "not started").arg( code );
+        return false;
+    }
+    STARTUPINFOEXW startupEx;
+    ZeroMemory( &startupEx, sizeof( startupEx ) );
+#endif
+
     QProcess *process = new QProcess( this );
     process->setProgram( m_program );
     process->setArguments( childArguments( jobFile ) );
@@ -57,9 +127,22 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     process->setProcessChannelMode( QProcess::SeparateChannels );
     process->setWorkingDirectory( QFileInfo( m_program ).absolutePath() );
 #ifdef Q_OS_WIN
-    /* MLV-LANE-CONSOLE-HIDDEN-1 doctrine: a spawned child never opens a window of its own. */
-    process->setCreateProcessArgumentsModifier( []( QProcess::CreateProcessArguments *args ) {
+    /* MLV-LANE-CONSOLE-HIDDEN-1 doctrine: a spawned child never opens a window of its own. r5 A2: Qt's own startup info
+     * (its pipe handles) is copied into an extended one that carries the job list. Both live until start() returns. */
+    process->setCreateProcessArgumentsModifier( [&startupEx, attributes]( QProcess::CreateProcessArguments *args ) {
         args->flags |= 0x08000000; /* CREATE_NO_WINDOW */
+        startupEx.StartupInfo = *args->startupInfo;
+        startupEx.StartupInfo.cb = sizeof( STARTUPINFOEXW );
+        startupEx.lpAttributeList = attributes;
+        args->startupInfo = &startupEx.StartupInfo;
+        args->flags |= EXTENDED_STARTUPINFO_PRESENT;
+    } );
+#elif defined(Q_OS_LINUX)
+    /* r5 A2 sibling: on Linux the kernel kills the child when the thread that started it (the UI thread) ends. */
+    const pid_t parentPid = ::getpid();
+    process->setChildProcessModifier( [parentPid]() {
+        ::prctl( PR_SET_PDEATHSIG, SIGKILL );
+        if( ::getppid() != parentPid ) ::_exit( 127 ); /* the window already ended before prctl took effect */
     } );
 #endif
 
@@ -85,6 +168,11 @@ bool BatchWorkerPool::start( const QString &jobId, const QString &jobFile, QStri
     m_startFailed = false;
     process->start();
     m_startingJobId.clear();
+#ifdef Q_OS_WIN
+    /* r5 A2: CreateProcess has run; the modifier refers to locals of this call, so it must never run again */
+    process->setCreateProcessArgumentsModifier( QProcess::CreateProcessArgumentModifier() );
+    DeleteProcThreadAttributeList( attributes );
+#endif
     if( m_startFailed )
     {
         m_startFailed = false;

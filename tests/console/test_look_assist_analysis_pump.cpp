@@ -589,8 +589,12 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     const QString source = mainWindowSource();
     // The async result. Its one other mention is in a comment.
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
-    // The async result, and playbackPrepResultReady -> onPlaybackPrepResultReady, which holds itself.
-    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // The async result, playbackPrepResultReady -> onPlaybackPrepResultReady, which holds itself, and
+    // BatchManager::persistFailed -> the batch queue warning, which runs through runOrHold (held).
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
+    ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
+    ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
 }
 
 // Adversary A1 on c9759a07: QEvent::clone is Qt 6, and Qt 5 is still a documented kit (macOS-Intel.yml installs it). No code

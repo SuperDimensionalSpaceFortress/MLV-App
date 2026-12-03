@@ -136,7 +136,7 @@ QString BatchManager::outputCollision( const BatchJob &job, QString *otherJobNam
     bool pastSelf = false;
     for( const QueuedJob &q : m_store.jobs() )
     {
-        if( q.job.id == job.id )
+        if( BatchJobStore::sameJobId( q.job.id, job.id ) ) /* r5 A3 sibling */
         {
             pastSelf = true;
             continue;
@@ -163,9 +163,10 @@ bool BatchManager::addJob( const BatchJob &job, qint64 estimatedFrames, QString 
     /* sol r4b A10: the window writes a new job's receipts under jobs/<id> before it asks. A refused job takes
      * them back out, so no refusal (read-only, validation, collision) leaves files the queue does not list.
      * Only a new id: the files of a job the queue holds are never touched. */
-    const bool knownId = job.id.isEmpty() || m_store.indexOf( job.id ) >= 0;
+    /* r5 A3: "known" ignores case and counts entries kept verbatim, whose files share the folder on Windows */
+    const bool knownId = job.id.isEmpty() || m_store.idInUse( job.id );
     if( addJobChecked( job, estimatedFrames, error ) ) return true;
-    if( !knownId && m_store.indexOf( job.id ) < 0 ) discardJobFiles( job.id );
+    if( !knownId ) discardJobFiles( job.id );
     return false;
 }
 
@@ -255,6 +256,9 @@ void BatchManager::discardJobFiles( const QString &id )
 {
     /* r4 B1: never delete a job document or receipts a running child reads. */
     if( m_pool.isRunning( id ) ) return;
+    /* r5 A3 (adversary 09c50a6c A3): nor files another entry still names. jobs/a and jobs/A are one folder on
+     * Windows, so an id still in use, ignoring case (a listed job, or an entry kept verbatim), keeps them. */
+    if( m_store.idInUse( id ) ) return;
     QFile::remove( m_store.jobFilePath( id ) );
     QDir( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) ).removeRecursively();
 }

@@ -39,6 +39,8 @@ public:
      * ...) reach an in-app job exactly as they reach a typed `MLVApp --batch` run. No eligibility rule of its own. */
     static QProcessEnvironment childEnvironment();
 
+    /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
+     * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started. */
     bool start( const QString &jobId, const QString &jobFile, QString *error );
     /* Kill the job's child. jobFinished follows with stopped = true. */
     void stop( const QString &jobId );
@@ -69,6 +71,10 @@ private:
     /* The job whose process->start() is on the stack, and whether it reported FailedToStart from inside it. */
     QString m_startingJobId;
     bool m_startFailed = false;
+    /* r5 A2 (adversary 09c50a6c A2): Windows job object (a HANDLE) with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Every child
+     * is created inside it, and this process holds its only handle, so the children die with this process however it
+     * ends (on Linux: PR_SET_PDEATHSIG). The destructor still kills and reaps them first. */
+    void *m_killOnCloseJob = nullptr;
 };
 
 #endif // BATCHWORKERPOOL_H

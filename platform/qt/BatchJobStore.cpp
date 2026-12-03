@@ -129,7 +129,7 @@ bool BatchJobStore::load( QString *error )
         const QJsonValue jobValue = o.value( QStringLiteral("job") );
         if( !jobValue.isObject()
          || !batch_job::fromJson( QJsonDocument( jobValue.toObject() ).toJson(), &q.job, &jobError )
-         || !isSafeJobId( q.job.id ) || indexOf( q.job.id ) >= 0 )
+         || !isSafeJobId( q.job.id ) || indexOf( q.job.id ) >= 0 ) /* r5 A3: indexOf ignores case */
         {
             m_unreadable.append( value );
             continue;
@@ -206,14 +206,33 @@ QString BatchJobStore::newJobId()
         id = QStringLiteral("%1-%2")
                  .arg( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmss") ) )
                  .arg( QUuid::createUuid().toString( QUuid::Id128 ).left( 8 ) );
-    } while( indexOf( id ) >= 0 );
+    } while( idInUse( id ) ); /* r5 A3 sibling */
     return id;
+}
+
+bool BatchJobStore::sameJobId( const QString &a, const QString &b )
+{
+    /* r5 A3 (adversary 09c50a6c A3): the id names jobs/<id> and jobs/<id>.json, and Windows storage ignores case, so
+     * "a" and "A" are one folder and one job. Ids are ASCII letters, digits, '-' and '_', so this compare is exact. */
+    return a.compare( b, Qt::CaseInsensitive ) == 0;
 }
 
 int BatchJobStore::indexOf( const QString &id ) const
 {
-    for( int i = 0; i < m_jobs.size(); ++i ) if( m_jobs.at( i ).job.id == id ) return i;
+    for( int i = 0; i < m_jobs.size(); ++i ) if( sameJobId( m_jobs.at( i ).job.id, id ) ) return i;
     return -1;
+}
+
+bool BatchJobStore::idInUse( const QString &id ) const
+{
+    if( indexOf( id ) >= 0 ) return true;
+    /* r5 A3: an entry kept verbatim (sol r6 A4) still names its files, so its id stays taken */
+    for( const QJsonValue &kept : m_unreadable )
+    {
+        const QJsonValue keptId = kept.toObject().value( QStringLiteral("job") ).toObject().value( QStringLiteral("id") );
+        if( keptId.isString() && sameJobId( keptId.toString(), id ) ) return true;
+    }
+    return false;
 }
 
 QueuedJob *BatchJobStore::find( const QString &id )
@@ -224,7 +243,8 @@ QueuedJob *BatchJobStore::find( const QString &id )
 
 bool BatchJobStore::add( const BatchJob &job, qint64 estimatedFrames, QString *error )
 {
-    if( !isSafeJobId( job.id ) || indexOf( job.id ) >= 0 )
+    /* r5 A3 sibling: an id that differs from a queued (or kept) one only in case is taken too */
+    if( !isSafeJobId( job.id ) || idInUse( job.id ) )
     {
         if( error ) *error = QStringLiteral("job id is empty, not letters, digits, '-' and '_', or already queued");
         return false;
@@ -343,7 +363,14 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
     if( kind == QLatin1String("resume") )
     {
         const qint64 credit = static_cast<qint64>( event.value( QStringLiteral("credit") ).toDouble( 0 ) );
-        if( credit > 0 ) job->clipCredit.insert( clip, credit );
+        if( credit > 0 )
+        {
+            job->clipCredit.insert( clip, credit );
+            /* r5 A1 (adversary 09c50a6c A1): the credit is committed work, so it counts in the clip's frames at once.
+             * A stop before the clip's first FRAME then settles it at the credit, never at 0. */
+            job->clipDone.insert( clip, qMax( job->clipDone.value( clip, 0 ), credit ) );
+            refreshTotals( job );
+        }
         return true;
     }
     const qint64 credit = job->clipCredit.value( clip, 0 );
@@ -418,6 +445,15 @@ void BatchJobStore::settleUncommitted( QueuedJob *job )
     /* r4 B4 (adversary r2 A4, sol r3 B4): FILE; FRAME 1/1; crash with no DNG written must read 0 frames, not 1 (and
      * not a 100% queue). Keys are the clip occurrences (or names) clipDone already uses. */
     bool changed = false;
+    /* r5 A1 sibling: a clip with a resume credit is counted even when no event put it in clipDone */
+    for( auto it = job->clipCredit.constBegin(); it != job->clipCredit.constEnd(); ++it )
+    {
+        if( !job->clipDone.contains( it.key() ) )
+        {
+            job->clipDone.insert( it.key(), it.value() );
+            changed = true;
+        }
+    }
     for( auto it = job->clipDone.begin(); it != job->clipDone.end(); ++it )
     {
         if( job->clipSettled.contains( it.key() ) ) continue;
