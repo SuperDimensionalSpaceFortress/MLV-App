@@ -1248,6 +1248,53 @@ function Get-DvSmokeSummaryFields {
     [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; fieldConflicts = $fieldConflicts; settingsIsolated = $isolated; conformLine = $conformLine }
 }
 
+function Get-DvSwapIntervalApplied {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 (Grok CoS #925 G1). The swap interval the app REPORTED applying in the measured session: the
+    wgl_swap_interval_actual of its `playback_smoke.gpu_window_swap_calls session=<measured>` record (MainWindow.cpp finishPlaybackSmokeTelemetry; the value
+    is wglGetSwapIntervalEXT read at the session's first timed swap, -1 = the entry point is unavailable, -2 = no timed swap happened). Before this a leg that
+    set generatorArgs.swapInterval checked only the REQUESTED value (summary.json swapInterval is the job argument), so a driver vsync override that ran the
+    swap-0 arm at swap 1 passed silently.
+    Returns @{ value = the reported integer (Int64, >= 0) or the string 'UNKNOWN'; reason = $null, or why it is UNKNOWN }. Never the requested value.
+    Only a record that STARTS with the name and names the measured session counts (a record for another session is no evidence for this one). When the
+    measured session has more than one such record, every one must carry the same value, and that value counts; records that disagree are UNKNOWN. A record
+    that holds a masked `=`, lost its tail to the LOCATION_UNREADABLE sentinel, carries the field more than once with different values, or carries a value
+    that is not one plain non-negative decimal (the app prints QString::arg(int)) makes the whole reading UNKNOWN.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$Session)
+    $unknown = { param([string]$why) [pscustomobject]@{ value = 'UNKNOWN'; reason = $why } }
+    if ([string]::IsNullOrEmpty($LogText)) { return (& $unknown 'no run log') }
+    if ([string]::IsNullOrEmpty($Session) -or $Session -cnotmatch '^[0-9]+$') { return (& $unknown 'the measured session is not readable from the run log') }
+    $pattern = $script:DvRecordStart + 'playback_smoke\.gpu_window_swap_calls session=' + [regex]::Escape($Session) + '(\s|$)'
+    # Get-DvLogRecordBodies returns ONE array object (`, [string[]]`), so it is assigned before it is filtered (a pipe would hand Where-Object the whole array)
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    $records = @($bodies | Where-Object { [regex]::IsMatch($_, $pattern, $script:DvCi) })
+    if ($records.Count -eq 0) { return (& $unknown "no playback_smoke.gpu_window_swap_calls record for the measured session $Session") }
+    $values = [System.Collections.Generic.List[string]]::new()
+    foreach ($record in $records) {
+        if ($record.IndexOf($script:DvQuotedEqualsMask) -ge 0 -or $record.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
+            return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session is unreadable")
+        }
+        $read = ConvertFrom-DvRecordKeyValues -Record $record
+        if (@($read.conflicts) -contains 'wgl_swap_interval_actual') {
+            return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session carries wgl_swap_interval_actual more than once with different values")
+        }
+        if (-not $read.fields.ContainsKey('wgl_swap_interval_actual')) {
+            return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session carries no wgl_swap_interval_actual")
+        }
+        $raw = [string]$read.fields['wgl_swap_interval_actual']
+        if ($raw -cnotmatch '^(0|[1-9][0-9]{0,8})\z') {
+            $what = $(if ($raw -ceq '-1') { 'the wglGetSwapIntervalEXT entry point was unavailable' } elseif ($raw -ceq '-2') { 'no timed swap happened' } else { 'not one plain non-negative decimal' })
+            return (& $unknown "the measured session $Session reports wgl_swap_interval_actual=$raw ($what)")
+        }
+        $values.Add($raw)
+    }
+    $distinct = @($values | Sort-Object -Unique)
+    if ($distinct.Count -ne 1) { return (& $unknown "the measured session $Session's playback_smoke.gpu_window_swap_calls records disagree (wgl_swap_interval_actual=$($distinct -join ', '))") }
+    [pscustomobject]@{ value = [int64]$distinct[0]; reason = $null }
+}
+
 function Get-DvConformPaceProof {
     <#
     .SYNOPSIS
@@ -1576,6 +1623,7 @@ function Get-DvPlaybackEvidence {
     $conformClipField = ConvertTo-DvDouble $conformFields['clip_fps']
     $wrappedField = ConvertTo-DvInt64 $f['wrapped']
     $visualBegin = Get-DvVisualCaptureBeginRecord -LogText $LogText
+    $swapApplied = Get-DvSwapIntervalApplied -LogText $LogText -Session $(if ($null -ne $parsed.session) { [string]$parsed.session } else { '' })
     $bound =(-not [string]::IsNullOrEmpty($LogSha256)) -and ($declaredSha.ToLowerInvariant() -ceq $LogSha256) -and ([string]::IsNullOrEmpty($manifestSha) -or $manifestSha.ToLowerInvariant() -ceq $LogSha256)
     $pb = [ordered]@{
         oracle = 'source_advanced >= required_source_frames >= ceil(20 s x native fps), paced at native fps (or the proven conform playback fps), no fps override, no wrap, the app echoed the nonce the launcher generated; all re-derived from the run log'
@@ -1631,6 +1679,10 @@ function Get-DvPlaybackEvidence {
         # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f): burst_end's burst_captures and the invalidations logged after burst_end
         visualBurstCaptures = $visualBegin.burstCaptures
         visualPostBurstPrepDrops = $visualBegin.postBurstPrepDrops
+        # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: the swap interval the app REPORTED applying in the measured session (Get-DvSwapIntervalApplied): an
+        # integer, or the string UNKNOWN with its reason. Get-DvCriteriaMetrics hands it to a leg's swapIntervalApplied criterion (UNKNOWN fails closed).
+        swapIntervalApplied = $swapApplied.value
+        swapIntervalAppliedReason = $swapApplied.reason
         # r2 (sol r1 B2): the keys the measured conform line / summary line carry more than once with different values (left out above, so absent);
         # Get-DvCriteriaMetrics names them in its CouldNotCheck reasons and Get-DvPlaybackProblems refuses a summary that carries one.
         conformConflictingFields = @($conformConflicts)
@@ -3573,9 +3625,11 @@ $script:PlaybackComparedFields = @('sourceAdvanced', 'requiredSourceFrames', 'na
 $script:PlaybackComparedFieldsWhenStored = @('conformRepeats', 'conformPresented', 'conformConflictingFields', 'summaryConflictingFields',
     'prepReplacedBefore', 'prepReplacedAfter', 'prepStaleDrops', 'prepGenerationDrops',   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the tail-credit inputs
     'conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureBeginUtc', 'visualCaptureClipChanged', 'visualTailPrepDrops',   # r4 (adversary A2 on 2e941c3a): the r4 tail-credit inputs
-    'visualBurstCaptures', 'visualPostBurstPrepDrops')   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'visualBurstCaptures', 'visualPostBurstPrepDrops',   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'swapIntervalApplied', 'swapIntervalAppliedReason')   # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1
 # r4 adversary fix 2 (A5 on b6c53917): the r4 fields compare EXACTLY (an integer as Int64, never through a double; a string ordinally, so "3" plus a NUL is not "3")
-$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops')
+$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops',
+    'swapIntervalApplied', 'swapIntervalAppliedReason')
 
 function Get-DvStoredPlaybackFieldProblems {
     <#
@@ -8735,6 +8789,22 @@ function Get-DvCriteriaMetrics {
     # verbatim metrics (Get-DvVerbatimMetrics admits any scalar summary.json key), so a summary claiming conformTailInFlightCreditedFrames=2 is no credit and
     # never reaches the receipt's detail (Get-DvTailCreditDetail). [ordered] keys compare ignoring case, so every casing is removed.
     foreach ($derivedOnly in $script:CriteriaDerivedOnlyMetrics) { if ($m.Contains($derivedOnly)) { $m.Remove($derivedOnly) } }
+    # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: swapIntervalApplied is ONLY the playback block's reading of the hashed run log (Get-DvSwapIntervalApplied);
+    # a summary.json key of that name is replaced, never trusted. An integer the app reported reaches the criteria as Int64; UNKNOWN, a block without the
+    # field (a receipt written before it existed) or no block at all leaves the metric absent with a typed CouldNotCheck, so a criterion naming it FAILS
+    # under every op (the string UNKNOWN itself would satisfy `ne 1`).
+    $swapValue = $(if ($null -ne $Playback) { Get-DvProp $Playback 'swapIntervalApplied' } else { $null })
+    if (($swapValue -is [int] -or $swapValue -is [long]) -and $swapValue -ge 0) {
+        $m['swapIntervalApplied'] = [int64]$swapValue
+        if ($m.Contains('swapIntervalAppliedCouldNotCheck')) { $m.Remove('swapIntervalAppliedCouldNotCheck') }
+    } else {
+        $m['swapIntervalApplied'] = $null
+        $swapReason = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'swapIntervalAppliedReason') } else { '' })
+        $m['swapIntervalAppliedCouldNotCheck'] = $(if ($null -eq $Playback) { 'no playback block was derived from the run log' }
+                                                  elseif ($null -eq $swapValue) { 'the playback block carries no swapIntervalApplied (it predates VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1)' }
+                                                  elseif ($swapValue -is [string] -and $swapValue -ceq 'UNKNOWN') { 'UNKNOWN: ' + $(if ($swapReason -ne '') { $swapReason } else { 'no reason recorded' }) }
+                                                  else { "UNKNOWN: the playback block's swapIntervalApplied ($swapValue) is not a non-negative integer" })
+    }
     # HFR-NATIVE-60FPS-FULLRES-1 r24 (r23 adversary A1, DV-CONFORM-CRITERIA-METRICS-PRESENCE-GUARD-1): a conform value counts only when the block
     # says its conform line is PRESENT (a real boolean $true, as Get-DvConformPaceProof requires) and is the MEASURED session's (conformSession
     # equals summarySession, both non-empty). Before r24 a block with conformLinePresent=$false or another session's line still passed its values.

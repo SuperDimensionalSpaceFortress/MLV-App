@@ -25582,12 +25582,13 @@ SWAP_CALLS_RECORD = ("[2026-11-28T13:45:42.542Z] [INFO] [0x2f0e0] playback_smoke
 SWAP_APPLIED_METRIC = "swapIntervalApplied"
 
 
-def swap_interval_leg_specs() -> list[tuple[str, dict]]:
-    """Every committed leg spec whose generatorArgs sets swapInterval (enumerated, never a hand list)."""
+def swap_interval_leg_specs(gl_only: bool = False) -> list[tuple[str, dict]]:
+    """Every committed leg spec whose generatorArgs sets swapInterval (enumerated, never a hand list); gl_only: only those that run a backend presenting
+    through a GL swap (any backend but cpu)."""
     out = []
     for path in sorted((DV / "legs").glob("*.json")):
         spec = json.loads(path.read_text(encoding="utf-8"))
-        if "swapInterval" in (spec.get("generatorArgs") or {}):
+        if "swapInterval" in (spec.get("generatorArgs") or {}) and (not gl_only or any(b != "cpu" for b in spec["backends"])):
             out.append((f"legs/{path.name}", spec))
     return out
 
@@ -25595,17 +25596,17 @@ def swap_interval_leg_specs() -> list[tuple[str, dict]]:
 class SwapIntervalAppliedGuardTests(unittest.TestCase):
     """The Guard: a leg that sets generatorArgs.swapInterval checks the interval the app REPORTED applying, not only the one it requested. Every such
     spec carries `swapIntervalApplied eq <requested>` in both venue roles for every backend that presents through a GL swap (cuda). A cpu run has no
-    timed GL swap (every cpu leg log on Bachelor prints wgl_swap_interval_actual=-2), so a cpu list never carries it: there it could only fail."""
+    timed GL swap (every cpu leg log on Bachelor prints wgl_swap_interval_actual=-2), so a cpu list never carries it: there it could only fail. A cpu-only
+    spec that sets swapInterval (m16-1243-headroom-stage-cpu-fullscreen-s1) has no GL swap to apply it to, so it carries the criterion nowhere."""
 
     def test_every_swap_interval_leg_checks_the_applied_interval(self) -> None:
         specs = swap_interval_leg_specs()
-        self.assertGreaterEqual(len(specs), 2, "no committed leg spec sets swapInterval: the guard would be vacuous")
+        self.assertGreaterEqual(len(swap_interval_leg_specs(gl_only=True)), 2, "no committed GL leg spec sets swapInterval: the guard would be vacuous")
         for rel, spec in specs:
             requested = spec["generatorArgs"]["swapInterval"]
             with self.subTest(spec=rel):
                 self.assertIs(type(requested), int, rel)
                 gl_backends = [b for b in spec["backends"] if b != "cpu"]
-                self.assertTrue(gl_backends, f"{rel} sets swapInterval but runs no GL-presenting backend")
                 for role in ("acceptance", "supplementary"):
                     for backend in gl_backends:
                         rows = [c for c in spec["criteria"][role].get(backend, []) if c.get("metric") == SWAP_APPLIED_METRIC]
@@ -25671,7 +25672,7 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
         return out
 
     def specs_requesting(self, requested: int) -> list[str]:
-        return [rel for rel, spec in swap_interval_leg_specs() if spec["generatorArgs"]["swapInterval"] == requested]
+        return [rel for rel, spec in swap_interval_leg_specs(gl_only=True) if spec["generatorArgs"]["swapInterval"] == requested]
 
     def test_a_swap0_leg_whose_app_applied_1_fails(self) -> None:
         """The defect: a driver vsync override runs the swap-0 arm at swap 1. The app reported 1; every swap-0 spec fails, in both roles."""
@@ -25700,7 +25701,7 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
         """No record, another session's record only, the entry point unavailable (-1), no timed swap (-2), a record carrying the field twice with
         different values, two measured-session records that disagree, a non-decimal value, a longer key ending in the name: each is UNKNOWN, with a reason,
         and every swap-interval spec fails on it."""
-        all_specs = [rel for rel, _ in swap_interval_leg_specs()]
+        all_specs = [rel for rel, _ in swap_interval_leg_specs(gl_only=True)]
         shapes = {
             "no record": (self.log(), "no playback_smoke.gpu_window_swap_calls record for the measured session 1"),
             "another session only": (self.log(self.swap("0", session=2)), "no playback_smoke.gpu_window_swap_calls record for the measured session 1"),
