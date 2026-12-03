@@ -1241,6 +1241,62 @@ TEST(CdngSequenceExport, AnAsideNameConsumedByAPublicationIsNeverRemovedAgain)
     ASSERT_EQ(std::string("other writer's partial"), replaceTestBytes(QDir(dir.path()).filePath(partials.first())));
 }
 
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A1): as stage 11, and while the take-away holds the damaged file
+ * under the freed aside name (after the move, before its removal) another process links that name back to the final's
+ * name (seam stage 15, a real hard link). The base removed the aside and reported the final removed although the final's
+ * name was on the damaged file again. The final's name is now asked again after the aside is gone and taken away once
+ * more: typed refusal, final absent, no partial. */
+TEST(CdngSequenceExport, AFinalNameLinkedBackThroughTheAsideDuringTheTakeAwayIsTakenAwayAgain)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(15);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(2, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2, take-away sibling): as stage 11, and the removal of the aside
+ * name fails without effect (seam stage 16: every removal of a name of this file answers EIO and changes nothing). The
+ * aside still names the damaged file, so a name can still be linked through it: the commit never reports the final
+ * removed. It fails with the generic 1; the final's name and the aside both remain. */
+TEST(CdngSequenceExport, AnAsideThatCannotBeRemovedIsNeverReportedRemoved)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(16);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(QFileInfo::exists(finalPath));
+    ASSERT_EQ(1, replaceTestPartials(dir.path()));
+}
+
+#ifndef Q_OS_WIN
+/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): a new final is published by link(); the removal of the partial's
+ * own name then fails without effect (seam stage 16, EIO). The base hid that failure: the commit reported success and
+ * left the partial as the final's second name, so every later re-export of that final was refused. The commit now fails
+ * the frame (generic 1) instead of reporting a publication that did not consume its source name. Windows publishes by
+ * one atomic move (no second name), so the row is POSIX only; compiled on Linux/macOS CI. */
+TEST(CdngSequenceExport, ANewFinalWhosePartialNameCannotBeRemovedFailsTheFrame)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(16);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(1, replaceTestPartials(dir.path()));
+}
+#endif
+
 #ifdef Q_OS_UNIX
 /* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 2a283ffb A1): the same take-away where the aside's path is longer than
  * PATH_MAX (the final's path fits): the names are compared folder-relative, so the final is still taken away. Compiled
