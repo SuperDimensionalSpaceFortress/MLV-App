@@ -5391,6 +5391,43 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["probeAfter"], "unreadable", got)
         self.assertEqual(got["testAfter"], "pins-closed", got)
 
+    def test_pin_r1_adversary_a2_a3_the_opener_keeps_the_callers_bound_and_never_strands_an_emitted_handle(self) -> None:
+        """r1 fix (adversary A2 on 989d3956): Invoke-VenueBoundedProcess's opener ran every remaining pid after the call's absolute bound was spent. With -BudgetMs on the caller's -Clock,
+        no pid is opened once the bound is spent (ok=$false, typed, the handles already opened disposed); an unreadable clock is a spent bound. A3: a handle the opener emitted beside a
+        malformed record, or inside a 'gone' record, is disposed, never stranded. Control: inside the bound every pid is opened."""
+        got = self.snapshot_and_wait(
+            "$global:disposed = [System.Collections.Generic.List[int64]]::new(); $global:calls = 0; $global:fakeMs = 0.0\n"
+            "$mkH = { param($Id) $h = [pscustomobject]@{ id = [int64]$Id }; $h | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $global:disposed.Add($this.id) }; $h }\n"
+            "$late = { param($Id, $Ticks) $global:calls++; $global:fakeMs = 6000.0; [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH $Id) } }\n"
+            "$bl = @{ 600 = [int64[]]@(1); 601 = [int64[]]@(1); 602 = [int64[]]@(1) }\n"
+            "$spent = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $late -BudgetMs 5000 -Clock { $global:fakeMs }\n"
+            "$o = [ordered]@{ spentOk = $spent.ok; spentError = $spent.error; spentCalls = $global:calls; spentDisposed = $global:disposed.Count }\n"
+            "$global:calls = 0; $global:disposed.Clear()\n"
+            "$blind = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $late -BudgetMs 5000 -Clock { }\n"
+            "$o['blindOk'] = $blind.ok; $o['blindCalls'] = $global:calls\n"
+            "$global:calls = 0; $global:fakeMs = 0.0\n"
+            "$inside = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin { param($Id, $Ticks) $global:calls++; [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = $null } } -BudgetMs 5000 -Clock { $global:fakeMs }\n"
+            "$o['insideOk'] = $inside.ok; $o['insideCalls'] = $global:calls\n"
+            "$global:disposed.Clear()\n"
+            "$noisy = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) 'diagnostic'; [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = (& $mkH 600) } }\n"
+            "$goneH = Open-AttrCudaProcessBaselinePins -Baseline @{ 601 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'gone'; win32Error = 87; probe = $null; reopen = $null; handle = (& $mkH 601) } }\n"
+            "$o['noisyOk'] = $noisy.ok; $o['goneOk'] = $goneH.ok; $o['a3Disposed'] = @($global:disposed | Sort-Object)\n"
+            "$o | ConvertTo-Json -Compress -Depth 5",
+            timeout=180)
+        self.assertFalse(got["spentOk"], got)
+        self.assertIn("deadline-exceeded", got["spentError"], got)
+        self.assertEqual(got["spentCalls"], 1, f"no pid is opened once the caller's bound is spent: {got}")
+        self.assertEqual(got["spentDisposed"], 1, f"the handle opened before the bound ran out is disposed: {got}")
+        self.assertFalse(got["blindOk"], got)
+        self.assertEqual(got["blindCalls"], 0, f"a clock that reads nothing is a spent bound: {got}")
+        self.assertTrue(got["insideOk"], got)
+        self.assertEqual(got["insideCalls"], 3, got)
+        self.assertFalse(got["noisyOk"], got)
+        self.assertTrue(got["goneOk"], got)
+        self.assertEqual(got["a3Disposed"], [600, 601], f"an emitted handle beside a malformed record, and one inside a gone record, are disposed: {got}")
+        venue = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
+        self.assertIn("Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs", venue)
+
     def test_pin_real_host_own_process_and_a_killed_child(self) -> None:
         """Real handles (PowerShell 7). The listing's own $PID is 'pinned' (the microsecond and local-time comparison holds against CIM's CreationDate) and probes 'alive'. A child
         listed and pinned, then stopped, probes 'exited' within 5 s (the handle keeps its pid from reuse). The census is printed for the PR body."""

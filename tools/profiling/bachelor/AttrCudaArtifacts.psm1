@@ -5121,7 +5121,11 @@ function Open-AttrCudaProcessBaselinePins {
     reused between the listing and the open: 'mismatch', disposed and dropped; one whose creation time cannot be read is 'unverified', disposed and dropped. A throw mid-loop disposes every handle opened
     so far and returns ok=$false. No CIM scan here. -OpenPin is the test seam: & $OpenPin <pid> <listedTicks> returns the record.
     #>
-    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin)
+    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock)
+    # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
+    # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
+    $pinBudgetSpent = { if ($BudgetMs -le 0) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
+        if (-not ($v -is [double] -or $v -is [int] -or $v -is [long] -or $v -is [single] -or $v -is [decimal]) -or [double]::IsNaN([double]$v) -or [double]::IsInfinity([double]$v)) { return $true }; [bool]([double]$v -ge $BudgetMs) }
     $census = [ordered]@{ pinned = 0; refused = 0; kernel = 0; gone = 0; mismatch = 0; unverified = 0 }
     $pins = @{}
     $opened = [System.Collections.Generic.List[object]]::new()
@@ -5159,18 +5163,20 @@ function Open-AttrCudaProcessBaselinePins {
             }
             $entry = $Baseline[$bk]
             if ($null -eq $entry) { continue }
+            if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
             $listedTicks = [int64]@($entry)[0]
             $rec = @(& $OpenPin $id $listedTicks)
+            # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one
+            foreach ($emitted in $rec) { if ($null -ne $emitted) { $eh = $emitted.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } }
             if ($rec.Count -ne 1 -or $null -eq $rec[0]) { throw [System.InvalidOperationException]::new("pin record unreadable pid=$id") }
             $rec = $rec[0]
             $rp = $rec.PSObject.Properties
             $h = $(if ($null -ne $rp['handle']) { $rp['handle'].Value } else { $null })
-            if ($null -ne $h) { $opened.Add($h) }
             $state = $(if ($null -ne $rp['state']) { [string]$rp['state'].Value } else { '' })
             switch ($state) {
                 'pinned' { $pins[$id] = $rec; $census['pinned'] = [int]$census['pinned'] + 1 }
                 'refused' { $pins[$id] = $rec; $census['refused'] = [int]$census['refused'] + 1 }
-                'gone' { $census['gone'] = [int]$census['gone'] + 1 }
+                'gone' { $census['gone'] = [int]$census['gone'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
                 'mismatch' { $census['mismatch'] = [int]$census['mismatch'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
                 'unverified' { $census['unverified'] = [int]$census['unverified'] + 1; if ($null -ne $h) { try { $h.Dispose() } catch { } } }
                 default { throw [System.InvalidOperationException]::new("pin state unknown pid=$id state=$state") }
