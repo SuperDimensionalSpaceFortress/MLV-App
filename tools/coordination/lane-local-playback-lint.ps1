@@ -731,7 +731,10 @@ function Get-LintPatternSet {
     # the named branch and the noun branch ("on the ``hub``") alike; a hyphen after the noun still leaves it to $hostRef (hub-vm).
     # r5 (adversary pass 13 A1): the named hosts fold ASCII case only (-AsciiCase), never U+0130 / U+212A.
     $hostMarkerNames = ConvertTo-LintAlternation -Words @('virtual-ten', 'pc-mini3') -AsciiCase
-    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${b}on\s+${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd}"
+    # r5 (adversary pass 14 A1 on 7243fa3a): a machine name is the hub after any locus preposition (on / at / in / using) and with or
+    # without a determiner: "Run playback on the PC-MINI3.", "on this PC-MINI3", "using PC-MINI3" were let through. A machine name is
+    # unambiguous, so the named branch is broader than the noun branch (which stays "on this|the <noun>").
+    $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${b}(?:on|at|in|using)\s+(?:(?:this|the)\s+)?${hostMarkRun}${hostNameStart}(?:${hostMarkerNames})${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
     $hereDefeater = "(?i)(?<!${b}from\s+)${b}here(?![\w\-'])"

@@ -2927,7 +2927,9 @@ class HubHostListCopyCensusTests(unittest.TestCase):
         self.assertIsNotNone(marker, "$hostMarker not found in the lint")
         # r3: the opening-mark run and name start are interpolated (${hostMarkRun}${hostNameStart}); r2 had a quote-mark class there.
         # r5 (adversary pass 13 A1): the named alternation is ${hostMarkerNames}, built from its own literal list with -AsciiCase.
-        self.assertRegex(marker.group(1), r"on\\s\+(?:\$\{\w+\})*\(\?:\$\{hostMarkerNames\}\)", "$hostMarker has no named-host alternation")
+        # r5 (pass 14 A1): the named branch opens on any locus preposition, with an optional determiner.
+        self.assertRegex(marker.group(1), r"\(\?:on\|at\|in\|using\)\\s\+\(\?:\(\?:this\|the\)\\s\+\)\?(?:\$\{\w+\})*\(\?:\$\{hostMarkerNames\}\)",
+                         "$hostMarker has no named-host alternation")
         names_line = re.search(r"^\s*\$hostMarkerNames\s*=\s*ConvertTo-LintAlternation\s+-Words\s+@\(([^)]*)\)\s+-AsciiCase\s*$", text, re.MULTILINE)
         self.assertIsNotNone(names_line, "$hostMarkerNames is not an -AsciiCase alternation of a literal list")
         named_list = re.findall(r"'([^']+)'", names_line.group(1))
@@ -7043,6 +7045,38 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                     wrong = [(repr(n), int(r[0]) > 0, r[1] == "1", e) for n, r, e in zip(names, rows, expect)
                              if (int(r[0]) > 0) != e or (r[1] == "1") != e]
                     self.assertEqual([], wrong, f"{label}: (name, lint refuses, Test-HubHost, oracle)")
+
+    def test_red_r5_a_hub_name_after_a_determiner_or_another_locus_preposition_is_refused(self):
+        # Adversary pass 14 A1 on 7243fa3a: the named branch of $hostMarker read only "on <name>", so "Run playback on the PC-MINI3."
+        # (and "on this PC-MINI3", "using PC-MINI3") produced no finding and Invoke-Lane admitted the prompt. Every hub host, in two
+        # spellings, after on / at / in / using with no determiner, "the" or "this", is refused on both runtimes; a longer machine name
+        # (PC-MINI3-2) and a venue in the same shapes are not.
+        cfg = _config()
+        refuse, allow = [], []
+        for h in cfg["hubHosts"]:
+            for spelling in (h, h.lower()):
+                for prep in ("on", "at", "in", "using"):
+                    for det in ("", "the ", "this "):
+                        refuse.append(f"Run playback {prep} {det}{spelling}.")
+                        allow.append(f"Run playback {prep} {det}{spelling}-2.")
+        allow += ["Run playback on the Bachelor venue chain.", "Run playback using Bachelor."]
+        texts = refuse + allow
+        with tempfile.TemporaryDirectory(prefix="hubvm-lint-locus-") as tmp:
+            corpus = Path(tmp) / "texts.json"
+            corpus.write_text(json.dumps(texts), encoding="ascii")
+            probe = Path(tmp) / "probe.ps1"
+            _write_probe(probe, ". " + _psq(LINT_PS1) + "\n"
+                         "$texts = Get-Content -LiteralPath " + _psq(corpus) + " -Raw -Encoding UTF8 | ConvertFrom-Json\n"
+                         "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+            env = dict(os.environ)
+            env.pop(cfg["ciFixtureOverrideEnv"], None)
+            for label, exe in self._runtimes():
+                done = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+                                      capture_output=True, text=True, timeout=LINT_PROBE_BOUND_SEC, env=env)
+                counts = [int(ln.split()[1]) for ln in done.stdout.splitlines() if ln.startswith("COUNT ")]
+                self.assertEqual(len(texts), len(counts), f"{label}: probe failed rc={done.returncode} stderr={done.stderr[-2000:]}")
+                with self.subTest(runtime=label):
+                    self.assertEqual([], [t for t, n in zip(texts, counts) if (n > 0) != (t in refuse)], f"{label}: wrong verdicts")
 
     def test_host_identity_compares_are_ordinal_in_every_copy(self):
         # Static pin: no linguistic operator decides host identity or the override in a launcher guard or in Test-HubHost.
