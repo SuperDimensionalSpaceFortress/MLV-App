@@ -4317,6 +4317,16 @@ ENCODED_LAUNCH_SITES = {
          "the codex image job host (pwsh -EncodedCommand $codexHostSource) is not a driver: it runs with the lane's worktree as its cwd and waits on its codex child, "
          "whose argv names <RunDir> through -o <RunDir>\\<lane>-NNN.last.txt and each -i snapshot under <RunDir>"),
     ],
+    "tools/coordination/lane-provider-refusal.ps1": [
+        ("'-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)",
+         "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r3 (adversary r2 pass 3 A1, HUB RULING; classified r3b, adversary r3b A1): "
+         "Get-CodexRolloutProviderEventKind runs the codex session-rollout lookup in a SYNCHRONOUS child pwsh through "
+         "Invoke-LaneBoundedChild (System.Diagnostics.Process, every stream redirected, WaitForExit under a 15 s deadline, "
+         "Kill($true) on overrun). The decoded program is the single-quoted here-string $child in the same function: it reads "
+         "its request on stdin, dot-sources this file, calls Find-CodexRolloutProviderEventKind (directory listing and one "
+         "file read under the codex sessions root) and writes the kind or nothing. It is waited for or killed before the "
+         "runner goes on, launches nothing, takes no lane worktree and is never a lane driver the retire guard has to find"),
+    ],
     "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": [
         ("-EncodedCommand $CorePartitionHelperEncoded",
          "BACHELOR-CORE-PARTITION-AB-1: the venue-side core-partition telemetry helper (a bounded pwsh the playback job spawns, killed by pid "
@@ -4409,6 +4419,15 @@ UNRESOLVED_EXECUTED_SITES = {
         ('[scriptblock]::Create("[CmdletBinding()] param()`n" + $fragment)',
          "the -Command build fragment its caller hands build-guard (mingw32-make / qmake lines), run in-process and waited on under the host "
          "memory guard; a tracked caller passes it as a literal, which rule S scans in the caller's own file"),
+    ],
+    "tools/coordination/lane-provider-refusal.ps1": [
+        (". ([scriptblock]::Create([string]$q.prelude))",
+         "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r3 (classified r3b, adversary r3b A1): inside the single-quoted here-string "
+         "$child (the bounded rollout-lookup child, classified in ENCODED_LAUNCH_SITES). $q.prelude is the -TestChildPrelude "
+         "parameter of Get-CodexRolloutProviderEventKind, a test-only seam: '' in production (the one production caller, "
+         "Invoke-Lane.ps1, never passes it, and the child guards it with `if ($q.prelude)`); only test_coordination_guardrails.py "
+         "passes a literal, to make the child hang, exit non-zero, kill itself or print a chosen stdout. It runs inside the "
+         "synchronous child, under the same deadline"),
     ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",

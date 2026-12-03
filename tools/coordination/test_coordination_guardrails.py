@@ -3157,6 +3157,16 @@ def test_content_filter_r3_a2_a_one_element_json_array_line_is_not_an_object(tmp
         root = tmp_path / ("arr-" + label.replace(" ", "-"))
         _write_rollout(root, json.dumps(first) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(last) + "\n")
         assert _rollout_event_kind(tmp_path, stderr, root) is None, label
+    # adversary r3b A2 (and siblings): a NESTED one-element array -- payload or error -- enumerates through member access
+    meta_payload_arr = dict(rows[0], payload=[rows[0]["payload"]])
+    last_payload_arr = dict(rows[2], payload=[rows[2]["payload"]])
+    error_arr = dict(rows[2], payload=dict(rows[2]["payload"], error=[rows[2]["payload"]["error"]]))
+    for label, first, last in (("meta payload as array", meta_payload_arr, rows[2]),
+                               ("event payload as array", rows[0], last_payload_arr),
+                               ("event error as array", rows[0], error_arr)):
+        root = tmp_path / ("arr-" + label.replace(" ", "-"))
+        _write_rollout(root, json.dumps(first) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(last) + "\n")
+        assert _rollout_event_kind(tmp_path, stderr, root) is None, label
     control = tmp_path / "arr-control"
     _write_rollout(control, json.dumps(rows[0]) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(rows[2]) + "\n")
     assert _rollout_event_kind(tmp_path, stderr, control) == "provider-content-filter"

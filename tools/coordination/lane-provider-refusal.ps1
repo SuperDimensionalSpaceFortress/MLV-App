@@ -1011,18 +1011,23 @@ function Find-CodexRolloutProviderEventKind {
         if ($null -eq $ends) { return $null }
         # r3 (r2 pass 3 A2): ConvertFrom-Json unwraps a one-element array unless -NoEnumerate; each line must be an OBJECT.
         $meta = $ends.first | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+        # r3b (adversary r3b A2): every NESTED object read below must be an object too -- member access on an array
+        # enumerates, so {"payload":[{"id":..}]} would hand back the element's id as if payload were the object.
         if ($meta -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if ($meta.payload -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         if (-not (Test-LaneOrdinalEq $meta.type 'session_meta') -or -not (Test-LaneOrdinalEq $meta.payload.id $sid)) { return $null }
+        if ($meta.payload.timestamp -isnot [string] -and $meta.payload.timestamp -isnot [datetime]) { return $null }
         $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
             [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
         if ($started -lt $nb.AddDays(-1)) { return $null }
         # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
         $last = $ends.last | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
         if ($last -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+        if ($last.payload -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         if (-not (Test-LaneOrdinalEq $last.type 'event_msg') -or -not (Test-LaneOrdinalEq $last.payload.type 'task_complete')) { return $null }
         if ($null -ne $last.payload.last_agent_message) { return $null }
         $err = $last.payload.PSObject.Properties['error']
-        if ($null -eq $err -or $null -eq $err.Value) { return $null }
+        if ($null -eq $err -or $err.Value -isnot [System.Management.Automation.PSCustomObject]) { return $null }
         $info = $err.Value.PSObject.Properties['codex_error_info']
         if ($null -eq $info -or $info.Value -isnot [string]) { return $null }
         foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if (Test-LaneOrdinalEq $info.Value $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
