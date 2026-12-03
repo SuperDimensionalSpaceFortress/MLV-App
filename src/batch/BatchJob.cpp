@@ -305,7 +305,7 @@ QString outputNameFor( const BatchJob &job, int index, QString *error )
     if( name.isEmpty() || windowsFolderKey( name ).isEmpty()
      || name.contains( QLatin1Char('/') ) || name.contains( QLatin1Char('\\') ) || name.contains( QLatin1Char(':') ) )
     {
-        if( error ) *error = QStringLiteral("output name '%1' for clip %2 is empty or leaves the destination folder").arg( name ).arg( index + 1 );
+        if( error ) *error = QStringLiteral("output name '%1' for clip %2 is empty or leaves the destination folder").arg( name, QString::number( index + 1 ) ); /* adversary 4c5834af A1: one pass */
         return QString();
     }
     return name;
