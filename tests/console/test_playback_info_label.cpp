@@ -3599,3 +3599,41 @@ TEST(PlaybackInfoLabel, DfCountR3I1ASameValueSeekOutsideTheActionSlotsRestartsTh
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("const QSlider *slider = ui->horizontalSliderPosition;"))));
     ASSERT_EQ(1, static_cast<int>(source.count(QRegularExpression(QStringLiteral("\\bslider->setValue\\(")))));
 }
+
+// r3 iteration 2 (adversary pass 7 A1 on 0e9b8a6c, introduced major): 8 dropped, Stop (slider 0), then the handle is dragged 1000 px left
+// and released. Qt clamps the position to 0 and returns early: no actionTriggered, no valueChanged, and the overlay kept "DF on (8
+// dropped)". JumpSlider announces every held drag that leaves the position alone, and every click jump (one onto the current value may
+// send nothing either), through the signal the run restart listens to. A plain press on the handle is not a seek and announces nothing.
+TEST(PlaybackInfoLabel, DfCountR3I2AHeldDragThatLeavesThePositionAloneIsAnnounced)
+{
+    const QString header = readRepoFile(QStringLiteral("platform/qt/JumpSlider.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("void mouseMoveEvent( QMouseEvent * event );")));
+    const QString slider = readRepoFile(QStringLiteral("platform/qt/JumpSlider.cpp"));
+    const QString announce = QStringLiteral("emit actionTriggered( QAbstractSlider::SliderMove );");
+    ASSERT_EQ(2, static_cast<int>(slider.count(announce)));
+
+    // the drag: only while the handle is held, and only when QSlider left the position alone (a moved one announces itself)
+    const int moveAt = slider.indexOf(QStringLiteral("void JumpSlider::mouseMoveEvent(QMouseEvent *event)"));
+    ASSERT_TRUE(moveAt >= 0);
+    const int beforeAt = slider.indexOf(QStringLiteral("const int positionBefore = sliderPosition();"), moveAt);
+    const int baseAt = slider.indexOf(QStringLiteral("QSlider::mouseMoveEvent(event);"), moveAt);
+    const int guardAt = slider.indexOf(QStringLiteral("if( isSliderDown() && sliderPosition() == positionBefore )"), moveAt);
+    ASSERT_TRUE(beforeAt > moveAt);
+    ASSERT_TRUE(baseAt > beforeAt);
+    ASSERT_TRUE(guardAt > baseAt);
+    ASSERT_TRUE(slider.indexOf(announce, guardAt) > guardAt);
+
+    // the click jump: after both setValue branches, inside the jump block (before event->accept)
+    const int jumpAt = slider.indexOf(QStringLiteral("setValue( newVal );"));
+    ASSERT_TRUE(jumpAt >= 0);
+    const int jumpAnnounceAt = slider.indexOf(announce, jumpAt);
+    ASSERT_TRUE(jumpAnnounceAt > jumpAt);
+    ASSERT_TRUE(jumpAnnounceAt < slider.indexOf(QStringLiteral("event->accept();"), jumpAt));
+
+    // the one listener: JumpSlider is the position slider's class and nothing else uses it
+    const QString form = readRepoFile(QStringLiteral("platform/qt/MainWindow.ui"));
+    ASSERT_EQ(1, static_cast<int>(form.count(QStringLiteral("<widget class=\"JumpSlider\""))));
+    ASSERT_TRUE(form.contains(QStringLiteral("<widget class=\"JumpSlider\" name=\"horizontalSliderPosition\">")));
+    ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"))
+                    .contains(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered,")));
+}
