@@ -25876,6 +25876,8 @@ void MainWindow::refreshPlaybackInfoOnInputChange( GpuPlaybackPipelineStatus sta
     // overlay from the next presented frame (dirty while playing, then the one 250 ms gate) though the fps gate never fires.
     inputs.dropCountArmed = m_dropFrameRun.armed;
     inputs.droppedFrames = m_dropFrameRun.dropped;
+    // r2 iteration 1 (adversary bdd2c06a A1): and the run's identity, so a restarted run that regrows to the cached count relabels
+    inputs.dropRunGeneration = m_dropFrameRunGeneration;
     if( inputs == m_playbackInfoInputs ) return;
     m_playbackInfoInputs = inputs;
     // r1 pass-3 A2: while playing, flushPlaybackInfoIfDue's 250 ms gate relabels, so a per-frame flip stays at most 4 Hz.
@@ -35536,6 +35538,7 @@ void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )
     const bool hadShown = m_dropFrameRun.armed;
     const qint64 hadDropped = m_dropFrameRun.dropped;
     m_dropFrameRun.restart( armed );
+    ++m_dropFrameRunGeneration;   // r2 iteration 1 (adversary bdd2c06a A1): a new run, so the relabel key never repeats across it
     if( !callerRelabels && m_fileLoaded && playback_info_label::dropRunRestartChangesShownText( hadShown, hadDropped, armed ) )
         updatePlaybackInfoLabel();
 }

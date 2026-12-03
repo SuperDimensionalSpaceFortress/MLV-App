@@ -898,6 +898,9 @@ private:
     double m_playbackInfoFpsShown = 0.0;
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the overlay's "DF on (N dropped)" run (GUI thread only; playbackHandling's Drop Frame branch adds).
     playback_info_label::DropFrameRunCount m_dropFrameRun;
+    // r2 iteration 1 (adversary bdd2c06a A1): bumped by every restart (restartDropFrameRunCount) and keyed by the relabel key, so a
+    // restarted run that regrows to the cached count still relabels. Outside the run struct: the Stop's restore never rolls it back.
+    quint64 m_dropFrameRunGeneration = 0;
     bool m_playbackInfoInputsDirty = false;  // an info input changed while playing; flushPlaybackInfoIfDue relabels (r1 pass-3 A2)
     QElapsedTimer m_playbackInfoRelabelClock; // r2 A1: monotonic, restarted by every relabel; the deferred relabel's 250 ms gate
     bool m_playbackInfoRateWithdrawn = false; // r2 pass-2 A2: a measured rate was reset; the next overlay push repaints at once
@@ -922,6 +925,7 @@ private:
         // whose count grew relabels through the 250 ms gate even when frames come > 500 ms apart and the fps gate never fires.
         bool dropCountArmed = false;
         qint64 droppedFrames = 0;
+        quint64 dropRunGeneration = 0;   // r2 iteration 1 (adversary bdd2c06a A1): the run's identity (m_dropFrameRunGeneration)
         bool operator==( const PlaybackInfoInputs &o ) const
         {
             return pipelineStatus == o.pipelineStatus && scopeCaveat == o.scopeCaveat && requestedScale == o.requestedScale
@@ -932,7 +936,8 @@ private:
                 && debayer == o.debayer
                 && dualIsoOn == o.dualIsoOn
                 && playbackRate == o.playbackRate
-                && dropCountArmed == o.dropCountArmed && droppedFrames == o.droppedFrames;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
+                && dropCountArmed == o.dropCountArmed && droppedFrames == o.droppedFrames
+                && dropRunGeneration == o.dropRunGeneration;   // presentedFrameScaleOf is a function of presentedScale + requestContextValid, both keyed
         }
     };
     PlaybackInfoInputs m_playbackInfoInputs;
