@@ -2486,7 +2486,7 @@ def _receipt_outcome_statements(body):
 
 
 def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
-                                  timed_out=False, rollout=None):
+                                  timed_out=False, rollout=None, rollout_mtime_offset_s=None):
     # r2 (PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 adversary A1): the codex sessions root is ALWAYS a private tmp dir, so a
     # wiring row never reads this host's real ~/.codex/sessions; `rollout` = (session id, jsonl text) writes one rollout
     # into today's local day folder, the shape codex writes.
@@ -2498,8 +2498,11 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         sid, text = rollout
         day = sessions / datetime.now().strftime("%Y") / datetime.now().strftime("%m") / datetime.now().strftime("%d")
         day.mkdir(parents=True)
-        (day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_text(text, encoding="utf-8",
-                                                                                               newline="")
+        rf = day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl"
+        rf.write_text(text, encoding="utf-8", newline="")
+        if rollout_mtime_offset_s is not None:  # a wall clock stepped back: the file's mtime lands before the run's start
+            t = datetime.now().timestamp() + rollout_mtime_offset_s
+            os.utime(rf, (t, t))
     body = LANE_RUNNER.read_text(encoding="utf-8")
     block_a, block_b = _sentinel_block(body, "K4-ANSWER"), _sentinel_block(body, "K4-EVIDENCE")
     block_c = _receipt_outcome_statements(body) if receipt else ""
@@ -2955,12 +2958,75 @@ def test_content_filter_r2_only_a_terminal_cyber_policy_event_of_this_run_proves
     w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=-1, receipt=True, timed_out=True,
                                       rollout=_content_filter_rollout())
     assert w["refusal"] is None and w["exit"] == 124 and w["state"] != "refused", w
+    # r2 pass 1 A1: the wall clock stepped back mid-run, so the rollout's mtime is OLDER than the runner's start while its
+    # session_meta started after it. A genuine terminal event of this run still proves the kind (no mtime is compared).
+    sid, text = _content_filter_rollout()
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True, rollout=(sid, text),
+                                      rollout_mtime_offset_s=-360)
+    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
+    assert w["state"] == "refused" and w["exit"] == 125, w
     # positive control on the same harness: the real stderr plus this run's terminal cyber_policy event.
     for s in (stderr, stderr.replace("\n", "\r\n")):
         w = _run_invoke_lane_codex_wiring(tmp_path, None, "", s, prompt, exit_code=1, receipt=True,
                                           rollout=_content_filter_rollout())
         assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
         assert w["state"] == "refused" and w["exit"] == 125, w
+
+
+def _rollout_event_kind(tmp_path, stderr, root, answer="", not_before="(Get-Date).ToUniversalTime().AddMinutes(-1)"):
+    (tmp_path / "ev-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
+    (tmp_path / "ev-answer.txt").write_text(answer, encoding="utf-8", newline="")
+    cmd = (f"$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'; "
+           f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); $a = [IO.File]::ReadAllText('{tmp_path / 'ev-answer.txt'}'); "
+           f"$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ({not_before}) -Answer $a -ErrorAction Stop; "
+           "'KIND=' + [string]$k")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0 and "KIND=" in out.stdout, out.stderr + out.stdout
+    return out.stdout.strip().splitlines()[-1][len("KIND="):] or None
+
+
+def _write_rollout(root, text, sid=REAL_CODEX_CONTENT_FILTER_SID):
+    day = root / datetime.now().strftime("%Y") / datetime.now().strftime("%m") / datetime.now().strftime("%d")
+    day.mkdir(parents=True, exist_ok=True)
+    (day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_text(text, encoding="utf-8",
+                                                                                           newline="")
+
+
+def test_content_filter_r2_pass1_rollout_lookup_is_bounded_and_skipped_when_it_cannot_matter(tmp_path):
+    # adversary r2 pass 1 A2 (introduced, major): the lookup ran for EVERY codex run, answered or not, with synchronous
+    # directory calls on whatever root the environment named (a slow \\share blocks the receipt without limit).
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    assert _rollout_event_kind(tmp_path, stderr, root) == "provider-content-filter"  # control: local root, no answer
+    # an answered run never looks (the kind is never read beside an answer)
+    assert _rollout_event_kind(tmp_path, stderr, root, answer="OK") is None
+    # a stderr that names no NO-ANSWER kind never looks (here: a usage-limit refusal with the same header)
+    usage = stderr.replace(REAL_CODEX_CONTENT_FILTER_LINE, "ERROR: you've hit your usage limit. try again at Nov 9th")
+    assert _rollout_event_kind(tmp_path, usage, root) is None
+    # a UNC-form root is never touched, even when it names the same local folder
+    for unc in ("\\\\?\\" + str(root), "\\\\localhost\\" + str(root)[0] + "$" + str(root)[2:]):
+        assert _rollout_event_kind(tmp_path, stderr, unc) is None, unc
+    # the read is bounded at both ends: a 2 MiB middle still yields the terminal line; a first line over the cap does not
+    sid, text = _content_filter_rollout()
+    rows = text.splitlines(keepends=True)
+    big_mid = tmp_path / "big-mid"
+    _write_rollout(big_mid, rows[0] + rows[1] * (2 * 1024 * 1024 // len(rows[1]) + 1) + rows[2])
+    assert _rollout_event_kind(tmp_path, stderr, big_mid) == "provider-content-filter"
+    big_head = tmp_path / "big-head"
+    meta = json.loads(rows[0])
+    meta["payload"]["pad"] = "x" * (1024 * 1024 + 10)
+    _write_rollout(big_head, json.dumps(meta) + "\n" + rows[1] + rows[2])
+    assert _rollout_event_kind(tmp_path, stderr, big_head) is None
+    # r2 pass 1 A1's exact clock: session started 12:00:01Z, runner start 12:00:00Z, event written at 11:56Z (mtime)
+    clock = tmp_path / "clock"
+    started = datetime(2026, 12, 2, 12, 0, 1, tzinfo=timezone.utc)
+    _write_rollout(clock, _content_filter_rollout(started=started)[1])
+    for f in clock.rglob("rollout-*.jsonl"):
+        t = datetime(2026, 12, 2, 11, 56, 0, tzinfo=timezone.utc).timestamp()
+        os.utime(f, (t, t))
+    nb = "[datetime]::Parse('2026-12-02T12:00:00Z').ToUniversalTime()"
+    assert _rollout_event_kind(tmp_path, stderr, clock, not_before=nb) == "provider-content-filter"
 
 
 def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp_path):
