@@ -1154,6 +1154,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     def test_host_snapshot_the_venue_script_only_reads(self) -> None:
         text = self.SNAP_JOB.read_text(encoding="ascii")
         code = "\n".join(_mixed_clock_code(l) for l in text.splitlines())
+        code = re.sub(r"'public static class[^']*'", "''", code)   # the loop's C# text (its `>>` is a shift, not a redirect)
         calls = re.findall(r"powercfg(?:\.exe)?\s+(\S+)", code, re.I)
         self.assertEqual(sorted(set(calls)), ["/getactivescheme", "/qh"], calls)
         for verb in (r"\bSet-\w+", r"\bNew-Item\w*", r"\bRemove-\w+", r"\bStop-\w+", r"\bRestart-\w+", r"\bStart-(?!Sleep)\w+", r"\bOut-File\b", r"\bAdd-Content\b", r"\breg(?:\.exe)?\s+add", r"/set\w+", r"/change", r"Invoke-Expression", r"WriteAll\w+", r">"):

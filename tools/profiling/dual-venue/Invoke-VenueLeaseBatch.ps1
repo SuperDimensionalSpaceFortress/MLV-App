@@ -154,6 +154,12 @@
 #      with no heat feed therefore tags every leg it runs with the gate on; such a venue's spec turns the gate off (-ThermalWaitCapSec 0) with a recorded reason. Each RAN row the gate judged carries startHeatGate (ADMITTED | ADMITTED_AFTER_WAIT | CAP_HIT_WARM |
 #      CAP_HIT_UNKNOWN), startHeatVerdict, startHeatMeanC, startHeatThrottled, startHeatMaxMeanC, startHeatMaxThrottledRows and startHeatWaitSec, and the log one START_HEAT_GATE line.
 #      -ThermalWaitCapSec 0 turns the gate off, this ceiling included. The wait costs bench time: cooling to 66 C inside the cap is UNMEASURED (see the card). The first bench proof is PLAYBACK-CPU-OMP-ABOVE-16-SWEEP-2.
+#  12. HOST SNAPSHOT (BACHELOR-HOST-SNAPSHOT-PER-BATCH-1). Bachelor's single-thread speed fell about 3.6x across the 2026-12-02T17:52:17Z boot and no receipt showed it. Every batch result now
+#      carries hostSnapshot.pre and hostSnapshot.post, each { state, reason, jobId, tookSec } plus, when READ or PARTIAL: capturedUtc, host, activePowerSchemeGuid, overlayAcGuid, overlayDcGuid,
+#      subProcessorSha256 (sha256 of `powercfg /qh SCHEME_CURRENT SUB_PROCESSOR`), lastBootUpTimeUtc, acOnline, cpuLoopIterations and cpuLoopMs (one 600000000-iteration single-thread loop).
+#      pre is taken after the lease opens and before the first probe; post after the last leg and before the close. Both are read-only (venue-host-snapshot.job.ps1, a light job) and take at
+#      most -HostSnapshotBoundSec (60) each. A capture that fails, hangs or has no room is state UNREADABLE with a reason, and never changes the batch. post is taken after a leg, so the CPU is
+#      warm: compare pre with pre. One HOST_SNAPSHOT line per phase is in batch.log.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -257,6 +263,8 @@ param(
     [ValidateRange(1, 600)][int]$LivenessRenewSec = 30,
     # r3: how long the end of a batch reads a cancelled open's result by name before it types it UNRECONCILED (exit 11)
     [ValidateRange(1, 3600)][int]$CancelReconcileSec = 300,
+    # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1 (item 12): the most one read-only host snapshot may take, the pre and the post one each
+    [ValidateRange(4, 60)][int]$HostSnapshotBoundSec = 60,
     [string]$ClaimDir = '',
     [string]$QuietScript = '',
     [string]$LegScript = '',
@@ -2092,6 +2100,64 @@ function Submit-AgentJob([string]$JobId, [string]$Body, [int]$TimeoutSec, [int]$
     }
 }
 
+function New-HostSnapshotUnreadable([string]$Reason, [string]$JobId = $null, $TookSec = $null) {
+    [ordered]@{ state = 'UNREADABLE'; reason = $Reason; jobId = $(if ($JobId) { $JobId } else { $null }); tookSec = $TookSec }
+}
+
+function Get-BatchHostSnapshot([string]$Phase, [double]$RoomSec) {
+    # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: one read-only snapshot of the venue host ($Phase pre | post), for the batch result. It sends venue-host-snapshot.job.ps1 as a LIGHT job
+    # (the agent's GateExemptJobPattern: no lease of its own) through um-run.ps1 and is given up on after -HostSnapshotBoundSec.
+    # It never throws, writes nothing into -RunDir, and no caller branches on what it returns: a capture that fails, hangs or does not fit is { state = UNREADABLE; reason }.
+    # $RoomSec is the time the caller can spare. Under the bound nothing is sent, so a capture never takes the time a leg needs.
+    # A capture given up on cannot run late in full: the job carries a start-by time (the bound less its own timeout), after which the agent refuses it, and the agent
+    # runs one job at a time, so no capture ever overlaps a leg.
+    # State: READ (every field), PARTIAL (some fields null, each named in `reason`), UNREADABLE (nothing usable).
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $jobId = $null
+    try {
+        if ($RoomSec -lt $HostSnapshotBoundSec) { return (New-HostSnapshotUnreadable "not captured: $([int][Math]::Floor([Math]::Max(0.0, $RoomSec))) s of room is left and the capture may take $HostSnapshotBoundSec s") }
+        $jobFile = Join-Path $here 'venue-host-snapshot.job.ps1'
+        $jobId = "venue-quiet-probe-host-$Phase-" + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+        $jobSec = [int][Math]::Floor($HostSnapshotBoundSec / 2.0); $queueSec = [int][Math]::Floor($HostSnapshotBoundSec / 3.0)
+        $call = @{ um = $UmRunScript; a = @{ ScriptPath = $jobFile; JobId = $jobId; AgentShare = $AgentShare; TimeoutSec = $jobSec; MaxQueueWaitSec = $queueSec; MaxClaimedWaitSec = 5; MaxAdmissionWaitSec = $queueSec
+            NotAfterUtc = [DateTime]::UtcNow.AddSeconds($HostSnapshotBoundSec - $jobSec).ToString('o') } }
+        $body = 'param($c) $ErrorActionPreference = "Stop"; $k = $c.a; $o = @(& $c.um @k 6>$null); $r = $(if ($o.Count -gt 0) { $o[-1] }); if ($null -eq $r) { throw "um-run returned nothing" }; [pscustomobject]@{ exit = [string]$r.exitCode; text = [string](@($r.stdout) -join "`n") }'
+        $read = & (Get-Module VenueChain) { param($b, $a, $s) Invoke-VenueBoundedRead -ScriptText $b -Argument $a -TimeoutSec $s } $body $call ([double]$HostSnapshotBoundSec)
+        $took = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
+        if (-not $read.answered) { return (New-HostSnapshotUnreadable "no answer inside $HostSnapshotBoundSec s: $(([string]$read.error) -replace '\s+', ' ')" $jobId $took) }
+        $got = @($read.value)[-1]
+        if ([string]$got.exit -cne '0') { return (New-HostSnapshotUnreadable "the capture job ended exit $($got.exit)" $jobId $took) }
+        $line = @(([string]$got.text) -split "`r?`n" | Where-Object { $_.StartsWith('HOST_SNAPSHOT_JSON=', [StringComparison]::Ordinal) })
+        if ($line.Count -ne 1 -or $line[0].Length -gt 16384) { return (New-HostSnapshotUnreadable "the capture job printed $($line.Count) HOST_SNAPSHOT_JSON lines (one of at most 16384 characters is read)" $jobId $took) }
+        $j = ConvertFrom-Json -InputObject $line[0].Substring(19) -NoEnumerate
+        if ($j -isnot [System.Management.Automation.PSCustomObject] -or [string]$j.schema -cne 'mlv-app/venue-host-snapshot/v1') { return (New-HostSnapshotUnreadable 'the capture job printed no mlv-app/venue-host-snapshot/v1 object' $jobId $took) }
+        # a date string comes back from ConvertFrom-Json as a DateTime: both become the same UTC text again (ConvertTo-AgentUtc reads either)
+        $asUtc = { param($v) $d = ConvertTo-AgentUtc $v; if ($null -ne $d) { $d.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } }
+        $asMatch = { param($v, $rx) if ($v -is [string] -and $v -cmatch $rx) { $v } }
+        $guidRx = '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z'
+        $f = [ordered]@{
+            capturedUtc = & $asUtc $j.capturedUtc
+            host = & $asMatch $j.host '^[A-Za-z0-9_-]{1,63}\z'
+            activePowerSchemeGuid = & $asMatch $j.activePowerSchemeGuid $guidRx
+            overlayAcGuid = & $asMatch $j.overlayAcGuid $guidRx
+            overlayDcGuid = & $asMatch $j.overlayDcGuid $guidRx
+            subProcessorSha256 = & $asMatch $j.subProcessorSha256 '^[0-9a-f]{64}\z'
+            lastBootUpTimeUtc = & $asUtc $j.lastBootUpTimeUtc
+            acOnline = $(if ($j.acOnline -is [bool]) { $j.acOnline })
+            cpuLoopIterations = $(if ($j.cpuLoopIterations -is [long] -or $j.cpuLoopIterations -is [int]) { $j.cpuLoopIterations })
+            cpuLoopMs = $(if (($j.cpuLoopMs -is [double] -or $j.cpuLoopMs -is [decimal] -or $j.cpuLoopMs -is [long]) -and [double]::IsFinite([double]$j.cpuLoopMs) -and [double]$j.cpuLoopMs -gt 0) { [double]$j.cpuLoopMs })
+        }
+        $bad = @($f.Keys | Where-Object { $null -eq $f[$_] } | ForEach-Object { $e = $(if ($null -ne $j.errors -and $null -ne $j.errors.PSObject.Properties[$_]) { [string]$j.errors.$_ } else { 'missing or not valid' }); "${_}: $(if ($e.Length -gt 200) { $e.Substring(0, 200) } else { $e })" })
+        if ($bad.Count -eq $f.Count) { return (New-HostSnapshotUnreadable "no field could be read: $($bad -join '; ')" $jobId $took) }
+        $out = [ordered]@{ state = $(if ($bad.Count -eq 0) { 'READ' } else { 'PARTIAL' }); reason = $(if ($bad.Count -gt 0) { $bad -join '; ' } else { $null }); jobId = $jobId; tookSec = $took }
+        foreach ($k in $f.Keys) { $out[$k] = $f[$k] }
+        $out
+    } catch { New-HostSnapshotUnreadable "the capture threw: $(([string]$_.Exception.Message) -replace '\s+', ' ')" $jobId ([Math]::Round($clock.Elapsed.TotalSeconds, 1)) }
+}
+
+function Format-HostSnapshotLine([int]$Batch, [string]$Phase, $S) {
+    "HOST_SNAPSHOT batch=$Batch phase=$Phase state=$($S.state) boot=$(if ($S.lastBootUpTimeUtc) { $S.lastBootUpTimeUtc } else { 'UNKNOWN' }) loopMs=$(if ($null -ne $S.cpuLoopMs) { ([double]$S.cpuLoopMs).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' }) tookSec=$($S.tookSec)$(if ($S.reason) { " reason=$($S.reason)" })"
+}
+
 function Get-LeaseEndUtc($Result) {
     # When the batch lease ends, on THIS clock: the agent's own until= minus its own endedUtc (one clock, no skew), added to now (when the result was read,
     # which is no earlier than when the job ended). $null when the result carries no batch lease.
@@ -2480,6 +2546,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         preOpenWait = $null; openLeaseWait = 'NONE'; exit75Refusals = 0; exit75Class = 'NONE'; renewOkMaxGapSec = $null; leaseEndClamp = $null; ledger = $null
         openExit75Refusals = 0; legExit75Refusals = 0; openCancel = $null; openNotAfterUtc = $null; openLiveness = $null; openLivenessReadback = $null; claimRenew = $null
         thermalWaits = 0; thermalSkips = 0
+        # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: replaced by Get-BatchHostSnapshot once the lease is open (pre) and before it is closed (post)
+        hostSnapshot = [ordered]@{ pre = (New-HostSnapshotUnreadable 'not captured: the batch never had a usable lease'); post = (New-HostSnapshotUnreadable 'not captured: the batch never had a usable lease') }
     }
     foreach ($ck in $capsReceipt.Keys) { $b[$ck] = $capsReceipt[$ck] }
     $openLeaseUnnamed = $false   # r5 (adversary r4 pass 3 A1): this batch's open carried a leaseBatch that is not one object (the finally charges it open-lease-unnamed)
@@ -2911,6 +2979,14 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             # r4 (adversary r4 A1): the instant the result RETURNED (before the liveness cleanup), moved earlier to the agent's own endedUtc for the open (Get-AgentJobEndTs)
             # r10 (sol r9b 9a56fa7a-A1): from the open's submit, never from its endedUtc/startedUtc (agent wall-clock stamps a step during the job moves)
             $idleAnchorTs = Get-AgentJobEndTs $(if ($null -ne $openResultTs) { $openResultTs } else { $openReadTs }) $openSubmitTs
+            # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: before the first probe, so no leg is running. Sent only with room for the capture AND the first leg before both the lease's end and the
+            # deadline (10 s spare for the steps between), and when the agent's idle bound is at least two captures long, so it cannot cost the batch its first leg. The idle anchor is not moved.
+            if ($null -eq $b.endReason -and -not $script:RunOutputAliased) {
+                $snapRoom = [Math]::Min([double](($leaseEnd - [DateTime]::UtcNow).TotalSeconds - $LeaseMarginSec), [double]($deadline - [DateTime]::UtcNow).TotalSeconds) - $legBudget - 10.0
+                if ($batchIdleSec -lt 2 * $HostSnapshotBoundSec) { $snapRoom = 0.0 }
+                $b.hostSnapshot.pre = Get-BatchHostSnapshot 'pre' $snapRoom
+                LogBest (Format-HostSnapshotLine $batchNo 'pre' $b.hostSnapshot.pre)
+            }
             $attempt = 0
             $launchShort = $false
             while ($pending.Count -gt 0 -and $null -eq $b.endReason) {
@@ -3425,8 +3501,20 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $b.openLiveness = Stop-VenueJobLiveness $openLive -Remove:($null -ne $cr -and $cr.state -ceq 'FOUND')
             LogBest "BATCH_OPEN_LIVENESS_END batch=$batchNo job=$($b.openJobId) end=$($b.openLiveness.end) writes=$($b.openLiveness.writes) writeFailures=$($b.openLiveness.writeFailures) lastAliveUntilUtc=$($b.openLiveness.lastAliveUntilUtc)"
         }
+        # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: the post capture, while the lease is still held and no leg is running. Only for the two ends that prove both (every other end leaves the
+        # lease lost, a leg in doubt or the run past its deadline), with no leg whose job was left unresolved, the claim still ours, and room before the lease's end and the deadline.
+        try {
+            if ($b.leaseId -and $null -ne $leaseEnd) {
+                $snapDoubt = @($b.legs | Where-Object { $_.withdraw -or $_.status -cin @('LEG_FAILED', 'LEASE_EXPIRED') }).Count
+                if ([string]$b.endReason -cnotin @('ALL_LEGS_DONE', 'LEASE_REMAINING_SHORT')) { $b.hostSnapshot.post = New-HostSnapshotUnreadable "not captured: the batch ended $($b.endReason), so the lease is not known to be held with no leg running" }
+                elseif ($snapDoubt -gt 0) { $b.hostSnapshot.post = New-HostSnapshotUnreadable "not captured: $snapDoubt leg(s) of this batch ended without a known result, so one may still be running" }
+                elseif ($script:RunOutputAliased -or (Get-VenueClaimKeeperLoss -Keeper $claimKeeper -ClaimExpiresUtc $claim.expiresUtc)) { $b.hostSnapshot.post = New-HostSnapshotUnreadable 'not captured: the venue claim is not known to be held, or the run is stopping on a refused write' }
+                else { $b.hostSnapshot.post = Get-BatchHostSnapshot 'post' ([Math]::Min([double]($leaseEnd - [DateTime]::UtcNow).TotalSeconds, [double]($deadline - [DateTime]::UtcNow).TotalSeconds) - 10.0) }
+                LogBest (Format-HostSnapshotLine $batchNo 'post' $b.hostSnapshot.post)
+            }
+        } catch { $b.hostSnapshot.post = New-HostSnapshotUnreadable "the capture threw: $(([string]$_.Exception.Message) -replace '\s+', ' ')" }
         if ($openSent) {
-            $b.closeJobId = "lease-batch-close-$stamp-lb$token"
+            $b.closeJobId ="lease-batch-close-$stamp-lb$token"
             $cl = Submit-AgentJob $b.closeJobId "Write-Output 'LEASE_BATCH_CLOSE token=$token'" 60 300
             $b.closeOutcome = $cl.outcome
             if ($b.leaseId) {
