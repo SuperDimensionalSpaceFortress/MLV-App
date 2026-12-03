@@ -6221,16 +6221,28 @@ function Get-DvRenderPipeMarkerState {
     # every later pop reads 'undecidable' -- it restored a stale definite state before -- while a later live #define / #undef still decides)
     $poisoned = $false
     $state = 'undefined'
+    # (r5, adversary ce30aebe A1: '#define G 1' then '#ifndef G' / '#define G 1' / '#undef M' / '#endif' read the inactive body as an include guard's live body
+    # and ran its '#undef M'. Every name a live #define / #undef (or a pop) has touched is tracked -- 'defined', 'undefined', or 'undecidable' when it was touched
+    # under an undecided conditional or by a pop -- so '#ifdef' / '#ifndef' of a decided name is a literal branch, and the include-guard rule holds only for a name
+    # the header has not touched yet.)
+    $known = [hashtable]::new([StringComparer]::Ordinal)
     for ($i = 0; $i -lt $directives.Count; $i++) {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
         $live = 'on'
         foreach ($f in $stack) { if ($f.state -ceq 'off') { $live = 'off'; break } elseif ($f.state -ceq 'unknown') { $live = 'unknown' } }
         if ($dir -ceq 'if') { $s = & $literal $arg; $stack.Add(@{ state = $s; literal = ($s -cne 'unknown'); taken = ($s -ceq 'on') }) }
-        elseif ($dir -ceq 'ifdef') { $stack.Add(@{ state = 'unknown'; literal = $false; taken = $false }) }
-        elseif ($dir -ceq 'ifndef') {
-            $guard = ($stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and $directives[$i + 1][0] -ceq 'define' -and $arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$' -and
-                      $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($arg) + $idEnd))
-            $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
+        elseif ($dir -ceq 'ifdef' -or $dir -ceq 'ifndef') {
+            $nm = $(if ($arg -cmatch '^[A-Za-z_][A-Za-z0-9_]*$') { $arg } else { $null })
+            $kn = $(if ($null -ne $nm -and $known.ContainsKey($nm)) { $known[$nm] } else { $null })
+            if ($kn -ceq 'defined' -or $kn -ceq 'undefined') {
+                $s = $(if (($kn -ceq 'defined') -eq ($dir -ceq 'ifdef')) { 'on' } else { 'off' })
+                $stack.Add(@{ state = $s; literal = $true; taken = ($s -ceq 'on') })
+            }
+            else {
+                $guard = ($dir -ceq 'ifndef' -and $null -ne $nm -and $null -eq $kn -and $stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and
+                          $directives[$i + 1][0] -ceq 'define' -and $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($nm) + $idEnd))
+                $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
+            }
         }
         elseif ($dir -ceq 'elif' -or $dir -ceq 'else') {
             if ($stack.Count -eq 0) { return 'undecidable' }
@@ -6243,14 +6255,21 @@ function Get-DvRenderPipeMarkerState {
             }
         }
         elseif ($dir -ceq 'endif') { if ($stack.Count -eq 0) { return 'undecidable' }; $stack.RemoveAt($stack.Count - 1) }
-        elseif (($dir -ceq 'define' -or $dir -ceq 'undef') -and $arg -cmatch ('^' + $Macro + $idEnd)) {
-            if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
-            elseif ($live -ceq 'unknown') { $state = 'undecidable' }
+        elseif ($dir -ceq 'define' -or $dir -ceq 'undef') {
+            $dn = [regex]::Match($arg, '^([A-Za-z_][A-Za-z0-9_]*)' + $idEnd)
+            if ($dn.Success -and $live -cne 'off') {
+                $known[$dn.Groups[1].Value] = $(if ($live -ceq 'unknown') { 'undecidable' } elseif ($dir -ceq 'define') { 'defined' } else { 'undefined' })
+            }
+            if ($arg -cmatch ('^' + $Macro + $idEnd)) {
+                if ($live -ceq 'on') { $state = $(if ($dir -ceq 'define') { 'defined' } else { 'undefined' }) }
+                elseif ($live -ceq 'unknown') { $state = 'undecidable' }
+            }
         }
         # (r3, adversary 2a92d6d4 A1: GCC's '#pragma push_macro("M")' saves M's state and '#pragma pop_macro("M")' restores it, so a pop after '#undef M' brings a
         # live define back. Modelled as a stack of the saved states; a pop with nothing pushed, a push / pop under an undecided conditional, or a spelling this model
         # does not parse (not one plain string literal) is 'undecidable', never a guess)
-        elseif ($dir -ceq 'pragma' -and $arg -cmatch '^(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') {
+        # (r5, adversary ce30aebe A2 sibling: the pragma name ends where the C identifier ends, so '#pragma pop_macroé("M")' is another pragma, which GCC ignores)
+        elseif ($dir -ceq 'pragma' -and $arg -cmatch ('^(?:push_macro|pop_macro)' + $idEnd)) {
             if ($live -ceq 'off') { continue }
             # (r4 fix 2, adversary d9f84af9 A2: GCC lexes the LEADING identifier of the string, so push_macro("M!") acts on M; only a string that is exactly one
             # plain identifier is parsed, and anything else -- 'M!', ' M', 'M$', L"M" -- falls to 'undecidable' below)
@@ -6258,11 +6277,13 @@ function Get-DvRenderPipeMarkerState {
             # (r4, adversary d77f207b A2 sibling: an unparsed spelling may name the macro through another macro, '#pragma pop_macro(NAME)', so it is 'undecidable'
             # whatever it names, not only when the macro's name is spelled in it)
             if (-not $pm.Success) { return 'undecidable' }
-            if ($pm.Groups[2].Value -cne $Macro) { continue }
-            if ($live -ceq 'unknown') { $state = 'undecidable'; $poisoned = $true; continue }
+            # (r5, adversary ce30aebe A1: a pop of another name may restore that name, so a later '#ifdef' / '#ifndef' of it is not decided)
+            if ($pm.Groups[2].Value -cne $Macro) { if ($pm.Groups[1].Value -ceq 'pop_macro') { $known[$pm.Groups[2].Value] = 'undecidable' }; continue }
+            if ($live -ceq 'unknown') { $state = 'undecidable'; $poisoned = $true; $known[$Macro] = 'undecidable'; continue }
             if ($pm.Groups[1].Value -ceq 'push_macro') { $pushed.Add($state) }
             elseif ($poisoned -or $pushed.Count -eq 0) { $state = 'undecidable'; if ($pushed.Count -gt 0) { $pushed.RemoveAt($pushed.Count - 1) } }
             else { $state = $pushed[$pushed.Count - 1]; $pushed.RemoveAt($pushed.Count - 1) }
+            if ($pm.Groups[1].Value -ceq 'pop_macro') { $known[$Macro] = $state }
         }
     }
     if ($stack.Count -ne 0) { return 'undecidable' }
@@ -6277,11 +6298,23 @@ function Get-DvRenderPipeMarkerState {
     # push or pop -- '#define NOTE "##"' beside the real header read 'undecidable' and skipped the known-signal-build completeness refusal. The scans read a copy
     # whose literal contents are blanked by the same lexer as the comment pass; a literal never spans a line, so its lines match the original's one for one.)
     $bare = [regex]::Replace($code, '"(?:\\.|[^"\\\r\n])*"|''(?:\\.|[^''\\\r\n])*''', { param($lm) if ($lm.Value.StartsWith('"', [StringComparison]::Ordinal)) { '""' } else { "''" } })
-    if ($bare -cmatch '(?<![A-Za-z0-9_$])_Pragma(?![A-Za-z0-9_$])' -or $bare -cmatch '(?:#|%:)(?:#|%:)') { return 'undecidable' }
+    # (r5, adversary ce30aebe A2: the scans read PREPROCESSING TOKENS, not ASCII-bounded substrings: an identifier continues with '$', a UCN or any extended
+    # character, so '_Pragmaé' and 'pop_macroé' are other identifiers, and a pp-number -- an optional '.', a digit, then identifier characters, '.', and a sign
+    # after e / E / p / P -- swallows what follows it, so '1e+_Pragma' and '1e+push_macro' are one number. Only an identifier token that IS _Pragma, push_macro
+    # or pop_macro counts, and only a '##' / '%:%:' punctuator is the paste operator.)
+    $idChar = '(?:[A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
+    $ppToken = '(?<n>\.?[0-9](?:[eEpP][+-]|\.|' + $idChar + ')*)|(?<i>(?:[A-Za-z_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])' + $idChar + '*)|(?<x>##|%:%:)|%:|[\s\S]'
     $codeLines = $code -split '\r\n|\r|\n'
     $bareLines = $bare -split '\r\n|\r|\n'
     for ($k = 0; $k -lt $bareLines.Count; $k++) {
-        if ($bareLines[$k] -cnotmatch '(?<![A-Za-z0-9_$])(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') { continue }
+        $namesStack = $false
+        foreach ($t in [regex]::Matches($bareLines[$k], $ppToken)) {
+            if ($t.Groups['x'].Success) { return 'undecidable' }
+            if (-not $t.Groups['i'].Success) { continue }
+            if ($t.Value -ceq '_Pragma') { return 'undecidable' }
+            if ($t.Value -ceq 'push_macro' -or $t.Value -ceq 'pop_macro') { $namesStack = $true }
+        }
+        if (-not $namesStack) { continue }
         if ($k -ge $codeLines.Count -or $codeLines[$k] -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[A-Za-z_][A-Za-z0-9_]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
     }
     return $state

@@ -6093,6 +6093,108 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"][-160:] for c in cases})
 
+    def test_s5_adversary_ce30aebe_a1_a2_a_known_guard_name_and_a_pp_token_boundary_decide_as_gcc_does(self) -> None:
+        """adversary r5 ce30aebe A1: '#define G 1' then '#ifndef G' / '#define G 1' / '#undef M' / '#endif' read the inactive body as the include guard's live
+        body, ran its '#undef M', and read M undefined (build 'older', conforming applied markers FOREIGN). A name the header already defined or undefined is
+        decided: '#ifdef' / '#ifndef' of it is a literal branch, and the guard rule holds only for a name the header has not yet touched. A2: the _Pragma / paste /
+        push_macro scans used ASCII boundaries, so '_Pragma\\u00e9', 'pop_macro\\u00e9' (other identifiers) and '1e+_Pragma', '1e+push_macro' (one pp-number) read
+        'undecidable' and skipped the known-signal completeness refusal. The scans now read preprocessing tokens. Differentials (FIX-ROUND-CLASS-SWEEP-1 item 4):
+        seeded #ifdef / #ifndef / #else chains over a known name, simulated exactly and checked against `gcc -E -dM -std=c99`; and seeded pp-number prefixes before
+        push_macro, whose joined-or-separate verdict (a Python pp-number regex) is checked against `gcc -E` expanding a push_macro macro."""
+        import random
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        real = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        cases = []
+        for macro, short in ((dual, "dual"), (render, "render"), (pipe, "pipe")):
+            cases += [{"name": f"a1_adversary_{short}", "macro": macro, "want": "defined", "text": real +
+                       f"\n#define DVE_ALREADY_DEFINED 1\n#ifndef DVE_ALREADY_DEFINED\n#define DVE_ALREADY_DEFINED 1\n#undef {macro}\n#endif\n"},
+                      {"name": f"a1_known_undefined_runs_{short}", "macro": macro, "want": "undefined", "text": real +
+                       f"\n#undef DVE_G\n#ifndef DVE_G\n#define DVE_G 1\n#undef {macro}\n#endif\n"},
+                      {"name": f"a1_ifdef_known_{short}", "macro": macro, "want": "undefined", "text": real + f"\n#define DVE_G\n#ifdef DVE_G\n#undef {macro}\n#endif\n"},
+                      {"name": f"a1_else_of_known_{short}", "macro": macro, "want": "defined", "text": real +
+                       f"\n#define DVE_G\n#ifndef DVE_G\n#undef {macro}\n#else\n#define {macro} \"x\"\n#endif\n"}]
+        for tag, line in (("pragma_ext", "#define _Pragmaé 1"), ("pragma_ucn", "#define _Pragma\\u00e9 1"), ("pragma_ppnum", "#define DVE_NOTE 1e+_Pragma"),
+                          ("pop_ext", "#define pop_macroé 1"), ("push_ppnum", "#define DVE_NOTE 1e+push_macro"), ("pop_ppnum", "#define DVE_NOTE .5e-pop_macro"),
+                          ("pragma_hex", "#define DVE_NOTE 0x1p-_Pragma"), ("pragma_line_ext", f'#pragma pop_macroé("{dual}")')):
+            for macro, short in ((dual, "dual"), (pipe, "pipe")):
+                cases.append({"name": f"a2_{tag}_{short}", "text": real + f"\n{line}\n", "macro": macro, "want": "defined"})
+        cases += [{"name": "control_separate_pragma", "text": real + "\n#define DVE_NOTE 1e +_Pragma\n", "macro": dual, "want": "undecidable"},
+                  {"name": "control_separate_pop", "text": real + "\n#define DVE_NOTE (pop_macro)\n", "macro": dual, "want": "undecidable"},
+                  {"name": "control_guard_untouched", "text": f'#ifndef G\n#define G\n#define {dual} "x"\n#endif\n', "macro": dual, "want": "defined"},
+                  {"name": "control_real_header", "text": real, "macro": dual, "want": "defined"}]
+        gcc_cases = []
+        rng = random.Random(202612036)
+        for i in range(30):
+            g_known = rng.choice([True, False])
+            text, model_g, model_m, lines = "", "undefined", "undefined", []
+            if not g_known:
+                lines.append(("guard",))
+            for _ in range(rng.randint(2, 6)):
+                lines.append(rng.choice([("dg",), ("ug",), ("dm",), ("um",), ("cond", rng.choice(["ifdef", "ifndef"]), rng.choice(["dm", "um", "dg", "ug"]),
+                                                                                   rng.choice([None, "dm", "um"]))]))
+            if lines and lines[0] != ("guard",):
+                lines.insert(0, rng.choice([("dg",), ("ug",)]))
+            guard_open = False
+            for ln in lines:
+                if ln[0] == "guard":
+                    text += "#ifndef G\n#define G\n"
+                    model_g, guard_open = "defined", True
+                    continue
+                if ln[0] in ("dg", "ug", "dm", "um"):
+                    text += {"dg": "#define G\n", "ug": "#undef G\n", "dm": f'#define {dual} "x"\n', "um": f"#undef {dual}\n"}[ln[0]]
+                    if ln[0] in ("dg", "ug"):
+                        model_g = "defined" if ln[0] == "dg" else "undefined"
+                    else:
+                        model_m = "defined" if ln[0] == "dm" else "undefined"
+                    continue
+                _, d, body, other = ln
+                taken = (model_g == "defined") == (d == "ifdef")
+                run = body if taken else other
+                text += f"#{d} G\n" + {"dm": f'#define {dual} "x"\n', "um": f"#undef {dual}\n", "dg": "#define G\n", "ug": "#undef G\n"}[body]
+                if other:
+                    text += "#else\n" + {"dm": f'#define {dual} "x"\n', "um": f"#undef {dual}\n"}[other]
+                text += "#endif\n"
+                if run in ("dg", "ug"):
+                    model_g = "defined" if run == "dg" else "undefined"
+                elif run in ("dm", "um"):
+                    model_m = "defined" if run == "dm" else "undefined"
+            if guard_open:
+                text += "#endif\n"
+            gcc_cases.append({"name": f"g{i:02d}", "text": text, "macro": dual, "want": model_m})
+        ppnum = re.compile(r"\.?[0-9](?:[eEpP][+-]|[A-Za-z0-9_.])*")
+        tok_cases = []
+        for i in range(30):
+            prefix = rng.choice(["1", "0x1", ".5", "9"]) + "".join(rng.choice(["e+", "E-", "p+", "P-", "_", "a", ".", "e", "p"]) for _ in range(rng.randint(0, 2)))
+            prefix += rng.choice(["", "", "", " ", "+", "(", "-", " +"])
+            joined = ppnum.match(prefix + "push_macro").group(0).endswith("push_macro")
+            tok_cases.append({"name": f"t{i:02d}", "prefix": prefix, "joined": joined, "macro": dual,
+                              "text": f'#define {dual} "x"\n#define DVE_T {prefix}push_macro\n', "want": "defined" if joined else "undecidable"})
+        gcc = shutil.which("gcc")
+        with tempfile.TemporaryDirectory() as d:
+            if gcc:
+                for c in gcc_cases:
+                    src = Path(d) / f"{c['name']}.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                    oracle = "defined" if re.search(rf"^#define {dual}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+                    self.assertEqual(oracle, c["want"], f"the simulated expectation of {c['name']} disagrees with gcc: {c['text']!r}")
+                for c in tok_cases:
+                    src = Path(d) / f"{c['name']}.c"
+                    src.write_bytes(f"#define push_macro 7\n#define DVE_T {c['prefix']}push_macro\nDVE_T\n".encode())
+                    out = subprocess.run([gcc, "-E", "-P", "-std=c99", "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                    self.assertEqual("push_macro" in out.stdout, c["joined"], f"the pp-number model of {c['prefix']!r} disagrees with gcc: {out.stdout!r}")
+            all_cases = cases + gcc_cases + tok_cases
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(all_cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in all_cases}, {c["name"]: c["text"][-160:] for c in all_cases})
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal
