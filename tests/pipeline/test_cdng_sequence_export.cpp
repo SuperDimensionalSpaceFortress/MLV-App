@@ -774,6 +774,23 @@ int replaceTestDeletedNameStillOpen(const char *path)
 void replaceTestAddName(const char *existing, const char *newName)
 {
     ++g_replaceTestAddNameCalls;
+    if( existing && strcmp(existing, newName) == 0 )
+    {
+        /* stages 17, 18 (r3, adversary 7c02dc03 A1/A2): another process moves the writer's file away from this name
+         * (to "<name>.moved-away") and puts its own new file under the name */
+        const QString target = QFile::decodeName(newName);
+        const QString movedAway = target + QStringLiteral(".moved-away");
+#ifdef Q_OS_WIN
+        if( !MoveFileExW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(target).utf16()),
+                         reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(movedAway).utf16()), 0) )
+            return;
+#else
+        if( rename(newName, QFile::encodeName(movedAway).constData()) != 0 ) return;
+#endif
+        QFile other(target);
+        if( other.open(QIODevice::NewOnly) ) other.write("other writer's final");
+        return;
+    }
     if( !existing )
     {
         /* stage 13: another writer creates a new file under the freed aside name */

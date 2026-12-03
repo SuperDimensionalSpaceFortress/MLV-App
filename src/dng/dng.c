@@ -3586,8 +3586,8 @@ static int dng_publish_no_clobber(const char * from, const char * to, int have_f
         /* r2 (adversary 5d26a69f A1): `from` goes here, so every path consumes it. r3 (adversary b8af20ff A2): and that
          * is checked: removed while it still names the published file, retried, and 4 when it cannot be shown gone.
          * r3 (adversary 7c02dc03 A2): bound to the identity known before the link, never one read after it. */
-        if(dng_replace_failure_stage == 18) /* test seam: another process puts its own file under the name `from` */
-            dng_seam_add_name(NULL, from);
+        if(dng_replace_failure_stage == 18) /* test seam: another process moves this file away from the name `from` */
+            dng_seam_add_name(from, from); /* and puts its own file under it (existing == new_name) */
         if(!have_from_id) return 4; /* which file `from` is cannot be told: never removed blind */
         return dng_remove_name_of_file(from, from_volume, from_file) == 0 ? 0 : 4;
     }
@@ -4180,8 +4180,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         /* damaged: the final's name stays absent, never damaged, resume redoes it. r3 (adversary b8af20ff A2): the
          * removal is checked: while the aside still names this file a name can be linked through it, so the final is
          * then never reported removed (the frame fails with the generic 1). */
-        if(dng_replace_failure_stage == 17) /* test seam: another process puts its own file under the aside name */
-            dng_seam_add_name(NULL, aside);
+        if(dng_replace_failure_stage == 17) /* test seam: another process moves this file away from the aside name and */
+            dng_seam_add_name(aside, aside); /* puts its own file under it (existing == new_name) */
         int aside_left = 1; /* r3 (adversary 7c02dc03 A1): with no identity it is left, never removed blind */
         if(have_file_id) aside_left = dng_remove_name_of_file(aside, file_volume, file_id) != 0;
         if(dng_replace_failure_stage == 13) /* test seam: another writer now creates a file under the freed aside name */

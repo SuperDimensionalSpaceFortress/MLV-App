@@ -193,7 +193,8 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * (the aside after a failed rewrite, a partial's name after a link() publication, the commit's partial cleanup) fails
  * without effect (EIO). r3 (adversary 7c02dc03 A1/A2): 17 = the first write fails, and before the cleanup removes the
  * aside another process puts its own file under that name; 18 = a new final is published by link(), and before the
- * partial's name is removed another process puts its own file under that name. */
+ * partial's name is removed another process puts its own file under that name. At both the hook is called with
+ * existing == new_name: it moves the writer's file away from that name and creates a new file under it. */
 void dngSetReplaceFailureForTesting(int stage);
 /* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 18 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
