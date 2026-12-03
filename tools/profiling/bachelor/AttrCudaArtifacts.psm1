@@ -5075,8 +5075,9 @@ function Initialize-AttrCudaProcessPinNative {
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the native half of a baseline pin. ONE Add-Type per process under a fixed, versioned type name (a changed
     # definition takes a new name). C# 5 only (Windows PowerShell 5.1 compiles it with csc). The handle never crosses into PowerShell as a number: it is a SafeHandle, every access mask
     # and wait result is a uint, FILETIME is an out long, and the last Win32 error is read INSIDE C#, right after the call (PowerShell's own calls overwrite it).
-    if ('AttrCudaWin32.ProcessPinNative1' -as [type]) { return }
-    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative1 -ErrorAction Stop -MemberDefinition (@(
+    # r4 (adversary A1 on b910eede): the token-privilege read (Names) is part of this one type, so a process compiles once and a bounded caller asks one question: is the type loaded?
+    if ('AttrCudaWin32.ProcessPinNative2' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessPinNative2 -ErrorAction Stop -MemberDefinition (@(
             'public sealed class PinHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
             '    private PinHandle() : base(true) {}',
             '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
@@ -5105,7 +5106,158 @@ function Initialize-AttrCudaProcessPinNative {
             'public static uint Probe(PinHandle h) {',
             '    if (h == null || h.IsClosed || h.IsInvalid) { return 0xFFFFFFFFu; }',
             '    return WaitForSingleObject(h, 0u);',
+            '}',
+            '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int len, out int ret);',
+            '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool LookupPrivilegeNameW(string sys, ref long luid, System.Text.StringBuilder name, ref int len);',
+            'public static string[] Names(IntPtr token) {',
+            '    int need = 0;',
+            '    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',
+            '    if (need < 4 || need > 1048576) { return null; }',
+            '    IntPtr buf = Marshal.AllocHGlobal(need);',
+            '    try {',
+            '        int got = 0;',
+            '        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',
+            '        int count = Marshal.ReadInt32(buf, 0);',
+            '        if (count < 0 || 4L + 12L * count > need) { return null; }',
+            '        string[] names = new string[count];',
+            '        for (int i = 0; i < count; i++) {',
+            '            long luid = Marshal.ReadInt64(buf, 4 + i * 12);',
+            '            int len = 128;',
+            '            System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 1);',
+            '            if (!LookupPrivilegeNameW(null, ref luid, sb, ref len)) { return null; }',
+            '            names[i] = sb.ToString();',
+            '        }',
+            '        return names;',
+            '    } finally { Marshal.FreeHGlobal(buf); }',
             '}') -join "`n")
+}
+
+function Initialize-AttrCudaProcessJobNative {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: the native half of the export's job object. ONE Add-Type per process under a fixed, versioned type name; C# 5 only. The job handle is a SafeHandle
+    # and never crosses into PowerShell as a number. No limit is set on the job: nothing is killed when it closes, and no process can break away from it.
+    if ('AttrCudaWin32.ProcessJobNative1' -as [type]) { return }
+    Add-Type -Namespace AttrCudaWin32 -Name ProcessJobNative1 -ErrorAction Stop -MemberDefinition (@(
+            'public sealed class JobHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid {',
+            '    private JobHandle() : base(true) {}',
+            '    protected override bool ReleaseHandle() { return CloseHandle(handle); }',
+            '}',
+            '[DllImport("kernel32.dll", SetLastError = true)] private static extern JobHandle CreateJobObjectW(IntPtr attributes, IntPtr name);',
+            '[DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AssignProcessToJobObject(JobHandle job, IntPtr process);',
+            '[DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();',
+            '[DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsProcessInJob(SafeHandle process, JobHandle job, [MarshalAs(UnmanagedType.Bool)] out bool result);',
+            '[DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool QueryInformationJobObject(JobHandle job, int cls, IntPtr info, int len, IntPtr ret);',
+            '[DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool CloseHandle(IntPtr h);',
+            'public static JobHandle Create(out int err) {',
+            '    err = 0;',
+            '    JobHandle h = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);',
+            '    int e = Marshal.GetLastWin32Error();',
+            '    if (h == null || h.IsInvalid) { err = (e == 0) ? 6 : e; if (h != null) { h.Dispose(); } return null; }',
+            '    return h;',
+            '}',
+            'public static bool AssignSelf(JobHandle h, out int err) {',
+            '    err = 0;',
+            '    if (AssignProcessToJobObject(h, GetCurrentProcess())) { return true; }',
+            '    err = Marshal.GetLastWin32Error();',
+            '    return false;',
+            '}',
+            # the answer is true only when the kernel says the process is in the job; a call that fails answers false
+            'public static bool Contains(JobHandle h, SafeHandle process) {',
+            '    bool inside;',
+            '    if (h == null || h.IsClosed || h.IsInvalid || process == null || process.IsClosed || process.IsInvalid) { return false; }',
+            '    return IsProcessInJob(process, h, out inside) && inside;',
+            '}',
+            # the process ids of the job (and of any job nested in it); null when the list cannot be read whole
+            'public static long[] ListedPids(JobHandle h) {',
+            '    if (h == null || h.IsClosed || h.IsInvalid) { return null; }',
+            '    int max = 8192;',
+            '    int len = 8 + IntPtr.Size * max;',
+            '    IntPtr buf = Marshal.AllocHGlobal(len);',
+            '    try {',
+            '        if (!QueryInformationJobObject(h, 3, buf, len, IntPtr.Zero)) { return null; }',
+            '        int assigned = Marshal.ReadInt32(buf, 0);',
+            '        int listed = Marshal.ReadInt32(buf, 4);',
+            '        if (listed < 0 || listed > max || assigned != listed) { return null; }',
+            '        long[] pids = new long[listed];',
+            '        for (int i = 0; i < listed; i++) { pids[i] = Marshal.ReadIntPtr(buf, 8 + IntPtr.Size * i).ToInt64(); }',
+            '        return pids;',
+            '    } finally { Marshal.FreeHGlobal(buf); }',
+            '}') -join "`n")
+}
+
+function Enter-AttrCudaProcessJob {
+    <#
+    .SYNOPSIS
+    EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: put THIS process into a new job object just before it starts the export root, so the root and everything it starts are in the job from their first
+    instruction. "The job lists this process alone" then proves the whole tree gone, orphans included: no listing, no clock, no session rule and no right to open any process is needed.
+    .DESCRIPTION
+    Never throws. Returns [pscustomobject]@{ ok; error; closed; selfPid; handle }. ok is $true only when the job was created, this process was assigned to it, and the job's own list reads
+    exactly this process. Job objects nest (Windows 8 and later), so a job the process is already in does not matter; one that forbids nesting gives ok=$false and the caller falls back to
+    the process-listing proof. The job has no limits: nothing is killed when the handle closes, and no member can break away. The process stays in the job until it exits.
+    #>
+    param()
+    $h = $null
+    try {
+        Initialize-AttrCudaProcessJobNative
+        $err = 0
+        $h = [AttrCudaWin32.ProcessJobNative1]::Create([ref]$err)
+        if ($null -eq $h) { throw [System.InvalidOperationException]::new("create error=$err") }
+        if (-not [AttrCudaWin32.ProcessJobNative1]::AssignSelf($h, [ref]$err)) { throw [System.InvalidOperationException]::new("assign error=$err") }
+        $listed = @([AttrCudaWin32.ProcessJobNative1]::ListedPids($h))
+        if ($listed.Count -ne 1 -or -not ($listed[0] -is [long]) -or $listed[0] -ne [int64]$PID) { throw [System.InvalidOperationException]::new('the new job does not list this process alone') }
+        [pscustomobject]@{ ok = $true; error = $null; closed = $false; selfPid = [int64]$PID; handle = $h }
+    } catch {
+        if ($null -ne $h) { try { $h.Dispose() } catch { } }
+        [pscustomobject]@{ ok = $false; error = "job-unavailable: $([string]$_.Exception.Message -replace '\s+', ' ')"; closed = $false; selfPid = [int64]$PID; handle = $null }
+    }
+}
+
+function Wait-AttrCudaProcessJobEmpty {
+    <#
+    .SYNOPSIS
+    EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: after the export kill, confirm that the job of Enter-AttrCudaProcessJob lists this process alone, reading it every 100 ms for at most -WaitMs.
+    .DESCRIPTION
+    Never throws. Returns [pscustomobject]@{ confirmed; survivors; error; pinFailed } (the shape Wait-AttrCudaProcessTreeGone returns). confirmed is $true only when the job record is ok, open
+    and this process's own, the root (-RootHandle, its process handle) is in the job, and a read that ended inside -WaitMs listed this process and no other. Once that reads true it stays
+    true: only a member can add a member, and the one member left is this process. Anything else is $false with a typed error: job-unavailable, root-not-in-job, job-unreadable, survivors.
+    -ReadPids and -RootInJob are the test seams.
+    #>
+    param([AllowNull()][object]$Job, [AllowNull()][object]$RootHandle, [ValidateRange(0, 600000)][int]$WaitMs = 15000, [scriptblock]$ReadPids, [scriptblock]$RootInJob)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $answer = { param($Confirmed, $Survivors, $Why) [pscustomobject]@{ confirmed = [bool]$Confirmed; survivors = @($Survivors); error = $Why; pinFailed = @{} } }
+    try {
+        $jp = $null
+        if ($null -ne $Job) { $jp = $Job.PSObject.Properties }
+        $usable = ($null -ne $jp) -and ($null -ne $jp['ok']) -and ($jp['ok'].Value -is [bool]) -and $jp['ok'].Value -and ($null -ne $jp['closed']) -and ($jp['closed'].Value -is [bool]) -and (-not $jp['closed'].Value) -and ($null -ne $jp['handle']) -and ($null -ne $jp['handle'].Value) -and ($null -ne $jp['selfPid']) -and ($jp['selfPid'].Value -is [long]) -and ($jp['selfPid'].Value -eq [int64]$PID)
+        if (-not $usable) { return (& $answer $false @() 'job-unavailable') }
+        $jobHandle = $jp['handle'].Value
+        $rootRead = @(try { if ($null -ne $RootInJob) { & $RootInJob } else { [AttrCudaWin32.ProcessJobNative1]::Contains($jobHandle, $RootHandle) } } catch { 'unreadable' })
+        if ($rootRead.Count -ne 1 -or -not ($rootRead[0] -is [bool]) -or -not $rootRead[0]) { return (& $answer $false @() 'root-not-in-job') }
+        $left = @()
+        while ($true) {
+            $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative1]::ListedPids($jobHandle) } } catch { 'unreadable' })
+            $late = $watch.Elapsed.TotalMilliseconds -gt $WaitMs
+            $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
+            if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
+            $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
+            if ($late) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
+            if ($left.Count -eq 0) { return (& $answer $true @() $null) }
+            $leftMs = $WaitMs - $watch.Elapsed.TotalMilliseconds
+            if ($leftMs -lt 1.0) { return (& $answer $false $left 'survivors') }
+            [System.Threading.Thread]::Sleep([int][Math]::Min(100.0, [Math]::Floor($leftMs)))
+        }
+    } catch { & $answer $false @() 'job-unreadable' }
+}
+
+function Close-AttrCudaProcessJob {
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: release the job's handle. Never throws and idempotent; $null, a malformed object or a second call is a no-op. No member is stopped (the job has no limits).
+    param([AllowNull()][object]$Job)
+    try {
+        if ($null -eq $Job) { return }
+        $jp = $Job.PSObject.Properties
+        if ($null -eq $jp['closed'] -or $null -eq $jp['handle'] -or $jp['closed'].Value -eq $true) { return }
+        try { if ($null -ne $jp['handle'].Value) { $jp['handle'].Value.Dispose() } } catch { }
+        $Job.closed = $true
+    } catch { }
 }
 
 function Open-AttrCudaProcessBaselinePins {
@@ -5129,54 +5281,7 @@ function Open-AttrCudaProcessBaselinePins {
     flag or privilege list that cannot be read is $null. -TokenFacts is the test seam: @{ sid = <string>; admin = <bool>; privileges = <string array> } in place of the token read.
     #>
     param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock, [AllowNull()][object]$Elevated, [AllowNull()][hashtable]$TokenFacts)
-    $elevatedRead = $null
-    if ($PSBoundParameters.ContainsKey('Elevated')) { $elevatedRead = $Elevated }
-    else {
-        try {
-            $factSid = $null; $factAdmin = $null; $factPrivs = $null
-            if ($PSBoundParameters.ContainsKey('TokenFacts')) {
-                if ($null -ne $TokenFacts) { $factSid = $TokenFacts['sid']; $factAdmin = $TokenFacts['admin']; $factPrivs = $TokenFacts['privileges'] }
-            } else {
-                $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
-                $factSid = [string]$tokenId.User.Value
-                $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-                # the held privileges, read from this token inside C# (ONE Add-Type per process under a fixed, versioned name; inline because VenueChain and DualVenueRunner embed this function by name)
-                if (-not ('AttrCudaWin32.TokenPrivNative1' -as [type])) {
-                    Add-Type -Namespace AttrCudaWin32 -Name TokenPrivNative1 -ErrorAction Stop -MemberDefinition (@(
-                            '[DllImport("advapi32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetTokenInformation(IntPtr token, int cls, IntPtr info, int len, out int ret);',
-                            '[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool LookupPrivilegeNameW(string sys, ref long luid, System.Text.StringBuilder name, ref int len);',
-                            'public static string[] Names(IntPtr token) {',
-                            '    int need = 0;',
-                            '    GetTokenInformation(token, 3, IntPtr.Zero, 0, out need);',
-                            '    if (need < 4 || need > 1048576) { return null; }',
-                            '    IntPtr buf = Marshal.AllocHGlobal(need);',
-                            '    try {',
-                            '        int got = 0;',
-                            '        if (!GetTokenInformation(token, 3, buf, need, out got)) { return null; }',
-                            '        int count = Marshal.ReadInt32(buf, 0);',
-                            '        if (count < 0 || 4L + 12L * count > need) { return null; }',
-                            '        string[] names = new string[count];',
-                            '        for (int i = 0; i < count; i++) {',
-                            '            long luid = Marshal.ReadInt64(buf, 4 + i * 12);',
-                            '            int len = 128;',
-                            '            System.Text.StringBuilder sb = new System.Text.StringBuilder(len + 1);',
-                            '            if (!LookupPrivilegeNameW(null, ref luid, sb, ref len)) { return null; }',
-                            '            names[i] = sb.ToString();',
-                            '        }',
-                            '        return names;',
-                            '    } finally { Marshal.FreeHGlobal(buf); }',
-                            '}') -join "`n")
-                }
-                $factPrivs = [AttrCudaWin32.TokenPrivNative1]::Names($tokenId.Token)
-            }
-            $benign = [string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege')
-            $privsReadable = ($factPrivs -is [array]) -and (@($factPrivs | Where-Object { -not ($_ -is [string]) }).Count -eq 0)
-            if (($factSid -is [string]) -and ($factAdmin -is [bool]) -and $privsReadable) {
-                $capable = @($factPrivs | Where-Object { $benign -cnotcontains $_ }).Count -gt 0
-                $elevatedRead = [bool](($factSid -ceq 'S-1-5-18') -or $factAdmin -or $capable)
-            }
-        } catch { $elevatedRead = $null }
-    }
+    $elevatedRead = $(if ($PSBoundParameters.ContainsKey('Elevated')) { $Elevated } else { $null })
     # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
     # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
     $pinBudgetSpent = { if ($BudgetMs -le 0) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
@@ -5187,22 +5292,50 @@ function Open-AttrCudaProcessBaselinePins {
     # r1 fix 2 (adversary A4 on 6e97ab25): two baseline keys that name ONE pid (an int key and a string key) would overwrite one record and strand its handle: refused (typed)
     $seenPins = [System.Collections.Generic.HashSet[int64]]::new()
     try {
-        if (-not ($Baseline -is [hashtable]) -or $Baseline.Count -eq 0) { return [pscustomobject]@{ ok = $false; error = 'baseline-unknown'; closed = $false; pins = @{}; census = $census; elevated = $elevatedRead } }
+        if (-not ($Baseline -is [hashtable]) -or $Baseline.PSBase.Count -eq 0) { return [pscustomobject]@{ ok = $false; error = 'baseline-unknown'; closed = $false; pins = @{}; census = $census; elevated = $elevatedRead } }
+        # r4 (adversary A1 on b910eede): nothing that can block starts before the baseline is validated and the caller's bound is read. Add-Type has no bound of its own, so a call with one never
+        # compiles: with the native type not loaded yet, its pins are the typed refusal 'native-not-loaded' and its token stays unknown ($null, fail closed). Only an unbounded call compiles.
+        if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
+        $tokenWanted = -not $PSBoundParameters.ContainsKey('Elevated')
+        $tokenSeam = $PSBoundParameters.ContainsKey('TokenFacts')
+        if ($BudgetMs -le 0 -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
+        $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative2' -as [type])
+        if ($null -eq $OpenPin -and -not $nativeLoaded) { throw [System.InvalidOperationException]::new('native-not-loaded') }
+        if ($tokenWanted) {
+            try {
+                $factSid = $null; $factAdmin = $null; $factPrivs = $null
+                if ($tokenSeam) {
+                    if ($null -ne $TokenFacts) { $factSid = $TokenFacts['sid']; $factAdmin = $TokenFacts['admin']; $factPrivs = $TokenFacts['privileges'] }
+                } elseif ($nativeLoaded) {
+                    $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
+                    $factSid = [string]$tokenId.User.Value
+                    $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                    $factPrivs = [AttrCudaWin32.ProcessPinNative2]::Names($tokenId.Token)
+                }
+                # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
+                $benign = [System.Collections.Generic.HashSet[string]]::new([string[]]@('SeChangeNotifyPrivilege', 'SeShutdownPrivilege', 'SeUndockPrivilege', 'SeIncreaseWorkingSetPrivilege', 'SeTimeZonePrivilege'))
+                $systemSid = [System.Collections.Generic.HashSet[string]]::new([string[]]@('S-1-5-18'))
+                $privsReadable = ($factPrivs -is [array]) -and (@($factPrivs | Where-Object { -not ($_ -is [string]) }).Count -eq 0)
+                if (($factSid -is [string]) -and ($factAdmin -is [bool]) -and $privsReadable) {
+                    $capable = @($factPrivs | Where-Object { -not $benign.Contains($_) }).Count -gt 0
+                    $elevatedRead = [bool]($systemSid.Contains($factSid) -or $factAdmin -or $capable)
+                }
+            } catch { $elevatedRead = $null }
+        }
         if ($null -eq $OpenPin) {
-            Initialize-AttrCudaProcessPinNative
             $OpenPin = {
                 param([int64]$Id, [int64]$ListedTicks)
                 $err = 0
-                $pinH = [AttrCudaWin32.ProcessPinNative1]::Open([int]$Id, [ref]$err)
+                $pinH = [AttrCudaWin32.ProcessPinNative2]::Open([int]$Id, [ref]$err)
                 $pinPid = [int]$Id
                 $pinErr = [int]$err
-                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative1]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
+                $reopen = { try { $e = 0; $r = [AttrCudaWin32.ProcessPinNative2]::Open($pinPid, [ref]$e); if ($null -ne $r) { $r.Dispose(); 'opened' } elseif ($e -eq 87) { 'gone' } elseif ($e -eq $pinErr) { 'denied' } else { 'other' } } catch { 'other' } }.GetNewClosure()
                 if ($null -eq $pinH) { return [pscustomobject]@{ state = $(if ($pinErr -eq 87) { 'gone' } else { 'refused' }); win32Error = $pinErr; probe = $null; reopen = $reopen; handle = $null } }
                 $ft = [int64]0
                 $ftErr = 0
                 $ftOk = $false
-                try { $ftOk = [AttrCudaWin32.ProcessPinNative1]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
-                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative1]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
+                try { $ftOk = [AttrCudaWin32.ProcessPinNative2]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
+                $probe = { try { $w = [AttrCudaWin32.ProcessPinNative2]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
                 # microsecond granularity, the handle side normalised through the local-time round trip CIM's CreationDate takes; integer (decimal) division, so no 2^53 rounding
                 $handleUs = [int64][Math]::Floor([decimal][DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToUniversalTime().Ticks / [decimal]10)
@@ -5211,7 +5344,7 @@ function Open-AttrCudaProcessBaselinePins {
                 [pscustomobject]@{ state = $state; win32Error = 0; probe = $probe; reopen = $reopen; handle = $pinH }
             }
         }
-        foreach ($bk in @($Baseline.Keys)) {
+        foreach ($bk in @($Baseline.PSBase.Keys)) {
             $id = [int64]$bk
             if ($id -eq 0 -or $id -eq 4) {
                 $pins[$id] = [pscustomobject]@{ state = 'kernel'; win32Error = 0; probe = $null; reopen = $null; handle = $null }
@@ -5229,7 +5362,8 @@ function Open-AttrCudaProcessBaselinePins {
             # (the record is then refused below, its state being unreadable, and the catch disposes the handle).
             $rec = [System.Collections.Generic.List[object]]::new()
             # (adversary A2 advisory on 96d544db: the keys are matched case-insensitively by enumeration, so a dictionary with an ordinal comparer and a 'Handle' key is registered too)
-            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { if ($_ -is [System.Collections.IDictionary]) { $dr = $_; foreach ($dk in @($dr.Keys)) { if ([string]$dk -ieq 'handle' -and $null -ne $dr[$dk]) { $opened.Add($dr[$dk]) } } } else { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } } }
+            # r4 (adversary A2 on b910eede): $dict.Keys is the ENTRY named Keys when there is one, so the real key collection is read through PSBase (here, and in Close with Values)
+            & $OpenPin $id $listedTicks | ForEach-Object { $rec.Add($_); if ($null -ne $_) { if ($_ -is [System.Collections.IDictionary]) { $dr = $_; foreach ($dk in @($dr.PSBase.Keys)) { if ([string]$dk -ieq 'handle' -and $null -ne $dr[$dk]) { $opened.Add($dr[$dk]) } } } else { $eh = $_.PSObject.Properties['handle']; if ($null -ne $eh -and $null -ne $eh.Value) { $opened.Add($eh.Value) } } } }
             if ($rec.Count -ne 1 -or $null -eq $rec[0]) { throw [System.InvalidOperationException]::new("pin record unreadable pid=$id") }
             $rec = $rec[0]
             $rp = $rec.PSObject.Properties
@@ -5264,9 +5398,9 @@ function Close-AttrCudaProcessBaselinePins {
         if ($pp['closed'].Value -eq $true) { return }
         $table = $pp['pins'].Value
         if ($table -is [hashtable]) {
-            foreach ($r in @($table.Values)) {
+            foreach ($r in @($table.PSBase.Values)) {
                 # r3 (ADVISORY A1 on fabebeac, sibling): a dictionary record's handle is a key, not a property
-                try { if ($null -ne $r) { if ($r -is [System.Collections.IDictionary]) { foreach ($dk in @($r.Keys)) { if ([string]$dk -ieq 'handle' -and $null -ne $r[$dk]) { try { $r[$dk].Dispose() } catch { } } } } else { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp -and $null -ne $hp.Value) { $hp.Value.Dispose() } } } } catch { }
+                try { if ($null -ne $r) { if ($r -is [System.Collections.IDictionary]) { foreach ($dk in @($r.PSBase.Keys)) { if ([string]$dk -ieq 'handle' -and $null -ne $r[$dk]) { try { $r[$dk].Dispose() } catch { } } } } else { $hp = $r.PSObject.Properties['handle']; if ($null -ne $hp -and $null -ne $hp.Value) { $hp.Value.Dispose() } } } } catch { }
             }
         }
         try { $Pins.closed = $true } catch { }
@@ -9384,6 +9518,9 @@ Export-ModuleMember -Function `
     Open-AttrCudaProcessBaselinePins, `
     Close-AttrCudaProcessBaselinePins, `
     Test-AttrCudaBaselinePin, `
+    Enter-AttrCudaProcessJob, `
+    Wait-AttrCudaProcessJobEmpty, `
+    Close-AttrCudaProcessJob, `
     Get-AttrCudaTopCpuProcesses, `
     Get-AttrCudaWindowsDisplayInventory, `
     Get-AttrCudaMeasurementVenue, `

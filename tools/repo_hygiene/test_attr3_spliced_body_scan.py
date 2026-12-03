@@ -367,15 +367,30 @@ _allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18)
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
 # GetProcessTimes, WaitForSingleObject(h, 0) and CloseHandle; nothing written, no process started or stopped.
+# r4 (adversary A1 on b910eede): the token-privilege read (GetTokenInformation, LookupPrivilegeNameW) is part of this one type, so a process compiles once.
 _allow("Initialize-AttrCudaProcessPinNative",
-       "compiles the pin's native half once per process (OpenProcess for SYNCHRONIZE | QUERY_LIMITED, GetProcessTimes, a 0 ms wait, CloseHandle); writes, starts and stops nothing",
+       "compiles the pin's native half once per process (open for SYNCHRONIZE | QUERY_LIMITED, creation time, a 0 ms wait, own-token privileges); writes, starts and stops nothing",
        ("R1", "Add-Type", 1))
+# r4 (the r3 hold): the export's job object. Initialize compiles CreateJobObjectW, AssignProcessToJobObject on THIS process only, IsProcessInJob and QueryInformationJobObject (the process
+# list); no limit is set, no process is started, stopped or opened, and no file is touched. Enter creates one job and puts this process in it; Wait reads the job's list; Close drops the handle.
+_allow("Initialize-AttrCudaProcessJobNative",
+       "compiles the job object's native half once per process (create, assign this process, two reads of the job, close the handle); sets no limit, starts and stops nothing",
+       ("R1", "Add-Type", 1))
+_allow("Enter-AttrCudaProcessJob",
+       "creates one unnamed job with no limits and puts this process in it, then reads the job's own process list; no file, no registry, no process started or stopped",
+       ("R4", "AttrCudaWin32.ProcessJobNative1::Create", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::AssignSelf", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::ListedPids", 1))
+_allow("Wait-AttrCudaProcessJobEmpty",
+       "reads whether the root is in the job and which processes the job lists, or a test seam's stand-in for either, and calls the pure $answer builder; sleeps between reads",
+       ("R4", "AttrCudaWin32.ProcessJobNative1::Contains", 1), ("R4", "AttrCudaWin32.ProcessJobNative1::ListedPids", 1), ("R3", "& $ReadPids", 1), ("R3", "& $RootInJob", 1),
+       ("R3", "& $answer", 7), ("R4", "System.Threading.Thread::Sleep", 1))
+_allow("Close-AttrCudaProcessJob", "sets the job record's own in-memory closed flag after disposing its handle; no file, process or registry access",
+       ("R5", "$Job.closed", 1))
 # Open opens a SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION handle per listed pid (Open twice: the pin, and the reopen block that disposes at once), reads its creation FILETIME
 # (CreationFileTime, DateTime::FromFileTimeUtc) and builds the zero-timeout probe block (Probe); a handle reads and waits only, it cannot write, kill or start anything.
 _allow("Open-AttrCudaProcessBaselinePins",
        "opens a read-and-wait handle per listed pid (pin + disposing reopen), reads its creation FILETIME and builds the 0 ms probe; cannot write, kill or start anything",
-       ("R4", "AttrCudaWin32.ProcessPinNative1::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative1::CreationFileTime", 1),
-       ("R4", "AttrCudaWin32.ProcessPinNative1::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
+       ("R4", "AttrCudaWin32.ProcessPinNative2::Open", 2), ("R4", "AttrCudaWin32.ProcessPinNative2::CreationFileTime", 1),
+       ("R4", "AttrCudaWin32.ProcessPinNative2::Probe", 1), ("R4", "DateTime::FromFileTimeUtc", 1))
 # Open binds the probe and reopen blocks to this pid's handle and listing error (.GetNewClosure() on two blocks written in this same body); the test-only -OpenPin seam replaces the
 # native open with a caller block that returns a record; production passes none.
 _allow("Open-AttrCudaProcessBaselinePins",
@@ -384,7 +399,7 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 2))
+       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 3))
 # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
 # The opener reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new,
 # WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started.
@@ -392,11 +407,15 @@ _allow("Open-AttrCudaProcessBaselinePins",
        "reads this process's own token (WindowsIdentity::GetCurrent) and asks its in-memory principal for the Administrators role; a read only, nothing written, opened or started",
        ("R4", "Security.Principal.WindowsIdentity::GetCurrent", 1), ("R4", "Security.Principal.WindowsPrincipal::new", 1),
        ("R4", "Security.Principal.WindowsBuiltInRole::Administrator", 1), ("R4", ".IsInRole()", 1))
-# r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). The opener compiles, ONCE per process under the
-# versioned type name AttrCudaWin32.TokenPrivNative1, GetTokenInformation(TokenPrivileges) + LookupPrivilegeNameW on this process's own token handle, and calls Names once.
+# r3 (adversary A1 on f9874bb4): the token's held privileges count toward elevated (an allow-list of the five standard-user privileges). The opener calls Names once on this process's own
+# token handle. r4 (adversary A1 on b910eede): the compile moved into Initialize-AttrCudaProcessPinNative, and a call with a bound never compiles.
 _allow("Open-AttrCudaProcessBaselinePins",
-       "compiles once per process and calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
-       ("R1", "Add-Type", 1), ("R4", "AttrCudaWin32.TokenPrivNative1::Names", 1))
+       "calls a read of this process's own token privileges (GetTokenInformation, LookupPrivilegeNameW); a read only, nothing written, opened or started",
+       ("R4", "AttrCudaWin32.ProcessPinNative2::Names", 1))
+# r4 (adversary A3 on b910eede): the benign privilege names and the SYSTEM SID are held in two in-memory string sets, whose comparison is exact (ordinal).
+_allow("Open-AttrCudaProcessBaselinePins",
+       "builds two in-memory string sets (the benign privilege names, the SYSTEM SID) for an exact, ordinal comparison; nothing written, opened or started",
+       ("R4", "System.Collections.Generic.HashSet[string]::new", 2))
 _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
        ("R5", "$Pins.closed", 1))
 # r2: 17 $no calls = the 13 above plus refused-session-unknown, refused-same-session, refused-token-unknown and refused-token-elevated (a repeated denial is no longer a proof)

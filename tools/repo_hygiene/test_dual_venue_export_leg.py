@@ -4998,7 +4998,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertIn("if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }", body)
         dvr = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         # r2 (sol r1 A3): the listing is a script block that is never invoked, so no read (stalled, throwing or slow) can ever cost the health probe
-        self.assertIn("$null = { Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin') }", dvr,
+        self.assertIn("$null = { Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin', 'Initialize-AttrCudaProcessJobNative', 'Enter-AttrCudaProcessJob', 'Wait-AttrCudaProcessJobEmpty', 'Close-AttrCudaProcessJob') }", dvr,
                       "adversary A3 on 76dd1e12: the discarded listing is off the synchronous probe path")
         self.assertNotIn("try { $null = Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot'", dvr)
 
@@ -5016,7 +5016,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertFalse(got["wait"], got)
         self.assertTrue(got["locked"], got)
         text = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
-        self.assertIn("Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin')", text,
+        self.assertIn("Get-AttrCudaEmbeddedFunctionSource -Name @('Get-AttrCudaProcessTreeSnapshot', 'Wait-AttrCudaProcessTreeGone', 'Initialize-AttrCudaProcessPinNative', 'Open-AttrCudaProcessBaselinePins', 'Close-AttrCudaProcessBaselinePins', 'Test-AttrCudaBaselinePin', 'Initialize-AttrCudaProcessJobNative', 'Enter-AttrCudaProcessJob', 'Wait-AttrCudaProcessJobEmpty', 'Close-AttrCudaProcessJob')", text,
                       "the literal listing the ATTR-3 scan reads stays")
 
     def test_r2_a3_the_discarded_helper_listing_is_never_executed_on_the_probe_path(self) -> None:
@@ -5992,13 +5992,15 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertTrue(got["closed"], got)
 
     def test_pin_native_compiles_and_pins_under_windows_powershell_5_1(self) -> None:
-        """The four helpers, extracted by the column-0 contract VenueChain uses, compile (C# 5 under csc) and pin the process's own pid in Windows PowerShell 5.1."""
+        """The four helpers, extracted by the column-0 contract VenueChain uses, compile (C# 5 under csc) and pin the process's own pid in Windows PowerShell 5.1. r4: so do the four job helpers,
+        and the process enters its job and reads as alone in it."""
         exe = shutil.which("powershell.exe")
         if exe is None:
             self.skipTest("powershell.exe is absent")
         src = ARTIFACTS_MODULE.read_text(encoding="utf-8")
         parts = []
-        for name in ("Initialize-AttrCudaProcessPinNative", "Open-AttrCudaProcessBaselinePins", "Close-AttrCudaProcessBaselinePins", "Test-AttrCudaBaselinePin"):
+        for name in ("Initialize-AttrCudaProcessPinNative", "Open-AttrCudaProcessBaselinePins", "Close-AttrCudaProcessBaselinePins", "Test-AttrCudaBaselinePin",
+                     "Initialize-AttrCudaProcessJobNative", "Enter-AttrCudaProcessJob", "Wait-AttrCudaProcessJobEmpty", "Close-AttrCudaProcessJob"):
             m = re.search(r"(?ms)^function\s+" + re.escape(name) + r"\s*\{.*?^\}", src)
             self.assertIsNotNone(m, name)
             parts.append(m.group(0))
@@ -6011,7 +6013,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                               "$r = Test-AttrCudaBaselinePin -Pins $p -ProcessId $PID\n"
                               "$state = $p.pins[[int64]$PID].state\n"
                               "Close-AttrCudaProcessBaselinePins -Pins $p; Close-AttrCudaProcessBaselinePins -Pins $p\n"
-                              "New-Object psobject -Property @{ ok = $p.ok; error = $p.error; state = $state; proof = $r.proof; reason = $r.reason; closed = $p.closed; version = $PSVersionTable.PSVersion.Major } | ConvertTo-Json -Compress\n",
+                              "$job = Enter-AttrCudaProcessJob; $alone = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle ([Diagnostics.Process]::GetCurrentProcess().SafeHandle) -WaitMs 2000; Close-AttrCudaProcessJob -Job $job\n"
+                              "New-Object psobject -Property @{ ok = $p.ok; error = $p.error; state = $state; proof = $r.proof; reason = $r.reason; closed = $p.closed; jobOk = $job.ok; jobError = $job.error; jobAlone = $alone.confirmed; jobClosed = $job.closed; version = $PSVersionTable.PSVersion.Major } | ConvertTo-Json -Compress\n",
                               encoding="ascii")
             proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -6021,6 +6024,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["state"], "pinned", got)
         self.assertEqual((got["proof"], got["reason"]), (True, "pinned-alive"), got)
         self.assertTrue(got["closed"], got)
+        self.assertTrue(got["jobOk"], got)
+        self.assertTrue(got["jobAlone"], got)
+        self.assertTrue(got["jobClosed"], got)
 
     def test_pin_both_call_sites_pin_after_the_listing_and_close_after_the_wait(self) -> None:
         """Static. The job opens its pins after the listing and before Process.Start, passes them to the snapshot, closes them after the tree wait and again in the outer finally.

@@ -2664,6 +2664,7 @@ function Initialize-VenueBoundedJobType {
     # The warm-up a caller runs once when it loads, never on a call's path (the runner after its DualVenueRunner import, Invoke-VenueChain.ps1 after its VenueChain import): takes hold of
     # the sibling DualVenueRunner.psm1 (the one already imported from that path, or imports it: about 0.4 s cold) and starts the compile. Idempotent; returns whether the job proof is
     # usable NOW. A runner module that cannot be had turns the job off for this process (the listing proof decides, as before).
+    Start-VenuePinNativeCompile   # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: the pins' native type too
     if ($script:VenueBoundedJobType -eq $false) { return $false }
     if ($null -eq $script:VenueDvRunner) {
         $path = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
@@ -2677,6 +2678,13 @@ function Initialize-VenueBoundedJobType {
 }
 # On a call's path: never imports and never waits; starts the compile if nothing has (a later call can use it), and is true only when the type is loaded and the runner module is held.
 function Test-VenueBoundedJobReady { (Start-VenueBoundedJobCompile) -and ($null -ne $script:VenueDvRunner) }
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4 (adversary A1 on b910eede): the baseline pins' native type, compiled the same way: on a background runspace, never on a call's path and never waited for
+# (Open-AttrCudaProcessBaselinePins under a bound refuses 'native-not-loaded' instead of compiling, so a cold first call has no pins: an unknown tree on the listing fallback, never a late one).
+$script:VenuePinNativeCompile = $null
+function Start-VenuePinNativeCompile {
+    if (-not $script:VenueProcessTreeHelpersLoaded -or $null -ne $script:VenuePinNativeCompile -or $null -ne ('AttrCudaWin32.ProcessPinNative2' -as [type])) { return }
+    try { $ps = [PowerShell]::Create(); [void]$ps.AddScript([string]${function:Initialize-AttrCudaProcessPinNative}); $script:VenuePinNativeCompile = [pscustomobject]@{ ps = $ps; async = $ps.BeginInvoke() } } catch { $script:VenuePinNativeCompile = $false }
+}
 # Test seam (module-private, never exported): the job's confirmation. A test replaces it in the module's scope to make a job read as never empty (an injected unconfirmed kill).
 # Production: poll the job's active count every 25 ms until the job is empty, never past -BoundMs on -Clock (the call's one cleanup budget); $true only for such a read inside the bound.
 function Wait-VenueBoundedJobEmpty {
@@ -2728,6 +2736,7 @@ function Invoke-VenueBoundedProcess {
         $script:VenueBaselinePins = $null
         $script:VenueBaseline = $null
         try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
+        Start-VenuePinNativeCompile   # r4: non-blocking; a later call can use it
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins open right after the listing, before the root starts (no listing: a not-ok set, so the snapshot is the typed unknown)
         try { $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaselinePins = $null }
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()

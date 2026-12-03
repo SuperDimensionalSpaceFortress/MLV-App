@@ -343,6 +343,13 @@ try {
     $exportPins = $null
     try { $exportPins = Open-AttrCudaProcessBaselinePins -Baseline $exportBaseline } catch { Write-JobTrace "step export baseline pins unavailable error=$([string]$_.CategoryInfo.Reason)" }
     try { $pinCensus = $exportPins.census; Write-JobTrace "step export baseline pins ok=$($exportPins.ok) pinned=$($pinCensus['pinned']) refused=$($pinCensus['refused']) kernel=$($pinCensus['kernel']) gone=$($pinCensus['gone']) mismatch=$($pinCensus['mismatch']) unverified=$($pinCensus['unverified']) error=$($exportPins.error)" } catch { }
+    # r4: this process enters a new job object just before it starts the root, so every process of the export tree is in the job from its first instruction. On a timeout the job's own list
+    # is the proof (only this process left = the whole tree is gone). The listing and its pins above are the fallback for a host that refuses the job: without administrator rights they can
+    # never clear the session's own csrss and winlogon, so every healthy kill read 48 there (measured on the hub, r2 and r3).
+    $exportJob = $null
+    try { $exportJob = Enter-AttrCudaProcessJob } catch { Write-JobTrace "step export job unavailable error=$([string]$_.CategoryInfo.Reason)" }
+    $exportInJob = try { ($exportJob.ok -is [bool]) -and $exportJob.ok } catch { $false }
+    try { Write-JobTrace "step export job ok=$($exportInJob) error=$($exportJob.error)" } catch { }
     $exportWatch = [Diagnostics.Stopwatch]::StartNew()
     $app = [Diagnostics.Process]::Start($psi)
     $timedOut = -not $app.WaitForExit([int]($ExportTimeoutSec * 1000))
@@ -355,14 +362,19 @@ try {
     $killConfirmed = $true
     if ($timedOut) {
         # r2 (sol r2 A3): the record before the kill is read under a 5 s CIM timeout (it was 20 s), so a slow provider delays the kill by seconds, not tens of seconds; no record is an unknown tree
-        $exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5 } catch { $null }
+        # r4: with the job entered no record is needed (the job lists the tree whatever the kill leaves), so the kill is not delayed by a scan; the record is the fallback's
+        $exportTree = $null
+        if (-not $exportInJob) { $exportTree = try { Get-AttrCudaProcessTreeSnapshot -RootProcessId $app.Id -Baseline $exportBaseline -Pins $exportPins -OperationTimeoutSec 5 } catch { $null } }
         try { $app.Kill($true) } catch { $killConfirmed = $false; Write-JobTrace "step export kill tree error=$([string]$_.CategoryInfo.Reason)"; try { $app.Kill() } catch { Write-JobTrace "step export kill root error=$([string]$_.CategoryInfo.Reason)" } }
         if (-not $app.WaitForExit(30000)) { $killConfirmed = $false }
-        $exportTreeGone = try { Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'tree-unknown: helper unavailable' } }
+        # r4: the job decides alone when it was entered: an unreadable job is an unconfirmed kill, never a reason to believe the weaker listing
+        if ($exportInJob) { $exportTreeGone = try { Wait-AttrCudaProcessJobEmpty -Job $exportJob -RootHandle $app.SafeHandle -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'job-unreadable: helper unavailable' } } }
+        if (-not $exportInJob) { $exportTreeGone = try { Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000 } catch { [pscustomobject]@{ confirmed = $false; survivors = @(); error = 'tree-unknown: helper unavailable' } } }
         if (-not $exportTreeGone.confirmed) { $killConfirmed = $false; Write-JobTrace "step export kill descendants unconfirmed reason=$($exportTreeGone.error) survivors=$(@($exportTreeGone.survivors) -join ',') pinFailed=$(try { @($exportTreeGone.pinFailed.Keys | Sort-Object | ForEach-Object { "$_=$($exportTreeGone.pinFailed[$_])" }) -join ',' } catch { '' })" }
     }
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins are released once the tree wait has returned (again, idempotently, in the outer finally)
     try { Close-AttrCudaProcessBaselinePins -Pins $exportPins } catch { }
+    try { Close-AttrCudaProcessJob -Job $exportJob } catch { }
     $exportWatch.Stop()
     $appExitCode = if ($timedOut) { $null } else { $app.ExitCode }
     Write-JobTrace "step export done timedOut=$timedOut exit=$appExitCode seconds=$([math]::Round($exportWatch.Elapsed.TotalSeconds, 1))"
@@ -430,6 +442,7 @@ try {
     exit $exitFor[$result]
 } finally {
     try { Close-AttrCudaProcessBaselinePins -Pins $exportPins } catch { }
+    try { Close-AttrCudaProcessJob -Job $exportJob } catch { }
     if ($OwnerClipDir) { Close-AttrCudaOwnerFootageWorkspace -Handles $ownerViewHandles -Views @($ownerViews) }
     try { [void](Remove-ExportOutput) } catch { Write-JobTrace "export output cleanup error=$([string]$_.CategoryInfo.Reason)" }
     try { [void](Remove-AttrCudaTree -TrustedRoot '__SCRATCH_ROOT__' -Path $pkgRoot -OwnedJournal $OwnerJournal) } catch { Write-JobTrace "package cleanup error=$([string]$_.CategoryInfo.Reason)" }
