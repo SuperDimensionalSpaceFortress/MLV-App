@@ -1028,6 +1028,65 @@ TEST(CdngSequenceExport, ATruncateFailureThatSeesASecondNameFailsTyped)
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
 }
 
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 2a283ffb A2): a write fails, the names read after the copy show one, and only
+ * then is the aside linked back to the final's name (seam stage 11, a real hard link before the cleanup). The cleanup
+ * still finds the final's name on the damaged file and takes it away: typed refusal, final absent, no partial. */
+TEST(CdngSequenceExport, AFinalNameLinkedBackAfterTheLastCheckIsStillTakenAway)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(11);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 2a283ffb A3): when the final's name is on the written file and cannot be
+ * taken away (seam stage 12: the move is refused, as an exhausted inode table or a Windows reader without delete sharing
+ * would), the commit does not claim the final was removed: it fails with the generic 1, and the final's name is still
+ * there. No partial is left. */
+TEST(CdngSequenceExport, AFinalNameThatCannotBeTakenAwayIsNotReportedRemoved)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(12);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_TRUE(QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+#ifdef Q_OS_UNIX
+/* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 2a283ffb A1): the same take-away where the aside's path is longer than
+ * PATH_MAX (the final's path fits): the names are compared folder-relative, so the final is still taken away. Compiled
+ * on Linux/macOS CI; run only where pipeline_tests runs on a POSIX host. */
+TEST(CdngSequenceExport, AFinalNameLinkedBackIsTakenAwayOnAPathLongerThanPathMax)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    QString deep = dir.path();
+    const int deepTarget = 4090 - 13; /* the final "<deep>/A_000000.dng" is then 4090 bytes, its aside over 4096 */
+    while( deep.toUtf8().size() + 1 + 250 + 2 <= deepTarget ) deep += QLatin1Char('/') + QString(250, QLatin1Char('a'));
+    const int filler = deepTarget - (int)deep.toUtf8().size() - 1;
+    if( filler < 1 || filler > 250 ) SKIP_TEST("cannot shape the deep folder");
+    deep += QLatin1Char('/') + QString(filler, QLatin1Char('b'));
+    if( !QDir().mkpath(deep) ) SKIP_TEST("cannot create the deep folder");
+    const QString finalPath = deep + QStringLiteral("/A_000000.dng");
+    replaceTestWriteFile(finalPath, "old final bytes");
+    ASSERT_TRUE(QFileInfo::exists(finalPath));
+    dngSetReplaceFailureForTesting(11);
+    ASSERT_EQ(DNG_COMMIT_FINAL_HAS_LINKS, replaceTestExport(QFile::encodeName(finalPath), "new frame"));
+    ASSERT_TRUE(!QFileInfo::exists(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(deep));
+}
+#endif
+
 #ifdef Q_OS_UNIX
 /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): a final this writer cannot open for writing is refused before it is
  * moved aside, so it never depends on the restore (which, where no atomic no-replace publication exists, keeps the
