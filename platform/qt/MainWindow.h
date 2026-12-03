@@ -896,6 +896,8 @@ private:
     playback_info_label::Toggles m_playbackInfoToggles;
     // r1 adversary A1: the rate the label shows, a snapshot written ONLY at the fps meter's 250 ms gate and its reset.
     double m_playbackInfoFpsShown = 0.0;
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the overlay's "DF on (N dropped)" run (GUI thread only; playbackHandling's Drop Frame branch adds).
+    playback_info_label::DropFrameRunCount m_dropFrameRun;
     bool m_playbackInfoInputsDirty = false;  // an info input changed while playing; flushPlaybackInfoIfDue relabels (r1 pass-3 A2)
     QElapsedTimer m_playbackInfoRelabelClock; // r2 A1: monotonic, restarted by every relabel; the deferred relabel's 250 ms gate
     bool m_playbackInfoRateWithdrawn = false; // r2 pass-2 A2: a measured rate was reset; the next overlay push repaints at once
@@ -2474,6 +2476,8 @@ private:
     // visible, and pushes only when a text or the overlay route changed.
     // r3: forceWithdrawal (only the fps meter's reset of a measured rate) skips the playing gate.
     void updatePlaybackInfoLabel( bool forceWithdrawal = false );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the dropped-frame run (Play start, a seek, a clip change, a DF toggle).
+    void restartDropFrameRunCount( bool armed );
     void flushPlaybackInfoIfDue( void );
     void settleLookLabelPaintIfOwed( void );   // INFO-2 r2 (pass 1 A7, pass 2 A1): the paint a stored playing label is owed when no frame comes
     // The one push of the look label (plus the info lines in fullscreen) to the status bar and the corner surfaces.

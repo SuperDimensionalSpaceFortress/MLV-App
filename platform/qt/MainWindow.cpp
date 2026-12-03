@@ -13091,6 +13091,8 @@ int MainWindow::openMlvForPreview(QString fileName)
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
     markClipOpenSucceeded();
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the Fast Open load replaces the clip without openMlv, so it ends the run too
+    restartDropFrameRunCount( false );
     return MLV_ERR_NONE;
 }
 
@@ -13424,6 +13426,8 @@ int MainWindow::openMlv( QString fileName )
 
     //Adapt slider to clip and move to position 0
     ui->horizontalSliderPosition->setValue( 0 );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new clip has no dropped-frame run (also when the slider was already at 0: no seek signal)
+    restartDropFrameRunCount( false );
     ui->horizontalSliderPosition->setMaximum( getMlvFrames( m_pMlvObject ) - 1 );
 
     //Restart timer
@@ -13760,6 +13764,8 @@ void MainWindow::playbackHandling(int timeDiff)
                 // LAPPED: the r9 fold marks a zero-lap correction wrapped, and skipping it lost the real step from correctedStart.
                 const bool dropFrameLapped = playback_frame_range::dropFrameTickLapped( dropFrameTick );
                 m_sourceAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );
+                // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the overlay's dropped count, from this tick alone (after the paced-hold clamp)
+                m_dropFrameRun.add( playback_frame_range::dropFrameTickSkippedFrames( dropFrameTick ) );
                 // r1 (sol r9 B1 + B2): a POSITION CORRECTION is recorded BEFORE the tick's laps, so the laps count as travel
                 // from it; the presentation that lands on it rebases the paint tracker (paintCreditHandOff) instead of
                 // crediting the move.
@@ -14197,6 +14203,7 @@ void MainWindow::initGui( void )
              {
                  invalidatePlaybackPrepForDisplayChange(
                      "playback-drop-frame-mode-change" );
+                 restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
              } );
 
@@ -17779,6 +17786,7 @@ void MainWindow::deleteSession()
 
     //Adapt slider to clip and move to position 0
     ui->horizontalSliderPosition->setValue( 0 );
+    restartDropFrameRunCount( false );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: no clip, no run
 
     //Set label
     drawFrameNumberLabel();
@@ -23267,6 +23275,8 @@ void MainWindow::on_horizontalSliderPosition_valueChanged(int position)
     {
         invalidatePlaybackPrepForDisplayChange( "playback-position-change" );
         invalidateGpuPreviewProcessingConfigCache();
+        // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a seek starts a new dropped-frame run (an engine move is internal or signal-blocked)
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );
     }
 
     // PLAYBACK-BACHELOR-PRESENT-JITTER-1: a slider move while playing that no engine path made (playbackHandling
@@ -34382,6 +34392,9 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     // Cut Out or a user stop) the presentations the meter has not stepped on yet still carry the Play's last valid interval, and the
     // step that follows consumes it (the next Play start drops whatever a Stop left).
     if( checked ) m_playbackFpsMeterSeenPresentedCount = m_playbackPresentedFrameCount;
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a Play starts a dropped-frame run at 0 ("DF on (0 dropped)") before the relabel below; a
+    // Stop keeps the last count on screen.
+    if( checked ) restartDropFrameRunCount( true );
     // r13 (adversary pass 15 A2 on 189dd4f9): a stall belongs to the Play it happened in. Kept across Stop -> Play, it made the
     // new Play's "--" relabel repaint the retained paused frame at once; a stall of this Play is set again after its own draw.
     m_playbackFramesStalled = false;
@@ -35368,6 +35381,8 @@ playback_info_label::Facts MainWindow::playbackInfoFacts( void )
     facts.clipFps = getMlvFramerate( m_pMlvObject );
     facts.playbackRate = getPlaybackFramerate();
     facts.dropFrame = ui->actionDropFrameMode->isChecked();
+    facts.dropCountKnown = m_dropFrameRun.armed;   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 (shown by the overlay only)
+    facts.droppedFrames = m_dropFrameRun.dropped;
     facts.dualIsoClip = llrpGetDualIsoValidity( m_pMlvObject ) != DISO_INVALID;
     // r1 adversary A2: with RAW corrections off llrawproc never runs, so the selected mode is not applied.
     // INFO-2 r2 (pass 1 A5): of the DISPLAYED image (the presented frame's own), never the live settings.
@@ -35492,6 +35507,17 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
                 .arg( playback_info_label::fieldsCsv( m_playbackInfoToggles ) )
                 .arg( bool01( m_lookLabelFullscreenShown ) ) );
     }
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-1: restart the overlay's dropped-frame run. While playing, the count reaches the overlay through the
+// existing fps gate (m_playbackInfoInputsDirty at <= 4 Hz, only while frames are presented), so nothing here relabels. One relabel
+// only when a STOPPED label that showed a count loses it (a seek, clip change or DF toggle while stopped); with no clip loaded the
+// clip paths relabel themselves (openMlv after it sets m_fileLoaded, deleteSession before its slider reset).
+void MainWindow::restartDropFrameRunCount( bool armed )
+{
+    const bool hadShown = m_dropFrameRun.armed;
+    m_dropFrameRun.restart( armed );
+    if( hadShown && !armed && !ui->actionPlay->isChecked() && m_fileLoaded ) updatePlaybackInfoLabel();
 }
 
 // LOOK-LABEL-PLAYBACK-INFO-1 r2 (adversary A1 on deeae9f4): the deferred (playing) relabel. Its gate is a monotonic clock restarted
