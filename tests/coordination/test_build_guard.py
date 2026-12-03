@@ -97,6 +97,7 @@ def box(tmp_path: Path) -> dict:
     return {
         "dir": tmp_path,
         "lock": tmp_path / "build-slot.lock",
+        "slot1": tmp_path / "build-slot-1.lock",  # BUILD-SLOT-SCALE-TO-HOST-1: the slot a build at N = 1 holds
         "exempt_log": tmp_path / "exempt.log",
         "marker": tmp_path / "ran.txt",
         "argv_echo": _write_argv_echo(tmp_path),
@@ -192,7 +193,7 @@ def test_memory_timeout_exits_3_with_the_typed_line_and_runs_nothing(box, low) -
     assert "BUILD_MEM_REFUSED" in done.stdout
     assert "need=6/8" in done.stdout
     assert not box["marker"].exists(), "a refused build must not start"
-    assert not box["lock"].exists(), "a memory refusal must not leave a slot behind"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "a memory refusal must not leave a slot behind"
 
 
 def test_exempt_reason_skips_the_memory_floor_and_is_logged(box) -> None:
@@ -253,7 +254,7 @@ def test_exempt_env_with_a_real_reason_skips_the_memory_floor(box) -> None:
 
 
 def test_exempt_build_still_takes_the_slot(box) -> None:
-    fragment = f"Write-Output \"held=$(Test-Path -LiteralPath '{box['lock']}')\""
+    fragment = f"Write-Output \"held=$(Test-Path -LiteralPath '{box['slot1']}')\""
     done = _guard(
         box,
         [LOW_PHYS],
@@ -263,7 +264,7 @@ def test_exempt_build_still_takes_the_slot(box) -> None:
     )
     assert done.returncode == 0, done.stdout + done.stderr
     assert "held=True" in done.stdout, "an exemption skips only the memory floor, never the slot"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 # --- job count ---------------------------------------------------------------------------------
@@ -820,7 +821,7 @@ def test_command_mode_delivers_the_job_count_as_one_quoted_token(box) -> None:
 def test_command_mode_returns_the_childs_exit_code_and_releases_the_slot(box) -> None:
     done = _guard(box, OK_MEMORY, [], [], ["-Command", "cmd /c exit 9"])
     assert done.returncode == 9, done.stdout + done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -835,14 +836,14 @@ def test_command_mode_returns_the_childs_exit_code_and_releases_the_slot(box) ->
 def test_command_mode_fails_when_the_fragment_fails_without_a_native_exit_code(box, fragment, reason) -> None:
     # BG-01: none of these touch LASTEXITCODE, so the guard used to report a failed build as exit 0.
     after = f"; Set-Content -LiteralPath '{box['marker']}' -Value ran -Encoding ascii"
-    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['lock']}'); "
+    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['slot1']}'); "
     done = _guard(box, OK_MEMORY, [], [], ["-Command", probe + fragment + after])
     assert done.returncode == 1, done.stdout + done.stderr
     assert "BUILD_GUARD_COMMAND_FAILED label=build" in done.stderr
     assert reason in done.stderr
     assert (box["dir"] / "held.txt").read_text(encoding="ascii").strip() == "True"
     assert not box["marker"].exists(), "the fragment must stop at its first failure"
-    assert not box["lock"].exists(), "the slot must be released after a failed fragment"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the slot must be released after a failed fragment"
 
 
 @pytest.mark.parametrize(
@@ -859,7 +860,7 @@ def test_command_mode_returns_native_exit_codes_unchanged(box, fragment, code) -
     done = _guard(box, OK_MEMORY, [], [], ["-Command", fragment])
     assert done.returncode == code, done.stdout + done.stderr
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -879,7 +880,7 @@ def test_command_mode_stops_at_the_first_failing_native_command(box, first, code
     done = _guard(box, OK_MEMORY, [], [], ["-Command", f"{first}; {second}"])
     assert done.returncode == code, done.stdout + done.stderr
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
     if code == 0:
         assert box["marker"].exists(), "a fragment with no failure must run to the end"
         return
@@ -902,7 +903,7 @@ def test_command_mode_fails_on_an_error_record_that_did_not_stop_the_fragment(bo
     assert "AFTER" in done.stdout
     assert "BUILD_GUARD_COMMAND_FAILED label=build lastNativeExit=0 errors=1" in done.stderr
     assert "BUILD_FAILED_CONTINUE" in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -918,7 +919,7 @@ def test_command_mode_does_not_invent_a_failure(box, fragment) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "AFTER" in done.stdout
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize(
@@ -949,7 +950,7 @@ def test_command_mode_adjudicates_every_way_out_of_the_fragment(box, fragment, c
     # were judged, so a failed build read as 0. fable r4: an error record before a failing native command
     # was dropped from the verdict. Every way out now reaches one verdict: a non-zero code is kept, error
     # records add the typed line (and turn a zero code into 1), and the slot is released on every path.
-    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['lock']}'); "
+    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['slot1']}'); "
     done = _guard(box, OK_MEMORY, [], [], ["-Command", probe + fragment])
     assert done.returncode == code, done.stdout + done.stderr
     typed_lines = [line for line in done.stderr.splitlines() if line.startswith("BUILD_GUARD_COMMAND_FAILED ")]
@@ -959,7 +960,7 @@ def test_command_mode_adjudicates_every_way_out_of_the_fragment(box, fragment, c
         if "BUILD_FAILED_EXIT" in fragment:
             assert "errors=1 " in typed_lines[0] and "BUILD_FAILED_EXIT" in typed_lines[0]
     assert (box["dir"] / "held.txt").read_text(encoding="ascii").strip() == "True"
-    assert not box["lock"].exists(), "the slot must be released on every way out of the fragment"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the slot must be released on every way out of the fragment"
 
 
 # BG-04 (sol r5): every way a native failure or error record can be observed and then masked, and where it
@@ -1034,7 +1035,7 @@ def test_command_mode_adjudicates_every_way_out_of_the_fragment(box, fragment, c
 def test_command_mode_never_lets_a_native_failure_be_masked(box, fragment, code, reason) -> None:
     # BG-04 (sol r5): a caught native failure followed by a native success read as 0. The first failing
     # native code now survives every masking shape in the table above, and the slot is released on each.
-    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['lock']}'); "
+    probe = f"Set-Content -LiteralPath '{box['dir'] / 'held.txt'}' -Value $(Test-Path -LiteralPath '{box['slot1']}'); "
     done = _guard(box, OK_MEMORY, [], [], ["-Command", probe + fragment])
     assert done.returncode == code, done.stdout + done.stderr
     typed_lines = [line for line in done.stderr.splitlines() if line.startswith("BUILD_GUARD_COMMAND_FAILED ")]
@@ -1045,13 +1046,13 @@ def test_command_mode_never_lets_a_native_failure_be_masked(box, fragment, code,
     if "CAUGHT" in fragment:
         assert "CAUGHT" in done.stdout, "the fragment's own catch still runs"
     assert (box["dir"] / "held.txt").read_text(encoding="ascii").strip() == "True"
-    assert not box["lock"].exists(), "the slot must be released on every way out of the fragment"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the slot must be released on every way out of the fragment"
 
 
 def test_command_mode_without_a_command_is_a_usage_error(box) -> None:
     done = _guard(box, OK_MEMORY, [], [], [])
     assert done.returncode == 2
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_library_mode_keeps_the_quoted_token_and_script_scope_results(box) -> None:
@@ -1060,15 +1061,17 @@ def test_library_mode_keeps_the_quoted_token_and_script_scope_results(box) -> No
         "param([string]$Guard, [string]$Echo, [string]$Py, [string]$Lock, [string]$Mem, [string]$Table)\n"
         ". $Guard -Library\n"
         "$opts = @{ LockPath = $Lock; MemoryProbeFile = $Mem; ProcessTableFile = $Table; HostLogicalProcessors = 32; PollSeconds = 0.2 }\n"
+        # BUILD-SLOT-SCALE-TO-HOST-1: the slot held is build-slot-1.lock beside the -LockPath given.
+        "$script:slotFile = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Lock), 'build-slot-1.lock')\n"
         "Invoke-BuildGuard -Label 'lib-test' -Options $opts -Action {\n"
         "    param($Jobs)\n"
         "    $script:seen = $Jobs\n"
         "    $script:out = @(& $Py $Echo \"-j$Jobs\" 2>&1 | ForEach-Object { [string]$_ })\n"
         "    $script:rc = $LASTEXITCODE\n"
-        "    $script:lockWhileBuilding = Test-Path -LiteralPath $Lock\n"
+        "    $script:lockWhileBuilding = Test-Path -LiteralPath $script:slotFile\n"
         "}\n"
         "Write-Output \"seen=$seen rc=$rc held=$lockWhileBuilding out=$($out -join '|')\"\n"
-        "Write-Output \"lockAfter=$(Test-Path -LiteralPath $Lock)\"\n",
+        "Write-Output \"lockAfter=$((Test-Path -LiteralPath $script:slotFile) -or (Test-Path -LiteralPath $Lock))\"\n",
         encoding="ascii",
     )
     done = _ps(
@@ -1121,7 +1124,7 @@ def test_slot_is_held_while_building_and_gone_afterwards(box) -> None:
     done = _guard(box, OK_MEMORY, [], [], ["-Command", fragment])
     assert done.returncode == 0, done.stdout + done.stderr
     assert "held=True legacy=False" in done.stdout
-    assert not slot.exists() and not box["lock"].exists()
+    assert not slot.exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_release_leaves_a_successors_lock_alone(box) -> None:
@@ -1210,7 +1213,7 @@ def test_reclaim_waits_for_the_slot_mutex(box) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "reclaiming stale build slot (owner-dead)" in done.stderr
     assert box["marker"].exists()
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_two_contenders_for_one_stale_slot_admit_exactly_one_owner(box) -> None:
@@ -1252,7 +1255,7 @@ def test_two_contenders_for_one_stale_slot_admit_exactly_one_owner(box) -> None:
     admitted = [n for n in (1, 2) if (box["dir"] / f"admitted-{n}.txt").exists()]
     assert len(admitted) == 1, outs
     assert sum("BUILD_SLOT_BUSY" in out for out, _ in outs) == 1, outs
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_stale_lock_with_a_dead_owner_is_reclaimed(box) -> None:
@@ -1261,7 +1264,7 @@ def test_stale_lock_with_a_dead_owner_is_reclaimed(box) -> None:
     assert done.returncode == 0, done.stdout + done.stderr
     assert "reclaiming stale build slot (owner-dead)" in done.stderr
     assert box["marker"].exists()
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_expired_lock_is_reclaimed_even_when_its_owner_pid_is_alive(box) -> None:
@@ -1624,7 +1627,7 @@ def test_heavy_slot_is_outermost_and_the_build_exit_passes_through(box) -> None:
     stamp = box["dir"] / "built-at.txt"
     fragment = (
         f"Set-Content -LiteralPath '{stamp}' -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ascii; "
-        f"Write-Output \"held=$(Test-Path -LiteralPath '{box['lock']}')\"; cmd /c exit 9"
+        f"Write-Output \"held=$(Test-Path -LiteralPath '{box['slot1']}')\"; cmd /c exit 9"
     )
     done = _heavy(box, "run", ["-Command", fragment])
     assert done.returncode == 9, done.stdout + done.stderr
@@ -1639,7 +1642,7 @@ def test_heavy_slot_is_outermost_and_the_build_exit_passes_through(box) -> None:
     assert call["expectSha"] == _stub_sha() and call["expectKeeper"] == "1"
     # Outermost: the holder (heavy-slot's child) started before the build ran and ended after it.
     assert call["childStart"] < stamp.read_text(encoding="ascii").strip() < call["childEnd"]
-    assert not Path(argv[sep - 1]).exists() and not box["lock"].exists()
+    assert not Path(argv[sep - 1]).exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_each_call_gets_a_fresh_exit_file(box) -> None:
@@ -1656,7 +1659,7 @@ def test_a_marked_75_is_a_requeue_never_a_build_failure(box) -> None:
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=75 ticket=stub-" in done.stdout
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK" not in done.stdout
     assert "BUILD_GUARD_COMMAND_FAILED" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built or held without the heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built or held without the heavy slot"
 
 
 @pytest.mark.parametrize(
@@ -1753,7 +1756,7 @@ def test_a_pin_mismatch_refuses_before_anything_runs(box) -> None:
     assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=pin-mismatch" in done.stdout
     assert f"expected={PINNED_HEAVY_SLOT_SHA} actual={_stub_sha()}" in done.stdout
     assert _stub_calls(box) == [], "heavy-slot is never called"
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 # --- STAGE-BUILD-HEAVY-SLOT-TIMEOUT-LOSES-TURN-1: a staging build's wait is bounded by its driver's deadline -------------
@@ -2824,7 +2827,7 @@ def test_a_ready_file_from_a_holder_that_already_exited_is_a_requeue(box) -> Non
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=0 ticket=stub-" in done.stdout, done.stdout + done.stderr
     assert "reason=holder-exited-after-ready" in done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
     assert list((box["dir"] / "heavy-slot").iterdir()) == []
 
 
@@ -2931,7 +2934,7 @@ def test_heavy_slots_own_pin_mismatch_refuses_before_the_build(box) -> None:
     done = _heavy(box, "pinwarn", ["-Command", _marker_command(box)])
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REFUSED label=build reason=pin-mismatch-at-run" in done.stdout
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
     [call] = _stub_calls(box)
     assert call["childEnd"], "the slot was given back before the refusal"
 
@@ -2947,7 +2950,7 @@ def test_a_ready_file_from_an_ended_holder_is_a_requeue_while_heavy_slot_still_r
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=0 ticket=stub-" in done.stdout
     assert "reason=holder-exited-after-ready" in done.stdout
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_string_wait_is_numeric_in_the_hung_tool_bound(box) -> None:
@@ -2969,7 +2972,7 @@ def test_an_unreadable_heavy_slot_log_at_admission_fails_closed(box) -> None:
     done = _heavy(box, "locklog", ["-Command", _marker_command(box)])
     assert done.returncode == 1, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code=1 reason=heavy-slot log unreadable at admission" in done.stdout
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
     [call] = _stub_calls(box)
     assert call["childEnd"], "the slot was given back"
 
@@ -3048,7 +3051,7 @@ def test_a_heavy_slot_lost_while_waiting_for_memory_is_a_requeue_before_the_acti
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build code=0 ticket=stub-" in done.stdout, done.stdout + done.stderr
     assert "reason=holder-exited-before-action" in done.stdout
     assert "HEAVY_SLOT_LOST_DURING_ACTION" not in done.stdout + done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
     assert list((box["dir"] / "heavy-slot").iterdir()) == []
 
 
@@ -3086,7 +3089,7 @@ def test_a_ready_file_whose_slot_owner_died_is_no_admission(box) -> None:
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout, done.stdout + done.stderr
     assert re.search(r"reason=(slot-owner|holder)-exited-after-ready", done.stdout), done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built on a slot whose owner is gone"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built on a slot whose owner is gone"
     assert "holder-ended=True" in done.stdout, "the orphaned holder is stopped while the host lives on"
 
 
@@ -3106,7 +3109,7 @@ def test_a_heavy_slot_lost_during_the_process_census_is_a_requeue_before_the_act
     assert "heavy-slot: admitted" in done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout and "reason=holder-exited-before-action" in done.stdout, done.stdout + done.stderr
     assert "HEAVY_SLOT_LOST_DURING_ACTION" not in done.stdout + done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
 
 
 def test_a_holder_that_outlived_its_slot_owner_still_sees_the_release(box) -> None:
@@ -3188,7 +3191,7 @@ def test_a_partly_written_ready_file_never_skips_the_owner_check(box) -> None:
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout, done.stdout + done.stderr
     assert "reason=slot-owner-exited-after-ready" in done.stdout, done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built before the owner line is read"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built before the owner line is read"
 
 
 def test_a_complete_ready_file_that_does_not_parse_is_could_not_check(box) -> None:
@@ -3199,7 +3202,7 @@ def test_a_complete_ready_file_that_does_not_parse_is_could_not_check(box) -> No
     assert done.returncode == 1, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code=1 reason=ready file unreadable" in done.stdout, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE" not in done.stdout and "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 @pytest.mark.parametrize("final", ["none", "empty"])
@@ -3212,7 +3215,7 @@ def test_an_incomplete_ready_file_left_by_an_ended_heavy_slot_is_could_not_check
     assert "BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code=1 reason=ready file incomplete (heavy-slot exit 1)" in done.stdout, \
         done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE" not in done.stdout and "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
     # r8 (3e68ca85-A1): the partial record's written holder line names a holder that has ended, so everything goes; an empty
     # one names nobody, so nothing proves its holder gone and the stop file stays.
     left = sorted(p.suffix for p in (box["dir"] / "heavy-slot").iterdir())
@@ -3359,7 +3362,7 @@ def test_a_slot_owner_whose_start_time_is_not_the_exported_one_is_no_admission(b
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout, done.stdout + done.stderr
     assert re.search(r"reason=(slot-owner|holder)-exited-after-ready", done.stdout), done.stdout
     assert "heavy-slot: admitted" not in done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_slot_lost_while_the_admitted_line_is_written_is_a_requeue_before_the_action(box) -> None:
@@ -3378,7 +3381,7 @@ def test_a_slot_lost_while_the_admitted_line_is_written_is_a_requeue_before_the_
     assert done.returncode == 3, done.stdout + done.stderr
     assert "BUILD_HEAVY_SLOT_REQUEUE label=build " in done.stdout and "reason=holder-exited-before-action" in done.stdout, done.stdout + done.stderr
     assert "HEAVY_SLOT_LOST_DURING_ACTION" not in done.stdout + done.stderr
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built without a live heavy slot"
 
 
 # r10 (sol r9 B1, row 8): the loss label follows whether the action started. Every release reached before the action (the
@@ -3418,7 +3421,7 @@ def test_a_holder_lost_before_the_memory_deadline_refusal_is_not_lost_during_the
     _assert_lost_before_the_action(box, done)
     assert "BUILD_MEM_REFUSED label=build freePhysGB=0 freeCommitGB=0" in done.stdout, done.stdout
     assert done.stdout.index("BUILD_HEAVY_SLOT_REQUEUE") < done.stdout.index("BUILD_MEM_REFUSED"), "the slot goes back first"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
     assert list((box["dir"] / "heavy-slot").iterdir()) == []
 
 
@@ -3447,7 +3450,7 @@ def test_a_throw_before_the_action_with_the_holder_gone_is_not_lost_during_the_a
     )
     assert "caught=census exploded" in done.stdout, done.stdout + done.stderr
     _assert_lost_before_the_action(box, done)
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_holder_lost_before_a_path_refusal_is_not_lost_during_the_action(box) -> None:
@@ -3863,7 +3866,7 @@ def test_a_wait_the_hung_tool_bound_cannot_hold_is_refused_before_heavy_slot_sta
     assert _stub_calls(box) == [], "heavy-slot is never started"
     hs = box["dir"] / "heavy-slot"
     assert not hs.exists() or list(hs.iterdir()) == []
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_the_hung_tool_bound_is_monotonic() -> None:
@@ -3945,7 +3948,7 @@ def test_a_marker_of_any_shape_is_a_typed_verdict_in_a_strict_mode_host(box, sha
         assert done.returncode == code, out
         assert f"BUILD_HEAVY_SLOT_COULD_NOT_CHECK label=build code={code} reason=" in done.stdout, out
         assert "BUILD_HEAVY_SLOT_REQUEUE" not in done.stdout, out
-    assert not box["marker"].exists() and not box["lock"].exists(), "nothing is built on a marker verdict"
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists(), "nothing is built on a marker verdict"
 
 
 def test_a_foreign_marker_in_a_strict_mode_host_is_refused_as_foreign(box) -> None:
@@ -3984,7 +3987,8 @@ def test_the_other_json_records_read_in_a_strict_mode_host_never_throw(box, text
     out = done.stdout + done.stderr
     assert "threw=" not in done.stdout, out
     if text != "null":
-        assert "fresh acquired=False held=lock-being-written" in done.stdout, out
+        # BUILD-SLOT-SCALE-TO-HOST-1: -LockPath is the legacy lock, counted as one slot in use while it is being written.
+        assert "fresh acquired=False held=1 of 1 slots in use: legacy lock-being-written" in done.stdout, out
     assert "old acquired=True" in done.stdout, out
     assert "mem=0/0" in done.stdout and "jobs=4" in done.stdout, out
 
@@ -4090,7 +4094,7 @@ def test_an_undrained_full_stderr_never_keeps_the_heavy_slot(box) -> None:
     assert released, f"the heavy slot was still held {_RELEASE_BOUND_S} s after launch behind an undrained stderr"
     assert took < _RELEASE_BOUND_S
     assert code == 0, "the guard stayed blocked on its own diagnostics after the release"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_an_undrained_full_stdout_gives_the_heavy_slot_back_before_the_refusal(box) -> None:
@@ -4106,7 +4110,7 @@ def test_an_undrained_full_stdout_gives_the_heavy_slot_back_before_the_refusal(b
     assert released, "the heavy slot was still held while the refusal line waited on an undrained stdout"
     assert guard.returncode == 3, out
     assert "BUILD_MEM_REFUSED label=build freePhysGB=0 freeCommitGB=0" in out, out
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 # r8 (adversary 3e68ca85-A2): an ancestor that holds a heavy slot (it exported HEAVY_SLOT_HELD) keeps it until this guard
@@ -4131,7 +4135,7 @@ def test_a_refusal_under_an_ancestor_slot_never_waits_on_an_undrained_stdout(box
     finally:
         _release_pipe(pipe, guard)
     assert code == want, f"the {refusal} refusal waited on an undrained stdout while an ancestor held the machine heavy slot"
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 def _open_exclusive(path: Path):
@@ -4435,7 +4439,7 @@ def test_an_allscope_caller_preference_never_suppresses_the_release(box, setup, 
     assert "did not end within 60 s of release" not in out, out
     assert "stop file not written" not in out, out
     assert "What if:" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
     assert _stub_calls(box)[0]["childEnd"]
 
@@ -4489,7 +4493,7 @@ def test_an_action_that_locks_an_allscope_preference_never_skips_a_release(box, 
     assert "released=True" in done.stdout, out
     assert "did not end within 60 s of release" not in out, out
     assert "What if:" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
     assert _stub_calls(box)[0]["childEnd"]
 
@@ -4550,7 +4554,7 @@ def test_an_action_that_locks_error_action_preference_never_skips_the_build_slot
     assert "built=4" in done.stdout, out
     assert "caught=" not in done.stdout, out
     assert "released=True" in done.stdout, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4581,7 +4585,7 @@ def test_an_action_that_locks_allscope_defaults_never_changes_the_release(box, l
     assert "after defaults=Remove-Item:Exclude,Set-Content:PassThru" in done.stdout, f"the caller's defaults come back unchanged\n{out}"
     assert "released=True" in done.stdout, out
     assert "did not end within 60 s of release" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4608,7 +4612,7 @@ def test_an_action_that_installs_read_only_defaults_never_changes_the_release(bo
     assert "count=1 values=ACTION" in done.stdout, f"the action's output is exactly the action's\n{out}"
     assert "released=True" in done.stdout, out
     assert "did not end within 60 s of release" not in out, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4633,7 +4637,7 @@ def test_read_only_get_variable_defaults_never_lose_the_callers_exit_code(box, s
     assert "caught=" not in done.stdout, out
     assert "returned=ACTION code=7" in done.stdout, out
     assert "stop file not written" in done.stderr, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
 
 
 @pytest.mark.parametrize("strict", [False, True], ids=["non-strict", "strict"])
@@ -4676,7 +4680,7 @@ def test_read_only_get_content_defaults_never_keep_the_build_slot_lock(box) -> N
     assert "returned=ACTION" in done.stdout, out
     assert "build slot not released" not in out, out
     assert "released=True" in done.stdout, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
     assert list((box["dir"] / "heavy-slot").iterdir()) == [], "every lease file is deleted on release"
 
 
@@ -4721,7 +4725,7 @@ def test_a_locked_lastexitcode_in_a_library_action_keeps_the_release_warning_onl
     assert "caught=" not in done.stdout, out
     assert "returned=ACTION code=7" in done.stdout, out
     assert "stop file not written" in done.stderr, out
-    assert not box["lock"].exists(), "the build slot's lock is deleted on release"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot's lock is deleted on release"
 
 
 # r11 (sol r10 B2): the admission wait slept a whole -PollSeconds while it held the machine heavy slot, so PollSeconds=3600 with
@@ -4805,7 +4809,7 @@ def _assert_refused_after_the_deadline(box: dict, done: subprocess.CompletedProc
     assert _LATE in done.stdout, out
     assert not box["marker"].exists(), "no action starts after the admission deadline"
     assert "[build-guard] admitted label=" not in done.stderr, out
-    assert not box["lock"].exists(), "the build slot taken after the deadline is given back"
+    assert not box["slot1"].exists() and not box["lock"].exists(), "the build slot taken after the deadline is given back"
     if not slots:
         assert _stub_calls(box) == [], "-NoSlot takes no machine slot"
         return
@@ -4959,7 +4963,7 @@ def test_an_allscope_error_action_preference_comes_back_on_the_build_slot_path(b
     assert "ACTION_PREF=Continue" in done.stdout, out
     assert "ACTION_TAIL" in done.stdout, out
     assert "CALLER_AFTER=Continue" in done.stdout, out
-    assert not box["lock"].exists()
+    assert not box["slot1"].exists() and not box["lock"].exists()
 
 
 # r9 class guard (2ab4b1b6-A1 siblings :887 :888, which no input reaches once :868/:869 resolve): no function the guard runs
@@ -5024,7 +5028,7 @@ def test_a_closed_output_reader_still_gives_the_typed_verdict(box, stream) -> No
         os.close(write_fd)
     assert guard.wait(timeout=90) == code
     assert _released_within(box, 5)
-    assert not box["marker"].exists() and not box["lock"].exists()
+    assert not box["marker"].exists() and not box["slot1"].exists() and not box["lock"].exists()
 
 
 def test_a_drained_stderr_keeps_every_guard_line_in_order(box) -> None:
@@ -5212,8 +5216,8 @@ def test_the_hung_tool_clock_starts_before_any_diagnostic_line() -> None:
 # cmdlets write while a slot is held is rendered by the host, synchronously, to stderr, past the bounded writer. Command mode
 # runs Invoke-BuildGuard under the default Continue, so a full undrained stderr blocked the release before the heavy-slot stop.
 def _hold_lock_fragment(box: dict) -> str:
-    # The action leaves build-slot.lock open with FileShare.Read (no Delete share), so the release cannot delete it.
-    return f"$global:BuildGuardR7Hold = [IO.File]::Open('{box['lock']}', 'Open', 'Read', 'Read'); exit 0"
+    # The action leaves build-slot-1.lock (its own slot) open with FileShare.Read (no Delete share), so the release cannot delete it.
+    return f"$global:BuildGuardR7Hold = [IO.File]::Open('{box['slot1']}', 'Open', 'Read', 'Read'); exit 0"
 
 
 def test_a_build_slot_that_cannot_be_deleted_never_keeps_the_heavy_slot_behind_an_undrained_stderr(box) -> None:
@@ -5278,7 +5282,7 @@ def test_the_slot_functions_write_no_error_record_under_continue(box) -> None:
         assert re.search(rf"^{what} errors=0 ", done.stdout, re.M), out
     assert re.search(r"^memory-empty errors=0 value=CommitGB=0;PhysGB=0", done.stdout, re.M), out
     assert re.search(r"^jobs-empty errors=0 value=.*Jobs=4", done.stdout, re.M), out
-    assert re.search(r"^stale-held errors=0 value=Acquired=False;Held=stale-lock-not-removed", done.stdout, re.M), out
+    assert re.search(r"^stale-held errors=0 value=Acquired=False;Held=1 of 1 slots in use: legacy stale-lock-not-removed", done.stdout, re.M), out
     assert re.search(r"^memory errors=0 value=CommitGB=0;PhysGB=0", done.stdout, re.M), out
     assert re.search(r"^jobs errors=0 value=.*Jobs=4", done.stdout, re.M), out
     # A mutex name taken by another kernel object refuses admission: it throws past the acquire (the caller's finally
