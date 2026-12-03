@@ -3355,3 +3355,78 @@ TEST(PlaybackInfoLabel, DfCountR1A1TransportStopKeepsThePlayingRunsCount)
     ASSERT_TRUE(run.armed);
     ASSERT_EQ(static_cast<qint64>(8), run.dropped);
 }
+
+// r2 (adversary pass 3 A1 on ca3839a6, introduced major): 24 fps clip, DF on, playing fullscreen with FPS/DF shown and stable
+// presentation inputs, frames presented 800 ms apart. The fps meter resets after every > 500 ms gap, so its 250 ms gate never marks
+// the label dirty; the drop-frame tick lands on 127 from 125.992 and adds one drop, yet refreshPlaybackInfoOnInputChange (run by
+// every presented frame) compared equal because the count was not in its key, and the overlay kept "DF on (0 dropped)". The key
+// carries the run (armed, dropped): a presented frame whose count changed marks the info dirty, and the one 250 ms gate relabels.
+// Presentation-driven only: playbackHandling gains nothing, and a stall (no presented frame) adds no paint.
+TEST(PlaybackInfoLabel, DfCountR2A1APresentedFrameWhoseCountGrewRelabelsThroughTheGate)
+{
+    // the adversary's row on the policy: the count grows 0 -> 1 in an armed run; the overlay text changes, the twin does not
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    playback_info_label::Facts before = ownerFacts();
+    before.dropFrame = true;
+    before.dropCountKnown = run.armed;
+    before.droppedFrames = run.dropped;
+    run.add(playback_frame_range::dropFrameTickSkippedFrames(
+        playback_frame_range::advanceDropFrameTick(125.992, 1.008, 1, 10000, true, false)));
+    ASSERT_EQ(static_cast<qint64>(1), run.dropped);
+    playback_info_label::Facts after = before;
+    after.dropCountKnown = run.armed;
+    after.droppedFrames = run.dropped;
+    const playback_info_label::Toggles toggles;
+    ASSERT_TRUE(toggles.fps);
+    ASSERT_TRUE(playback_info_label::compose(before, toggles, true).contains(QStringLiteral("DF on (0 dropped)")));
+    ASSERT_TRUE(playback_info_label::compose(after, toggles, true).contains(QStringLiteral("DF on (1 dropped)")));
+    // the twin stays count-free: the key's new fields relabel the overlay only
+    ASSERT_TRUE(playback_info_label::compose(before, toggles, false) == playback_info_label::compose(after, toggles, false));
+    ASSERT_FALSE(playback_info_label::compose(after, toggles, false).contains(QStringLiteral("dropped")));
+
+    // the relabel key (MainWindow.h) carries the run and compares it
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    const int structAt = header.indexOf(QStringLiteral("struct PlaybackInfoInputs"));
+    ASSERT_TRUE(structAt >= 0);
+    const int structEnd = header.indexOf(QStringLiteral("PlaybackInfoInputs m_playbackInfoInputs;"), structAt);
+    ASSERT_TRUE(structEnd > structAt);
+    const QString key = header.mid(structAt, structEnd - structAt);
+    ASSERT_TRUE(key.contains(QStringLiteral("bool dropCountArmed = false;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("qint64 droppedFrames = 0;")));
+    ASSERT_TRUE(key.contains(QStringLiteral("dropCountArmed == o.dropCountArmed")));
+    ASSERT_TRUE(key.contains(QStringLiteral("droppedFrames == o.droppedFrames")));
+
+    // the refresh sets them from the same run the facts read, before its equality return
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString refresh = functionBody(source, QStringLiteral("void MainWindow::refreshPlaybackInfoOnInputChange("));
+    ASSERT_FALSE(refresh.isEmpty());
+    const int equalAt = refresh.indexOf(QStringLiteral("if( inputs == m_playbackInfoInputs ) return;"));
+    ASSERT_TRUE(equalAt >= 0);
+    const int armedAt = refresh.indexOf(QStringLiteral("inputs.dropCountArmed = m_dropFrameRun.armed;"));
+    const int droppedAt = refresh.indexOf(QStringLiteral("inputs.droppedFrames = m_dropFrameRun.dropped;"));
+    ASSERT_TRUE(armedAt >= 0);
+    ASSERT_TRUE(droppedAt >= 0);
+    ASSERT_TRUE(armedAt < equalAt);
+    ASSERT_TRUE(droppedAt < equalAt);
+    const QString facts = functionBody(source, QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts( void )"));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.dropCountKnown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.droppedFrames = m_dropFrameRun.dropped;")));
+    // while playing a changed key only marks the info dirty (the one 250 ms gate relabels, <= 4 Hz); never a direct relabel
+    const int playingAt = refresh.indexOf(QStringLiteral("if( ui->actionPlay->isChecked() ) { m_playbackInfoInputsDirty = true; return; }"));
+    ASSERT_TRUE(playingAt > equalAt);
+    ASSERT_FALSE(refresh.contains(QStringLiteral("updatePlaybackInfoLabel( true )")));
+    // every presented frame runs the refresh (presentation-driven), and the timer tick flushes the dirty info when due
+    const QString presented = functionBody(source, QStringLiteral("void MainWindow::recordPresentedFrame("));
+    ASSERT_TRUE(presented.contains(QStringLiteral("refreshPlaybackInfoOnInputChange( gpuPlaybackPipelineStatus, m_playbackInfoInputs.scopeCaveat );")));
+    const QString tick = functionBody(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
+    ASSERT_TRUE(tick.contains(QStringLiteral("flushPlaybackInfoIfDue();")));
+    ASSERT_TRUE(playback_info_label::deferredRelabelDue(true, true, 250));
+    ASSERT_FALSE(playback_info_label::deferredRelabelDue(true, true, 249));
+    ASSERT_TRUE(playback_info_label::deferredRelabelDue(true, false, 0));
+    // nothing added to playbackHandling: it only adds to the run (no relabel, no dirty flag, no key write)
+    const QString handling = functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    ASSERT_FALSE(handling.contains(QStringLiteral("refreshPlaybackInfoOnInputChange")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("m_playbackInfoInputs")));
+    ASSERT_EQ(1, static_cast<int>(handling.count(QStringLiteral("m_dropFrameRun"))));
+}
