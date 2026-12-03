@@ -617,12 +617,13 @@ int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int ama
         interp_method, amaze_admitted, LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE);
 }
 
-/* DUALISO-GPU-AMAZE-RECON-CUDA-1: MLVAPP_GPU_EXPORT_AMAZE=0 is the kill switch (anything else, or
- * unset, leaves AMaZE admissible). Read per frame: the export reads its other switches per frame. */
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: MLVAPP_GPU_EXPORT_AMAZE is the kill switch. r5 (fable/opus r4
+ * note): it trips on the same false spellings as MLVAPP_GPU_EXPORT ("0", "false", "FALSE", "False");
+ * unset or empty leaves AMaZE admissible. Read per frame: the export reads its other switches per frame. */
 static int llrawproc_gpu_export_amaze_env_allows(void)
 {
     const char * v = getenv("MLVAPP_GPU_EXPORT_AMAZE");
-    return !(v && strcmp(v, "0") == 0);
+    return !v || !*v || llrawproc_env_truthy_value(v);
 }
 
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
@@ -1556,8 +1557,10 @@ static int llrawproc_fake_gpu_backend_set_amaze_frame(igpu_recon_backend * b,
                                                    "fake:set_amaze_frame");
         return injected_rc;
     }
+    /* r5 (sol r4 B2): the backend's AMaZE floor too (igpu_recon.h IGPU_RECON_AMAZE_MIN_DIM). */
     if(!frame || !frame->red || !frame->green || !frame->blue || !frame->squeezed
-     || !frame->fullres_mask || w <= 0 || h <= 0
+     || !frame->fullres_mask
+     || w < IGPU_RECON_AMAZE_MIN_DIM || h < IGPU_RECON_AMAZE_MIN_DIM
      || frame->plane_rows != h || frame->plane_stride < w + 2)
     {
         return -1;
@@ -1593,6 +1596,49 @@ static int llrawproc_fake_gpu_backend_set_amaze_frame(igpu_recon_backend * b,
     g_llrawproc_fake_gpu_backend_amaze_mask_generation = frame->fullres_mask_generation;
     g_llrawproc_fake_gpu_backend_amaze_frame_pending = 1;
     return 0;
+}
+
+/* r5 (sol r4 B2) test-only: calls the fake's set_amaze_frame directly, as a direct-ABI caller would
+ * (the export prepare's own 33 x 33 guard never lets a small frame reach it), on a width x height clip
+ * with otherwise valid planes (stride width + 2, plane_rows height, squeezed[y] = y). Returns the
+ * setter's rc (-2 when the test buffers cannot be allocated); *armed is 1 when a frame was left
+ * pending. The fake's clip and frame are restored before it returns. */
+int llrpFakeGpuBackendSetAmazeFrameGeometryForTesting(int width, int height, int * armed);
+int llrpFakeGpuBackendSetAmazeFrameGeometryForTesting(int width, int height, int * armed)
+{
+    const igpu_recon_clip_t saved_clip = g_llrawproc_fake_gpu_backend_clip;
+    const int stride = width + 2;
+    const size_t cells = (width > 0 && height > 0) ? (size_t)stride * (size_t)height : 1;
+    float * plane = (float *)calloc(cells, sizeof(float));
+    int * squeezed = (int *)calloc(height > 0 ? (size_t)height : 1, sizeof(int));
+    uint8_t * mask = (uint8_t *)calloc((size_t)1 << 20, 1);
+    igpu_recon_amaze_frame_t frame;
+    int rc = -2;
+    int i;
+    if(armed) *armed = 0;
+    if(plane && squeezed && mask)
+    {
+        for(i = 0; i < height; ++i) squeezed[i] = i;
+        g_llrawproc_fake_gpu_backend_clip.width = width;
+        g_llrawproc_fake_gpu_backend_clip.height = height;
+        memset(&frame, 0, sizeof(frame));
+        frame.red = plane;
+        frame.green = plane;
+        frame.blue = plane;
+        frame.squeezed = squeezed;
+        frame.plane_stride = stride;
+        frame.plane_rows = height;
+        frame.fullres_mask = mask;
+        frame.fullres_mask_generation = 1;
+        rc = llrawproc_fake_gpu_backend_set_amaze_frame(NULL, &frame);
+        if(armed) *armed = g_llrawproc_fake_gpu_backend_amaze_frame_pending;
+        llrawproc_fake_gpu_backend_free_amaze_frame();
+    }
+    g_llrawproc_fake_gpu_backend_clip = saved_clip;
+    free(plane);
+    free(squeezed);
+    free(mask);
+    return rc;
 }
 
 static int llrawproc_fake_gpu_backend_abi_version(igpu_recon_backend * b)

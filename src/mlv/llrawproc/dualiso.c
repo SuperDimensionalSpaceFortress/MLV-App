@@ -7808,22 +7808,8 @@ int diso_prepare_gpu_export_recon_state(struct raw_info raw_info,
     {
         DUALISO_GPU_EXPORT_PREP_RETURN(0);
     }
-    if (staged_auto_correction == -2)
-    {
-        size_t checked_sample_capacity = 0;
-        size_t checked_highlight_capacity = 0;
-        int checked_first_sample_y = 0;
-        if (!dualiso_checked_histogram_geometry(w,
-                                                h,
-                                                raw_info.active_area.y1,
-                                                &checked_full20_pixels,
-                                                &checked_sample_capacity,
-                                                &checked_highlight_capacity,
-                                                &checked_first_sample_y))
-        {
-            DUALISO_GPU_EXPORT_PREP_RETURN(0);
-        }
-    }
+    /* r5 (opus r4 note): no histogram-geometry check here. auto_correction == -2 was refused
+     * above, so the copy of diso_get_full20bit's -2 block that stood here could never run. */
 
     int is_bright[4];
     double stage_start = mlv_stage_timing_now();

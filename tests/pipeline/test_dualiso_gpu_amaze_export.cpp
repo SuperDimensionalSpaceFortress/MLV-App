@@ -74,6 +74,8 @@ extern "C" int llrpGpuExportLastMismatchFirstGpuForTesting(void);
 extern "C" int llrpGpuExportLastMismatchMaxAbsForTesting(void);
 // DUALISO-GPU-AMAZE-RECON-CUDA-1: the same, with AMaZE admitted (1) or not (0).
 extern "C" int llrpGpuExportReconStateSkipCodeAdmittedForTesting(int interp_method, int amaze_admitted);
+// r5 (sol r4 B2): the fake's set_amaze_frame, called directly on a width x height clip.
+extern "C" int llrpFakeGpuBackendSetAmazeFrameGeometryForTesting(int width, int height, int * armed);
 
 namespace
 {
@@ -81,6 +83,8 @@ namespace
 constexpr std::size_t kLutCount = std::size_t(1) << 20;          // DUALISO_RAW2EV_LUT_COUNT, mask size
 constexpr std::size_t kEv2RawCount = std::size_t(24) * 65536;    // DUALISO_EV2RAW_LUT_COUNT
 constexpr int kSkipUnsupportedInterpolation = 13;                // LLRP_GPU_EXPORT_SKIP_UNSUPPORTED_INTERPOLATION
+constexpr int kSkipMissingReconState = LLRP_GPU_EXPORT_SKIP_MISSING_RECON_STATE;
+constexpr int kSkipInvalidReconState = LLRP_GPU_EXPORT_SKIP_INVALID_RECON_STATE;
 
 // ---- direct (dualiso-level) fixtures: the oracle closed form of tools/gpu/oracle/vectors -----------
 
@@ -165,6 +169,8 @@ struct AmazeExportOptions
     int cores = 0;                      // setMlvCpuCores, 0 = the fixture's default
     int inject_amaze_cuda_code = 0;     // r2 adversary A2: the fake's set_amaze_frame fails noting this code
     int inject_run_after_output_rc = 0; // r2 adversary 92af8544 A1: the fake writes its output, then fails
+    int fullres = FR_ON;                // r5 (sol r4 B1): AMaZE companions that keep a frame ineligible
+    int chroma = CS_OFF;
 };
 
 void clearGpuExportEnv()
@@ -205,8 +211,8 @@ QByteArray exportAmazeDng(GpuMode mode,
     ASSERT_TRUE(fixture.applyReceipt(&error_message));
     llrpSetDualIsoInterpolationMethod(fixture.video(), DISOI_AMAZE);
     llrpSetDualIsoAliasMapMode(fixture.video(), FR_ON);
-    llrpSetDualIsoFullResBlendingMode(fixture.video(), FR_ON);
-    llrpSetChromaSmoothMode(fixture.video(), CS_OFF);
+    llrpSetDualIsoFullResBlendingMode(fixture.video(), opt.fullres);
+    llrpSetChromaSmoothMode(fixture.video(), opt.chroma);
     if (opt.cores > 0)
         setMlvCpuCores(fixture.video(), opt.cores);
     const std::vector<uint16_t> warm = fixture.renderFrame16(0, opt.cores > 0 ? opt.cores : 1);
@@ -749,7 +755,8 @@ TEST(DualIsoGpuAmazeExport, GpuReconStateDarkNoiseIsTheCpuTruncatedValue)
     ASSERT_TRUE(fractional >= 8);   // discriminates: the oracle values are not already integers
 }
 
-// d. MLVAPP_GPU_EXPORT_AMAZE=0 keeps AMaZE on the CPU even with the symbol present.
+// d. MLVAPP_GPU_EXPORT_AMAZE=0 keeps AMaZE on the CPU even with the symbol present. r5 (fable/opus
+// r4 note): "false", "FALSE" and "False" trip it too, the false spellings MLVAPP_GPU_EXPORT honours.
 TEST(DualIsoGpuAmazeExport, GpuExportAmazeKillSwitchFallsBackToCpu)
 {
     FakeScope fake_scope;
@@ -757,11 +764,11 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeKillSwitchFallsBackToCpu)
     ASSERT_TRUE(temp_dir.isValid());
     const QString clip = QLatin1String(kTinyClip);
     const QString receipt = QLatin1String(kTinyReceipt);
-    AmazeExportOptions killed;
-    killed.amaze_env = "0";
+    AmazeExportOptions cpu_opt;
 
     const QByteArray cpu = exportAmazeDng(GpuMode::Cpu, UNCOMPRESSED_RAW, clip, receipt,
-                                          temp_dir.filePath(QStringLiteral("cpu.dng")), killed);
+                                          temp_dir.filePath(QStringLiteral("cpu.dng")), cpu_opt);
+    const char * const kill_values[] = { "0", "false", "FALSE", "False" };
     const GpuMode modes[] = { GpuMode::Replace, GpuMode::Trusted };
     for (GpuMode mode : modes)
     {
@@ -774,16 +781,115 @@ TEST(DualIsoGpuAmazeExport, GpuExportAmazeKillSwitchFallsBackToCpu)
         ASSERT_EQ(1, llrpGpuExportLastRunAttemptedForTesting());
         ASSERT_EQ(static_cast<uint64_t>(1), takeFakeAmazeFrame().interp0_runs);
 
-        const QByteArray bytes =
-            exportAmazeDng(mode, UNCOMPRESSED_RAW, clip, receipt,
-                           temp_dir.filePath(QStringLiteral("%1-killed.dng").arg(QLatin1String(mode_name))),
-                           killed);
-        const FakeAmazeFrame seen = takeFakeAmazeFrame();
-        ASSERT_EQ(kSkipUnsupportedInterpolation, llrpGpuExportLastSkipCodeForTesting());
-        ASSERT_EQ(0, llrpGpuExportLastRunAttemptedForTesting());
-        ASSERT_EQ(static_cast<uint64_t>(0), seen.interp0_runs);
-        ASSERT_EQ(static_cast<uint64_t>(0), seen.set_calls);
-        ASSERT_TRUE(bytes == cpu);
+        for (const char * kill_value : kill_values)
+        {
+            AmazeExportOptions killed;
+            killed.amaze_env = kill_value;
+            const QByteArray bytes =
+                exportAmazeDng(mode, UNCOMPRESSED_RAW, clip, receipt,
+                               temp_dir.filePath(QStringLiteral("%1-killed-%2.dng")
+                                                     .arg(QLatin1String(mode_name), QLatin1String(kill_value))),
+                               killed);
+            const FakeAmazeFrame seen = takeFakeAmazeFrame();
+            std::fprintf(stderr, "[amaze-kill-switch] mode=%s value=%s skip=%d run_attempted=%d interp0_runs=%llu\n",
+                         mode_name, kill_value, llrpGpuExportLastSkipCodeForTesting(),
+                         llrpGpuExportLastRunAttemptedForTesting(),
+                         static_cast<unsigned long long>(seen.interp0_runs));
+            ASSERT_EQ(kSkipUnsupportedInterpolation, llrpGpuExportLastSkipCodeForTesting());
+            ASSERT_EQ(0, llrpGpuExportLastRunAttemptedForTesting());
+            ASSERT_EQ(static_cast<uint64_t>(0), seen.interp0_runs);
+            ASSERT_EQ(static_cast<uint64_t>(0), seen.set_calls);
+            ASSERT_TRUE(bytes == cpu);
+        }
+    }
+}
+
+// f. r5 (sol r4 B2): the fake's set_amaze_frame mirrors the CUDA backend's AMaZE floor
+// (igpu_recon.h IGPU_RECON_AMAZE_MIN_DIM, 33 x 33). Called directly, as a direct-ABI caller would:
+// the export prepare's own guard never lets a smaller frame reach it. Sol's repro shapes 33 x 1 and
+// 33 x 2, plus one dimension short each way, are refused and arm nothing; 33 x 33 is the control.
+TEST(DualIsoGpuAmazeExport, FakeBackendAmazeFrameRefusesGeometryUnderTheFloor)
+{
+    struct Shape { int w, h, accepted; };
+    const Shape shapes[] = {
+        { 33, 1, 0 }, { 33, 2, 0 }, { 32, 33, 0 }, { 33, 32, 0 }, { 5, 6, 0 }, { 33, 33, 1 }, { 64, 48, 1 },
+    };
+    for (const Shape & s : shapes)
+    {
+        int armed = -1;
+        const int rc = llrpFakeGpuBackendSetAmazeFrameGeometryForTesting(s.w, s.h, &armed);
+        std::fprintf(stderr, "[amaze-fake-floor] %dx%d rc=%d armed=%d expect_accepted=%d\n",
+                     s.w, s.h, rc, armed, s.accepted);
+        if (s.accepted)
+        {
+            ASSERT_EQ(0, rc);
+            ASSERT_EQ(1, armed);
+        }
+        else
+        {
+            ASSERT_EQ(-1, rc);
+            ASSERT_EQ(0, armed);
+        }
+    }
+}
+
+// g. r5 (sol r4 B1): AMaZE is GPU-eligible now, but only with full-res on and chroma off or 2x2,
+// as for Mean23. An AMaZE frame with full-res off or chroma 3x3 must still stay on the CPU with
+// the backend's AMaZE seam present (admitted): no set_amaze_frame, no run, CPU bytes, and the skip
+// code the caller already reports (the interpolation is admitted, so it is not
+// unsupported_interpolation). The DLL matrix DualIsoPipeline.GpuExportParityMatrixIneligibleConfigs
+// FallBackToCpu pins the same rows on the real backend.
+TEST(DualIsoGpuAmazeExport, GpuExportAmazeIneligibleCompanionsFallBackToCpu)
+{
+    FakeScope fake_scope;
+    QTemporaryDir temp_dir;
+    ASSERT_TRUE(temp_dir.isValid());
+    const QString clip = QLatin1String(kTinyClip);
+    const QString receipt = QLatin1String(kTinyReceipt);
+    struct Row { const char * name; int fullres; int chroma; int replace_skip; int trusted_skip; };
+    const Row rows[] = {
+        // replace (verify) mode: the state capture publishes nothing for these configs, so the frame
+        // keeps missing_recon_state; trusted mode runs the export prepare, which refuses them:
+        // invalid_recon_state.
+        { "amaze-fr-off", FR_OFF, CS_OFF, kSkipMissingReconState, kSkipInvalidReconState },
+        { "amaze-chroma-3x3", FR_ON, CS_3x3, kSkipMissingReconState, kSkipInvalidReconState },
+    };
+    for (const Row & row : rows)
+    {
+        AmazeExportOptions opt;
+        opt.fullres = row.fullres;
+        opt.chroma = row.chroma;
+        const QByteArray cpu = exportAmazeDng(GpuMode::Cpu, UNCOMPRESSED_RAW, clip, receipt,
+                                              temp_dir.filePath(QStringLiteral("%1-cpu.dng")
+                                                                    .arg(QLatin1String(row.name))), opt);
+        const GpuMode modes[] = { GpuMode::Replace, GpuMode::Trusted };
+        for (GpuMode mode : modes)
+        {
+            const bool trusted_mode = mode == GpuMode::Trusted;
+            const char * mode_name = trusted_mode ? "trusted" : "replace";
+            const QByteArray bytes =
+                exportAmazeDng(mode, UNCOMPRESSED_RAW, clip, receipt,
+                               temp_dir.filePath(QStringLiteral("%1-%2.dng")
+                                                     .arg(QLatin1String(row.name), QLatin1String(mode_name))),
+                               opt);
+            const FakeAmazeFrame seen = takeFakeAmazeFrame();
+            const int skip = llrpGpuExportLastSkipCodeForTesting();
+            const int expected_skip = trusted_mode ? row.trusted_skip : row.replace_skip;
+            std::fprintf(stderr, "[amaze-ineligible] row=%s mode=%s skip=%d expected=%d run_attempted=%d "
+                                 "replaced=%d trusted=%d set_calls=%llu interp0_runs=%llu bytes_equal=%d\n",
+                         row.name, mode_name, skip, expected_skip, llrpGpuExportLastRunAttemptedForTesting(),
+                         llrpGpuExportLastReplacedForTesting(), llrpGpuExportLastTrustedForTesting(),
+                         static_cast<unsigned long long>(seen.set_calls),
+                         static_cast<unsigned long long>(seen.interp0_runs), bytes == cpu ? 1 : 0);
+            ASSERT_EQ(expected_skip, skip);
+            ASSERT_EQ(0, llrpGpuExportLastRunAttemptedForTesting());
+            ASSERT_EQ(0, llrpGpuExportLastReplacedForTesting());
+            ASSERT_EQ(0, llrpGpuExportLastTrustedForTesting());
+            ASSERT_EQ(static_cast<uint64_t>(0), seen.set_calls);
+            ASSERT_EQ(static_cast<uint64_t>(0), seen.interp0_runs);
+            ASSERT_TRUE(!bytes.isEmpty());
+            ASSERT_TRUE(bytes == cpu);
+        }
     }
 }
 
