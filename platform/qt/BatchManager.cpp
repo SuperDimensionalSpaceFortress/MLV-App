@@ -254,6 +254,8 @@ void BatchManager::removeJob( const QString &id )
 
 void BatchManager::discardJobFiles( const QString &id )
 {
+    /* r6 (adversary b5b3d699 A4): an id that is not one plain name ("." or "..") names a folder other jobs share. */
+    if( !BatchJobStore::isSafeJobId( id ) ) return;
     /* r4 B1: never delete a job document or receipts a running child reads. */
     if( m_pool.isRunning( id ) ) return;
     /* r5 A3 (adversary 09c50a6c A3): nor files another entry still names. jobs/a and jobs/A are one folder on

@@ -42,7 +42,8 @@ public:
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started. */
     bool start( const QString &jobId, const QString &jobFile, QString *error );
-    /* Kill the job's child. jobFinished follows with stopped = true. */
+    /* Kill the job's child and everything it started. jobFinished follows with stopped = true once all of it is gone
+     * (r6, adversary b5b3d699 A3); until then the job still holds its slot. */
     void stop( const QString &jobId );
     void stopAll();
 
@@ -59,7 +60,20 @@ private:
         QByteArray stdoutBuffer;
         QByteArray stderrBuffer;
         bool stopping = false;
+        /* r6 (adversary b5b3d699 A3): the child and everything it started (a rendered export's encoder). Windows: a job
+         * object (HANDLE) of its own, kill-on-close. Elsewhere: the process group the child leads (its pid). */
+        void *job = nullptr;
+        int pid = 0;
+        /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
+        bool exited = false;
+        int exitCode = -1;
+        QProcess::ExitStatus exitStatus = QProcess::CrashExit;
     };
+
+    static void killTree( const Child &child );
+    static bool treeAlive( const Child &child );
+    static void closeTree( Child &child );
+    void settle( const QString &jobId );
 
     void drainStdout( const QString &jobId, bool flush );
     void drainStderr( const QString &jobId, bool flush );
@@ -71,10 +85,9 @@ private:
     /* The job whose process->start() is on the stack, and whether it reported FailedToStart from inside it. */
     QString m_startingJobId;
     bool m_startFailed = false;
-    /* r5 A2 (adversary 09c50a6c A2): Windows job object (a HANDLE) with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Every child
-     * is created inside it, and this process holds its only handle, so the children die with this process however it
-     * ends (on Linux: PR_SET_PDEATHSIG). The destructor still kills and reaps them first. */
-    void *m_killOnCloseJob = nullptr;
+    /* r6 (adversary b5b3d699 A2): names this window's worker lock file (main.cpp takeBatchWorkerLock); new for every
+     * pool, so a worker of an earlier window never shares it. */
+    QString m_workerLockName;
 };
 
 #endif // BATCHWORKERPOOL_H

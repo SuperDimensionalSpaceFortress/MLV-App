@@ -400,9 +400,47 @@ static int parsePositiveBatchInteger(const QString & value, bool * ok)
 }
 
 #ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
 #include <unistd.h>
+#include <cerrno>
 #include <chrono>
 #include <thread>
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A2): the parent watch below polls, so a worker can write for a moment
+ * after its window died. Every worker holds a shared lock on its own window's lock file, then takes the lock file of every
+ * other window exclusively, which waits until that window's workers are gone. The own lock has no O_CLOEXEC: an encoder
+ * inherits it, so an encoder that outlives its worker counts as that worker. Order matters: the parent is checked after
+ * the shared lock is held, so a worker whose window died before it locked never goes on. False = not safe to export. */
+static bool takeBatchWorkerLock( const QByteArray &path, qint64 parent )
+{
+    const int own = ::open( path.constData(), O_CREAT | O_RDWR, 0600 );
+    if( own < 0 ) return false;
+    while( ::flock( own, LOCK_SH ) != 0 ) if( errno != EINTR ) return false;
+    if( static_cast<qint64>( ::getppid() ) != parent ) return false;
+    const QFileInfo self( QString::fromLocal8Bit( path ) );
+    const QStringList locks = self.absoluteDir().entryList( QStringList() << QStringLiteral("workers-*.lock"), QDir::Files );
+    for( const QString &name : locks )
+    {
+        if( name == self.fileName() ) continue;
+        const QByteArray other = self.absoluteDir().filePath( name ).toLocal8Bit();
+        const int fd = ::open( other.constData(), O_RDWR | O_CLOEXEC );
+        if( fd < 0 )
+        {
+            if( errno == ENOENT ) continue; /* another worker of this window already took it out */
+            return false;
+        }
+        while( ::flock( fd, LOCK_EX | LOCK_NB ) != 0 )
+        {
+            if( errno != EWOULDBLOCK && errno != EINTR ) { ::close( fd ); return false; }
+            std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) ); /* the parent watch ends this wait too */
+        }
+        ::unlink( other.constData() );
+        ::close( fd );
+    }
+    return true;
+}
 #endif
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary f8b017a7 A3): a child the Batch panel started (BatchWorkerPool sets
@@ -414,15 +452,29 @@ static void exitWithBatchParent()
 #ifdef Q_OS_UNIX
     bool ok = false;
     const qint64 parent = qEnvironmentVariable("MLVAPP_BATCH_PARENT_PID").toLongLong(&ok);
+    const QByteArray lockPath = qgetenv("MLVAPP_BATCH_WORKER_LOCK");
     qunsetenv("MLVAPP_BATCH_PARENT_PID"); /* never handed on to anything this child starts */
+    qunsetenv("MLVAPP_BATCH_WORKER_LOCK");
     if( !ok || parent <= 1 ) return;
+    /* r6 (adversary b5b3d699 A3): this worker leads its own group, so the pool's stop and the watch below end its encoder
+     * with it. A worker that cannot is not started: its encoder could outlive a stop. */
+    if( ::setpgid( 0, 0 ) != 0 ) ::_exit( 131 );
     std::thread( [parent]() {
         for( ;; )
         {
-            if( static_cast<qint64>( ::getppid() ) != parent ) ::_exit( 130 );
+            if( static_cast<qint64>( ::getppid() ) != parent )
+            {
+                ::kill( 0, SIGKILL ); /* the whole group: this worker and its encoder */
+                ::_exit( 130 );
+            }
             std::this_thread::sleep_for( std::chrono::milliseconds( 250 ) );
         }
     } ).detach();
+    if( lockPath.isEmpty() || !takeBatchWorkerLock( lockPath, parent ) )
+    {
+        QTextStream(stderr) << "batch worker lock unavailable; export not started\n";
+        ::_exit( 131 );
+    }
 #endif
 }
 

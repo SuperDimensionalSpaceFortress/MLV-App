@@ -2040,6 +2040,16 @@ private:
     bool m_gpuPlaybackReconPolicyLibraryReady = false;
     bool m_headlessPlaybackProfileUsePlaybackPolicy = false;
     bool m_headlessPlaybackProfileActive = false;
+    /* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): set while an automation run opens a clip or applies a receipt.
+     * reportUnattended then writes the message to stderr instead of a dialog (true = handled), keeping each error here. */
+    QStringList *m_unattendedProblems = nullptr;
+    struct UnattendedScope
+    {
+        QStringList *&slot;
+        UnattendedScope( QStringList *&s, QStringList *problems ) : slot( s ) { slot = problems; }
+        ~UnattendedScope() { slot = nullptr; }
+    };
+    bool reportUnattended( const QString &text, bool isError );
     uint64_t m_nextRenderRequestSerial = 1;
     uint64_t m_lastPresentedRequestSerial = 0;
     // PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-1: the requestSerial whose pixmap m_pGraphicsItem holds (0: none / a placeholder).

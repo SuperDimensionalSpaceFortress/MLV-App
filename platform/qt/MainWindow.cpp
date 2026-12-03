@@ -8591,10 +8591,23 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     }
 }
 
+bool MainWindow::reportUnattended( const QString &text, bool isError )
+{
+    if( !m_unattendedProblems ) return false;
+    QTextStream( stderr ) << "[UNATTENDED] " << ( isError ? "ERROR: " : "WARNING: " ) << text << "\n";
+    if( isError ) m_unattendedProblems->append( text );
+    return true;
+}
+
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
     hide();
+
+    /* r6 (adversary b5b3d699 A1): nobody answers a dialog in this run. From here on one is written to stderr instead, and
+     * an error among them ends the run below. */
+    QStringList problems;
+    UnattendedScope unattended( m_unattendedProblems, &problems );
 
     /* Both paths read the receipt as authored, with Look Assist off: the GUI runs Look Assist
      * asynchronously after the first settled frame, which is not a receipt-to-pixels question. */
@@ -8647,6 +8660,11 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     m_dontDraw = true;
     qApp->processEvents( QEventLoop::AllEvents );
     m_dontDraw = previousDontDraw;
+    if( !problems.isEmpty() )
+    {
+        err << "[PARITY] ERROR: the receipt could not be applied as authored: " << problems.join( QStringLiteral("; ") ) << "\n";
+        return 5;
+    }
 
     const int width = getMlvWidth( m_pMlvObject );
     const int height = getMlvHeight( m_pMlvObject );
@@ -8856,6 +8874,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             // authored; GUI-created receipts can opt in explicitly.
             receipt.setLookAssistEnabled( false );
         }
+        QStringList problems; /* r6 (adversary b5b3d699 A1 sibling): no dialog in an automation run */
+        UnattendedScope unattended( m_unattendedProblems, &problems );
         if( ACTIVE_RECEIPT )
         {
             *ACTIVE_RECEIPT = receipt;
@@ -8869,6 +8889,12 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         m_dontDraw = true;
         qApp->processEvents( QEventLoop::AllEvents );
         m_dontDraw = previousDontDraw;
+        if( !problems.isEmpty() )
+        {
+            err << "[PROFILE] ERROR: failed to apply receipt: " << problems.join( QStringLiteral("; ") ) << "\n";
+            trace(QStringLiteral("receipt-failed"));
+            return 5;
+        }
         m_frameChanged = true;
         trace(QStringLiteral("receipt-complete"));
     }
@@ -10636,6 +10662,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         {
             receipt.setLookAssistEnabled( false );
         }
+        QStringList problems; /* r6 (adversary b5b3d699 A1 sibling): no dialog in an automation run */
+        UnattendedScope unattended( m_unattendedProblems, &problems );
         if( ACTIVE_RECEIPT )
         {
             *ACTIVE_RECEIPT = receipt;
@@ -10646,6 +10674,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             setSliders( &receipt, false );
         }
         qApp->processEvents( QEventLoop::AllEvents );
+        if( !problems.isEmpty() )
+        {
+            err << "[GUI-SMOKE] ERROR: failed to apply receipt: " << problems.join( QStringLiteral("; ") ) << "\n";
+            return 5;
+        }
         m_frameChanged = true;
         forceLookAssistOffForSmoke();
     }
@@ -13058,6 +13091,7 @@ bool MainWindow::importNewMlv(QString fileName)
     //File is already opened? Error!
     if( isFileInSession( fileName ) )
     {
+        if( !reportUnattended( tr( "File %1 already opened in session!" ).arg( fileName ), true ) )
         QMessageBox::information( this, tr( "Import MLV" ), tr( "File %1 already opened in session!" ).arg( fileName ) );
     }
     else
@@ -13105,6 +13139,7 @@ bool MainWindow::importNewMlv(QString fileName)
             // r7 (adversary 7fd2d2f1 A1): also when an open inside this import's event pumps detached them already.
             if( m_slidersDetachedFromReceipt && SESSION_CLIP_COUNT > 0 ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
             listViewSessionUpdate();
+            if( !reportUnattended( tr( "%1 was not imported because playback was still preparing a frame." ).arg( fileName ), true ) )
             QMessageBox::warning( this, tr( "Import MLV" ),
                                   tr( "%1 was not imported because playback was still preparing a frame. Import it again." )
                                   .arg( QFileInfo( fileName ).fileName() ) );
@@ -13182,6 +13217,7 @@ int MainWindow::openMlvForPreview(QString fileName)
 
     if( mlvErr )
     {
+        if( !reportUnattended( mlvErrMsg, true ) )
         QMessageBox::critical( this, tr( "MLV Error" ), tr( "%1" ).arg( mlvErrMsg ), QMessageBox::Cancel, QMessageBox::Cancel );
         freeMlvObject( new_MlvObject );
         return mlvErr;
@@ -13428,6 +13464,7 @@ int MainWindow::openMlv( QString fileName )
 
     if( mlvErr )
     {
+        if( !reportUnattended( mlvErrMsg, true ) )
         QMessageBox::critical( this, tr( "MLV Error" ), tr( "%1" ).arg( mlvErrMsg ), QMessageBox::Cancel, QMessageBox::Cancel );
         freeMlvObject( new_MlvObject );
         return mlvErr;
@@ -27167,6 +27204,9 @@ void MainWindow::deleteFileFromSession( void )
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
 
+    /* r6 (adversary b5b3d699 A1 sibling): nobody answers; the question's default is Abort, so nothing is deleted */
+    if( reportUnattended( tr( "A clip could not be opened; it stays in the session." ), true ) ) return;
+
     //Ask for options
     QMessageBox msg;
     msg.setIcon( QMessageBox::Question );
@@ -39055,12 +39095,14 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
         int ret = llrpValidateExtDarkFrame(m_pMlvObject, darkFrameFileName.data(), errorMessage);
         if( ret )
         {
+            if( !reportUnattended( errorMessage, true ) )
             QMessageBox::critical( this, tr( "Error" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Cancel, QMessageBox::Cancel );
             ui->lineEditDarkFrameFile->setText( "No file selected" );
             return;
         }
         else if( !ret && errorMessage[0] )
         {
+            if( !reportUnattended( errorMessage, false ) )
             QMessageBox::warning( this, tr( "Warning" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Ok , QMessageBox::Ok );
         }
 
@@ -39208,6 +39250,7 @@ void MainWindow::on_lineEditLutName_textChanged(const QString &arg1)
         int ret = load_lut( m_pProcessingObject->lut, lutName.data(), errorMessage );
         if( ret < 0 )
         {
+            if( !reportUnattended( errorMessage, true ) )
             QMessageBox::critical( this, tr( "Error" ), tr( "%1" ).arg( errorMessage ), QMessageBox::Cancel, QMessageBox::Cancel );
             ui->lineEditLutName->setText( "" );
             unload_lut( m_pProcessingObject->lut );
@@ -39682,6 +39725,12 @@ void MainWindow::focusPixelCheckAndInstallation()
             if( camidGetCameraName( camId, 1 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 1 ) ) );
             if( camidGetCameraName( camId, 2 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 2 ) ) );
 
+            /* r6 (adversary b5b3d699 A1 sibling): nobody answers; the clip is used as the headless path uses it, without a map */
+            if( reportUnattended( tr( "No focus pixel map is installed for %1." ).arg( camName ), false ) )
+            {
+                delete fpmManager;
+                return;
+            }
             QMessageBox msg;
             msg.setIcon( QMessageBox::Question );
             msg.setText( tr( "Download and install focus pixel map for this clip or install all focus pixel maps for %1?" ).arg( camName ) );
