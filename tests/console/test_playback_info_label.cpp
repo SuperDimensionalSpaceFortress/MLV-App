@@ -6,7 +6,9 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/PlaybackFpsMeterPolicy.h"
+#include "../../platform/qt/PlaybackFrameRange.h"
 #include "../../platform/qt/PlaybackInfoLabelPolicy.h"
+#include "../../platform/qt/PlaybackNativePaceGuard.h"
 #include "../../platform/qt/PlaybackScaleLabel.h"
 
 #include <QChar>
@@ -2917,4 +2919,342 @@ TEST(PlaybackInfoLabel, InfoTwoR2A8TheCornerRelabelsOnAConformRateChangeIndepend
     ASSERT_TRUE(relabelAt > statusAt);
     // nothing in the relabel reads a measured rate (the key is the conform rate, not the achieved fps)
     ASSERT_FALSE(key.contains(QStringLiteral("m_playbackInfoFpsShown")));
+}
+
+// PLAYBACK-INFO-DF-DROPPED-COUNT-1. Owner, 2026-12-03: "If DF is on, shouldnt we show the number of frames dropped in the
+// metadata next to "DF On"?" The overlay's DF field reads "DF on (N dropped)": N = whole timeline frames the drop-frame tick
+// jumped past in this run (playback_frame_range::dropFrameTickSkippedFrames), counted only in playbackHandling's Drop Frame branch.
+namespace
+{
+
+playback_frame_range::DropFrameTickResult dfTick(double correctedStart, double position, int wrapWidth = 0, int wrapLaps = 0)
+{
+    playback_frame_range::DropFrameTickResult t;
+    t.correctedStart = correctedStart;
+    t.position = position;
+    t.wrapWidth = wrapWidth;
+    t.wrapLaps = wrapLaps;
+    t.wrapped = wrapLaps > 0;
+    return t;
+}
+
+QString lineB(const playback_info_label::Facts &f, bool includeFps)
+{
+    return playback_info_label::compose(f, playback_info_label::Toggles(), includeFps).section(QLatin1Char('\n'), 1, 1);
+}
+
+} // namespace
+
+TEST(PlaybackInfoLabel, DfCountZeroAndN)
+{
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = true;
+    f.droppedFrames = 0;
+    ASSERT_TRUE(lineB(f, true).contains(QStringLiteral("DF on (0 dropped)")));
+    f.droppedFrames = 42;
+    ASSERT_QSTR_EQ(QStringLiteral("24 fps") + dot() + QStringLiteral("DF on (42 dropped)") + dot() + QStringLiteral("Dual-ISO on")
+                       + dot() + QStringLiteral("1920x1080"),
+                   lineB(f, true));
+    f.playing = true;
+    f.achievedFps = 23.9;
+    ASSERT_TRUE(lineB(f, true).contains(QStringLiteral("23.9/24 fps") + dot() + QStringLiteral("DF on (42 dropped)") + dot()));
+    // not known (stopped before any Play, after a seek while stopped, a clip change): exactly "DF on"
+    f.dropCountKnown = false;
+    ASSERT_TRUE(lineB(f, true).contains(dot() + QStringLiteral("DF on") + dot()));
+    ASSERT_FALSE(lineB(f, true).contains(QStringLiteral("dropped")));
+    ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, true));
+    f.dropCountKnown = true;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (42 dropped)"), playback_info_label::dropFrameField(f, true));
+    // the fps toggle off hides the whole DF field, count included
+    playback_info_label::Toggles t;
+    t.fps = false;
+    ASSERT_FALSE(playback_info_label::compose(f, t, true).contains(QStringLiteral("DF")));
+}
+
+TEST(PlaybackInfoLabel, DfCountReset)
+{
+    playback_info_label::DropFrameRunCount run;
+    ASSERT_FALSE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(5);   // disarmed: a no-op
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.restart(true);
+    ASSERT_TRUE(run.armed);
+    run.add(3);
+    run.add(0);    // no-op
+    run.add(-7);   // no-op
+    run.add(std::numeric_limits<qint64>::min());   // no-op, no overflow
+    ASSERT_EQ(static_cast<qint64>(3), run.dropped);
+    run.restart(true);   // Play start / a seek while playing / DF toggle while playing
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(2);
+    run.restart(false);   // clip change / a seek or DF toggle while stopped
+    ASSERT_FALSE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    run.add(9);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, true));
+}
+
+TEST(PlaybackInfoLabel, DfCountSaturates)
+{
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.dropped = std::numeric_limits<qint64>::max() - 1;
+    run.add(5);
+    ASSERT_EQ(std::numeric_limits<qint64>::max(), run.dropped);
+    run.add(std::numeric_limits<qint64>::max());
+    ASSERT_EQ(std::numeric_limits<qint64>::max(), run.dropped);
+    ASSERT_QSTR_EQ(QStringLiteral("999999+"), playback_info_label::droppedCountText(1000000));
+    ASSERT_QSTR_EQ(QStringLiteral("999999"), playback_info_label::droppedCountText(999999));
+    ASSERT_QSTR_EQ(QStringLiteral("999999+"), playback_info_label::droppedCountText(std::numeric_limits<qint64>::max()));
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_info_label::droppedCountText(0));
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_info_label::droppedCountText(-1));
+    ASSERT_QSTR_EQ(QStringLiteral("0"), playback_info_label::droppedCountText(std::numeric_limits<qint64>::min()));
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = true;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (999999+ dropped)"), playback_info_label::dropFrameField(f, true));
+}
+
+TEST(PlaybackInfoLabel, DfOffUnchanged)
+{
+    playback_info_label::Facts f = ownerFacts();
+    f.dropFrame = false;
+    f.dropCountKnown = true;
+    f.droppedFrames = 7;
+    ASSERT_TRUE(lineB(f, true).contains(dot() + QStringLiteral("DF off") + dot()));
+    ASSERT_TRUE(lineB(f, false).startsWith(QStringLiteral("DF off") + dot()));
+    ASSERT_FALSE(playback_info_label::compose(f, playback_info_label::Toggles(), true).contains(QStringLiteral("dropped")));
+    ASSERT_FALSE(playback_info_label::compose(f, playback_info_label::Toggles(), false).contains(QStringLiteral("dropped")));
+    ASSERT_QSTR_EQ(QStringLiteral("DF off"), playback_info_label::dropFrameField(f, true));
+    ASSERT_QSTR_EQ(QStringLiteral("DF off"), playback_info_label::dropFrameField(f, false));
+}
+
+// The status-bar twin carries no count: a twin change is a non-fps change in updatePlaybackInfoLabel (setText plus a
+// playback_info_label.update log line), which a count moving while playing would trigger up to 4 times a second.
+TEST(PlaybackInfoLabel, TwinHasNoCount)
+{
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = true;
+    f.droppedFrames = 9;
+    for ( int playing = 0; playing < 2; ++playing )
+    {
+        f.playing = playing != 0;
+        const QString twin = playback_info_label::compose(f, playback_info_label::Toggles(), false);
+        ASSERT_TRUE(twin.contains(QStringLiteral("\nDF on") + dot()));
+        ASSERT_FALSE(twin.contains(QStringLiteral("dropped")));
+        f.droppedFrames = 10;
+        ASSERT_QSTR_EQ(twin, playback_info_label::compose(f, playback_info_label::Toggles(), false));
+        f.droppedFrames = 9;
+    }
+    ASSERT_QSTR_EQ(QStringLiteral("DF on"), playback_info_label::dropFrameField(f, false));
+}
+
+TEST(PlaybackInfoLabel, DfCountTickSkipped)
+{
+    using playback_frame_range::dropFrameTickSkippedFrames;
+    // not lapped: equals playback_native_pace::skippedFrames(correctedStart, position) on every row
+    struct Row { double from; double to; int64_t expected; };
+    const Row rows[] = {
+        { 5.0, 6.0, 0 },          // one-frame step
+        { 10.2, 13.7, 2 },        // 11 and 12 jumped past
+        { 7.3, 7.3, 0 },          // hold
+        { 7.3, 7.9, 0 },          // sub-frame
+        { 10.0, 5.0, 0 },         // backward
+        { 0.0, 24.0, 23 },        // a stall's catch-up
+        { 6.9999999999, 9.0, 1 }, // the 1e-9 band reads 7 -> 9, as skippedFrames
+    };
+    for ( const Row &r : rows )
+    {
+        const playback_frame_range::DropFrameTickResult t = dfTick(r.from, r.to);
+        ASSERT_EQ(r.expected, dropFrameTickSkippedFrames(t));
+        ASSERT_EQ(static_cast<int64_t>(playback_native_pace::skippedFrames(r.from, r.to)), dropFrameTickSkippedFrames(t));
+    }
+    // the real engine, not lapped, at random-ish positions: equal to skippedFrames from correctedStart
+    for ( int i = 0; i < 200; ++i )
+    {
+        const double start = 1.0 + ( i * 7 % 40 ) + ( i % 10 ) * 0.1;
+        const double delta = ( i % 13 ) * 0.37;
+        const playback_frame_range::DropFrameTickResult t =
+            playback_frame_range::advanceDropFrameTick(start, delta, 1, 1000, false, false);
+        ASSERT_FALSE(playback_frame_range::dropFrameTickLapped(t));
+        ASSERT_EQ(static_cast<int64_t>(playback_native_pace::skippedFrames(t.correctedStart, t.position)),
+                  dropFrameTickSkippedFrames(t));
+    }
+    // lapped, non-conform, cut 1..50 (wrapWidth 49): the cut's last frame 49 is never shown, so 48.5 -> 0.5 skips nothing
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(48.5, 1.0, 1, 50, true, false);
+        ASSERT_EQ(49, t.wrapWidth);
+        ASSERT_EQ(1, t.wrapLaps);
+        ASSERT_TRUE(t.position == 0.5);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    // 40 -> 5 over one lap: 41..48 and 0..4 jumped past (13); counting the travel once, never the lap twice
+    ASSERT_EQ(static_cast<int64_t>(13), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, 49, 1)));
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(40.0, 14.0, 1, 50, true, false);
+        ASSERT_EQ(1, t.wrapLaps);
+        ASSERT_TRUE(t.position == 5.0);
+        ASSERT_EQ(static_cast<int64_t>(13), dropFrameTickSkippedFrames(t));
+    }
+    // conform, cut 1..50 (wrapWidth 50): the last frame 49 IS shown, 49 -> 0 is a one-frame step
+    {
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(49.0, 1.0, 1, 50, true, true);
+        ASSERT_EQ(50, t.wrapWidth);
+        ASSERT_EQ(1, t.wrapLaps);
+        ASSERT_TRUE(t.position == 0.0);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    // multi-lap: wrapWidth 2, three laps, 0 -> 1 travelled 7 frames, 6 jumped past
+    ASSERT_EQ(static_cast<int64_t>(6), dropFrameTickSkippedFrames(dfTick(0.0, 1.0, 2, 3)));
+    // a correction (fold or clamp) is a rebase: only the delta's step from correctedStart counts
+    {
+        // Loop cut 41..50 under a stale playhead at 10: folded onto 40, then 1.5 frames -> 41.5 (from 10 it would read 30)
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(10.0, 1.5, 41, 50, true, false);
+        ASSERT_TRUE(t.corrected);
+        ASSERT_TRUE(t.correctedStart == 40.0);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    {
+        // Loop cut 1..50, stale 120 + 1.2: folded onto 22 (wrapped, zero laps), 22 -> 23.2
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(120.0, 1.2, 1, 50, true, false);
+        ASSERT_TRUE(t.corrected);
+        ASSERT_TRUE(t.wrapped);
+        ASSERT_EQ(0, t.wrapLaps);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+        // and a stale fold whose delta then skips: 22 -> 25.2 jumps 23 and 24
+        const playback_frame_range::DropFrameTickResult s = playback_frame_range::advanceDropFrameTick(120.0, 3.2, 1, 50, true, false);
+        ASSERT_EQ(static_cast<int64_t>(2), dropFrameTickSkippedFrames(s));
+    }
+    {
+        // non-Loop clamp of a stale 100 onto the last frame 49: nothing travelled
+        const playback_frame_range::DropFrameTickResult t = playback_frame_range::advanceDropFrameTick(100.0, 1.0, 1, 50, false, false);
+        ASSERT_TRUE(t.corrected);
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(t));
+    }
+    // a "wrapped" flag with no lap (the fold) or a non-positive width / lap count adds no lap term
+    {
+        playback_frame_range::DropFrameTickResult t = dfTick(22.0, 25.2, 49, 0);
+        t.wrapped = true;
+        ASSERT_EQ(static_cast<int64_t>(2), dropFrameTickSkippedFrames(t));
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, 0, 1)));
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, -49, 1)));
+        ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(40.0, 5.0, 49, -1)));
+    }
+    // non-finite or absurd positions count nothing
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, nan)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(nan, 10.0)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, inf)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(-inf, 10.0)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, 2e15)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(-2e15, 10.0)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(dfTick(1.0, nan, 49, 1)));
+    ASSERT_EQ(static_cast<int64_t>(0), dropFrameTickSkippedFrames(
+        playback_frame_range::advanceDropFrameTick(nan, 1.0, 1, 50, true, false)));
+    // wrapWidth * wrapLaps beyond INT_MAX is formed in int64 (an int product overflows)
+    ASSERT_EQ(static_cast<int64_t>(99999900000LL),
+              dropFrameTickSkippedFrames(dfTick(99999.5, 0.5, 100000, 1000000)));
+    ASSERT_EQ(static_cast<int64_t>(std::numeric_limits<int>::max()) * std::numeric_limits<int>::max() - 1,
+              dropFrameTickSkippedFrames(dfTick(0.0, 0.0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max())));
+}
+
+// The MainWindow wiring of the count (MainWindow is not linked into console_tests, so it is pinned as source text).
+TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString addLine = QStringLiteral("m_dropFrameRun.add( playback_frame_range::dropFrameTickSkippedFrames( dropFrameTick ) );");
+    // exactly once in the source, inside playbackHandling's Drop Frame branch
+    ASSERT_EQ(1, static_cast<int>(source.count(addLine)));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dropFrameRun.add("))));
+    const QString handling = functionBody(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    const int addAt = handling.indexOf(addLine);
+    ASSERT_TRUE(addAt >= 0);
+    // after the paced-hold landing clamp and after the source counter's tick
+    const int clampAt = handling.indexOf(QStringLiteral("playback_frame_range::pacedMeasuredHoldLandTick( dropFrameTick, pacedLanding );"));
+    const int counterAt = handling.indexOf(QStringLiteral(
+        "m_sourceAdvance.noteEngineTick( dropFrameTick.correctedStart, dropFrameTick.position, dropFrameLapped );"));
+    ASSERT_TRUE(clampAt >= 0);
+    ASSERT_TRUE(counterAt > clampAt);
+    ASSERT_TRUE(addAt > counterAt);
+    // not inside the smoke-only block that follows (never gated on m_playbackSmokeActive)
+    const QString betweenCounterAndAdd = handling.mid(counterAt, addAt - counterAt);
+    ASSERT_FALSE(betweenCounterAndAdd.contains(QStringLiteral("m_playbackSmokeActive")));
+    ASSERT_FALSE(betweenCounterAndAdd.contains(QLatin1Char('{')));
+    const int smokeAt = handling.indexOf(QStringLiteral("if( m_playbackSmokeActive )"), counterAt);
+    ASSERT_TRUE(smokeAt > addAt);
+    // nothing else of the count in playbackHandling: no relabel, no dirty flag, no per-frame string
+    ASSERT_FALSE(handling.contains(QStringLiteral("updatePlaybackInfoLabel")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("m_playbackInfoInputsDirty")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("droppedCountText")));
+    ASSERT_FALSE(handling.contains(QStringLiteral("restartDropFrameRunCount")));
+    ASSERT_EQ(1, static_cast<int>(handling.count(QStringLiteral("m_dropFrameRun"))));
+
+    // the restart helper: one relabel only when a STOPPED label loses its count
+    const QString restart = functionBody(source, QStringLiteral("void MainWindow::restartDropFrameRunCount( bool armed )"));
+    ASSERT_TRUE(restart.contains(QStringLiteral("const bool hadShown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(restart.contains(QStringLiteral("m_dropFrameRun.restart( armed );")));
+    ASSERT_TRUE(restart.contains(QStringLiteral("hadShown && !armed && !ui->actionPlay->isChecked()")));
+    ASSERT_EQ(1, static_cast<int>(restart.count(QStringLiteral("updatePlaybackInfoLabel();"))));
+
+    // Play start arms it BEFORE the toggle's relabel; Stop does not reset it
+    const QString play = functionBody(source, QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)"));
+    const int playRestartAt = play.indexOf(QStringLiteral("if( checked ) restartDropFrameRunCount( true );"));
+    ASSERT_TRUE(playRestartAt >= 0);
+    ASSERT_TRUE(play.indexOf(QStringLiteral("updatePlaybackInfoLabel();")) > playRestartAt);
+    ASSERT_EQ(1, static_cast<int>(play.count(QStringLiteral("restartDropFrameRunCount"))));
+
+    // a user/programmatic seek (not an engine move) restarts it, armed only while playing
+    const QString slider = functionBody(source, QStringLiteral("void MainWindow::on_horizontalSliderPosition_valueChanged(int position)"));
+    const int userBlockAt = slider.indexOf(QStringLiteral("if( !m_playbackInternalSliderAdvance )\n    {"));
+    ASSERT_TRUE(userBlockAt >= 0);
+    const int userBlockEnd = slider.indexOf(QStringLiteral("\n    }"), userBlockAt);
+    const int sliderRestartAt = slider.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+    ASSERT_TRUE(sliderRestartAt > userBlockAt);
+    ASSERT_TRUE(sliderRestartAt < userBlockEnd);
+    ASSERT_EQ(1, static_cast<int>(slider.count(QStringLiteral("restartDropFrameRunCount"))));
+
+    // a clip load (both open paths) and the session's clear disarm it
+    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"));
+    ASSERT_TRUE(open.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+    const int openRestartAt = open.indexOf(QStringLiteral("restartDropFrameRunCount( false );"));
+    ASSERT_TRUE(openRestartAt > open.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( 0 );")));
+    const QString preview = functionBody(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"));
+    ASSERT_TRUE(preview.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+    ASSERT_TRUE(preview.indexOf(QStringLiteral("restartDropFrameRunCount( false );"))
+                > preview.indexOf(QStringLiteral("m_fileLoaded = true;")));
+    const QString del = functionBody(source, QStringLiteral("void MainWindow::deleteSession()"));
+    ASSERT_TRUE(del.contains(QStringLiteral("restartDropFrameRunCount( false );")));
+
+    // the DF toggle restarts it BEFORE its relabel
+    const int dfConnectAt = source.indexOf(QStringLiteral("connect( ui->actionDropFrameMode,"));
+    ASSERT_TRUE(dfConnectAt >= 0);
+    const int dfLambdaEnd = source.indexOf(QStringLiteral("} );"), dfConnectAt);
+    const QString dfLambda = source.mid(dfConnectAt, dfLambdaEnd - dfConnectAt);
+    const int dfRestartAt = dfLambda.indexOf(QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );"));
+    ASSERT_TRUE(dfRestartAt >= 0);
+    ASSERT_TRUE(dfLambda.indexOf(QStringLiteral("updatePlaybackInfoLabel();")) > dfRestartAt);
+
+    // the facts read the run
+    const QString facts = functionBody(source, QStringLiteral("playback_info_label::Facts MainWindow::playbackInfoFacts("));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.dropCountKnown = m_dropFrameRun.armed;")));
+    ASSERT_TRUE(facts.contains(QStringLiteral("facts.droppedFrames = m_dropFrameRun.dropped;")));
+
+    // the overlay picks the count up through the existing fps gate; no new relabel source while playing
+    ASSERT_TRUE(source.contains(QStringLiteral("if( m_lookLabelFullscreenShown && m_playbackInfoToggles.fps ) m_playbackInfoInputsDirty = true;")));
+
+    // the policy: compose passes includeFps to the DF field, so the twin (includeFps false) carries no count
+    const QString policy = readRepoFile(QStringLiteral("platform/qt/PlaybackInfoLabelPolicy.h"));
+    ASSERT_TRUE(policy.contains(QStringLiteral("if( toggles.fps ) lineB << dropFrameField( facts, includeFps );")));
+
+    // the header declares the member and the helper
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("playback_info_label::DropFrameRunCount m_dropFrameRun;")));
+    ASSERT_TRUE(header.contains(QStringLiteral("void restartDropFrameRunCount( bool armed );")));
 }
