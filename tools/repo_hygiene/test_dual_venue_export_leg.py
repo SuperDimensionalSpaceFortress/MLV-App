@@ -5314,8 +5314,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["impSurvivors"], [600], got)
 
     def test_pin_a_refused_pin_proves_only_while_this_token_is_still_refused(self) -> None:
-        """A pid this token could not open is kept as 'refused' with its code. It proves the listed process only while a reopen is refused with that same code; a reopen that now
-        succeeds ('refused-now-open': another process holds the number) or reads gone ('refused-gone') is no proof, and the kill is unconfirmed."""
+        """A pid this token could not open is kept as 'refused' with its code. A reopen that now succeeds ('refused-now-open': another process holds the number) or reads gone
+        ('refused-gone') is no proof, and the kill is unconfirmed. r2 (hub ruling, adversary A1 on 6e97ab25): a reopen still refused with the listing's code is NOT proof on its own (a
+        custom-DACL impostor reads the same); these rows carry no SessionId, so the refused pid is the typed 'refused-session-unknown' survivor."""
         got = self.snapshot_and_wait(
             self.PIN_SEAM +
             "$global:r600 = 'denied'\n"
@@ -5329,11 +5330,166 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$o | ConvertTo-Json -Compress -Depth 5",
             timeout=180)
         self.assertEqual(got["census"]["refused"], 1, got)
-        self.assertTrue(got["denied"]["confirmed"], f"still refused with the listing's code: the listed process: {got}")
+        self.assertFalse(got["denied"]["confirmed"], f"r2: a repeated denial alone proves nothing (no session evidence on these rows): {got}")
+        self.assertEqual(got["denied"]["survivors"], [600], got)
+        self.assertEqual(got["denied"]["pinFailed"], {"600": "refused-session-unknown"}, got)
         self.assertFalse(got["opened"]["confirmed"], got)
         self.assertEqual(got["opened"]["pinFailed"], {"600": "refused-now-open"}, got)
         self.assertFalse(got["gone"]["confirmed"], got)
         self.assertEqual(got["gone"]["pinFailed"], {"600": "refused-gone"}, got)
+
+    # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): rows that carry the SessionId CIM reports without opening the process
+    SESSION_ROWS = (
+        "function SRow($p, $pp, $c, $sid) { [pscustomobject]@{ ProcessId = $p; ParentProcessId = $pp; CreationDate = $c; SessionId = $sid } }\n"
+        "$stree = @((SRow 100 4 $t 1), (SRow 201 100 $t.AddSeconds(1) 1))\n")
+
+    def test_pin_r2_a1_a_refused_pin_is_out_of_scope_only_on_cross_session_evidence(self) -> None:
+        """r2, adversary A1 on 6e97ab25 (introduced, major): a refused pid whose reopen is refused again proved the listed process, so a custom-DACL impostor on that pid was an
+        outsider and the kill confirmed. The hub ruling: a refused pid is out of scope only when the CURRENT row's SessionId (read by CIM without opening the process) differs from the
+        export child's (the root's row in the snapshot), and the token that started the child is not elevated (an elevated or SYSTEM token can place a descendant in another session).
+        A refused pid in the child's session, or with either session unreadable (absent, $null, not an integer), stays an unconfirmed survivor with its own typed reason. Many
+        cross-session refused services do not make the kill unconfirmed; one same-session refused impostor among them does."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM + self.SESSION_ROWS +
+            "$global:r600 = 'denied'\n"
+            "$ref = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { $global:r600 }; handle = $null } }\n"
+            "$bl = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref -Elevated $false\n"
+            "function Mk($sid) { if ($sid -is [string] -and $sid -eq 'absent') { Row 600 999 $old } else { SRow 600 999 $old $sid } }\n"
+            "$o = [ordered]@{ census = $pins.census; pinsElevated = $pins.elevated }\n"
+            # label, the 600 row's session at the snapshot, at the wait, and the reopen answer at the wait
+            "foreach ($c in @(@('cross', 0, 0, 'denied'), @('same', 1, 1, 'denied'), @('crossThenSame', 0, 1, 'denied'), @('absent', 'absent', 'absent', 'denied'), @('nullSession', $null, $null, 'denied'), @('stringSession', '0', '0', 'denied'), @('crossOpened', 0, 0, 'opened'), @('crossGone', 0, 0, 'gone'))) {\n"
+            "  $global:r600 = 'denied'\n"
+            "  $s = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $stree + @((Mk $c[1]))) -Baseline $bl -Pins $pins\n"
+            "  $global:scanRow = Mk $c[2]\n"
+            "  $global:r600 = $c[3]\n"
+            "  $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 1200 -Scan { @($sys0 + @($global:scanRow)) }\n"
+            "  $o[$c[0]] = [ordered]@{ snapOk = $s.ok; rootSession = $s.rootSessionId; snapOther = ($null -ne $s.others -and $s.others.ContainsKey([int64]600)); confirmed = $w.confirmed; survivors = @($w.survivors); pinFailed = $w.pinFailed }\n"
+            "}\n"
+            # the root's own session unreadable (tree rows without SessionId): no refused pid is out of scope
+            "$global:r600 = 'denied'\n"
+            "$rootless = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $tree + @((SRow 600 999 $old 0))) -Baseline $bl -Pins $pins\n"
+            "$rw = Wait-AttrCudaProcessTreeGone -Snapshot $rootless -WaitMs 1200 -Scan { @($sys0 + @((SRow 600 999 $old 0))) }\n"
+            "$o['rootUnknown'] = [ordered]@{ rootSession = $rootless.rootSessionId; snapOther = $rootless.others.ContainsKey([int64]600); confirmed = $rw.confirmed; survivors = @($rw.survivors); pinFailed = $rw.pinFailed }\n"
+            # a snapshot of the older shape (no rootSessionId) with pins
+            "$hand = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; members = @(); others = @{}; baseline = $bl; pins = $pins }\n"
+            "$hw = Wait-AttrCudaProcessTreeGone -Snapshot $hand -WaitMs 1200 -Scan { @($sys0 + @((SRow 600 999 $old 0))) }\n"
+            "$o['handNoRootSession'] = [ordered]@{ confirmed = $hw.confirmed; pinFailed = $hw.pinFailed }\n"
+            # the token that started the child is elevated, or its elevation is unreadable: cross-session evidence is not admitted
+            "$pinsElev = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref -Elevated $true\n"
+            "$se = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $stree + @((SRow 600 999 $old 0))) -Baseline $bl -Pins $pinsElev\n"
+            "$ew = Wait-AttrCudaProcessTreeGone -Snapshot $se -WaitMs 1200 -Scan { @($sys0 + @((SRow 600 999 $old 0))) }\n"
+            "$o['elevated'] = [ordered]@{ flag = $pinsElev.elevated; snapOther = $se.others.ContainsKey([int64]600); confirmed = $ew.confirmed; pinFailed = $ew.pinFailed }\n"
+            "$pinsUnk = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref -Elevated 'no'\n"
+            "$su = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $stree + @((SRow 600 999 $old 0))) -Baseline $bl -Pins $pinsUnk\n"
+            "$uw = Wait-AttrCudaProcessTreeGone -Snapshot $su -WaitMs 1200 -Scan { @($sys0 + @((SRow 600 999 $old 0))) }\n"
+            "$o['tokenUnknown'] = [ordered]@{ confirmed = $uw.confirmed; pinFailed = $uw.pinFailed }\n"
+            # 60 refused session-0 services (the hub's census: 121 of 130 refused pids are in session 0) and one refused same-session impostor 1904
+            "$svcBl = @{ 0 = [int64[]]@($t.AddDays(-1).Ticks); 4 = [int64[]]@($t.AddDays(-1).Ticks); 1904 = [int64[]]@($old.Ticks, 1888) }\n"
+            "$svcRows = [System.Collections.Generic.List[object]]::new()\n"
+            "foreach ($q in 1000..1059) { $svcBl[[int64]$q] = [int64[]]@($old.Ticks, 4); $svcRows.Add((SRow $q 4 $old 0)) }\n"
+            "$refAll = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { 'denied' }; handle = $null } }\n"
+            "$svcPins = Open-AttrCudaProcessBaselinePins -Baseline $svcBl -OpenPin $refAll -Elevated $false\n"
+            "$sv = & $realSnapshot -RootProcessId 100 -Processes @($sys0 + $stree + @($svcRows)) -Baseline $svcBl -Pins $svcPins\n"
+            "$global:svcScan = @($sys0 + @($svcRows))\n"
+            "$svw = Wait-AttrCudaProcessTreeGone -Snapshot $sv -WaitMs 1200 -Scan { $global:svcScan }\n"
+            "$global:svcScan2 = @($sys0 + @($svcRows) + @((SRow 1904 1888 $old 1)))\n"
+            "$svw2 = Wait-AttrCudaProcessTreeGone -Snapshot $sv -WaitMs 1200 -Scan { $global:svcScan2 }\n"
+            "$o['services'] = [ordered]@{ refused = $svcPins.census['refused']; svcOthers = @(1000..1059 | Where-Object { $sv.others.ContainsKey([int64]$_) }).Count; confirmed = $svw.confirmed; pinFailed = $svw.pinFailed;\n"
+            "                             impConfirmed = $svw2.confirmed; impSurvivors = @($svw2.survivors); impPinFailed = $svw2.pinFailed }\n"
+            "$o | ConvertTo-Json -Compress -Depth 6",
+            timeout=300)
+        self.assertEqual(got["census"]["refused"], 1, got)
+        self.assertIs(got["pinsElevated"], False, got)
+        cross = got["cross"]
+        self.assertTrue(cross["snapOk"], got)
+        self.assertEqual(cross["rootSession"], 1, f"the snapshot carries the root's session: {got}")
+        self.assertTrue(cross["snapOther"], f"control: a refused pid in another session is out of scope at the snapshot: {got}")
+        self.assertTrue(cross["confirmed"], f"control: and at the wait: {got}")
+        self.assertEqual(cross["pinFailed"], {}, got)
+        for label, why, snap_other in (("same", "refused-same-session", False), ("crossThenSame", "refused-same-session", True),
+                                       ("absent", "refused-session-unknown", False), ("nullSession", "refused-session-unknown", False),
+                                       ("stringSession", "refused-session-unknown", False), ("crossOpened", "refused-now-open", True),
+                                       ("crossGone", "refused-gone", True)):
+            c = got[label]
+            self.assertTrue(c["snapOk"], (label, got))
+            self.assertEqual(c["snapOther"], snap_other, (label, got))
+            self.assertFalse(c["confirmed"], f"{label}: the refused pid is an unconfirmed survivor: {got}")
+            self.assertEqual(c["survivors"], [600], (label, got))
+            self.assertEqual(c["pinFailed"], {"600": why}, (label, got))
+        ru = got["rootUnknown"]
+        self.assertIsNone(ru["rootSession"], got)
+        self.assertFalse(ru["snapOther"], got)
+        self.assertFalse(ru["confirmed"], got)
+        self.assertEqual(ru["pinFailed"], {"600": "refused-session-unknown"}, got)
+        self.assertFalse(got["handNoRootSession"]["confirmed"], got)
+        self.assertEqual(got["handNoRootSession"]["pinFailed"], {"600": "refused-session-unknown"}, got)
+        el = got["elevated"]
+        self.assertIs(el["flag"], True, got)
+        self.assertFalse(el["snapOther"], got)
+        self.assertFalse(el["confirmed"], got)
+        self.assertEqual(el["pinFailed"], {"600": "refused-token-elevated"}, got)
+        self.assertFalse(got["tokenUnknown"]["confirmed"], got)
+        self.assertEqual(got["tokenUnknown"]["pinFailed"], {"600": "refused-token-unknown"}, got)
+        svc = got["services"]
+        self.assertEqual(svc["refused"], 61, got)
+        self.assertEqual(svc["svcOthers"], 60, f"every cross-session refused service is out of scope: {got}")
+        self.assertTrue(svc["confirmed"], f"cross-session refused services do not make the kill unconfirmed: {got}")
+        self.assertEqual(svc["pinFailed"], {}, got)
+        self.assertFalse(svc["impConfirmed"], f"one same-session refused impostor among them is caught: {got}")
+        self.assertEqual(svc["impSurvivors"], [1904], got)
+        self.assertEqual(svc["impPinFailed"], {"1904": "refused-same-session"}, got)
+
+    def test_pin_r2_session_evidence_matches_an_exact_oracle_over_generated_values(self) -> None:
+        """r2: Test-AttrCudaBaselinePin on a refused pid (reopen denied, token not elevated) over every pair of session values against an exact oracle: proof only when both are
+        non-negative integers of an integer type and differ; equal integers are 'refused-same-session'; anything else ($null, a string, a double, a negative, an array) is
+        'refused-session-unknown'. Pinned and kernel records ignore the session arguments."""
+        vals = {"i0": 0, "i1": 1, "i2": 2, "u0": 0, "u1": 1, "l1": 1, "u64": 7, "b3": 3, "neg": None, "nul": None, "s0": None, "d1": None, "arr": None}
+        got = self.snapshot_and_wait(
+            "$vals = [ordered]@{ i0 = [int]0; i1 = [int]1; i2 = [int]2; u0 = [uint32]0; u1 = [uint32]1; l1 = [long]1; u64 = [uint64]7; b3 = [byte]3; neg = [int]-1; nul = $null; s0 = '0'; d1 = [double]1; arr = @(1, 1) }\n"
+            "$ref = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { 'denied' }; handle = $null } }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1, 999) } -OpenPin $ref -Elevated $false\n"
+            "$alive = Open-AttrCudaProcessBaselinePins -Baseline @{ 600 = [int64[]]@(1, 999); 4 = [int64[]]@(1) } -OpenPin { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { 'alive' }; reopen = $null; handle = $null } } -Elevated $true\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($a in @($vals.Keys)) { foreach ($b in @($vals.Keys)) { $r = Test-AttrCudaBaselinePin -Pins $pins -ProcessId 600 -RowSessionId $vals[$a] -ChildSessionId $vals[$b]; $o[\"$a|$b\"] = \"$($r.proof)|$($r.reason)\" } }\n"
+            "$p1 = Test-AttrCudaBaselinePin -Pins $alive -ProcessId 600 -RowSessionId 1 -ChildSessionId 1; $k1 = Test-AttrCudaBaselinePin -Pins $alive -ProcessId 4 -RowSessionId $null -ChildSessionId 1\n"
+            "$o['pinned'] = \"$($p1.proof)|$($p1.reason)\"; $o['kernel'] = \"$($k1.proof)|$($k1.reason)\"\n"
+            "$o | ConvertTo-Json -Compress",
+            timeout=120)
+        for a, ra in vals.items():
+            for b, rb in vals.items():
+                if ra is None or rb is None:
+                    want = "False|refused-session-unknown"
+                elif ra == rb:
+                    want = "False|refused-same-session"
+                else:
+                    want = "True|refused-cross-session"
+                self.assertEqual(got[f"{a}|{b}"], want, (a, b, got[f"{a}|{b}"]))
+        self.assertEqual(got["pinned"], "True|pinned-alive", got)
+        self.assertEqual(got["kernel"], "True|kernel", got)
+
+    def test_pin_r2_real_host_root_session_reads_without_opening(self) -> None:
+        """r2, real host: a real snapshot of a live child carries the child's SessionId (a UInt32 from CIM, read without opening any process) equal to this process's own, and the
+        pin set records whether this token is elevated. The refused pids of the real listing, split by session against the child's, are printed for the PR body."""
+        got = self.snapshot_and_wait(
+            "$b = Get-AttrCudaProcessTreeSnapshot -BaselineOnly\n"
+            "$p = Open-AttrCudaProcessBaselinePins -Baseline $b\n"
+            "$c = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -NoNewWindow -PassThru\n"
+            "try {\n"
+            "  $s = & $realSnapshot -RootProcessId $c.Id -Baseline $b -Pins $p -OperationTimeoutSec 20\n"
+            "  $rows = @{}; Get-CimInstance -ClassName Win32_Process | ForEach-Object { $rows[[int64]$_.ProcessId] = $_ }\n"
+            "  $bySession = [ordered]@{ cross = 0; same = 0; null = 0; gone = 0 }\n"
+            "  foreach ($k in @($p.pins.Keys)) { if ($p.pins[$k].state -eq 'refused') { $r = $rows[[int64]$k]; $key = $(if ($null -eq $r) { 'gone' } elseif ($null -eq $r.SessionId -or $null -eq $s.rootSessionId) { 'null' } elseif ([int64]$r.SessionId -eq [int64]$s.rootSessionId) { 'same' } else { 'cross' }); $bySession[$key] = 1 + [int]$bySession[$key] } }\n"
+            "  $mine = $rows[[int64]$PID].SessionId\n"
+            "} finally { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue; Close-AttrCudaProcessBaselinePins -Pins $p }\n"
+            "[ordered]@{ ok = $s.ok; error = $s.error; rootSession = $s.rootSessionId; rootSessionType = $(if ($null -ne $s.rootSessionId) { $s.rootSessionId.GetType().Name } else { 'null' }); mine = $mine;\n"
+            "            elevated = $p.elevated; refusedBySession = $bySession } | ConvertTo-Json -Compress -Depth 5",
+            timeout=120)
+        print(f"\nPIN_REFUSED_BY_SESSION_REAL_HOST elevated={got['elevated']} {json.dumps(got['refusedBySession'])}")
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["rootSessionType"], "UInt32", got)
+        self.assertEqual(got["rootSession"], got["mine"], f"the child runs in this process's session: {got}")
+        self.assertIn(got["elevated"], (True, False), got)
 
     def test_pin_unavailable_or_closed_pins_make_the_tree_unknown(self) -> None:
         """A pin set that is not ok, a closed set, or -Pins $null bound is no proof: the snapshot is the typed unknown 'baseline-pins-unavailable' (before any scan) and the wait
