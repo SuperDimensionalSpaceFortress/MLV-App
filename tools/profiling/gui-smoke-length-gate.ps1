@@ -745,8 +745,8 @@ function Test-GuiSmokePathMention {
     the end of the text. So a mention any reader can take a value from is never path text. Same rule as Remove-DvKeyPathSegments (DualVenueRunner.psm1).
     #>
     # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a mention that is a whole word of a path with spaces
-    # is path text too: a '/' or '\' on its LEFT and one on its RIGHT, neither side crossing an '=' or U+001A first. A bare mention after another
-    # field (`look_assist_flavor=none look_assist_enabled (C:/b/x.cpp:1)`) meets that field's '=' on its left, so it still counts.
+    # is path text too, but only inside the final location span (r4, below). A bare mention after another field
+    # (`look_assist_flavor=none look_assist_enabled (C:/b/x.cpp:1)`) sits before that span, so it still counts.
     param([string]$Text, [int]$At, [int]$Length)
     $end = $At + $Length
     if ($end -ge $Text.Length) { return $false }
@@ -756,18 +756,24 @@ function Test-GuiSmokePathMention {
     for ($k = $At - 1; $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) {
         if ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) { return $true }
     }
+    # r4 (adversary pass 8 A2, its input: `look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none`): r3's scan for a
+    # separator on each side crossed field boundaries and erased a field-shaped body mention. The whole-word rule now holds ONLY inside the line's final
+    # Qt location span (Test-DvLocationWordMention in DualVenueRunner.psm1 states the same five conditions): the line ends with `:<ASCII digits>)`, the
+    # mention starts after the LAST ' (', that span holds no '=', U+001A, '"' or "'", whitespace sits on both sides of the mention, and a '/' or '\'
+    # sits between the span's '(' and the mention and another between the mention and the tail's ':'.
+    if ($At -lt 1 -or -not [char]::IsWhiteSpace($Text[$At - 1]) -or -not [char]::IsWhiteSpace($Text[$end])) { return $false }
+    $open = $Text.LastIndexOf(' (', [StringComparison]::Ordinal)
+    if ($open -lt 0 -or $At -le $open + 1) { return $false }
+    $last = $Text.Length - 1
+    if ([int]$Text[$last] -ne 41) { return $false }
+    $colon = $last - 1
+    while ($colon -gt $end -and [int]$Text[$colon] -ge 48 -and [int]$Text[$colon] -le 57) { $colon-- }
+    if ($colon -ge $last - 1 -or [int]$Text[$colon] -ne 58) { return $false }
+    for ($k = $open; $k -le $last; $k++) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { return $false } }
     $left = $false
-    for ($k = $At - 1; $k -ge 0; $k--) {
-        $c = [int]$Text[$k]
-        if ($c -eq 47 -or $c -eq 92) { $left = $true; break }
-        if ($c -eq 61 -or $c -eq 26) { break }
-    }
+    for ($k = $open + 2; $k -lt $At; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break } }
     if (-not $left) { return $false }
-    for ($k = $end; $k -lt $Text.Length; $k++) {
-        $c = [int]$Text[$k]
-        if ($c -eq 47 -or $c -eq 92) { return $true }
-        if ($c -eq 61 -or $c -eq 26) { return $false }
-    }
+    for ($k = $end; $k -lt $colon; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { return $true } }
     return $false
 }
 

@@ -6568,6 +6568,16 @@ class LookAssistEvidenceTests(unittest.TestCase):
             # ...but a path mention that '=' follows is a key=value to the parser, so it still counts, and so does a bare word after another field
             (off, self.log("look_assist_enabled=0 path=C:/x/look_assist_enabled=1 look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
             (off, self.log("look_assist_enabled=0 look_assist_flavor=none look_assist_enabled (C:/b/MainWindow.cpp:10716)"), "NOT_HONOURED", "LOOK_ASSIST_OFF_UNOBSERVED"),
+            # r4 (adversary pass 8 A2 on 328593d4, its input verbatim): r3's two-sided rule scanned across field boundaries, so `path=C:/x` on the left and
+            # `/tail` on the right erased a field-shaped second mention. The whole-word rule now holds only inside the record's final Qt location span
+            # (the last ' (' to a closing ':<digits>)', no '=', U+001A or quote in it), for a mention with whitespace on both sides: a body mention always counts
+            (off, self.log("look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            (off, self.log("look_assist_enabled=0 path=C:/x look_assist_enabled /tail look_assist_flavor=none"), "NOT_HONOURED", "more than once"),
+            # ...and its discarded-text variants: a ':' after the mention is a field shape inside the location too, and a mention before the final span counts
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/x look_assist_enabled:1 /tail/MainWindow.cpp:10)"), "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_enabled=0 reason=transform (upside down) p=C:/x look_assist_enabled /y look_assist_flavor=none (C:/b/MainWindow.cpp:1)"),
+             "NOT_HONOURED", "text cut at its location"),
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none (C:/a b=c look_assist_enabled d/MainWindow.cpp:1)"), "NOT_HONOURED", "text cut at its location"),
             # ...while a real key in the text cut at an unquoted ' (' still makes OFF unreadable (INV-1)
             (off, self.log("look_assist_enabled=0 gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_enabled=1 look_assist_flavor=none (C:/b/MainWindow.cpp:10011)"),
              "NOT_HONOURED", "text cut at its location"),
@@ -6672,6 +6682,14 @@ class LookAssistEvidenceTests(unittest.TestCase):
             ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/my look_assist_enabled files/MainWindow.cpp:10716)", True, ""),
             (rec + "look_assist_enabled=0 (C:/my loo\u212a_assist_enabled dir/x.cpp:1)", True, ""),
             (rec + "look_assist_enabled=0 look_assist_enabled (C:/b/x.cpp:1)", False, "named 2 times"),
+            # r4 (adversary pass 8 A2 on 328593d4, its input verbatim): separators on both sides of a BODY mention erase nothing; the whole-word rule holds
+            # only inside the final location span (no '=', U+001A or quote in it) for a mention with whitespace on both sides
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail look_assist_flavor=none", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 path=C:/x look_assist_enabled /tail", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/x look_assist_enabled:1 /tail/x.cpp:10)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/a b=c look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 (C:/a 'b look_assist_enabled d/x.cpp:1)", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 p=C:/x look_assist_enabled /y (C:/b/x.cpp:1)", False, "named 2 times"),
             # ...still refused: '=' after a path mention, and homoglyph spellings of look (Cyrillic o in either place, a zero-width space inside)
             (rec + "look_assist_enabled=0 (C:/b/look_assist_enabled=1/x.cpp:1)", False, "named 2 times"),
             (rec + "look_assist_enabled=0 l\u043eok_assist_enabled=1", False, "named 2 times"),
@@ -6760,15 +6778,14 @@ class LookAssistEvidenceTests(unittest.TestCase):
                     while start > 0 and not text[start - 1].isspace():
                         start -= 1
                     path = any(c in "/\\" for c in text[start:at]) or nxt in ("/", "\\")
-                    # r3 pass 7 A1: or a separator on BOTH sides, neither side crossing '=' or U+001A first (a whole word of a path with spaces)
-                    def meets_separator(chars) -> bool:
-                        for c in chars:
-                            if c in "/\\":
-                                return True
-                            if c in "=\x1a":
-                                return False
-                        return False
-                    path = path or (meets_separator(reversed(text[:at])) and meets_separator(text[end:]))
+                    # r3 pass 7 A1, narrowed by r4 (pass 8 A2): or a whole word of a path with spaces -- whitespace on both sides, inside the final
+                    # location span (from the last ' (' to a closing ':<digits>)' that ends the text, holding no '=', U+001A or quote), with a '/' or
+                    # '\\' between the span's '(' and the mention and another between the mention and the span's ':'
+                    open_ = text.rfind(" (")
+                    tail = re.search(r":[0-9]+\)\Z", text)
+                    if (not path and open_ >= 0 and at > open_ + 1 and tail is not None and not any(c in "=\x1a\"'" for c in text[open_:])
+                            and prev.isspace() and nxt.isspace()):
+                        path = any(c in "/\\" for c in text[open_ + 2:at]) and any(c in "/\\" for c in text[end:tail.start()])
                     if nxt in ("", "=", ")", "\x1a") or not path:
                         n += 1
                 at = low.find(key, at + 1)
@@ -6781,9 +6798,15 @@ class LookAssistEvidenceTests(unittest.TestCase):
         body = "look_assist_enabled=0 look_assist_flavor=none"
         locs = [f" ({p}/MainWindow.cpp:10716)" for p in paths]
         gui_lines = ["interaction_trace event=gui_smoke.visual_state " + body + loc for loc in locs]
+        # r4 (adversary pass 8 A2): a second family puts the random pieces in the record BODY (no location), where no whole-word mention is path text
+        body_pieces = ["/", "\\", key, key.upper(), " ", "x", "=1", ":1", "p=C:/", "-", " /tail"]
+        noises = ["".join(rng.choice(body_pieces) for _ in range(rng.randint(1, 7))) for _ in range(120)]
+        noises += ["path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail", "C:/a/look_assist_enabled-b"]
+        body_lines = [f"look_assist_enabled=0 {n} look_assist_flavor=none" for n in noises]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lines.json"
-            path.write_text(json.dumps(gui_lines), encoding="utf-8")
+            body_gui = ["interaction_trace event=gui_smoke.visual_state " + b for b in body_lines]
+            path.write_text(json.dumps(gui_lines + body_gui), encoding="utf-8")
             gate = ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1"
             script = (f". '{gate}'\n"
                       "$lines = Get-Content -Raw -LiteralPath $env:LA_OFF_LINES -Encoding utf8 | ConvertFrom-Json\n"
@@ -6791,11 +6814,30 @@ class LookAssistEvidenceTests(unittest.TestCase):
                       "  $lines | ForEach-Object { [bool](Test-GuiSmokeLookAssistOff -Line ([string]$_)).off } }) | ConvertTo-Json -Compress -AsArray")
             proc = run_pwsh(["-Command", script], {"LA_OFF_LINES": str(path)})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        gui = json.loads(proc.stdout)
-        self.assertEqual(len(gui), 2 * len(gui_lines))
+        gui_all = json.loads(proc.stdout)
+        total = len(gui_lines) + len(body_gui)
+        self.assertEqual(len(gui_all), 2 * total)
         off = {"generatorArgs": {"disableLookAssist": True}}
-        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(off, self.log(body + loc)) for loc in locs])
-        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        proc, dve_all = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [(off, self.log(body + loc)) for loc in locs] + [(off, self.log(b)) for b in body_lines])
+        self.assertIsNotNone(dve_all, proc.stdout + proc.stderr)
+        # the body family: the gate and the DVE OFF arm agree with the reference on the whole body, and the A2 shapes are refused by both
+        body_seen = {True: 0, False: 0}
+        for j, b in enumerate(body_lines):
+            want_gui = counted(body_gui[j], bounded=False) == 1
+            want_dve = counted(b, bounded=True) == 1
+            body_seen[want_gui] += 1
+            with self.subTest(body=b):
+                self.assertIs(gui_all[len(gui_lines) + j], want_gui, "invariant culture")
+                self.assertIs(gui_all[total + len(gui_lines) + j], want_gui, "tr-TR")
+                self.assertEqual(dve_all[len(locs) + j]["verdict"], "HONOURED" if want_dve else "NOT_HONOURED", dve_all[len(locs) + j]["reason"])
+        for shape in ("path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail"):
+            j = noises.index(shape)
+            self.assertFalse(gui_all[len(gui_lines) + j], shape)
+            self.assertEqual(dve_all[len(locs) + j]["verdict"], "NOT_HONOURED", shape)
+        self.assertGreater(body_seen[True], 5, "too few generated body lines read off")
+        self.assertGreater(body_seen[False], 20, "too few generated body lines were refused")
+        gui = gui_all[:len(gui_lines)] + gui_all[total:total + len(gui_lines)]
+        dve = dve_all[:len(locs)]
         seen = {True: 0, False: 0}
         for k, loc in enumerate(locs):
             want_gui = counted(gui_lines[k], bounded=False) == 1
@@ -6855,6 +6897,35 @@ class CriteriaBooleanTypeTests(unittest.TestCase):
             with self.subTest(criterion=c, metrics=m):
                 self.assertEqual(v["pass"], expected, v["failures"])
                 self.assertFalse(any("CRITERION_TYPE_MISMATCH" in f for f in v["failures"]), v["failures"])
+
+    def test_a_metric_object_whose_members_shadow_gettype_is_a_typed_mismatch_not_a_throw(self) -> None:
+        """r4 (adversary pass 8 A1 on 328593d4, its input: criterion {"metric":"presentMonStats","op":"eq","value":false}, evidenceManifest
+        {"presentMonStats":{"GetType":"x"}} through Get-DvVerbatimMetrics, ErrorActionPreference Stop): the mismatch message named the metric's type with
+        `$actual.GetType()`, which a JSON key `GetType` shadows, so Test-DvCriteria THREW instead of recording CRITERION_TYPE_MISMATCH. The type is now named
+        without member dispatch; every shadowing key (GetType, ToString, Equals, GetHashCode) and both routes (the verbatim copy, a direct metric) are a
+        typed failure, under ErrorActionPreference Stop."""
+        objects = ['{"GetType":"x"}', '{"GetType":"x","ToString":"y","Equals":1,"GetHashCode":2}', '{"ToString":"y"}']
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "objects.json"
+            path.write_text(json.dumps(objects), encoding="utf-8")
+            proc, out = run_pwsh_json("$ErrorActionPreference = 'Stop'\n"
+                                      "$objects = Get-Content -Raw -LiteralPath $env:DVE_OBJECTS -Encoding utf8 | ConvertFrom-Json\n"
+                                      "$c = '{\"metric\":\"presentMonStats\",\"op\":\"eq\",\"value\":false}' | ConvertFrom-Json\n"
+                                      "@(foreach ($o in $objects) { foreach ($route in @('verbatim', 'direct')) {\n"
+                                      "  $stats = [string]$o | ConvertFrom-Json\n"
+                                      "  $m = $(if ($route -eq 'verbatim') { Get-DvVerbatimMetrics -Summary ([pscustomobject]@{}) -EvidenceManifest ([pscustomobject]@{ presentMonStats = $stats }) }"
+                                      " else { [pscustomobject]@{ presentMonStats = $stats } })\n"
+                                      "  try { $v = Test-DvCriteria -Criteria @($c) -Metrics $m; [pscustomobject]@{ threw = ''; pass = [bool]$v.pass; failures = @($v.failures) } }\n"
+                                      "  catch { [pscustomobject]@{ threw = [string]$_.Exception.Message; pass = $false; failures = @() } } } }) | ConvertTo-Json -Compress -Depth 4 -AsArray",
+                                      DVE_OBJECTS=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), 2 * len(objects))
+        for k, v in enumerate(out):
+            with self.subTest(obj=objects[k // 2], route=("verbatim", "direct")[k % 2]):
+                self.assertEqual(v["threw"], "")
+                self.assertFalse(v["pass"])
+                self.assertEqual(len(v["failures"]), 1, v["failures"])
+                self.assertIn("presentMonStats: CRITERION_TYPE_MISMATCH", v["failures"][0])
 
 
 @requires_windows_pwsh

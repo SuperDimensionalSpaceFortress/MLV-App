@@ -2798,6 +2798,31 @@ function Get-DvLookKeyTokens {
     }
 }
 
+function Test-DvLocationWordMention {
+    <#
+    .SYNOPSIS
+    DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r4 (adversary pass 8 A2 on 328593d4): is the mention at -At..-End of -Text a WHOLE WORD of the record's final Qt
+    location path? True only when (1) -Text ends with a location tail `:<ASCII digits>)`, (2) the mention starts after the LAST ' (' of -Text, (3) that span,
+    ' (' to the end, holds no '=', U+001A (a masked '=') and no '"' or "'" (so it crosses no field and no quoted value: the app writes every field as
+    key=value), (4) whitespace sits right before and right after the mention, and (5) a '/' or '\' sits between the span's '(' and the mention and another
+    between the mention and the tail's ':'. A body mention (no ' (' after it) is never one, whatever separators surround it. Ordinal; chars by code.
+    #>
+    param([string]$Text, [int]$At, [int]$End)
+    if ($End -ge $Text.Length -or $At -lt 1 -or -not [char]::IsWhiteSpace($Text[$At - 1]) -or -not [char]::IsWhiteSpace($Text[$End])) { return $false }
+    $open = $Text.LastIndexOf(' (', [StringComparison]::Ordinal)
+    if ($open -lt 0 -or $At -le $open + 1) { return $false }
+    $last = $Text.Length - 1
+    if ([int]$Text[$last] -ne 41) { return $false }
+    $colon = $last - 1
+    while ($colon -gt $End -and [int]$Text[$colon] -ge 48 -and [int]$Text[$colon] -le 57) { $colon-- }
+    if ($colon -ge $last - 1 -or [int]$Text[$colon] -ne 58) { return $false }
+    for ($k = $open; $k -le $last; $k++) { $c = [int]$Text[$k]; if ($c -eq 61 -or $c -eq 26 -or $c -eq 34 -or $c -eq 39) { return $false } }
+    $left = $false; $right = $false
+    for ($k = $open + 2; $k -lt $At; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break } }
+    for ($k = $End; $k -lt $colon; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $right = $true; break } }
+    $left -and $right
+}
+
 function Remove-DvKeyPathSegments {
     <#
     .SYNOPSIS
@@ -2822,13 +2847,11 @@ function Remove-DvKeyPathSegments {
         if ($next -eq -1 -or $next -eq 61 -or $next -eq 26 -or $next -eq 41) { continue }
         $path = ($next -eq 47 -or $next -eq 92)
         for ($k = $at - 1; -not $path -and $k -ge 0 -and -not [char]::IsWhiteSpace($Text[$k]); $k--) { $path = ([int]$Text[$k] -eq 47 -or [int]$Text[$k] -eq 92) }
-        # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a whole word of a path with spaces is path text too --
-        # a '/' or '\' on its left AND on its right, neither side crossing an '=' or U+001A first (Test-GuiSmokePathMention, gui-smoke-length-gate.ps1)
-        if (-not $path) {
-            $left = $false
-            for ($k = $at - 1; $k -ge 0; $k--) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $left = $true; break }; if ($c -eq 61 -or $c -eq 26) { break } }
-            for ($k = $end; $left -and $k -lt $Text.Length; $k++) { $c = [int]$Text[$k]; if ($c -eq 47 -or $c -eq 92) { $path = $true; break }; if ($c -eq 61 -or $c -eq 26) { break } }
-        }
+        # r3 pass 7 A1 (its input: `(C:/build/my look_assist_enabled files/MainWindow.cpp:10716)`): a whole word of a path with spaces is path text too.
+        # r4 (pass 8 A2, its input: `look_assist_enabled=0 path=C:/x look_assist_enabled:1 /tail ...`): r3's scan for a separator on each side crossed
+        # field boundaries, so a field-shaped body mention was erased. Now ONLY inside the final location span (Test-DvLocationWordMention, the same rule as
+        # Test-GuiSmokePathMention in gui-smoke-length-gate.ps1): a body mention is never a whole word of a path
+        if (-not $path) { $path = Test-DvLocationWordMention -Text $Text -At $at -End $end }
         if ($path) {
             [void]$sb.Append($Text, $from, $at - $from)
             $from = $end
@@ -8062,7 +8085,8 @@ function Test-DvCriteria {
         # (`$true -eq 'false'` casts the string to true, so a "false" criterion passed a forced-on leg), and an ordering op never casts a boolean to [double]
         $boolSides = [int]($actual -is [bool]) + [int]($want -is [bool])
         if (($boolSides -eq 1) -or ($boolSides -gt 0 -and [string]$c.op -in @('gt', 'ge', 'lt', 'le'))) {   # -in: the switch below matches ops case-insensitively too
-            $failures.Add("$($c.metric): CRITERION_TYPE_MISMATCH: $($c.op) $want judged against a $(if ($null -eq $actual) { 'null' } else { $actual.GetType().Name }) metric (actual $actual); a boolean compares only eq/ne with a boolean")
+            # r4 (adversary pass 8 A1 on 328593d4): Get-DvTypeName, never `$actual.GetType()`, which a JSON key `GetType` shadows (a throw, not a failure)
+            $failures.Add("$($c.metric): CRITERION_TYPE_MISMATCH: $($c.op) $want judged against a $(Get-DvTypeName $actual) metric (actual $actual); a boolean compares only eq/ne with a boolean")
             continue
         }
         switch ([string]$c.op) {
