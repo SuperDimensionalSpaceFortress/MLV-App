@@ -5761,6 +5761,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "$r = Open-AttrCudaProcessBaselinePins -Baseline $null; $o['nullUnbounded'] = @($r.ok, $r.error, (& $loaded))\n"
             "$r = Open-AttrCudaProcessBaselinePins -Baseline $bl -BudgetMs 5000 -Clock { 5000.0 }; $o['spent'] = @($r.ok, $r.error, (& $loaded))\n"
             "$r = Open-AttrCudaProcessBaselinePins -Baseline $bl -BudgetMs 5000 -Clock { 0.0 }; $o['coldBounded'] = @($r.ok, $r.error, (& $loaded))\n"
+            "$r = Open-AttrCudaProcessBaselinePins -Baseline @{ 4 = [int64[]]@(1) } -BudgetMs 5000 -Clock { 0.0 }; $o['coldKernel'] = @($r.ok, $r.elevated, (& $loaded))\n"
             "$global:opens = 0; $r = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $goneRec -BudgetMs 5000 -Clock { 0.0 }; $o['coldSeam'] = @($r.ok, $r.elevated, (& $loaded), $global:opens)\n"
             "$mine = @{ ([int64]$PID) = [int64[]]@((Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").CreationDate.ToUniversalTime().Ticks) }\n"
             "$r = Open-AttrCudaProcessBaselinePins -Baseline $mine; $o['unbounded'] = @($r.ok, $r.pins[[int64]$PID].state, ($r.elevated -is [bool]), ((& $loaded) -gt 0)); Close-AttrCudaProcessBaselinePins -Pins $r\n"
@@ -5777,6 +5778,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertFalse(got["coldBounded"][0], got)
         self.assertIn("native-not-loaded", got["coldBounded"][1], got)
         self.assertEqual(got["coldBounded"][2], 0, f"a call with a bound never compiles: {got}")
+        self.assertEqual(got["coldKernel"], [True, None, 0], f"a listing of kernel pids alone opens nothing, so it needs no native type: {got}")
         self.assertEqual(got["coldSeam"], [True, None, 0, 1], f"the token is then unknown (fail closed), never read through a compile: {got}")
         self.assertEqual(got["unbounded"], [True, "pinned", True, True], got)
         self.assertEqual(got["warmBounded"], [True, "pinned", True], got)

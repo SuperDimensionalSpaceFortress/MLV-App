@@ -5300,7 +5300,8 @@ function Open-AttrCudaProcessBaselinePins {
         $tokenSeam = $PSBoundParameters.ContainsKey('TokenFacts')
         if ($BudgetMs -le 0 -and ($null -eq $OpenPin -or ($tokenWanted -and -not $tokenSeam))) { try { Initialize-AttrCudaProcessPinNative } catch { if ($null -eq $OpenPin) { throw } } }
         $nativeLoaded = $null -ne ('AttrCudaWin32.ProcessPinNative2' -as [type])
-        if ($null -eq $OpenPin -and -not $nativeLoaded) { throw [System.InvalidOperationException]::new('native-not-loaded') }
+        # (a listing of kernel pids alone opens nothing, so it needs no native type: the refusal is made at the first pid that has to be opened)
+        $openNative = $null -eq $OpenPin
         if ($tokenWanted) {
             try {
                 $factSid = $null; $factAdmin = $null; $factPrivs = $null
@@ -5354,6 +5355,7 @@ function Open-AttrCudaProcessBaselinePins {
             $entry = $Baseline[$bk]
             if ($null -eq $entry) { continue }
             if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
+            if ($openNative -and -not $nativeLoaded) { throw [System.InvalidOperationException]::new('native-not-loaded') }
             if (-not $seenPins.Add($id)) { throw [System.InvalidOperationException]::new("duplicate baseline pid=$id") }
             $listedTicks = [int64]@($entry)[0]
             # r1 fix (adversary A3 on 989d3956): every handle the opener emitted is registered for cleanup BEFORE the record is validated, so a malformed output never strands one.
