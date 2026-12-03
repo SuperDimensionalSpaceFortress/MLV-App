@@ -4151,6 +4151,7 @@ bool MainWindow::fullscreenBarInput( const fullscreen_bar::Layout &layout, QEven
         QSlider *slider = ui->horizontalSliderPosition;
         const int total = slider->maximum() - slider->minimum() + 1;
         slider->setValue( slider->minimum() + fullscreen_bar::seekFrameAt( layout, devicePos.x(), total ) );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): a same-value seek emits no valueChanged
         break;
     }
     case fullscreen_bar::Action::None:
@@ -11385,6 +11386,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         const int frameIndex = qBound( 0, requestedFrame, frameCount - 1 );
         if( settledFrameOut ) *settledFrameOut = frameIndex;
         ui->horizontalSliderPosition->setValue( frameIndex );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): also a same-value seek
         m_frameChanged = true;
         qApp->processEvents( QEventLoop::AllEvents );
         return waitForFrameSettled( frameIndex, reason, qMax( 1, timeoutMs ) );
@@ -14205,6 +14207,12 @@ void MainWindow::initGui( void )
                      "playback-drop-frame-mode-change" );
                  restartDropFrameRunCount( ui->actionPlay->isChecked(), true );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
+             } );
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): user input on the slider itself (wheel, key, groove, drag) is a seek
+    // even when its value stays (no valueChanged). setValue never emits actionTriggered, so no engine move reaches this.
+    connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered, this, [this]( int )
+             {
+                 restartDropFrameRunCount( ui->actionPlay->isChecked() );
              } );
 
     const QString phase3Tooltip = tr(
@@ -18315,7 +18323,11 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 
     resetMlvCachedFrame( m_pMlvObject );
 
-    if( ui->actionPlaybackPosition->isChecked() ) ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );
+    if( ui->actionPlaybackPosition->isChecked() )
+    {
+        ui->horizontalSliderPosition->setValue( receipt->lastPlaybackPosition() );
+        restartDropFrameRunCount( ui->actionPlay->isChecked() );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): also a same-value seek
+    }
     ui->comboBoxDebayer->setCurrentIndex( receipt->debayer() );
     on_comboBoxDebayer_currentIndexChanged( receipt->debayer() );
 
