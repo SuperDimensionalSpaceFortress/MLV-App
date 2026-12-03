@@ -285,6 +285,16 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     # '%2e%2e', '#' or space in a folder or file name stays literal and the URI names exactly that file
     # ([Uri]$path unescaped '%41' to 'A' and '%2e%2e' to '..': pass on 5319e7aa A1).
     $p = $Full.Replace('\', '/')
+    # The Win32 extended and device prefixes ('\\?\' and '\\.\') name a drive ('\\?\C:\x') or a share
+    # ('\\?\UNC\srv\share\x') and are not a UNC host called '?': strip them to the plain spelling first
+    # (HARDEN-1 pass on 7855d436 A1). A device path with no drive or share (Volume{guid}, GLOBALROOT) has no
+    # file: form and is refused by the caller, never written to '/'.
+    if ($p -match '^//[?.]/(.*)$') {
+        $ext = $Matches[1]
+        if ($ext -match '^UNC/(.+)$') { $p = '//' + $Matches[1] }
+        elseif ($ext -match '^[A-Za-z]:/') { $p = $ext }
+        else { throw [System.ArgumentException]::new('a device path has no file: URI form') }
+    }
     if ($p.StartsWith('//')) {
         $rest = $p.Substring(2); $cut = $rest.IndexOf('/')
         if ($cut -lt 1) { throw [System.ArgumentException]::new('not a UNC file path') }
@@ -301,11 +311,14 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
     catch [System.TimeoutException] { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
     catch { $full = '' }
     if (-not $full) { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: not a filesystem path (path=$Path)")); return }
+    # A path with no file: form is said so on stderr, never dropped silently (the exit stays 124).
+    try { $uri = ConvertTo-UmSshFileUri $full }
+    catch { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: no file: form for this path (path=$Path)")); return }
     try {
         $client = New-Object System.Net.WebClient
         $client.Encoding = [System.Text.Encoding]::ASCII   # as Set-Content -Encoding ascii wrote it
         $send = [Delegate]::CreateDelegate([Func[string, string, string]], $client, $uploadMethod)
-        $one = $zipMethod.Invoke($null, @([string[]]@((ConvertTo-UmSshFileUri $full)), [string[]]@($Text), $send))
+        $one = $zipMethod.Invoke($null, @([string[]]@($uri), [string[]]@($Text), $send))
         $write = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $one, $firstMethod))
         if (-not (Wait-UmSshTask $write 'receipt' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
     } catch { }   # a failed receipt write never changes the exit code, as before

@@ -707,6 +707,79 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                     self.assertFalse((self.tmp / "receiptA.json").exists(), text)
                     self.assertFalse((self.tmp / "receipt.json").exists(), text)
 
+    def _file_uri_local_paths(self, spellings, shell=None):
+        """Feed each spelling to the script's own ConvertTo-UmSshFileUri (extracted by AST, so the real function
+        runs, not a copy) and return the System.Uri LocalPath of each result, or 'THROW'."""
+        inner = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$null); "
+                 "$fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'ConvertTo-UmSshFileUri' }, $true); "
+                 ". ([scriptblock]::Create($fn.Extent.Text)); "
+                 "foreach ($p in ($env:UM_H6_PATHS -split '\\|')) { try { ([Uri](ConvertTo-UmSshFileUri $p)).LocalPath } catch { 'THROW' } }") % (
+            str(self.script).replace("'", "''"))
+        rc, out, text, _ = self._run_inner(inner, {"UM_H6_PATHS": "|".join(spellings)}, shell=shell)
+        self.assertEqual(rc, 0, text)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), len(spellings), text)
+        return lines
+
+    def test_H6_extended_receipt_paths_keep_their_filesystem_destination(self):
+        """HARDEN-1 pass on 7855d436 A1: '\\\\?\\C:\\x' and '\\\\?\\UNC\\srv\\share\\x' were read as a UNC host '?', so the
+        file: URI's LocalPath was '/' and the receipt was silently never written. Differential: generated spellings
+        (plain, \\\\?\\, \\\\.\\, \\\\?\\UNC\\ in both cases, '/' separators) against an exact oracle built from the
+        components, with literal '%41', '%2e%2e', '#', space, '+', '&' in the names."""
+        import random
+        rnd = random.Random(20261203)
+        names = ["a", "re%41", "%2e%2e", "re #x", "dir b", "x+y", "a&b", "n.json", "%", "100%25"]
+        spellings, expected = [], []
+        for _ in range(60):
+            segs = [rnd.choice(names) for _ in range(rnd.randint(1, 4))]
+            if rnd.random() < 0.5:
+                drive = rnd.choice("CDz")
+                prefix = rnd.choice(["", "\\\\?\\", "\\\\.\\"])
+                spelled = prefix + drive + ":\\" + "\\".join(segs)
+                want = drive + ":\\" + "\\".join(segs)
+            else:
+                prefix = rnd.choice(["\\\\", "\\\\?\\UNC\\", "\\\\.\\UNC\\", "\\\\?\\unc\\"])
+                spelled = prefix + "srv\\share\\" + "\\".join(segs)
+                want = "\\\\srv\\share\\" + "\\".join(segs)
+            if rnd.random() < 0.3:
+                spelled = spelled.replace("\\", "/")
+            spellings.append(spelled)
+            expected.append(want)
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            for spelled, want, have in zip(spellings, expected, got):
+                with self.subTest(shell=label, path=spelled):
+                    self.assertEqual(have, want)
+
+    def test_H6_an_extended_drive_receipt_is_written_where_it_was_asked(self):
+        """End to end: -ReceiptPath '\\\\?\\<tmp>\\receipt.json' lands at that file, and '\\\\.\\' likewise."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        for prefix in ("\\\\?\\", "\\\\.\\"):
+            receipt = self.tmp / ("um-h6-%s.json" % ("q" if "?" in prefix else "dot"))
+            with self.subTest(prefix=prefix):
+                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+                    str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), (prefix + str(receipt)).replace("'", "''"))
+                rc, out, text, _ = self._run_inner(inner)
+                self.assertEqual(rc, 124, text)
+                self.assertTrue(receipt.is_file(), "extended-path receipt was not written\n" + text)
+                self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_H6_a_device_path_with_no_file_form_says_so_instead_of_dropping_the_receipt(self):
+        """A \\\\?\\Volume{...} path has no file: URI form. It must be refused on stderr (exit stays 124), never
+        silently omitted: the same class as the extended-drive loss, one spelling over."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+            str(self.explicit_key).replace("'", "''"), "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\receipt.json")
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertIn("timeout receipt not written", text)
+
     def test_H4_a_non_ascii_digit_in_the_stall_seam_is_ignored(self):
         """HARDEN-1 pass on b0ceeff6 A4: \\d matched U+0661 and the [int] cast then threw before resolution."""
         self._place(self.explicit_key)
