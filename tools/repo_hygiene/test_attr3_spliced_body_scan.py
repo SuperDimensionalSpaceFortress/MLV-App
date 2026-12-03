@@ -381,12 +381,19 @@ _allow("Open-AttrCudaProcessBaselinePins",
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
        ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 2))
+# r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
+_allow("Open-AttrCudaProcessBaselinePins",
+       "reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new, "
+       "WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started",
+       ("R4", "Security.Principal.WindowsIdentity::GetCurrent", 1), ("R4", "Security.Principal.WindowsPrincipal::new", 1),
+       ("R4", "Security.Principal.WindowsBuiltInRole::Administrator", 1), ("R4", ".IsInRole()", 1))
 _allow("Close-AttrCudaProcessBaselinePins", "sets the pin set's own in-memory closed flag after disposing its handles; no file, process or registry access",
        ("R5", "$Pins.closed", 1))
+# r2: 17 $no calls = the 13 above plus refused-session-unknown, refused-same-session, refused-token-unknown and refused-token-elevated (a repeated denial is no longer a proof)
 _allow("Test-AttrCudaBaselinePin",
        "invokes the record's probe (a zero-timeout wait on the pin) or reopen (open-and-dispose) block built by Open-AttrCudaProcessBaselinePins, or a test-only seam's stand-in, "
-       "and the body's pure $no result builder (13 typed refusals); a read only",
-       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 13))
+       "and the body's pure $no result builder (17 typed refusals); a read only",
+       ("R3", "& $probe", 1), ("R3", "& $reopen", 1), ("R3", "& $no", 17))
 _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK + " ($pinProof: the pin proof of a baseline or .others match, recorded in $pinFailed when it fails)", ("R3", "& $pinProof", 2))
 # R2-RESIDUE-3 r2 fix iteration 2 (adversary A2 on 342a1ac7): 11 $overBudget calls = the 9 above plus the baseline decode's per-row check and its check before the table is returned.
 _allow("Get-AttrCudaProcessTreeSnapshot",

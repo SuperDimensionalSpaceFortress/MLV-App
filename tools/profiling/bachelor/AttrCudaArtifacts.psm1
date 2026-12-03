@@ -5120,8 +5120,14 @@ function Open-AttrCudaProcessBaselinePins {
     (dropped); any other error is 'refused' (kept with its code). A handle whose creation FILETIME (microseconds, through the same lossy local-time path CIM uses) differs from the listed stamp is a pid
     reused between the listing and the open: 'mismatch', disposed and dropped; one whose creation time cannot be read is 'unverified', disposed and dropped. A throw mid-loop disposes every handle opened
     so far and returns ok=$false. No CIM scan here. -OpenPin is the test seam: & $OpenPin <pid> <listedTicks> returns the record.
+    r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the set also carries elevated, read ONCE here from this token (the token Process.Start hands the child): $true when it is SYSTEM or an
+    elevated administrator (either can place a descendant in another session), $false otherwise, $null when unreadable. Test-AttrCudaBaselinePin admits cross-session evidence for a refused
+    pid only when elevated is the boolean $false. -Elevated is the test seam (any value is stored as given).
     #>
-    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock)
+    param([AllowNull()][object]$Baseline, [scriptblock]$OpenPin, [double]$BudgetMs = 0, [scriptblock]$Clock, [AllowNull()][object]$Elevated)
+    $elevatedRead = $null
+    if ($PSBoundParameters.ContainsKey('Elevated')) { $elevatedRead = $Elevated }
+    else { try { $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent(); $elevatedRead = [bool](($tokenId.User.Value -eq 'S-1-5-18') -or ([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) } catch { $elevatedRead = $null } }
     # r1 fix (adversary A2 on 989d3956): a caller that owns an absolute bound passes it (-BudgetMs on its own -Clock, read at each decision); once the bound is spent no further pid is opened and
     # the set is ok=$false (every handle opened so far disposed). A clock read that is not ONE finite number is a spent bound. No -BudgetMs: unbounded (the job, which has no outer bound here).
     $pinBudgetSpent = { if ($BudgetMs -le 0) { return $false }; if ($null -eq $Clock) { return $true }; $read = @(try { & $Clock } catch { $null }); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
@@ -5132,7 +5138,7 @@ function Open-AttrCudaProcessBaselinePins {
     # r1 fix 2 (adversary A4 on 6e97ab25): two baseline keys that name ONE pid (an int key and a string key) would overwrite one record and strand its handle: refused (typed)
     $seenPins = [System.Collections.Generic.HashSet[int64]]::new()
     try {
-        if (-not ($Baseline -is [hashtable]) -or $Baseline.Count -eq 0) { return [pscustomobject]@{ ok = $false; error = 'baseline-unknown'; closed = $false; pins = @{}; census = $census } }
+        if (-not ($Baseline -is [hashtable]) -or $Baseline.Count -eq 0) { return [pscustomobject]@{ ok = $false; error = 'baseline-unknown'; closed = $false; pins = @{}; census = $census; elevated = $elevatedRead } }
         if ($null -eq $OpenPin) {
             Initialize-AttrCudaProcessPinNative
             $OpenPin = {
@@ -5188,10 +5194,10 @@ function Open-AttrCudaProcessBaselinePins {
         }
         # r1 fix 2 (adversary A2 on 6e97ab25): an open that FINISHED past the caller's bound is late too: the set is not ok and every handle is disposed
         if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
-        [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $pins; census = $census }
+        [pscustomobject]@{ ok = $true; error = $null; closed = $false; pins = $pins; census = $census; elevated = $elevatedRead }
     } catch {
         foreach ($oh in $opened) { try { $oh.Dispose() } catch { } }
-        [pscustomobject]@{ ok = $false; error = "pin-open-failed: $([string]$_.Exception.Message -replace '\s+', ' ')"; closed = $false; pins = @{}; census = $census }
+        [pscustomobject]@{ ok = $false; error = "pin-open-failed: $([string]$_.Exception.Message -replace '\s+', ' ')"; closed = $false; pins = @{}; census = $census; elevated = $elevatedRead }
     }
 }
 
@@ -5217,7 +5223,13 @@ function Close-AttrCudaProcessBaselinePins {
 function Test-AttrCudaBaselinePin {
     # EXPORT-KILL-BASELINE-HANDLE-PIN-1: does the pin set PROVE that pid is still the listed baseline process? proof=$true only for a kernel pid, a pinned handle that probes 'alive', or a refused pid
     # whose reopen is still refused with the listing's own code (this token still cannot open it). Everything else is proof=$false with a typed reason. Never throws.
-    param([AllowNull()][object]$Pins, [int64]$ProcessId)
+    # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): a repeated denial is NOT proof on its own: a custom-DACL impostor on the pid reads the same. A refused pid is out of scope (proof=$true,
+    # 'refused-cross-session') only when, besides the denial, -RowSessionId (the SessionId of the row being judged, as CIM reports it without opening the process) and -ChildSessionId (the export
+    # child's, from the snapshot's root row) are both non-negative integers of an integer type and DIFFER, and the set's elevated flag is the boolean $false. A token that is neither SYSTEM nor an
+    # elevated administrator holds no SeTcbPrivilege and cannot obtain it, so no descendant of the child it started can sit in another session; a process another session's broker starts has that
+    # broker as its parent, which the direct-parent rule already judges. Equal sessions: 'refused-same-session'; either unreadable: 'refused-session-unknown'; elevated: 'refused-token-elevated';
+    # elevated not a boolean: 'refused-token-unknown'. Each is an unconfirmed survivor with that typed reason.
+    param([AllowNull()][object]$Pins, [int64]$ProcessId, [AllowNull()][object]$RowSessionId, [AllowNull()][object]$ChildSessionId)
     $no = { param([string]$Why) [pscustomobject]@{ proof = $false; reason = $Why } }
     try {
         if ($null -eq $Pins) { return (& $no 'no-pin') }
@@ -5244,10 +5256,19 @@ function Test-AttrCudaBaselinePin {
             if (-not ($reopen -is [scriptblock])) { return (& $no 'refused-other') }
             $read = @(try { & $reopen } catch { 'other' })
             $v = $(if ($read.Count -eq 1) { [string]$read[0] } else { 'other' })
-            if ($v -eq 'denied') { return [pscustomobject]@{ proof = $true; reason = 'refused-denied' } }
             if ($v -eq 'opened') { return (& $no 'refused-now-open') }
             if ($v -eq 'gone') { return (& $no 'refused-gone') }
-            return (& $no 'refused-other')
+            if ($v -ne 'denied') { return (& $no 'refused-other') }
+            # r2: the session evidence (an integer type, never a string, a double, an array or a negative; [decimal] holds every UInt64 exactly)
+            $sessions = @(foreach ($sv in @(, $RowSessionId) + @(, $ChildSessionId)) {
+                    if ($null -ne $sv -and ($sv -is [int] -or $sv -is [long] -or $sv -is [uint32] -or $sv -is [uint64] -or $sv -is [int16] -or $sv -is [uint16] -or $sv -is [byte] -or $sv -is [sbyte]) -and $sv -ge 0) { [decimal]$sv } else { $null }
+                })
+            if ($sessions.Count -ne 2 -or $null -eq $sessions[0] -or $null -eq $sessions[1]) { return (& $no 'refused-session-unknown') }
+            if ($sessions[0] -eq $sessions[1]) { return (& $no 'refused-same-session') }
+            $ep = $pp['elevated']
+            if ($null -eq $ep -or -not ($ep.Value -is [bool])) { return (& $no 'refused-token-unknown') }
+            if ($ep.Value) { return (& $no 'refused-token-elevated') }
+            return [pscustomobject]@{ proof = $true; reason = 'refused-cross-session' }
         }
         & $no 'no-pin'
     } catch { & $no 'unreadable' }
@@ -5331,7 +5352,11 @@ function Get-AttrCudaProcessTreeSnapshot {
         # R3 (sol r9 B1 on d35aca43) ORDERING BELT: a process in the listing taken BEFORE the root started was created strictly before it, so a baseline entry whose own stamp is at or after the
         # root's ($rootTicks, read from the scan before any row is classified) contradicts 'alive before the root' (a stamp that collides with the root's, or a stepped-back clock) and matches nothing:
         # the row stays unproven (a member), so the kill can only be UNCONFIRMED. The belt only ever removes an outsider; it never adds one, so it cannot confirm a kill.
-        $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid)).proof) }
+        # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the pin proof of a refused pid reads the judged row's SessionId ($rowSession) against the root's ($rootSession), both as the scan
+        # reports them (CIM reads them without opening the process); a row or a root without one is unreadable evidence for a refused pid (see Test-AttrCudaBaselinePin)
+        $rootSession = $null
+        $rowSession = @{}
+        $inBase = { param($BasePid, $BaseTicks, $BaseParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession).proof) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
         if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
@@ -5356,6 +5381,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             if ($null -ne $row.ProcessId -and [int64]$row.ProcessId -eq [int64]$RootProcessId) {
                 if ($null -eq $row.CreationDate) { return (& $unknown 'root-creation-unreadable') }
                 $rootTicks = ([datetime]$row.CreationDate).ToUniversalTime().Ticks
+                $rootSession = $(try { $row.SessionId } catch { $null })
             }
             if ($null -eq $row.ParentProcessId) { continue }
             $parentKey = [int64]$row.ParentProcessId
@@ -5403,6 +5429,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             $rp = [int64]$row.ProcessId
             $rowTicks[$rp] = $(if ($null -eq $row.CreationDate) { $null } else { ([datetime]$row.CreationDate).ToUniversalTime().Ticks })
             $rowParent[$rp] = $(if ($null -eq $row.ParentProcessId) { $null } else { [int64]$row.ParentProcessId })
+            $rowSession[$rp] = $(try { $row.SessionId } catch { $null })
         }
         # A1-CLOCK-FREE-ANCESTRY-1 r1: no climb and no stamp ordering. A row the walk did not reach is an OUTSIDER only when it is a baseline process (same pid and stamp, alive before the
         # root started) or its DIRECT parent is one; every other row is a member (unproven).
@@ -5426,7 +5453,7 @@ function Get-AttrCudaProcessTreeSnapshot {
             else { $others[[int64]$q] = $(if ($null -eq $rowTicks[$q]) { $null } elseif ($null -eq $rowParent[$q]) { [int64[]]@($rowTicks[$q]) } else { [int64[]]@($rowTicks[$q], $rowParent[$q]) }) }
         }
         if ($BudgetMs -ne 0 -and (& $overBudget)) { return (& $unknown 'deadline-exceeded') }
-        [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = $rootTicks; members = @($members); others = $others; baseline = $baseTable; pins = $(if ($pinsBound) { $Pins } else { $null }); error = $null }
+        [pscustomobject]@{ ok = $true; rootProcessId = [int64]$RootProcessId; rootCreationTicks = $rootTicks; rootSessionId = $rootSession; members = @($members); others = $others; baseline = $baseTable; pins = $(if ($pinsBound) { $Pins } else { $null }); error = $null }
     } catch { & $unknown "scan-failed: $([string]$_.Exception.Message -replace '\s+', ' ')" }
 }
 
@@ -5490,7 +5517,11 @@ function Wait-AttrCudaProcessTreeGone {
     # believed only while the pin proves that pid is still the listed process; a failed proof is recorded in $pinFailed and the row stays a survivor. No pin set: the row-only legacy match.
     $pinsOn = $false
     $pinsRaw = $null
-    $pinProof = { param($ProofPid) $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
+    # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): a refused pid is judged on the CURRENT scan row's SessionId ($rowSession, rebuilt every scan, so a pid reused after the snapshot is
+    # judged on its new occupant) against the child's ($childSession, the snapshot's rootSessionId; absent or $null: unreadable, so no refused pid is out of scope)
+    $childSession = $null
+    $rowSession = @{}
+    $pinProof = { param($ProofPid) $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession; if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks
@@ -5513,6 +5544,7 @@ function Wait-AttrCudaProcessTreeGone {
             if ($null -eq $pinsTableProp -or -not ($pinsTableProp.Value -is [hashtable]) -or $null -eq $pinsRaw.PSObject.Properties['closed']) { throw [System.InvalidOperationException]::new('snapshot pins malformed') }
             $pinsOn = $true
         }
+        $childSession = $(if ($null -ne $snapProps['rootSessionId']) { $snapProps['rootSessionId'].Value } else { $null })
     } catch { return [pscustomobject]@{ confirmed = $false; survivors = @(); error = "tree-unknown: unreadable snapshot identity"; pinFailed = $pinFailed } }
     # r1 fix 2 (adversary A2 on 348c4357): a scan is STARTED only while at least $scanFloorMs (CIM's own 1 s OperationTimeoutSec floor) is left, under a timeout no
     # longer than what is left, and no sleep runs into that floor; so no scan is granted past the bound. A bound under 1 s is no time to confirm.
@@ -5547,6 +5579,7 @@ function Wait-AttrCudaProcessTreeGone {
             $byParent = @{}
             $rowTicks = @{}
             $rowParent = @{}
+            $rowSession = @{}
             $found = [System.Collections.Generic.List[int64]]::new()
             # r7 (sol r6d hardening, fable EKDC-WAIT-NULL-PID-ROW-FAIL-CLOSED-1): a row with no readable pid is kept by its parent, and one under the tree (checked once the
             # walk below has found the tree) makes this scan unable to confirm, as the snapshot's descendant-unreadable does; it was dropped and the kill confirmed.
@@ -5561,6 +5594,7 @@ function Wait-AttrCudaProcessTreeGone {
                 $ticks = $(if ($null -eq $row.CreationDate) { $null } else { ([datetime]$row.CreationDate).ToUniversalTime().Ticks })
                 $rowTicks[$rowPid] = $ticks
                 $rowParent[$rowPid] = $(if ($null -eq $row.ParentProcessId) { $null } else { [int64]$row.ParentProcessId })
+                $rowSession[$rowPid] = $(try { $row.SessionId } catch { $null })
                 # a recorded identity with no known creation time ($null: found by the walk with none readable) matches its pid whatever the creation time
                 if ($recorded.ContainsKey($rowPid) -and ($null -eq $ticks -or $null -eq $recorded[$rowPid] -or [int64]$ticks -eq [int64]$recorded[$rowPid])) { $found.Add($rowPid) }
                 if ($null -ne $row.ParentProcessId) {
