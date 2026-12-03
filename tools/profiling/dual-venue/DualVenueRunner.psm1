@@ -382,7 +382,13 @@ function Start-DvGitInJob {
     # (InitializeProcThreadAttributeList + UpdateProcThreadAttribute with the three child ends, EXTENDED_STARTUPINFO_PRESENT, STARTUPINFOEXW),
     # or a process-wide lock around create-pipe .. CreateProcessW. Not done here: it needs three more P/Invokes, a STARTUPINFOEXW layout and a
     # test that enumerates the child's handles, and a half-built list is worse than the documented limit.
-    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi)
+    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2 fix 2 (adversary A1 on ca536acd): -BeforeResume, optional (Invoke-DvGit passes none), is asked once the child is in the job and
+    # before it is resumed; a $false answer is DV_GIT_RESUME_REFUSED (the child is terminated with its job, never having run an instruction). Invoke-VenueBoundedProcess (VenueChain.psm1)
+    # answers with its call's absolute allowance, so a start held up past it never runs the child.
+    # r3: -BeforeResume carries no type constraint, and its type is checked by its full name below (a value of any other type is refused, never invoked): this file is a splice source,
+    # and an engine type named anywhere in it (the scriptblock type) makes attr3_publish_write_scan.ps1 read every computed member (`.$Backend`) as able to reach the session, so its
+    # extractor calls become unproven-binding and no spliced body is enumerated (test_attr3_spliced_body_scan.py SplicedBodyScanOnRealSourcesTests).
+    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, $BeforeResume)
     if ([IntPtr]::Size -ne 8) { return $null }
     $m = [Runtime.InteropServices.Marshal]
     $handles = [Collections.Generic.List[IntPtr]]::new()   # every raw handle still ours to close
@@ -422,9 +428,14 @@ function Start-DvGitInJob {
         $suspendedProcess = $m::ReadIntPtr($pi, 0); $suspendedThread = $m::ReadIntPtr($pi, 8); $childPid = $m::ReadInt32($pi, 16)
         $created = $true
         $proc = [System.Diagnostics.Process]::GetProcessById($childPid)
-        if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
+        if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }   # r3 (adversary A2 on 2670eaa9): a hook's output never joins the start object this function returns
         $step = 'DV_GIT_JOB_ASSIGN_FAILED'
         if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
+        if ($null -ne $BeforeResume) {
+            $step = 'DV_GIT_RESUME_REFUSED'
+            if ($BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { throw 'the resume check is not a script block' }
+            if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' }
+        }
         $step = 'DV_GIT_RESUME_FAILED'
         # ResumeThread returns the previous suspend count: 1 for the thread CREATE_SUSPENDED made (now running), -1 (0xFFFFFFFF) on failure,
         # and more than 1 when the thread stays suspended.
@@ -447,7 +458,7 @@ function Start-DvGitInJob {
             # one unwatched): terminate it and everything in its job, close the streams and the Process, and report a typed failure. Never a null,
             # which would make the caller start another git beside this one.
             $detail = $_.Exception.Message
-            if ($null -ne $script:DvCleanupGate) { try { & $script:DvCleanupGate $childPid $suspendedProcess $Job } catch { $null = $_ } }
+            if ($null -ne $script:DvCleanupGate) { try { [void](& $script:DvCleanupGate $childPid $suspendedProcess $Job) } catch { $null = $_ } }
             try { if ($null -ne $proc) { $proc.Kill($true) } else { [System.Diagnostics.Process]::GetProcessById($childPid).Kill($true) } } catch { $null = $_ }
             [void]$Native::TerminateJobObject($Job, [uint32]1)
             try { if ($null -ne $proc) { [void]$proc.WaitForExit(5000) } } catch { $null = $_ }
@@ -548,7 +559,7 @@ function Invoke-DvGit {
         } else {
             try { $proc = [System.Diagnostics.Process]::Start($psi) }
             catch { return [pscustomobject]@{ exitCode = -1; bytes = [byte[]]@(); stderr = "DV_GIT_START_FAILED git could not be started: $($_.Exception.Message)" } }
-            if ($null -ne $script:DvStartGate) { & $script:DvStartGate }
+            if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }
             # Everything git starts from here on is in the job. A child git started in the window before this call would escape it, but the
             # refusals below do not depend on the kill: a timeout or a straggler is exit -1 whether or not its processes could be killed.
             if ($job -ne [IntPtr]::Zero) { [void]$native::AssignProcessToJobObject($job, $proc.Handle) }
@@ -5421,22 +5432,25 @@ $script:ExportCdngStageWindowTable = @(
     # comment, all above :5470) moved every window below by +46; each value re-derived with derive_export_timer_windows on the r5 tree, never by hand-shifting)
     # (DUALISO-GPU-AMAZE-RECON-CUDA-1 r6 forced companion, adversary 06e05c77 A2: the DNG export flag in llrawproc.c moved every window below; each value re-derived with
     # derive_export_timer_windows on the r6 tree, never by hand-shifting)
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:5953-5973', 'llrawproc.c:6170-6177') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:6075-6085', 'llrawproc.c:6182-6189') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6106-6126', 'llrawproc.c:6194-6205', 'llrawproc.c:6961-6972') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5472-5480, only from inside its windows, :6223 and :6995)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6131-6157', 'llrawproc.c:6210-6225', 'llrawproc.c:6982-6997', 'llrawproc.c:5472-5480') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:6230-6243') }
-    # (dual_iso: :6351-6377, :6382-6839, :7031-7044)
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:6351-6377', 'llrawproc.c:6382-6839', 'llrawproc.c:7031-7044') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:7083-7096') }
-    # The lock times. shared_lock: the first lock :5927-6073 (both of its accruals, :5933 and :6073, lie inside the first window listed), the stripes publish lock :6087-6098 and the
-    # relock :6099-6161 (the second window), the reset lock :5472-5480 (:5480), AND the refine and publish lock times added to it (:6952, :7118).
+    # (EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 r1 forced companion: that card's llrawproc.c hunks, all above :4300, moved every window below by +101; each re-derived with
+    # derive_export_timer_windows on head 328b482e)
+    # (DUALISO-GPU-AMAZE-RECON-CUDA-1 r7, the fork/master 79f69f01 merge: both cards above moved these windows; each value re-derived with derive_export_timer_windows on the merged tree)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:6054-6074', 'llrawproc.c:6271-6278') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:6176-6186', 'llrawproc.c:6283-6290') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6207-6227', 'llrawproc.c:6295-6306', 'llrawproc.c:7062-7073') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :5573-5581, only from inside its windows, :6324 and :7096)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6232-6258', 'llrawproc.c:6311-6326', 'llrawproc.c:7083-7098', 'llrawproc.c:5573-5581') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:6331-6344') }
+    # (dual_iso: :6452-6478, :6483-6940, :7132-7145)
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:6452-6478', 'llrawproc.c:6483-6940', 'llrawproc.c:7132-7145') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:7184-7197') }
+    # The lock times. shared_lock: the first lock :6028-6174 (both of its accruals, :6034 and :6174, lie inside the first window listed), the stripes publish lock :6188-6199 and the
+    # relock :6200-6262 (the second window), the reset lock :5573-5581 (:5581), AND the refine and publish lock times added to it (:7053, :7219).
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:5927-6073', 'llrawproc.c:6087-6161', 'llrawproc.c:5472-5480',
-        'llrawproc.c:6884-6951', 'llrawproc.c:7113-7117'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6884-6951') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7113-7117') }
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6028-6174', 'llrawproc.c:6188-6262', 'llrawproc.c:5573-5581',
+        'llrawproc.c:6985-7052', 'llrawproc.c:7214-7218'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6985-7052') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7214-7218') }
     # pre_dualiso_fix: the worker resets it (:5385) and writes it only inside `if (stop_before_dual_iso)` (:5811-5813), which export's literal 0 never enters, so on export it accrues
     # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.

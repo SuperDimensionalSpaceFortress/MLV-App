@@ -4546,6 +4546,12 @@ UNRESOLVED_EXECUTED_SITES = {
          "and Wait-AttrCudaProcessTreeGone, extracted by a regex from the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1 "
          "($script:VenueProcessTreeModulePath, a literal Join-Path under $PSScriptRoot), which the census scans in its own file. Dot-sourcing them only "
          "defines the two readers (one Win32_Process scan each, Get-CimInstance); nothing here launches a process"),
+        ("[void]$ps.AddScript($script:VenueBoundedJobCompileScript)",
+         "VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2 on 5feffadf; classified r2, adversary A1 on c901ad63): Start-VenueBoundedJobCompile "
+         "runs $script:VenueBoundedJobCompileScript, the single-quoted literal assigned once at top level beside it (its only writer), on a background "
+         "runspace of this process: it Add-Types $script:VenueBoundedJobSource (the single-quoted here-string C# job type just above, CreateJobObjectW / "
+         "TerminateJobObject / QueryInformationJobObject / CloseHandle only) and calls Create / Active / Close once to warm them. It compiles a type and "
+         "opens and closes one empty job object; nothing here launches a process"),
     ],
     "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": [
         ("[void]$ps.AddScript($script:UmRunWorker.ToString())",
