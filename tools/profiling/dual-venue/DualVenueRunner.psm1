@@ -1266,21 +1266,34 @@ function Get-DvSwapIntervalApplied {
     $unknown = { param([string]$why) [pscustomobject]@{ value = 'UNKNOWN'; reason = $why } }
     if ([string]::IsNullOrEmpty($LogText)) { return (& $unknown 'no run log') }
     if ([string]::IsNullOrEmpty($Session) -or $Session -cnotmatch '^[0-9]+$') { return (& $unknown 'the measured session is not readable from the run log') }
-    $pattern = $script:DvRecordStart + 'playback_smoke\.gpu_window_swap_calls session=' + [regex]::Escape($Session) + '(\s|$)'
+    # r1 fix iteration 1 (adversary A2 on 48071c48 and A2 on 84c7469a): EVERY record that starts with the name is read (`gpu_window_swap_calls  session=1`, a
+    # doubled space, was skipped by a `name session=<n>` selector and its contradicting value disappeared); each is bound to its session by its own tokens below.
+    $pattern = $script:DvRecordStart + 'playback_smoke\.gpu_window_swap_calls(?!' + $script:DvNameChar + ')'
     # Get-DvLogRecordBodies returns ONE array object (`, [string[]]`), so it is assigned before it is filtered (a pipe would hand Where-Object the whole array)
     $bodies = Get-DvLogRecordBodies -LogText $LogText
     $records = @($bodies | Where-Object { [regex]::IsMatch($_, $pattern, $script:DvCi) })
-    if ($records.Count -eq 0) { return (& $unknown "no playback_smoke.gpu_window_swap_calls record for the measured session $Session") }
+    # a mention is the WORD bounded by any non-name character, so `session =2`, `(session=2)` or `wgl_swap_interval_actual =1` counts as one
+    $mentions = { param([string]$x, [string]$w) [regex]::Matches($x, '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count }
     $values = [System.Collections.Generic.List[string]]::new()
     foreach ($record in $records) {
         if ($record.IndexOf($script:DvQuotedEqualsMask) -ge 0 -or $record.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
-            return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session is unreadable")
+            return (& $unknown 'a playback_smoke.gpu_window_swap_calls record is unreadable, so which session it reports cannot be told')
         }
         $read = ConvertFrom-DvRecordKeyValues -Record $record
-        if (@($read.conflicts) -contains 'wgl_swap_interval_actual') {
-            return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session carries wgl_swap_interval_actual more than once with different values")
+        # (adversary A1 on 48071c48, its input `session=1 session=2`): the record names the word session exactly once, as one plain decimal token, or it
+        # belongs to no session and the reading is UNKNOWN (never bound by its first token)
+        $recordSession = $(if ($read.fields.ContainsKey('session')) { [string]$read.fields['session'] } else { '' })
+        if ((& $mentions $record 'session') -ne 1 -or $recordSession -cnotmatch '^[0-9]+\z') {
+            return (& $unknown 'a playback_smoke.gpu_window_swap_calls record does not name exactly one plain session, so which session it reports cannot be told')
         }
-        if (-not $read.fields.ContainsKey('wgl_swap_interval_actual')) {
+        if ($recordSession -cne $Session) { continue }
+        # (adversary A3 on 84c7469a, its input `wgl_swap_interval_actual=0 wgl_swap_interval_actual =1`): the word is named exactly once and that one mention
+        # is the key=value token; a second declaration in any form is ambiguous
+        $fieldMentions = & $mentions $record 'wgl_swap_interval_actual'
+        if ($fieldMentions -gt 1 -or @($read.conflicts) -contains 'wgl_swap_interval_actual') {
+            return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session names wgl_swap_interval_actual more than once")
+        }
+        if ($fieldMentions -eq 0 -or -not $read.fields.ContainsKey('wgl_swap_interval_actual')) {
             return (& $unknown "a playback_smoke.gpu_window_swap_calls record for the measured session $Session carries no wgl_swap_interval_actual")
         }
         $raw = [string]$read.fields['wgl_swap_interval_actual']
@@ -1290,6 +1303,7 @@ function Get-DvSwapIntervalApplied {
         }
         $values.Add($raw)
     }
+    if ($values.Count -eq 0) { return (& $unknown "no playback_smoke.gpu_window_swap_calls record for the measured session $Session") }
     $distinct = @($values | Sort-Object -Unique)
     if ($distinct.Count -ne 1) { return (& $unknown "the measured session $Session's playback_smoke.gpu_window_swap_calls records disagree (wgl_swap_interval_actual=$($distinct -join ', '))") }
     [pscustomobject]@{ value = [int64]$distinct[0]; reason = $null }

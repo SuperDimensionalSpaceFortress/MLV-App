@@ -9088,7 +9088,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         generatorArgs.swapInterval 1; the cell itself sets no swap interval (the app's default 0)."""
         self.assertEqual(self.schema["properties"]["generatorArgs"]["properties"]["swapInterval"]["enum"], [0, 1])
         for rel, base_rel in zip(VSYNC1_LEGS, DISPLAY_MATRIX_LEGS):
-            arm = json.loads((DV / rel).read_text(encoding="utf-8"))
+            arm = without_swap_applied(json.loads((DV / rel).read_text(encoding="utf-8")))
             self.jsonschema.validate(arm, self.schema)
             base = json.loads((DV / base_rel).read_text(encoding="utf-8"))
             self.assertNotIn("swapInterval", base["generatorArgs"], base_rel)
@@ -10117,7 +10117,7 @@ class LookReceiptLegSpecTests(unittest.TestCase):
         and one contact-sheet grab (a look leg grabs inside the timed Play); the receipt and its bound hash are the source's own."""
         for rel, source_rel in AGXOFF_UNPACED_LEGS.items():
             with self.subTest(leg=rel):
-                leg = json.loads((DV / rel).read_text(encoding="utf-8"))
+                leg = without_swap_applied(json.loads((DV / rel).read_text(encoding="utf-8")))
                 source = json.loads((DV / source_rel).read_text(encoding="utf-8"))
                 self.jsonschema.validate(leg, self.schema)
                 self.assertEqual(leg["legId"], Path(rel).stem)
@@ -10135,7 +10135,9 @@ class LookReceiptLegSpecTests(unittest.TestCase):
                                            presentTearingExpectedReason=leg["presentTearingExpectedReason"], look=dict(source["look"], contactSheetFrames=1)))
                 self.assertEqual([k for k in leg if k != "presentTearingExpectedReason"], list(source), "the source's keys in the source's order")
                 text = lambda r: (DV / r).read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
-                self.assertEqual(text(rel).split('"criteria"', 1)[1], text(source_rel).split('"criteria"', 1)[1], "criteria are a byte copy")
+                # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: plus the swapIntervalApplied row each cuda list gained (the unpaced leg sets swap interval 0)
+                leg_criteria = re.sub(r',\n[ \t]*\{ "metric": "swapIntervalApplied", "op": "eq", "value": 0 \}', "", text(rel).split('"criteria"', 1)[1])
+                self.assertEqual(leg_criteria, text(source_rel).split('"criteria"', 1)[1], "criteria are a byte copy")
 
     def test_the_agxoff_unpaced_pace_leg_is_the_look_leg_without_the_contact_sheet(self) -> None:
         """VENUE-LEG-AGXOFF-UNPACED-HEADROOM-REMEASURE-1: the capture-free twin of the unpaced AgX-off look leg is a SPEED leg (the pace-twin rule of
@@ -18117,7 +18119,7 @@ class Swap0LegSpecTests(unittest.TestCase):
         self.assertEqual(len(SWAP0_LEGS), 1)
         for rel, cell_rel in SWAP0_LEGS.items():
             with self.subTest(leg=rel):
-                twin = json.loads((DV / rel).read_text(encoding="utf-8"))
+                twin = without_swap_applied(json.loads((DV / rel).read_text(encoding="utf-8")))
                 cell = json.loads((DV / cell_rel).read_text(encoding="utf-8"))
                 jsonschema.validate(twin, schema)
                 self.assertNotIn("swapInterval", cell["generatorArgs"], cell_rel)
@@ -21749,8 +21751,11 @@ class ConformMeasuredFieldsAreJudgedTests(unittest.TestCase):
         pacing, conform_head = head if head is not None else (
             "interaction_trace event=automation.pacing_isolated site=gui-smoke-entry persisted_fps_override=0 persisted_frame_rate=24.000 drop_frame=1 settings_store=run_scoped",
             "playback_smoke.conform session=3 clip_fps=59.940 playback_fps=24.000 conform_active=1 conform_enabled=1 conform_env_override=1")
+        # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: the app prints the measured session's gpu_window_swap_calls record; a run that applied swap interval 0
+        # (what every swap-interval spec this chain judges requests) carries it, so a spec's swapIntervalApplied criterion reads the reported value
+        swap = SWAP_CALLS_RECORD.format(session=3, requested=0, actual=0)
         log = "\n".join([pacing, "playback_smoke.measured_session id=3", conform_head + measured,
-                         conformed_summary_line() if summary is None else summary]) + "\n"
+                         conformed_summary_line() if summary is None else summary, swap]) + "\n"
         sha = hashlib.sha256(log.encode("utf-8")).hexdigest()
         script = (
             "$frames = [int64]$env:DVE_FRAMES\n"
@@ -22025,7 +22030,8 @@ class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
         for rel, source_rel in EVERY_FRAME_OLDEST_FIRST_LEGS.items():
             with self.subTest(leg=rel):
                 text = (DV / rel).read_text(encoding="utf-8")
-                spec, source = json.loads(text), self.load(source_rel)
+                self.assertEqual(text, json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n", "the source's formatting")
+                spec, source = without_swap_applied(json.loads(text)), without_swap_applied(self.load(source_rel))
                 self.assertIs(source["visualCapture"], False, "the source keeps its opt-out: its fps must not be perturbed by the capture tail")
                 self.assertEqual(sorted(source["criteria"]), ["acceptance", "supplementary"])
                 for role, per in source["criteria"].items():
@@ -22042,8 +22048,8 @@ class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
                         self.assertEqual(spec["criteria"][role][backend][-len(self.APPENDED):], self.APPENDED, (role, backend))
                         for item in self.APPENDED:
                             self.assertEqual(spec["criteria"][role][backend].count(item), 1, (role, backend, item))
-                self.assertEqual(text, json.dumps(spec, indent=2, ensure_ascii=False) + "\n", "the source's formatting")
-                self.assertEqual((DV / source_rel).read_text(encoding="utf-8"), json.dumps(source, indent=2, ensure_ascii=False) + "\n")
+                source_text = (DV / source_rel).read_text(encoding="utf-8")
+                self.assertEqual(source_text, json.dumps(json.loads(source_text), indent=2, ensure_ascii=False) + "\n")
 
     def test_the_leg_validates_and_is_an_unpaced_unpinned_visual_twin(self) -> None:
         for rel in EVERY_FRAME_OLDEST_FIRST_LEGS:
@@ -22421,7 +22427,9 @@ class EveryFrameConformConflictAndAcceptanceTests(unittest.TestCase):
         self.assertEqual(out["list"], ["conformRepeats", "conformPresented", "conformConflictingFields", "summaryConflictingFields",
                                        "prepReplacedBefore", "prepReplacedAfter", "prepStaleDrops", "prepGenerationDrops",
                                        "conformPaintWaitEscapes", "visualCaptureBeginSession", "visualCaptureBeginUtc", "visualCaptureClipChanged",
-                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops"], out)
+                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops",
+                                       # VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 appended the applied swap interval and its UNKNOWN reason
+                                       "swapIntervalApplied", "swapIntervalAppliedReason"], out)
         self.assertEqual((out["a"], out["b"], out["c"]), ("NOT_MEASURED", "NOT_MEASURED", "PASS"), out)
         # r4 (sol r3 finding 3): the comparison moved into Get-DvStoredPlaybackFieldProblems, which finds a stored field by any casing; the
         # behaviour is pinned by test_r3_sol_b3_a_case_variant_stored_field_is_refused_never_skipped
@@ -25100,7 +25108,7 @@ class DriftLegSpecTests(unittest.TestCase):
 
     def test_the_pcore_arm_adds_only_the_affinity_keys_the_cap_and_the_two_partition_criteria(self) -> None:
         rel = "legs/m16-1457-drift-pcore12-unpaced-fullscreen-s1.json"
-        spec, source = self.load(rel), self.load(DRIFT_LEGS[rel])
+        spec, source = without_swap_applied(self.load(rel)), without_swap_applied(self.load(DRIFT_LEGS[rel]))
         template = self.load("legs/m16-1243-partition-b1-12-pcore-unpaced-windowed-s1.json")
         self.jsonschema.validate(spec, self.schema)
         self.assertEqual(spec["legId"], Path(rel).stem)
@@ -25120,11 +25128,11 @@ class DriftLegSpecTests(unittest.TestCase):
         """r4 serial-vs-cooling split: the cool and the hot leg are the cap-1 leg plus the P-core arm's affinity machinery (telemetry, the E-core helper
         mask, the two partition criteria that fail a leg whose affinity did not apply), with a bench mask of exactly one physical P-core: its two logical
         CPUs (Core Temp core k = logical CPUs 2k, 2k+1). Same mask size on both, so a speed gap between them is the core, not the mask width."""
-        pcore = self.load("legs/m16-1457-drift-pcore12-unpaced-fullscreen-s1.json")
+        pcore = without_swap_applied(self.load("legs/m16-1457-drift-pcore12-unpaced-fullscreen-s1.json"))
         for family, base_rel in ((DRIFT_T1_LEGS, "legs/m16-1457-drift-t1-unpaced-fullscreen-s1.json"),
                                  (DRIFT_W10_LEGS, "legs/m16-1457-drift-t1-w10-unpaced-fullscreen-s1.json"),
                                  (DRIFT_VISUAL_LEGS, "legs/m16-1457-drift-t1-w10-visual-unpaced-fullscreen-s1.json")):
-            self.assert_single_core_family(family, self.load(base_rel), pcore)
+            self.assert_single_core_family(family, without_swap_applied(self.load(base_rel)), pcore)
 
     def assert_single_core_family(self, family: dict, t1: dict, pcore: dict) -> None:
         masks = {}
@@ -25132,7 +25140,7 @@ class DriftLegSpecTests(unittest.TestCase):
             if mask is None:
                 continue
             with self.subTest(leg=rel):
-                spec = self.load(rel)
+                spec = without_swap_applied(self.load(rel))
                 self.jsonschema.validate(spec, self.schema)
                 self.assertEqual(spec["legId"], Path(rel).stem)
                 self.assertEqual(spec["card"], "M16-1457-VENUE-BASELINE-DRIFT-1")
@@ -25582,6 +25590,16 @@ SWAP_CALLS_RECORD = ("[2026-11-28T13:45:42.542Z] [INFO] [0x2f0e0] playback_smoke
 SWAP_APPLIED_METRIC = "swapIntervalApplied"
 
 
+def without_swap_applied(spec: dict) -> dict:
+    """A copy of a leg spec without its swapIntervalApplied criteria, for the twin tests that compare a swap-interval leg with its source: the appended
+    criterion is the one difference this card adds, and SwapIntervalAppliedGuardTests pins its presence and value on every such leg."""
+    out = json.loads(json.dumps(spec))
+    for per in (out.get("criteria") or {}).values():
+        for backend in per:
+            per[backend] = [c for c in per[backend] if c.get("metric") != SWAP_APPLIED_METRIC]
+    return out
+
+
 def swap_interval_leg_specs(gl_only: bool = False) -> list[tuple[str, dict]]:
     """Every committed leg spec whose generatorArgs sets swapInterval (enumerated, never a hand list); gl_only: only those that run a backend presenting
     through a GL swap (any backend but cpu)."""
@@ -25712,6 +25730,11 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
             "hex": (self.log(self.swap("0x0")), "wgl_swap_interval_actual=0x0"),
             "plus sign": (self.log(self.swap("+0")), "wgl_swap_interval_actual=+0"),
             "longer key": (self.log(self.swap("0").replace(" wgl_swap_interval_actual=", " not_wgl_swap_interval_actual=")), "carries no wgl_swap_interval_actual"),
+            # r1 fix iteration 1, the adversary passes' literal inputs: A1 on 48071c48 (a record naming two sessions), A2 on 48071c48 / 84c7469a (a doubled-space
+            # contradicting record), A3 on 84c7469a (a second, malformed declaration of the field)
+            "two sessions in one record": (self.log(self.swap("0").replace("session=1 ", "session=1 session=2 ")), "exactly one plain session"),
+            "doubled-space contradicting record": (self.log(self.swap("0"), self.swap("1").replace("gpu_window_swap_calls session=", "gpu_window_swap_calls  session=")), "disagree"),
+            "malformed second declaration": (self.log(self.swap("0").replace(" timed_swap_calls=", " wgl_swap_interval_actual =1 timed_swap_calls=")), "more than once"),
         }
         cases = [(log, all_specs, 0) for log, _ in shapes.values()]
         rows = self.judge(cases)
