@@ -25574,5 +25574,209 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
 
 
+# VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 (Grok CoS #925 G1): the record the app prints once per measured session (MainWindow.cpp
+# finishPlaybackSmokeTelemetry, "playback_smoke.gpu_window_swap_calls session=%1 swap_interval_requested=%2 wgl_swap_interval_actual=%3 ..."), in the exact
+# shape of a real Bachelor leg log (lane-BACHELOR-1457-WINDOWED-SWAP-WAIT-SPLIT-1-r2, evidence a74fec01, smoke-run.log line 1560).
+SWAP_CALLS_RECORD = ("[2026-11-28T13:45:42.542Z] [INFO] [0x2f0e0] playback_smoke.gpu_window_swap_calls session={session} swap_interval_requested={requested} "
+                     "wgl_swap_interval_actual={actual} timed_swap_calls=1270 swap_call_avg_ms=4.480 swap_call_p95_ms=9.248 swap_call_max_ms=11.667")
+SWAP_APPLIED_METRIC = "swapIntervalApplied"
+
+
+def swap_interval_leg_specs() -> list[tuple[str, dict]]:
+    """Every committed leg spec whose generatorArgs sets swapInterval (enumerated, never a hand list)."""
+    out = []
+    for path in sorted((DV / "legs").glob("*.json")):
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        if "swapInterval" in (spec.get("generatorArgs") or {}):
+            out.append((f"legs/{path.name}", spec))
+    return out
+
+
+class SwapIntervalAppliedGuardTests(unittest.TestCase):
+    """The Guard: a leg that sets generatorArgs.swapInterval checks the interval the app REPORTED applying, not only the one it requested. Every such
+    spec carries `swapIntervalApplied eq <requested>` in both venue roles for every backend that presents through a GL swap (cuda). A cpu run has no
+    timed GL swap (every cpu leg log on Bachelor prints wgl_swap_interval_actual=-2), so a cpu list never carries it: there it could only fail."""
+
+    def test_every_swap_interval_leg_checks_the_applied_interval(self) -> None:
+        specs = swap_interval_leg_specs()
+        self.assertGreaterEqual(len(specs), 2, "no committed leg spec sets swapInterval: the guard would be vacuous")
+        for rel, spec in specs:
+            requested = spec["generatorArgs"]["swapInterval"]
+            with self.subTest(spec=rel):
+                self.assertIs(type(requested), int, rel)
+                gl_backends = [b for b in spec["backends"] if b != "cpu"]
+                self.assertTrue(gl_backends, f"{rel} sets swapInterval but runs no GL-presenting backend")
+                for role in ("acceptance", "supplementary"):
+                    for backend in gl_backends:
+                        rows = [c for c in spec["criteria"][role].get(backend, []) if c.get("metric") == SWAP_APPLIED_METRIC]
+                        self.assertEqual(len(rows), 1, f"{rel} {role}.{backend}: needs exactly one {SWAP_APPLIED_METRIC} criterion, has {rows}")
+                        self.assertEqual(rows[0]["op"], "eq", f"{rel} {role}.{backend}")
+                        self.assertIs(type(rows[0]["value"]), int, f"{rel} {role}.{backend}: the value is an integer, never a bool or a string")
+                        self.assertEqual(rows[0]["value"], requested, f"{rel} {role}.{backend}")
+                    cpu_rows = [c for c in spec["criteria"][role].get("cpu", []) if c.get("metric") == SWAP_APPLIED_METRIC]
+                    self.assertEqual(cpu_rows, [], f"{rel} {role}.cpu: a cpu run has no timed GL swap, so the criterion could only fail there")
+
+    def test_the_app_still_prints_the_record_the_reader_parses(self) -> None:
+        src = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('"playback_smoke.gpu_window_swap_calls session=%1 swap_interval_requested=%2 "', src)
+        self.assertIn('"wgl_swap_interval_actual=%3 timed_swap_calls=%4 swap_call_avg_ms=%5 "', src)
+        self.assertIn(".arg( swapSnapshot.summary.wglSwapIntervalAtFirstTimedSwap )", src)
+        hdr = (ROOT / "platform" / "qt" / "GpuWindowSwapTelemetry.h").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("-1 = the entry point is unavailable, -2 = no timed swap happened.", hdr)
+
+
+@requires_windows_pwsh
+class SwapIntervalAppliedCriterionTests(unittest.TestCase):
+    """VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1: the shipped chain (Get-DvPlaybackEvidence -> Get-DvCriteriaMetrics -> Test-DvCriteria) judges each
+    committed swap-interval spec's swapIntervalApplied criterion against the hashed run log's measured-session gpu_window_swap_calls record. The value is
+    the integer the app reported, or UNKNOWN (never the requested value); UNKNOWN fails closed under any op. summary.json carries a spoofed
+    swapIntervalApplied equal to the request in every case: a verbatim key is never trusted in place of the run log."""
+
+    MARKER = "[2026-11-28T13:45:17.000Z] [INFO] [0x2f0e0] playback_smoke.measured_session id=1"
+
+    def swap(self, actual: str, requested: int = 0, session: int = 1) -> str:
+        return SWAP_CALLS_RECORD.format(session=session, requested=requested, actual=actual)
+
+    def log(self, *records: str) -> str:
+        return "\n".join((self.MARKER,) + records) + "\n"
+
+    def judge(self, cases: list[tuple[str, list[str], int]]) -> list[dict]:
+        """cases: (log, spec rel paths, spoofed summary value). One row per (case, spec, role) on the cuda list's swapIntervalApplied criteria."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"log": log, "specs": specs, "spoof": spoof} for log, specs, spoof in cases]), encoding="utf-8")
+            script = (
+                "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                "$manifest = [pscustomobject]@{ smokeRunLog = [pscustomobject]@{ runNonce = $env:DVE_NONCE; sha256 = '' } }\n"
+                "$result = [pscustomobject]@{ evidence = [pscustomobject]@{ runNonce = $env:DVE_NONCE; runLogSnapshot = [pscustomobject]@{ sha256 = '' } } }\n"
+                "$out = foreach ($c in $cases) {\n"
+                "  $summary = [pscustomobject]@{ sourceFrames = [pscustomobject]@{ sourceAdvanced = 600; requiredSourceFrames = 600; failures = @() }; fixtureRehearsal = $false;"
+                " clipId = 'M16-1457'; swapIntervalApplied = [int]$c.spoof }\n"
+                "  $pb = Get-DvPlaybackEvidence -Summary $summary -EvidenceManifest $manifest -ResultJson $result -LogText ([string]$c.log) -LogSha256 '' -ExpectedClipId 'M16-1457'\n"
+                "  $m = Get-DvCriteriaMetrics -Metrics (Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest) -Playback $pb\n"
+                "  foreach ($rel in @($c.specs)) {\n"
+                "    $spec = Get-Content -Raw -LiteralPath (Join-Path $env:DVE_DV $rel) | ConvertFrom-Json\n"
+                "    foreach ($role in 'acceptance', 'supplementary') {\n"
+                "      $crit = @($spec.criteria.$role.cuda | Where-Object { $null -ne $_ -and [string]$_.metric -ceq 'swapIntervalApplied' })\n"
+                "      $v = Test-DvCriteria -Criteria $crit -Metrics $m\n"
+                "      [ordered]@{ spec = $rel; role = $role; n = $crit.Count; pass = $v.pass; informational = $v.informational; failures = @($v.failures);"
+                " applied = $pb.swapIntervalApplied; reason = $pb.swapIntervalAppliedReason }\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                "ConvertTo-Json -InputObject @($out) -Compress -Depth 5")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path), DVE_DV=str(DV), DVE_NONCE=NONCE)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), 2 * sum(len(specs) for _, specs, _ in cases), out)
+        return out
+
+    def specs_requesting(self, requested: int) -> list[str]:
+        return [rel for rel, spec in swap_interval_leg_specs() if spec["generatorArgs"]["swapInterval"] == requested]
+
+    def test_a_swap0_leg_whose_app_applied_1_fails(self) -> None:
+        """The defect: a driver vsync override runs the swap-0 arm at swap 1. The app reported 1; every swap-0 spec fails, in both roles."""
+        swap0 = self.specs_requesting(0)
+        self.assertTrue(swap0)
+        for row in self.judge([(self.log(self.swap("1", requested=0)), swap0, 0)]):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["n"], row["applied"], row["pass"], row["informational"]), (1, 1, False, False), row)
+                self.assertEqual(row["failures"], ["swapIntervalApplied eq 0 failed (actual 1)"], row)
+
+    def test_the_reported_requested_value_passes(self) -> None:
+        cases = [(self.log(self.swap(str(req), requested=req)), self.specs_requesting(req), req) for req in (0, 1)]
+        self.assertTrue(all(specs for _, specs, _ in cases), cases)
+        for row in self.judge(cases):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["n"], row["pass"], row["failures"], row["reason"]), (1, True, [], None), row)
+
+    def test_a_vsync1_leg_whose_app_applied_0_fails(self) -> None:
+        vsync1 = self.specs_requesting(1)
+        self.assertTrue(vsync1)
+        for row in self.judge([(self.log(self.swap("0", requested=1)), vsync1, 1)]):
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["applied"], row["pass"], row["failures"]), (0, False, ["swapIntervalApplied eq 1 failed (actual 0)"]), row)
+
+    def test_unknown_fails_closed_and_is_never_the_requested_value(self) -> None:
+        """No record, another session's record only, the entry point unavailable (-1), no timed swap (-2), a record carrying the field twice with
+        different values, two measured-session records that disagree, a non-decimal value, a longer key ending in the name: each is UNKNOWN, with a reason,
+        and every swap-interval spec fails on it."""
+        all_specs = [rel for rel, _ in swap_interval_leg_specs()]
+        shapes = {
+            "no record": (self.log(), "no playback_smoke.gpu_window_swap_calls record for the measured session 1"),
+            "another session only": (self.log(self.swap("0", session=2)), "no playback_smoke.gpu_window_swap_calls record for the measured session 1"),
+            "entry point unavailable": (self.log(self.swap("-1")), "wgl_swap_interval_actual=-1"),
+            "no timed swap": (self.log(self.swap("-2")), "wgl_swap_interval_actual=-2"),
+            "field twice": (self.log(self.swap("0").replace("wgl_swap_interval_actual=0", "wgl_swap_interval_actual=0 wgl_swap_interval_actual=1")), "more than once"),
+            "records disagree": (self.log(self.swap("0"), self.swap("1")), "disagree"),
+            "hex": (self.log(self.swap("0x0")), "wgl_swap_interval_actual=0x0"),
+            "plus sign": (self.log(self.swap("+0")), "wgl_swap_interval_actual=+0"),
+            "longer key": (self.log(self.swap("0").replace(" wgl_swap_interval_actual=", " not_wgl_swap_interval_actual=")), "carries no wgl_swap_interval_actual"),
+        }
+        cases = [(log, all_specs, 0) for log, _ in shapes.values()]
+        rows = self.judge(cases)
+        per_case = 2 * len(all_specs)
+        for i, (name, (_, reason_part)) in enumerate(shapes.items()):
+            for row in rows[i * per_case:(i + 1) * per_case]:
+                with self.subTest(case=name, spec=row["spec"], role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), row)
+                    self.assertIn(reason_part, row["reason"], row)
+                    self.assertEqual(len(row["failures"]), 1, row)
+                    self.assertTrue(row["failures"][0].startswith("swapIntervalApplied: UNKNOWN"), row)
+
+    def test_several_measured_session_records_count_only_when_all_agree(self) -> None:
+        """The rule when the app logs it more than once: every measured-session record must carry the same value, and that value counts. A record for
+        another session is not evidence for this one and never changes the value."""
+        swap0 = self.specs_requesting(0)
+        rows = self.judge([(self.log(self.swap("0"), self.swap("0")), swap0, 0),
+                           (self.log(self.swap("1", session=2), self.swap("0"), self.swap("1", session=3)), swap0, 0)])
+        for row in rows:
+            with self.subTest(spec=row["spec"], role=row["role"]):
+                self.assertEqual((row["applied"], row["pass"]), (0, True), row)
+
+    def test_any_op_on_unknown_fails(self) -> None:
+        """UNKNOWN reaches the criteria as an absent metric with a typed CouldNotCheck, so `ne 1` (which the string UNKNOWN would satisfy) fails too."""
+        script = (
+            "$m = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5; swapIntervalApplied = 0 }) -Playback ([ordered]@{ swapIntervalApplied = 'UNKNOWN';"
+            " swapIntervalAppliedReason = 'r' })\n"
+            "$ops = foreach ($op in 'eq', 'ne', 'gt', 'ge', 'lt', 'le') { (Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'swapIntervalApplied'; op = $op; value = 1 }) -Metrics $m).pass }\n"
+            "$none = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5; swapIntervalApplied = 0 }) -Playback $null\n"
+            "$old = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5; swapIntervalApplied = 0 }) -Playback ([ordered]@{ conformLinePresent = $false })\n"
+            "$str = Get-DvCriteriaMetrics -Metrics ([pscustomobject]@{ rows = 5 }) -Playback ([ordered]@{ swapIntervalApplied = '0' })\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ ops = @($ops); unknown = $m.swapIntervalApplied; why = $m.swapIntervalAppliedCouldNotCheck;"
+            " none = $none.swapIntervalApplied; noneWhy = $none.swapIntervalAppliedCouldNotCheck; old = $old.swapIntervalApplied; oldWhy = $old.swapIntervalAppliedCouldNotCheck;"
+            " str = $str.swapIntervalApplied; strWhy = $str.swapIntervalAppliedCouldNotCheck })")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out["ops"], [False] * 6, out)
+        for key in ("unknown", "none", "old", "str"):
+            self.assertIsNone(out[key], out)
+            self.assertTrue(out[key.replace("unknown", "") + ("Why" if key != "unknown" else "why")], out)
+        self.assertEqual(out["why"], "UNKNOWN: r", out)
+
+    def test_a_stored_applied_value_must_be_what_the_log_re_derives(self) -> None:
+        """Test-DvReceiptValid compares a stored playback.swapIntervalApplied (and its reason) with the re-derived block exactly: an integer as Int64, a
+        string ordinally. A receipt written before the field existed does not carry it and is not re-judged for it."""
+        script = (
+            "$derived = [ordered]@{ swapIntervalApplied = [int64]1; swapIntervalAppliedReason = $null }\n"
+            "$cases = [ordered]@{\n"
+            "  tampered = [ordered]@{ swapIntervalApplied = 0; swapIntervalAppliedReason = $null }\n"
+            "  stringOne = [ordered]@{ swapIntervalApplied = '1'; swapIntervalAppliedReason = $null }\n"
+            "  doubleOne = [ordered]@{ swapIntervalApplied = 1.0; swapIntervalAppliedReason = $null }\n"
+            "  same = [ordered]@{ swapIntervalApplied = 1; swapIntervalAppliedReason = $null }\n"
+            "  absent = [ordered]@{ sourceAdvanced = 1 }\n"
+            "  reasonAdded = [ordered]@{ swapIntervalApplied = 1; swapIntervalAppliedReason = 'x' }\n"
+            "  caseVariant = [ordered]@{ SwapIntervalApplied = 1 }\n"
+            "}\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($k in $cases.Keys) { $o[$k] = @(Get-DvStoredPlaybackFieldProblems -Stored $cases[$k] -Derived $derived | Where-Object { $_ -like '*wapIntervalApplied*' }) }\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $o")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for key in ("tampered", "stringOne", "doubleOne", "reasonAdded", "caseVariant"):
+            self.assertTrue(out[key], (key, out))
+        self.assertEqual(out["same"], [], out)
+        self.assertEqual(out["absent"], [], out)
+
+
 if __name__ == "__main__":
     unittest.main()
