@@ -6214,7 +6214,19 @@ function Get-DvRenderPipeMarkerState {
         $m = [regex]::Match($line, '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*([A-Za-z_]+)(.*)$')
         if ($m.Success) { $directives.Add(@($m.Groups[1].Value, $m.Groups[2].Value.Trim())) }
     }
-    $literal = { param($arg) if ($arg -match '^\(?[ \t\f\v]*0+[ \t\f\v]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t\f\v]*[1-9][0-9]*[ \t\f\v]*\)?$') { 'on' } else { 'unknown' } }
+    # (r6, adversary ad6c705b A2: '#if 18446744073709551616' read 'on' from an unbounded [1-9][0-9]* and ran its '#undef', though gcc evaluates the overflowing
+    # constant as 0. A decimal literal decides only while it fits intmax_t, 1 .. 9223372036854775807, which gcc reads with no warning; a larger one, an octal
+    # one, or a parenthesis that is not one balanced pair -- '(0', '1)', which gcc refuses -- is 'unknown'.)
+    $literal = {
+        param($arg)
+        $lm = [regex]::Match([string]$arg, '\A(?:\([ \t\f\v]*(?<d>[0-9]+)[ \t\f\v]*\)|(?<d>[0-9]+))\z')
+        if (-not $lm.Success) { return 'unknown' }
+        $d = $lm.Groups['d'].Value
+        if ($d -cmatch '\A0+\z') { return 'off' }
+        if ($d -cnotmatch '\A[1-9][0-9]*\z') { return 'unknown' }
+        if ($d.Length -lt 19 -or ($d.Length -eq 19 -and [string]::CompareOrdinal($d, '9223372036854775807') -le 0)) { return 'on' }
+        return 'unknown'
+    }
     $stack = [System.Collections.Generic.List[hashtable]]::new()
     $pushed = [System.Collections.Generic.List[string]]::new()   # (r3, adversary 2a92d6d4 A1: the macro's push_macro stack)
     # (r4, adversary d77f207b A1: a push or pop under an undecided conditional may or may not have changed the stack, so from then on the stack is not trusted:
@@ -6262,7 +6274,17 @@ function Get-DvRenderPipeMarkerState {
         elseif ($dir -ceq 'include' -or $dir -ceq 'include_next' -or $dir -ceq 'import') {
             if ($live -ceq 'off') { continue }
             $included = $true
-            foreach ($kk in @($known.Keys)) { $known[$kk] = 'undecidable' }
+            $toolchain = '\A<(?:assert|complex|ctype|errno|fenv|float|inttypes|iso646|limits|locale|math|setjmp|signal|stdarg|stdbool|stddef|stdint|stdio|stdlib|string|tgmath|time|wchar|wctype|omp|windows)\.h>\z'
+            $inert = ($Macro.StartsWith('MLV_', [StringComparison]::Ordinal) -and $arg -cmatch $toolchain)
+            foreach ($kk in @($known.Keys)) { if (-not ($inert -and $kk -ceq $Macro)) { $known[$kk] = 'undecidable' } }
+            # (r6, adversary ad6c705b A1: the file may define, undefine, push or pop the macro itself -- '#undef M' / '#include "StageTiming.h"' read 'undefined'
+            # though gcc defines M, and a pop inside the file consumed the saved entry a later pop restored -- so the macro is 'undecidable' and its push stack is
+            # not trusted from here on; a later live #define / #undef still decides. '#undef M' before the include is a no-op on an undefined M, so the same holds
+            # for a bare include, and a header could never read 'older'. The one exception is a toolchain header named in angle brackets -- the C99 standard headers,
+            # omp.h and windows.h, the only ones any StageTiming.h revision includes -- for a project MLV_ macro: no toolchain header names MLV_, and this repo
+            # tracks no file of those names that a -I path could put in front of the toolchain's (test_s6 pins both). A quoted name, any other name, or a
+            # macro-expanded include still unsettles the macro.)
+            if (-not $inert) { $state = 'undecidable'; $known[$Macro] = 'undecidable'; $poisoned = $true }
         }
         elseif ($dir -ceq 'define' -or $dir -ceq 'undef') {
             $dn = [regex]::Match($arg, '^([A-Za-z_][A-Za-z0-9_]*)' + $idEnd)
