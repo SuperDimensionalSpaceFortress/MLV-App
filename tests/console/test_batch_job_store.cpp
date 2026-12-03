@@ -22,6 +22,17 @@
 
 #include <string>
 
+#ifdef Q_OS_WIN
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QProcess>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
+
 namespace {
 
 BatchJob makeJob(const QString &id, const QString &clipPath)
@@ -608,6 +619,58 @@ TEST(BatchWorkerPool, TheChildGetsTheGpuExportSwitchesOfTheApp)
                 == (QStringList() << QStringLiteral("--batch") << QStringLiteral("--job") << QStringLiteral("C:/q/job.json")
                                   << QStringLiteral("--progress-json")));
 }
+
+#ifdef Q_OS_WIN
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A2, the json's input): a window starts a long batch child, and
+ * then only the window is terminated abruptly (no destructor runs). The child must die with it, or a reopened queue
+ * (whose lock died with the window) would start a second worker on the same output. The window is this test
+ * executable in --batch-pool-holder mode (test_main.cpp); its child is this executable again, which only sleeps. */
+TEST(BatchWorkerPool, AChildDiesWithTheWindowThatStartedIt)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString exe = QCoreApplication::applicationFilePath();
+    QProcess holder;
+    holder.setProgram(exe);
+    holder.setArguments(QStringList() << QStringLiteral("--batch-pool-holder") << dir.path());
+    holder.start();
+    ASSERT_TRUE(holder.waitForStarted(30000));
+    QByteArray out;
+    QElapsedTimer timer;
+    timer.start();
+    while (!out.contains("HOLDING") && timer.elapsed() < 60000 && holder.state() == QProcess::Running)
+    {
+        holder.waitForReadyRead(500);
+        out += holder.readAllStandardOutput();
+    }
+    ASSERT_TRUE(out.contains("HOLDING"));
+
+    const DWORD holderPid = static_cast<DWORD>(holder.processId());
+    const QString exeName = QFileInfo(exe).fileName();
+    DWORD childPid = 0;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    ASSERT_TRUE(snapshot != INVALID_HANDLE_VALUE);
+    PROCESSENTRY32W entry;
+    entry.dwSize = sizeof(entry);
+    for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry))
+    {
+        if (entry.th32ParentProcessID == holderPid
+         && QString::fromWCharArray(entry.szExeFile).compare(exeName, Qt::CaseInsensitive) == 0)
+            childPid = entry.th32ProcessID;
+    }
+    CloseHandle(snapshot);
+    ASSERT_TRUE(childPid != 0);
+    HANDLE child = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, childPid);
+    ASSERT_TRUE(child != nullptr);
+
+    holder.kill(); /* TerminateProcess: the window ends with no destructor and no cleanup */
+    holder.waitForFinished(10000);
+    const DWORD waited = WaitForSingleObject(child, 10000);
+    if (waited != WAIT_OBJECT_0) TerminateProcess(child, 1); /* never leave the RED case's orphan running */
+    CloseHandle(child);
+    ASSERT_TRUE(waited == WAIT_OBJECT_0);
+}
+#endif
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says

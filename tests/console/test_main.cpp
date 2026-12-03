@@ -3,9 +3,12 @@
 #include "../common/test_artifacts.h"
 #include "../common/test_runtime.h"
 #include "../../platform/qt/PlaybackQualityPolicy.h"
+#include "../../platform/qt/BatchWorkerPool.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QThread>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
@@ -48,6 +51,38 @@ static int run_pipeline_match_helper()
         return 7;
     }
     std::cerr << "PIPELINE-DATA-VERIFIED\n";
+    return 0;
+}
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A2): helpers of BatchWorkerPool.AChildDiesWithTheWindowThatStartedIt.
+ * --batch-pool-holder <dir> plays the window: it starts one batch child through BatchWorkerPool (this executable
+ * again), says HOLDING and waits to be killed. The child is the sleeper: it gets the pool's own arguments
+ * (--batch --job ... --progress-json) with MLVAPP_TEST_BATCH_SLEEPER set, and only sleeps. */
+static int run_batch_sleeper()
+{
+    QThread::sleep(120);
+    return 0;
+}
+
+static int run_batch_pool_holder(const QString & dir)
+{
+    const QString job_file = QDir(dir).filePath(QStringLiteral("job.json"));
+    {
+        QFile file(job_file);
+        if (!file.open(QIODevice::WriteOnly)) {
+            return 8;
+        }
+        file.write("{}");
+    }
+    qputenv("MLVAPP_TEST_BATCH_SLEEPER", "1");
+    BatchWorkerPool pool;
+    QString error;
+    if (!pool.start(QStringLiteral("held"), job_file, &error)) {
+        std::cerr << "HOLD-FAILED:" << error.toStdString() << "\n";
+        return 9;
+    }
+    std::cout << "HOLDING" << std::endl;
+    QThread::sleep(120);
     return 0;
 }
 
@@ -130,6 +165,12 @@ int main(int argc, char ** argv)
         }
         if (std::string(argv[index]) == "--pipeline-match-helper") {
             return run_pipeline_match_helper();
+        }
+        if (std::string(argv[index]) == "--batch-pool-holder" && (index + 1) < argc) {
+            return run_batch_pool_holder(QString::fromLocal8Bit(argv[index + 1]));
+        }
+        if (std::string(argv[index]) == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
+            return run_batch_sleeper();
         }
     }
 
