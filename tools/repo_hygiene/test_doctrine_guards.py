@@ -431,6 +431,39 @@ _PS_TOKEN = re.compile(r"--?[\w=.:-]+|[\w=.:-]+")
 _GIT_PATHLIST_HELPERS = frozenset(("git_paths", "git_paths_committed"))
 
 
+_HELPER_HOME = "tools/coordination/doctrine_outbox.py"
+
+
+def _rebound_helper_names(tree: ast.AST, rel: str) -> set[str]:
+    """The helper names (_GIT_PATHLIST_HELPERS) that `rel` binds to something other than the real helper, whose calls
+    are therefore ordinary calls. A name is the real helper only through the def in _HELPER_HOME itself, or an import of
+    that same name, unrenamed, from a module called doctrine_outbox. Every other binding rebinds it: an `as` alias, an
+    import from another module, an assignment (also a tuple, loop or with target), a def or class of that name elsewhere,
+    a parameter. A name that is never bound in the file stays trusted (a fixture or snippet that calls the helper without
+    its import). A name bound through globals(), setattr or exec is not seen, as with the rest of this scan."""
+    rebound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound not in _GIT_PATHLIST_HELPERS:
+                    continue
+                genuine = (isinstance(node, ast.ImportFrom) and alias.name == bound
+                           and (node.module or "").rsplit(".", 1)[-1] == "doctrine_outbox")
+                if not genuine:
+                    rebound.add(bound)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in _GIT_PATHLIST_HELPERS and rel != _HELPER_HOME:
+                rebound.add(node.name)
+        elif isinstance(node, ast.arg):
+            if node.arg in _GIT_PATHLIST_HELPERS:
+                rebound.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if node.id in _GIT_PATHLIST_HELPERS:
+                rebound.add(node.id)
+    return rebound
+
+
 _PS_NEWLINE = re.compile(r"\r\n|\n|\r")
 _UTF16_SPACE = " ".encode("utf-16-le")
 _BOM = chr(0xFEFF)
@@ -490,11 +523,12 @@ def scan_git_pathlist(root: Path, rel_paths: list[str]) -> list[tuple[Violation,
                 tree = ast.parse(text)
             except SyntaxError as exc:
                 raise CouldNotCheck(f"{rel} does not parse as Python: {exc}") from exc
+            rebound = _rebound_helper_names(tree, rel)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.List, ast.Tuple)):
                     parts = node.elts
                 elif isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Name) and node.func.id in _GIT_PATHLIST_HELPERS:
+                    if isinstance(node.func, ast.Name) and node.func.id in _GIT_PATHLIST_HELPERS - rebound:
                         continue
                     parts = node.args
                 else:
@@ -1187,6 +1221,43 @@ class GuardFixtureTests(_PwshMixin, unittest.TestCase):
             rels = _write_tree(root, {"tools/elsewhere.ps1": f"$x = (& git -C {needle})\n"})
             self.assertNotEqual(rels, [path])
             self.assertEqual(len(check_git_pathlist(root, rels)), 1)
+
+    def test_git_pathlist_helper_name_is_trusted_only_when_it_is_bound_to_the_helper(self) -> None:
+        """Adversary A2 (adversary-af88250e.json): the helper exemption read the called NAME, so
+        `from ...doctrine_outbox import git as git_paths_committed` hid an unsafe `git` call. A name is exempt only
+        when every binding of it in the file is the real helper: the def in doctrine_outbox.py itself, or an import of that
+        name, unrenamed, from a doctrine_outbox module. Any other binding (an alias, an assignment, another def, a
+        parameter, an import from elsewhere) makes the call an ordinary one, which needs -z in its own arguments."""
+        call = "paths = {name}(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD')\n"
+        bound_elsewhere = {
+            "alias": "from tools.coordination.doctrine_outbox import git as {name}\n",
+            "other_module": "from tools.coordination.other import {name}\n",
+            "assigned": "{name} = git\n",
+            "tuple_assigned": "{name}, other = git, None\n",
+            "local_def": "def {name}(repo, *args):\n    return git(repo, *args)\n",
+            "param": "def run({name}, repo):\n    return {name}(repo, 'diff-tree', '--name-only')\n",
+            "import_as": "import subprocess as {name}\n",
+            "loop_var": "for {name} in (git,):\n    pass\n",
+        }
+        trusted = {
+            "plain_import": "from tools.coordination.doctrine_outbox import {name}\n",
+            "relative_import": "from .doctrine_outbox import {name}\n",
+            "unbound": "",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in sorted(_GIT_PATHLIST_HELPERS):
+                for label, binding in bound_elsewhere.items():
+                    src = binding.format(name=name) + ("" if label == "param" else call.format(name=name))
+                    rels = _write_tree(root, {f"tools/coordination/probe_{name}_{label}.py": src})
+                    self.assertEqual(len(check_git_pathlist(root, rels)), 1, f"{name} bound by {label} must still be flagged")
+                for label, binding in trusted.items():
+                    src = binding.format(name=name) + call.format(name=name)
+                    rels = _write_tree(root, {f"tools/coordination/probe_{name}_{label}.py": src})
+                    self.assertEqual(check_git_pathlist(root, rels), [], f"{name} via {label} is the real helper")
+            own = {"tools/coordination/doctrine_outbox.py":
+                   "def git_paths_committed(repo, *args):\n    return []\n" + call.format(name="git_paths_committed")}
+            self.assertEqual(check_git_pathlist(root, _write_tree(root, own)), [])
 
     def test_hook_walk_bound_red_fails(self) -> None:
         self._assert_red("DG-HOOK-WALK-BOUND", {

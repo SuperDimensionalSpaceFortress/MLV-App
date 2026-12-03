@@ -1146,8 +1146,11 @@ def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
     git(src, "config", "remote.origin.promisor", "true")
-    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
-        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    # Adversary A1 (adversary-af88250e.json): the check's own reads now carry the old-git guard too, so the refusal comes
+    # at the range walk, before the admission is reached: a failed read (GitError, exit 2 at the CLI), still never an admit.
+    with pytest.raises(ob.GitError) as caught:
+        ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.56.0.windows.4\n")
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
 
@@ -1174,8 +1177,9 @@ def test_an_old_git_with_a_true_or_unreadable_promisor_setting_refuses_an_edit(t
     _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
     git(src, "config", "remote.review.promisor", value)
-    assert _reasons(ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])) == [
-        "DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE"]
+    with pytest.raises(ob.GitError) as caught:   # the check's own reads refuse first (adversary A1 of adversary-af88250e.json)
+        ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
 
 
 def _promisor_spellings() -> list[str]:
@@ -1255,7 +1259,11 @@ def test_an_old_git_in_a_partial_clone_refuses_an_item_read_when_the_range_holds
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
     git(src, "config", "remote.origin.promisor", "true")
-    assert _reasons(ob.check_commits(src, f"{base}..HEAD", [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_MISSING_AT_COMMIT"]
+    # The check's own reads (range walk, paths, message) carry the same old-git guard (adversary A1 of
+    # adversary-af88250e.json), so the refusal now comes at the first of them, as a failed read, before any item read.
+    with pytest.raises(ob.GitError) as refused:
+        ob.check_commits(src, f"{base}..HEAD", [])
+    assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(refused.value)
     with pytest.raises(ob.GitError):
         ob.load_outbox_items(src, "HEAD")
     # adversary A1 (adversary-3144d818.json): a refused read is a read failure, never "not an item" (None skipped the check).
@@ -1304,6 +1312,55 @@ def test_an_item_is_read_without_lazy_fetch(tmp_path, monkeypatch):
     monkeypatch.setattr(ob.subprocess, "run", spy)
     assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
     assert seen and all(v == "1" for v in seen), seen
+
+
+@pytest.mark.parametrize("range_of", ["edit_only", "full"])
+def test_every_git_read_of_the_commit_check_sets_no_lazy_fetch(tmp_path, monkeypatch, range_of):
+    """Adversary A1 (adversary-af88250e.json): the commit check's own reads (range walk, added items, each commit's paths and
+    message, the trailer read) went through git_committed / git_paths_committed, which set GIT_NO_REPLACE_OBJECTS but NOT
+    GIT_NO_LAZY_FETCH, so a promisor clone could fetch A's tree before the admission's own guarded reads ran, and the admission
+    then saw the fetched object. Every git process the check starts now carries GIT_NO_LAZY_FETCH=1 (the `--version` probe
+    excepted: it reads no object)."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n"), "agents/b.md": "b\n"},
+            f"edit the item\n\n{EDIT_TRAILER}")
+    real = subprocess.run
+    seen: list[tuple[str, str | None]] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git" and "--version" not in cmd:
+            seen.append((" ".join(str(c) for c in cmd[3:9]), (kwargs.get("env") or {}).get("GIT_NO_LAZY_FETCH")))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    rev_range = "refs/remotes/fork/feature..HEAD" if range_of == "edit_only" else f"{base}..HEAD"
+    assert ob.check_commits(src, rev_range, []) == {}
+    assert seen, "the spy saw no git process"
+    assert [call for call, lazy in seen if lazy != "1"] == []
+
+
+def test_the_commit_check_reads_refuse_on_an_old_git_in_a_partial_clone(tmp_path, monkeypatch):
+    """Adversary A1 (adversary-af88250e.json), the old-git half: a git older than 2.44 ignores GIT_NO_LAZY_FETCH, so the
+    commit check's own reads carry the same old-git guard as the item read; they refuse (GitError naming the code) before any
+    git process starts, never answering from a lazily fetched object."""
+    src, base = _pushed_branch_repo(tmp_path)
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
+    git(src, "config", "remote.origin.promisor", "true")
+    real = subprocess.run
+    started: list[list] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            started.append(cmd)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    for call in (lambda: ob.git_paths_committed(src, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"),
+                 lambda: ob.git_committed(src, "show", "-s", "--format=%B", "HEAD")):
+        with pytest.raises(ob.GitError) as caught:
+            call()
+        assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(caught.value)
+    assert [c for c in started if "config" not in c] == []
 
 
 def test_an_outbox_trailer_on_a_commit_that_does_not_touch_the_branch_item_is_still_refused(tmp_path):

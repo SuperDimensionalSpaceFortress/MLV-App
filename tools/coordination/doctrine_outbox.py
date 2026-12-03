@@ -575,7 +575,10 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
 def _run_git(repo: pathlib.Path, args: list[str], input_text: str | None = None,
              extra_env: dict[str, str] | None = None,
              drop_env: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    # No lazy fetch for any git this tool starts (adversary A1 of adversary-af88250e.json, class sweep): it reads and writes
+    # its own repository and the bus, never to download an object a partial clone lacks; the object a read needs is there or
+    # the read fails. `extra_env` is applied after, so a caller can still say otherwise.
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", **NO_LAZY_FETCH_ENV}
     for name in drop_env:
         env.pop(name, None)
     if extra_env:
@@ -673,19 +676,34 @@ def git_paths(repo: pathlib.Path, *args: str) -> list[str]:
 # the added items, each commit's paths and message) sets `--no-replace-objects`, whatever GIT_REPLACE_REF_BASE says.
 NO_REPLACE_ENV = {"GIT_NO_REPLACE_OBJECTS": "1"}
 NO_REPLACE_DROP_ENV = ("GIT_REPLACE_REF_BASE",)
+# The same reads never lazy-fetch either (adversary A1 of adversary-af88250e.json): the range walk and the added-items log
+# compare trees, so in a partial clone they could fetch a tree the admission's own guarded reads (which refuse to fetch) then
+# found present, and admit on it. A git older than 2.44 ignores the variable, so each read also runs the old-git guard.
+COMMITTED_READ_ENV = {**NO_REPLACE_ENV, **NO_LAZY_FETCH_ENV}
+
+
+def _require_committed_read_safe(repo: pathlib.Path) -> None:
+    """The old-git guard for a commit-check read: GitError (a failed read, which every caller propagates or fails closed on)
+    naming GIT_TOO_OLD_FOR_NO_LAZY_FETCH, before any git process of the read starts."""
+    try:
+        require_no_lazy_fetch_honoured(repo)
+    except Unknown as e:
+        raise GitError(str(e)) from e
 
 
 def git_committed(repo: pathlib.Path, *args: str) -> str:
-    """`git(...)` with replace refs ignored (see NO_REPLACE_ENV)."""
-    proc = _run_git(repo, ["--no-replace-objects", *args], extra_env=NO_REPLACE_ENV, drop_env=NO_REPLACE_DROP_ENV)
+    """`git(...)` with replace refs ignored and no lazy fetch (see COMMITTED_READ_ENV)."""
+    _require_committed_read_safe(repo)
+    proc = _run_git(repo, ["--no-replace-objects", *args], extra_env=COMMITTED_READ_ENV, drop_env=NO_REPLACE_DROP_ENV)
     if proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} (in {repo}): {proc.stderr.strip()}")
     return proc.stdout.strip()
 
 
 def git_paths_committed(repo: pathlib.Path, *args: str) -> list[str]:
-    """`git_paths(...)` with replace refs ignored (see NO_REPLACE_ENV)."""
-    proc = _run_git(repo, ["--no-replace-objects", args[0], "-z", *args[1:]], extra_env=NO_REPLACE_ENV,
+    """`git_paths(...)` with replace refs ignored and no lazy fetch (see COMMITTED_READ_ENV)."""
+    _require_committed_read_safe(repo)
+    proc = _run_git(repo, ["--no-replace-objects", args[0], "-z", *args[1:]], extra_env=COMMITTED_READ_ENV,
                     drop_env=NO_REPLACE_DROP_ENV)
     if proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} (in {repo}): {proc.stderr.strip()}")
@@ -698,11 +716,11 @@ def cat_file_blob(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, 
     for a missing path and for a bad ref, a non-blob or an unreadable object, so when it fails the
     path is looked up with `git ls-tree`, which exits 0 with no output only when `ref` is readable
     and carries no such path. Anything else raises Refusal TIP_BLOB_READ_FAILED, so a read failure
-    is never mistaken for an empty file. `extra_env` (opt-in, NO_LAZY_FETCH_ENV for a read-only bus) reaches both git calls;
-    None leaves the environment untouched."""
+    is never mistaken for an empty file. Neither call lazy-fetches (NO_LAZY_FETCH_ENV, as _run_git; class sweep of adversary
+    A1 of adversary-af88250e.json); `extra_env` is applied on top of it and reaches both git calls."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "cat-file", "blob", f"{ref}:{path}"],
-        capture_output=True, timeout=120, **({"env": {**os.environ, **extra_env}} if extra_env else {}),
+        capture_output=True, timeout=120, env={**os.environ, **NO_LAZY_FETCH_ENV, **(extra_env or {})},
     )
     if proc.returncode == 0:
         return proc.stdout
