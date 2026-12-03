@@ -861,6 +861,34 @@ function Read-LaneFileEndLines {
     } finally { $fs.Dispose() }
 }
 
+# r2 pass 2 (adversary A2): an identity field is compared ORDINALLY and only as a string. PowerShell's -ceq / -cne are
+# culture comparisons, which ignore zero-weight characters: "01a1fd53-<NUL>87c0-..." -ceq "01a1fd53-87c0-..." is true.
+function Test-LaneOrdinalEq {
+    param($A, $B)
+    return ($A -is [string] -and $B -is [string] -and [string]::Equals($A, $B, [System.StringComparison]::Ordinal))
+}
+
+# r2 pass 2 (adversary A1): 'ok' only when $Path and every ancestor up to its drive root exist and none is a reparse point
+# (symlink, junction, mount), checked TOP-DOWN so no redirect is ever followed: a local-looking C:\codex-sessions that links
+# to \\slow-host\share would otherwise reach unbounded network I/O through the lexical drive check. 'missing' when a
+# component does not exist (no reparse point met on the way), 'reparse' on a reparse point or any error.
+function Get-LaneLocalPathState {
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $driveRoot = [System.IO.Path]::GetPathRoot($full)
+        $parts = $full.Substring($driveRoot.Length).Split('\', [System.StringSplitOptions]::RemoveEmptyEntries)
+        $cur = $driveRoot
+        foreach ($part in $parts) {
+            $cur = [System.IO.Path]::Combine($cur, $part)
+            if (-not [System.IO.Directory]::Exists($cur) -and -not [System.IO.File]::Exists($cur)) { return 'missing' }
+            $attr = [System.IO.File]::GetAttributes($cur)
+            if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return 'reparse' }
+        }
+        return 'ok'
+    } catch { return 'reparse' }
+}
+
 function Get-CodexStderrSessionId {
     param([AllowEmptyString()][AllowNull()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $null }
@@ -868,7 +896,7 @@ function Get-CodexStderrSessionId {
     foreach ($l in @(Split-LaneLines -Text $Text)) {
         if (++$n -gt 40) { return $null }
         $t = $l.Trim()
-        if ($t -ceq '--------') { if (++$rules -ge 2) { return $null }; continue }
+        if (Test-LaneOrdinalEq $t '--------') { if (++$rules -ge 2) { return $null }; continue }
         if ($rules -eq 1 -and $t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { return $Matches[1] }
     }
     return $null
@@ -901,30 +929,35 @@ function Get-CodexRolloutProviderEventKind {
         # A2: a local fixed drive only; a UNC path or a network / removable drive is never touched.
         if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
         if ([System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($root)).DriveType -ne [System.IO.DriveType]::Fixed) { return $null }
+        # r2 pass 2 A1: no reparse point on the root, its ancestors, a day folder, or the rollout file itself.
+        if ((Get-LaneLocalPathState -Path $root) -cne 'ok') { return $null }
         $files = New-Object System.Collections.Generic.List[System.IO.FileInfo]
         # codex names the day folder by LOCAL date; bound the search to the run's days (+/- 1 for midnight and zone).
         for ($d = $nb.ToLocalTime().Date.AddDays(-1); $d -le (Get-Date).Date.AddDays(1); $d = $d.AddDays(1)) {
             $dir = Join-Path $root ('{0:yyyy}\{0:MM}\{0:dd}' -f $d)
-            if (-not [System.IO.Directory]::Exists($dir)) { continue }
+            $state = Get-LaneLocalPathState -Path $dir
+            if ($state -ceq 'missing') { continue }
+            if ($state -cne 'ok') { return $null }
             foreach ($f in [System.IO.DirectoryInfo]::new($dir).GetFiles("rollout-*-$sid.jsonl")) { $files.Add($f) }
         }
         if ($files.Count -ne 1) { return $null }
+        if (($files[0].Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
         $ends = Read-LaneFileEndLines -Path $files[0].FullName -Cap $script:LANE_ROLLOUT_READ_CAP
         if ($null -eq $ends) { return $null }
         $meta = $ends.first | ConvertFrom-Json -ErrorAction Stop
-        if ([string]$meta.type -cne 'session_meta' -or [string]$meta.payload.id -cne $sid) { return $null }
+        if (-not (Test-LaneOrdinalEq $meta.type 'session_meta') -or -not (Test-LaneOrdinalEq $meta.payload.id $sid)) { return $null }
         $started = [datetime]::Parse([string]$meta.payload.timestamp, [Globalization.CultureInfo]::InvariantCulture,
             [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
         if ($started -lt $nb.AddDays(-1)) { return $null }
         # the run's terminal event: the LAST non-blank line, and it must be a task_complete event with a typed error
         $last = $ends.last | ConvertFrom-Json -ErrorAction Stop
-        if ([string]$last.type -cne 'event_msg' -or [string]$last.payload.type -cne 'task_complete') { return $null }
+        if (-not (Test-LaneOrdinalEq $last.type 'event_msg') -or -not (Test-LaneOrdinalEq $last.payload.type 'task_complete')) { return $null }
         if ($null -ne $last.payload.last_agent_message) { return $null }
         $err = $last.payload.PSObject.Properties['error']
         if ($null -eq $err -or $null -eq $err.Value) { return $null }
         $info = $err.Value.PSObject.Properties['codex_error_info']
         if ($null -eq $info -or $info.Value -isnot [string]) { return $null }
-        foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if ($info.Value -ceq $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
+        foreach ($k in $script:LANE_CODEX_ERROR_INFO_KINDS.Keys) { if (Test-LaneOrdinalEq $info.Value $k) { return $script:LANE_CODEX_ERROR_INFO_KINDS[$k] } }
         return $null
     } catch { return $null }
 }
@@ -1029,7 +1062,7 @@ function Get-ProviderRefusal {
             # r2 (adversary A1, HUB RULING): and only when a provider EVENT of this run names the same kind
             # (-ProviderEventKind, from the codex session rollout): a lane that printed the WHOLE historical tail, footer
             # included, and then crashed has terminal-looking text but no such event, so it reads ended-incomplete.
-            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or $ProviderEventKind -cne $k -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
+            if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $k -and ($TimedOut -or -not (Test-LaneOrdinalEq $ProviderEventKind $k) -or -not (Test-LaneNoAnswerRefusalIsTerminal -Lines $scanLines -Index $li -Kind $k))) { continue }
             $kind = $k; break
         }
         if ($null -eq $kind) { continue }
