@@ -2880,6 +2880,8 @@ function Get-DvLookAssistEvidence {
         # r27 (sol r26 B1 on af784b7b): whether the answering record's DISCARDED text (Get-DvLogRecordDiscardedText) mentions look_assist_enabled
         $foundEnabledDiscarded = $false
         $foundEnabledDiscardedOff = $false
+        $foundIndex = -1
+        $lastMentionIndex = -1
         # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r2 (Dot bd11a92): every flavor token of every visual_state record, so duplicate records that disagree can be told from one that is repeated
         $flavorsSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         if (-not [string]::IsNullOrEmpty($LogText)) {
@@ -2889,12 +2891,18 @@ function Get-DvLookAssistEvidence {
             $bodies = Get-DvLogRecordBodies -LogText $LogText
             for ($li = 0; $li -lt $bodies.Count; $li++) {
                 $line = $bodies[$li]
+                # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r6 (adversary pass 15 A1 on 45954bc4, its input: an OFF record, then `[INFO '] [0x1]
+                # interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 ...`): a quote or a ' (' in a record's prefix hides it from the
+                # body match below, so an EARLIER off record answered. The OFF arm needs the last RAW line that mentions the event (any case, anywhere,
+                # as run-release-gui-smoke.ps1 selects its line) to be the record that answers
+                if ($rawLines[$li].IndexOf('gui_smoke.visual_state', [StringComparison]::OrdinalIgnoreCase) -ge 0) { $lastMentionIndex = $li }
                 # r3 (r2 adversary pass 6 A3): the visual_state record only where it starts the record body (logInteractionEvent writes
                 # `interaction_trace event=<name> ...`), never an `event=gui_smoke.visual_state` text inside another record
                 # r13 (r12 adversary A1): culture-invariant ($script:DvCi), so a tr-TR `INTERACTION_TRACE event=gui_smoke.visual_state look_assist_enabled=0`
                 # record answers (and refuses the leg) as it does in every other culture, never skipped
                 if ([regex]::IsMatch($line, ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.visual_state(\s|$)'), $script:DvCi)) {
                     $found = $line
+                    $foundIndex = $li
                     # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r25 (r25 adversary A1 on 217e0726, its input: `look_assist_flavor=cinematic
                     # diagnostic=' look_assist_flavor=classic`): a flavor key with a MASKED `=` (ConvertTo-DvQuoteMaskedBody) is UNREADABLE, never absent: it
                     # is a flavor token of its own (the mask character, never an applied flavor), so the record names more than one flavor and none is proven.
@@ -2949,6 +2957,7 @@ function Get-DvLookAssistEvidence {
             # DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1: the OFF arm, read from the same answering record and unreadable on the same cuts as the ON arm (r24 / r27)
             $offWhy = $null
             if ($null -eq $found) { $offWhy = 'the run log has no gui_smoke.visual_state line, so nothing shows the app ran with Look Assist off' }
+            elseif ($lastMentionIndex -ne $foundIndex) { $offWhy = 'the last line that mentions gui_smoke.visual_state is not a readable record of it, so an earlier record cannot show Look Assist was off' }
             elseif ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $offWhy = "the app's last gui_smoke.visual_state line lost its tail to an unreadable location, so whether Look Assist was off is unreadable" }
             elseif ($foundEnabledDiscardedOff) { $offWhy = "the app's last gui_smoke.visual_state line names look_assist_enabled in the text cut at its location, so whether Look Assist was off is unreadable" }
             else {

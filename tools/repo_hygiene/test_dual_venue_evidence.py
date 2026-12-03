@@ -6611,6 +6611,12 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (off, "[INFO look_assist_enabled=1 ] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none", "NOT_HONOURED", "more than once"),
             (off, "[a] [b look_assist_enabled=0 c] [d] interaction_trace event=gui_smoke.visual_state", "NOT_HONOURED", "first field"),
             (off, "[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none", "HONOURED", None),
+            # r6 pass 15 A1 (its input, and its two variants): a quote or a ' (' in the LAST record's prefix hid that record from the body selector, so an
+            # earlier OFF record answered. The last line that mentions the event must be the record that answers, as the gui gate's selector has it
+            *[(off, "[2026-12-03T00:00:00Z] [INFO] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/build/MainWindow.cpp:10716)\n"
+                    f"[2026-12-03T00:00:01Z] [INFO {c}] [0x1] interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_flavor=classic (C:/build/MainWindow.cpp:10716)",
+               "NOT_HONOURED", "last line that mentions") for c in ("'", '"', "(x", "]")],
+            (off, self.log("look_assist_enabled=0 look_assist_flavor=none") + "INTERACTION_TRACE  EVENT=GUI_SMOKE.VISUAL_STATE look_assist_enabled=1\n", "NOT_HONOURED", "last line that mentions"),
             # ...the same for quoted text that closes early, and for any place but the first field (no app build writes it elsewhere)
             (off, self.log("diagnostic=\"a\\\" look_assist_enabled=0 b\" look_assist_flavor=none"), "NOT_HONOURED", "first field"),
             (off, self.log("look_assist_flavor=none look_assist_enabled=0"), "NOT_HONOURED", "first field"),
@@ -6895,6 +6901,25 @@ class LookAssistEvidenceTests(unittest.TestCase):
                 self.assertEqual(dve[k]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve[k]["reason"])
         self.assertGreater(sum(want for _, want in lines), 10, "too few generated lines read off: the completeness side proved nothing")
         self.assertGreater(sum(not want and line.startswith("[") and key + "=0 look_assist_flavor" in line for line, want in lines), 10)
+
+    def test_an_earlier_off_record_never_answers_for_a_later_record_a_generated_prefix_hides(self) -> None:
+        """r6 (adversary pass 15 A1 on 45954bc4), generated inputs: a good OFF record, then a visual_state record that says 1 (or names nothing) behind a
+        random prefix of quotes, parentheses and brackets. Whatever the prefix hides, the earlier record never answers; the control line (no later record,
+        noise lines only) stays HONOURED."""
+        rng = random.Random(20261205)
+        pieces = ["'", '"', " (", "(x", "]", "[", "] ", "[INFO] ", " ", "=", "\\", "x=\"", "0x1", ":1)"]
+        first = "[INFO] interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 look_assist_flavor=none (C:/b/MainWindow.cpp:1)\n"
+        logs = []
+        for _ in range(150):
+            prefix = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 6)))
+            state = rng.choice(["look_assist_enabled=1 look_assist_flavor=classic", "look_assist_flavor=none", ""])
+            logs.append((first + f"[{prefix}] interaction_trace event=gui_smoke.visual_state {state} (C:/b/MainWindow.cpp:2)\n", False))
+            logs.append((first + f"[{prefix}] playback_smoke.frame session=3 n=1 (C:/b/MainWindow.cpp:2)\n", True))
+        proc, dve = run_pwsh_evidence_cases("Get-DvLookAssistEvidence", [({"generatorArgs": {"disableLookAssist": True}}, log) for log, _ in logs])
+        self.assertIsNotNone(dve, proc.stdout + proc.stderr)
+        for (log, want), v in zip(logs, dve):
+            with self.subTest(log=log):
+                self.assertEqual(v["verdict"], "HONOURED" if want else "NOT_HONOURED", v["reason"])
 
     def test_both_off_readers_match_a_reference_path_mention_rule_on_generated_locations(self) -> None:
         """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1, generated inputs): a valid OFF record whose Qt source location is built from random
