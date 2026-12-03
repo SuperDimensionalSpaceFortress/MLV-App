@@ -744,6 +744,28 @@ std::wstring replaceTestLongPathW(const char *path)
 #endif
 
 int g_replaceTestAddNameCalls = 0;
+/* stage 13: whether the rewritten file was still held open (pinned) when its aside name had been removed (Linux only,
+ * read from /proc/self/fd; -1 = not checked) */
+int g_replaceTestPinnedAfterRemove = -1;
+
+#ifdef Q_OS_LINUX
+int replaceTestDeletedNameStillOpen(const char *path)
+{
+    const std::string wanted = std::string(path) + " (deleted)";
+    QDir fds(QStringLiteral("/proc/self/fd"));
+    const QStringList entries = fds.entryList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::System);
+    for( const QString &entry : entries )
+    {
+        char target[8192];
+        const QByteArray link = QFile::encodeName(fds.filePath(entry));
+        const ssize_t got = readlink(link.constData(), target, sizeof(target) - 1);
+        if( got <= 0 ) continue;
+        target[got] = '\0';
+        if( wanted == target ) return 1;
+    }
+    return 0;
+}
+#endif
 
 /* DNG-PUBLISH-RACE-HARDEN-1 r2: the "another process" of seam stages 8, 9, 11 and 12, in TEST code (the hub ruling on
  * OWNER-FOOTAGE-NO-HARDLINK-1 keeps every hard-link creation out of the product source). Gives `existing` the extra name
@@ -752,6 +774,16 @@ int g_replaceTestAddNameCalls = 0;
 void replaceTestAddName(const char *existing, const char *newName)
 {
     ++g_replaceTestAddNameCalls;
+    if( !existing )
+    {
+        /* stage 13: another writer creates a new file under the freed aside name */
+#ifdef Q_OS_LINUX
+        g_replaceTestPinnedAfterRemove = replaceTestDeletedNameStillOpen(newName);
+#endif
+        QFile other(QFile::decodeName(newName));
+        if( other.open(QIODevice::NewOnly) ) other.write("other writer's partial");
+        return;
+    }
 #ifdef Q_OS_WIN
     const std::wstring from = replaceTestLongPathW(existing);
     const std::wstring to = replaceTestLongPathW(newName);
@@ -772,7 +804,12 @@ void replaceTestAddName(const char *existing, const char *newName)
 /* Installs replaceTestAddName for one test and removes it (and the stage) again at scope exit. */
 struct ReplaceAddNameHookOn
 {
-    ReplaceAddNameHookOn() { g_replaceTestAddNameCalls = 0; dngSetReplaceAddNameHookForTesting(replaceTestAddName); }
+    ReplaceAddNameHookOn()
+    {
+        g_replaceTestAddNameCalls = 0;
+        g_replaceTestPinnedAfterRemove = -1;
+        dngSetReplaceAddNameHookForTesting(replaceTestAddName);
+    }
     ~ReplaceAddNameHookOn() { dngSetReplaceAddNameHookForTesting(nullptr); dngSetReplaceFailureForTesting(0); }
 };
 }
@@ -1139,6 +1176,33 @@ TEST(CdngSequenceExport, AFinalNameThatCannotBeTakenAwayIsNotReportedRemoved)
     ASSERT_EQ(1, g_replaceTestAddNameCalls);
     ASSERT_TRUE(QFileInfo::exists(finalPath));
     ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* DNG-PUBLISH-RACE-HARDEN-1 r2 (adversary d7fb14c2 A2; A1 on Linux): as stage 11 (the final's name is linked back onto
+ * the damaged file after the last count), and right after this writer removes its aside name another writer creates a
+ * file under that freed name (seam stage 13; two hosts sharing the folder can hold the same pid and counter). The
+ * take-away never replaces that file: the move onto the aside name is no-replace, so it fails, the final's name stays
+ * on the damaged file and the commit fails with the generic 1 (never "removed"). The other writer's file keeps its
+ * bytes. A1: while this runs the rewritten file is still pinned open (Linux: a "(deleted)" entry in /proc/self/fd), so
+ * its inode cannot be recycled into a final another writer publishes and then be mistaken for this file. */
+TEST(CdngSequenceExport, ATakeAwayNeverReplacesAFileCreatedUnderTheFreedAsideName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(13);
+    ASSERT_EQ(1, replaceTestExport(finalPath.toLocal8Bit(), "new frame"));
+    ASSERT_EQ(2, g_replaceTestAddNameCalls);
+    ASSERT_TRUE(QFileInfo::exists(finalPath));
+    const QStringList partials =
+        QDir(dir.path()).entryList(QStringList() << QStringLiteral("*.partial"), QDir::Files | QDir::Hidden);
+    ASSERT_EQ(1, (int)partials.size());
+    ASSERT_EQ(std::string("other writer's partial"), replaceTestBytes(QDir(dir.path()).filePath(partials.first())));
+#ifdef Q_OS_LINUX
+    ASSERT_EQ(1, g_replaceTestPinnedAfterRemove);
+#endif
 }
 
 #ifdef Q_OS_UNIX

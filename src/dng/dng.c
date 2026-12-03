@@ -3782,7 +3782,10 @@ static int dng_take_final_name_off_file(const char * dng_filename, const char * 
     free(final_w);
     free(aside_w);
 #else
-    const int moved = dng_rename_partial(dng_filename, aside) == 0;
+    /* r2 (adversary d7fb14c2 A2): an atomic no-replace rename only, never a replacing one: the aside name was freed, so
+     * another writer may have created a file under it meanwhile, and that file is never overwritten. Where none exists
+     * (or the name is taken) the final's name stays, and the commit never reports it removed. */
+    const int moved = dng_rename_noreplace(dng_filename, aside) == 0;
 #endif
     if(!moved) return 1;
     unsigned long long moved_volume = 0, moved_file = 0;
@@ -3940,22 +3943,42 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
      * new bytes are written, a reader of such a name can see them incomplete: that is the same irreducible gap. */
     /* r1 (adversary 2a283ffb A1-A3): which file this is, while the aside name surely names it, so a failed rewrite can
      * later find the final's name on it (dng_take_final_name_off_file) */
+    /* r2 (adversary d7fb14c2 A1): the file stays pinned (a second handle, held until the end of this call) so its
+     * identity cannot be given to another file after this writer closes and removes its own names: a final another
+     * writer publishes meanwhile can then never match it. The identity is read from the pin itself. No pin, no identity
+     * (a failed rewrite then never reports the final removed). */
     unsigned long long file_volume = 0, file_id = 0;
     int have_file_id = 0;
+#if defined(_WIN32) || defined(__WIN32)
+    HANDLE pin = INVALID_HANDLE_VALUE;
     if(fd >= 0)
     {
-#if defined(_WIN32) || defined(__WIN32)
-        have_file_id = dng_name_identity(aside, &file_volume, &file_id) == 0;
+        /* attributes only, sharing everything: the deny-all handle does not block it, and it blocks no rename or
+         * delete of this file */
+        pin = CreateFileW(aside_w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        BY_HANDLE_FILE_INFORMATION pin_info;
+        if(pin != INVALID_HANDLE_VALUE && GetFileInformationByHandle(pin, &pin_info))
+        {
+            file_volume = (unsigned long long)pin_info.dwVolumeSerialNumber;
+            file_id = ((unsigned long long)pin_info.nFileIndexHigh << 32) | (unsigned long long)pin_info.nFileIndexLow;
+            have_file_id = 1;
+        }
+    }
 #else
+    int pin = -1;
+    if(fd >= 0)
+    {
         struct stat fd_st;
-        if(fstat(fd, &fd_st) == 0)
+        pin = dup(fd);
+        if(pin >= 0 && fstat(pin, &fd_st) == 0)
         {
             file_volume = (unsigned long long)fd_st.st_dev;
             file_id = (unsigned long long)fd_st.st_ino;
             have_file_id = 1;
         }
-#endif
     }
+#endif
     int has_other_names = aside_is_link;
     int truncate_result = 1; /* 0 truncated, 1 untouched, 2 possibly damaged */
     if(fd >= 0)
@@ -3993,7 +4016,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
             }
             if(dng_replace_failure_stage == 2 /* test seam: a write into the final's file fails */
                || dng_replace_failure_stage == 9 || dng_replace_failure_stage == 11
-               || dng_write_all(fd, buffer, got) != 0)
+               || dng_replace_failure_stage == 13 || dng_write_all(fd, buffer, got) != 0)
                 failed = 1;
         }
         free(buffer);
@@ -4007,7 +4030,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         if(dng_replace_failure_stage == 4) links_after = 2; /* test seam: a name was added during the write */
         if(unreadable || links_after != 1) failed = 1;
         if(!unreadable && links_after > 1) has_other_names = 1;
-        if(dng_replace_failure_stage == 11) /* test seam: linked back after the last count */
+        if(dng_replace_failure_stage == 11 || dng_replace_failure_stage == 13) /* test seam: linked back after the last count */
             dng_seam_add_name(aside, dng_filename);
     }
 #if defined(_WIN32) || defined(__WIN32)
@@ -4030,6 +4053,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     else if(truncated || damaged)
     {
         dng_remove_partial(aside); /* damaged: the final's name stays absent, never damaged, resume redoes it */
+        if(dng_replace_failure_stage == 13) /* test seam: another writer now creates a file under the freed aside name */
+            dng_seam_add_name(NULL, aside);
         /* r1 (adversary 550fbb1f A1; 2a283ffb A1-A3): the aside name is gone, so no name can be added through it any
          * more; now the final's own name, if any process linked it to this file at any time, is taken off it. Asked
          * on every damaged failure, not only after a second name was counted (a link can follow the last count). */
@@ -4049,8 +4074,11 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         else if(restored == 3) restore_refused = 1;
     }
 #if defined(_WIN32) || defined(__WIN32)
+    if(pin != INVALID_HANDLE_VALUE) CloseHandle(pin); /* r2 (adversary d7fb14c2 A1): only after the take-away */
     free(aside_w);
     free(final_w);
+#else
+    if(pin >= 0) close(pin); /* r2 (adversary d7fb14c2 A1): only after the take-away */
 #endif
     free(aside);
     /* r1 (adversary 2a283ffb A3): "removed" only when the final's name is shown off this file; otherwise the frame

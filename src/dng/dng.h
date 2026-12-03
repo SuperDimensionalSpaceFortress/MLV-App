@@ -180,12 +180,15 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * final's own name back after the write, 9 = the aside gets the name `<final>.seam-link` after the truncation and the
  * first write then fails, 10 = the truncation takes effect, reports failure, and the read after it sees a second name.
  * r1 (adversary 2a283ffb A2/A3): 11 = the first write fails, and the aside gets the final's name back after the names
- * are read, 12 = as 8, and the final's name then cannot be taken off the written file. */
+ * are read, 12 = as 8, and the final's name then cannot be taken off the written file.
+ * r2 (adversary d7fb14c2 A1/A2): 13 = as 11, and right after the aside name is removed another writer creates a new
+ * file under that freed name (the hook is called with existing NULL). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 and 12 above the commit calls this hook with the aside's
- * path and the extra name, in the moment another process could add that name to the file. The writer itself never adds
- * a name: the test's hook does (in test code, which the product build never compiles). NULL (the default) = nothing is
- * added, so the stage then behaves as if no process acted. */
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11, 12 and 13 above the commit calls this hook with the
+ * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
+ * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
+ * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
+ * behaves as if no process acted. */
 typedef void (*dngReplaceAddNameHook_t)(const char * existing, const char * new_name);
 void dngSetReplaceAddNameHookForTesting(dngReplaceAddNameHook_t hook);
 void freeDngObject(dngObject_t * dng_data);
