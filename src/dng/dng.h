@@ -178,7 +178,9 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * failure, 7 = the truncation reports failure without taking effect.
  * r1 (adversary 550fbb1f A1/A2), with real hard links: 8 = the aside is linked back to the final's own name after the
  * write, 9 = the aside is linked to `<final>.seam-link` after the truncation and the first write then fails, 10 = the
- * truncation takes effect, reports failure, and the read after it sees a second name. */
+ * truncation takes effect, reports failure, and the read after it sees a second name.
+ * r1 (adversary 2a283ffb A2/A3): 11 = the first write fails, and the aside is linked back to the final's name after the
+ * names are read, 12 = as 8, and the final's name then cannot be taken off the written file. */
 void dngSetReplaceFailureForTesting(int stage);
 void freeDngObject(dngObject_t * dng_data);
 void resetDngExportProfilerForTesting(void);
