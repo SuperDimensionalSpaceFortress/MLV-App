@@ -5891,9 +5891,14 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
               '#ifdef X\n#pragma push_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n#endif\n#pragma pop_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n')
         a2 = ('#define MLV_STAGE_EXPORT_PIPE_WRITE 1\n#pragma push_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n#undef MLV_STAGE_EXPORT_PIPE_WRITE\n'
               '_Pragma("push_macro(\\"MLV_STAGE_EXPORT_PIPE_WRITE\\")")\n#pragma pop_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n')
-        cases = [{"name": "a1_adversary_pipe", "text": a1, "macro": None, "want": "undecidable"},
+        # (r5, adversary ce30aebe A1: the adversary input defines X first, so '#ifdef X' is now a DECIDED branch and the rows read GCC's own answer, 'undefined';
+        # the undecided-conditional case these rows were written for is kept by the same input without its '#define X 1')
+        a1_undecided = a1.replace("#define X 1\n", "", 1)
+        cases = [{"name": "a1_adversary_pipe", "text": a1, "macro": None, "want": "undefined"},
                  {"name": "a2_adversary_pipe", "text": a2, "macro": None, "want": "undecidable"},
-                 {"name": "a1_applied", "text": a1.replace(pipe, dual), "macro": dual, "want": "undecidable"},
+                 {"name": "a1_applied", "text": a1.replace(pipe, dual), "macro": dual, "want": "undefined"},
+                 {"name": "a1_undecided_x_pipe", "text": a1_undecided, "macro": None, "want": "undecidable"},
+                 {"name": "a1_undecided_x_applied", "text": a1_undecided.replace(pipe, dual), "macro": dual, "want": "undecidable"},
                  {"name": "a2_applied", "text": a2.replace(pipe, dual), "macro": dual, "want": "undecidable"},
                  {"name": "a1_pop_under_ifndef_then_pop", "text": "".join(spell(dual, o) for o in "DPPUJOEO"), "macro": dual, "want": "undecidable"},
                  {"name": "a2_operator_through_stringizing_macro",
@@ -5967,7 +5972,7 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
                     for flags in ([], ["-DX"]):
                         out = subprocess.run([gcc, "-E", "-dM", "-std=c99", *flags, "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
                         self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
-                        oracle = "defined" if re.search(rf"^#define {c['macro']}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+                        oracle = "defined" if re.search(rf"^#define {c['macro'] or pipe}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
                         self.assertEqual(oracle, c["want"], f"the decided expectation of {c['name']} {flags} disagrees with gcc: {c['text']!r}")
             path = Path(d) / "cases.json"
             path.write_text(json.dumps(cases), encoding="utf-8")
