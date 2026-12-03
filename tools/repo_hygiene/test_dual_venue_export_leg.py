@@ -5870,6 +5870,115 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"] for c in cases})
 
+    def test_s4_adversary_d77f207b_a1_a2_an_undecided_or_unread_push_pop_never_yields_a_definite_state(self) -> None:
+        """adversary r3 d77f207b A1: a push_macro under an undecided conditional ('#ifdef X') set the state undecidable but left the saved stack as it was, so a later
+        live pop_macro restored a stale DEFINITE state (pipe macro read defined, build 'emits', cached) where GCC with X defined leaves it undefined. A2: a push through
+        the _Pragma operator was not modelled and the pop guard read a 40-character window, so the same stale restore happened. Rows: both adversary inputs (pipe
+        macro, the default), the same for the applied macro, a pop under '#ifndef', a push hidden behind a macro ('#define P(x) _Pragma(#x)', a macro whose body is
+        _Pragma), and an unparsed '#pragma push_macro(NAME)' whose name this model cannot read. Controls: a later live define still decides; a push / pop on a plain
+        header with no conditional stays exact. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded sequences of define / undef / push / pop interleaved with
+        '#ifdef X' / '#ifndef X' / '#else' / '#endif' and the operator forms, against a stack model; every DECIDABLE expectation must equal `gcc -E -dM -std=c99`
+        both with -DX and without it (a decided answer cannot depend on what the reader did not decide)."""
+        import random
+        dual, pipe = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE"
+
+        def spell(m: str, o: str) -> str:
+            return {"D": f'#define {m} "x"\n', "U": f"#undef {m}\n", "P": f'#pragma push_macro("{m}")\n', "O": f'#pragma pop_macro("{m}")\n',
+                    "I": "#ifdef X\n", "J": "#ifndef X\n", "L": "#else\n", "E": "#endif\n",
+                    "Q": f'_Pragma("push_macro(\\"{m}\\")")\n', "R": f'_Pragma("pop_macro(\\"{m}\\")")\n'}.get(o, o)
+
+        a1 = ('#define X 1\n#define MLV_STAGE_EXPORT_PIPE_WRITE 1\n#pragma push_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n#undef MLV_STAGE_EXPORT_PIPE_WRITE\n'
+              '#ifdef X\n#pragma push_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n#endif\n#pragma pop_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n')
+        a2 = ('#define MLV_STAGE_EXPORT_PIPE_WRITE 1\n#pragma push_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n#undef MLV_STAGE_EXPORT_PIPE_WRITE\n'
+              '_Pragma("push_macro(\\"MLV_STAGE_EXPORT_PIPE_WRITE\\")")\n#pragma pop_macro("MLV_STAGE_EXPORT_PIPE_WRITE")\n')
+        cases = [{"name": "a1_adversary_pipe", "text": a1, "macro": None, "want": "undecidable"},
+                 {"name": "a2_adversary_pipe", "text": a2, "macro": None, "want": "undecidable"},
+                 {"name": "a1_applied", "text": a1.replace(pipe, dual), "macro": dual, "want": "undecidable"},
+                 {"name": "a2_applied", "text": a2.replace(pipe, dual), "macro": dual, "want": "undecidable"},
+                 {"name": "a1_pop_under_ifndef_then_pop", "text": "".join(spell(dual, o) for o in "DPPUJOEO"), "macro": dual, "want": "undecidable"},
+                 {"name": "a2_operator_through_stringizing_macro",
+                  "text": "#define PM(x) _Pragma(#x)\n" + "".join(spell(dual, o) for o in "DPU") + f'PM(push_macro("{dual}"))\n' + spell(dual, "O"),
+                  "macro": dual, "want": "undecidable"},
+                 {"name": "a2_operator_in_a_macro_body",
+                  "text": f'#define PUSHIT _Pragma("push_macro(\\"{dual}\\")")\n' + "".join(spell(dual, o) for o in "DPU") + "PUSHIT\n" + spell(dual, "O"),
+                  "macro": dual, "want": "undecidable"},
+                 {"name": "a2_operator_far_from_its_pop", "text": "".join(spell(dual, o) for o in "DPUQ") + "int a;\n" * 40 + spell(dual, "O"), "macro": dual,
+                  "want": "undecidable"},
+                 {"name": "a2_unparsed_pragma_hidden_name", "text": f'#define NAME "{dual}"\n' + "".join(spell(dual, o) for o in "DP") +
+                  "#undef " + dual + "\n#pragma pop_macro(NAME)\n", "macro": dual, "want": "undecidable"},
+                 {"name": "control_live_define_after_poison", "text": "".join(spell(dual, o) for o in "DPUIPEOD"), "macro": dual, "want": "defined"},
+                 {"name": "control_plain_push_pop", "text": "".join(spell(dual, o) for o in "DPUO"), "macro": dual, "want": "defined"},
+                 {"name": "control_undef_under_ifdef_then_pop", "text": "".join(spell(dual, o) for o in "DPIUEO"), "macro": dual, "want": "defined"}]
+
+        def model(seq: list) -> str:
+            state, saved, poisoned, depth = "undefined", [], False, 0
+            for o in seq:
+                if o in "IJ":
+                    depth += 1
+                elif o == "E":
+                    depth -= 1
+                elif o in "QR":
+                    return "undecidable"
+                elif o == "L":
+                    pass
+                elif depth > 0:
+                    state = "undecidable"
+                    poisoned = poisoned or o in "PO"
+                elif o == "D":
+                    state = "defined"
+                elif o == "U":
+                    state = "undefined"
+                elif o == "P":
+                    saved.append(state)
+                elif poisoned or not saved:
+                    state = "undecidable"
+                    if saved:
+                        saved.pop()
+                else:
+                    state = saved.pop()
+            return state
+
+        rng = random.Random(202612034)
+        for i in range(40):
+            seq, depth, opened = [], 0, []
+            for _ in range(rng.randint(2, 10)):
+                o = rng.choice("DUPOPODUIJE" + ("L" if opened and opened[-1] != "L" else "") + ("Q" if rng.random() < 0.1 else ""))
+                if o == "E" and depth == 0:
+                    o = "D"
+                if o in "IJ":
+                    depth += 1
+                    opened.append(o)
+                elif o == "E":
+                    depth -= 1
+                    opened.pop()
+                elif o == "L":
+                    opened[-1] = "L"
+                seq.append(o)
+            seq += ["E"] * depth
+            cases.append({"name": f"g{i:02d}", "text": "".join(spell(dual, o) for o in seq), "macro": dual, "want": model(seq), "seq": "".join(seq)})
+        gcc = shutil.which("gcc")
+        with tempfile.TemporaryDirectory() as d:
+            if gcc:
+                for c in cases:
+                    if c["want"] == "undecidable":
+                        continue
+                    src = Path(d) / f"{c['name']}.h"
+                    src.write_bytes(c["text"].encode())
+                    for flags in ([], ["-DX"]):
+                        out = subprocess.run([gcc, "-E", "-dM", "-std=c99", *flags, "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                        self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                        oracle = "defined" if re.search(rf"^#define {c['macro']}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+                        self.assertEqual(oracle, c["want"], f"the decided expectation of {c['name']} {flags} disagrees with gcc: {c['text']!r}")
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    if ($null -eq $c.macro) { $o[$c.name] = & $m { param($t) Get-DvRenderPipeMarkerState -Text $t } ([string]$c.text) }\n"
+                                      "    else { $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro) }\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {c["name"]: c["want"] for c in cases}, {c["name"]: c.get("seq", c["text"]) for c in cases})
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal

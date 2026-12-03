@@ -6217,6 +6217,9 @@ function Get-DvRenderPipeMarkerState {
     $literal = { param($arg) if ($arg -match '^\(?[ \t\f\v]*0+[ \t\f\v]*\)?$') { 'off' } elseif ($arg -match '^\(?[ \t\f\v]*[1-9][0-9]*[ \t\f\v]*\)?$') { 'on' } else { 'unknown' } }
     $stack = [System.Collections.Generic.List[hashtable]]::new()
     $pushed = [System.Collections.Generic.List[string]]::new()   # (r3, adversary 2a92d6d4 A1: the macro's push_macro stack)
+    # (r4, adversary d77f207b A1: a push or pop under an undecided conditional may or may not have changed the stack, so from then on the stack is not trusted:
+    # every later pop reads 'undecidable' -- it restored a stale definite state before -- while a later live #define / #undef still decides)
+    $poisoned = $false
     $state = 'undefined'
     for ($i = 0; $i -lt $directives.Count; $i++) {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
@@ -6250,17 +6253,25 @@ function Get-DvRenderPipeMarkerState {
         elseif ($dir -ceq 'pragma' -and $arg -cmatch '^(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') {
             if ($live -ceq 'off') { continue }
             $pm = [regex]::Match($arg, '^(push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"([^"\\]*)"[ \t\f\v]*\)[ \t\f\v]*$')
-            if (-not $pm.Success) { if ($arg.Contains($Macro)) { $state = 'undecidable' }; continue }
+            # (r4, adversary d77f207b A2 sibling: an unparsed spelling may name the macro through another macro, '#pragma pop_macro(NAME)', so it is 'undecidable'
+            # whatever it names, not only when the macro's name is spelled in it)
+            if (-not $pm.Success) { return 'undecidable' }
             if ($pm.Groups[2].Value -cne $Macro) { continue }
-            if ($live -ceq 'unknown') { $state = 'undecidable'; continue }
+            if ($live -ceq 'unknown') { $state = 'undecidable'; $poisoned = $true; continue }
             if ($pm.Groups[1].Value -ceq 'push_macro') { $pushed.Add($state) }
-            elseif ($pushed.Count -eq 0) { $state = 'undecidable' }
+            elseif ($poisoned -or $pushed.Count -eq 0) { $state = 'undecidable'; if ($pushed.Count -gt 0) { $pushed.RemoveAt($pushed.Count - 1) } }
             else { $state = $pushed[$pushed.Count - 1]; $pushed.RemoveAt($pushed.Count - 1) }
         }
     }
     if ($stack.Count -ne 0) { return 'undecidable' }
-    # (the same pop through the _Pragma operator, which may stand anywhere in the text: read as undecidable, never as the last directive's state)
-    if ($code -cmatch ('_Pragma[\s\S]{0,40}?pop_macro[ \t\f\v]*\([ \t\f\v]*\\?"' + $Macro + '\\?"')) { return 'undecidable' }
+    # (r4, adversary d77f207b A2: a push or pop through the _Pragma operator -- written out, inside a macro body, or stringized by a macro such as
+    # '#define P(x) _Pragma(#x)' -- may stand anywhere and may name the macro through another macro, so ANY push_macro / pop_macro token outside a '#pragma'
+    # directive this model parsed above makes the answer 'undecidable'. No window: a 40-character window missed a pop 56 characters on, and a stale definite state
+    # was read and cached.)
+    foreach ($line in ($code -split '\r\n|\r|\n')) {
+        if ($line -cnotmatch '(?<![A-Za-z0-9_$])(?:push_macro|pop_macro)(?![A-Za-z0-9_$])') { continue }
+        if ($line -cnotmatch '^[ \t\f\v]*(?:#|%:)[ \t\f\v]*pragma[ \t\f\v]+(?:push_macro|pop_macro)[ \t\f\v]*\([ \t\f\v]*"[^"\\]*"[ \t\f\v]*\)[ \t\f\v]*$') { return 'undecidable' }
+    }
     return $state
 }
 
