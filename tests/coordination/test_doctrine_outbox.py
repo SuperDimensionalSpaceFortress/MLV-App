@@ -1116,6 +1116,26 @@ def test_an_item_is_screened_from_its_committed_bytes_never_a_replacement_blob(t
     assert _reasons(ob.check_commits(src, rng, [])) == ["DOCTRINE_EXPORT_OUTBOX_ITEM_INVALID"]
 
 
+@pytest.mark.parametrize("what", ["message", "tree"])
+def test_a_commit_is_judged_by_its_committed_message_and_tree_never_a_replacement_commit(tmp_path, what):
+    """Adversary A1 (adversary-b78eb760.json): check_commit read the message (`git show -s`) and the touched paths
+    (`diff-tree`) with replace refs honoured, so refs/replace/<S> -> R, R carrying S's tree and parent plus an outbox
+    trailer, supplied the trailer S never had, and the branch-item admission then accepted S. `tree`: R carries the
+    parent's tree, so S's touch of agents/ disappears. Both are read from the committed commit object now."""
+    src, base = _pushed_branch_repo(tmp_path)
+    s = _commit(src, {"agents/b.md": "b\n", EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")},
+                "edit the item\n")
+    rng = "refs/remotes/fork/feature..HEAD"
+    assert _reasons(ob.check_commits(src, rng, [])) == ["MISSING_DOCTRINE_EXPORT"]
+    if what == "message":
+        r = git(src, "commit-tree", f"{s}^{{tree}}", "-p", f"{s}^", "-m", f"edit the item\n\n{EDIT_TRAILER}")
+    else:
+        r = git(src, "commit-tree", f"{s}^^{{tree}}", "-p", f"{s}^", "-m", "edit the item\n")
+    git(src, "replace", s, r)
+    assert git(src, "show", "-s", "--format=%T %B", s) != git(src, "--no-replace-objects", "show", "-s", "--format=%T %B", s)
+    assert _reasons(ob.check_commits(src, rng, [])) == ["MISSING_DOCTRINE_EXPORT"]
+
+
 def test_an_edit_of_a_branch_item_is_refused_when_an_old_git_could_lazy_fetch_in_a_partial_clone(tmp_path, monkeypatch):
     """Adversary A2 (adversary-e0564249.json): the admission's reads set GIT_NO_LAZY_FETCH, which a git older than 2.44
     ignores, so in a promisor (partial) clone a target tree the repository lacks was fetched mid-check instead of the read

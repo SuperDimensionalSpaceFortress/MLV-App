@@ -667,6 +667,31 @@ def git_paths(repo: pathlib.Path, *args: str) -> list[str]:
     return [p for p in proc.stdout.split("\0") if p]
 
 
+# The commit check judges each commit by ITS OWN objects (adversary A1 of adversary-b78eb760.json): with replace refs
+# honoured, refs/replace/<S> -> R handed `git show -s` R's message (a trailer S never carried) and `diff-tree` R's tree
+# (a touch S made, hidden), and the branch-item admission then accepted S. Every read of the check path (the range walk,
+# the added items, each commit's paths and message) sets `--no-replace-objects`, whatever GIT_REPLACE_REF_BASE says.
+NO_REPLACE_ENV = {"GIT_NO_REPLACE_OBJECTS": "1"}
+NO_REPLACE_DROP_ENV = ("GIT_REPLACE_REF_BASE",)
+
+
+def git_committed(repo: pathlib.Path, *args: str) -> str:
+    """`git(...)` with replace refs ignored (see NO_REPLACE_ENV)."""
+    proc = _run_git(repo, ["--no-replace-objects", *args], extra_env=NO_REPLACE_ENV, drop_env=NO_REPLACE_DROP_ENV)
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)} (in {repo}): {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def git_paths_committed(repo: pathlib.Path, *args: str) -> list[str]:
+    """`git_paths(...)` with replace refs ignored (see NO_REPLACE_ENV)."""
+    proc = _run_git(repo, ["--no-replace-objects", args[0], "-z", *args[1:]], extra_env=NO_REPLACE_ENV,
+                    drop_env=NO_REPLACE_DROP_ENV)
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)} (in {repo}): {proc.stderr.strip()}")
+    return [p for p in proc.stdout.split("\0") if p]
+
+
 def cat_file_blob(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, str] | None = None) -> bytes:
     """The raw bytes of `path` at `ref`, or b"" if it does not exist there (a target
     missing at the tip counts as empty). A failed read is NOT absence: `git cat-file` exits 128 both
@@ -2487,7 +2512,8 @@ def is_finding_path(path: str) -> bool:
 
 
 def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
-    return set(git_paths(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
+    return set(git_paths_committed(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=", rev_range,
+                                   "--", OUTBOX_DIR))
 
 
 def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, str]]) -> list[str]:
@@ -2496,13 +2522,13 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
     not the sent directory, not a kernel filing). The item is parsed and screened from the commit's
     own bytes. Items are judged from ADDED/MODIFIED paths only: a steward's move into the sent
     directory DELETES the root item, and validating a deleted path would refuse its landing commit."""
-    paths = git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
-    present = set(git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "--diff-filter=AM", sha))
+    paths = git_paths_committed(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
+    present = set(git_paths_committed(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "--diff-filter=AM", sha))
     added = [p for p in paths if p in present and p.startswith(OUTBOX_DIR + "/")
              and not (SENT_PREFIX and p.startswith(SENT_PREFIX)) and not p.startswith(KERNEL_DIR + "/")
              and p != OUTBOX_DIR + "/README.md"]
     hits = [p for p in paths if is_finding_path(p)]
-    lines = git(repo, "show", "-s", f"--format=%(trailers:key={TRAILER_KEY},valueonly)", sha).splitlines()
+    lines = git_committed(repo, "show", "-s", f"--format=%(trailers:key={TRAILER_KEY},valueonly)", sha).splitlines()
     trailer = lines[0].strip().lower() if lines and lines[0].strip() else None
     problems: list[str] = []
     if hits and trailer is None:
@@ -2596,9 +2622,9 @@ def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
     """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes."""
     if TRAILER_MODE == "bare":
         return check_commit_bare(repo, sha, deny_terms)
-    files = git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
+    files = git_paths_committed(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
     touches = [f for f in files if is_finding_path(f)]
-    message = git(repo, "show", "-s", "--format=%B", sha)
+    message = git_committed(repo, "show", "-s", "--format=%B", sha)
     trailers = TRAILER_RE.findall(message)
     problems: list[str] = []
     if len(ANY_TRAILER_RE.findall(message)) != len(trailers):
@@ -2714,7 +2740,7 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
     ledger records and whose key the edit changes: the drain would publish it again. The one allowed edit is the one
     a NEW item added in the same commit names, as a complete token on a `supersedes:` line, by the old item's file
     stem, card id or key (superseded_names)."""
-    modified = _item_paths(git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha))
+    modified = _item_paths(git_paths_committed(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha))
     problems: list[str] = []
     superseded: set[str] | None = None
     for path in modified:
@@ -2725,7 +2751,8 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
             # Through the one guarded item read (r5 class sweep of adversary A2, adversary-73733db2.json): committed bytes,
             # no lazy fetch, the old-git guard. A plain `git show` honoured replace refs and could lazy-fetch.
             superseded = set().union(*(superseded_names(_committed_item_text(repo, f"{sha}:{p}")) for p in
-                                       _item_paths(git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=A", sha))))
+                                       _item_paths(git_paths_committed(repo, "diff-tree", "--no-commit-id", "--name-only", "-r",
+                                                                       "--diff-filter=A", sha))))
         stem = path.rsplit("/", 1)[-1].removesuffix(".md")
         heading = item_heading(old[0])
         names = {stem, old[1], *([heading[3:].strip()] if heading.startswith("## ") else [])}
@@ -2750,7 +2777,7 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
         rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}")
         if rc != 0:
             raise Unknown("RANGE_UNRESOLVED", rev_range)
-    shas = git(repo, "rev-list", "--no-merges", "--reverse", rev_range).split()
+    shas = git_committed(repo, "rev-list", "--no-merges", "--reverse", rev_range).split()
     added = range_added_items(repo, rev_range)
     found = find_sent_ledger(repo, ledger)
     sent_keys: set[str] | None = None
@@ -3022,8 +3049,8 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
     if rc != 0:
         return 0
-    added = set(git_paths(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
-                          f"--since={since}", rev_range, "--", OUTBOX_DIR))
+    added = set(git_paths_committed(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
+                                    f"--since={since}", rev_range, "--", OUTBOX_DIR))
     problems: list[str] = []
     for sha in out.split():
         problems.extend(check_commit(repo, sha, added, deny_terms))

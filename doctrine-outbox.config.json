@@ -21,6 +21,6 @@
   ],
   "bus_candidate": {
     "bus_path": "tools/factory/doctrine_outbox.py",
-    "sha256_lf": "ad7e89673aa389494dafd305352b512b62b91d1201dcefc4cf9a7179b55ea8df"
+    "sha256_lf": "24d0587ea1e882a7bac042992c5fbf74ff5e985ce552fd9fc0cdf38dd80f319a"
   }
 }
