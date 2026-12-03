@@ -1787,6 +1787,12 @@ $CredentialNameWords = 'SECRET|PASS[_.\-]*W(?:OR)?D|PRIVATE[_.\-]*KEY|API[_.\-]*
 # three let a fourth closer hide the key. The run is linear (each step needs one closer), so it cannot backtrack catastrophically.
 $CredentialNameCore = (@('password', 'passwd', 'secret', 'credential', 'apikey', 'privatekey', 'accesskey', 'auth', 'token', 'pwd') | ForEach-Object { (@($_.ToCharArray()) | ForEach-Object { [string]$_ }) -join '[_.\-/\\]*' }) -join '|'   # r19 pass 22 A1: '/' and '\' separate letters as '_' does ('api/key')
 # r19 pass 21 A1: a '/' or '\' may stand inside a key name ('password/primary', 'vault\secret'): the name run is the classifier's own separators plus those two
+# MINI3-CUTOVER-CREDENTIAL-KEY-NONASCII-NAME-1 (r2 pass 6 A4 successor, defect class: an ASCII-only name class): a non-ASCII character never hides a core. It is handled
+# in ONE place, Get-CredentialKeyClass, which takes every non-ASCII character as a part boundary ('alphaPwd', 'authEtat' with an accented E, 'e-acute + Auth').
+# The key run, its lookbehind and the part run below stay ASCII ON PURPOSE (r1 adversary A1): a non-ASCII character is a key-START boundary, and the key start decides
+# the value framing (Test-CredentialFlowContext reads the character before it). A Unicode run started '{e-acute + auth=null,hunter2' right after '{', read it as a flow
+# element and cut the value at ',' ('null', exempt); starting after the accent, as here, the value is 'null,hunter2'. The ASCII part run already splits at a non-ASCII
+# character, so the key/value rule needs no Unicode class to find the core.
 $CredentialKeyPattern = '(?i)(?<![A-Za-z0-9_.\-/\\])([A-Za-z0-9_.\-/\\]*?(?:' + $CredentialNameCore + ')[^\s"''`:=,;{}\[\]()<>]*)((?:\s*["''\]\)\}])*)\s*(:|=(?!=))'
 $script:CredentialKeyRegex = [regex]::new($CredentialKeyPattern)
 $script:CredentialKeyPartRegex = [regex]::new('[A-Za-z0-9_.\-/\\]+')   # r10: the name characters of a key candidate, one part per run (Get-CredentialKeyValueHitIndex)
@@ -1834,11 +1840,19 @@ $script:SecretShapeRegex = [regex]::new(($SecretPatterns -join '|'))
 # '' = not a secret-named key; 'strong' = the key says its value is a secret; 'count' = a TOKEN key that names a count ('max_tokens').
 # r15: both non-empty classes are secret-named and meet the SAME closed exemption list; a count key's number ('max_tokens = 4096') is no longer exempt (accepted
 # over-refusal: the file is dropped and named in SECRET-SCAN.txt). The class is kept so the report and a later narrowing can still tell the two apart.
+# -AsciiParts (KEY-NONASCII-NAME-1 r1 adversary A1): the base split (separators and ASCII camelCase only). The key/value rule uses it: its ASCII part run already ends a
+# part at a non-ASCII character, and a whole key that only the non-ASCII split makes strong would move the key start (and so the value framing) off the base reading.
 function Get-CredentialKeyClass {
-    param([string]$Key)
+    param([string]$Key, [switch]$AsciiParts)
     $flat = ($Key -replace '[_.\-/\\]', '').ToLowerInvariant()   # r19 pass 21 A1: '/' and '\' separate a name's parts too
     if ($flat -match 'password|passwd|secret|credential|apikey|privatekey|accesskey|authkey') { return 'strong' }
-    $parts = @(($Key -creplace '(?<=[a-z0-9])(?=[A-Z])', '_').ToLowerInvariant() -split '[_.\-/\\]+' | Where-Object { $_ })
+    # KEY-NONASCII-NAME-1: every non-ASCII character (a letter, a mark, a digit, a symbol) is a part boundary, replaced BEFORE lowercasing (a non-ASCII letter that
+    # lowercases to ASCII, the Kelvin sign, stays a boundary). The camelCase split was ASCII-only, so 'e-acute + Auth' and 'auth + E-acute + tat' made one part.
+    # Deny by default: 'e-acute + auth' is strong here, where 'xauth' (an ASCII letter: another word, as 'author') is not. ASCII-only keys get the same parts as before.
+    # -creplace, never -replace: a case-INSENSITIVE '[^\x00-\x7F]' skips the Kelvin sign U+212A and the dotted capital I U+0130 (case-equivalent to 'k' and 'i').
+    $split = $Key -creplace '(?<=[a-z0-9])(?=[A-Z])', '_'
+    if (-not $AsciiParts) { $split = $split -creplace '[^\x00-\x7F]+', '_' }
+    $parts = @($split.ToLowerInvariant() -split '[_.\-/\\]+' | Where-Object { $_ })
     foreach ($p in $parts) { if ($p -ceq 'auth' -or $p -ceq 'pwd' -or $p -ceq 'authorization') { return 'strong' } }
     if (-not $flat.Contains('token')) { return '' }
     # a TOKEN key that names a count ('max_tokens', 'token_count', 'token_limit', 'num_tokens', 'token_budget') may hold a number; any other TOKEN key ('GH_TOKEN') is strong
@@ -2022,14 +2036,14 @@ function Get-CredentialKeyValueHitIndex {
     foreach ($cand in @($cands | Sort-Object { $_.M.Groups[1].Index })) {
         $m = $cand.M
         $key = $m.Groups[1].Value
-        $class = $(if ($cand.Residual) { 'strong' } else { Get-CredentialKeyClass $key })
+        $class = $(if ($cand.Residual) { 'strong' } else { Get-CredentialKeyClass $key -AsciiParts })   # KEY-NONASCII-NAME-1 r1 A1: the base framing
         $keyOff = 0
         # r10 (adversary pass 18 A1, defect class: a wider candidate swallows a narrower one): the candidate's trailing run takes any character that does not end a key (r9 B2), so the
         # leftmost match of 'https://author.example/?pwd=hunter2' is '//author.example/?pwd' (rejected as a whole) and the matches never overlap, which hid the real key 'pwd'. A rejected
         # candidate is judged again PART BY PART: each run of the classifier's own name characters, in text order (disjoint runs, so linear). The first secret-named part is the key.
         if (-not $class) {
             foreach ($seg in $script:CredentialKeyPartRegex.Matches($key)) {
-                $segClass = Get-CredentialKeyClass $seg.Value
+                $segClass = Get-CredentialKeyClass $seg.Value -AsciiParts
                 if ($segClass) { $class = $segClass; $keyOff = $seg.Index; break }
             }
         }
@@ -2310,6 +2324,8 @@ $script:CredentialEscapeEval = {
         if ($g['oct'].Success -or $g['pct'].Success) {
             $c = $(if ($g['oct'].Success) { [Convert]::ToInt32($g['oct'].Value, 8) } else { [Convert]::ToInt32($g['pct'].Value, 16) })
             $ch = [string][char]$c
+            # KEY-NONASCII-NAME-1: deliberately ASCII. A '%NN' or octal form is one BYTE (a UTF-8 'e-acute' is '%C3%A9'), so a non-ASCII result is left as written and the
+            # residual rule refuses the key (deny by default), which is wider than decoding it to a Latin-1 letter.
             if ($ch -cmatch '^[A-Za-z0-9_.\-/\\]$') { return $ch }   # r1 adversary A3: '/' and '\' separate a name's parts ('api%2Fkey' is 'api/key')
             return $m.Value
         }
@@ -3019,7 +3035,7 @@ function Test-CredentialNameWordPresent([string]$Text) {
     # r16 (adversary pass 15 A2): the seen set is CASE-SENSITIVE (ordinal). The classifier splits camelCase, so 'authHeader' (auth + header: secret-named) and
     # 'authheader' (one word: not) get different answers; a case-insensitive @{} table skipped the camelCase spelling after its benign lowercase twin.
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($w in [regex]::Matches("$Text", '[A-Za-z0-9_.\-/\\]+')) {   # r19 pass 22 A1: '/' and '\' stand inside a name word, as in the key pattern
+    foreach ($w in $script:CredentialKeyPartRegex.Matches("$Text")) {   # r19 pass 22 A1: '/' and '\' stand inside a name word, as in the key pattern (the same ASCII part run: a non-ASCII character ends a word)
         $v = $w.Value
         if (-not $seen.Add($v)) { continue }
         if (Get-CredentialKeyClass $v) { return $true }

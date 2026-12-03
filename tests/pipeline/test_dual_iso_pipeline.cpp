@@ -3829,8 +3829,10 @@ TEST(DualIsoPipeline, GpuExportReconStateSkipCodeNamesUnsupportedInterpolation)
 // port depends on. amaze_interpolate (dualiso.c:3311-3324) splits the squeezed frame
 // into `threads` horizontal chunks of h/threads rows (rounded to even), and AMaZE
 // reflects its tile border about each CHUNK edge (amaze_demosaic.c:392-430) instead of
-// reading the real neighbouring rows. So the output depends on the partition: the same
-// `threads` twice is byte-equal, and threads=1 differs from threads=4 only near a seam.
+// reading the real neighbouring rows. So the output depended on the partition: the same
+// `threads` twice is byte-equal, and threads=1 differed from threads=4 only near a seam.
+// DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 removed the chunks (one shared tile grid),
+// so the pin below now asserts threads=4 == threads=1 (0 differing pixels).
 // The frame is the oracle's closed form (tools/gpu/oracle/vectors/README.txt) at
 // 512x512, is_bright {1,1,0,0}. The OpenMP team is pinned to 1 so only the AMaZE
 // pthread partition varies between runs.
@@ -4009,8 +4011,10 @@ TEST(DualIsoPipeline, DualIsoAmazeOutputIsDeterministicPerChunkPartition)
                  "max_squeezed_seam_distance=%d (own row %d) far_from_seam=%zu first_far=(%d,%d)\n",
                  w, h, chunk, differing, max_seam_distance, max_own_row_seam_distance,
                  far_from_seam, first_far_x, first_far_y);
-    // PARTITION-DEPENDENT: threads=1 and threads=4 differ, only near a threads=4 seam.
-    ASSERT_TRUE(differing > 0);
+    // DUALISO-AMAZE-CHUNK-PARTITION-DETERMINISM-1 superseded the PARTITION-DEPENDENT pin
+    // (threads=1 and threads=4 differed near a threads=4 seam): the AMaZE workers now
+    // share one full-frame tile grid, so threads=4 gives the threads=1 bytes.
+    ASSERT_EQ(static_cast<size_t>(0), differing);
     ASSERT_EQ(static_cast<size_t>(0), far_from_seam);
 }
 
