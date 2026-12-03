@@ -6200,6 +6200,61 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {c["name"]: c["want"] for c in all_cases}, {c["name"]: c["text"][-160:] for c in all_cases})
 
+    def test_s5_adversary_7fff5d32_a1_an_include_unsettles_every_known_name(self) -> None:
+        """adversary r5 7fff5d32 A1: '#undef assert' / '#include <assert.h>' / '#ifndef assert' / '#undef M' / '#endif' kept the stale known 'undefined' for
+        assert, though MinGW's assert.h defines it again on every inclusion, so the reader ran the inactive '#undef M' and read M undefined (build 'older').
+        The reader does not read included files, so after a live (or undecided) #include / #include_next / #import every name it had settled is 'undecidable',
+        and the include-guard rule no longer holds for a name it has not touched. Property (FIX-ROUND-CLASS-SWEEP-1 item 4): seeded headers that include a
+        generated file defining or undefining G, then branch on G; the reader's answer is gcc's (`gcc -E -dM -std=c99 -I <dir>`) or 'undecidable', never
+        another decided answer."""
+        import random
+        dual, pipe, render = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"
+        real = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        cases = []
+        for macro, short in ((dual, "dual"), (render, "render"), (pipe, "pipe")):
+            cases += [{"name": f"a1_adversary_{short}", "macro": macro, "want": "undecidable", "text": real +
+                       f"\n#undef assert\n#include <assert.h>\n#ifndef assert\n#undef {macro}\n#endif\n"},
+                      {"name": f"a1_include_next_{short}", "macro": macro, "want": "undecidable", "text": real +
+                       f"\n#define DVE_G\n#include_next <dve.h>\n#ifdef DVE_G\n#else\n#undef {macro}\n#endif\n"},
+                      {"name": f"a1_import_digraph_{short}", "macro": macro, "want": "undecidable", "text": real +
+                       f"\n#undef DVE_G\n%:import \"dve.h\"\n#ifndef DVE_G\n#undef {macro}\n#endif\n"},
+                      {"name": f"a1_guard_after_include_{short}", "macro": macro, "want": "undecidable", "text": real +
+                       f"\n#include \"dve.h\"\n#ifndef DVE_G2\n#define DVE_G2\n#undef {macro}\n#endif\n"},
+                      {"name": f"control_known_after_include_{short}", "macro": macro, "want": "undefined", "text": real +
+                       f"\n#include \"dve.h\"\n#undef DVE_G\n#ifndef DVE_G\n#undef {macro}\n#endif\n"},
+                      {"name": f"control_include_in_dead_branch_{short}", "macro": macro, "want": "undefined", "text": real +
+                       f"\n#undef DVE_G\n#if 0\n#include \"dve.h\"\n#endif\n#ifndef DVE_G\n#undef {macro}\n#endif\n"}]
+        cases.append({"name": "control_real_header", "text": real, "macro": dual, "want": "defined"})
+        prop = []
+        rng = random.Random(202612037)
+        for i in range(30):
+            inc = rng.choice(["#define G\n", "#undef G\n", "", "#ifndef G\n#define G\n#endif\n"])
+            text = f'#define {dual} "x"\n' + rng.choice(["#define G\n", "#undef G\n", ""]) + f'#include "p{i:02d}.h"\n'
+            text += rng.choice(["", "#define G\n", "#undef G\n"]) if rng.random() < 0.3 else ""
+            text += f"#{rng.choice(['ifdef', 'ifndef'])} G\n#undef {dual}\n" + (f'#else\n#define {dual} "y"\n' if rng.random() < 0.5 else "") + "#endif\n"
+            prop.append({"name": f"p{i:02d}", "text": text, "inc": inc, "macro": dual})
+        with tempfile.TemporaryDirectory() as d:
+            gcc = shutil.which("gcc")
+            if gcc:
+                for c in prop:
+                    (Path(d) / f"{c['name']}.h").write_bytes(c["inc"].encode())
+                    src = Path(d) / f"{c['name']}.main.h"
+                    src.write_bytes(c["text"].encode())
+                    out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-I", d, "-x", "c", str(src)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    self.assertEqual(out.returncode, 0, c["name"] + ": " + out.stderr)
+                    c["gcc"] = "defined" if re.search(rf"^#define {dual}(?![A-Za-z0-9_$])", out.stdout, re.M) else "undefined"
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases + prop), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) ([string]$c.macro)\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual({c["name"]: got[c["name"]] for c in cases}, {c["name"]: c["want"] for c in cases}, {c["name"]: c["text"][-160:] for c in cases})
+        for c in prop:
+            allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable", "defined", "undefined"}
+            self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r} including {c['inc']!r}")
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal

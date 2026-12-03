@@ -6226,6 +6226,10 @@ function Get-DvRenderPipeMarkerState {
     # under an undecided conditional or by a pop -- so '#ifdef' / '#ifndef' of a decided name is a literal branch, and the include-guard rule holds only for a name
     # the header has not touched yet.)
     $known = [hashtable]::new([StringComparer]::Ordinal)
+    # (r5 fix 3, adversary 7fff5d32 A1: an included file can define or undefine any name -- MinGW's assert.h defines assert again on every inclusion -- and this
+    # model never reads it, so a live or undecided #include / #include_next / #import makes every settled name 'undecidable', and the include-guard rule stops
+    # holding for a name the header has not touched, which the file may have defined)
+    $included = $false
     for ($i = 0; $i -lt $directives.Count; $i++) {
         $dir = $directives[$i][0]; $arg = $directives[$i][1]
         $live = 'on'
@@ -6239,7 +6243,7 @@ function Get-DvRenderPipeMarkerState {
                 $stack.Add(@{ state = $s; literal = $true; taken = ($s -ceq 'on') })
             }
             else {
-                $guard = ($dir -ceq 'ifndef' -and $null -ne $nm -and $null -eq $kn -and $stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and
+                $guard = ($dir -ceq 'ifndef' -and -not $included -and $null -ne $nm -and $null -eq $kn -and $stack.Count -eq 0 -and $i + 1 -lt $directives.Count -and
                           $directives[$i + 1][0] -ceq 'define' -and $directives[$i + 1][1] -cmatch ('^' + [regex]::Escape($nm) + $idEnd))
                 $stack.Add(@{ state = $(if ($guard) { 'on' } else { 'unknown' }); literal = $false; taken = $false })
             }
@@ -6255,6 +6259,11 @@ function Get-DvRenderPipeMarkerState {
             }
         }
         elseif ($dir -ceq 'endif') { if ($stack.Count -eq 0) { return 'undecidable' }; $stack.RemoveAt($stack.Count - 1) }
+        elseif ($dir -ceq 'include' -or $dir -ceq 'include_next' -or $dir -ceq 'import') {
+            if ($live -ceq 'off') { continue }
+            $included = $true
+            foreach ($kk in @($known.Keys)) { $known[$kk] = 'undecidable' }
+        }
         elseif ($dir -ceq 'define' -or $dir -ceq 'undef') {
             $dn = [regex]::Match($arg, '^([A-Za-z_][A-Za-z0-9_]*)' + $idEnd)
             if ($dn.Success -and $live -cne 'off') {
