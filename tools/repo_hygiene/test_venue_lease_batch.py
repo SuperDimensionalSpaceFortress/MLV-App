@@ -300,6 +300,26 @@ if ($JobId -like 'venue-quiet-probe-caps-*') {
     if ($cm -eq 'fail') { throw "UNRESOLVED: $JobId (fake) was not taken by the agent before -MaxQueueWaitSec" }
     return [pscustomobject]@{ jobId = $JobId; exitCode = $(if ($cm -eq 'exit1') { 1 } else { 0 }); endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = [string]$env:FAKE_CAPS_JSON }
 }
+if ($JobId -like 'venue-quiet-probe-host-*') {
+    # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: the read-only host snapshot, logged apart (<FAKE_CAPS_EVENTS>.snap) so every other case reads the same event order.
+    # FAKE_SNAP_MODES per call: ok (default) | throw | hang | exit1 | garbage | empty | partial | badvalues | reply. FAKE_SNAP_BOOTS per call: the boot time reported.
+    # FAKE_SNAP_JSON (mode reply): the JSON printed, verbatim. FAKE_SNAP_HANG_SEC: how long a hang lasts.
+    $snapLog = "$($env:FAKE_CAPS_EVENTS).snap"
+    $i = $(if (Test-Path -LiteralPath $snapLog) { @(Get-Content -LiteralPath $snapLog).Count } else { 0 })
+    Add-Content -LiteralPath $snapLog -Value ("{0} SNAP {1} claimHeld={2} notAfter={3} timeout={4} queue={5} script={6}" -f [DateTime]::UtcNow.Ticks, $JobId, [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH)), $NotAfterUtc, $TimeoutSec, $MaxQueueWaitSec, (Split-Path -Leaf $ScriptPath))
+    function PickSnap([string]$List, [string]$Default) { $v = @(([string]$List) -split ',' | Where-Object { $_ }); if ($v.Count -eq 0) { return $Default }; $v[[Math]::Min($i, $v.Count - 1)] }
+    $sm = PickSnap $env:FAKE_SNAP_MODES 'ok'
+    if ($sm -eq 'throw') { throw "UNRESOLVED: $JobId (fake) was not taken by the agent" }
+    if ($sm -eq 'hang') { Start-Sleep -Seconds $(if ($env:FAKE_SNAP_HANG_SEC) { [int]$env:FAKE_SNAP_HANG_SEC } else { 120 }) }
+    $snap = [ordered]@{ schema = 'mlv-app/venue-host-snapshot/v1'; capturedUtc = '2026-12-03T00:00:00Z'; host = 'FAKE-BACHELOR'; activePowerSchemeGuid = '381b4222-f694-41f0-9685-ff5bb260df2e'
+        overlayAcGuid = 'ded574b5-45a0-4f42-8737-46345c09c238'; overlayDcGuid = 'ded574b5-45a0-4f42-8737-46345c09c238'; subProcessorSha256 = ('c' * 64)
+        lastBootUpTimeUtc = (PickSnap $env:FAKE_SNAP_BOOTS '2026-12-02T17:52:17Z'); acOnline = $true; cpuLoopIterations = 600000000; cpuLoopMs = 812.5; errors = [ordered]@{} }
+    if ($sm -eq 'partial') { $snap.overlayDcGuid = $null; $snap.errors['overlayDcGuid'] = 'registry value missing' }
+    if ($sm -eq 'badvalues') { $snap.lastBootUpTimeUtc = 'yesterday'; $snap.acOnline = 'yes'; $snap.cpuLoopMs = -1; $snap.subProcessorSha256 = 'zz' }
+    $json = $(if ($sm -eq 'reply') { [string]$env:FAKE_SNAP_JSON } else { $snap | ConvertTo-Json -Compress -Depth 4 })
+    $text = $(switch ($sm) { 'garbage' { 'HOST_SNAPSHOT_JSON={not json' } 'empty' { '' } default { "noise before`r`nHOST_SNAPSHOT_JSON=$json`r`n" } })
+    return [pscustomobject]@{ jobId = $JobId; exitCode = $(if ($sm -eq 'exit1') { 1 } else { 0 }); endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = $text }
+}
 $stateFile = Join-Path $AgentShare 'fake-agent-state.json'
 $st = $(if (Test-Path -LiteralPath $stateFile) { Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } else { [pscustomobject]@{ opens = 0; leaseId = $null; token = $null } })
 $held = [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
@@ -1020,6 +1040,142 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(list((self.share / "notafter").iterdir()), [], "the open's sidecar was left behind")
         self.assertIsNone(b["claimRenew"]["lost"], b["claimRenew"])
         self.assertIn(f" BATCH_OPEN_LIVENESS batch=1 job=lease-batch-open-", log)
+
+    # ---------------------------------------------------------------- BACHELOR-HOST-SNAPSHOT-PER-BATCH-1
+    SNAP_JOB = DV / "venue-host-snapshot.job.ps1"
+    SNAP_FIELDS = {"activePowerSchemeGuid": "381b4222-f694-41f0-9685-ff5bb260df2e", "overlayAcGuid": "ded574b5-45a0-4f42-8737-46345c09c238",
+                   "overlayDcGuid": "ded574b5-45a0-4f42-8737-46345c09c238", "subProcessorSha256": "c" * 64, "lastBootUpTimeUtc": "2026-12-02T17:52:17Z",
+                   "acOnline": True, "cpuLoopIterations": 600000000, "cpuLoopMs": 812.5, "host": "FAKE-BACHELOR"}
+
+    def snap_events(self) -> list[str]:
+        p = Path(str(self.caps_events) + ".snap")
+        return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+
+    def test_host_snapshot_every_batch_result_carries_one_before_and_after_its_legs(self) -> None:
+        r = self.run_batch(self.specs[:2])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        for phase in ("pre", "post"):
+            s = b["hostSnapshot"][phase]
+            self.assertEqual((s["state"], s["reason"]), ("READ", None), s)
+            self.assertEqual({k: s[k] for k in self.SNAP_FIELDS}, self.SNAP_FIELDS)
+        self.assertEqual(json.loads((self.run_dir / "batch-01.json").read_text(encoding="utf-8"))["hostSnapshot"], b["hostSnapshot"], "both receipt files carry the same snapshot")
+        # one job per phase, each a fresh light job id, with a start-by time, from the one tracked job file, while the claim is held
+        rows = self.snap_events()
+        self.assertEqual(len(rows), 2, rows)
+        for phase, row in zip(("pre", "post"), rows):
+            self.assertRegex(row, rf" SNAP venue-quiet-probe-host-{phase}-\d{{8}}T\d{{6}}Z-[0-9a-f]{{12}} claimHeld=True notAfter=\d{{4}}-\S+ .*script=venue-host-snapshot\.job\.ps1$")
+            self.assertNotIn("notAfter=<unset>", row)
+        # no leg is running at either capture: pre is after the lease opened and before the first probe, post is after the last leg and before the close
+        snap = [int(x.split(" ", 1)[0]) for x in rows]
+        at = {k: [int(l.split(" ", 1)[0]) for l in self.events_raw() if f" {k} " in l] for k in ("UMRUN", "QUIET", "LEG")}
+        self.assertTrue(at["UMRUN"][0] < snap[0] < at["QUIET"][0] and at["LEG"][-1] < snap[1] < at["UMRUN"][-1], (rows, at))
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        for phase in ("pre", "post"):
+            self.assertRegex(log, rf" HOST_SNAPSHOT batch=1 phase={phase} state=READ boot=2026-12-02T17:52:17Z loopMs=812\.5 ")
+
+    def test_host_snapshot_a_reboot_between_two_batches_shows_in_their_results(self) -> None:
+        r = self.run_batch(self.specs[:2], FAKE_LEG_LOSE="1", FAKE_SNAP_BOOTS="2026-12-01T08:00:00Z,2026-12-02T17:52:17Z")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1, b2 = self.batches()
+        self.assertEqual(b1["endReason"], "LEASE_LOST")
+        self.assertEqual((b1["hostSnapshot"]["pre"]["lastBootUpTimeUtc"], b2["hostSnapshot"]["pre"]["lastBootUpTimeUtc"]), ("2026-12-01T08:00:00Z", "2026-12-02T17:52:17Z"))
+        # the lease is not known to be held at batch 1's end, so nothing is run on the venue there and the result says so
+        self.assertEqual(b1["hostSnapshot"]["post"]["state"], "UNREADABLE")
+        self.assertIn("LEASE_LOST", b1["hostSnapshot"]["post"]["reason"])
+        self.assertEqual(b2["hostSnapshot"]["post"]["state"], "READ")
+
+    def _host_snapshot_failure_case(self, mode: str, *extra: str, **env: str) -> dict:
+        """A run whose every capture fails in `mode`: the outcome is the one a healthy capture gives, and both phases say UNREADABLE."""
+        r = self.run_batch(self.specs[:2], *extra, FAKE_SNAP_MODES=mode, **env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["legsAttempted"], b["legsRan"], b["legsCounted"], b["retries"]), ("ALL_LEGS_DONE", 2, 2, 2, 0), b)
+        self.assertEqual([x.split(":")[0] for x in self.kinds()], ["OPEN", "QUIET", "LEG", "QUIET", "LEG", "CLOSE"])
+        self.assertTrue(all(l["class"] == "QUIET_PRELOAD_OK" and l["counted"] for l in b["legs"]), b["legs"])
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"]), (0, None, 2, 2))
+        for phase in ("pre", "post"):
+            self.assertEqual(b["hostSnapshot"][phase]["state"], "UNREADABLE", b["hostSnapshot"])
+            self.assertTrue(b["hostSnapshot"][phase]["reason"], b["hostSnapshot"])
+        return b
+
+    def test_host_snapshot_a_capture_that_throws_is_unreadable_and_changes_nothing(self) -> None:
+        b = self._host_snapshot_failure_case("throw")
+        self.assertIn("was not taken by the agent", b["hostSnapshot"]["pre"]["reason"])
+
+    def test_host_snapshot_a_capture_whose_job_exited_1_is_unreadable_and_changes_nothing(self) -> None:
+        b = self._host_snapshot_failure_case("exit1")
+        self.assertIn("exit 1", b["hostSnapshot"]["pre"]["reason"])
+
+    def test_host_snapshot_a_capture_that_prints_no_json_is_unreadable_and_changes_nothing(self) -> None:
+        self._host_snapshot_failure_case("garbage,empty")
+
+    def test_host_snapshot_a_capture_that_hangs_is_given_up_on_at_the_bound_and_changes_nothing(self) -> None:
+        # the stub never answers inside the bound; a capture that waited for it would add 120 s per phase
+        t0 = time.monotonic()
+        b = self._host_snapshot_failure_case("hang", "-HostSnapshotBoundSec", "4")
+        self.assertLess(time.monotonic() - t0, 100, "the run waited for a hung capture")
+        for phase in ("pre", "post"):
+            self.assertIn("4 s", b["hostSnapshot"][phase]["reason"])
+            self.assertLess(b["hostSnapshot"][phase]["tookSec"], 10, b["hostSnapshot"])
+
+    def test_host_snapshot_a_field_that_could_not_be_read_or_is_not_valid_is_null_and_named(self) -> None:
+        r = self.run_batch(self.specs[:1], FAKE_SNAP_MODES="partial,badvalues")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        pre, post = b["hostSnapshot"]["pre"], b["hostSnapshot"]["post"]
+        self.assertEqual((pre["state"], pre["overlayDcGuid"], pre["overlayAcGuid"]), ("PARTIAL", None, self.SNAP_FIELDS["overlayAcGuid"]), pre)
+        self.assertIn("overlayDcGuid", pre["reason"])
+        self.assertEqual((post["state"], post["lastBootUpTimeUtc"], post["acOnline"], post["cpuLoopMs"], post["subProcessorSha256"]), ("PARTIAL", None, None, None, None), post)
+        for k in ("lastBootUpTimeUtc", "acOnline", "cpuLoopMs", "subProcessorSha256"):
+            self.assertIn(k, post["reason"])
+
+    def test_host_snapshot_is_skipped_when_the_lease_has_no_room_for_it(self) -> None:
+        # 70 s of lease holds the 60 s leg but not the leg and a 60 s capture: the leg still runs, exactly as before
+        r = self.run_batch(self.specs[:1], FAKE_LEASE_REMAIN="70", FAKE_LEG_REMAIN="40")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["legsRan"], b["legsCounted"]), ("ALL_LEGS_DONE", 1, 1), b)
+        self.assertEqual(self.snap_events(), [], "no capture job was sent")
+        for phase in ("pre", "post"):
+            self.assertEqual(b["hostSnapshot"][phase]["state"], "UNREADABLE")
+            self.assertIn("room", b["hostSnapshot"][phase]["reason"])
+
+    def test_host_snapshot_a_batch_that_never_got_a_lease_still_carries_the_object(self) -> None:
+        r = self.run_batch(self.specs[:1], FAKE_OPEN_MODES="nobatch")
+        self.assertEqual(r.returncode, 10, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual(self.snap_events(), [], "nothing is sent to the venue without a lease")
+        for phase in ("pre", "post"):
+            self.assertEqual(b["hostSnapshot"][phase]["state"], "UNREADABLE")
+            self.assertTrue(b["hostSnapshot"][phase]["reason"])
+
+    def test_host_snapshot_the_venue_script_only_reads(self) -> None:
+        text = self.SNAP_JOB.read_text(encoding="ascii")
+        code = "\n".join(_mixed_clock_code(l) for l in text.splitlines())
+        calls = re.findall(r"powercfg(?:\.exe)?\s+(\S+)", code, re.I)
+        self.assertEqual(sorted(set(calls)), ["/getactivescheme", "/qh"], calls)
+        for verb in (r"\bSet-\w+", r"\bNew-Item\w*", r"\bRemove-\w+", r"\bStop-\w+", r"\bRestart-\w+", r"\bStart-(?!Sleep)\w+", r"\bOut-File\b", r"\bAdd-Content\b", r"\breg(?:\.exe)?\s+add", r"/set\w+", r"/change", r"Invoke-Expression", r"WriteAll\w+", r">"):
+            self.assertIsNone(re.search(verb, code, re.I), verb)
+        self.assertIn("600000000", code)
+
+    def test_host_snapshot_the_venue_script_prints_one_snapshot_this_runner_accepts(self) -> None:
+        # the real job text on this host, with a short loop, in every PowerShell a venue may run it in
+        exes = [x for x in (PWSH, shutil.which("powershell")) if x]
+        for exe in exes:
+            with self.subTest(exe=exe):
+                ps = f"$t = [IO.File]::ReadAllText('{psq(self.SNAP_JOB)}').Replace('600000000', '1000000'); & ([scriptblock]::Create($t))"
+                out = subprocess.run([exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                [line] = [l for l in out.stdout.splitlines() if l.startswith("HOST_SNAPSHOT_JSON=")]
+                s = json.loads(line.split("=", 1)[1])
+                self.assertEqual(s["schema"], "mlv-app/venue-host-snapshot/v1")
+                self.assertEqual(s["cpuLoopIterations"], 1000000)
+                self.assertGreater(s["cpuLoopMs"], 0)
+                self.assertRegex(s["lastBootUpTimeUtc"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+                for k in ("activePowerSchemeGuid", "overlayAcGuid", "overlayDcGuid", "subProcessorSha256", "acOnline"):
+                    self.assertTrue(s[k] is not None or k in s["errors"], (k, s))
 
     # ---------------------------------------------------------------- VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1
     def test_a_leg_whose_smoke_host_load_is_unknown_is_recorded_but_never_counted(self) -> None:
