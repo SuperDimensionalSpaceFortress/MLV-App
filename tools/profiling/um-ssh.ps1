@@ -280,6 +280,20 @@ function Stop-UmSshTree([System.Diagnostics.Process]$Proc) {
 $receiptGraceMs = 2000
 $uploadMethod = [System.Net.WebClient].GetMethod('UploadString', [Type[]]@([string], [string]))
 $zipMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { $_.Name -eq 'Zip' -and $_.GetParameters().Count -eq 3 } | Select-Object -First 1).MakeGenericMethod([string], [string], [string])
+function ConvertTo-UmSshFileUri([string]$Full) {
+    # The file: URI of an absolute path with every segment escaped (EscapeDataString), so a literal '%41',
+    # '%2e%2e', '#' or space in a folder or file name stays literal and the URI names exactly that file
+    # ([Uri]$path unescaped '%41' to 'A' and '%2e%2e' to '..': pass on 5319e7aa A1).
+    $p = $Full.Replace('\', '/')
+    if ($p.StartsWith('//')) {
+        $rest = $p.Substring(2); $cut = $rest.IndexOf('/')
+        if ($cut -lt 1) { throw [System.ArgumentException]::new('not a UNC file path') }
+        $prefix = 'file://' + $rest.Substring(0, $cut); $tail = $rest.Substring($cut + 1)
+    } elseif ($p -match '^[A-Za-z]:/') {
+        $prefix = 'file:///' + $p.Substring(0, 2); $tail = $p.Substring(3)
+    } else { throw [System.ArgumentException]::new('not an absolute file path') }
+    return $prefix + '/' + (($tail.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+}
 function Write-UmSshReceipt([string]$Path, [string]$Text) {
     $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
     $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without it"
@@ -291,7 +305,7 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
         $client = New-Object System.Net.WebClient
         $client.Encoding = [System.Text.Encoding]::ASCII   # as Set-Content -Encoding ascii wrote it
         $send = [Delegate]::CreateDelegate([Func[string, string, string]], $client, $uploadMethod)
-        $one = $zipMethod.Invoke($null, @([string[]]@(([Uri]$full).AbsoluteUri), [string[]]@($Text), $send))
+        $one = $zipMethod.Invoke($null, @([string[]]@((ConvertTo-UmSshFileUri $full)), [string[]]@($Text), $send))
         $write = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $one, $firstMethod))
         if (-not (Wait-UmSshTask $write 'receipt' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
     } catch { }   # a failed receipt write never changes the exit code, as before

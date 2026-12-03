@@ -556,12 +556,12 @@ class UmSshKeyFallbackTests(unittest.TestCase):
 
     # ---- UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1 r1: the #968 OPEN list ----------------------------------------
 
-    def _run_inner(self, inner, env_extra=None, cwd=None):
+    def _run_inner(self, inner, env_extra=None, cwd=None, shell=None):
         env = dict(os.environ, USERPROFILE=str(self.profile))
         env.pop("MLV_UM_SSH_KEY", None)
         env.update(env_extra or {})
         started = time.monotonic()
-        result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
+        result = subprocess.run([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=RUN_DEADLINE, env=env, cwd=str(cwd or self.tmp))
         return result.returncode, result.stdout.strip(), result.stdout + result.stderr, time.monotonic() - started
@@ -679,6 +679,33 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         self.assertIn("timeout receipt not written within 2 s", text)
         self.assertIn("EXCLUSIVE-OK", text)
         self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_H5_a_receipt_path_with_percent_sequences_names_exactly_that_file(self):
+        """HARDEN-1 pass on 5319e7aa A1: [Uri]$path unescaped 'receipt%41.json' to receiptA.json and a literal
+        '%2e%2e' folder to '..', so the receipt went to a different file. Set-Content kept them literal."""
+        self._place(self.explicit_key)
+        fake_ssh = self._hung_ssh()
+        odd_dir = self.tmp / "nest" / "%2e%2e"   # nested: a '..' misreading lands at <tmp>\receipt.json, inside this test
+        odd_dir.mkdir(parents=True)
+        shells = [("pwsh", None)]
+        winps = shutil.which("powershell")
+        if winps:
+            shells.append(("powershell 5.1", winps))
+        for label, shell in shells:
+            for name, receipt in (("percent file", self.tmp / "receipt%41.json"),
+                                  ("percent dir", odd_dir / "receipt.json"),
+                                  ("hash and space", self.tmp / "re #ceipt.json")):
+                with self.subTest(shell=label, case=name):
+                    inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+                        str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"),
+                        str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+                    rc, out, text, _ = self._run_inner(inner, shell=shell)
+                    self.assertEqual(rc, 124, text)
+                    self.assertTrue(receipt.is_file(), "receipt not at the literal path\n" + text)
+                    self.assertIn('"outcome"', receipt.read_text(encoding="ascii"))
+                    receipt.unlink()
+                    self.assertFalse((self.tmp / "receiptA.json").exists(), text)
+                    self.assertFalse((self.tmp / "receipt.json").exists(), text)
 
     def test_H4_a_non_ascii_digit_in_the_stall_seam_is_ignored(self):
         """HARDEN-1 pass on b0ceeff6 A4: \\d matched U+0661 and the [int] cast then threw before resolution."""
