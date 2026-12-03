@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -25766,6 +25767,75 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
         for row in self.judge([(self.log(self.swap("2147483647")), swap0, 0)]):
             with self.subTest(spec=row["spec"], role=row["role"]):
                 self.assertEqual((row["applied"], row["pass"], row["failures"]), (2147483647, False, ["swapIntervalApplied eq 0 failed (actual 2147483647)"]), row)
+
+    # r2 (sol r1 blocker B1 = adversary A1 on f3a4ed1e): the keys a path component may be named like
+    LOCATION_KEYS = ("session", "wgl_swap_interval_actual", "swap_interval_requested")
+
+    def test_a_source_location_named_like_a_key_keeps_the_reported_integer(self) -> None:
+        """r2 (sol r1 B1, adversary A1 on f3a4ed1e, their literal inputs first): the Qt location suffix is a path, so a directory named like a key of the record
+        declares nothing. `normal` is the control."""
+        paths = [f"C:/build/{key}/MainWindow.cpp" for key in ("normal",) + self.LOCATION_KEYS]
+        for key in self.LOCATION_KEYS:
+            paths += [f"C:\\build\\{key}\\MainWindow.cpp", f"C:/build/{key}=2/MainWindow.cpp", f"C:/my {key}/MainWindow.cpp", f"C:/my {key}=2/MainWindow.cpp",
+                      f"C:/my {key}=2 old/MainWindow.cpp", f"C:/Program Files (x86)/{key}/MainWindow.cpp", f"C:/build ({key}=2)/MainWindow.cpp",
+                      f"C:/build (x/{key}/MainWindow.cpp", f"C:/build x)/{key}/MainWindow.cpp", f"C:/build x) y/{key}/MainWindow.cpp",
+                      f"../../{key}/MainWindow.cpp", f"{key}/MainWindow.cpp", f"/home/{key}/MainWindow.cpp", f"//server/{key}/MainWindow.cpp", f"C:/b/{key}.cpp"]
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(self.swap("0") + f" ({path}:34279)"), swap0, 1) for path in paths])
+        for i, path in enumerate(paths):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(path=path, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"], row["failures"], row["reason"]), (1, 0, True, [], None), row)
+
+    def test_a_true_second_declaration_stays_unknown_whatever_the_location(self) -> None:
+        """r2 (sol r1 B1): a second declaration on the line is ambiguous in any form, in the body or in text the location cut takes, also next to a location
+        whose directory is named like a key."""
+        shapes = {}
+        for key, why in (("session", "exactly one plain session"), ("wgl_swap_interval_actual", "more than once")):
+            for where in ("normal", key):
+                location = f" (C:/build/{where}/MainWindow.cpp:34279)"
+                for name, text in {"body": f" {key}=1", "spaced": f" {key} =1", "quoted": f' note="{key} 1"', "group": f" ({key}=1)", "bare group": f" ({key} 1)",
+                                   "colon group": f" ({key}:1)", "path-led group": f" (x/{key}=1)", "rooted group": f" (C:/x) {key}=1", "joined record": f" (C:/a.cpp:1) {key}=1",
+                                   "unrooted group": f" (/x) {key}=1"}.items():
+                    shapes[(key, where, name)] = (self.swap("0") + text + location, why)
+                shapes[(key, where, "in the location group")] = (self.swap("0") + f" ({key}=1 C:/build/{where}/MainWindow.cpp:34279)", why)
+                shapes[(key, where, "before a bare file name")] = (self.swap("0") + f" ({key}=1) (MainWindow.cpp:34279)", why)
+                shapes[(key, where, "leads an unrooted path")] = (self.swap("0") + f" ({key}=1 MainWindow.cpp:34279)", why)
+                shapes[(key, where, "leads an unrooted path with a separator")] = (self.swap("0") + f" ({key}=1/{where}/MainWindow.cpp:34279)", why)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(line), swap0, 0) for line, _ in shapes.values()])
+        for i, (name, (line, why)) in enumerate(shapes.items()):
+            for row in rows[2 * i:2 * i + 2]:
+                with self.subTest(case=name, role=row["role"]):
+                    self.assertEqual((row["n"], row["applied"], row["pass"]), (1, "UNKNOWN", False), (line, row))
+                    self.assertIn(why, row["reason"], (line, row))
+
+    def test_generated_locations_and_declarations_match_the_construction(self) -> None:
+        """r2: differential test. Each line is BUILT from a body value, a rooted Windows path (no character Windows forbids in a name) and, in half of them, one
+        extra declaration placed before the location, so the exact reading is known by construction and never parsed: no extra declaration = the body's integer,
+        one = UNKNOWN."""
+        rng = random.Random(20261203)
+        names = self.LOCATION_KEYS + ("build", "x86", "a b", "session=2", "my session=2 old", "wgl_swap_interval_actual=1", "lib (session)", "q(wgl_swap_interval_actual=1)", "a [session] b")
+        lines, expected = [], []
+        for i in range(160):
+            sep = rng.choice("/\\")
+            root = rng.choice(("C:" + sep, "d:" + sep, sep, sep + sep, ".." + sep, "." + sep))
+            path = root + sep.join(rng.choice(names) for _ in range(rng.randint(1, 5))) + sep + "MainWindow.cpp"
+            value = rng.choice((0, 1, 2, 7, 2147483647))
+            extra = ""
+            if i % 2:
+                key = rng.choice(("session", "wgl_swap_interval_actual"))
+                extra = rng.choice((f" {key}={value}", f" {key} = 1", f" ({key}=1)", f" ({key}=1) (note)", f" '{key}=1'", f" [{key}=1]", f" (C:/a/{key}/b.cpp:7) {key}=1"))
+                if key == "wgl_swap_interval_actual" and extra == f" {key}={value}":
+                    extra = f" {key}=9"
+            lines.append(self.swap(str(value)) + extra + f" ({path}:{rng.randint(1, 99999)})")
+            expected.append("UNKNOWN" if extra else value)
+        swap0 = self.specs_requesting(0)[:1]
+        rows = self.judge([(self.log(line), swap0, 0) for line in lines])
+        for i, (line, want) in enumerate(zip(lines, expected)):
+            with self.subTest(line=line):
+                self.assertEqual([row["applied"] for row in rows[2 * i:2 * i + 2]], [want, want], rows[2 * i])
+                self.assertEqual([row["pass"] for row in rows[2 * i:2 * i + 2]], [want == 0] * 2, rows[2 * i])
 
     def test_any_op_on_unknown_fails(self) -> None:
         """UNKNOWN reaches the criteria as an absent metric with a typed CouldNotCheck, so `ne 1` (which the string UNKNOWN would satisfy) fails too."""
