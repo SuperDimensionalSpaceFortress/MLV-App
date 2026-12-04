@@ -188,8 +188,9 @@ TEST(GpuDeviceLossBreaker, OneCardHasOneKeyWhicheverSourceNamesIt)
         const std::string name(2, static_cast<char>(c));
         const bool blank = c <= 0x20 || c == 0x7f || c == '|' || c == '/';
         ASSERT_EQ(blank, core::rendererKey(name).empty());
-        // r6 adversary A1: a name is known only with an ASCII letter or digit, so "--" or "!!" is unknown too.
-        const bool namesACard = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        // r6 adversary A1: a name is known only with an ASCII letter, so "--" or "!!" is unknown too; r7b (adversary A3 on
+        // 5762235b): so is "11", only a number.
+        const bool namesACard = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
         ASSERT_EQ(namesACard, core::identityChanged(name, "610.74", "RTX 3060", "610.74"));
     }
     ASSERT_FALSE(core::identityChanged("\r\n", "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
@@ -213,8 +214,10 @@ TEST(GpuDeviceLossBreaker, ACodePointThatPrintsNothingIsBlankAgainstTheUnicodeTa
         if (!oracleBlank && !asciiAlnum && cp > 0x7F && (cp % 97) != 0) continue;   // (a sample of the rest keeps it fast)
         const std::string one = QString::fromUcs4(&cp, 1).toStdString();
         const std::string tag = "U+" + QString::number(static_cast<uint>(cp), 16).toStdString();   // names the code point on a failure
-        // A name of one code point twice is a card only when that code point is an ASCII letter or digit.
-        ASSERT_EQ(tag + (asciiAlnum ? " changed" : " kept"),
+        // A name of one code point twice is a card only when that code point is an ASCII letter (r7b A3: a digit twice is a
+        // number, no card).
+        const bool asciiLetter = (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z');
+        ASSERT_EQ(tag + (asciiLetter ? " changed" : " kept"),
                   tag + (core::identityChanged(one + one, "610.74", "NVIDIA GeForce RTX 3060", "610.74") ? " changed" : " kept"));
         if (!oracleBlank) continue;
         ++blanks;
@@ -311,6 +314,12 @@ TEST(GpuDeviceLossBreaker, CheckIdentityKeepsRecordsOrClears)
     ASSERT_TRUE(core::checkIdentity(stored, {}, intel).verdict == V::Keep);        // the GL surface is on another vendor's GPU
     ASSERT_TRUE(core::checkIdentity(stored, {}, software).verdict == V::Keep);     // a remote session: no usable card seen
     ASSERT_TRUE(core::checkIdentity(stored, {same}, intel).verdict == V::Keep);
+    // r7b (adversary A2 on 5762235b): the startup card read shows the stored card at its driver and GL, later, at another:
+    // the driver changed in between, so the flag clears, whichever source shows the new driver.
+    ASSERT_TRUE(core::checkIdentity(stored, {same}, updated).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {updated}, same).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {same, updated}, blank).verdict == V::Changed);
+    ASSERT_TRUE(core::checkIdentity(stored, {swapped, same}, updated).verdict == V::Changed);
 
     for (const Id & unknown : {blank, Id{"", "610.74"}, Id{"NVIDIA GeForce RTX 3060", ""}, Id{" ", " "}, intel, software})
     {
@@ -371,9 +380,12 @@ TEST(GpuDeviceLossBreaker, CheckIdentityPropertiesOverGeneratedReads)
                     if (cardOf[g] == storedCard[s]) (pool[g].driver == stored.driver ? sameCardSameDriver : sameCardOtherDriver) = true;
                     const std::string tag = "stored=" + std::to_string(s) + " gl=" + std::to_string(g) + " cards=" + std::to_string(code)
                         + "/" + std::to_string(length);
+                    // r7b (adversary A2 on 5762235b): the stored card at another driver in either source outranks a read of
+                    // it at the stored driver.
                     V want = V::Keep;
-                    if (sameCardSameDriver) want = V::Keep;
-                    else if (sameCardOtherDriver || readWorked) want = V::Changed;
+                    if (sameCardOtherDriver) want = V::Changed;
+                    else if (sameCardSameDriver) want = V::Keep;
+                    else if (readWorked) want = V::Changed;
                     ASSERT_EQ(tag + (want == V::Changed ? " changed" : " kept"), tag + (got == V::Changed ? " changed" : got == V::Keep ? " kept" : " record"));
                     if (!readWorked && cardOf[g] >= 0 && cardOf[g] != storedCard[s])
                     {
@@ -388,6 +400,52 @@ TEST(GpuDeviceLossBreaker, CheckIdentityPropertiesOverGeneratedReads)
     }
     ASSERT_TRUE(cases > 3000);
     ASSERT_TRUE(glOnlyOtherCard > 10);
+}
+
+// r7b (adversary A3 on 5762235b): a stored name that is only the vendor's (NVIDIA and then U+00A0 and U+200B, NVIDIA,
+// NVIDIA/PCIe/SSE2) or only a number (a QVariant 1 reads back as "1") names no card: unknown, so a card read without it is
+// no change. Then names generated from tokens joined by one blank gap, against an oracle stated over the tokens, not the
+// rule's code: a name names a card exactly when a model token ("RTX") comes before any bus suffix.
+TEST(GpuDeviceLossBreaker, AStoredNameOfOnlyTheVendorOrANumberNamesNoCard)
+{
+    for (const char * name : {"NVIDIA\xC2\xA0\xE2\x80\x8B", "NVIDIA", "NVIDIA/PCIe/SSE2", "NVIDIA|PCIe|SSE2", "1", "3060", "nvidia nvidia"})
+        ASSERT_EQ(std::string(name) + " kept",
+                  std::string(name) + (core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 3060", "610.74") ? " changed" : " kept"));
+    const std::vector<std::string> tokens = {"NVIDIA", "nvidia", "1", "3060", "RTX", "/PCIe/SSE2", "|PCIe|SSE2"};
+    const int kModel = 4;
+    const int kFirstSuffix = 5;
+    const std::vector<std::string> gaps = {" ", "\xC2\xA0", "\xE2\x80\x8B", "\t"};
+    const int n = static_cast<int>(tokens.size());
+    int cases = 0;
+    int cards = 0;
+    for (int length = 1, total = n; length <= 4; ++length, total *= n)
+    {
+        for (int code = 0; code < total; ++code)
+        {
+            for (std::size_t gap = 0; gap < gaps.size(); ++gap)
+            {
+                std::string name;
+                bool oracle = false;
+                bool suffixSeen = false;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n)
+                {
+                    const int t = rest % n;
+                    if (i > 0) name += gaps[gap];
+                    name += tokens[t];
+                    if (t >= kFirstSuffix) suffixSeen = true;
+                    if (t == kModel && !suffixSeen) oracle = true;
+                }
+                ++cases;
+                if (oracle) ++cards;
+                const std::string tag = "code=" + std::to_string(code) + "/" + std::to_string(length) + " gap=" + std::to_string(gap);
+                // The current card's key ("geforce rtx 4090") is never a generated one, so a name that is a card is a change.
+                ASSERT_EQ(tag + (oracle ? " changed" : " kept"),
+                          tag + (core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 4090", "610.74") ? " changed" : " kept"));
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 10000);
+    ASSERT_TRUE(cards > 1000);
 }
 
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)

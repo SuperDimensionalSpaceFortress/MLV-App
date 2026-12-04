@@ -617,6 +617,44 @@ TEST(PlaybackBackendApply, AnEmptyCardReadNeverLetsTheGlCardStandForEveryCard)
     }
 }
 
+// r7b (adversary A2 on 5762235b): the startup card read holds the RTX 3060 at 610.74, the flag's own card and driver, and
+// the GL surface at the first clip names the same card at 611.02. The driver changed between the two reads, so the flag
+// clears at that clip. Both at 610.74 is the control: that start stays safe.
+TEST(PlaybackBackendApply, TheStoredCardAtAnotherDriverInEitherReadClearsTheSafeStart)
+{
+    for (const playback_backend::Backend setting : {playback_backend::Backend::Auto, playback_backend::Backend::Cuda})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(setting);
+        storeSafeStart(kStoredRenderer, "610.74");
+        qputenv("MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", QByteArrayLiteral("1"));
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "610.74"});
+        assertStillSafe(breaker);
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}}, Card{kStoredRenderer, "611.02"});
+        ASSERT_FALSE(storedSafeStart());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());
+    }
+}
+
+// r7b (adversary A3 on 5762235b): a stored name that is only the vendor's or only a number names no card. The card read
+// finds the RTX 3060 at 610.74: that is recorded and the flag stays, never lifted as if the stored card were gone.
+TEST(PlaybackBackendApply, AStoredNameOfOnlyTheVendorOrANumberNeverLiftsTheSafeStart)
+{
+    for (const char *name : {"NVIDIA", "NVIDIA|PCIe|SSE2", "1", "nvidia nvidia"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        storeSafeStart(name, "610.74");
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}});
+        assertStillSafe(breaker);
+        ASSERT_EQ(std::string(kCardName) + " @ 610.74", storedIdentity());
+    }
+}
+
 // B2: two startup-probe losses store a safe start with no identity. The first real identity is recorded with the flag kept,
 // whether the GL surface of a start with the user's own GPU variables gives it or the card read does; a later driver clears.
 TEST(PlaybackBackendApply, ASafeStartSetByStartupProbeLossesSurvivesTheFirstRealIdentity)

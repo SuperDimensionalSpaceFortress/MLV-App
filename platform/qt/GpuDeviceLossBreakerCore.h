@@ -275,12 +275,22 @@ inline std::string rendererKey(const std::string & renderer)
     return out;
 }
 
-/* r6 adversary A1: every NVIDIA card name holds an ASCII letter or digit. A key without one (only punctuation, or only
- * code points this rule does not know to be blank) names no card, so the identity is unknown, never a change. */
+/* Every NVIDIA card name holds a word other than the vendor's with an ASCII letter in it ("geforce", "rtx", "a100"). A key
+ * without one names no card, so the identity is unknown, never a change: only punctuation or code points this rule does not
+ * know to be blank (r6 adversary A1), only the vendor's name ("nvidia", "NVIDIA/PCIe/SSE2", "NVIDIA" and a zero-width
+ * space) or only a number ("3060", a QVariant 1) (r7b, adversary A3 on 5762235b). The key is rendererKey's: lower case,
+ * words split by one space. */
 inline bool namesACard(const std::string & key)
 {
-    for (const char c : key)
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+    for (std::size_t start = 0; start < key.size();)
+    {
+        std::size_t end = key.find(' ', start);
+        if (end == std::string::npos) end = key.size();
+        if (key.compare(start, end - start, "nvidia") != 0)
+            for (std::size_t i = start; i < end; ++i)
+                if (key[i] >= 'a' && key[i] <= 'z') return true;
+        start = end + 1;
+    }
     return false;
 }
 
@@ -339,9 +349,11 @@ struct IdentityCheck
 
 /* The stored identity against what this process could read: `cards`, the machine's NVIDIA cards (GpuCardIdentity: all of
  * them, or empty when the read failed), and `gl`, the GL surface's one card. The flag clears when the card it was set on
- * has another driver (either source may show that), or when a card read that worked does not hold it. A card that is
- * still there with the same driver keeps it, whatever else is in the machine. r7 (r6 pass-3 A1 on f2de3792): GL names one
- * card of maybe several, so it never shows that the stored card is gone; with an empty card read that is unknown. */
+ * has another driver (either source may show that, and it outranks a read of it at the stored driver: the card read is
+ * taken once at startup, GL later, so the two disagree only when the driver changed in between; r7b, adversary A2 on
+ * 5762235b), or when a card read that worked does not hold it. A card that is still there with the same driver keeps it,
+ * whatever else is in the machine. r7 (r6 pass-3 A1 on f2de3792): GL names one card of maybe several, so it never shows
+ * that the stored card is gone; with an empty card read that is unknown. */
 inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector<GpuIdentity> & cards, const GpuIdentity & gl)
 {
     IdentityCheck check;
@@ -358,14 +370,14 @@ inline IdentityCheck checkIdentity(const GpuIdentity & stored, const std::vector
         return check;
     }
     const std::string storedKey = rendererKey(stored.renderer);
-    bool storedCardThere = false;
+    bool atStoredDriver = false;
+    bool atAnotherDriver = false;
     for (const GpuIdentity & id : known)
     {
         if (rendererKey(id.renderer) != storedKey) continue;
-        if (id.driver == stored.driver) return check;
-        storedCardThere = true;
+        (id.driver == stored.driver ? atStoredDriver : atAnotherDriver) = true;
     }
-    if (storedCardThere || cardsRead) check.verdict = IdentityVerdict::Changed;
+    if (atAnotherDriver || (!atStoredDriver && cardsRead)) check.verdict = IdentityVerdict::Changed;
     return check;
 }
 
