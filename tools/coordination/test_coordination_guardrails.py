@@ -3140,8 +3140,11 @@ function Invoke-Case([string]$Label, [int]$TimeoutMs, $Hook, [string]$Body, [str
     $target = 0
     $alive = $false
     if (Test-Path $pidFile) {
-        $target = [int](Get-Content $pidFile)
-        $alive = [bool](Get-Process -Id $target -ErrorAction SilentlyContinue)
+        # adversary r4 pass 2 A2: the file carries "pid,start-ticks", so a reused PID is never taken for the owned child
+        $parts = ([string](Get-Content $pidFile)).Trim().Split(',')
+        $target = [int]$parts[0]
+        $proc = Get-Process -Id $target -ErrorAction SilentlyContinue
+        $alive = ($null -ne $proc) -and ($proc.StartTime.Ticks -eq [long]$parts[1])
     }
     $u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED)
     $reason = ''
@@ -3153,7 +3156,7 @@ function Invoke-Case([string]$Label, [int]$TimeoutMs, $Hook, [string]$Body, [str
     ('CASE|{0}|null={1}|alive={2}|count={3}|reason={4}|owned={5}|warn={6}|ms={7}' -f $Label, ($null -eq $r), $alive, $u.Count, $reason, $owned, @($w).Count, $ms)
     if ($alive) { Stop-Process -Id $target -Force -ErrorAction SilentlyContinue }
 }
-$sleep = "[IO.File]::WriteAllText('PIDFILE', [string]`$PID); Start-Sleep -Seconds 120"
+$sleep = "[IO.File]::WriteAllText('PIDFILE', [string]`$PID + ',' + (Get-Process -Id `$PID).StartTime.Ticks); Start-Sleep -Seconds 120"
 $deny = { param($p, $tree) throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
 $noop = { param($p, $tree) }
 $killThenThrow = { param($p, $tree) $p.Kill($true); throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
@@ -3168,7 +3171,7 @@ foreach ($bad in -1, 0, 600001) {
     ('RANGE|{0}|rejected={1}' -f $bad, $rejected)
 }
 Invoke-Case 'control' 3000 $null $sleep
-$held = "`$g = Start-Process -FilePath '$exe' -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [IO.File]::WriteAllText('PIDFILE', [string]`$g.Id); exit 0"
+$held = "`$g = Start-Process -FilePath '$exe' -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [IO.File]::WriteAllText('PIDFILE', [string]`$g.Id + ',' + `$g.StartTime.Ticks); exit 0"
 Invoke-Case 'held' 10000 $null $held
 """
 
@@ -3220,6 +3223,22 @@ def test_content_filter_r4_a1_an_unconfirmed_child_termination_is_explicit_and_k
     c = cases["held"]
     assert c["null"] == "True" and c["count"] == "1" and c["reason"] == "output-held-open" and int(c["warn"]) >= 1, c
     assert int(c["ms"]) < 10000, c
+
+
+def test_content_filter_r4_a2_a_sessions_root_on_a_vanished_drive_reads_null_and_never_throws(tmp_path):
+    # adversary r4 pass 2 A1 (major, introduced): Join-Path on a root whose DRIVE no longer exists is a terminating error,
+    # and it ran OUTSIDE the lookup's try, so it escaped to Invoke-Lane's outer handler (state=failed) instead of
+    # ended-incomplete. The root is now built by Path.Combine inside the try; any failure reads null.
+    gone = next((c for c in "QPONMLKJIHGFEDCBA" if not os.path.exists(f"{c}:\\")), None)
+    assert gone, "no unused drive letter"
+    (tmp_path / "ev-stderr.txt").write_text(REAL_CODEX_CONTENT_FILTER_STDERR, encoding="utf-8", newline="")
+    cmd = ("Remove-Item Env:MLV_CODEX_SESSIONS_DIR -ErrorAction SilentlyContinue; "
+           f"$env:CODEX_HOME = '{gone}:\\codex'; . '{REFUSAL_HELPER}'; "
+           f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); "
+           "$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)) -ErrorAction Stop; "
+           "'KIND=' + [string]$k")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0 and out.stdout.strip().splitlines()[-1] == "KIND=", out.stderr + out.stdout
 
 
 def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_1(tmp_path, monkeypatch):

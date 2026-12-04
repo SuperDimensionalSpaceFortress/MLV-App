@@ -1131,10 +1131,12 @@ function Get-CodexRolloutProviderEventKind {
     if (-not $named) { return $null }
     $sid = Get-CodexStderrSessionId -Text $Text
     if ($null -eq $sid) { return $null }
-    $root = if ($env:MLV_CODEX_SESSIONS_DIR) { $env:MLV_CODEX_SESSIONS_DIR }
-            elseif ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'sessions' }
-            else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex\sessions' }
     try {
+        # r4 pass 2 A1: the root is built INSIDE the try, by Path.Combine (Join-Path throws a terminating "Cannot find drive"
+        # for a root on a vanished drive, which escaped to the runner's outer handler as state=failed).
+        $root = if ($env:MLV_CODEX_SESSIONS_DIR) { $env:MLV_CODEX_SESSIONS_DIR }
+                elseif ($env:CODEX_HOME) { [System.IO.Path]::Combine($env:CODEX_HOME, 'sessions') }
+                else { [System.IO.Path]::Combine([Environment]::GetFolderPath('UserProfile'), '.codex\sessions') }
         # A2: a UNC or relative root never even starts the child (the child re-checks it, and the drive type).
         if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
         $helper = $script:LANE_PROVIDER_REFUSAL_SCRIPT
