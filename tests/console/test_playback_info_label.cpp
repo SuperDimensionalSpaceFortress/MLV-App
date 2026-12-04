@@ -3695,3 +3695,46 @@ TEST(PlaybackInfoLabel, DfCountR4P10A1ATypedCutWithTheSameNumberRestartsTheRun)
     ASSERT_TRUE(loop.contains(QStringLiteral("&QLineEdit::textEdited,")));
     ASSERT_TRUE(loop.contains(QStringLiteral("if( m_fileLoaded ) restartDropFrameRunCount( ui->actionPlay->isChecked() );")));
 }
+
+// r6 (adversary b99b193b A1, r5 hub ruling): a clip opened while Play stays on (a session-list pick, a drop, a Fast Open load) is a
+// new run that keeps counting. Both open paths restart the run armed only while Play is on; r4 disarmed it unconditionally, so the
+// overlay of a clip that kept playing read "DF on" with no count until the next Play toggle or seek.
+TEST(PlaybackInfoLabel, DfCountR6A1AClipOpenedWhilePlayingKeepsCounting)
+{
+    // behaviour: a playing run with drops, then a clip open while Play stays on
+    playback_info_label::DropFrameRunCount run;
+    run.restart(true);
+    run.add(4);
+    const bool playOn = true;
+    const bool hadShown = run.armed;
+    const qint64 hadDropped = run.dropped;
+    run.restart(playOn);   // the open path's restart, armed by the Play action
+    ASSERT_TRUE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+    ASSERT_TRUE(playback_info_label::dropRunRestartChangesShownText(hadShown, hadDropped, playOn));   // "4 dropped" -> "0 dropped"
+    run.add(2);   // drops of the new clip count
+    ASSERT_EQ(static_cast<qint64>(2), run.dropped);
+    playback_info_label::Facts f = ownerFacts();
+    f.dropCountKnown = run.armed;
+    f.droppedFrames = run.dropped;
+    ASSERT_QSTR_EQ(QStringLiteral("DF on (2 dropped)"), playback_info_label::dropFrameField(f, true));
+    // control: the same open with Play off leaves no count (a stopped clip has no run)
+    run.restart(false);
+    run.add(3);
+    ASSERT_FALSE(run.armed);
+    ASSERT_EQ(static_cast<qint64>(0), run.dropped);
+
+    // wiring: each open path restarts the run once, armed by the Play action, never disarmed outright
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    for ( const QString &signature : { QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+                                       QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)") } )
+    {
+        const QString body = functionBody(source, signature);
+        ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("restartDropFrameRunCount("))));
+        ASSERT_EQ(1, static_cast<int>(body.count(playingRestart)));
+    }
+    // the session's clear has no clip and keeps the disarming restart
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::deleteSession()"))
+                    .contains(QStringLiteral("restartDropFrameRunCount( false );")));
+}
