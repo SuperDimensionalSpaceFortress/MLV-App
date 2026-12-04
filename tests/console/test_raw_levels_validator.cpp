@@ -752,6 +752,21 @@ TEST(RawLevelsValidator, A20_NeverAnInvertedPair)
     ASSERT_TRUE( v.whiteToApply > v.blackToApply );
 }
 
+TEST(RawLevelsValidator, A17_A19_TooltipTokensAndLargeFrameCounts)
+{
+    ReceiptSettings r;
+    r.setRawLevelsSource( rawlevels::SourceAuto );
+    r.setRawLevelsHeaderBlack( 2174 );
+    r.setRawLevelsHeaderWhite( 16200 );
+    r.setRawBlack( 21740 );
+    r.setRawWhite( 16200 );
+    r.setRawLevelsVerdict( QStringLiteral( "b=uncorrected w=corrected-ext" ) );
+    ASSERT_FALSE( rawlevels::tooltipText( &r ).startsWith( QStringLiteral( "levels corrected" ) ) );
+    const std::vector<uint32_t> big = rawlevels::sampleFrames( 4294967295u );
+    ASSERT_EQ( static_cast<size_t>( 5 ), big.size() );
+    ASSERT_EQ( 3865470565u, big[4] ); // round( 0.9 * 4294967294 )
+}
+
 TEST(RawLevelsValidator, A21_RevertPinsTheHeaderOnEveryClip)
 {
     Harness h;

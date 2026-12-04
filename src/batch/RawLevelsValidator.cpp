@@ -200,7 +200,8 @@ std::vector<uint32_t> sampleFrames( uint32_t frameCount )
     static const double kFractions[5] = { 0.10, 0.30, 0.50, 0.70, 0.90 };
     for( double fraction : kFractions )
     {
-        const uint32_t f = static_cast<uint32_t>( std::lround( fraction * static_cast<double>( frameCount - 1 ) ) );
+        /* adversary A19 (advisory): llround (64-bit) so every uint32_t frame count rounds as documented on Windows */
+        const uint32_t f = static_cast<uint32_t>( std::llround( fraction * static_cast<double>( frameCount - 1 ) ) );
         if( std::find( frames.begin(), frames.end(), f ) == frames.end() ) frames.push_back( f );
     }
     return frames;
@@ -732,20 +733,31 @@ QString tooltipText( ReceiptSettings *receipt )
     const int headerWhite = receipt->rawLevelsHeaderWhite();
     const int black = receipt->rawBlack();
     const int white = receipt->rawWhite();
-    if( receipt->rawLevelsSource() == SourceAuto && verdict.contains( QStringLiteral( "corrected" ) ) )
+    /* adversary A17 (advisory): the verdict is parsed by exact token ("b=<decision>[:reason] w=<decision>[:reason]"), so
+     * an unrecognised or longer token ("uncorrected", "corrected-ext") never shows a correction. */
+    QString blackToken;
+    QString whiteToken;
+    for( const QString &token : verdict.split( QLatin1Char( ' ' ), Qt::SkipEmptyParts ) )
+    {
+        if( token.startsWith( QLatin1String( "b=" ) ) ) blackToken = token.mid( 2 );
+        else if( token.startsWith( QLatin1String( "w=" ) ) ) whiteToken = token.mid( 2 );
+    }
+    const bool blackCorrected = blackToken == QLatin1String( "corrected" );
+    const bool whiteCorrected = whiteToken == QLatin1String( "corrected" );
+    if( receipt->rawLevelsSource() == SourceAuto && ( blackCorrected || whiteCorrected ) )
         return QStringLiteral( "levels corrected: header %1/%2 -> %3" )
             .arg( headerBlack ).arg( headerWhite ).arg( levelText( black, white ) );
-    if( receipt->rawLevelsSource() == SourceAuto && verdict.contains( QStringLiteral( "abstain:" ) ) )
+    if( receipt->rawLevelsSource() == SourceAuto )
     {
-        const int at = verdict.indexOf( QStringLiteral( "abstain:" ) );
-        return QStringLiteral( "levels unverified: %1" )
-            .arg( verdict.mid( at + 8 ).section( QLatin1Char( ' ' ), 0, 0 ) );
+        const QString reason = blackToken.startsWith( QLatin1String( "abstain:" ) ) ? blackToken.mid( 8 )
+                             : whiteToken.startsWith( QLatin1String( "abstain:" ) ) ? whiteToken.mid( 8 ) : QString();
+        if( !reason.isEmpty() ) return QStringLiteral( "levels unverified: %1" ).arg( reason );
     }
     if( receipt->rawLevelsSource() == SourceUser && !verdict.isEmpty() )
     {
-        const int suggestedBlack = receipt->rawLevelsMeasuredBlack() >= 0 && verdict.startsWith( QStringLiteral( "b=corrected" ) )
+        const int suggestedBlack = receipt->rawLevelsMeasuredBlack() >= 0 && blackCorrected
                                  ? receipt->rawLevelsMeasuredBlack() : headerBlack;
-        const int suggestedWhite = receipt->rawLevelsMeasuredWhite() >= 0 && verdict.contains( QStringLiteral( "w=corrected" ) )
+        const int suggestedWhite = receipt->rawLevelsMeasuredWhite() >= 0 && whiteCorrected
                                  ? receipt->rawLevelsMeasuredWhite() : headerWhite;
         if( suggestedBlack * 10 != black || suggestedWhite != white )
             return QStringLiteral( "hand-set; data suggests %1/%2" ).arg( suggestedBlack ).arg( suggestedWhite );
