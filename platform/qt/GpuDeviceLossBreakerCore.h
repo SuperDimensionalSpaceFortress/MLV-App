@@ -220,7 +220,7 @@ inline std::string rendererKey(const std::string & renderer)
     for (const char c : renderer)
     {
         if (c == '|' || c == '/') break;
-        const bool space = c == ' ' || c == '\t';
+        const bool space = static_cast<unsigned char>(c) <= 0x20 || c == 0x7f;   // every control character too (a hand-edited store)
         if (space && (out.empty() || out.back() == ' ')) continue;
         if (space) out.push_back(' ');
         else out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
