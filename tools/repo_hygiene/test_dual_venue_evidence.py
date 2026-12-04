@@ -25783,7 +25783,10 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 f"C:/my {key}=2 old/build (x/MainWindow.cpp", f"../my {key}=2/build (x/MainWindow.cpp", f"C:/lib (x86)/my {key}=2/build (x/MainWindow.cpp",
                 f"C:/a (b) {key}=2/c (x86)/MainWindow.cpp", f"C:/my {key}=2 (x86)/MainWindow.cpp", f"C:/q({key}=2)/lib (x86)/MainWindow.cpp",
                 # r4 adversary A2 on fea362c1, its literal path, then more of the same shape
-                f"C:/my {key}=2/build (x=2 y/MainWindow.cpp", f"C:/my {key}=2/build (x y/MainWindow.cpp", f"C:/a b/my {key}/c (d=1 e/MainWindow.cpp"]
+                f"C:/my {key}=2/build (x=2 y/MainWindow.cpp", f"C:/my {key}=2/build (x y/MainWindow.cpp", f"C:/a b/my {key}/c (d=1 e/MainWindow.cpp",
+                # r4 (adversary A1 and A2 on ee23b29a): a whole folder named like a key before the last ` (`, and a last ` (` group that is no valid location
+                f"C:/{key}/build (x/MainWindow.cpp", f"C:/{key}=2/build (x/MainWindow.cpp", f"C:/{key} (x/MainWindow.cpp",
+                f"C:/build ({key}=2)/MainWindow.cpp", f"C:/lib (a=b c)/{key}=2/MainWindow.cpp"]
 
     def test_a_source_location_named_like_a_key_keeps_the_reported_integer(self) -> None:
         """r2 (sol r1 B1, adversary A1 on f3a4ed1e, their literal inputs first): the Qt location suffix is a path, so a directory named like a key of the record
@@ -25791,14 +25794,13 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
         paths = [f"C:/build/{key}/MainWindow.cpp" for key in ("normal",) + self.LOCATION_KEYS]
         for key in self.LOCATION_KEYS:
             paths += [f"C:\\build\\{key}\\MainWindow.cpp", f"C:/build/{key}=2/MainWindow.cpp", f"C:/my {key}/MainWindow.cpp", f"C:/my {key}=2/MainWindow.cpp",
-                      f"C:/my {key}=2 old/MainWindow.cpp", f"C:/Program Files (x86)/{key}/MainWindow.cpp", f"C:/build ({key}=2)/MainWindow.cpp",
+                      f"C:/my {key}=2 old/MainWindow.cpp", f"C:/Program Files (x86)/{key}/MainWindow.cpp",
                       f"C:/build (x/{key}/MainWindow.cpp", f"C:/build x)/{key}/MainWindow.cpp", f"C:/build x) y/{key}/MainWindow.cpp",
                       f"../../{key}/MainWindow.cpp", f"{key}/MainWindow.cpp", f"/home/{key}/MainWindow.cpp", f"//server/{key}/MainWindow.cpp", f"C:/b/{key}.cpp",
                       # r2 adversary A1 on cf51c441, its literal paths (a stray `)` then a space; a relative path), then more of the same shape
                       f"C:/build x) y/{key}=2/MainWindow.cpp", f"{key}=2/MainWindow.cpp", f"C:/build x) y/my {key}=2 old/MainWindow.cpp",
-                      f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/{key}/build (x/MainWindow.cpp",
-                      f"C:/{key}=2/build (x/MainWindow.cpp", f"C:/{key} (x/MainWindow.cpp", f"C:/build (x y/my {key}=2/MainWindow.cpp", f"C:/q(x/{key}=2/MainWindow.cpp",
-                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp", f"C:/lib (a=b c)/{key}=2/MainWindow.cpp"]
+                      f"C:/{key}=2/build x) y/MainWindow.cpp", f"C:/build (x y/my {key}=2/MainWindow.cpp", f"C:/q(x/{key}=2/MainWindow.cpp",
+                      f"C:/lib (a b) c/{key}=2/MainWindow.cpp"]
             if key not in self.COUNTED_KEYS:
                 paths += self.two_way_paths(key)
         swap0 = self.specs_requesting(0)[:1]
@@ -25837,13 +25839,20 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
                 shapes[(key, where, "in the location group")] = (self.swap("0") + f" ({key}=1 C:/build/{where}/MainWindow.cpp:34279)", why)
                 shapes[(key, where, "before a bare file name")] = (self.swap("0") + f" ({key}=1) (MainWindow.cpp:34279)", why)
                 shapes[(key, where, "leads an unrooted path")] = (self.swap("0") + f" ({key}=1 MainWindow.cpp:34279)", why)
+                # r4 adversary A2 on ee23b29a, its literal input first: a last ` (` group that is no valid location must not drop the declaration in it
+                shapes[(key, where, "A2 ee23b29a note before a key-led group")] = (self.swap("0") + f" (note) ({key}=1 MainWindow.cpp:34279)", why)
+                shapes[(key, where, "A2 ee23b29a folder before a key-led group")] = (self.swap("0") + f" (C:/a b) ({key}=1 C:/build/{where}/MainWindow.cpp:34279)", why)
+                shapes[(key, where, "A2 ee23b29a two groups before a key-led group")] = (self.swap("0") + f" (x) (y) ({key}=1 MainWindow.cpp:34279)", why)
                 # r2 adversary A2 on cf51c441, its literal inputs first: an earlier open parenthesis must not swallow the declaration into the location
                 for name, text in {"A2 open group": f" (C:/x( {key}=1)", "A2 empty group": f" (C:/x() {key}=2", "open, no close": f" (C:/x( {key}=1", "two groups": f" (C:/x (y) {key}=1)",
                                    "nested group": f" (C:/a ({key}=1)", "path-led": f" (C:/x/{key}=1)", "open path-led": f" (C:/x( y/{key}=1)",
                                    # r4 adversary A1 on fea362c1, its literal group first (a first folder with a character Windows forbids, the declaration in a
                                    # later folder that a stray `)` ends), then the same group with legal folder names
                                    "A1 forbidden folder": f" (x?/a {key}=2 b/c)", "A1 plain folder": f" (xx/a {key}=2 b/c)", "A1 rooted folder": f" (C:/a {key}=2 b/c)",
-                                   "A1 balanced folder": f" (xx/a {key}=2 b/c d)", "A1 star folder": f" (x*/a {key}=2/c)"}.items():
+                                   "A1 balanced folder": f" (xx/a {key}=2 b/c d)", "A1 star folder": f" (x*/a {key}=2/c)",
+                                   # r4 adversary A1 on ee23b29a, its literal group first: a declaration that is a whole folder of an earlier group
+                                   "A1 ee23b29a forbidden path-led": f" (x?/{key}=1/", "A1 ee23b29a path-led": f" (xx/{key}=1/", "A1 ee23b29a rooted": f" (C:/{key}=1/",
+                                   "A1 ee23b29a bare folder": f" (C:/{key}/"}.items():
                     # r3 adversary A2 on 1867dbbf, its literal ending (a stray `)` in a later folder) first of the last three: no pairing may reach back into the group
                     for ending in (" (MainWindow.cpp:123)", f" (src/{where}/MainWindow.cpp:123)", f" (../{where}/MainWindow.cpp:123)", location,
                                    " (src/build x)/MainWindow.cpp:123)", " (src x)/MainWindow.cpp:123)", " (src)/MainWindow.cpp:123)"):
@@ -25858,22 +25867,18 @@ class SwapIntervalAppliedCriterionTests(unittest.TestCase):
 
     @classmethod
     def reads_a_counted_key_before_the_last_open(cls, folders: list[str]) -> bool:
-        """r4 (hub ruling on adversary A1 on fea362c1), from the generated folder list, never from the line: True when the text in front of the path's last
-        ` (` (the folders before the one that holds it, and that folder's words before it) names a counted key other than as a whole folder `key`, or a whole
-        folder `key=<v>` that is not the last one while no `)` stands in front. Under one reading that text is a second declaration, so the leg is UNKNOWN."""
+        """r4 (hub ruling on adversary A1 on fea362c1 and A1 and A2 on ee23b29a), from the generated folder list, never from the line: True when the path
+        holds ` (` and either the text in front of its last ` (` (the folders before the one that holds it, and that folder's words before it) names a counted
+        key in any form, or the folder text right after that ` (` is no legal first folder of a location (it holds whitespace or a parenthesis, and also `=`
+        or `(`). Under one reading that text is a second declaration, so the leg is UNKNOWN. The generated names hold no character Windows forbids."""
         last = max((i for i, folder in enumerate(folders) if " (" in folder), default=None)
         if last is None:
             return False
         front = folders[:last] + [folders[last][:folders[last].rindex(" (")]]
-        closed = any(")" in folder for folder in front)
-        for i, folder in enumerate(front):
-            for key in cls.COUNTED_KEYS:
-                if not re.search(rf"(?<![A-Za-z0-9_]){key}(?![A-Za-z0-9_])", folder):
-                    continue
-                if folder == key or (not closed and i < len(front) - 1 and re.fullmatch(rf"{key}=[^\s\\/(]*", folder)):
-                    continue
-                return True
-        return False
+        first = folders[last][folders[last].rindex(" (") + 2:]
+        if re.search(r"[\s()]", first) and re.search(r"[=(]", first):
+            return True
+        return any(re.search(rf"(?<![A-Za-z0-9_]){key}(?![A-Za-z0-9_])", folder) for folder in front for key in cls.COUNTED_KEYS)
 
     def test_generated_locations_and_declarations_match_the_construction(self) -> None:
         """r2: differential test. Each line is BUILT from a body value, a rooted Windows path (no character Windows forbids in a name) and, in half of them, one
