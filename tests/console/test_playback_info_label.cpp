@@ -3680,3 +3680,16 @@ TEST(PlaybackInfoLabel, DfCountR4A2ACutActionRestartsTheRun)
     ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)"))
                     .contains(QStringLiteral("if( m_fileLoaded && ui->spinBoxCutOut->hasFocus() ) ") + restartCall));
 }
+
+// r4 (adversary 4ecca9af A1): text the user types or pastes over a Cut box with the same number ("01" over 1) sends no valueChanged.
+// The box's own line edit sends textEdited for every user edit, and never for a programmatic set.
+TEST(PlaybackInfoLabel, DfCountR4P10A1ATypedCutWithTheSameNumberRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int loopAt = source.indexOf(QStringLiteral("for( QSpinBox *cutBox : { ui->spinBoxCutIn, ui->spinBoxCutOut } )"));
+    ASSERT_TRUE(loopAt >= 0);
+    const QString loop = source.mid(loopAt, source.indexOf(QStringLiteral("} );"), loopAt) - loopAt);
+    ASSERT_TRUE(loop.contains(QStringLiteral("cutBox->findChild<QLineEdit *>()")));
+    ASSERT_TRUE(loop.contains(QStringLiteral("&QLineEdit::textEdited,")));
+    ASSERT_TRUE(loop.contains(QStringLiteral("if( m_fileLoaded ) restartDropFrameRunCount( ui->actionPlay->isChecked() );")));
+}
