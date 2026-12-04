@@ -523,6 +523,78 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
                 self.assertEqual(spec.read_bytes(), before, "a chain output wrote into the judged spec")
 
+    def test_r1_adv_a2_an_expired_deadline_never_writes_into_a_chainlog_that_is_the_spec(self) -> None:
+        """r1 adversary A2 (55fd8022): a deadline that left no room skipped the identity guard, and CHAIN_START, the deadline line and CHAIN_RESULT were appended to a -ChainLog that IS
+        the spec (or a hard link of it). -ChainLog is now written only once the guard cleared it: the spec is untouched, exit 3, CHAIN_RESULT on stdout."""
+        spec = self.case / "spec.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a2"}), encoding="utf-8")
+        link = self.case / "spec-link.log"
+        os.link(spec, link)
+        for label, log in (("same-path", spec), ("hard-link", link)):
+            with self.subTest(label):
+                before = spec.read_bytes()
+                rd = self.case / f"lane-A2-{label}"
+                r = self.run_chain(rd, [spec], "-ChainLog", str(log), "-NoSupplementary", deadline_sec=-60)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
+                self.assertEqual(spec.read_bytes(), before, "the chain wrote into the judged spec through -ChainLog")
+
+    def test_r1_adv_a3_a_probe_output_name_that_is_a_symlink_to_the_spec_is_refused(self) -> None:
+        """r1 adversary A3: a file symlink at a probe output name in -RunDir pointing at the spec (one link name, its final path outside -RunDir) passed the guard and the probe's
+        redirect overwrote the spec. Every existing runner-owned output is now compared by identity."""
+        spec = self.case / "spec.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx"}), encoding="utf-8")
+        rd = self.case / "lane-A3"
+        rd.mkdir()
+        try:
+            os.symlink(spec, rd / "quiet-01-fx-spec-pre-claim.out.txt")
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        before = spec.read_bytes()
+        r = self.run_chain(rd, [spec])
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+        self.assertEqual(spec.read_bytes(), before)
+
+    def test_r1_adv_a4_a_case_twin_named_as_chainlog_is_still_guarded(self) -> None:
+        """r1 adversary A4: A.json and a.json, two files of a case-sensitive folder, with -ChainLog a.json: the case-insensitive de-dup skipped a.json and CHAIN_START was written into it."""
+        d = self.case / "case"
+        d.mkdir()
+        fs = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(d), "enable"], capture_output=True, text=True)
+        (d / "x.txt").write_text("1", encoding="utf-8")
+        if fs.returncode != 0 or (d / "X.txt").exists():
+            self.skipTest(f"this host cannot make a case-sensitive directory: {(fs.stdout + fs.stderr).strip()}")
+        (d / "x.txt").unlink()
+        upper, lower = d / "A.json", d / "a.json"
+        upper.write_text(json.dumps({**VALID_SPEC, "legId": "fx-upper"}), encoding="utf-8")
+        lower.write_text(json.dumps({**VALID_SPEC, "legId": "fx-lower"}), encoding="utf-8")
+        before = lower.read_bytes()
+        rd = self.case / "lane-A4"
+        r = self.run_chain(rd, [upper, lower], "-ChainLog", str(lower))
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", lower)
+        self.assertEqual(lower.read_bytes(), before)
+
+    def test_r1_adv_a5_a_spec_at_the_claim_path_is_refused_and_never_deleted(self) -> None:
+        """r1 adversary A5: a spec at <ClaimDir>\\bachelor.claim.json is not a claim the module can parse, so the claim request deleted it as stale. The claim files are outputs too."""
+        self.claims.mkdir(parents=True, exist_ok=True)
+        self.claim_path.write_text(json.dumps({**VALID_SPEC, "legId": "fx-claim"}), encoding="utf-8")
+        before = self.claim_path.read_bytes()
+        rd = self.case / "lane-A5"
+        r = self.run_chain(rd, [self.claim_path], "-NoTicket", "-NoSupplementary")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+        self.assertEqual(self.quiet_calls(), [])
+        self.assertTrue(self.claim_path.exists(), "the judged spec was deleted as a stale claim")
+        self.assertEqual(self.claim_path.read_bytes(), before)
+
+    def test_r1_adv_a15_a_provider_qualified_chainlog_that_is_another_file_is_accepted(self) -> None:
+        """r1 adversary A15: -ChainLog 'FileSystem::<path>' (which the log writer accepts) failed the guard's .NET path read and a distinct log was refused as the spec."""
+        log = self.case / "chain-other.log"
+        log.write_text("", encoding="utf-8")
+        rd = self.case / "lane-A15"
+        r = self.run_chain(rd, [self.specs[0]], "-ChainLog", f"FileSystem::{log}", "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("CHAIN_START", log.read_text(encoding="utf-8"))
+
     def test_efvls_r3_a9_an_expired_deadline_with_a_valid_plan_still_exits_3_with_chain_result(self) -> None:
         """EFVLS r3 A9 (NOT-ON-MASTER; a guard for this card's GOAL): a deadline already past never becomes a usage refusal. With no room to read, the spec is not read and the
         plan falls through to the existing guard: exit 3, CHAIN_RESULT with every leg NOT_RUN DEADLINE, no probe."""
@@ -1347,17 +1419,26 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         """EFVLS r3 A5: supplementary eligibility came from a SECOND read of the path while the child was bound to the planned hash. A spec planned with no supplementary
         block and replaced after the Bachelor leg with one that has it passed eligibility, took ultra-magnus's claim and probe, and only the child refused the bytes. The
         offer now judges the planned bytes after a bounded re-read proves the path still holds them: a typed final skip, no ultra-magnus claim, probe or leg."""
-        planned = self.case / "swap.json"
-        planned.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "swap", "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
-        swapped = json.dumps({**SUPP_SPEC_BASE, "legId": "swap", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}})
-        rd = self.case / "lane-A5"
-        r = self.run_chain(rd, [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=swapped))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("swap.json", "bachelor")], "a supplementary leg ran on bytes nobody planned")
-        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for bytes nobody planned")
-        sup = chain_result(r.stdout)["supplementary"]
-        self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", "SPEC_CHANGED_AFTER_PLAN")], sup)
-        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+        no_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}}}
+        with_block = {**SUPP_SPEC_BASE, "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}
+        # (planned bytes, swapped-in bytes, the typed skip): planned without a block -> the planned bytes say no offer; planned with one and swapped -> the bytes moved
+        cases = {
+            "planned-without-a-block": (no_block, with_block, "NO_SUPPLEMENTARY_CRITERIA"),
+            "planned-with-a-block-then-swapped": (with_block, {**with_block, "playSeconds": 21}, "SPEC_CHANGED_AFTER_PLAN"),
+        }
+        for label, (first, second, reason) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                planned = self.case / "swap.json"
+                planned.write_text(json.dumps({**first, "legId": "swap"}), encoding="utf-8")
+                rd = self.case / "lane-A5"
+                r = self.run_chain(rd, [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=json.dumps({**second, "legId": "swap"})))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("swap.json", "bachelor")], "a supplementary leg ran on bytes nobody planned")
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for bytes nobody planned")
+                sup = chain_result(r.stdout)["supplementary"]
+                self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", reason)], sup)
+                self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
 
     def test_efvls_r3_a4_the_supplementary_path_never_changes_the_planned_digest(self) -> None:
         """EFVLS r3 A4 (NOT-ON-MASTER; a guard): every child of a planned entry, Bachelor repeats and ultra-magnus offers alike, is bound to the sha256 of the planned bytes."""

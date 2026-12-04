@@ -2,17 +2,19 @@
 # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1; EVERY-FRAME-VISUAL-LEG-SPEC-1 r3 adversary A1/A5/A6/A8 and r1 A2, on master 37aa1916).
 #
 #   Read-VenueLegSpecBytesWithin   a leg spec's bytes read on a pool thread and given up on after a bound: a share that stopped answering cannot hold the caller past its
-#                                  deadline (state OK | FAILED | TIMEOUT). Moved here from Invoke-VenueLeaseBatch.ps1 (Read-SpecBytesWithin, r19 sol r18 B2), which now calls it.
+#                                  deadline (state OK | FAILED | TIMEOUT). -NotAfterUtc is the caller's absolute end: no read starts at or after it, and an answer that
+#                                  arrives after it is TIMEOUT (r1 adversary A8: a relative bound computed before the caller was suspended is never the only clock).
+#                                  Moved here from Invoke-VenueLeaseBatch.ps1 (Read-SpecBytesWithin, r19 sol r18 B2), whose body now reads through this native reader.
 #   Get-VenueLegSpecReadBoundSec   the bound a read may take now: what is left before the deadline less a reserve, under a cap. No room is a bound of 0 (no read starts).
 #   Get-VenueLegSpecSha256         the RAW bytes' sha256 (no line-ending normalisation): the hash Invoke-VenueLeg -ExpectSpecSha256 compares.
 #   Get-VenueLegSpecRefusal        the refusals Invoke-VenueLeg throws (DVE_LEG_SPEC_INVALID) BEFORE it generates or submits anything, judged on bytes the caller already
 #                                  read: not one JSON object, a legType the strict reader cannot type, the shape predicate (Get-DvLegSpecShapeRefusal), the schema, the backend
 #                                  (blank = the spec's first, as the leg does), and the fields the leg casts before its terminal try (playSeconds, the visual-capture pair, scale,
 #                                  display, card, legId). Moved here from Invoke-VenueLeaseBatch.ps1 (Get-LegSpecRefusal), which keeps its bounded read and calls this.
-#   Get-VenueFileLocationWithin    a path's final path, file identity (volume serial + file index) and link count, read on a pool thread within a bound.
-#   Get-VenueChainOutputRefusal    the chain's input/output guard: a spec that IS one of the files the chain writes (-ChainLog, by name or by hard link; a runner-owned
-#                                  output name in -RunDir; anything under -RunDir\quiet) is refused before CHAIN_START. The lease batch keeps its own zone guard
-#                                  (Get-RunDirOutputRefusal: its claim-guard worker copies those function bodies by name).
+#   Get-VenueChainOutputRefusal    the chain's input/output guard: ONE bounded native pass reads the file identity (volume serial + file index; links, symlinks, junctions, UNC
+#                                  and 8.3 spellings all reach the same identity) of every spec and of every EXISTING file the chain writes or deletes (-ChainLog, the claim
+#                                  files, the runner-owned names in -RunDir, everything under -RunDir\quiet and the ticket folders). A spec that is one of them is refused;
+#                                  a location the pass cannot read (a listing denied, a dangling link, a path that cannot be opened) is refused too (fail closed).
 # ASCII only. Every function here is self-contained apart from DualVenueRunner.psm1's predicates, so a caller's worker runspace can import this module and call it.
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
@@ -21,24 +23,27 @@ function Initialize-VenueLegSpecNative {
     if ('VenueLegSpecNative' -as [type]) { return }
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 public static class VenueLegSpecNative {
-    // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, or no bound at all). delayMs is an offline test seam (0 in production).
-    public static int ReadWithin(string path, int delayMs, int timeoutMs, out byte[] bytes, out string error) {
+    // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, no bound at all, or the absolute end notAfterTicks reached before the read could start or
+    // before its answer was taken). delayMs is an offline test seam (0 in production). notAfterTicks <= 0 means no absolute end.
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
         bytes = null; error = null;
-        if (timeoutMs <= 0) { return 2; }
-        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } return System.IO.File.ReadAllBytes(path); });
+        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } return File.ReadAllBytes(path); });
         try { if (!t.Wait(timeoutMs)) { return 2; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (Past(notAfterTicks)) { return 2; }
         bytes = t.Result;
         return 0;
     }
+    static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
     [StructLayout(LayoutKind.Sequential)]
     struct FileTime { public uint Low; public uint High; }
     [StructLayout(LayoutKind.Sequential)]
@@ -48,35 +53,45 @@ public static class VenueLegSpecNative {
     }
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
-    static string[] Locate(string path) {
-        // access 0 (attributes only), share all, OPEN_EXISTING, BACKUP_SEMANTICS (a directory opens too); a link is followed to its target
+    // volume serial + file index: the file's identity, whatever name, link, junction or spelling reached it (access 0, share all, OPEN_EXISTING, BACKUP_SEMANTICS; links followed)
+    public static string Identity(string path) {
         using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-            if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open '" + path + "'"); }
             ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            string key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            uint size = 1024;
-            while (true) {
-                StringBuilder sb = new StringBuilder((int)size);
-                uint n = GetFinalPathNameByHandleW(h, sb, size, 0);
-                if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                if (n < size) {
-                    string s = sb.ToString();
-                    if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { s = @"\\" + s.Substring(8); }
-                    else if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { s = s.Substring(4); }
-                    return new string[] { s, key, info.Links.ToString() };
-                }
-                size = n + 1;
-            }
+            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
+            return info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
         }
     }
-    // 0 OK, 1 FAILED (error), 2 TIMEOUT: the final path, the identity and the link count of path, read on a pool thread and given up on after timeoutMs
-    public static int LocateWithin(string path, int timeoutMs, out string physical, out string key, out int links, out string error) {
-        physical = null; key = null; links = 0; error = null;
-        if (timeoutMs <= 0) { return 2; }
-        System.Threading.Tasks.Task<string[]> t = System.Threading.Tasks.Task.Run(() => Locate(path));
+    static bool Present(string p) {
+        // a name that exists in its folder, a dangling link included (FileSystemInfo.Exists follows links, the attributes read does not)
+        try { return (File.GetAttributes(p) & (FileAttributes)0) == 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
+    }
+    // ONE bounded pass: the identities of the specs, of the named output files that exist, of the files directly in each top dir whose leaf matches a pattern, and of every
+    // file under each deep dir (recursively; a junction is followed). 0 OK, 1 FAILED (error: a name that exists but cannot be opened, a listing denied), 2 TIMEOUT.
+    public static int CollectWithin(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
+                                    out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error) {
+        specKeys = null; outPaths = null; outKeys = null; error = null;
+        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        System.Threading.Tasks.Task<string[][]> t = System.Threading.Tasks.Task.Run(() => {
+            List<string> sk = new List<string>(), op = new List<string>(), ok = new List<string>();
+            foreach (string s in specs) { sk.Add(Identity(s)); }
+            foreach (string f in files) { if (Present(f)) { op.Add(f); ok.Add(Identity(f)); } }
+            foreach (string d in topDirs) {
+                if (!Directory.Exists(d)) { continue; }
+                foreach (string f in Directory.EnumerateFiles(d)) {
+                    string leaf = Path.GetFileName(f);
+                    foreach (string pat in topPatterns) { if (Regex.IsMatch(leaf, pat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { op.Add(f); ok.Add(Identity(f)); break; } }
+                }
+            }
+            foreach (string d in deepDirs) {
+                if (!Directory.Exists(d)) { continue; }
+                foreach (string f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories)) { op.Add(f); ok.Add(Identity(f)); }
+            }
+            return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
+        });
         try { if (!t.Wait(timeoutMs)) { return 2; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        physical = t.Result[0]; key = t.Result[1]; links = int.Parse(t.Result[2]);
+        if (Past(notAfterTicks)) { return 2; }
+        specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
 }
@@ -90,14 +105,20 @@ function Get-VenueLegSpecReadBoundSec {
     [Math]::Min([double]$CapSec, ($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds - $ReserveSec)
 }
 
+function ConvertTo-VenueNotAfterTicks($NotAfterUtc) {
+    if ($NotAfterUtc -is [datetime] -and $NotAfterUtc -lt [datetime]::MaxValue) { return [long]$NotAfterUtc.ToUniversalTime().Ticks }
+    [long]0
+}
+
 function Read-VenueLegSpecBytesWithin {
-    # A leg spec's bytes read on a pool thread and given up on after -BoundSec. state OK (bytes), FAILED (error: the read threw) or TIMEOUT (no answer in the bound, or no bound left).
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0)
+    # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
+    # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
     Initialize-VenueLegSpecNative
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, [ref]$b, [ref]$e)
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
@@ -142,66 +163,40 @@ function Get-VenueLegSpecRefusal {
     & $out '' '' '' $true $sha
 }
 
-function Get-VenueFileLocationWithin {
-    # A path's final path (every link, junction, subst and 8.3 spelling resolved), file identity (volume serial + file index: a hard link is the same file) and link count,
-    # read on a pool thread within -BoundSec. state OK | FAILED (the path cannot be opened) | TIMEOUT (no answer in the bound, or no bound left).
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec)
-    Initialize-VenueLegSpecNative
-    $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
-    $phys = $null; $key = $null; $links = 0; $err = $null
-    $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; physical = $null; key = $null; links = 0; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLegSpecNative]::LocateWithin($full, $ms, [ref]$phys, [ref]$key, [ref]$links, [ref]$err)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; physical = $phys; key = $key; links = $links; error = $err }
-}
-
-# The files Invoke-VenueChain.ps1 writes in -RunDir (leaf names, matched whole, case-insensitively and culture-invariant, as the file system does) and the folder it owns there.
-$script:VenueChainOutputLeafPatterns = @('^chain\.log\z', '^gate\.log\z', '^quiet-.+\.out\.txt\z', '^leg-.+\.out\.txt\z')
-$script:VenueChainOutputDirs = @('quiet')
-
 function Get-VenueChainOutputRefusal {
     <#
     .SYNOPSIS
-    '' when the chain's outputs cannot write into this leg spec, else why they can. -Spec is the spec's Get-VenueFileLocationWithin answer (state OK). Refused: a -ChainLog that is the
-    spec's own file (by name, by another spelling or by a hard link: the same identity), a spec at a runner-owned output name directly in -RunDir or anywhere under -RunDir\quiet, and a
-    spec with more than one name when one of them is an existing runner-owned output in -RunDir. A location this guard cannot read within -BoundSec is a refusal too (an unknown place is
-    not a safe one); state TIMEOUT tells the caller it ran out of room.
+    The chain's input/output identity guard, in ONE bounded native pass (header). state OK | REFUSED (reason names the spec and the output it is) | FAILED (a location could not be
+    read: the caller refuses, fail closed) | TIMEOUT (no answer within -BoundSec, or -NotAfterUtc reached). Every path is a FILE SYSTEM path (the caller resolves provider paths).
+    -OutputFiles: files the chain writes or deletes by name (absent ones are skipped). -OutputTopDirs + -OutputTopPatterns: folders whose matching leaf names the chain writes.
+    -OutputDeepDirs: folders everything under which the chain (or a probe it starts) writes.
     #>
-    param([Parameter(Mandatory)]$Spec, [Parameter(Mandatory)][string]$RunDir, [string]$ChainLog = '', [Parameter(Mandatory)][double]$BoundSec)
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $left = { [Math]::Max(0.0, $BoundSec - $sw.Elapsed.TotalSeconds) }
-    $res = { param($State, $Why) [pscustomobject]@{ state = $State; reason = $Why } }
-    $opt = [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
-    $isOutputLeaf = { param($Leaf) foreach ($p in $script:VenueChainOutputLeafPatterns) { if ([regex]::IsMatch([string]$Leaf, $p, $opt)) { return $true } }; $false }
-    if ($ChainLog -and (Test-Path -LiteralPath $ChainLog)) {
-        $cl = Get-VenueFileLocationWithin -Path $ChainLog -BoundSec (& $left)
-        if ($cl.state -ceq 'TIMEOUT') { return (& $res 'TIMEOUT' "the chain log '$ChainLog' did not answer in time, so it cannot be told apart from the leg spec") }
-        if ($cl.state -cne 'OK') { return (& $res 'REFUSED' "the chain log '$ChainLog' cannot be located ($($cl.error)), so it cannot be told apart from the leg spec") }
-        if ([string]$cl.key -ceq [string]$Spec.key) { return (& $res 'REFUSED' "-ChainLog '$ChainLog' is this leg spec's own file (the same file identity $($Spec.key)): CHAIN_START and every event line would be appended to the judged bytes") }
-    }
-    $rd = Get-VenueFileLocationWithin -Path $RunDir -BoundSec (& $left)
-    if ($rd.state -ceq 'TIMEOUT') { return (& $res 'TIMEOUT' "-RunDir '$RunDir' did not answer in time") }
-    if ($rd.state -cne 'OK') { return (& $res 'REFUSED' "-RunDir '$RunDir' cannot be located ($($rd.error))") }
-    $root = ([string]$rd.physical).TrimEnd('\') + '\'
-    $sp = [string]$Spec.physical
-    if ($sp.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
-        $rel = $sp.Substring($root.Length)
-        $first = ($rel -split '\\', 2)[0]
-        if ($rel.Contains('\') -and ($script:VenueChainOutputDirs | Where-Object { [string]::Equals($_, $first, [StringComparison]::OrdinalIgnoreCase) })) { return (& $res 'REFUSED' "the leg spec '$sp' is under -RunDir\$first, a folder the chain's quiet probes write into") }
-        if (-not $rel.Contains('\') -and (& $isOutputLeaf $rel)) { return (& $res 'REFUSED' "the leg spec '$sp' is at a name the chain writes in -RunDir ($rel): a probe or leg transcript, gate.log or chain.log would replace the judged bytes") }
-    }
-    if ([int]$Spec.links -gt 1) {
-        # another name of the same file: one that is a runner-owned output in -RunDir would be written through
-        $cands = @(Get-ChildItem -LiteralPath $rd.physical -File -Force -ErrorAction SilentlyContinue | Where-Object { & $isOutputLeaf $_.Name })
-        foreach ($d in $script:VenueChainOutputDirs) { $qd = Join-Path $rd.physical $d; if (Test-Path -LiteralPath $qd -PathType Container) { $cands += @(Get-ChildItem -LiteralPath $qd -File -Recurse -Force -ErrorAction SilentlyContinue) } }
-        foreach ($c in $cands) {
-            $cl = Get-VenueFileLocationWithin -Path $c.FullName -BoundSec (& $left)
-            if ($cl.state -ceq 'TIMEOUT') { return (& $res 'TIMEOUT' "the run output '$($c.FullName)' did not answer in time") }
-            if ($cl.state -ceq 'OK' -and [string]$cl.key -ceq [string]$Spec.key) { return (& $res 'REFUSED' "the leg spec '$sp' is a hard link of the run output '$($c.FullName)' (the same file identity $($Spec.key)): the chain would write through it") }
+    param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
+          [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null)
+    Initialize-VenueLegSpecNative
+    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
+    # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
+    $specs = [string[]]::new(0)
+    try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    $files = try { & $full $OutputFiles } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    $tops = try { & $full $OutputTopDirs } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    $deeps = try { & $full $OutputDeepDirs } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
+    $sk = $null; $op = $null; $ok = $null; $err = $null
+    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+        [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
+    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
+    if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
+    for ($i = 0; $i -lt $specs.Count; $i++) {
+        for ($j = 0; $j -lt @($op).Count; $j++) {
+            if ([string]::Equals([string]$sk[$i], [string]$ok[$j], [StringComparison]::Ordinal)) {
+                return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($specs[$i])' is the chain output '$($op[$j])' (the same file identity $($sk[$i])): the chain would write into, or delete, the judged bytes" }
+            }
         }
     }
-    & $res 'OK' ''
+    [pscustomobject]@{ state = 'OK'; reason = '' }
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueFileLocationWithin, Get-VenueChainOutputRefusal
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal
