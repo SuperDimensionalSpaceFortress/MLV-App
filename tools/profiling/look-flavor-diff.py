@@ -91,9 +91,12 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 np = Image = ImageDraw = mcs = None
 
@@ -961,11 +964,10 @@ def _git_env():
 
 
 def _git(repo, *args, stdin=None):
-    import subprocess
     try:
         # --no-replace-objects (r2 pass-4 A7): a refs/replace/<id> ref would swap the commit or blob read under the receipt's own id
         proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], input=stdin, capture_output=True, timeout=120,
-                              env=_git_env())
+                              env=_git_env(), creationflags=_NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as exc:
         raise CaptureUnbound(f"git {args[0]} could not run ({type(exc).__name__})") from None
     if proc.returncode != 0:
@@ -1100,10 +1102,10 @@ def runner_receipt_verdict(receipt_path, repo):
     evidenceDir, reasons}. r2 pass-4 A1/A2: admission (consent and venue table committed at headCommit, in this history), the evidence set
     (every hashed file, the playback block, the verbatim metrics, the evidence's own clip / venue / build) and the PASS/FAIL outcome are
     RE-DERIVED there, by the one validator every receipt reader uses, never re-implemented here. Any failure is status ERROR."""
-    import subprocess
     try:
         proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(Path(repo) / RECEIPT_VERDICT_SCRIPT),
-                               "-ReceiptPath", str(receipt_path), "-RepoRoot", str(repo)], capture_output=True, timeout=600)
+                               "-ReceiptPath", str(receipt_path), "-RepoRoot", str(repo)], capture_output=True, timeout=600,
+                              creationflags=_NO_WINDOW)
         doc = strict_json(proc.stdout.strip().splitlines()[-1], "the validator's verdict line")
         return doc if isinstance(doc, dict) else {"status": "ERROR", "reasons": ["the verdict is not a JSON object"]}
     except Exception as exc:   # pwsh absent, a timeout, no output: never a traceback, never evidence
