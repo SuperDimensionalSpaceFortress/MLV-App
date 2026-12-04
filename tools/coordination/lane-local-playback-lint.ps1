@@ -266,24 +266,17 @@ function Get-LintClauses {
         # r8: NegFrom records that the negation really came from an earlier clause (the clause it came from), so a reader never infers
         # inheritance from a negation-free lead ("on Bachelor and <name> with no overlay" is Weak by its OWN trailing words).
         $negFrom = $null
-        # r8: NegAt is where the clause's OWN first negation word starts (sentence index; -1 when it holds none), so a reader can tell a
-        # negation BEFORE a reference (it may govern it) from one after it ("<name> with no overlay" governs only the overlay).
-        $negAt = -1
-        foreach ($negRx in @((Get-LintRegex $StrongNeg), (Get-LintRegex $WeakNeg))) {
-            $nm = $negRx.Match($text)
-            if ($nm.Success -and ($negAt -lt 0 -or $start + $nm.Index -lt $negAt)) { $negAt = $start + $nm.Index }
-        }
         if ((-not $hasVerb -or $sp.Disjunct) -and $from) {
             if ($from.Strong -or $from.Weak) { $negFrom = $from }
             $strong = $strong -or $from.Strong; $weak = $weak -or $from.Weak
         }
         if ($sp.Contrast) { $head = $prev }
-        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); NegFrom = $negFrom; NegAt = $negAt }
+        $c = [pscustomobject]@{ Start = $start; End = $end; Group = $group; Text = $text; HasVerb = $hasVerb; Strong = $strong; Weak = $weak; Contrast = [bool]$sp.Contrast; Venue = (-not $sp.Contrast) -and [bool]($text -match $VenueQualified); NegFrom = $negFrom }
         $clauses.Add($c)
         $prev = $c
     }
     if ($clauses.Count -eq 0) {
-        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified); NegFrom = $null; NegAt = -1 })
+        $clauses.Add([pscustomobject]@{ Start = 0; End = $Sentence.Length; Group = 0; Text = $Sentence; HasVerb = [bool]($Sentence -match $LaunchVerb); Strong = [bool]($Sentence -match $StrongNeg); Weak = [bool]($Sentence -match $WeakNeg); Contrast = $false; Venue = [bool]($Sentence -match $VenueQualified); NegFrom = $null })
     }
     return $clauses.ToArray()
 }
@@ -380,6 +373,48 @@ function Test-EarlierItemDirty {
 # a safety lint reads the sentence, not the intent). $HostPatterns are the reference patterns (the marker, a determiner + host noun in
 # ANY context, a host name, a bare "here" that is not "from here", a later bare "locally"). A later clause that is a prohibition or a
 # contrast complement is skipped, not a stop: what follows it is still scanned.
+# r8c (adversary pass 19 on 39f78a31, A1-A3): a negation exempts a reference only when it GOVERNS it. True when the clause's own
+# negation word (strong and weak, or strong only with -StrongOnly) governs the reference at sentence index $Index:
+#   before the reference: a prohibition of the launch (a non-qualifier word before the clause's launch verb, and that verb before the
+#     reference: "Do not run playback here"), or a word followed by at most a locus preposition and a determiner ("not on this host",
+#     "without using <name>", "never here"), optionally across one listed reference ("never on this host or the hub VM");
+#   after the reference: a non-qualifier predicate with no "with" / relative word between ("Playback on this host is not allowed").
+# A qualifier ("with no overlay", "without audio") or a relative clause ("a clip that never drops frames") governs something else.
+# -StrongOnly (rule 2 `locally`, the marker clause of a cut hub name) also reads a prohibition word before the reference that is not
+# in a relative clause ("never use <flag> locally"). -QualifierOnly (rules 3 by noun, 3b, 4: older than this card) keeps the old
+# clause-wide reading and drops only the qualifiers.
+# When no own word governs, an inherited negation (NegFrom, recorded by the clause split) governs, as before (-OwnOnly: never).
+function Test-NegGoverns {
+    param([string]$Sentence, [object]$Clause, [int]$Index, [switch]$StrongOnly, [switch]$OwnOnly, [switch]$QualifierOnly)
+    $patterns = Get-LintPatternSet
+    $rel = [Math]::Max(0, [Math]::Min($Clause.Text.Length, $Index - $Clause.Start))
+    $negs = @((Get-LintRegex $patterns.StrongNeg).Matches($Clause.Text))
+    if (-not $StrongOnly) { $negs += @((Get-LintRegex $patterns.WeakNeg).Matches($Clause.Text)) }
+    $verb = (Get-LintRegex $patterns.LaunchVerb).Match($Clause.Text)
+    $gap = '^\W*(?:(?:on|at|in|using)\W+)?(?:(?:the|this|my|our|your)\W+)?(?:[^\s.;!?]+(?:\s+[^\s.;!?]+)?\W+(?:or|nor|and)\W+(?:(?:on|at|in|using)\W+)?(?:(?:the|this|my|our|your)\W+)?)?$'
+    $relative = '(?i)\b(?:with|that|which|who|whose|where|while|if|when|unless)\b'
+    foreach ($nm in $negs) {
+        $qual = ($nm.Value -match '^(?i)without$') -or (($nm.Value -match '^(?i)(?:no|not)$') -and ($Clause.Text.Substring(0, $nm.Index) -match '(?i)\bwith\s+$'))
+        # -QualifierOnly (the rules older than this card: 3 by noun, 3b, 4): any own word that is not a qualifier still exempts, as before
+        if ($QualifierOnly) { if (-not $qual) { return $true } else { continue } }
+        $end = $nm.Index + $nm.Length
+        if ($end -le $rel) {
+            if (-not $qual -and $verb.Success -and $nm.Index -lt $verb.Index -and $verb.Index -lt $rel) { return $true }
+            # a prohibition word (-StrongOnly) governs what follows unless it sits in a relative clause ("a clip that never drops ...")
+            if ($StrongOnly -and -not $qual -and ($Clause.Text.Substring(0, $nm.Index) -notmatch ($relative + '\W+(?:\w+\W+)?$'))) { return $true }
+            if ($Clause.Text.Substring($end, $rel - $end) -match $gap) { return $true }
+        }
+        elseif ($nm.Index -ge $rel -and -not $qual) {
+            # after the reference: a short predicate with no comma, qualifier or relative word ("<ref> is not allowed")
+            $between = $Clause.Text.Substring($rel, $nm.Index - $rel)
+            if ($between -notmatch '[,;:]' -and $between -notmatch $relative -and @($between -split '\s+' | Where-Object { $_ }).Count -le 4) { return $true }
+        }
+    }
+    if ($OwnOnly) { return $false }
+    # Only an inherited PROHIBITION governs: an inherited weak word is a qualifier of the earlier clause ("with no overlay, and on <name>").
+    return ($null -ne $Clause.NegFrom) -and [bool]$Clause.NegFrom.Strong
+}
+
 function Test-LocalHostInScope {
     param([string]$Sentence, [object[]]$Clauses, [object]$Clause, [string[]]$HostPatterns)
     $started = $false
@@ -390,11 +425,11 @@ function Test-LocalHostInScope {
         elseif ($k.Contrast) { continue }
         # r8 (adversary pass 18 A1 sibling): a later clause's negation hides a reference only when it can govern it: a prohibition the
         # clause inherited, or its own negation word BEFORE the reference. "..., and VIRTUAL-TEN with no overlay" negates the overlay.
+        # r8c (adversary pass 19 A2): "before" is not enough -- "and never busy VIRTUAL-TEN" negates an adjective; Test-NegGoverns decides.
         $later = $started -and -not [object]::ReferenceEquals($k, $Clause)
-        $inheritedProhibition = $later -and ($null -ne $k.NegFrom) -and [bool]$k.NegFrom.Strong
         foreach ($pattern in $HostPatterns) {
             foreach ($m in (Get-LintRegex $pattern).Matches($k.Text)) {
-                if ($later -and ($inheritedProhibition -or ($k.NegAt -ge 0 -and $k.NegAt -lt $k.Start + $m.Index))) { continue }
+                if ($later -and (Test-NegGoverns -Sentence $Sentence -Clause $k -Index ($k.Start + $m.Index))) { continue }
                 if (-not (Test-ContrastLead -Sentence $Sentence -Clause $k -Index ($k.Start + $m.Index))) { return $true }
             }
         }
@@ -742,8 +777,11 @@ function Get-LintPatternSet {
     $hostGlueSet = $hubSets.Glue; $hostPcSet = $hubSets.Pc; $hostMarkSet = $hubSets.Mark; $hostSpaceSet = $hubSets.Space
     $hostWord = "(?-i:[^${hostMarkSet}${hostGlueSet}${hostSpaceSet}])"
     $hostGlue = "(?-i:[${hostGlueSet}])"
-    $hostMarkRun = "(?-i:[${hostMarkSet}${hostGlueSet}]*)"
-    $hostNameStart = "(?<!${hostWord}(?-i:[${hostGlueSet}\-])*)"
+    # r8c (adversary pass 19 A5): the mark run is atomic (a name never starts with a mark or glue character, so giving characters back
+    # never helps a match) and the look-behind reads at most 64 glue characters (a longer run reads as no word before the name: the
+    # fail-closed direction), so a long glue run is screened in linear time.
+    $hostMarkRun = "(?>(?-i:[${hostMarkSet}${hostGlueSet}]*))"
+    $hostNameStart = "(?<!${hostWord}(?-i:[${hostGlueSet}\-]){0,64})"
     $hostNameOpen = $hostNameStart
     $hostGlueEnd = "(?>${hostGlue}*)(?!${hostWord})"
     # r4 (adversary pass 11 A1 on 0d092249): a hyphen run into ANY glue continues the name, a combining mark as well as a Pc
@@ -783,7 +821,7 @@ function Get-LintPatternSet {
         0xFF60, 0xFF60, 0xFF63, 0xFF63)
     $hostCloser = "(?-i:[${hostCloserSet}${hostGlueSet}])"
     $hostGapWord = "(?![^\w\s\-]*${hostLead})${hostGapNotName}(?>\S+)(?<!(?-i:[${hostStopSet}])${hostCloser}*)\s+"
-    $hostStartedFrom = "(?:(?:the|a|an)\s+)?${venueName},?\s+(?:and\s+)?(?:\w+\s+)?from\s+(?:(?:the|this)\s+)?${hostMarkRun}(?:${hostMarkerNames})${hostNameEnd}"
+    $hostStartedFrom = "(?:(?:the|a|an)\s+)?${venueName},?\s+(?:and\s+)?(?:\w+\s+)?from\s+(?:(?:the|this|my|our|your)\s+)?${hostMarkRun}(?:${hostMarkerNames})${hostNameEnd}"
     $hostMarker = "(?i)${b}on\s+(this|the)\s+${hostMarkRun}(hub|host|vm|machine|box)(?>${hostGlue}*)(?!${hostWord}|-)|${hostLead}(?!${hostStartedFrom})(?:${hostGapWord}){0,4}${hostMarkRun}${hostNameStart}(?<hubname>${hostMarkerNames})${hostNameEnd}"
     $hereMarker = "(?i)${b}here(?![\w\-'])"
     # "from here" says where a venue job is started from, not where it runs; only the defeater skips it (rule 3b still reads it).
@@ -1083,11 +1121,8 @@ function Get-LocalPlaybackPromptFindings {
                     # A prohibition exempts the marker only when it GOVERNS it: inherited from an earlier clause, or its own negation word sits
                     # before the marker. A negation that comes AFTER the marker in the same clause ("..., don't wait, then run it here") is
                     # a qualifier of something else and hides nothing (r8; it used to exempt the whole clause).
-                    if ($c.Strong) {
-                        $strongNegRx = Get-LintRegex $strongNeg
-                        if (-not $strongNegRx.IsMatch($c.Text)) { continue }
-                        if ($strongNegRx.IsMatch($s.Substring($c.Start, [Math]::Max(0, $m.Index - $c.Start)))) { continue }
-                    }
+                    # r8c (adversary pass 19 A3 sibling): the prohibition must GOVERN `locally` ("a clip that never drops frames locally" does not).
+                    if ($c.Strong -and (Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -StrongOnly)) { continue }
                     if ((Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index) -and
                         -not (Test-LocalHostInScope -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters)) { continue }
                     # C1: `locally` is the adverb of a compile step and nothing else in the sentence launches except a venue-chain drive
@@ -1154,24 +1189,23 @@ function Get-LocalPlaybackPromptFindings {
                                     $nNegGoverns = $lead.Substring([int]$nLastEnd) -match '^\W*(?:(?:on|at|in|using)\W+)?(?:(?:the|this|my|our|your)\W+)?$'
                                 }
                             }
-                            $cNegGoverns = $false
-                            if ($c.Strong) {
-                                $cNegRx = Get-LintRegex $strongNeg
-                                $cNegGoverns = (-not $cNegRx.IsMatch($c.Text)) -or $cNegRx.IsMatch($s.Substring($c.Start, [Math]::Max(0, $m.Index - $c.Start)))
-                            }
+                            # r8c (adversary pass 19 A3): a prohibition in the marker's clause exempts only when it GOVERNS the marker;
+                            # "with a clip that never drops frames on both Bachelor and <name>" negates the frame drops.
+                            $cNegGoverns = $c.Strong -and (Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -StrongOnly)
                             if (-not ($nNegGoverns -or $cNegGoverns -or ($n.Contrast -and $lead -match '^\W*(?:(?:the|this|my|our|your)\W+)?$') -or
                                     (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters))) { $hit = 'run-playback-on-this-host'; break }
                             continue
                         }
                     }
-                    if (-not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-on-this-host'; break }
+                    # r8c (adversary pass 19 A1): the clause's negation exempts only when it governs the marker ("at <name> with no overlay")
+                    if (-not ((Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -QualifierOnly) -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-on-this-host'; break }
                 }
             }
             # (3b) a bare "here" is weak evidence, so the launch verb and the playback word must sit in the same clause as the word
             if (-not $hit) {
                 foreach ($m in (Get-LintRegex $hereMarker).Matches($s)) {
                     $c = Get-ClauseAt -Clauses $clauses -Index $m.Index
-                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and -not ($c.Strong -or $c.Weak -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
+                    if ($c.HasVerb -and ($c.Text -match $playbackWord) -and -not ((Test-NegGoverns -Sentence $s -Clause $c -Index $m.Index -QualifierOnly) -or (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters) -or (Test-ContrastLead -Sentence $s -Clause $c -Index $m.Index))) { $hit = 'run-playback-here'; break }
                 }
             }
             # (4) a direct command line: the app with a playback mode, or a tracked launcher called with a parameter.
@@ -1238,7 +1272,7 @@ function Get-LocalPlaybackPromptFindings {
                             # Never wider than the clause test: Test-VenueExempts below must hold for the clause AND this launcher's own stretch must be routed.
                             $routed = [bool]($segEnd -gt $segStart -and $s.Substring($segStart, $segEnd - $segStart) -match $venueQualified)
                         }
-                        $exempt = $c.Strong -or $c.Weak -or
+                        $exempt = (Test-NegGoverns -Sentence $s -Clause $c -Index $occ.Start -QualifierOnly) -or
                             ($routed -and (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeatersLaunch)) -or
                             (Test-ContrastLead -Sentence $s -Clause $c -Index $occ.Start) -or
                             # C2: the bare `<launcher> -Param` form inside a parenthetical that a read-only verb introduces is a mention

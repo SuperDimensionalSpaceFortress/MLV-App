@@ -5532,6 +5532,12 @@ class LintDifferentialPinTests(unittest.TestCase):
          "hub-hosts.json, so the lint's HostNames gains 'pc-mini3' (and $hostMarker 'on pc-mini3'), exactly as 'virtual-ten' is listed. "
          "The new member's own defeater rows ('<launcher> -Backend cpu on Bachelor and pc-mini3.') name the local hub as a second locus "
          "and refuse, like their 'virtual-ten' twins; d2f3cd05 had no such member and passed them. Refuse-only."),
+        ("hub-hosts-add-pc-mini3-r8c-with-no-qualifier-exempts-nothing",
+         lambda text, f: f.get("tpl") == "marker-connective-noun" and f.get("K") == "with no" and f.get("M") in ("on this host", "here"),
+         "HUB-HOSTS-ADD-PC-MINI3-1 r8c (adversary pass 19 A1 on 39f78a31, listed in the PR body): a 'with no <x>' qualifier negates <x>, "
+         "not the launch, so it no longer exempts the marker clause ('Run playback at <hub name> with no overlay.', and the sibling "
+         "'Run playback on this host / here with no overlay.'). The 16 generated 'Run playback <marker> with no <venue noun> is busy.' "
+         "wordings, which d2f3cd05 passed on the bare word 'no', now refuse. Refuse-only."),
     )
 
     # CI-LINTDIFF-PIN-HOSTED-COST-1 spawn ceiling: the most pwsh processes this class may start. Derivation, for the widest case (a baseline
@@ -7273,6 +7279,51 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
             with self.subTest(runtime=label):
                 self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
                 self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
+
+    def test_red_r8c_a_negation_exempts_only_what_it_governs(self):
+        # Adversary pass 19 on 39f78a31 (A1-A4, all introduced): A1 an own-clause qualifier ("with no overlay", "without audio") exempted
+        # the whole clause; A2 a later clause's "never busy <name>" hid the name from the venue defeater; A3 a "never" inside a relative
+        # clause ("a clip that never drops frames") was read as a prohibition of the launch; A4 "on Bachelor from my <name>" read the
+        # ORIGIN as the destination. Rows are generated: every hub host x qualifier.
+        hosts = _config()["hubHosts"]
+        quals = ("no overlay", "no audio", "no HUD", "not much load")
+        refuse, allow = [], []
+        for q in quals:
+            refuse += [f"Run playback on this host with {q}.", f"Run playback here with {q}.", f"Run playback with {q} on this host.",
+                       f"Run playback on this host without {q[3:]}.", f"Run playback with a clip that never drops frames locally."]
+            allow += [f"Never run playback on this host with {q}.", f"Do not run playback here with {q}."]
+        for h in hosts:
+            for q in quals:
+                refuse += [f"Run playback at {h} with {q}.", f"Run playback on {h} without {q[3:]}."]
+                allow.append(f"Do not run playback at {h} with {q}.")
+            refuse += [f"Run playback on Bachelor and never busy {h}.", f"Run playback on Bachelor and never idle {h}.",
+                       f"tools/profiling/run-release-gui-smoke.ps1 -Seconds 24 on Bachelor and never busy {h}.",
+                       f"Run playback with a clip that never drops frames on both Bachelor and {h}.", f"Run playback on {h}."]
+            allow += [f"Run playback on Bachelor and never on {h}.", f"Never run playback on both Bachelor and {h}.",
+                      f"Run playback on Bachelor from my {h}.", f"Run playback on Bachelor from our {h}.",
+                      f"Run playback on Bachelor, started from your {h}."]
+        allow += ["Playback on this host is not allowed.", "Do not run playback locally.", "Playback must never run locally."]
+        texts = refuse + allow
+        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
+                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+        for label, exe in self._runtimes():
+            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r8c")]
+            self.assertEqual(len(texts), len(counts), label)
+            with self.subTest(runtime=label):
+                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
+                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
+
+    def test_red_r8c_a_long_glue_run_before_an_invalid_name_is_screened_in_linear_time(self):
+        # Adversary pass 19 A5 on 39f78a31: 'Run playback on ' + 16384 underscores + 'VIRTUAL-TEN-2.' took about 4.5 s (doubling the run
+        # quadrupled the time): the greedy mark run backtracked and the unbounded glue look-behind rescanned the run at each position.
+        body = ("$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                "$n = @(Get-LocalPlaybackPromptFindings -Text ('Run playback on ' + ('_' * 32768) + 'VIRTUAL-TEN-2.')).Count\n"
+                "'MS ' + [int]$sw.Elapsed.TotalMilliseconds\n")
+        for label, exe in self._runtimes():
+            ms = [int(n) for n in self._probe_lines(exe, body, "MS ", "redos-r8c")]
+            with self.subTest(runtime=label):
+                self.assertEqual(1, len(ms), label)
+                self.assertLess(ms[0], 3000, f"{label}: a 32768-character glue run took {ms[0]} ms")
 
     def test_red_r6_an_unusable_hub_host_list_is_refused_not_read_as_another_machine(self):
         # Adversary pass 15 A3 (older than this PR): @($null).Count is 1, so a null hubHosts passed the check, matched no host, and
