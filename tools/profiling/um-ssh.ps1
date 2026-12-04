@@ -354,8 +354,29 @@ function ConvertTo-UmSshFileUri([string]$Full) {
     } else { throw [System.ArgumentException]::new('not an absolute file path') }
     return $prefix + '/' + (($tail.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
 }
+# The receipt writer's one-time cold-start cost (assembly loads and first-use compilation of WebClient, the file:
+# request handler and the URI builder) must not be charged to the post-budget grace: on a loaded host it can take
+# longer than the grace and the receipt was then never written (r4: hosted CI heavy 9/23). It is paid here, while
+# ssh runs, so the grace times only the file I/O a stalled share would delay. A request object for a file: URI is
+# created and never sent. Seam: MLV_UM_SSH_TEST_STALL='receipt-cold=<ms>' stands in for a slow cold start.
+$receiptWarm = $false
+function Initialize-UmSshReceiptWriter {
+    if ($script:receiptWarm) { return }
+    $script:receiptWarm = $true
+    if ($stallMs.ContainsKey('receipt-cold')) { [System.Threading.Thread]::Sleep($stallMs['receipt-cold']) }
+    try {
+        [void](ConvertTo-UmSshFileUri 'C:\um-ssh-warm\receipt.json')
+        [void](Format-UmSshOneLine 'warm')
+        $warmClient = New-Object System.Net.WebClient
+        $warmClient.Encoding = [System.Text.Encoding]::ASCII
+        $warmSend = [Delegate]::CreateDelegate([Func[string, string, string]], $warmClient, $uploadMethod)
+        [void]$zipMethod.Invoke($null, @([string[]]@('file:///C:/um-ssh-warm/receipt.json'), [string[]]@('warm'), $warmSend))
+        [void][System.Net.WebRequest]::Create('file:///C:/um-ssh-warm/receipt.json')
+    } catch { }   # warming is best effort: the real write below still reports its own failure
+}
 function Write-UmSshReceipt([string]$Path, [string]$Text) {
     $deadline = $clock.ElapsedMilliseconds + $receiptGraceMs
+    Initialize-UmSshReceiptWriter   # normally a no-op: the main flow warmed it while ssh ran
     $stalled = "um-ssh: timeout receipt not written within $($receiptGraceMs / 1000) s (path=$Path); exiting 124 without it"
     try { $full = Resolve-UmSshKeyPath $Path $deadline }
     catch [System.TimeoutException] { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
@@ -371,7 +392,11 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
         $one = $zipMethod.Invoke($null, @([string[]]@($uri), [string[]]@($Text), $send))
         $write = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $one, $firstMethod))
         if (-not (Wait-UmSshTask $write 'receipt' $deadline)) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
-    } catch { }   # a failed receipt write never changes the exit code, as before
+    } catch {
+        # A failed receipt write never changes the exit code, as before, but it is said on stderr: a missing
+        # receipt must be explainable (a throw, not only a stall).
+        [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: $($_.Exception.GetBaseException().Message) (path=$Path)"))
+    }
 }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -390,6 +415,7 @@ $proc = [System.Diagnostics.Process]::Start($psi)
 $proc.StandardInput.Close()   # MUT:stdin-close
 $outTask = $proc.StandardOutput.ReadLineAsync()
 $errTask = $proc.StandardError.ReadLineAsync()
+Initialize-UmSshReceiptWriter   # cold-start cost of the timeout receipt is paid while ssh runs, not in its grace
 $outDone = $false
 $errDone = $false
 $timedOut = $false

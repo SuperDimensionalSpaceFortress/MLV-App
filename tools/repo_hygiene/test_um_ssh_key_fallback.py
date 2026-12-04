@@ -952,6 +952,36 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             self.assertTrue(receipt.is_file(), text)
             self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
 
+    def _receipt_inner(self, receipt, bound):
+        return "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s' -ReceiptPath '%s'; exit $LASTEXITCODE" % (
+            str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"), bound,
+            str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+
+    def test_R4_a_slow_cold_start_of_the_receipt_writer_does_not_eat_the_grace(self):
+        """r3 finding (hosted CI heavy 9/23: 'bound: no timeout receipt was written'): the receipt writer's one-time
+        cold-start cost ran INSIDE the 2 s post-budget grace, so on a loaded host it could use the whole grace and the
+        receipt was never written. The cold start is paid while ssh runs now. The seam receipt-cold=2500 stands in
+        for a cold start longer than the grace; with it the receipt must still land, with no stall note."""
+        self._place(self.explicit_key)
+        receipt = self.tmp / "um-r4-cold.json"
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 3), {"MLV_UM_SSH_TEST_STALL": "receipt-cold=2500"})
+        self.assertEqual(rc, 124, text)
+        self.assertNotIn("timeout receipt not written", text)
+        self.assertTrue(receipt.is_file(), "the cold start was charged to the grace and the receipt was lost\n" + text)
+        self.assertIn('"outcome": "timeout"', receipt.read_text(encoding="ascii"))
+
+    def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
+        """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be
+        explained (the hosted log held no um-ssh stderr to tell a stall from a throw). A write that fails (here:
+        the folder does not exist) now says so on stderr; the exit code stays 124."""
+        self._place(self.explicit_key)
+        receipt = self.tmp / "no-such-folder" / "um-r4-fail.json"
+        rc, out, text, elapsed = self._run_inner(self._receipt_inner(receipt, 2))
+        self.assertEqual(rc, 124, text)
+        self.assertFalse(receipt.exists(), text)
+        self.assertIn("timeout receipt not written:", text)
+        self.assertIn("no-such-folder", text)
+
     def test_H3_a_test_net_receipt_or_temp_share_cannot_hold_exit_124(self):
         """The same two sites with real unreachable input (TEST-NET-1, RFC 5737; no host answers, no real share):
         a stalled receipt share and a TEMP on it. A host whose stack fails the SMB call fast passes trivially."""
