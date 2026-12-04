@@ -368,7 +368,7 @@ TEST(PlaybackFpsMeterWiring, DropFrameRequestIsFiniteAndTheGrantedShareCountsAFo
     ASSERT_FALSE(handling.isEmpty());
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin): the A/V drift catch-up joins the request inside the grant
     ASSERT_EQ(1, handling.count(QStringLiteral(
-        "m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ) + ( playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames() ), paceNowMs, playbackPaceGuardFps() ),")));
+        "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),")));
     ASSERT_FALSE(handling.contains(QStringLiteral("getPlaybackFramerate() * (double)timeDiff / 1000.0")));
     const int tickAt = handling.indexOf(QStringLiteral("playback_frame_range::advanceDropFrameTick("));
     // r8 iteration 1 (pass 14 A1 on a2983bf2): the tick reports the delta it applied, a fold's included

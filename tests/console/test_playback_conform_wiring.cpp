@@ -149,7 +149,7 @@ TEST(PlaybackConformWiring, DropFrameGrantUsesPlaybackRateForBothInputs)
     // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 r6 (sol r5 S1): the same playback rate and tick, through the finite-request helper
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin): the A/V drift catch-up joins the request inside the grant, 0 under conform
     ASSERT_TRUE(body.contains(QStringLiteral(
-        "m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ) + ( playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames() ), paceNowMs, playbackPaceGuardFps() ),")));
+        "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),")));
 }
 
 // HFR-NATIVE-60FPS-FULLRES-1 r24 (key3 B1 M-HFR-CONFORM-SKIP): the drop-frame tick applies the grant through
@@ -168,7 +168,7 @@ TEST(PlaybackConformWiring, DropFrameTickQuantisesTheConformedCatchupToWholeFram
         "                        m_newPosDropMode,\n"
         "                        playback_frame_range::conformDropFrameDelta(\n"
         "                            dropFrameStart,\n"
-        "                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ) + ( playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames() ), paceNowMs, playbackPaceGuardFps() ),\n"
+        "                            m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),\n"
         "                            playbackConformActive(), m_conformDropDebtFrames,\n"
         "                            playback_frame_range::conformTargetShown(\n"
         "                                m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), dropFrameStart,\n"
@@ -650,7 +650,13 @@ TEST(PlaybackConformWiring, AConformStopForgetsTheAppliedSyncSoARearmIsApplied)
     ASSERT_EQ(2, countOccurrences(source, QStringLiteral("m_lastPlaybackAudioSyncTime = ")));
     // the play stop (resize, end of clip and Play off all uncheck actionPlay) forgets through the same helper, and so do
     // the two clip-open engine sites (r7, PlaybackConformWiring.AnEngineResetOrReinitForgetsTheAppliedSync)
-    ASSERT_EQ(4, countOccurrences(source, QStringLiteral("forgetAppliedPlaybackAudioSync();")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin, 4 -> 5): Drop Frame toggled off while playing stops the audio
+    // and forgets through the same helper
+    ASSERT_EQ(5, countOccurrences(source, QStringLiteral("forgetAppliedPlaybackAudioSync();")));
+    const QString dropFrameToggleForget = functionBody(source,
+        QStringLiteral("connect( ui->actionDropFrameMode,"),
+        QStringLiteral("const QString phase3Tooltip"));
+    ASSERT_EQ(1, countOccurrences(dropFrameToggleForget, QStringLiteral("forgetAppliedPlaybackAudioSync();")));
 
     // the consumer: the duplicate test is the pure helper, fed the memo, the presented sync frame and the clock
     const int consumer = source.indexOf(QStringLiteral("if( m_tryToSyncAudio && m_pAudioPlayback"));
@@ -663,7 +669,9 @@ TEST(PlaybackConformWiring, AConformStopForgetsTheAppliedSyncSoARearmIsApplied)
 
     // the census of audio stops: destructor, resize, end of clip, conform, Play off, and the legacy consumer. A new one
     // must decide whether it forgets the applied sync (it does when Play can stay on after it).
-    ASSERT_EQ(6, countOccurrences(source, QStringLiteral("m_pAudioPlayback->stop()")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin, 6 -> 7): Drop Frame toggled off while playing; Play stays on,
+    // so it forgets the applied sync (pinned with the forget census above)
+    ASSERT_EQ(7, countOccurrences(source, QStringLiteral("m_pAudioPlayback->stop()")));
 }
 
 // MERGE-MASTER r7 (sol r6 B2): the stop census above missed the engine RESETS. resetAudioEngine at clip open closes the

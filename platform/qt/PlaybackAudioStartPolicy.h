@@ -192,6 +192,15 @@ public:
     /*! At a present: hand the content over so it is audible on the video timeline. */
     StartReport sync( int frame, double presentMs )
     {
+        return sync( frame, presentMs, []() { return true; } );
+    }
+
+    /*! PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3): as sync(), but \a stillCurrent is asked once more right
+     *  before the handover: a stop posted while the open or resume blocked wins, and the gate never opens for it (the
+     *  sink stays held and silent; report.sink "stale"). */
+    template <typename StillCurrent>
+    StartReport sync( int frame, double presentMs, StillCurrent stillCurrent )
+    {
         StartReport report;
         report.valid = true;
         report.syncFrame = frame;
@@ -224,6 +233,11 @@ public:
             if( !opened ) return report;
         }
 
+        if( !stillCurrent() )
+        {
+            report.sink = "stale";
+            return report;
+        }
         const double handoverMs = m_sink.nowMs();
         const double sinceMs = handoverMs - presentMs;
         const double servedMs = m_sink.servedMs();

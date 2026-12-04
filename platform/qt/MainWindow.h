@@ -1295,6 +1295,7 @@ private:
     uint64_t m_avSyncSuppressed = 0;
     double m_avSyncMaxAbsDriftMs = 0.0;   // since the smoke start (reset there)
     double m_avSyncLastDriftMs = 0.0;
+    bool m_avSyncResyncRequested = false;   // a ResyncAudio is waiting for the consumer (booked where it is applied)
     /* PLAYBACK-HFR-CONFORM-DEFAULT-1: high-frame-rate clips play at a lower conform rate. */
     bool m_conformEnabled = playback_conform::kDefaultEnabled;
     // The persisted value. m_conformEnabled is the effective one (MLVAPP_PLAYBACK_CONFORM may override
@@ -2390,6 +2391,9 @@ private:
     void setupPlaybackConformMenu( void );
     void noteConformStateBeforeChange( void );
     void forgetAppliedPlaybackAudioSync( void );
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's eligibility, read at the tick (catch-ups) and the present (resyncs)
+    playback_av_sync::Eligibility playbackAvSyncEligibility( void );
+    void noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs, double appliedCatchUpFrames );
     void applyPlaybackConformSettings( bool persist );
     void refreshPlaybackFpsStatus( void );
     double playbackPaceGuardFps( void );

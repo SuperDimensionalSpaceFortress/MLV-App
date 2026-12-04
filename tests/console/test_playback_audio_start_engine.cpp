@@ -229,6 +229,31 @@ TEST(PlaybackAudioStartEngine, AHeldSinkIsRunningSoTheFirstPresentHasNoDeviceCal
     ASSERT_TRUE(std::fabs(playedOffsetMs(sink, 120, presentMs)) <= 45.0);
 }
 
+TEST(PlaybackAudioStartEngine, AStopPostedDuringTheReopenWinsTheHandover)
+{
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3): Drop Frame toggled off (a stop posted) while the sync's
+    // re-open blocks for 300 ms: the session is asked again right before the handover, so the gate never opens for it
+    SimulatedSink sink;
+    StartEngine engine(sink);
+    engine.setFps(kFps);
+    sink.openCostMs = 300.0;   // never prepared: this sync re-opens
+    const double presentMs = sink.clock;
+    const double stopAt = presentMs + 10.0;
+    const StartReport report = engine.sync(48, presentMs, [&]() { return sink.clock < stopAt; });
+    ASSERT_EQ(std::string("stale"), std::string(report.sink));
+    ASSERT_FALSE(engine.isPlaying());
+    ASSERT_EQ(1, sink.opens);
+    sink.advance(500.0);
+    ASSERT_TRUE(sink.lastAudible <= 0.0);   // nothing but the silent prime ever reached the device
+    // and the two-argument sync is the same handover as before (always current)
+    SimulatedSink live;
+    StartEngine liveEngine(live);
+    liveEngine.setFps(kFps);
+    const StartReport liveReport = liveEngine.sync(48, live.clock);
+    ASSERT_EQ(std::string("opened"), std::string(liveReport.sink));
+    ASSERT_TRUE(liveEngine.isPlaying());
+}
+
 TEST(PlaybackAudioStartEngine, AResumeAboveTheSlackReanchorsAtAnyFrame)
 {
     // fable's catalogue row: a prepared resume_lag above the slack must still land within the slack

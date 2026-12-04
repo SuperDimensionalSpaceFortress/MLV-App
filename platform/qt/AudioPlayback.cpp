@@ -469,7 +469,9 @@ void AudioPlayback::syncAndPlayNow( int frame, double presentWallMs, quint64 ses
     if( !m_session.isCurrent( session ) ) return;   // stopped since it was posted: no blip
 
     if( m_pHoldTimer ) m_pHoldTimer->stop();
-    const StartReport report = m_pEngine->sync( frame, presentWallMs );
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (adversary A6 on 5a8f73b3): a stop() posted while this sync's open or resume blocked
+    // (Drop Frame toggled off, Play off) is seen again right before the handover, so the gate never opens for it.
+    const StartReport report = m_pEngine->sync( frame, presentWallMs, [this, session]() { return m_session.isCurrent( session ); } );
     m_audioEngineRunning = m_pEngine->isPlaying();
     if( report.resumeMs > playback_audio_start::kAudioResumeSlackMs )
         qInfo().noquote() << QStringLiteral( "AudioPlayback: slow resume %1 ms; the handover re-anchored the audio" )

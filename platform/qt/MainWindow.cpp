@@ -13734,15 +13734,20 @@ void MainWindow::playbackHandling(int timeDiff)
                 const double dropFrameStart = playback_frame_range::dropFrameCorrectedStart(
                     m_newPosDropMode, ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), ui->actionLoop->isChecked(),
                     playbackConformActive() );
-                // PLAYBACK-AV-SYNC-CONTINUOUS-1: a catch-up the A/V drift check asked for at the last present joins this tick's
-                // request INSIDE the pace guard's grant, so the guard stays the ceiling (the frames a stall forfeited are only
-                // repaid out of the credit the wall clock accrued). Never under conform (the audio is muted there).
+                // PLAYBACK-AV-SYNC-CONTINUOUS-1: THIS tick decides the A/V catch-up (adversary A1 on 5a8f73b3: it is the tick
+                // that holds the credit a stall accrued; on drawFrameReady's early advance it runs before the ready frame's
+                // present) and only while it is itself eligible (A2). The frames join the request INSIDE the pace guard's
+                // grant, so the guard stays the ceiling, bounded to the tick's request limit (A7). Never under conform.
+                const double avSyncRequestFrames = playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff );
+                const playback_av_sync::Decision avSyncTick = m_avSync.onTick(
+                    playbackAvSyncEligibility(), dropFrameStart, paceNowMs,
+                    m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0 );
                 playback_frame_range::DropFrameTickResult dropFrameTick =   // r2: not const, for the paced hold's landing clamp
                     playback_frame_range::advanceDropFrameTick(
                         m_newPosDropMode,
                         playback_frame_range::conformDropFrameDelta(
                             dropFrameStart,
-                            m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ) + ( playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames() ), paceNowMs, playbackPaceGuardFps() ),
+                            m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),
                             playbackConformActive(), m_conformDropDebtFrames,
                             playback_frame_range::conformTargetShown(
                                 m_lastPresentedPlaybackFrame, conformDisplayedPlaybackFrame(), dropFrameStart,
@@ -13773,6 +13778,9 @@ void MainWindow::playbackHandling(int timeDiff)
                 m_playbackTickAppliedFrames = grantedDropFrames;
                 m_newPosDropMode = dropFrameTick.position;
                 m_avSync.noteCatchUpApplied( m_newPosDropMode, paceNowMs );   // PLAYBACK-AV-SYNC-CONTINUOUS-1: a no-op unless this tick took one
+                // A5: the catch-up booked is the share the guard granted past this tick's own request
+                noteAvSyncAction( avSyncTick, static_cast<int>( dropFrameStart ), paceNowMs,
+                                  grantedDropFrames - avSyncRequestFrames > 0.0 ? grantedDropFrames - avSyncRequestFrames : 0.0 );
                 // PLAYBACK-CLIP-LENGTH-ENFORCE-3: the drop-frame engine's source-frame advance (dropped frames
                 // still advance the timeline; a wrap never counts). PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: from the
                 // corrected start (a fold or clamp of a stale start is not footage; the counter rebases there).
@@ -14231,6 +14239,7 @@ void MainWindow::initGui( void )
                  else if( ui->actionAudioOutput->isChecked() && m_pMlvObject && doesMlvHaveAudio( m_pMlvObject ) )
                  {
                      requestPlaybackAudioSync();
+                     m_pAudioPlayback->clearStartReport();   // the drift check waits for this start (A3)
                      if( playback_conform::audioSyncAllowed( playbackConformActive() )
                       && !mlvappPlaybackAudioSyncLegacyRequested() )
                          m_pAudioPlayback->prepare( ui->horizontalSliderPosition->value() );
@@ -21862,6 +21871,68 @@ void MainWindow::forgetAppliedPlaybackAudioSync( void )
     m_lastPlaybackAudioSyncFrame = -1;
     m_lastPlaybackAudioSyncTime = 0.0;
     m_avSync.clearAnchor();   // PLAYBACK-AV-SYNC-CONTINUOUS-1: the audio no longer runs from that anchor
+    m_avSyncResyncRequested = false;
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: the drift check's eligibility (PlaybackAvSyncPolicy.h), at the tick and at the present.
+playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )
+{
+    playback_av_sync::Eligibility e;
+    e.enabled = mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated );
+    e.playing = ui->actionPlay->isChecked();
+    e.audioOutput = ui->actionAudioOutput->isChecked();
+    e.dropFrame = ui->actionDropFrameMode->isChecked();
+    e.conformAllowsAudio = playback_conform::audioSyncAllowed( playbackConformActive() );
+    e.clipHasAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject );
+    e.syncPending = m_tryToSyncAudio;
+    e.fpsMatches = m_pMlvObject
+                && playback_av_sync::fpsMatchesFor( getPlaybackFramerate(), static_cast<double>( getMlvFramerate( m_pMlvObject ) ) );
+    // A4 (adversary on 5a8f73b3): the pace guard is the catch-up's ceiling only with a positive pace (unpaced: none)
+    e.paced = playbackPaceGuardFps() > 0.0;
+    // A3: the Play's audio start completed and its sink did not fail (the report is mutex-guarded and written by the
+    // audio thread after the start; neither the gate nor the sink is read here). Read only when all else is eligible.
+    if( e.enabled && e.playing && e.audioOutput && e.dropFrame && e.clipHasAudio && m_pAudioPlayback )
+    {
+        const playback_audio_start::StartReport report = m_pAudioPlayback->startReport();
+        e.audioStarted = report.valid && qstrcmp( report.sink, "failed" ) != 0;
+    }
+    return e;
+}
+
+// PLAYBACK-AV-SYNC-CONTINUOUS-1: books and logs one decision (playback.av_sync). A catch-up is booked as the share the
+// guard granted past the tick's own request (A5): one the guard refused is no catch-up. A ResyncAudio is booked by the
+// consumer where it is applied (or refused by its memo).
+void MainWindow::noteAvSyncAction( const playback_av_sync::Decision &decision, int displayFrame, double nowMs,
+                                   double appliedCatchUpFrames )
+{
+    if( decision.action == playback_av_sync::Action::None ) return;
+    int coalesced = 1;
+    if( decision.action == playback_av_sync::Action::CatchUpVideo )
+    {
+        if( !( appliedCatchUpFrames > 0.0 ) ) return;
+        ++m_avSyncCatchUps;
+        m_avSyncCatchUpFramesSum += appliedCatchUpFrames;
+        if( !m_avSyncCatchUpLog.note( nowMs, &coalesced ) ) return;
+    }
+    else if( decision.action == playback_av_sync::Action::Suppressed )
+    {
+        ++m_avSyncSuppressed;
+    }
+    logInteractionEvent(
+        QStringLiteral("playback.av_sync"),
+        QStringLiteral("action=%1 cause=%2 drift_ms=%3 threshold_ms=%4 display_frame=%5 timeline=%6 anchor_frame=%7 "
+                       "catch_up_frames=%8 since_anchor_ms=%9 coalesced=%10")
+            .arg( QString::fromLatin1( playback_av_sync::actionName( decision.action ) ) )
+            .arg( QString::fromLatin1( playback_av_sync::causeName( decision.cause ) ) )
+            .arg( decision.driftMs, 0, 'f', 1 )
+            .arg( decision.thresholdMs, 0, 'f', 1 )
+            .arg( displayFrame )
+            .arg( static_cast<double>( m_newPosDropMode ), 0, 'f', 3 )
+            .arg( m_avSync.anchorFrame() )
+            .arg( appliedCatchUpFrames, 0, 'f', 3 )
+            .arg( nowMs - m_avSync.anchorMs(), 0, 'f', 0 )
+            .arg( coalesced ),
+        false );
 }
 
 //Playback > High Frame Rate Conform: enable, target rate and threshold, persisted under
@@ -36677,25 +36748,15 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         ( mlv_stage_timing_now() - scopeDispatchStart ) * 1000.0 );
     splitStep( playback_startup_split::StepScopes );
 
-    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check, at this present and BEFORE the audio consumer below (a resync it
-    // asks for is applied in this very present) and before the tail advance (a catch-up it sets is taken by the next
-    // drop-frame tick, inside the pace guard's grant). The audio clock is the wall-clock anchor the consumer's applied
-    // branch records: the audio thread's gate and sink are never read here.
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1: the A/V drift check at this present, BEFORE the audio consumer below (a resync it
+    // asks for is applied in this very present). It measures the drift the viewer sees and asks only for audio resyncs:
+    // catch-ups are decided by the drop-frame tick itself (playbackHandling, m_avSync.onTick), because drawFrameReady's
+    // early advance ticks before this present (adversary A1 on 5a8f73b3). The audio clock is the wall-clock anchor the
+    // consumer's applied branch records: the audio thread's gate and sink are never read here.
     {
-        playback_av_sync::Eligibility avSyncEligibility;
-        avSyncEligibility.enabled = mlvappPlaybackAvSyncEnabled( m_automationPacingIsolated );
-        avSyncEligibility.playing = ui->actionPlay->isChecked();
-        avSyncEligibility.audioOutput = ui->actionAudioOutput->isChecked();
-        avSyncEligibility.dropFrame = ui->actionDropFrameMode->isChecked();
-        avSyncEligibility.conformAllowsAudio = playback_conform::audioSyncAllowed( playbackConformActive() );
-        avSyncEligibility.clipHasAudio = m_pMlvObject && doesMlvHaveAudio( m_pMlvObject );
-        avSyncEligibility.syncPending = m_tryToSyncAudio;
         const double avSyncClipFps = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;
-        avSyncEligibility.fpsMatches = m_pMlvObject && playback_av_sync::fpsMatchesFor( getPlaybackFramerate(), avSyncClipFps );
         const double avSyncNowMs = mlv_stage_timing_now() * 1000.0;
-        const int avSyncAnchorFrame = m_avSync.anchorFrame();
-        const double avSyncAnchorMs = m_avSync.anchorMs();
-        const playback_av_sync::Decision avSync = m_avSync.onPresent( avSyncEligibility, static_cast<int>( displayFrame ),
+        const playback_av_sync::Decision avSync = m_avSync.onPresent( playbackAvSyncEligibility(), static_cast<int>( displayFrame ),
                                                                       m_newPosDropMode, avSyncNowMs, avSyncClipFps );
         if( avSync.thresholdMs > 0.0 )   // measured: eligible, anchored, finite
         {
@@ -36703,40 +36764,11 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
             m_avSyncLastDriftMs = avSync.driftMs;
             if( std::fabs( avSync.driftMs ) > m_avSyncMaxAbsDriftMs ) m_avSyncMaxAbsDriftMs = std::fabs( avSync.driftMs );
         }
-        int avSyncCoalesced = 1;
-        bool avSyncLog = true;
+        noteAvSyncAction( avSync, static_cast<int>( displayFrame ), avSyncNowMs, 0.0 );
         if( avSync.action == playback_av_sync::Action::ResyncAudio )
         {
-            ++m_avSyncAudioResyncs;
-            requestPlaybackAudioSync();   // the consumer below applies it (duplicate-sync memo) and re-anchors m_avSync
-        }
-        else if( avSync.action == playback_av_sync::Action::Suppressed )
-        {
-            ++m_avSyncSuppressed;
-        }
-        else if( avSync.action == playback_av_sync::Action::CatchUpVideo )
-        {
-            ++m_avSyncCatchUps;   // the policy holds the frames for the next drop-frame tick
-            m_avSyncCatchUpFramesSum += avSync.catchUpFrames;
-            avSyncLog = m_avSyncCatchUpLog.note( avSyncNowMs, &avSyncCoalesced );
-        }
-        if( avSync.action != playback_av_sync::Action::None && avSyncLog )
-        {
-            logInteractionEvent(
-                QStringLiteral("playback.av_sync"),
-                QStringLiteral("action=%1 cause=%2 drift_ms=%3 threshold_ms=%4 display_frame=%5 timeline=%6 anchor_frame=%7 "
-                               "catch_up_frames=%8 since_anchor_ms=%9 coalesced=%10")
-                    .arg( QString::fromLatin1( playback_av_sync::actionName( avSync.action ) ) )
-                    .arg( QString::fromLatin1( playback_av_sync::causeName( avSync.cause ) ) )
-                    .arg( avSync.driftMs, 0, 'f', 1 )
-                    .arg( avSync.thresholdMs, 0, 'f', 1 )
-                    .arg( static_cast<int>( displayFrame ) )
-                    .arg( static_cast<double>( m_newPosDropMode ), 0, 'f', 3 )
-                    .arg( avSyncAnchorFrame )
-                    .arg( avSync.catchUpFrames, 0, 'f', 3 )
-                    .arg( avSyncNowMs - avSyncAnchorMs, 0, 'f', 0 )
-                    .arg( avSyncCoalesced ),
-                false );
+            m_avSyncResyncRequested = true;   // booked by the consumer below where it is applied (A5)
+            requestPlaybackAudioSync();       // the consumer applies it (duplicate-sync memo) and re-anchors m_avSync
         }
     }
 
@@ -36746,6 +36778,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_tryToSyncAudio = false;
         ++m_playbackAudioSyncRequestCount;
+        const bool avSyncResync = m_avSyncResyncRequested;   // PLAYBACK-AV-SYNC-CONTINUOUS-1 (A5): booked here, where it lands
+        m_avSyncResyncRequested = false;
         const double syncNow = mlv_stage_timing_now();
         const int syncFrame = m_newPosDropMode;
         const bool duplicateRecentSync = playback_audio_start::isDuplicateSync( m_lastPlaybackAudioSyncFrame,
@@ -36753,9 +36787,11 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         if( duplicateRecentSync )
         {
             ++m_playbackAudioSyncSkippedCount;
+            if( avSyncResync ) ++m_avSyncSuppressed;   // the memo refused it
         }
         else
         {
+            if( avSyncResync ) ++m_avSyncAudioResyncs;
             m_lastPlaybackAudioSyncFrame = syncFrame;
             m_lastPlaybackAudioSyncTime = syncNow;
             ++m_playbackAudioSyncAppliedCount;

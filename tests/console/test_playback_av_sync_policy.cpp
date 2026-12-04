@@ -64,6 +64,8 @@ Eligibility allEligible()
     e.clipHasAudio = true;
     e.syncPending = false;
     e.fpsMatches = true;
+    e.paced = true;
+    e.audioStarted = true;
     return e;
 }
 
@@ -82,6 +84,10 @@ struct SimConfig
     std::function<double( int n )> presentStampJitterMs;
     // called after the n-th present's onPresent (MainWindow's Auto-quality block sits after the consumer)
     std::function<void( int n, double nowMs, Controller &c )> afterPresent;
+    // drawFrameReady's order (adversary A1 on 5a8f73b3): when a frame is ready and the renderer idle, the early advance
+    // (timerFrameEvent) ticks BEFORE that frame is presented (finishPresentedFrame). false: the pending route's tail
+    // advance after the present.
+    bool earlyAdvance = false;
 };
 
 struct PresentRecord
@@ -104,6 +110,8 @@ struct SimResult
     double maxAbsDriftMs = 0.0;
     double minDriftMs = 0.0;
     std::vector<double> resyncTimesMs;
+    std::vector<double> catchUpTimesMs;   // the ticks that took a catch-up
+    std::vector<Cause> catchUpCauses;
 };
 
 SimResult simulate( const SimConfig &cfg )
@@ -152,13 +160,19 @@ SimResult simulate( const SimConfig &cfg )
         int td = playback_native_pace::shapedTickTimeDiffMs( elapsed, fps, false, true, hadPending );
         td = playback_fps_meter::frameBoundedTickTimeDiffMs( td, fps );
         const double request = playback_fps_meter::dropFrameRequestFrames( fps, td );
+        // MainWindow: m_avSync.onTick right before the grant, takeCatchUpFrames inside it, noteCatchUpApplied after
+        const Decision tickDecision = cfg.wired ? c.onTick( elig, pos, t, fps ) : Decision();
         const double catchUp = cfg.wired ? c.takeCatchUpFrames() : 0.0;
-        const double granted = guard.grant( request + ( cfg.applyCatchUp ? catchUp : 0.0 ), t, fps );
+        const double granted = guard.grant(
+            playback_av_sync::withCatchUp( request, cfg.applyCatchUp ? catchUp : 0.0, playback_fps_meter::kMaxTickFrames ), t, fps );
         pos += granted;
         if( cfg.wired )
         {
             if( catchUp > 0.0 )
             {
+                ++out.catchUps;
+                out.catchUpTimesMs.push_back( t );
+                out.catchUpCauses.push_back( tickDecision.cause );
                 settleFrame = static_cast<int>( std::floor( pos + 1e-9 ) );
                 settleArmed = true;
                 settleAppliedMs = t;
@@ -168,9 +182,8 @@ SimResult simulate( const SimConfig &cfg )
         dispatch( t );
     };
 
-    auto present = [&]( double t )
+    auto present = [&]( double t, int renderFrame )
     {
-        rendering = false;
         guard.notePresent( t, fps );
         const double stamp = t + ( cfg.presentStampJitterMs ? cfg.presentStampJitterMs( presentCount ) : 0.0 );
         PresentRecord rec;
@@ -204,7 +217,6 @@ SimResult simulate( const SimConfig &cfg )
                 ++out.resyncs;
                 out.resyncTimesMs.push_back( stamp );
             }
-            else if( rec.decision.action == Action::CatchUpVideo ) ++out.catchUps;
             else if( rec.decision.action == Action::Suppressed ) ++out.suppressed;
         }
         rec.driftMs = audioFrame * periodMs + ( stamp - audioMs ) - renderFrame * periodMs;
@@ -231,7 +243,16 @@ SimResult simulate( const SimConfig &cfg )
     {
         if( rendering && t >= doneAt )
         {
-            present( t );
+            const int ready = renderFrame;
+            rendering = false;
+            if( cfg.earlyAdvance )
+            {
+                // the early advance ticks (and dispatches the next render) before the ready frame is presented
+                const bool hadPending = pendingAdvance;
+                pendingAdvance = false;
+                tick( t, hadPending );
+            }
+            present( t, ready );
             continue;
         }
         if( static_cast<long long>( t ) % 8 == 0 )
@@ -323,7 +344,7 @@ TEST( PlaybackAvSyncPolicy, R2_WiredHalfFpsPresenterStaysWithinThreeThresholdsWi
 }
 
 /* R3: a quality change mid-play: steady full fps, then one 400 ms present gap flagged as a QualityChange. */
-TEST( PlaybackAvSyncPolicy, R3_QualityChangeGapIsCaughtUpOnTheFirstPresentAfterIt )
+TEST( PlaybackAvSyncPolicy, R3_QualityChangeGapIsCaughtUpOnTheStallTick )
 {
     SimConfig cfg;
     cfg.durationMs = 8000.0;
@@ -346,18 +367,23 @@ TEST( PlaybackAvSyncPolicy, R3_QualityChangeGapIsCaughtUpOnTheFirstPresentAfterI
     const SimResult r = simulate( cfg );
     const double t = playback_av_sync::thresholdMs( cfg.fps );
     AV_CHECK( flaggedAt > 0, "flagged_at=" + fmt( flaggedAt ) );
+    double flaggedMs = 0.0;
     for( const PresentRecord &p : r.presents )
+    {
+        if( p.index == flaggedAt ) flaggedMs = p.nowMs;
         if( p.index <= flaggedAt )
             AV_CHECK( p.decision.action == Action::None, "present " + fmt( p.index ) + " acted before the change" );
-    const PresentRecord *after = nullptr;
-    for( const PresentRecord &p : r.presents )
-        if( p.index == flaggedAt + 1 ) after = &p;
-    AV_CHECK( after != nullptr, "no present after the change" );
-    AV_CHECK( after->decision.action == Action::CatchUpVideo,
-              std::string( "action=" ) + playback_av_sync::actionName( after->decision.action )
-              + " drift_ms=" + fmt( after->driftMs ) );
-    AV_CHECK( after->decision.cause == Cause::QualityChange,
-              std::string( "cause=" ) + playback_av_sync::causeName( after->decision.cause ) );
+    }
+    AV_CHECK( r.catchUpTimesMs.empty() || r.catchUpTimesMs.front() > flaggedMs, "a catch-up before the change" );
+    // the first catch-up is the stall tick's (on the pending route: the tail advance right after the slow frame's
+    // present), labelled QualityChange
+    AV_CHECK( !r.catchUpTimesMs.empty(), "no catch-up after the change" );
+    if( !r.catchUpTimesMs.empty() )
+    {
+        AV_CHECK( r.catchUpTimesMs.front() - flaggedMs < 400.0 + 30.0, "first catch-up at +" + fmt( r.catchUpTimesMs.front() - flaggedMs ) );
+        AV_CHECK( r.catchUpCauses.front() == Cause::QualityChange,
+                  std::string( "cause=" ) + playback_av_sync::causeName( r.catchUpCauses.front() ) );
+    }
     const PresentRecord *settled = nullptr;
     for( const PresentRecord &p : r.presents )
         if( !settled && p.index > flaggedAt && p.settlesCatchUp ) settled = &p;
@@ -391,10 +417,13 @@ TEST( PlaybackAvSyncPolicy, R5_IneligibleStatesNeverAct )
 {
     const double fps = kFps23976;
     const double lateMs = 500.0;   // far past the threshold
+    // the tick asks for catch-ups, the present for resyncs: neither acts when ineligible (video 500 ms late, then ahead)
     auto lateDecision = [&]( const Eligibility &e, bool anchored, Controller &c ) -> Decision
     {
         if( anchored ) c.anchor( 100, 0.0 );
-        return c.onPresent( e, 100, 100.0, lateMs, fps );
+        const Decision ahead = c.onPresent( e, 100 + 50, 100.0 + 50, lateMs, fps );   // video far ahead
+        if( ahead.action != Action::None ) return ahead;
+        return c.onTick( e, 100.0, lateMs + 1.0, fps );
     };
     std::vector<std::pair<std::string, Eligibility>> cases;
     Eligibility e;
@@ -408,6 +437,8 @@ TEST( PlaybackAvSyncPolicy, R5_IneligibleStatesNeverAct )
     e = allEligible(); e.enabled = playback_av_sync::enabledFor( "0", false, false ); cases.push_back( { "env 0", e } );
     e = allEligible(); e.enabled = playback_av_sync::enabledFor( "1", false, true ); cases.push_back( { "legacy", e } );
     e = allEligible(); e.enabled = playback_av_sync::enabledFor( nullptr, true, false ); cases.push_back( { "automation isolated", e } );
+    e = allEligible(); e.paced = false; cases.push_back( { "unpaced (A4)", e } );
+    e = allEligible(); e.audioStarted = false; cases.push_back( { "audio start failed or pending (A3)", e } );
     for( const auto &kase : cases )
     {
         Controller c;
@@ -427,14 +458,19 @@ TEST( PlaybackAvSyncPolicy, R5_IneligibleStatesNeverAct )
         c.anchor( 100, 0.0 );
         c.clearAnchor();
         AV_CHECK( !c.anchorValid(), "clearAnchor left the anchor" );
-        AV_CHECK( c.onPresent( allEligible(), 100, 100.0, lateMs, fps ).action == Action::None, "cleared anchor" );
+        AV_CHECK( c.onPresent( allEligible(), 150, 150.0, lateMs, fps ).action == Action::None, "cleared anchor (present)" );
+        AV_CHECK( c.onTick( allEligible(), 100.0, lateMs, fps ).action == Action::None, "cleared anchor (tick)" );
     }
     {
         Eligibility on = allEligible();
         on.enabled = playback_av_sync::enabledFor( "1", true, false );   // automation-isolated with env "1"
         AV_CHECK( playback_av_sync::eligible( on ), "automation isolated + env 1 must be eligible" );
         Controller c;
-        AV_CHECK( lateDecision( on, true, c ).action == Action::CatchUpVideo, "automation isolated + env 1 must act" );
+        c.anchor( 100, 0.0 );
+        AV_CHECK( c.onTick( on, 100.0, lateMs, fps ).action == Action::CatchUpVideo, "automation isolated + env 1 must catch up" );
+        Controller a;
+        a.anchor( 100, 0.0 );
+        AV_CHECK( a.onPresent( on, 150, 150.0, lateMs, fps ).action == Action::ResyncAudio, "automation isolated + env 1 must resync" );
     }
 }
 
@@ -496,22 +532,24 @@ TEST( PlaybackAvSyncPolicy, R7_ResyncStormIsRateLimitedAndIneffectiveCatchUpsEsc
         cfg.applyCatchUp = false;
         cfg.renderMs = renderHalfFps;
         const SimResult r = simulate( cfg );
+        // the catch-ups are the ticks' (taken, never applied); the first action of a present is the resync they escalate to
         std::vector<const PresentRecord *> acts;
         for( const PresentRecord &p : r.presents )
             if( p.decision.action != Action::None ) acts.push_back( &p );
-        AV_CHECK( acts.size() >= 4, "acts=" + fmt( acts.size() ) );
-        for( size_t i = 0; i < 3 && i < acts.size(); ++i )
-            AV_CHECK( acts[i]->decision.action == Action::CatchUpVideo,
-                      "act " + fmt( i ) + "=" + playback_av_sync::actionName( acts[i]->decision.action ) );
-        if( acts.size() >= 4 )
+        AV_CHECK( !acts.empty(), "no present acted" );
+        if( !acts.empty() )
         {
-            AV_CHECK( acts[3]->decision.action == Action::ResyncAudio,
-                      std::string( "act 3=" ) + playback_av_sync::actionName( acts[3]->decision.action ) );
-            AV_CHECK( acts[3]->decision.cause == Cause::Ineffective,
-                      std::string( "cause=" ) + playback_av_sync::causeName( acts[3]->decision.cause ) );
+            AV_CHECK( acts[0]->decision.action == Action::ResyncAudio,
+                      std::string( "first act=" ) + playback_av_sync::actionName( acts[0]->decision.action ) );
+            AV_CHECK( acts[0]->decision.cause == Cause::Ineffective,
+                      std::string( "cause=" ) + playback_av_sync::causeName( acts[0]->decision.cause ) );
+            int before = 0;
+            for( double at : r.catchUpTimesMs )
+                if( at < acts[0]->nowMs ) ++before;
+            AV_CHECK( before == playback_av_sync::kMaxIneffectiveCatchUps, "catch-ups before the first resync=" + fmt( before ) );
         }
-        if( acts.size() >= 5 )
-            AV_CHECK( acts[4]->decision.action != Action::ResyncAudio || acts[4]->nowMs - acts[3]->nowMs >= playback_av_sync::kMinAudioResyncIntervalMs,
+        if( acts.size() >= 2 )
+            AV_CHECK( acts[1]->decision.action != Action::ResyncAudio || acts[1]->nowMs - acts[0]->nowMs >= playback_av_sync::kMinAudioResyncIntervalMs,
                       "a second resync followed at once" );
         for( size_t i = 0; i < r.resyncTimesMs.size(); ++i )
         {
@@ -568,18 +606,21 @@ TEST( PlaybackAvSyncPolicy, R8_NoDoubleCorrectionAndNoPingPong )
         }
     }
     {
-        // directly: a pending catch-up blocks a second one, and a taken one blocks until it settles
+        // directly: a catch-up is taken once; a present never asks for another; the next tick measures from the
+        // timeline the catch-up moved, so it does not repeat it
         const double fps = kFps23976;
         Controller c;
         c.anchor( 100, 0.0 );
-        const Decision first = c.onPresent( allEligible(), 100, 100.2, 500.0, fps );
+        const Decision first = c.onTick( allEligible(), 100.2, 500.0, fps );
         ASSERT_TRUE( first.action == Action::CatchUpVideo );
-        ASSERT_TRUE( c.onPresent( allEligible(), 100, 100.2, 510.0, fps ).action == Action::None );
         const double frames = c.takeCatchUpFrames();
         ASSERT_TRUE( frames > 0.0 );
         ASSERT_EQ( 0.0, c.takeCatchUpFrames() );
-        c.noteCatchUpApplied( 100.2 + frames, 520.0 );
+        c.noteCatchUpApplied( 100.2 + frames, 500.0 );
         ASSERT_TRUE( c.onPresent( allEligible(), 101, 100.2 + frames, 530.0, fps ).action == Action::None );   // still settling
+        // 20 ms later the timeline has also moved by its own request (20 ms of frames)
+        ASSERT_TRUE( c.onTick( allEligible(), 100.2 + frames + 20.0 * fps / 1000.0, 520.0, fps ).action == Action::None );
+        ASSERT_EQ( 0.0, c.takeCatchUpFrames() );
     }
 }
 
@@ -619,15 +660,19 @@ TEST( PlaybackAvSyncPolicy, R9_EnvMatrixThresholdsAndNonFiniteInputs )
     {
         Controller c;
         c.anchor( 100, 0.0 );
-        AV_CHECK( c.onPresent( allEligible(), 100, 100.0, 500.0, fps ).action == Action::None, "fps=" + fmt( fps ) );
+        AV_CHECK( c.onPresent( allEligible(), 150, 150.0, 500.0, fps ).action == Action::None, "fps=" + fmt( fps ) );
+        AV_CHECK( c.onTick( allEligible(), 100.0, 500.0, fps ).action == Action::None, "tick fps=" + fmt( fps ) );
         AV_CHECK( c.takeCatchUpFrames() == 0.0, "fps=" + fmt( fps ) );
     }
     {
         Controller c;
         c.anchor( 100, 0.0 );
-        AV_CHECK( c.onPresent( allEligible(), 100, 100.0, nan, kFps23976 ).action == Action::None, "now nan" );
-        AV_CHECK( c.onPresent( allEligible(), 100, nan, 500.0, kFps23976 ).action == Action::None, "timeline nan" );
-        AV_CHECK( c.onPresent( allEligible(), 100, inf, 500.0, kFps23976 ).action == Action::None, "timeline inf" );
+        AV_CHECK( c.onPresent( allEligible(), 150, 150.0, nan, kFps23976 ).action == Action::None, "now nan" );
+        AV_CHECK( c.onPresent( allEligible(), 150, nan, 500.0, kFps23976 ).action == Action::None, "timeline nan" );
+        AV_CHECK( c.onPresent( allEligible(), 150, inf, 500.0, kFps23976 ).action == Action::None, "timeline inf" );
+        AV_CHECK( c.onTick( allEligible(), 100.0, nan, kFps23976 ).action == Action::None, "tick now nan" );
+        AV_CHECK( c.onTick( allEligible(), nan, 500.0, kFps23976 ).action == Action::None, "tick timeline nan" );
+        AV_CHECK( c.onTick( allEligible(), -inf, 500.0, kFps23976 ).action == Action::None, "tick timeline -inf" );
         AV_CHECK( c.takeCatchUpFrames() == 0.0, "a non-finite input queued frames" );
         c.anchor( 100, nan );
         AV_CHECK( !c.anchorValid(), "a non-finite anchor is not an anchor" );
@@ -636,9 +681,21 @@ TEST( PlaybackAvSyncPolicy, R9_EnvMatrixThresholdsAndNonFiniteInputs )
         // the catch-up is bounded by kMaxCatchUpMs
         Controller c;
         c.anchor( 100, 0.0 );
-        const Decision d = c.onPresent( allEligible(), 100, 100.0, 60000.0, kFps23976 );
+        const Decision d = c.onTick( allEligible(), 100.0, 60000.0, kFps23976 );
         ASSERT_TRUE( d.action == Action::CatchUpVideo );
         ASSERT_TRUE( d.catchUpFrames <= playback_av_sync::kMaxCatchUpMs * kFps23976 / 1000.0 + 1e-9 );
+    }
+    {
+        // A7: the request with its catch-up never passes the tick's request bound; a bad catch-up adds nothing
+        using playback_av_sync::withCatchUp;
+        const double bound = playback_fps_meter::kMaxTickFrames;
+        ASSERT_EQ( bound, withCatchUp( bound, 9.0, bound ) );
+        ASSERT_EQ( bound, withCatchUp( bound - 2.0, 9.0, bound ) );
+        ASSERT_EQ( 10.0, withCatchUp( 1.0, 9.0, bound ) );
+        ASSERT_EQ( 1.0, withCatchUp( 1.0, nan, bound ) );
+        ASSERT_EQ( 1.0, withCatchUp( 1.0, inf, bound ) );
+        ASSERT_EQ( 1.0, withCatchUp( 1.0, -3.0, bound ) );
+        ASSERT_EQ( 0.0, withCatchUp( 0.0, 0.0, bound ) );
     }
     {
         // the catch-up log coalescer: one line per interval, carrying the catch-ups it stands for
@@ -650,6 +707,29 @@ TEST( PlaybackAvSyncPolicy, R9_EnvMatrixThresholdsAndNonFiniteInputs )
         ASSERT_FALSE( log.note( 900.0, &n ) );
         ASSERT_TRUE( log.note( 1000.0, &n ) );
         ASSERT_EQ( 3, n );
+        // A11: a non-finite stamp never logs nor poisons the interval
+        ASSERT_FALSE( log.note( nan, &n ) );
+        ASSERT_FALSE( log.note( 1001.0, nullptr ) );
+        ASSERT_TRUE( log.note( 2000.0, &n ) );
+        ASSERT_EQ( 3, n );
+    }
+    {
+        // A10: a landing of 110.9999999995 shows frame 110 (the slider truncates): the present of 110 settles it
+        Controller c;
+        c.anchor( 100, 0.0 );
+        ASSERT_TRUE( c.onTick( allEligible(), 100.0, 400.0, 25.0 ).action == Action::CatchUpVideo );
+        c.takeCatchUpFrames();
+        c.noteCatchUpApplied( 110.9999999995, 420.0 );
+        ASSERT_TRUE( c.settling() );
+        c.onPresent( allEligible(), 110, 110.9999999995, 440.0, 25.0 );
+        ASSERT_FALSE( c.settling() );
+        Controller m;   // and a huge landing never converts out of range
+        m.anchor( 100, 0.0 );
+        m.onTick( allEligible(), 100.0, 400.0, 25.0 );
+        m.takeCatchUpFrames();
+        m.noteCatchUpApplied( std::numeric_limits<double>::max(), 420.0 );
+        m.onPresent( allEligible(), 110, 110.0, 440.0, 25.0 );
+        ASSERT_TRUE( m.settling() );
     }
     ASSERT_TRUE( std::string( playback_av_sync::actionName( Action::CatchUpVideo ) ) == "catch_up_video" );
     ASSERT_TRUE( std::string( playback_av_sync::actionName( Action::ResyncAudio ) ) == "resync_audio" );
@@ -680,8 +760,8 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
                                           QStringLiteral( "void MainWindow::showPerformanceProfilingDialog( void )" ) );
     ASSERT_FALSE( handling.isEmpty() );
     ASSERT_EQ( 1, handling.count( QStringLiteral(
-        "m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ) + "
-        "( playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames() ), paceNowMs, playbackPaceGuardFps() )," ) ) );
+        "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), "
+        "playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() )," ) ) );
     ASSERT_EQ( 1, handling.count( QStringLiteral( "m_avSync.takeCatchUpFrames()" ) ) );
     ASSERT_EQ( 1, handling.count( QStringLiteral( "m_avSync.noteCatchUpApplied( m_newPosDropMode, paceNowMs );" ) ) );
     ASSERT_TRUE( handling.indexOf( QStringLiteral( "m_avSync.noteCatchUpApplied(" ) )
@@ -716,4 +796,123 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
     ASSERT_TRUE( smokeTail > smokeAt && smokeTail - smokeAt < 200 );
     // and it is not folded into the summary's .arg chain
     ASSERT_FALSE( source.contains( QStringLiteral( "playback_smoke.summary session=%1 reason=%2 elapsed_ms=%3 av_sync" ) ) );
+}
+
+/* R11 (adversary A1 on 5a8f73b3): drawFrameReady ticks its early advance BEFORE it presents the ready frame, so the
+ * tick that holds a stall's credit runs before that frame's present. The catch-up must be decided on that very tick
+ * (not at the next present), or the guard forfeits the stall and the next tick only has two frames of credit. */
+TEST( PlaybackAvSyncPolicy, R11_EarlyAdvanceOrderRepaysAQualityStallOnTheStallTick )
+{
+    SimConfig cfg;
+    cfg.earlyAdvance = true;
+    cfg.durationMs = 8000.0;
+    int flaggedAt = -1;
+    double flaggedMs = 0.0;
+    bool slowNext = false;
+    cfg.renderMs = [&]( int ) -> double
+    {
+        if( slowNext ) { slowNext = false; return 400.0; }
+        return 20.0;
+    };
+    cfg.afterPresent = [&]( int n, double nowMs, Controller &c )
+    {
+        if( flaggedAt < 0 && nowMs >= 4000.0 )
+        {
+            flaggedAt = n;
+            flaggedMs = nowMs;
+            c.noteDiscontinuity( Cause::QualityChange );
+            slowNext = true;
+        }
+    };
+    const SimResult r = simulate( cfg );
+    const double t = playback_av_sync::thresholdMs( cfg.fps );
+    AV_CHECK( flaggedAt > 0, "flagged_at=" + fmt( flaggedAt ) );
+    // the stall tick itself (the first catch-up after the flag) takes it, not a tick a frame later
+    double firstCatchUpMs = -1.0;
+    for( double at : r.catchUpTimesMs )
+        if( firstCatchUpMs < 0.0 && at > flaggedMs ) firstCatchUpMs = at;
+    AV_CHECK( firstCatchUpMs > 0.0, "no catch-up after the stall" );
+    AV_CHECK( firstCatchUpMs - flaggedMs < 400.0 + 60.0, "first catch-up at +" + fmt( firstCatchUpMs - flaggedMs ) + " ms" );
+    const PresentRecord *settled = nullptr;
+    double lateMax = 0.0;
+    for( const PresentRecord &p : r.presents )
+    {
+        if( !settled && p.index > flaggedAt && p.settlesCatchUp ) settled = &p;
+        if( p.nowMs >= flaggedMs + 1000.0 && std::fabs( p.driftMs ) > lateMax ) lateMax = std::fabs( p.driftMs );
+    }
+    AV_CHECK( settled != nullptr, "the catch-up never settled" );
+    if( settled ) AV_CHECK( std::fabs( settled->driftMs ) < t, "settled drift_ms=" + fmt( settled->driftMs ) );
+    AV_CHECK( lateMax < t, "drift a second after the stall: max_abs_drift_ms=" + fmt( lateMax ) );
+    AV_CHECK( r.resyncs == 0, "resyncs=" + fmt( r.resyncs ) );
+}
+
+/* R12 (adversary A2 on 5a8f73b3): a catch-up is only ever applied by a tick that is itself eligible: a request computed
+ * before Audio Output went off (or a seek raised a pending sync) is never taken afterwards. */
+TEST( PlaybackAvSyncPolicy, R12_NoCatchUpOutlivesItsEligibility )
+{
+    const double fps = 25.0;
+    Controller c;
+    c.anchor( 100, 0.0 );
+    c.onPresent( allEligible(), 100, 100.0, 400.0, fps );   // 400 ms late
+    Eligibility audioOff = allEligible();
+    audioOff.audioOutput = false;
+    c.onPresent( audioOff, 101, 101.0, 440.0, fps );
+    AV_CHECK( c.takeCatchUpFrames() == 0.0, "a stale catch-up survived Audio Output going off" );
+    Controller s;
+    s.anchor( 100, 0.0 );
+    s.onPresent( allEligible(), 100, 100.0, 400.0, fps );
+    Eligibility seekPending = allEligible();
+    seekPending.syncPending = true;
+    s.onPresent( seekPending, 500, 500.0, 440.0, fps );
+    AV_CHECK( s.takeCatchUpFrames() == 0.0, "a stale catch-up survived a seek's pending sync" );
+    // the tick path: a catch-up queued by one tick and not taken is gone at the next tick, eligible or not
+    Controller k;
+    k.anchor( 100, 0.0 );
+    AV_CHECK( k.onTick( allEligible(), 100.0, 400.0, fps ).action == Action::CatchUpVideo, "tick did not catch up" );
+    AV_CHECK( k.onTick( audioOff, 101.0, 440.0, fps ).action == Action::None, "ineligible tick acted" );
+    AV_CHECK( k.takeCatchUpFrames() == 0.0, "a stale tick catch-up survived Audio Output going off" );
+    Controller j;
+    j.anchor( 100, 0.0 );
+    j.onTick( allEligible(), 100.0, 400.0, fps );
+    j.onTick( seekPending, 500.0, 440.0, fps );
+    AV_CHECK( j.takeCatchUpFrames() == 0.0, "a stale tick catch-up survived a seek" );
+}
+
+/* R13 (adversary A3, A4, A5, A6, A7 on 5a8f73b3): the MainWindow / AudioPlayback wiring that closes them. */
+TEST( PlaybackAvSyncPolicy, R13_AdversaryWiringClosures )
+{
+    const QString source = sourceFile( "platform/qt/MainWindow.cpp" );
+    const QString eligibility = bodyBetween( source, QStringLiteral( "playback_av_sync::Eligibility MainWindow::playbackAvSyncEligibility( void )" ),
+                                             QStringLiteral( "\n}\n" ) );
+    // A4: the guard must be a real ceiling: an unpaced run (pace 0: grant returns any request) is ineligible
+    AV_CHECK( eligibility.contains( QStringLiteral( "e.paced = playbackPaceGuardFps() > 0.0;" ) ), "A4 paced" );
+    // A3: no clock from an audio start that failed (or has not completed): the start report says so
+    AV_CHECK( eligibility.contains( QStringLiteral( "m_pAudioPlayback->startReport()" ) ), "A3 start report" );
+    AV_CHECK( eligibility.contains( QStringLiteral( "\"failed\"" ) ), "A3 failed sink" );
+    // A7: the request plus the catch-up stays inside the tick's request bound
+    const QString handling = bodyBetween( source, QStringLiteral( "void MainWindow::playbackHandling(int timeDiff)" ),
+                                          QStringLiteral( "void MainWindow::showPerformanceProfilingDialog( void )" ) );
+    AV_CHECK( handling.contains( QStringLiteral( "playback_av_sync::withCatchUp(" ) ), "A7 bounded request" );
+    AV_CHECK( handling.contains( QStringLiteral( "playback_fps_meter::kMaxTickFrames" ) ), "A7 bound" );
+    // A1/A2: the catch-up is decided by the tick that takes it
+    const int onTickAt = handling.indexOf( QStringLiteral( "m_avSync.onTick(" ) );
+    AV_CHECK( onTickAt >= 0 && onTickAt < handling.indexOf( QStringLiteral( "m_avSync.takeCatchUpFrames()" ) ), "A1 onTick before take" );
+    // A5: the catch-up frames booked are the share the guard granted (after the tick), and an audio resync is booked
+    // where the consumer applies it
+    AV_CHECK( handling.contains( QStringLiteral( "noteAvSyncAction( avSyncTick," ) )
+              && handling.contains( QStringLiteral( "grantedDropFrames - avSyncRequestFrames" ) )
+              && handling.indexOf( QStringLiteral( "noteAvSyncAction( avSyncTick," ) ) > handling.indexOf( QStringLiteral( "const double grantedDropFrames" ) ),
+              "A5 applied frames after the grant" );
+    const QString note = bodyBetween( source, QStringLiteral( "void MainWindow::noteAvSyncAction(" ), QStringLiteral( "\n}\n" ) );
+    AV_CHECK( note.contains( QStringLiteral( "m_avSyncCatchUpFramesSum += appliedCatchUpFrames;" ) ), "A5 booked share" );
+    AV_CHECK( note.contains( QStringLiteral( "if( !( appliedCatchUpFrames > 0.0 ) ) return;" ) ), "A5 refused catch-up not booked" );
+    const QString finish = bodyBetween( source, QStringLiteral( "void MainWindow::finishPresentedFrame(" ),
+                                        QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
+    AV_CHECK( !finish.contains( QStringLiteral( "++m_avSyncAudioResyncs" ) ), "A5 resync booked at the request" );
+    const int overlayAt = source.indexOf( QStringLiteral( "const double overlay_start = mlv_stage_timing_now();" ) );
+    const QString consumer = source.mid( overlayAt, source.indexOf( QStringLiteral( "drawFrameNumberLabel( static_cast<int>(displayFrame) );" ), overlayAt ) - overlayAt );
+    AV_CHECK( consumer.contains( QStringLiteral( "++m_avSyncAudioResyncs" ) ), "A5 resync booked where applied" );
+    // A6: the worker re-checks its session right before the handover, so a stop posted during a slow reopen wins
+    const QString audio = sourceFile( "platform/qt/AudioPlayback.cpp" );
+    AV_CHECK( audio.contains( QStringLiteral( "m_pEngine->sync( frame, presentWallMs, [this, session]() { return m_session.isCurrent( session ); } )" ) ), "A6 session at handover" );
 }

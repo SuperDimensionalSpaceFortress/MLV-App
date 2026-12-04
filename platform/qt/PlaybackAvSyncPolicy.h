@@ -10,11 +10,13 @@
  * warm-up of a new quality, an Auto quality change, a scale change, a sustained under-pace) is forfeited by the video
  * while the audio runs on: the owner hears the audio drift ahead of the picture.
  *
- * At every present (before the audio consumer, so a resync it asks for is applied in the same present, and before the
- * tick that follows it) the Controller measures the drift = audio timeline - frameMs(displayFrame) (positive: the video
- * is late) against a threshold of 1.5 frames (45 ms floor, so frame truncation and present jitter never trigger it):
- *  - video late  -> CatchUpVideo: the next drop-frame tick adds the missing frames to its request INSIDE the pace guard's
- *                   grant (the guard stays the ceiling; it is never bypassed), so the timeline jumps to where the audio is.
+ * The drift = audio timeline - frameMs(shown frame) (positive: the video is late) is held against a threshold T of 1.5
+ * frames (45 ms floor, so frame truncation and present jitter never trigger it), at two points:
+ *  - the drop-frame tick, right before its grant (Controller::onTick): it is the tick that holds the credit a stall
+ *    accrued (on drawFrameReady's early advance it runs BEFORE the ready frame's present), so it decides
+ *  - video late  -> CatchUpVideo: this tick adds the missing frames to its request INSIDE the pace guard's grant (the
+ *                   guard stays the ceiling; it is never bypassed), so the timeline jumps to where the audio is.
+ *  - the present, before the audio consumer (Controller::onPresent): the drift the viewer sees; it asks for resyncs.
  *                   Hysteresis: a late-video excursion starts at T and keeps catching up until the drift is under T/2.
  *  - video ahead -> ResyncAudio: the audio is re-sought to the present frame (requestPlaybackAudioSync, the conform-gated
  *                   sole writer of m_tryToSyncAudio; the consumer applies it with its duplicate-sync memo).
@@ -107,12 +109,28 @@ struct Eligibility
     bool clipHasAudio = false;
     bool syncPending = false;
     bool fpsMatches = false;
+    // adversary A4 on 5a8f73b3: the pace guard has a positive pace, so it is a real ceiling (an unpaced run's grant
+    // returns any request unchanged)
+    bool paced = false;
+    // adversary A3 on 5a8f73b3: this Play's audio start completed and its sink did not fail (the start report): no
+    // catch-up chases the clock of an audio stream that never started
+    bool audioStarted = false;
 };
 
 inline bool eligible( const Eligibility &e )
 {
     return e.enabled && e.playing && e.audioOutput && e.dropFrame && e.conformAllowsAudio && e.clipHasAudio
-        && !e.syncPending && e.fpsMatches;
+        && !e.syncPending && e.fpsMatches && e.paced && e.audioStarted;
+}
+
+/*! adversary A7 on 5a8f73b3: the drop-frame tick's request with a catch-up added, never past \a maxFrames (the tick's
+ *  request bound, playback_fps_meter::kMaxTickFrames) and never a non-finite or negative catch-up. */
+inline double withCatchUp( double requestFrames, double catchUpFrames, double maxFrames )
+{
+    if( !std::isfinite( catchUpFrames ) || !( catchUpFrames > 0.0 ) ) return requestFrames;
+    const double room = maxFrames - requestFrames;
+    if( !( room > 0.0 ) ) return requestFrames;
+    return requestFrames + ( catchUpFrames < room ? catchUpFrames : room );
 }
 
 enum class Action { None, CatchUpVideo, ResyncAudio, Suppressed };
@@ -183,9 +201,18 @@ public:
     int anchorFrame() const { return m_anchorFrame; }
     double anchorMs() const { return m_anchorMs; }
 
-    /*! A known render discontinuity (Auto quality, scale or quality mode change): labels the next present's action. */
-    void noteDiscontinuity( Cause cause ) { m_discontinuity = cause; }
+    /*! A known render discontinuity (Auto quality, scale or quality mode change): labels the next catch-up (within
+     *  kWarmupWindowMs of the first check that sees it). */
+    void noteDiscontinuity( Cause cause )
+    {
+        m_discontinuity = cause;
+        m_discontinuitySeen = false;
+    }
 
+    /*! At a present, before the audio consumer: measures the drift the viewer sees, settles a landed catch-up, and asks
+     *  for an audio resync (video ahead by T or more; or catch-ups that did not take effect). It never asks for a
+     *  catch-up: adversary A1 on 5a8f73b3, drawFrameReady's early advance ticks BEFORE it presents the ready frame, so a
+     *  catch-up asked for here would only reach the tick after the one that holds a stall's credit (onTick decides). */
     Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps )
     {
         Decision d;
@@ -206,28 +233,20 @@ public:
         d.thresholdMs = t;
         d.driftMs = drift;
 
-        const double gapMs = m_lastPresentValid ? nowMs - m_lastPresentMs : 0.0;
+        m_lastGapMs = m_lastPresentValid ? nowMs - m_lastPresentMs : 0.0;
         m_lastPresentValid = true;
         m_lastPresentMs = nowMs;
-        const bool qualityFlag = m_discontinuity == Cause::QualityChange;
-        m_discontinuity = Cause::None;
+        noteDiscontinuitySeen( nowMs );
 
-        // A catch-up no tick took (an early-return tick: the paced or pinned hold), or one taken by a tick that never
-        // reported back, is dropped after kSettleTimeoutFrames periods; it stays counted as ineffective.
-        if( ( m_pendingFrames > 0.0 || m_taken ) && nowMs - m_pendingSinceMs >= kSettleTimeoutFrames * periodMs )
-        {
-            m_pendingFrames = 0.0;
-            m_taken = false;
-        }
         if( m_settling )
         {
-            if( displayFrame >= static_cast<int>( std::floor( m_settlePos + 1e-9 ) ) )
+            if( displayFrame >= m_settleFrame )
             {
                 // Took effect unless the drift still GREW by half a frame or more since it was asked for (the count was
                 // raised then). Under a sustained render latency of L frames the pace guard (one frame of carry, the
                 // startup wait not owed) floors the picture at about L - 1 frames behind: a catch-up that holds the line
                 // there did its job, and an audio resync would only restart the same floor.
-                if( drift < m_pendingIssueDriftMs + 0.5 * periodMs ) m_ineffective = 0;
+                if( drift < m_settleIssueDriftMs + 0.5 * periodMs ) m_ineffective = 0;
                 m_settling = false;
             }
             else if( nowMs - m_settleAppliedMs >= kSettleTimeoutFrames * periodMs )
@@ -242,34 +261,67 @@ public:
             m_ineffective = 0;
             return d;
         }
+        if( drift <= -t ) return resync( d, Cause::AudioBehind, nowMs );
+        if( drift >= t && !m_settling && m_ineffective >= kMaxIneffectiveCatchUps )
+            return resync( d, Cause::Ineffective, nowMs );
+        return d;
+    }
+
+    /*! At the drop-frame tick, immediately before its grant (adversary A1/A2 on 5a8f73b3): the tick that holds the
+     *  credit a stall accrued is the one that must repay it, and only a tick that is itself eligible may. The picture
+     *  this tick moves from is floor( \a timelinePos ) (the ready frame about to be presented on the early advance, the
+     *  frame on screen otherwise). Video late by T or more (or an open excursion still at T/2 or more): CatchUpVideo,
+     *  the frames to where the audio is now, queued for takeCatchUpFrames() in this same tick. */
+    Decision onTick( const Eligibility &e, double timelinePos, double nowMs, double fps )
+    {
+        Decision d;
+        m_pendingFrames = 0.0;   // a request no tick took is never applied later
+        if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
+         || !std::isfinite( timelinePos ) || m_taken )
+        {
+            m_excursion = false;
+            return d;
+        }
+        const double periodMs = 1000.0 / fps;
+        const double t = thresholdMs( fps );
+        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, frameIndex( timelinePos ), fps );
+        if( !std::isfinite( drift ) ) return d;
+        d.thresholdMs = t;
+        d.driftMs = drift;
+        noteDiscontinuitySeen( nowMs );
+        if( drift < t * kHysteresisFraction )
+        {
+            m_excursion = false;
+            return d;
+        }
         // The hysteresis band [T/2, T): no new excursion starts there, but a late-video excursion already open keeps
         // catching up until the drift is back under T/2. Stopping at T instead leaves every other tick of a sustained
         // under-pace with no catch-up, and the guard forfeits that tick's leftover credit: the drift creeps up again.
-        if( std::fabs( drift ) < t && !( m_excursion && drift > 0.0 ) ) return d;
-        if( drift <= -t ) return resync( d, Cause::AudioBehind, nowMs );
-
-        // the video is late by a threshold or more, or inside an open excursion
-        m_excursion = true;
-        const Cause cause = classify( qualityFlag, gapMs, nowMs, periodMs );
-        if( m_pendingFrames > 0.0 || m_taken || m_settling ) return d;   // never a second correction in flight
-        if( m_ineffective >= kMaxIneffectiveCatchUps ) return resync( d, Cause::Ineffective, nowMs );
+        if( drift < t && !m_excursion ) return d;
+        if( m_ineffective >= kMaxIneffectiveCatchUps ) return d;   // the next present asks for an audio resync
 
         double frames = audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) * fps / 1000.0 - timelinePos;
         const double maxFrames = kMaxCatchUpMs * fps / 1000.0;
         if( !std::isfinite( frames ) || frames < 0.0 ) frames = 0.0;
         if( frames > maxFrames ) frames = maxFrames;
         if( !( frames > 0.0 ) ) return d;
+        m_excursion = true;
+        const bool qualityFlag = m_discontinuity == Cause::QualityChange;
+        m_discontinuity = Cause::None;
+        const double sincePresentMs = m_lastPresentValid ? nowMs - m_lastPresentMs : 0.0;
+        d.cause = classify( qualityFlag, sincePresentMs > m_lastGapMs ? sincePresentMs : m_lastGapMs, nowMs, periodMs );
         m_pendingFrames = frames;
-        m_pendingSinceMs = nowMs;
-        m_pendingIssueDriftMs = drift;
-        ++m_ineffective;
+        // Only the first catch-up of a settle is counted and judged at the present that shows its landing; the ones a
+        // sustained under-pace asks for before that present keep the guard's credit from being forfeited.
+        m_pendingCounted = !m_settling;
+        if( m_pendingCounted ) m_pendingIssueDriftMs = drift;
+        if( m_pendingCounted ) ++m_ineffective;
         d.action = Action::CatchUpVideo;
-        d.cause = cause;
         d.catchUpFrames = frames;
         return d;
     }
 
-    /*! The drop-frame tick: the pending catch-up frames, once; else 0. */
+    /*! The drop-frame tick, inside its grant: the catch-up onTick queued in this tick, once; else 0. */
     double takeCatchUpFrames()
     {
         if( !( m_pendingFrames > 0.0 ) ) return 0.0;
@@ -279,16 +331,17 @@ public:
         return frames;
     }
 
-    /*! After the tick that took a catch-up (a no-op otherwise): arms the settle latch at the timeline position the tick
-     *  reached. The present that shows that position (or kSettleTimeoutFrames periods) settles it. */
+    /*! After the tick that took a catch-up (a no-op otherwise): arms the settle latch at the frame the tick reached. The
+     *  present that shows that frame (or kSettleTimeoutFrames periods) settles it. */
     void noteCatchUpApplied( double timelinePosAfter, double nowMs )
     {
         if( !m_taken ) return;
         m_taken = false;
-        if( !std::isfinite( timelinePosAfter ) || !std::isfinite( nowMs ) ) return;
+        if( !m_pendingCounted || !std::isfinite( timelinePosAfter ) || !std::isfinite( nowMs ) ) return;
         m_settling = true;
-        m_settlePos = timelinePosAfter;
+        m_settleFrame = frameIndex( timelinePosAfter );   // A10: the frame the slider shows (truncated, no epsilon)
         m_settleAppliedMs = nowMs;
+        m_settleIssueDriftMs = m_pendingIssueDriftMs;
     }
 
     bool catchUpPending() const { return m_pendingFrames > 0.0 || m_taken; }
@@ -297,9 +350,29 @@ public:
     bool excursion() const { return m_excursion; }
 
 private:
+    /*! The frame a timeline position shows (MainWindow truncates m_newPosDropMode), clamped into int range (A10). */
+    static int frameIndex( double pos )
+    {
+        if( !( pos > -2147483648.0 ) ) return -2147483647 - 1;
+        if( !( pos < 2147483647.0 ) ) return 2147483647;
+        return static_cast<int>( std::floor( pos ) );
+    }
+
+    void noteDiscontinuitySeen( double nowMs )
+    {
+        if( m_discontinuity == Cause::None ) return;
+        if( !m_discontinuitySeen )
+        {
+            m_discontinuitySeen = true;
+            m_discontinuitySeenMs = nowMs;
+        }
+        else if( nowMs - m_discontinuitySeenMs > kWarmupWindowMs ) m_discontinuity = Cause::None;
+    }
+
     void resetCorrection()
     {
         m_pendingFrames = 0.0;
+        m_pendingCounted = false;
         m_taken = false;
         m_settling = false;
         m_excursion = false;
@@ -318,6 +391,7 @@ private:
     Decision resync( Decision d, Cause cause, double nowMs )
     {
         d.cause = cause;
+        m_pendingFrames = 0.0;   // A12: no catch-up rides along with an audio resync
         int inWindow = 0;
         for( int i = 0; i < m_stormCount; ++i )
             if( nowMs - m_stormRing[i] < kStormWindowMs ) ++inWindow;
@@ -345,20 +419,24 @@ private:
     double m_anchorMs = 0.0;
 
     double m_pendingFrames = 0.0;
-    double m_pendingSinceMs = 0.0;
     double m_pendingIssueDriftMs = 0.0;
+    bool m_pendingCounted = false;
     bool m_taken = false;
 
     bool m_settling = false;
-    double m_settlePos = 0.0;
+    int m_settleFrame = 0;
     double m_settleAppliedMs = 0.0;
+    double m_settleIssueDriftMs = 0.0;
 
     bool m_excursion = false;
     int m_ineffective = 0;
     Cause m_discontinuity = Cause::None;
+    bool m_discontinuitySeen = false;
+    double m_discontinuitySeenMs = 0.0;
 
     bool m_lastPresentValid = false;
     double m_lastPresentMs = 0.0;
+    double m_lastGapMs = 0.0;
 
     bool m_lastResyncValid = false;
     double m_lastResyncMs = 0.0;
@@ -375,6 +453,7 @@ public:
     bool note( double nowMs, int *coalesced )
     {
         ++m_folded;
+        if( !std::isfinite( nowMs ) ) return false;   // A11: a non-finite stamp is folded into the next line
         if( m_logged && nowMs - m_lastLogMs < kCatchUpLogIntervalMs ) return false;
         if( coalesced ) *coalesced = m_folded;
         m_folded = 0;
