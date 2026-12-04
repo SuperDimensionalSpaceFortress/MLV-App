@@ -181,11 +181,15 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
 /* DNG-PUBLISH-RACE-HARDEN-1 r5 (opus key3 B1): the pure rule for a POSIX final that was just published by link() or by a
  * no-replace rename, any host: 0 it is this writer's file, 2 it is not shown to be. Every argument is 1 yes, 0 no, -1
  * unknown: `number_same` the final has the held file's number, `bytes_same` its bytes equal the held file's,
- * `links_rose` the held file gained a name during the link, `source_same` the partial's name still has the held file's
- * number. Some drives (sshfs, SMB with noserverino) give two names of one file two numbers, so a different number alone
- * never fails: equal bytes prove this file, different bytes prove another one. When the bytes cannot be read, a risen
- * link count together with an unchanged partial name is the proof. */
-int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, int source_same);
+ * `attrs_same` its link count, size, mode, owner and modification time equal the held file's (r7; r5 asked whether the
+ * held file's link count rose), `source_same` the partial's name still has the held file's number (-1 after a rename,
+ * which takes that name away). Some drives (sshfs, SMB with noserverino) give two names of one file two numbers, so a
+ * different number alone never fails. r7 (adversary 2c37cbc5 A1): nor do equal bytes alone prove this file, since
+ * another writer's frame has the same bytes: with a different number, only equal bytes AND equal attributes AND a
+ * partial name not shown to be another file's are this file; unreadable bytes are never proof. What stays: a file that
+ * another process makes equal in every one of these (bytes, link count, size, mode, owner, time) and puts under the
+ * final's name in the moment after the link, on a drive that numbers each name. */
+int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, int source_same);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
  * 2 = a write into the existing final fails.
@@ -223,9 +227,13 @@ int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, in
  * exFAT volume that makes the number out of the directory slot). 30 = the first write fails, the aside is linked back to
  * the final's name before the names are counted again (the count is 2), and the final's name reports a number of its
  * own during the take-away (a drive that numbers each name, as sshfs or SMB noserverino).
- * Stages 29 and 30 are r6. */
+ * Stages 29 and 30 are r6.
+ * r7 (adversary 2c37cbc5 A1, A3): 31 = as 27, and the file another process puts under the partial's name has the
+ * writer's own bytes (the test hook writes them). 32 = every checked removal of a name of the file calls the hook right
+ * after the name was shown to be this file and before it is removed (existing == new_name, as 17 and 18).
+ * r7 (A4): at 20 and 27 the final's name is left on the other file (never removed). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27, 29 and 30 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24, 27 and 29 to 32 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then

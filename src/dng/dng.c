@@ -3081,13 +3081,14 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
     return 2;
 }
 
-/* r5 (opus key3 B1): the rule (dng.h), compiled on every host. Bytes decide before the link count: a second name given to
- * the partial by another process raises the count too, so a risen count never outweighs different bytes. */
-int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, int source_same)
+/* r5 (opus key3 B1): the rule (dng.h), compiled on every host. r7 (adversary 2c37cbc5 A1): equal bytes alone are not this
+ * file (another writer's frame has the same bytes), and a risen count with unreadable bytes is not either (the final can
+ * be moved off after the link and replaced). A different number decides nothing alone; with it, only equal bytes AND
+ * equal attributes AND a partial name not shown to be another file's are this file. */
+int dngPublishedFinalOutcome(int number_same, int bytes_same, int attrs_same, int source_same)
 {
-    if(number_same == 1 || bytes_same == 1) return 0;
-    if(bytes_same == 0) return 2;
-    return links_rose == 1 && source_same == 1 ? 0 : 2;
+    if(number_same == 1) return 0;
+    return bytes_same == 1 && attrs_same == 1 && source_same != 0 ? 0 : 2;
 }
 
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
@@ -3217,17 +3218,8 @@ static wchar_t * dng_long_path_w(const char * path, size_t * full_chars)
     free(full);
     return out;
 }
-
-/* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary b8af20ff A2): 0 removed, -1 not (the caller that relies on the name being
- * gone checks it: dng_remove_name_of_file) */
-static int dng_remove_partial(const char * partial)
-{
-    wchar_t * wide = dng_long_path_w(partial, NULL);
-    int rc;
-    if(wide) { rc = _wremove(wide); free(wide); }
-    else rc = remove(partial);
-    return rc == 0 ? 0 : -1;
-}
+/* r7 (adversary 2c37cbc5 A3): Windows has no dng_remove_partial any more; dng_remove_name_of_file removes a name through
+ * the handle it checked */
 #else
 /* adversary 4c5834af A2: a partial's path is longer than its final's by the .<pid>-<n>.partial token, so a final whose
  * path fits PATH_MAX can have a partial whose path does not (ENAMETOOLONG). The partial then is addressed relative to
@@ -3636,18 +3628,26 @@ static long long dng_read_at(int fd, unsigned char * data, size_t size, long lon
 }
 
 /* r5 (opus key3 B1): whether the bytes of `path` are the held file's: 1 equal, 0 different (or `path` is not a regular
- * file), -1 when either cannot be read. Sizes are not asked: both files are read to their ends. */
-static int dng_name_has_bytes_of(const char * path, int held_fd)
+ * file), -1 when either cannot be read. Sizes are not asked: both files are read to their ends.
+ * r7 (adversary 2c37cbc5 A1): *attrs_same is whether the attributes of the file `path` opened are the held file's: link
+ * count, size, mode, owner and modification time (seconds), all of the file, not of a name, so a drive that numbers each
+ * name still reports them alike for two names of one file; -1 when either cannot be read. */
+static int dng_name_has_bytes_of(const char * path, int held_fd, int * attrs_same)
 {
+    *attrs_same = -1;
     if(held_fd < 0) return -1;
     const int fd = dng_open_for_compare(path);
     if(fd < 0) return -1;
     int same = -1;
-    struct stat st;
+    struct stat st, held_st;
     const size_t buffer_bytes = (size_t)1 << 16;
     unsigned char * buffer = (unsigned char*)malloc(2 * buffer_bytes);
     if(buffer && fstat(fd, &st) == 0)
     {
+        if(fstat(held_fd, &held_st) == 0)
+            *attrs_same = st.st_nlink == held_st.st_nlink && st.st_size == held_st.st_size
+                          && st.st_mode == held_st.st_mode && st.st_uid == held_st.st_uid
+                          && st.st_mtime == held_st.st_mtime;
         if(!S_ISREG(st.st_mode)) same = 0;
         else
         {
@@ -3668,23 +3668,26 @@ static int dng_name_has_bytes_of(const char * path, int held_fd)
 }
 
 /* r5 (opus key3 B1): whether `to`, just published from `from`, is this writer's file (dngPublishedFinalOutcome): 0 or 2.
- * Read on the held descriptor where it is readable, otherwise on `from`, while that still has this file's number. */
+ * Read on the held descriptor where it is readable, otherwise on `from`, while that still has this file's number.
+ * r7 (adversary 2c37cbc5 A1): the bytes and the attributes are read on the same descriptor. `linked` is 1 after link()
+ * (`from` must still name this file), 0 after a no-replace rename (which takes `from` away, so it is not asked). */
 static int dng_published_outcome(const char * from, const char * to, int held_fd, unsigned long long from_volume,
-                                 unsigned long long from_file, int number_same, int links_rose)
+                                 unsigned long long from_file, int number_same, int linked)
 {
     if(number_same == 1) return 0;
     unsigned long long volume = 0, file = 0;
     const int source_id = dng_name_identity(from, &volume, &file);
     const int source_same = source_id < 0 ? -1 : (source_id == 0 && volume == from_volume && file == from_file);
-    int bytes_same = dng_name_has_bytes_of(to, held_fd);
+    int attrs_same = -1;
+    int bytes_same = dng_name_has_bytes_of(to, held_fd, &attrs_same);
     if(bytes_same < 0 && source_same == 1)
     {
         const int source_fd = dng_open_for_compare(from);
         if(source_fd >= 0 && dng_fd_identity(source_fd, &volume, &file) == 0 && volume == from_volume && file == from_file)
-            bytes_same = dng_name_has_bytes_of(to, source_fd);
+            bytes_same = dng_name_has_bytes_of(to, source_fd, &attrs_same);
         if(source_fd >= 0) close(source_fd);
     }
-    return dngPublishedFinalOutcome(number_same, bytes_same, links_rose, source_same);
+    return dngPublishedFinalOutcome(number_same, bytes_same, attrs_same, linked ? source_same : -1);
 }
 #endif
 
@@ -3708,14 +3711,13 @@ static int dng_published_outcome(const char * from, const char * to, int held_fd
  * r4 (sol B2, adversary 2d3ca47a A2): and only that file is ever reported published. Windows moves it by its handle,
  * after checking that the handle is that file, so no swap of the name can matter. POSIX has no call that links or
  * renames by descriptor for an ordinary user, so `from` is checked before and `to` is read back after: 2 unless `to` is
- * that file. When `to` turns out to be another file that still has the name `from`, `to` is the name this call just gave
- * it and is removed again (that file keeps `from`); otherwise `to` is left, since it may be a final another writer
- * published meanwhile. The gap that stays needs a same-user rename of this writer's tokened name between two calls, and
- * the frame fails then too. FAT and exFAT make a file id out of the directory slot, so a swap into the same slot cannot
+ * that file. r7 (adversary 2c37cbc5 A4): `to` is then always left, since it may be a final another writer published
+ * meanwhile, even from the same partial name (r4 removed it when it shared a number with `from`). The gap that stays needs
+ * a same-user rename of this writer's tokened name between two calls, and the frame fails then too. FAT and exFAT make a file id out of the directory slot, so a swap into the same slot cannot
  * be told apart there.
  * r5 (opus key3 B1): some drives give each name of one file its own number (sshfs, SMB noserverino), so on POSIX a `to`
- * whose number differs is not refused for that alone: dng_published_outcome asks the bytes and the link count, and only a
- * `to` those do not show to be this file answers 2. held_fd is the caller's descriptor of this file (POSIX; -1 = none).
+ * whose number differs is not refused for that alone: dng_published_outcome asks the bytes, the attributes (r7: no longer
+ * the link count's rise) and the partial's name, and only a `to` those do not show to be this file answers 2. held_fd is the caller's descriptor of this file (POSIX; -1 = none).
  * r5 (fable B1): its number is read again on held_fd before each comparison. */
 static int dng_publish_no_clobber(const char * from, const char * to, unsigned long long from_volume,
                                   unsigned long long from_file, int held_fd)
@@ -3736,11 +3738,8 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     free(to_w);
     return ret;
 #else
-    long links_before = -1, links_after = -1;
-    long long held_size = -1;
     dng_refresh_identity(held_fd, &from_volume, &from_file);
     if(!dng_name_is_file(from, from_volume, from_file)) return 2; /* r4: nothing changed */
-    const int have_links = held_fd >= 0 && dng_fd_names_and_size(held_fd, &links_before, &held_size) == 0;
     if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27 || dng_replace_failure_stage == 31)
         dng_seam_add_name(from, from); /* test seam: another process takes the name `from` right before the link */
     int linked = link(from, to);
@@ -3763,24 +3762,18 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     }
     if(linked == 0)
     {
-        unsigned long long to_volume = 0, to_file = 0, left_volume = 0, left_file = 0;
+        unsigned long long to_volume = 0, to_file = 0;
         const int to_id = dng_name_identity(to, &to_volume, &to_file);
         if(to_id == 1) return 2; /* r4: another process took the final away again */
         if(dng_replace_failure_stage == 26 || dng_replace_failure_stage == 27 || dng_replace_failure_stage == 31)
             to_file++; /* test seam: the final reports a file number of its own */
         dng_refresh_identity(held_fd, &from_volume, &from_file);
-        const int links_rose = !have_links || dng_fd_names_and_size(held_fd, &links_after, &held_size) != 0
-                                   ? -1 : links_after > links_before;
         const int number_same = to_id != 0 ? -1 : (to_volume == from_volume && to_file == from_file);
-        if(dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, links_rose) != 0)
-        {
-            /* r4 (sol B2): another file was linked, or another writer replaced `to` since; only a file that still has
-             * the name `from` was linked here */
-            if(to_id == 0 && dng_name_identity(from, &left_volume, &left_file) == 0 && left_volume == to_volume
-               && left_file == to_file)
-                dng_remove_name_of_file(to, to_volume, to_file);
-            return 2;
-        }
+        /* r4 (sol B2): another file was linked, or another writer replaced `to` since. r7 (adversary 2c37cbc5 A4): `to`
+         * is left as it is. That the file under `to` also has the name `from` does not show that this call made `to`:
+         * another writer can publish its own file from that same partial name (its process reused the name after this
+         * file was moved off it), and removing `to` would delete that writer's published final. */
+        if(dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 1) != 0) return 2;
         /* r2 (adversary 5d26a69f A1): `from` goes here, so every path consumes it. r3 (adversary b8af20ff A2): and that
          * is checked: removed while it still names the published file, retried, and 4 when it cannot be shown gone.
          * r3 (adversary 7c02dc03 A2): bound to the identity known before the link, never one read after it. */
@@ -3806,7 +3799,7 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
         if(to_id == 1) return 2;
         dng_refresh_identity(held_fd, &from_volume, &from_file);
         const int number_same = to_id != 0 ? -1 : (to_volume == from_volume && to_file == from_file);
-        return dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, -1);
+        return dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, 0);
     }
     return 2;
 #endif
@@ -4031,9 +4024,53 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
  * r3 (adversary 7c02dc03 A1): the name is asked BEFORE every removal, so a file another process put under the name
  * (after moving this one away) is never removed. One gap stays: a swap between that check and the unlink, which POSIX
  * offers no call to close (there is no unlink-if-this-file); it needs a same-user process renaming this writer's own
- * tokened name at that instant. */
+ * tokened name at that instant.
+ * r7 (adversary 2c37cbc5 A3): Windows closes that gap. The name is opened with DELETE access and without delete sharing,
+ * the identity is read on that handle, and the name is removed through it (FileDispositionInfo): while the handle is open
+ * no other process can rename or delete the file, so the name removed is the name checked. A name another process holds
+ * open with delete access cannot be opened so: it is retried, and then left (1). */
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file)
 {
+#if defined(_WIN32) || defined(__WIN32)
+    for(int attempt = 0; attempt < 8; attempt++)
+    {
+        wchar_t * path_w = dng_long_path_w(path, NULL);
+        if(!path_w) return 1;
+        const HANDLE h = CreateFileW(path_w, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        const DWORD open_error = GetLastError();
+        free(path_w);
+        if(h == INVALID_HANDLE_VALUE)
+        {
+            if(open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND) return 0; /* gone */
+            if(open_error == ERROR_SHARING_VIOLATION || open_error == ERROR_ACCESS_DENIED) continue;
+            return 1; /* cannot tell */
+        }
+        unsigned long long volume = 0, file = 0;
+        if(dng_handle_identity(h, &volume, &file) != 0)
+        {
+            CloseHandle(h);
+            return 1; /* cannot tell */
+        }
+        if(volume != id_volume || file != id_file)
+        {
+            CloseHandle(h);
+            return 0; /* another file's name: never this writer's to remove */
+        }
+        if(dng_replace_failure_stage == 32) /* test seam: another process swaps its own file onto the name right now */
+            dng_seam_add_name(path, path);
+        int removed = -1;
+        if(dng_replace_failure_stage != 16 && dng_replace_failure_stage != 25) /* test seam: fails without effect */
+        {
+            FILE_DISPOSITION_INFO disposition;
+            disposition.DeleteFile = TRUE;
+            if(SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) removed = 0;
+        }
+        CloseHandle(h); /* the name goes with the last handle */
+        if(removed == 0) return 0;
+    }
+    return 1;
+#else
     for(int attempt = 0; attempt < 8; attempt++)
     {
         unsigned long long volume = 0, file = 0;
@@ -4053,6 +4090,7 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         if(removed == 0) return 0;
     }
     return 1;
+#endif
 }
 
 /* DNG-PUBLISH-RACE-HARDEN-1 r1 (adversary 550fbb1f A1; 2a283ffb A1-A3): after a failed rewrite, takes the final's own
