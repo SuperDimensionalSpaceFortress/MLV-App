@@ -8,6 +8,7 @@
 #include "BatchResume.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
+#include "RawLevelsValidator.h"
 #include "ReceiptGradeApplier.h"
 #include "WorkerThreadCount.h"
 #include "BatchRenderStageTiming.h"
@@ -758,7 +759,8 @@ int BatchRunner::exportRenderedVideoFile(
 
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
-    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
+    const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
 
     /* Look Assist, in the same state and on the same clip-wide anchor frame CDNG analyses
      * (exportSingleFile), so both routes reach the same verdict. Look Assist writes its
@@ -2164,7 +2166,8 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * Must happen AFTER resume logic (which needs raw mlvObject state for
      * video_index scanning) but BEFORE the export call. */
     knowReceiptStrings( receipt, mlvPath ); /* F5: the dark-frame warnings ReceiptApplier prints */
-    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject );
+    const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
 
     /* Analyze the ORIGINAL cut-in frame, NOT effectiveCutIn: --resume advances
      * effectiveCutIn past already-exported frames, and Look Assist defaults are

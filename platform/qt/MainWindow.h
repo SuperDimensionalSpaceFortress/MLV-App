@@ -31,6 +31,7 @@
 #include <QItemSelectionModel>
 #include <QToolButton>
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
+#include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
@@ -2501,6 +2502,14 @@ private:
     uint16_t autoCorrectRawWhiteLevel( void );
     uint16_t restrictedLosslessDualIsoOutputWhiteLevel( void );
     void applyRawLevelsAutoFix( void );
+    // RAW-LEVELS-AUTO-DETECT-1: thin GUI shims over src/batch/RawLevelsValidator
+    rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
+    void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
+    void markActiveRawLevelsSource( int source );
+    void autoFixRawLevelsForRows( const QList<int> &rows );
+    void revertRawLevelsForRows( const QList<int> &rows );
+    QList<int> rawLevelsSelectedRows( void );
+    void setupRawLevelsActions( void );
     QRecentFilesMenu *m_pRecentFilesMenu;
     void selectDebayerAlgorithm( void );
     void enableCreativeAdjustments( bool enable );

@@ -1,0 +1,278 @@
+// RAW-LEVELS-AUTO-DETECT-1: the RAW levels validate-and-fix step on the committed fixture ONLY
+// (tests/fixtures/clips/tiny_dual_iso.mlv). Header rewrites and range compression happen in memory / through the reader
+// seam; the file is never rewritten.
+#include "../common/minitest.h"
+#include "mlv_pipeline_fixture.h"
+#include "../../src/batch/BatchContext.h"
+#include "../../src/batch/RawLevelsValidator.h"
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptSafety.h"
+
+#include <QString>
+#include <QtGlobal>
+
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
+namespace
+{
+
+void printClip( const char *tag, mlvObject_t *video )
+{
+    std::printf( "[raw-levels] %s videoClass=0x%x bpp=%d header=%d/%d frames=%u res=%dx%d diso_validity=%d rawi_blocks=%u\n",
+                 tag, video->MLVI.videoClass, getMlvBitdepth( video ), getMlvOriginalBlackLevel( video ),
+                 getMlvOriginalWhiteLevel( video ), getMlvFrames( video ), video->RAWI.xRes, video->RAWI.yRes,
+                 llrpGetDualIsoValidity( video ), video->rawi_block_count );
+}
+
+/* The fixture's own frames range-compressed from [header black, header white] onto [2048, 6000] with a clipping patch at
+ * 6000 (the top-left 8 % of rows), as a restricted LJ92 clip with a wrong 2174/16200 header would read. */
+rawlevels::FrameReader compressedReader( mlvObject_t *video, int fromBlack, int fromWhite )
+{
+    return [video, fromBlack, fromWhite]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        if( getMlvRawFrameUint16Uncached( video, frame, buf ) != 0 ) return false;
+        const int w = video->RAWI.xRes;
+        const int h = video->RAWI.yRes;
+        const double scale = ( 6000.0 - 2048.0 ) / std::max( 1, fromWhite - fromBlack );
+        for( int y = 0; y < h; ++y )
+        {
+            for( int x = 0; x < w; ++x )
+            {
+                uint16_t &v = buf[static_cast<size_t>( y ) * w + x];
+                if( y < h * 8 / 100 ) { v = 6000; continue; }
+                const double mapped = 2048.0 + ( static_cast<int>( v ) - fromBlack ) * scale;
+                v = static_cast<uint16_t>( qBound( 1.0, mapped, 5990.0 ) );
+            }
+        }
+        return true;
+    };
+}
+
+void rewriteHeader( mlvObject_t *video, int black, int white, bool lj92 )
+{
+    video->RAWI.raw_info.black_level = black;
+    video->RAWI.raw_info.white_level = white;
+    video->original_black_level = black;
+    video->original_white_level = white;
+    if( lj92 ) video->MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_LJ92;
+}
+
+}
+
+TEST(RawLevelsPipeline, P1_FixtureAsIsIsUntouched)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    printClip( "P1", video );
+    const int headerBlack = getMlvOriginalBlackLevel( video );
+    const int headerWhite = getMlvOriginalWhiteLevel( video );
+
+    ReceiptSettings receipt;
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    std::printf( "[raw-levels] P1 receipt=%d/%d source=%d verdict=%s\n", receipt.rawBlack(), receipt.rawWhite(),
+                 receipt.rawLevelsSource(), receipt.rawLevelsVerdict().toLatin1().constData() );
+    ASSERT_EQ( 1, receipt.rawLevelsSource() );
+    ASSERT_FALSE( receipt.rawLevelsVerdict().contains( QStringLiteral( "corrected" ) ) );
+    ASSERT_EQ( headerBlack * 10, receipt.rawBlack() );
+    ASSERT_EQ( headerWhite, receipt.rawWhite() );
+    ASSERT_EQ( headerBlack, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_EQ( headerWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+}
+
+TEST(RawLevelsPipeline, P2_WrongHeaderIsCorrectedAndTheRestrictedPathEngages)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    const int realBlack = getMlvOriginalBlackLevel( video );
+    const int realWhite = getMlvOriginalWhiteLevel( video );
+    const bool fixtureIsLj92 = ( video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 ) != 0;
+    const rawlevels::FrameReader reader = compressedReader( video, realBlack, realWhite );
+
+    rewriteHeader( video, 2174, 16200, true );
+    ReceiptSettings receipt;
+    const rawlevels::Resolution r =
+        rawlevels::resolveReceiptRawLevels( &receipt, video, rawlevels::importPolicy( true ), reader );
+    std::printf( "[raw-levels] P2 %s\n", rawlevels::formatRawLevelsFields( r ).toLatin1().constData() );
+    ASSERT_EQ( 1, receipt.rawLevelsSource() );
+    ASSERT_EQ( 20480, receipt.rawBlack() );
+    ASSERT_TRUE( receipt.rawWhite() >= 5990 && receipt.rawWhite() <= 6000 );
+
+    // The restricted-lossless path keys on the LJ92 class and the white IN EFFECT (llrawproc reads raw_info.white_level):
+    // with the validated white applied it is < 15000, with the wrong header it was not.
+    ASSERT_TRUE( getMlvWhiteLevel( video ) >= 15000 );
+    if( !fixtureIsLj92 ) video->MLVI.videoClass &= ~MLV_VIDEO_CLASS_FLAG_LJ92; // never decode a non-LJ92 payload as LJ92
+    receipt.setDualIso( 1 );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), nullptr );
+    ASSERT_EQ( 2048, static_cast<int>( getMlvBlackLevel( video ) ) );
+    ASSERT_TRUE( getMlvWhiteLevel( video ) >= 5990 && getMlvWhiteLevel( video ) <= 6000 );
+    ASSERT_TRUE( getMlvWhiteLevel( video ) < 15000 );
+    if( fixtureIsLj92 && llrpGetDualIsoValidity( video ) == DISO_VALID )
+    {
+        const int inputWhite = getMlvWhiteLevel( video );
+        (void)fixture.renderFrame16( 0 );
+        std::printf( "[raw-levels] P2 published dng_white_level=%d input white=%d\n",
+                     video->llrawproc->dng_white_level, inputWhite );
+        ASSERT_TRUE( video->llrawproc->dng_white_level > inputWhite );
+    }
+    else
+    {
+        std::printf( "[raw-levels] P2 render leg skipped: fixture lj92=%d diso_validity=%d\n",
+                     fixtureIsLj92 ? 1 : 0, llrpGetDualIsoValidity( video ) );
+    }
+}
+
+TEST(RawLevelsPipeline, P3_DefaultReaderIsTheUncachedUnpackNotLlrawproc)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    mlvObject_t *video = fixture.video();
+    const size_t pixels = static_cast<size_t>( video->RAWI.xRes ) * video->RAWI.yRes;
+    std::vector<uint16_t> viaReader( pixels, 0 );
+    std::vector<uint16_t> uncached( pixels, 0 );
+    std::vector<uint16_t> processed( pixels, 0 );
+    ASSERT_TRUE( rawlevels::defaultReader( video )( 0, viaReader.data() ) );
+    ASSERT_EQ( 0, getMlvRawFrameUint16Uncached( video, 0, uncached.data() ) );
+    ASSERT_TRUE( viaReader == uncached );
+    // with dual ISO processing on, llrawproc's output differs from the unpack the validator reads
+    llrpSetDualIsoMode( video, 1 );
+    llrpSetFixRawMode( video, 1 );
+    int bitShift = 0;
+    getMlvRawFrameProcessedUint16( video, 0, processed.data(), &bitShift );
+    if( llrpGetDualIsoValidity( video ) == DISO_VALID ) ASSERT_TRUE( processed != viaReader );
+    // and the decode counter sees the validator's reads as direct (uncached) decodes
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    ReceiptSettings receipt;
+    rawlevels::resolveReceiptRawLevels( &receipt, video, rawlevels::importPolicy( true ) );
+    ASSERT_TRUE( mlvRawUint16DecodeCountForTesting( 0 ) >= 1 );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+}
+
+TEST(RawLevelsPipeline, P4_GuiAndBatchResolveIdentically)
+{
+    ReceiptSettings viaBatch;
+    ReceiptSettings viaGui;
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+        const rawlevels::Policy policy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+        ReceiptApplier::applyToMlv( &viaBatch, fixture.video(), fixture.processing(), &policy );
+    }
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+        // setSliders: the sanitizer, then the resolver with the GUI's policy (rawLevelsValidateOnImport default true)
+        receiptSanitizeClipLocalDualIsoState( &viaGui, fixture.video() );
+        rawlevels::resolveReceiptRawLevels( &viaGui, fixture.video(), rawlevels::importPolicy( true ) );
+    }
+    ASSERT_EQ( viaBatch.rawBlack(), viaGui.rawBlack() );
+    ASSERT_EQ( viaBatch.rawWhite(), viaGui.rawWhite() );
+    ASSERT_EQ( viaBatch.rawLevelsSource(), viaGui.rawLevelsSource() );
+    ASSERT_EQ( viaBatch.rawLevelsHeaderBlack(), viaGui.rawLevelsHeaderBlack() );
+    ASSERT_EQ( viaBatch.rawLevelsHeaderWhite(), viaGui.rawLevelsHeaderWhite() );
+    ASSERT_EQ( viaBatch.rawLevelsMeasuredBlack(), viaGui.rawLevelsMeasuredBlack() );
+    ASSERT_EQ( viaBatch.rawLevelsMeasuredWhite(), viaGui.rawLevelsMeasuredWhite() );
+    ASSERT_TRUE( viaBatch.rawLevelsVerdict() == viaGui.rawLevelsVerdict() );
+}
+
+TEST(RawLevelsPipeline, P5_HandSetLevelsSurviveReopenAndLookAssist)
+{
+    qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    printClip( "P5", video );
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setRawLevelsSource( rawlevels::SourceUser );
+    receipt.setRawBlack( 20480 );
+    receipt.setRawWhite( 6000 );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy ); // sanitizer + resolver + levels
+    ASSERT_EQ( 20480, receipt.rawBlack() );
+    ASSERT_EQ( 6000, receipt.rawWhite() );
+    ASSERT_EQ( 2, receipt.rawLevelsSource() );
+    ASSERT_EQ( 6000, static_cast<int>( getMlvWhiteLevel( video ) ) );
+
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    ASSERT_EQ( 20480, receipt.rawBlack() );
+    ASSERT_EQ( 6000, receipt.rawWhite() );
+    ASSERT_EQ( 6000, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    // a second pass restores the baseline it captured: still the hand-set levels
+    ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    ASSERT_EQ( 20480, receipt.rawBlack() );
+    ASSERT_EQ( 6000, receipt.rawWhite() );
+}
+
+TEST(RawLevelsPipeline, P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline)
+{
+    qunsetenv( "MLVAPP_NO_LOOK_ASSIST" );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    const int headerBlack = getMlvOriginalBlackLevel( video );
+    const int headerWhite = getMlvOriginalWhiteLevel( video );
+    ReceiptSettings &receipt = fixture.receipt();
+    // an auto result stamped for this clip (the validator's version and header): reused, never re-measured
+    const int correctedBlackX10 = ( headerBlack + 1 ) * 10;
+    const int correctedWhite = headerWhite - 200;
+    receipt.setRawLevelsSource( rawlevels::SourceAuto );
+    receipt.setRawLevelsHeaderBlack( headerBlack );
+    receipt.setRawLevelsHeaderWhite( headerWhite );
+    receipt.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
+    receipt.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
+    receipt.setRawBlack( correctedBlackX10 );
+    receipt.setRawWhite( correctedWhite );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    ReceiptApplier::applyToMlv( &receipt, video, fixture.processing(), &policy );
+    ASSERT_EQ( 0u, mlvRawUint16DecodeCountForTesting( 0 ) );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), 0 );
+    ASSERT_EQ( correctedBlackX10, receipt.rawBlack() );
+    ASSERT_EQ( correctedWhite, receipt.rawWhite() );
+    ASSERT_EQ( correctedWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
+    if( receipt.lookAssistBaselineValid() )
+    {
+        ASSERT_EQ( correctedBlackX10, receipt.lookAssistBaselineRawBlack() );
+        ASSERT_EQ( correctedWhite, receipt.lookAssistBaselineRawWhite() );
+    }
+}
+
+TEST(RawLevelsPipeline, P7_NoRawLevelsValidateMeansNoMeasurement)
+{
+    const bool saved = BatchContext::rawLevelsValidate();
+    BatchContext::setRawLevelsValidate( false ); // what --no-raw-levels-validate sets
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    ReceiptSettings receipt;
+    const rawlevels::Policy policy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    ReceiptApplier::applyToMlv( &receipt, fixture.video(), fixture.processing(), &policy );
+    uint32_t decodes = 0;
+    for( uint32_t f = 0; f < getMlvFrames( fixture.video() ); ++f ) decodes += mlvRawUint16DecodeCountForTesting( f );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+    BatchContext::setRawLevelsValidate( saved );
+    ASSERT_EQ( 0u, decodes );
+    ASSERT_EQ( rawlevels::SourceValidationOff, receipt.rawLevelsSource() );
+    ASSERT_EQ( 0, receipt.rawLevelsValidatorVersion() );
+    ASSERT_EQ( -1, receipt.rawBlack() );
+    ASSERT_EQ( -1, receipt.rawWhite() );
+}

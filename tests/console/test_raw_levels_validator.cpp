@@ -1,0 +1,569 @@
+// RAW-LEVELS-AUTO-DETECT-1: the RAW black / white validate-and-fix step (src/batch/RawLevelsValidator), on synthetic Bayer
+// frames fed through the reader seam with a fake clock. No clip is opened.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/RawLevelsReceiptXml.h"
+#include "../../src/batch/RawLevelsValidator.h"
+#include "../../src/batch/ReceiptLoader.h"
+#include "../../src/batch/ReceiptSafety.h"
+
+#include <QBuffer>
+#include <QFile>
+#include <QTemporaryDir>
+#include <QXmlStreamReader>
+#include <QXmlStreamWriter>
+
+#include <cstdlib>
+#include <memory>
+#include <random>
+#include <vector>
+
+namespace
+{
+
+constexpr int kW = 128;
+constexpr int kH = 96;
+
+struct Scene
+{
+    int black = 2048;
+    double sigma = 6.0;
+    int signalMin = 0;           // signal above black for the non-shadow pixels
+    int signalMax = 2500;
+    double shadowFraction = 0.3; // pixels with signal 0..20
+    int clipValue = -1;          // -1 = no clipping patch
+    int clipSpread = 2;          // clip value +- spread
+    double clipFraction = 0.05;
+    std::vector<uint32_t> clipFrames; // empty = every frame
+    int humpMean = -1;           // a Gaussian hump instead of the uniform signal
+    double humpSigma = 80.0;
+    int hotPixels = 0;           // pixels at the top code, spread across the sites
+    int bpp = 14;
+};
+
+std::vector<uint16_t> makeFrame( const Scene &scene, uint32_t frame )
+{
+    std::mt19937 rng( 1234u + frame * 7919u );
+    std::normal_distribution<double> noise( 0.0, scene.sigma );
+    std::uniform_real_distribution<double> unit( 0.0, 1.0 );
+    const int maxCode = ( 1 << scene.bpp ) - 1;
+    const bool clipHere = scene.clipValue >= 0
+        && ( scene.clipFrames.empty()
+             || std::find( scene.clipFrames.begin(), scene.clipFrames.end(), frame ) != scene.clipFrames.end() );
+    std::vector<uint16_t> px( static_cast<size_t>( kW ) * kH );
+    for( size_t i = 0; i < px.size(); ++i )
+    {
+        double v;
+        const double u = unit( rng );
+        if( clipHere && u < scene.clipFraction )
+        {
+            const int spread = scene.clipSpread > 0
+                             ? static_cast<int>( rng() % ( 2 * scene.clipSpread + 1 ) ) - scene.clipSpread : 0;
+            v = scene.clipValue + spread;
+        }
+        else if( scene.humpMean >= 0 )
+        {
+            std::normal_distribution<double> hump( scene.humpMean, scene.humpSigma );
+            v = ( u < scene.shadowFraction ) ? scene.black + noise( rng ) : hump( rng );
+        }
+        else if( u < scene.shadowFraction )
+            v = scene.black + unit( rng ) * 20.0 + noise( rng );
+        else
+            v = scene.black + scene.signalMin + unit( rng ) * ( scene.signalMax - scene.signalMin ) + noise( rng );
+        px[i] = static_cast<uint16_t>( std::max( 0.0, std::min<double>( maxCode, std::lround( v ) ) ) );
+    }
+    for( int k = 0; k < scene.hotPixels; ++k )
+    {
+        const int y = ( k * 13 ) % kH;
+        const int x = ( k * 29 + ( k & 1 ) ) % kW;
+        px[static_cast<size_t>( y ) * kW + x] = static_cast<uint16_t>( maxCode );
+    }
+    return px;
+}
+
+struct Harness
+{
+    Scene scene;
+    int calls = 0;
+    std::vector<uint32_t> unreadable;
+    rawlevels::FrameReader reader()
+    {
+        return [this]( uint32_t frame, uint16_t *buf ) -> bool
+        {
+            ++calls;
+            if( std::find( unreadable.begin(), unreadable.end(), frame ) != unreadable.end() ) return false;
+            const std::vector<uint16_t> px = makeFrame( scene, frame );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+    }
+};
+
+rawlevels::Clock fakeClock( double stepMs = 1.0 )
+{
+    auto t = std::make_shared<double>( 0.0 );
+    return [t, stepMs]() { *t += stepMs; return *t; };
+}
+
+rawlevels::Input input( int headerBlack, int headerWhite, bool lj92, uint32_t frames = 5, int bpp = 14 )
+{
+    rawlevels::Input in;
+    in.headerBlack = headerBlack;
+    in.headerWhite = headerWhite;
+    in.bpp = bpp;
+    in.cameraModel = 0x80000285; // 5D3
+    in.isLj92 = lj92;
+    in.frameCount = frames;
+    in.width = kW;
+    in.height = kH;
+    return in;
+}
+
+Scene fieldScene()
+{
+    Scene s;
+    s.clipValue = 6000;
+    s.clipFrames = { 0, 2, 4 };
+    return s;
+}
+
+}
+
+using rawlevels::Decision;
+
+TEST(RawLevelsValidator, C1_FieldHeader2174_16200IsCorrectedTo2048AndTheClipEdge)
+{
+    Harness h;
+    h.scene = fieldScene();
+    const rawlevels::Verdict v = rawlevels::validate( input( 2174, 16200, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.black == Decision::Corrected );
+    ASSERT_EQ( 2048, v.blackToApply );
+    ASSERT_TRUE( v.white == Decision::Corrected );
+    ASSERT_TRUE( v.whiteToApply >= 5990 && v.whiteToApply <= 6000 );
+    ASSERT_EQ( 5, v.framesUsed );
+}
+
+TEST(RawLevelsValidator, C2_CorrectHeader2047_6000Agrees)
+{
+    Harness h;
+    h.scene = fieldScene();
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 6000, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.black == Decision::Agrees );
+    ASSERT_TRUE( v.white == Decision::Agrees );
+    ASSERT_EQ( 2047, v.blackToApply );
+    ASSERT_EQ( 6000, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C3_Header16200ClippingAt16200IsUntouched)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.scene.clipValue = 16200;
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 16200, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.black == Decision::Agrees );
+    ASSERT_TRUE( v.white == Decision::Agrees );
+    ASSERT_EQ( 2047, v.blackToApply );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C4_DarkClipNeverGetsAGuessedWhite)
+{
+    Harness h;
+    h.scene.signalMax = 1950; // max ~4000
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 16200, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.white == Decision::Abstain );
+    ASSERT_TRUE( v.whiteReason == QStringLiteral( "no_clipped_highlights" ) );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C5_FlatBrightHumpIsNotAClip)
+{
+    Harness h;
+    h.scene.humpMean = 14000;
+    h.scene.humpSigma = 80.0;
+    h.scene.shadowFraction = 0.2;
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 16200, false ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.white != Decision::Corrected );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C6_TwentyHotPixelsAreNotAClip)
+{
+    Harness h;
+    h.scene.hotPixels = 20;
+    const rawlevels::Verdict v = rawlevels::validate( input( 2047, 16200, false ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.white != Decision::Corrected );
+    ASSERT_EQ( 16200, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C7_Lj92HighEdgeIsAmbiguousUncompressedIsCorrected)
+{
+    Harness h;
+    h.scene = fieldScene();
+    h.scene.clipValue = 12900;
+    h.scene.clipSpread = 0;
+    const rawlevels::Verdict lj92 = rawlevels::validate( input( 2047, 16200, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( lj92.white == Decision::Abstain );
+    ASSERT_TRUE( lj92.whiteReason == QStringLiteral( "ambiguous_restricted_or_fractional_iso" ) );
+    ASSERT_EQ( 16200, lj92.whiteToApply );
+    const rawlevels::Verdict raw = rawlevels::validate( input( 2047, 16200, false ), h.reader(), fakeClock() );
+    ASSERT_TRUE( raw.white == Decision::Corrected );
+    ASSERT_EQ( 12900, raw.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C8_BrightSceneWithNothingBelowHeaderBlackAbstains)
+{
+    Harness h;
+    h.scene.shadowFraction = 0.0;
+    h.scene.signalMin = 300;
+    const rawlevels::Verdict v = rawlevels::validate( input( 2174, 16200, true ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.black == Decision::Abstain );
+    ASSERT_TRUE( v.blackReason == QStringLiteral( "black_unconfirmed" ) );
+    ASSERT_EQ( 2174, v.blackToApply );
+}
+
+TEST(RawLevelsValidator, C9_TwelveBitUnitsAreScaled)
+{
+    Harness h;
+    h.scene.bpp = 12;
+    h.scene.black = 512;
+    h.scene.sigma = 1.5;
+    h.scene.signalMax = 600;
+    h.scene.clipValue = 3000;
+    h.scene.clipSpread = 0;
+    ASSERT_EQ( 512, rawlevels::canonicalBlack( 0x80000285, 12 ) );
+    ASSERT_EQ( 128, rawlevels::canonicalBlack( 0x80000285, 10 ) );
+    ASSERT_EQ( 1792, rawlevels::canonicalBlack( 0x80000218, 14 ) );
+    const rawlevels::Verdict v = rawlevels::validate( input( 600, 4000, false, 5, 12 ), h.reader(), fakeClock() );
+    ASSERT_TRUE( v.black == Decision::Corrected );
+    ASSERT_EQ( 512, v.blackToApply );
+    ASSERT_TRUE( v.white == Decision::Corrected );
+    ASSERT_EQ( 3000, v.whiteToApply );
+}
+
+TEST(RawLevelsValidator, C10_FrameSelectionUnreadableFramesAndBudget)
+{
+    ASSERT_TRUE( rawlevels::sampleFrames( 1 ) == std::vector<uint32_t>( { 0 } ) );
+    ASSERT_TRUE( rawlevels::sampleFrames( 3 ) == std::vector<uint32_t>( { 0, 1, 2 } ) );
+    ASSERT_TRUE( rawlevels::sampleFrames( 815 ) == std::vector<uint32_t>( { 81, 244, 407, 570, 733 } ) );
+    ASSERT_TRUE( rawlevels::sampleFrames( 815 ) == rawlevels::sampleFrames( 815 ) );
+    ASSERT_TRUE( rawlevels::sampleFrames( 0 ).empty() );
+
+    Harness skip;
+    skip.scene = fieldScene();
+    skip.unreadable = { 1 };
+    const rawlevels::Verdict skipped = rawlevels::validate( input( 2174, 16200, true ), skip.reader(), fakeClock() );
+    ASSERT_EQ( 4, skipped.framesUsed );
+    ASSERT_TRUE( skipped.black == Decision::Corrected );
+
+    Harness few;
+    few.scene = fieldScene();
+    few.unreadable = { 0, 1, 2, 3 };
+    const rawlevels::Verdict tooFew = rawlevels::validate( input( 2174, 16200, true ), few.reader(), fakeClock() );
+    ASSERT_TRUE( tooFew.black == Decision::Abstain && tooFew.white == Decision::Abstain );
+    ASSERT_TRUE( tooFew.blackReason == QStringLiteral( "frames" ) );
+    ASSERT_EQ( 2174, tooFew.blackToApply );
+    ASSERT_EQ( 16200, tooFew.whiteToApply );
+
+    Harness slow;
+    slow.scene = fieldScene();
+    const rawlevels::Verdict budget = rawlevels::validate( input( 2174, 16200, true ), slow.reader(), fakeClock( 700.0 ) );
+    ASSERT_TRUE( budget.black == Decision::Abstain && budget.white == Decision::Abstain );
+    ASSERT_TRUE( budget.whiteReason == QStringLiteral( "budget" ) );
+    ASSERT_EQ( 16200, budget.whiteToApply );
+}
+
+// ---- resolver (precedence), on a seeded clip object --------------------------------------------------------------
+
+namespace
+{
+
+struct Clip
+{
+    mlvObject_t video{};
+    llrawprocObject_t llrawproc{};
+    Clip( int headerBlack, int headerWhite )
+    {
+        video.llrawproc = &llrawproc;
+        video.RAWI.raw_info.bits_per_pixel = 14;
+        video.RAWI.raw_info.black_level = headerBlack;
+        video.RAWI.raw_info.white_level = headerWhite;
+        video.RAWI.xRes = kW;
+        video.RAWI.yRes = kH;
+        video.original_black_level = headerBlack;
+        video.original_white_level = headerWhite;
+        video.IDNT.cameraModel = 0x80000285;
+        video.MLVI.videoClass = 1 | MLV_VIDEO_CLASS_FLAG_LJ92;
+        video.frames = 5;
+        video.rawi_block_count = 2;
+        video.rawi_first_black = 2047;
+        video.rawi_first_white = 6000;
+        video.rawi_last_black = headerBlack;
+        video.rawi_last_white = headerWhite;
+    }
+};
+
+rawlevels::Resolution resolve( ReceiptSettings *r, Clip &clip, Harness &h, bool enabled = true, bool force = false )
+{
+    return rawlevels::resolveReceiptRawLevels( r, &clip.video, rawlevels::importPolicy( enabled, force ), h.reader(), fakeClock() );
+}
+
+}
+
+TEST(RawLevelsValidator, C11_PrecedenceTable)
+{
+    Harness h;
+    h.scene = fieldScene();
+
+    // 0 legacy with -1 levels -> validated (source 1), corrected
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        ASSERT_TRUE( res.measured );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+        ASSERT_EQ( 20480, r.rawBlack() );
+        ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+        ASSERT_EQ( 2174, r.rawLevelsHeaderBlack() );
+        ASSERT_EQ( 16200, r.rawLevelsHeaderWhite() );
+        ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+        ASSERT_TRUE( r.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+        // 1 auto, same version and header -> reused without a single reader call
+        h.calls = 0;
+        const rawlevels::Resolution again = resolve( &r, clip, h );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_FALSE( again.measured );
+        ASSERT_TRUE( again.action == QStringLiteral( "reuse" ) );
+        ASSERT_EQ( 20480, r.rawBlack() );
+        // 1 auto with a changed version -> re-measured
+        r.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion + 1 );
+        h.calls = 0;
+        resolve( &r, clip, h );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_EQ( rawlevels::kValidatorVersion, r.rawLevelsValidatorVersion() );
+        // 1 auto with a changed header -> re-measured
+        r.setRawLevelsHeaderWhite( 15000 );
+        h.calls = 0;
+        resolve( &r, clip, h );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_EQ( 16200, r.rawLevelsHeaderWhite() );
+        // 1 auto with validation switched off and a changed stamp -> kept, no measurement
+        r.setRawLevelsValidatorVersion( 0 );
+        h.calls = 0;
+        resolve( &r, clip, h, false );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+    }
+    // 0 legacy with values == header -> validated
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        r.setRawBlack( 21740 );
+        r.setRawWhite( 16200 );
+        resolve( &r, clip, h );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+        ASSERT_EQ( 20480, r.rawBlack() );
+    }
+    // 0 legacy with values != header -> treated as user: kept, measured for the record
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 7000 );
+        h.calls = 0;
+        const rawlevels::Resolution res = resolve( &r, clip, h );
+        ASSERT_TRUE( res.action == QStringLiteral( "legacy_user" ) );
+        ASSERT_EQ( 2, r.rawLevelsSource() );
+        ASSERT_EQ( 20480, r.rawBlack() );
+        ASSERT_EQ( 7000, r.rawWhite() );
+        ASSERT_TRUE( h.calls > 0 );
+        ASSERT_TRUE( rawlevels::tooltipText( &r ).startsWith( QStringLiteral( "hand-set; data suggests 2048/" ) ) );
+        // 2 user, stamp current -> kept, no measurement
+        h.calls = 0;
+        resolve( &r, clip, h );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 7000, r.rawWhite() );
+        // forceRemeasure overrides user
+        resolve( &r, clip, h, true, true );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+        ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+        ASSERT_TRUE( rawlevels::tooltipText( &r ).startsWith( QStringLiteral( "levels corrected: header 2174/16200 -> 2048/" ) ) );
+    }
+    // 3 header pinned -> header, no measurement
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        r.setRawLevelsSource( 3 );
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 6000 );
+        h.calls = 0;
+        resolve( &r, clip, h );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 21740, r.rawBlack() );
+        ASSERT_EQ( 16200, r.rawWhite() );
+        ASSERT_EQ( 3, r.rawLevelsSource() );
+        // forceRemeasure overrides pinned
+        resolve( &r, clip, h, true, true );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+        ASSERT_EQ( 20480, r.rawBlack() );
+    }
+    // 4 pasted + CORRECTED -> applied (source 1); 4 pasted + AGREES -> pasted values kept
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        r.setRawLevelsSource( 4 );
+        r.setRawBlack( 21000 );
+        r.setRawWhite( 9000 );
+        resolve( &r, clip, h );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+        ASSERT_EQ( 20480, r.rawBlack() );
+        ASSERT_TRUE( r.rawWhite() >= 5990 && r.rawWhite() <= 6000 );
+    }
+    {
+        Clip clip( 2047, 6000 );
+        ReceiptSettings r;
+        r.setRawLevelsSource( 4 );
+        r.setRawBlack( 20500 );
+        r.setRawWhite( 5900 );
+        resolve( &r, clip, h );
+        ASSERT_EQ( 4, r.rawLevelsSource() );
+        ASSERT_EQ( 20500, r.rawBlack() );
+        ASSERT_EQ( 5900, r.rawWhite() );
+    }
+    // switch off: a legacy receipt is stamped source 5 with no reader call; 5 stays off while enabled; force overrides
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        h.calls = 0;
+        const rawlevels::Resolution off = resolve( &r, clip, h, false );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 5, r.rawLevelsSource() );
+        ASSERT_EQ( -1, r.rawBlack() );
+        ASSERT_EQ( -1, r.rawWhite() );
+        ASSERT_FALSE( off.measured );
+        resolve( &r, clip, h, true );
+        ASSERT_EQ( 0, h.calls );
+        ASSERT_EQ( 5, r.rawLevelsSource() );
+        resolve( &r, clip, h, true, true );
+        ASSERT_EQ( 1, r.rawLevelsSource() );
+        ASSERT_EQ( 20480, r.rawBlack() );
+    }
+    // the Look Assist baseline follows a level change when it is valid
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        r.setLookAssistBaselineValid( true );
+        r.setLookAssistBaselineRawBlack( 21740 );
+        r.setLookAssistBaselineRawWhite( 16200 );
+        resolve( &r, clip, h );
+        ASSERT_EQ( 20480, r.lookAssistBaselineRawBlack() );
+        ASSERT_EQ( r.rawWhite(), r.lookAssistBaselineRawWhite() );
+    }
+    // the log field string carries the provenance and the RAWI trace
+    {
+        Clip clip( 2174, 16200 );
+        ReceiptSettings r;
+        const QString fields = rawlevels::formatRawLevelsFields( resolve( &r, clip, h ) );
+        ASSERT_TRUE( fields.contains( QStringLiteral( "action=validated source=0->1 header=2174/16200" ) ) );
+        ASSERT_TRUE( fields.contains( QStringLiteral( "rawi_blocks=2 first=2047/6000 last=2174/16200" ) ) );
+        ASSERT_TRUE( fields.contains( QStringLiteral( "verdict=\"b=corrected w=corrected\"" ) ) );
+    }
+}
+
+TEST(RawLevelsValidator, C12_ReceiptXmlRoundTripAndOldReceiptsReadAsLegacy)
+{
+    ReceiptSettings written;
+    written.setRawLevelsSource( 1 );
+    written.setRawLevelsHeaderBlack( 2174 );
+    written.setRawLevelsHeaderWhite( 16200 );
+    written.setRawLevelsMeasuredBlack( 2048 );
+    written.setRawLevelsMeasuredWhite( 5998 );
+    written.setRawLevelsVerdict( QStringLiteral( "b=corrected w=corrected" ) );
+    written.setRawLevelsValidatorVersion( rawlevels::kValidatorVersion );
+
+    QByteArray elements;
+    {
+        QXmlStreamWriter writer( &elements );
+        writer.writeStartElement( "x" );
+        rawlevels::writeReceiptXml( &writer, &written );
+        writer.writeEndElement();
+    }
+    ASSERT_TRUE( elements.contains( "<rawLevelsSource>1</rawLevelsSource>" ) );
+    const int open = elements.indexOf( "<x>" ) + 3;
+    const int close = elements.lastIndexOf( "</x>" );
+    const QByteArray inner = elements.mid( open, close - open );
+
+    // a receipt that never met the validator writes none of them
+    {
+        QByteArray none;
+        QXmlStreamWriter writer( &none );
+        ReceiptSettings untouched;
+        rawlevels::writeReceiptXml( &writer, &untouched );
+        ASSERT_TRUE( none.isEmpty() );
+    }
+
+    QFile base( repo_file_path( QStringLiteral( "receipts/FastProxy.marxml" ) ) );
+    ASSERT_TRUE( base.open( QIODevice::ReadOnly ) );
+    const QByteArray oldReceipt = base.readAll();
+    QByteArray newReceipt = oldReceipt;
+    newReceipt.replace( "</receipt>", inner + "\n</receipt>" );
+
+    QTemporaryDir dir;
+    const QString oldPath = dir.filePath( QStringLiteral( "old.marxml" ) );
+    const QString newPath = dir.filePath( QStringLiteral( "new.marxml" ) );
+    {
+        QFile f( oldPath );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( oldReceipt );
+    }
+    {
+        QFile f( newPath );
+        ASSERT_TRUE( f.open( QIODevice::WriteOnly ) );
+        f.write( newReceipt );
+    }
+    QString error;
+    ReceiptSettings oldRead;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( oldPath, &oldRead, &error ) );
+    ASSERT_EQ( 0, oldRead.rawLevelsSource() );
+    ASSERT_EQ( 0, oldRead.rawLevelsValidatorVersion() );
+    ASSERT_EQ( -1, oldRead.rawLevelsMeasuredWhite() );
+
+    ReceiptSettings newRead;
+    ASSERT_TRUE( ReceiptLoader::loadFromFile( newPath, &newRead, &error ) );
+    ASSERT_EQ( 1, newRead.rawLevelsSource() );
+    ASSERT_EQ( 2174, newRead.rawLevelsHeaderBlack() );
+    ASSERT_EQ( 16200, newRead.rawLevelsHeaderWhite() );
+    ASSERT_EQ( 2048, newRead.rawLevelsMeasuredBlack() );
+    ASSERT_EQ( 5998, newRead.rawLevelsMeasuredWhite() );
+    ASSERT_TRUE( newRead.rawLevelsVerdict() == QStringLiteral( "b=corrected w=corrected" ) );
+    ASSERT_EQ( rawlevels::kValidatorVersion, newRead.rawLevelsValidatorVersion() );
+    // the other receipt fields still read as before
+    ASSERT_EQ( oldRead.rawWhite(), newRead.rawWhite() );
+    ASSERT_EQ( oldRead.rawBlack(), newRead.rawBlack() );
+}
+
+TEST(RawLevelsValidator, C13_SanitizerKeepsLevelsWithAProvenanceOnDualIsoClips)
+{
+    for( int source = 0; source <= 5; ++source )
+    {
+        Clip clip( 2174, 16200 );
+        clip.llrawproc.diso_validity = DISO_VALID;
+        ReceiptSettings r;
+        r.setRawLevelsSource( source );
+        r.setRawBlack( 20480 );
+        r.setRawWhite( 6000 );
+        receiptSanitizeClipLocalDualIsoState( &r, &clip.video );
+        if( source >= 1 && source <= 4 )
+        {
+            ASSERT_EQ( 20480, r.rawBlack() );
+            ASSERT_EQ( 6000, r.rawWhite() );
+        }
+        else
+        {
+            ASSERT_EQ( 21740, r.rawBlack() );
+            ASSERT_EQ( 16200, r.rawWhite() );
+        }
+    }
+}
