@@ -580,12 +580,35 @@ class FlavorTrioComposeTests(FlavorTrioHarness):
 # LOOK-ASSIST-FILM-FLAVOR-2: the regrade mode (Cinematic | v1 re-grade | v2 re-grade, frame-locked) --------------------------------------
 FILM_V1_MERGE = "758e978e8c1488c5f0e6dafc941b8de30c2ed839"
 STATE_OFF = {"agx": False, "lut": False, "filter": False, "source": "synthetic"}
-# LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling on adversary A1): a Film re-grade fails closed (REGRADE_INVALID film-tone-unbound) whatever
-# the state says, so every row that must reach a later check (a table refusal, the binding, a tile, the occupied out dir, the composition
-# itself) passes --illustrative and reads valid=false. The pixels and the metrics are unchanged by the ruling; only valid, the reasons, the
-# OK line's valid= and the sheet's banner are.
+# LOOK-REGRADE-CAPTURE-BOUND-STATE-1: the render state is derived from the capture's own receipt; a run without --capture-receipt is
+# REGRADE_INVALID capture-receipt-absent whatever the state file says, so every row that must reach a later check (a table refusal, the
+# binding, a tile, the occupied out dir, the composition itself) and names no capture passes --illustrative and reads valid=false.
 ILLUSTRATIVE = ("--illustrative",)
-FILM_UNBOUND = "film-tone-unbound"
+FILM_UNBOUND = "capture-receipt-absent"
+LEGS = ROOT / "tools" / "profiling" / "dual-venue" / "legs"
+FILM_AGXOFF_LEG = "m16-1243-look-scale2-film-agxoff.json"
+CINEMATIC_AGXOFF_LEG = "m16-1243-look-scale2-cinematic-agxoff.json"
+
+
+def write_capture(root: Path, *, leg=FILM_AGXOFF_LEG, flavor="film", reported=None, subject_flavor=None, honored=True, grade="none",
+                  tamper_result=False, spec_sha=None):
+    """A capture's dual-venue receipt as Invoke-VenueLeg.ps1 writes the fields the regrade derives from: subject.legSpecSha256 (the
+    COMMITTED leg spec's LF-normalised sha256), the flavor fields, and evidence.localEvidenceDir + resultJsonSha256 over a result.json
+    carrying visualQuality.lookAssist.presetGrade. Returns (receipt path, its sha256)."""
+    ev = root / "evidence"
+    ev.mkdir(parents=True)
+    result = json.dumps({"visualQuality": {"lookAssist": {"presetGrade": grade}}}).encode("utf-8")
+    (ev / "result.json").write_bytes(result + (b" " if tamper_result else b""))
+    spec_sha = spec_sha or hashlib.sha256((LEGS / leg).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    receipt = {"schema": "mlv-app/dual-venue-receipt/v1", "receiptId": "r-capture",
+               "subject": {"legSpecSha256": spec_sha, "clipId": "M16-1243", "lookFlavor": subject_flavor or flavor},
+               "look": {"legType": "look", "lookFlavor": subject_flavor or flavor, "lookFlavorReported": reported or flavor,
+                        "lookFlavorHonored": honored},
+               "evidence": {"localEvidenceDir": str(ev), "resultJsonSha256": hashlib.sha256(result).hexdigest()}}
+    path = root / "receipt.json"
+    data = json.dumps(receipt).encode("utf-8")
+    path.write_bytes(data)
+    return path, hashlib.sha256(data).hexdigest()
 
 
 def table_bytes(y, r, g, b):
@@ -625,21 +648,26 @@ def independent_regrade(arr, data):
 
 class FlavorRegradeHarness(FlavorDiffHarness):
     def run_regrade(self, tiles: dict, v1: bytes | None, v2: bytes | None, *, state=STATE_OFF, film: dict | None = None,
-                    frames: dict | None = None, extra=(), out_dir: Path | None = None, v3: bytes | None = None, tool: Path = TOOL):
+                    frames: dict | None = None, extra=(), out_dir: Path | None = None, v3: bytes | None = None, tool: Path = TOOL,
+                    capture: tuple | None = None):
         self.runs += 1
         run = self.tmp / f"regrade{self.runs}"
         stage = run / ".claude-state" / "stage"
         cin_dir, cin_list = self.make_side(stage, "cinematic", tiles, (frames or {}).get("cinematic"))
-        state_path = stage / "cinematic-state.json"
-        state_path.write_text(json.dumps(state), encoding="utf-8")
         paths = {}
         for name, data in (("v1", v1), ("v2", v2)):
             paths[name] = stage / f"film-{name}-shade.u16"
             if data is not None:
                 paths[name].write_bytes(data)
         args = [sys.executable, str(tool), "regrade", "--cinematic-frames", str(cin_dir), "--cinematic-listed", str(cin_list),
-                "--cinematic-state", str(state_path), "--v1-table", str(paths["v1"]), "--v2-table", str(paths["v2"]),
+                "--v1-table", str(paths["v1"]), "--v2-table", str(paths["v2"]),
                 "--cinematic-receipt-id", "r-cinematic", "--clip-id", "M16-1243", "--venue", "bachelor", "--build-sha", "0123456789ab"]
+        if state is not None:
+            state_path = stage / "cinematic-state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            args += ["--cinematic-state", str(state_path)]
+        if capture is not None:
+            args += ["--capture-receipt", str(capture[0]), "--capture-receipt-sha256", capture[1]]
         if v3 is not None:
             paths["v3"] = stage / "film-v3-shade.u16"
             paths["v3"].write_bytes(v3)
@@ -671,49 +699,106 @@ class FlavorRegradeRefusalTests(FlavorRegradeHarness):
                 self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
                 self.assertFalse(out.exists() and any(out.iterdir()))
 
-    def test_the_usage_and_the_module_say_a_film_regrade_fails_closed_and_no_state_field_lifts_it(self) -> None:
-        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling on adversary A1): r4's self-attested state "tone" is gone. The usage names the
-        # fail-closed reason and the card that owes the capture binding, and the state contract is master's again (no "tone" field).
+    def test_the_usage_says_the_state_is_derived_from_the_capture_and_the_state_file_is_an_annotation(self) -> None:
         proc = subprocess.run([sys.executable, str(TOOL), "regrade", "--help"], capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         text = " ".join(proc.stdout.split())
-        self.assertIn("FAILS CLOSED", text)
-        self.assertIn(FILM_UNBOUND, text)
         self.assertIn("LOOK-REGRADE-CAPTURE-BOUND-STATE-1", text)
-        self.assertIn('--cinematic-state JSON object {"agx": bool, "lut": bool, "filter": bool, "source": "<where these were read>"}', text)
-        self.assertNotIn('"tone"', text)
+        self.assertIn("--capture-receipt PATH --capture-receipt-sha256 HEX", text)
+        self.assertIn("an annotation only", text)
+        self.assertIn("the receipt wins", text)
         source = TOOL.read_text(encoding="utf-8")
         self.assertNotIn("REGRADE_TONE", source)
-        self.assertNotIn('state.get("tone")', source)
-        self.assertNotIn("state.get('tone')", source)
+        self.assertNotIn("film-tone-unbound", source)
 
-    def test_a_film_regrade_is_refused_film_tone_unbound_whatever_the_state_file_claims(self) -> None:
-        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling 2026-11-30 on adversary A1): Film lays its own tone row, and nothing the regrade
-        # mode receives binds a render setting to the capture, so a state file's own "tone": "film" proves nothing. Until a capture-bound
-        # input exists (LOOK-REGRADE-CAPTURE-BOUND-STATE-1) every Film re-grade fails closed: REGRADE_INVALID with the reason
-        # film-tone-unbound, refused before any table, imaging import or frame read. The tables here are MISSING, so a refusal that came
-        # after the table read would be 19, and a refusal after the imaging import could not run on a host without numpy.
+    def test_a_film_regrade_without_a_capture_receipt_is_refused_whatever_the_state_file_claims(self) -> None:
+        # Adversary A1 (LOOK-ASSIST-FLAVOR-DISTINCT-1 r4): a state file's own "tone": "film" (and agx/lut/filter false) proves nothing.
+        # With no capture receipt every field is unbound: REGRADE_INVALID capture-receipt-absent, refused before any table, imaging import
+        # or frame read (the tables here are MISSING: a refusal after the table read would be 19).
         off = {"agx": False, "lut": False, "filter": False, "source": "synthetic"}
-        for state in (dict(off, tone="film"), off, dict(off, tone="cinematic"), dict(off, tone="film", captureBound=True)):
+        for state in (dict(off, tone="film"), off, None, dict(off, tone="film", captureBound=True)):
             with self.subTest(state=state):
                 proc, out = self.run_regrade({0: None}, None, None, state=state)
                 self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
                 self.assertTrue(proc.stderr.startswith("REGRADE_INVALID"), proc.stderr)
-                self.assertIn("film-tone-unbound", proc.stderr)
-                self.assertIn("LOOK-REGRADE-CAPTURE-BOUND-STATE-1", proc.stderr)
+                self.assertIn(FILM_UNBOUND, proc.stderr)
                 self.assertNotIn("Traceback", proc.stderr)
                 self.assertNotIn("LOOK_FLAVOR_REGRADE_OK", proc.stdout)
                 self.assertFalse(out.exists() and any(out.iterdir()))
-        # master's AgX / LUT / filter reasons are kept, exactly, beside the new one
-        proc, _ = self.run_regrade({0: None}, None, None, state=dict(off, agx=True, tone="film"))
-        self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
-        self.assertIn("agx=True (must be false: it runs after the gradation stage)", proc.stderr)
-        self.assertIn("film-tone-unbound", proc.stderr)
 
     def test_an_out_dir_outside_claude_state_is_refused(self) -> None:
         proc, out = self.run_regrade({0: None}, None, None, out_dir=self.tmp / "public" / "regrade")
         self.assertEqual(proc.returncode, 13, proc.stdout + proc.stderr)
         self.assertFalse(out.exists())
+
+
+class CaptureBoundRegradeTests(FlavorRegradeHarness):
+    """LOOK-REGRADE-CAPTURE-BOUND-STATE-1: tone, grade, AgX, LUT and filter are derived from the capture's own receipt chain (no numpy
+    needed: every refusal comes before the imaging import, and a valid state reaches the table read, 19 with the tables missing)."""
+
+    def capture(self, **kw):
+        self.runs += 1
+        return write_capture(self.tmp / f"capture{self.runs}", **kw)
+
+    def assertRefused(self, proc, out, *needles):
+        self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+        self.assertTrue(proc.stderr.startswith("REGRADE_INVALID") or "\nREGRADE_INVALID" in proc.stderr, proc.stderr)
+        for n in needles:
+            self.assertIn(n, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertFalse(out.exists() and any(out.iterdir()))
+
+    def test_a1_a_cinematic_capture_with_a_state_file_saying_film_is_invalid_and_the_disagreement_is_reported(self) -> None:
+        state = {"agx": False, "lut": False, "filter": False, "tone": "film", "source": "Cinematic Night capture: 74/43/-18/-41/11"}
+        proc, out = self.run_regrade({0: None}, None, None, state=state, capture=self.capture(leg=CINEMATIC_AGXOFF_LEG, flavor="cinematic"))
+        self.assertRefused(proc, out, "capture-tone-not-film", "REGRADE_STATE_DISAGREES tone: state file says 'film', the capture's receipt says 'cinematic'")
+
+    def test_a_receipt_that_does_not_hash_to_the_pin_is_invalid_and_nothing_in_it_is_read(self) -> None:
+        path, sha = self.capture()
+        bad = ("0" if sha[0] != "0" else "1") + sha[1:]
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=(path, bad))
+        self.assertRefused(proc, out, "capture-receipt-hash-mismatch")
+        self.assertNotIn("capture-tone", proc.stderr)
+
+    def test_a_missing_receipt_is_invalid(self) -> None:
+        path, sha = self.capture()
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=(path.with_name("absent.json"), sha))
+        self.assertRefused(proc, out, "capture-receipt-unreadable")
+
+    def test_a_receipt_that_names_two_tones_is_invalid(self) -> None:
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(subject_flavor="film", reported="cinematic"))
+        self.assertRefused(proc, out, "capture-tone-ambiguous")
+
+    def test_an_unhonoured_flavor_is_unbound(self) -> None:
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(honored=False))
+        self.assertRefused(proc, out, "capture-tone-unbound")
+
+    def test_a_film_capture_that_already_carries_its_grade_is_invalid(self) -> None:
+        # adversary A2 (r4 advisory): re-grading a capture the app already graded (grade=film-v3) grades it twice
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(grade="film-v3"))
+        self.assertRefused(proc, out, "capture-already-graded")
+
+    def test_a_result_json_that_does_not_hash_to_the_receipt_leaves_the_grade_unbound(self) -> None:
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(tamper_result=True))
+        self.assertRefused(proc, out, "capture-grade-unbound")
+
+    def test_a_leg_with_no_look_receipt_leaves_agx_lut_and_filter_unbound(self) -> None:
+        plain = next(p.name for p in sorted(LEGS.glob("m16-1243-look-scale2*.json"))
+                     if "receipt" not in json.loads(p.read_text(encoding="utf-8-sig")).get("look", {}))
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(leg=plain))
+        self.assertRefused(proc, out, "capture-agx-unbound", "capture-lut-unbound", "capture-filter-unbound")
+
+    def test_a_receipt_naming_a_leg_spec_no_committed_leg_has_leaves_agx_lut_and_filter_unbound(self) -> None:
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(spec_sha="ab" * 32))
+        self.assertRefused(proc, out, "capture-agx-unbound (no leg spec under")
+
+    def test_green_a_film_tone_ungraded_agx_off_capture_is_valid_and_reaches_the_table_read(self) -> None:
+        # GREEN: every field bound and right, so validity passes and the run goes on to read the (missing) tables: 19, not 18.
+        state = {"agx": True, "lut": False, "filter": False, "source": "a stale state file"}
+        proc, out = self.run_regrade({0: None}, None, None, state=state, capture=self.capture())
+        self.assertEqual(proc.returncode, 19, proc.stdout + proc.stderr)
+        self.assertIn("REGRADE_STATE_DISAGREES agx: state file says True, the capture's receipt says False", proc.stderr)
+        self.assertNotIn("REGRADE_INVALID", proc.stderr)
 
 
 @requires_imaging
@@ -779,8 +864,26 @@ class FlavorRegradeComposeTests(FlavorRegradeHarness):
         self.assertIn("valid=false", proc.stdout)
         m = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
         self.assertIs(m["valid"], False)
-        self.assertTrue(any("agx" in r for r in m["invalidReasons"]))
+        # LOOK-REGRADE-CAPTURE-BOUND-STATE-1: the state file's agx=True is an annotation; with no capture receipt nothing is bound
         self.assertTrue(any(r.startswith(FILM_UNBOUND) for r in m["invalidReasons"]), m["invalidReasons"])
+        self.assertEqual(m["state"]["stateFile"]["agx"], True)
+        self.assertIsNone(m["state"]["agx"])
+
+    def test_green_a_capture_bound_film_capture_composes_valid_true(self) -> None:
+        # LOOK-REGRADE-CAPTURE-BOUND-STATE-1: with the capture's receipt binding tone=film, grade=none and AgX/LUT/filter off (the
+        # committed agx-off look receipt), Film regrade validity is re-enabled: no --illustrative, valid=true everywhere.
+        self.runs += 1
+        capture = write_capture(self.tmp / f"capture{self.runs}")
+        proc, out = self.run_regrade({0: tile(86)}, identity_tables(), identity_tables(), state=None, capture=capture)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("valid=true", proc.stdout)
+        m = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
+        self.assertIs(m["valid"], True)
+        self.assertEqual(m["invalidReasons"], [])
+        self.assertEqual(m["stateDisagreements"], [])
+        self.assertEqual((m["state"]["tone"], m["state"]["grade"], m["state"]["agx"], m["state"]["lut"], m["state"]["filter"]),
+                         ("film", "none", False, False, False))
+        self.assertEqual(m["state"]["receipt"]["sha256"], capture[1])
 
     def test_a_regrade_into_an_occupied_out_dir_is_refused(self) -> None:
         shared = self.tmp / "occupied" / ".claude-state" / "regrade"
@@ -1057,12 +1160,14 @@ class RegradeV3Tests(FlavorRegradeHarness):
         film = {i: graded(a) for i, a in cin.items()}
         v1, v2 = known_tables(lift=300, split=900), known_tables(lift=1300, split=2300)
         runs = []
-        # LOOK-ASSIST-FLAVOR-DISTINCT-1 r5 (hub ruling on adversary A1): this tool composes a Film re-grade only with --illustrative
-        # (valid=false, the film-tone-unbound reason, a banner on the sheet); the #358 tool graded the same state as valid. Every re-graded
-        # tile and every metric are still the #358 tool's; only valid, the reasons, the OK line's valid= and the sheet's banner differ.
-        for tool, extra in ((TOOL, ILLUSTRATIVE), (base, ())):
+        # LOOK-REGRADE-CAPTURE-BOUND-STATE-1: this tool is valid only with a capture-bound state (the capture's receipt, below); the #358
+        # tool took the state file's word. Every re-graded tile and every metric are still the #358 tool's; only "state" (now the derived
+        # state) and the added "stateDisagreements" differ in the metrics, and the sheet's header names the derived state.
+        self.runs += 1
+        capture = write_capture(self.tmp / f"capture{self.runs}")
+        for tool, cap in ((TOOL, capture), (base, None)):
             proc, out = self.run_regrade(cin, v1, v2, film=film, frames={"cinematic": {0: 30, 1: 70}, "film": {0: 34, 1: 99}}, tool=tool,
-                                         extra=extra)
+                                         capture=cap)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             metrics = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
             # the table paths name each run's own stage directory; everything else must match byte for byte
@@ -1073,17 +1178,19 @@ class RegradeV3Tests(FlavorRegradeHarness):
                       if k not in ("regrade-metrics.json", "regrade-cinematic-v1-v2.png")}
             runs.append((proc.stdout.replace(str(out), "<OUT>"), hashes, metrics))
         self.assertEqual(runs[0][1], runs[1][1], "every re-graded tile PNG is byte-identical to the #358 merge's tool")
-        self.assertEqual((runs[0][2].pop("valid"), runs[1][2].pop("valid")), (False, True))
-        ours, theirs = runs[0][2].pop("invalidReasons"), runs[1][2].pop("invalidReasons")
-        self.assertEqual(theirs, [])
-        self.assertEqual(len(ours), 1, ours)
-        self.assertTrue(ours[0].startswith(FILM_UNBOUND), ours)
+        self.assertEqual((runs[0][2].pop("valid"), runs[1][2].pop("valid")), (True, True))
+        self.assertEqual((runs[0][2].pop("invalidReasons"), runs[1][2].pop("invalidReasons")), ([], []))
+        self.assertEqual(runs[0][2].pop("stateDisagreements"), [])
+        ours, theirs = runs[0][2].pop("state"), runs[1][2].pop("state")
+        self.assertEqual(theirs, STATE_OFF)
+        self.assertEqual((ours["tone"], ours["grade"], ours["agx"], ours["lut"], ours["filter"]), ("film", "none", False, False, False))
+        self.assertEqual(ours["stateFile"], STATE_OFF)
         self.assertEqual(runs[0][2], runs[1][2], "every other metric is the #358 merge's tool's")
-        # L-04 adds one field to the OK line, the sha256 of every table graded; the rest of the line is the #358 merge's tool's but valid=
+        # L-04 adds one field to the OK line, the sha256 of every table graded; the rest of the line is the #358 merge's tool's
         added = f" tableSha256=v1:{hashlib.sha256(v1).hexdigest()},v2:{hashlib.sha256(v2).hexdigest()}"
         self.assertIn(added, runs[0][0])
-        self.assertIn(" valid=false ", runs[0][0])
-        self.assertEqual(runs[0][0].replace(added, "").replace(" valid=false ", " valid=true "), runs[1][0])
+        self.assertIn(" valid=true ", runs[0][0])
+        self.assertEqual(runs[0][0].replace(added, ""), runs[1][0])
         self.assertNotIn("dLean", json.dumps(runs[0][2]))
 
 
