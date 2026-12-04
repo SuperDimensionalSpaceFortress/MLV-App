@@ -182,6 +182,15 @@ TEST(GpuDeviceLossBreaker, OneCardHasOneKeyWhicheverSourceNamesIt)
     ASSERT_TRUE(core::rendererKey("NVIDIA GeForce RTX 3060 Ti") != core::rendererKey("NVIDIA GeForce RTX 3060"));
     ASSERT_TRUE(core::rendererKey("NVIDIA GeForce RTX 3060 Laptop GPU") != core::rendererKey("NVIDIA GeForce RTX 3060"));
     for (const char * blank : {"", " ", "\t", "|PCIe|SSE2"}) ASSERT_EQ(std::string(), core::rendererKey(blank));
+    // r5 adversary A2 (f07073ab): any run of spaces and control characters is blank, so a record of only those is unknown.
+    for (int c = 1; c < 128; ++c)
+    {
+        const std::string name(2, static_cast<char>(c));
+        const bool blank = c <= 0x20 || c == 0x7f || c == '|' || c == '/';
+        ASSERT_EQ(blank, core::rendererKey(name).empty());
+        ASSERT_EQ(!blank, core::identityChanged(name, "610.74", "RTX 3060", "610.74"));
+    }
+    ASSERT_FALSE(core::identityChanged("\r\n", "610.74", "NVIDIA GeForce RTX 3060", "610.74"));
 }
 
 // r5: the driver-version reader against an independent oracle (a regular expression) over generated text.
@@ -582,7 +591,15 @@ const QStringList & nonEmittingUnlockBodies()
         QStringLiteral("llrpSetFakeGpuBackendIsoPatternSymbolForTesting"),
         // PLAYBACK-BACKEND-SETTING-UI-1 r3: llrawproc_gpu_recon_backend_available_guarded left this list. It now captures a
         // refused check's released notes and emits them after the unlock, so the census below discovers it (scan first).
-        QStringLiteral("llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture"),
+        // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture left this list: it
+        // now captures and emits, so it is a discovered section in the census line of the test below.
+        // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: same shape as the iso-pattern symbol body above (one fake function pointer
+        // swapped under the lock, no backend call, nothing captured or emitted).
+        QStringLiteral("llrpSetFakeGpuBackendAmazeFrameSymbolForTesting"),
+        // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: reads whether the loaded backend resolved igpu_recon_set_amaze_frame,
+        // under the lock (it may load the DLL, like llrawproc_gpu_recon_backend_available_guarded); no CUDA call is
+        // captured and nothing is emitted.
+        QStringLiteral("llrawproc_gpu_export_amaze_symbol_present"),
         QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16"),
         QStringLiteral("llrpGpuPlaybackReconRetainedOutstandingCount"),
         QStringLiteral("llrpGpuPlaybackReconClipDimsChangeRefusals"),
@@ -727,9 +744,14 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     // Discovered, not listed (CoS I2). Exactly these five sections capture under the backend mutex and emit after
     // it: a new one that scans first is added to this line on purpose; one that does not also fails the next line.
     // (PLAYBACK-BACKEND-SETTING-UI-1 r3 added the guarded availability check: a failed create's device loss.)
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A2 sibling, r4 census): the device-to-GL copy is a CUDA call made
+    // under the backend mutex, so it now captures its code, scans for a device loss as the one statement just ahead of
+    // its unlock, and emits a failed copy after the unlock. It moved from nonEmittingUnlockBodies to this line.
+    // (PLAYBACK-BACKEND-SETTING-UI-1 r6 merge: both moves together make six real sections, in source order.)
     ASSERT_EQ(std::string("llrawproc_gpu_recon_backend_available_guarded, "
                           "llrpGpuPlaybackReconDrainCudaErrorsAtTeardown, llrpGpuPlaybackReconPreuploadFrame, "
-                          "llrawproc_gpu_recon_run_backend, llrpGpuPlaybackReconResetGlTextureResources"),
+                          "llrawproc_gpu_recon_run_backend, llrpGpuPlaybackReconResetGlTextureResources, "
+                          "llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture"),
               capturingUnlockCensus(llrawproc).sites.join(QStringLiteral(", ")).toStdString());
     ASSERT_EQ(std::string(), capturingUnlocksWithoutSuppression(llrawproc).join(QStringLiteral(", ")).toStdString());
     // Fifth-site mutants: a copy of the teardown drain under a new name, with its scan moved after the unlock or
@@ -747,7 +769,7 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     {
         const QString withFifth = llrawproc + QStringLiteral("\n") + replacedOnce(fifthSite, scanThenUnlock, fifthShape);
         const CapturingUnlockCensus census = capturingUnlockCensus(withFifth);
-        ASSERT_EQ(6, (int)census.sites.size());   // (r3 of PLAYBACK-BACKEND-SETTING-UI-1: five real sections + the copy)
+        ASSERT_EQ(7, (int)census.sites.size());   // the six real sections + the mutant (r6 merge)
         ASSERT_EQ(std::string("llrpFifthCapturingSiteMutant"), census.missing.join(QStringLiteral(", ")).toStdString());
     }
     // ...and the same copy left in its scanning shape is discovered and passes.
@@ -760,12 +782,12 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
         ASSERT_EQ(body.toStdString() + " holds an unlock",
                   body.toStdString() + (backendUnlockOwners(llrawproc).contains(body) ? " holds an unlock" : " holds no unlock"));
     // RED row (the CoS I3 reproduction): the fifth copy written as a one-line definition with its scan dropped. The
-    // census alone still finds the four sections and nothing missing; both guards report it.
+    // census alone still finds the five real sections and nothing missing; both guards report it.
     const QString oneLineFifth = replacedOnce(
         replacedOnce(fifthSite, scanThenUnlock, QStringLiteral("    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n")),
         QStringLiteral("int llrpFifthCapturingSiteMutant(int wait_ms)\n{"), QStringLiteral("int llrpFifthKR(int wait_ms) {"));
     const QString withOneLineFifth = llrawproc + QStringLiteral("\n") + oneLineFifth;
-    ASSERT_EQ(5, (int)capturingUnlockCensus(withOneLineFifth).sites.size());   // the five real sections only
+    ASSERT_EQ(6, (int)capturingUnlockCensus(withOneLineFifth).sites.size());   // the six real sections only (r6 merge)
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(withOneLineFifth).size());
     ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.count(QLatin1Char('\n')) + 2).toStdString(),
               columnZeroOneLineDefinitions(withOneLineFifth).join(QStringLiteral(", ")).toStdString());
@@ -794,13 +816,15 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
                               // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan
                               "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
                               // PLAYBACK-BACKEND-SETTING-UI-1 r3: run_backend's refused-availability scan (8 spaces)
-                              "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n"})
+                              "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
+                              // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the device-to-GL copy's scan.
+                              "    if(copy_captured) llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);\n"})
     {
         const QString mutant = replacedOnce(llrawproc, QStringLiteral("\n") + QString::fromLatin1(call), QStringLiteral("\n"));
         ASSERT_EQ(1, (int)capturingUnlocksWithoutSuppression(mutant).size());
     }
     // Every scan call in the source is one of the rows above, each on a line of its own.
-    ASSERT_EQ(6, (int)llrawproc.count(QStringLiteral("    llrawproc_gpu_suppress_on_device_loss_locked(")) +
+    ASSERT_EQ(7, (int)llrawproc.count(QStringLiteral("    llrawproc_gpu_suppress_on_device_loss_locked(")) +
                  (int)llrawproc.count(QStringLiteral(") llrawproc_gpu_suppress_on_device_loss_locked(")));
     // The breaker registers the classifier when it installs its fault listener, and a reset clears it.
     const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
