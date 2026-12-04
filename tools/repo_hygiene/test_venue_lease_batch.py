@@ -26,6 +26,7 @@ import ast
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -311,9 +312,10 @@ if ($JobId -like 'venue-quiet-probe-host-*') {
     $sm = PickSnap $env:FAKE_SNAP_MODES 'ok'
     if ($sm -eq 'throw') { throw "UNRESOLVED: $JobId (fake) was not taken by the agent" }
     if ($sm -eq 'hang') { Start-Sleep -Seconds $(if ($env:FAKE_SNAP_HANG_SEC) { [int]$env:FAKE_SNAP_HANG_SEC } else { 120 }) }
-    $snap = [ordered]@{ schema = 'mlv-app/venue-host-snapshot/v1'; capturedUtc = '2026-12-03T00:00:00Z'; host = 'FAKE-BACHELOR'; activePowerSchemeGuid = '381b4222-f694-41f0-9685-ff5bb260df2e'
+    # r5 (adversary-7a08fc46.json A6, A8): the host is the one venues.json names for bachelor, and the loop time fits inside a capture this stub answers at once
+    $snap = [ordered]@{ schema = 'mlv-app/venue-host-snapshot/v1'; capturedUtc = '2026-12-03T00:00:00Z'; host = 'BACHELOR'; activePowerSchemeGuid = '381b4222-f694-41f0-9685-ff5bb260df2e'
         overlayAcGuid = 'ded574b5-45a0-4f42-8737-46345c09c238'; overlayDcGuid = 'ded574b5-45a0-4f42-8737-46345c09c238'; subProcessorSha256 = ('c' * 64)
-        lastBootUpTimeUtc = (PickSnap $env:FAKE_SNAP_BOOTS '2026-12-02T17:52:17Z'); acOnline = $true; cpuLoopIterations = 600000000; cpuLoopMs = 812.5; errors = [ordered]@{} }
+        lastBootUpTimeUtc = (PickSnap $env:FAKE_SNAP_BOOTS '2026-12-02T17:52:17Z'); acOnline = $true; cpuLoopIterations = 600000000; cpuLoopMs = 2.5; errors = [ordered]@{} }
     if ($sm -eq 'partial') { $snap.overlayDcGuid = $null; $snap.errors['overlayDcGuid'] = 'registry value missing' }
     if ($sm -eq 'badvalues') { $snap.lastBootUpTimeUtc = 'yesterday'; $snap.acOnline = 'yes'; $snap.cpuLoopMs = -1; $snap.subProcessorSha256 = 'zz' }
     $json = $(if ($sm -eq 'reply') { [string]$env:FAKE_SNAP_JSON } else { $snap | ConvertTo-Json -Compress -Depth 4 })
@@ -321,7 +323,9 @@ if ($JobId -like 'venue-quiet-probe-host-*') {
     # r4 (adversary-b705e9e9.json A9, A10): otherjob = a result whose body names another job; exitarray = an exit code that is a one-element array, not a number
     $ec = $(if ($sm -eq 'exit1') { 1 } else { 0 }); if ($sm -eq 'exitarray') { $ec = [object[]]@(0) }
     $jid = $(if ($sm -eq 'otherjob') { 'other-job' } else { $JobId })
-    return [pscustomobject]@{ jobId = $jid; exitCode = $ec; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = $text }
+    # r5 (adversary-7a08fc46.json A7): stdoutarray = the result's stdout is a one-element array around the text, not one string
+    $so = $text; if ($sm -eq 'stdoutarray') { $so = [object[]]@($text) }
+    return [pscustomobject]@{ jobId = $jid; exitCode = $ec; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = $so }
 }
 $stateFile = Join-Path $AgentShare 'fake-agent-state.json'
 $st = $(if (Test-Path -LiteralPath $stateFile) { Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json } else { [pscustomobject]@{ opens = 0; leaseId = $null; token = $null } })
@@ -1051,7 +1055,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     SNAP_JOB = DV / "venue-host-snapshot.job.ps1"
     SNAP_FIELDS = {"activePowerSchemeGuid": "381b4222-f694-41f0-9685-ff5bb260df2e", "overlayAcGuid": "ded574b5-45a0-4f42-8737-46345c09c238",
                    "overlayDcGuid": "ded574b5-45a0-4f42-8737-46345c09c238", "subProcessorSha256": "c" * 64, "lastBootUpTimeUtc": "2026-12-02T17:52:17Z",
-                   "acOnline": True, "cpuLoopIterations": 600000000, "cpuLoopMs": 812.5, "host": "FAKE-BACHELOR"}
+                   "acOnline": True, "cpuLoopIterations": 600000000, "cpuLoopMs": 2.5, "host": "BACHELOR"}
 
     def snap_events(self) -> list[str]:
         p = self.share / "fake-snap-events.log"
@@ -1078,7 +1082,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertTrue(at["UMRUN"][0] < snap[0] < at["QUIET"][0] and at["LEG"][-1] < snap[1] < at["UMRUN"][-1], (rows, at))
         log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
         for phase in ("pre", "post"):
-            self.assertRegex(log, rf" HOST_SNAPSHOT batch=1 phase={phase} state=READ boot=2026-12-02T17:52:17Z loopMs=812\.5 ")
+            self.assertRegex(log, rf" HOST_SNAPSHOT batch=1 phase={phase} state=READ boot=2026-12-02T17:52:17Z loopMs=2\.5 ")
 
     def test_host_snapshot_a_reboot_between_two_batches_shows_in_their_results(self) -> None:
         r = self.run_batch(self.specs[:2], FAKE_LEG_LOSE="1", FAKE_SNAP_BOOTS="2026-12-01T08:00:00Z,2026-12-02T17:52:17Z")
@@ -1329,6 +1333,109 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(len(calls), 2, calls)
         for c in calls:
             self.assertIn("-SampleTs $", c, c)
+
+    def test_host_snapshot_r5_a6_a_snapshot_of_another_host_is_not_this_venue(self) -> None:
+        # adversary-7a08fc46.json A6: a complete reply from host LAB-AGENT (any valid name) read READ for bachelor, whose venues.json expectedHost is BACHELOR. RED on 7a08fc46.
+        for name, host, want_state in (("other host", "LAB-AGENT", "PARTIAL"), ("same host, other case", "bachelor", "READ")):
+            with self.subTest(name):
+                pre = self._reply_case(host=host)
+                self.assertEqual(pre["state"], want_state, pre)
+                if want_state == "PARTIAL":
+                    self.assertIsNone(pre["host"], pre)
+                    self.assertIn("host", pre["reason"], pre)
+                    self.assertIn("BACHELOR", pre["reason"], pre)
+
+    def test_host_snapshot_r5_a7_an_ambiguous_reply_or_a_date_json_converted_is_not_read(self) -> None:
+        # adversary-7a08fc46.json A7: ConvertFrom-Json turned "T24:00:00Z", a lower-case "z" and "/Date(...)/" into a UTC DateTime before the strict pattern saw them, kept the last of two
+        # acOnline keys, and the runner joined a stdout that was an array. Each read READ. RED on 7a08fc46.
+        for name, over in (("hour 24 boot", {"lastBootUpTimeUtc": "2026-12-02T24:00:00Z"}), ("lower-case z boot", {"lastBootUpTimeUtc": "2026-12-02T17:52:17z"}),
+                           ("ms-date boot", {"lastBootUpTimeUtc": "/Date(1764697937000)/"}), ("lower-case z capture", {"capturedUtc": "2026-12-03T00:00:00z"})):
+            with self.subTest(name):
+                pre = self._reply_case(**over)
+                [field] = over
+                self.assertEqual(pre["state"], "PARTIAL", pre)
+                self.assertIsNone(pre[field], pre)
+                self.assertIn(field, pre["reason"], pre)
+        reply = {**self.SNAP_FIELDS, "schema": "mlv-app/venue-host-snapshot/v1", "capturedUtc": "2026-12-03T00:00:00Z"}
+        for name, mode, text in (("duplicate acOnline", "reply", json.dumps(reply)[:-1] + ', "acOnline": false}'),
+                                 ("duplicate key inside errors", "reply", json.dumps({**reply, "errors": {}})[:-3] + '{"host": "a", "host": "b"}}'),
+                                 ("singleton array around the reply", "reply", "[" + json.dumps(reply) + "]"),
+                                 ("stdout is an array", "stdoutarray", "")):
+            with self.subTest(name):
+                r = self.run_batch(self.specs[:1], FAKE_SNAP_MODES=mode, FAKE_SNAP_JSON=text)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                pre = self.batches()[-1]["hostSnapshot"]["pre"]
+                self.assertEqual(pre["state"], "UNREADABLE", (name, pre))
+
+    def test_host_snapshot_r5_a7_the_instant_reader_matches_an_exact_oracle_on_generated_text(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (parser class): the runner's instant reader against an exact oracle (a strict pattern plus Python's own calendar) on 600 generated strings, valid
+        # and broken (hour 24, minute 60, day 31 of a 30-day month, Feb 29 off a leap year, year 0, lower-case z, an offset, a space for the T, 8 fraction digits).
+        text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        m = re.search(r"^function ConvertFrom-SnapshotUtc\b.*?^}$", text, re.M | re.S)
+        self.assertIsNotNone(m, "the instant reader is one top-level function")
+        rnd = random.Random(20261204)
+        cases: list[str] = []
+        for _ in range(600):
+            y, mo, d = rnd.choice([0, 1, 1999, 2024, 2026, 2100, 9999]), rnd.randint(0, 13), rnd.randint(0, 32)
+            h, mi, s = rnd.randint(0, 25), rnd.randint(0, 61), rnd.randint(0, 61)
+            frac = rnd.choice(["", "", "." + "7" * rnd.randint(1, 8)])
+            sep, zone = rnd.choice(["T", "T", "T", "t", " "]), rnd.choice(["Z", "Z", "Z", "z", "+00:00", ""])
+            cases.append(f"{y:04d}-{mo:02d}-{d:02d}{sep}{h:02d}:{mi:02d}:{s:02d}{frac}{zone}")
+
+        def oracle(v: str) -> str | None:
+            g = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d{1,7})?Z", v)
+            if not g:
+                return None
+            try:
+                dt = datetime(*(int(x) for x in g.groups()))
+            except ValueError:
+                return None
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt.year >= 1 else None
+
+        inp = self.case / "instants.json"
+        inp.write_text(json.dumps(cases), encoding="utf-8")
+        ps = m.group(0) + f"\n$a = [IO.File]::ReadAllText('{psq(inp)}') | ConvertFrom-Json -NoEnumerate -DateKind String; " \
+            "$o = foreach ($v in $a) { $r = ConvertFrom-SnapshotUtc $v; if ($null -eq $r) { '-' } else { $r } }; [Console]::Out.Write(($o -join \"`n\"))"
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = out.stdout.split("\n")
+        self.assertEqual(len(got), len(cases), out.stdout[-500:])
+        wrong = [(c, g, oracle(c)) for c, g in zip(cases, got) if (None if g == "-" else g) != oracle(c)]
+        self.assertEqual(wrong, [], wrong[:10])
+        self.assertGreater(sum(1 for c in cases if oracle(c)), 20, "the generator made too few valid instants to test")
+
+    def test_host_snapshot_r5_a8_a_loop_longer_than_the_observed_capture_is_not_read(self) -> None:
+        # adversary-7a08fc46.json A8: a reply returned in about a second with cpuLoopMs 59000 read READ (the bound was the whole 60 s capture bound). RED on 7a08fc46.
+        pre = self._reply_case(cpuLoopMs=59000.0)
+        self.assertEqual((pre["state"], pre["cpuLoopMs"]), ("PARTIAL", None), pre)
+        self.assertIn("cpuLoopMs", pre["reason"], pre)
+
+    def test_host_snapshot_r5_a10_no_capture_dispatches_or_is_read_past_the_run_deadline(self) -> None:
+        # adversary-7a08fc46.json A10: the dispatch cutoff and the start-by knew the room the caller sampled, not the run's explicit deadline, so a wall clock stepped past it still
+        # dispatched and read. A source check (a clock step cannot be injected): the start-by is capped by the deadline, the worker asks the clock against it at the dispatch,
+        # and a result read after it is not READ.
+        text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        m = re.search(r"^function Get-BatchHostSnapshot\b.*?^}$", text, re.M | re.S)
+        body = m.group(0)
+        self.assertIn("$deadline.AddSeconds(-$jobSec)", body)
+        self.assertRegex(body, r"\[DateTime\]::UtcNow\.Ticks -ge \$c\.deadlineTicks\) \{ throw \"past the deadline of the run at the dispatch")
+        self.assertRegex(body, r"if \(\[DateTime\]::UtcNow -gt \$deadline\) \{ return \(New-HostSnapshotUnreadable \"the capture ended past the run's deadline")
+
+    def test_host_snapshot_r5_a5_a_batch_that_throws_after_its_open_logs_a_true_pre_line(self) -> None:
+        # adversary-7a08fc46.json A5: the BATCH_OPEN line throws (a held batch.log) after lease-1 opened. BATCH_ERROR closed the lease and logged post, but no pre line was written
+        # and the pre entry said the batch never had a usable lease. RED on 7a08fc46.
+        self._tree_with_agent_idle(b"300")
+        self._patch_tree_runner('L "BATCH_OPEN batch=$batchNo token=$token', 'throw "forced after the open"; L "BATCH_OPEN batch=$batchNo token=$token')
+        r = self.run_batch(self.specs[:1])
+        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["leaseId"]), ("BATCH_ERROR", "lease-1"), b)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        for phase in ("pre", "post"):
+            self.assertNotIn("never had a usable lease", b["hostSnapshot"][phase]["reason"], b["hostSnapshot"])
+            self.assertEqual(len(re.findall(rf"^\S+ HOST_SNAPSHOT batch=1 phase={phase} state=UNREADABLE ", log, re.M)), 1, (phase, log))
+        self.assertIn("BATCH_ERROR", b["hostSnapshot"]["pre"]["reason"], b["hostSnapshot"])
+        self.assertEqual(self.snap_events(), [], "nothing was captured on a batch that threw before its first probe")
 
     def test_host_snapshot_the_venue_script_only_reads(self) -> None:
         text = self.SNAP_JOB.read_text(encoding="ascii")
