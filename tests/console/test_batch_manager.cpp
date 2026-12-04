@@ -1079,4 +1079,73 @@ TEST(BatchManager, NoEstimateWithFramesPendingIsNeverComplete)
     ASSERT_EQ(90, (int)reread.at( 0 ).framesDone);
     ASSERT_TRUE(!rowComplete( reread.at( 0 ) ));
     ASSERT_TRUE(BatchJobStore::cumulativeFraction( reread.jobs() ) < 1.0);
+    /* the row and the bar show no percent at all (-1), and the queue has no ETA */
+    ASSERT_TRUE(BatchJobStore::frameFraction( reread.at( 0 ) ) < 0.0);
+    ASSERT_TRUE(BatchJobStore::cumulativeFraction( reread.jobs() ) < 0.0);
+    QList<QueuedJob> running = reread.jobs();
+    running[0].state = QueuedJobState::Running;
+    running[0].fps = 10.0;
+    ASSERT_EQ(-1, (int)BatchJobStore::cumulativeEtaMs( running ));
+}
+
+/* r8 A3 property: generated jobs with no estimate, n clips (1..4), of which k (0..n-1) finish with DONE and the next
+ * is resumed with a credit and paused before its first FRAME. Frames done equal the exact sum (oracle) and the
+ * fraction is never 1 (and is unknown) while a clip is pending. With every clip DONE the job is complete. */
+TEST(BatchManager, NoEstimateProgressMatchesTheOracleAndIsNeverCompleteWhilePending)
+{
+    for( int n = 1; n <= 4; ++n )
+        for( int k = 0; k <= n; ++k )
+            for( const int credit : { 0, 5, 90 } )
+            {
+                QueuedJob q;
+                q.job.id = QStringLiteral("p");
+                for( int c = 0; c < n; ++c ) q.job.clips << BatchJobClip();
+                q.state = QueuedJobState::Running;
+                qint64 oracle = 0;
+                for( int c = 0; c < k; ++c )
+                {
+                    QJsonObject done = event( "done" );
+                    done.insert( QStringLiteral("exported"), double( 10 + c ) );
+                    done.insert( QStringLiteral("skipped"), 0.0 );
+                    BatchJobStore::applyEvent( &q, event( "file" ) );
+                    BatchJobStore::applyEvent( &q, event( "frame", 10 + c, 10 + c ) );
+                    BatchJobStore::applyEvent( &q, done );
+                    oracle += 10 + c;
+                }
+                if( k < n )
+                {
+                    BatchJobStore::applyEvent( &q, event( "file" ) );
+                    QJsonObject resume = event( "resume" );
+                    resume.insert( QStringLiteral("credit"), double( credit ) );
+                    BatchJobStore::applyEvent( &q, resume );
+                    oracle += credit;
+                }
+                BatchJobStore::settleUncommitted( &q );
+                q.state = QueuedJobState::Paused;
+                ASSERT_EQ((int)oracle, (int)q.framesDone);
+                const double fraction = BatchJobStore::frameFraction( q );
+                if( k < n )
+                {
+                    ASSERT_TRUE(fraction < 0.0);
+                }
+                else
+                {
+                    ASSERT_NEAR(1.0, fraction, 1e-12);
+                }
+                ASSERT_TRUE(k == n || BatchJobStore::cumulativeFraction( QList<QueuedJob>{ q } ) < 0.0);
+            }
+}
+
+/* r8 A2 sibling: a kept entry whose id cannot be read may own any name under jobs, so a new id is never one there. */
+TEST(BatchManager, NewJobIdsAreNeverANameAlreadyUnderJobs)
+{
+    QTemporaryDir store;
+    BatchJobStore s( store.path() );
+    writeFile( store.filePath( QStringLiteral("jobs/taken/clip1.marxml") ), "<receipt/>" );
+    writeFile( store.filePath( QStringLiteral("jobs/doc.json") ), "{}" );
+    ASSERT_TRUE(s.idTakenOnDisk( QStringLiteral("taken") ));
+    ASSERT_TRUE(s.idTakenOnDisk( QStringLiteral("TAKEN") ));
+    ASSERT_TRUE(s.idTakenOnDisk( QStringLiteral("doc") ));
+    ASSERT_TRUE(!s.idTakenOnDisk( QStringLiteral("free") ));
+    for( int i = 0; i < 20; ++i ) ASSERT_TRUE(!s.idTakenOnDisk( s.newJobId() ));
 }

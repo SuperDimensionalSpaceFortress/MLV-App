@@ -252,17 +252,18 @@ void BatchPanel::updateRow( const QString &id )
     if( !item || !q ) return;
     item->setText( ColState, BatchJobStore::stateName( q->state ) );
     const qint64 total = qMax( q->framesTotal, q->framesDone );
-    item->setText( ColFrames, total > 0 ? QStringLiteral("%1/%2").arg( q->framesDone ).arg( total ) : QString::number( q->framesDone ) );
+    const double fraction = BatchJobStore::frameFraction( *q ); /* r8 A3: -1 = unknown total, no percent */
+    item->setText( ColFrames, fraction >= 0.0 && total > 0 ? QStringLiteral("%1/%2").arg( q->framesDone ).arg( total )
+                                                           : QString::number( q->framesDone ) );
     item->setText( ColFps, q->state == QueuedJobState::Running && q->fps > 0.0 ? QString::number( q->fps, 'f', 1 ) : QString() );
     item->setText( ColEta, q->state == QueuedJobState::Running ? formatDuration( q->etaMs ) : QString() );
     item->setText( ColMessage, q->message );
     item->setToolTip( ColMessage, q->message );
     if( QProgressBar *bar = qobject_cast<QProgressBar *>( m_tree->itemWidget( item, ColProgress ) ) )
     {
-        const int value = q->state == QueuedJobState::Done ? 1000
-                        : ( total > 0 ? static_cast<int>( 1000 * q->framesDone / total ) : 0 );
+        const int value = fraction < 0.0 ? 0 : static_cast<int>( 1000.0 * fraction );
         bar->setValue( value );
-        bar->setFormat( QStringLiteral("%1%").arg( value / 10 ) );
+        bar->setFormat( fraction < 0.0 ? QString() : QStringLiteral("%1%").arg( value / 10 ) );
     }
 }
 
@@ -270,7 +271,7 @@ void BatchPanel::updateOverall()
 {
     const QList<QueuedJob> &jobs = m_manager->store().jobs();
     const double fraction = BatchJobStore::cumulativeFraction( jobs );
-    m_overall->setValue( static_cast<int>( fraction * 1000.0 ) );
+    m_overall->setValue( fraction < 0.0 ? 0 : static_cast<int>( fraction * 1000.0 ) );
     int done = 0, active = 0;
     for( const QueuedJob &q : jobs )
     {
@@ -278,11 +279,13 @@ void BatchPanel::updateOverall()
         if( !BatchJobStore::isFinished( q.state ) ) ++active;
     }
     const qint64 eta = BatchJobStore::cumulativeEtaMs( jobs );
-    m_overallLabel->setText( tr( "%1% - %2/%3 frames - %4 of %5 jobs done%6" )
-                             .arg( static_cast<int>( fraction * 100.0 ) )
-                             .arg( BatchJobStore::cumulativeFramesDone( jobs ) )
-                             .arg( BatchJobStore::cumulativeFramesTotal( jobs ) )
-                             .arg( done ).arg( jobs.size() )
+    /* r8 A3: an unknown total shows the frames done, with no percent and no total */
+    const QString frames = fraction < 0.0
+        ? tr( "%1 frames" ).arg( BatchJobStore::cumulativeFramesDone( jobs ) )
+        : tr( "%1% - %2/%3 frames" ).arg( static_cast<int>( fraction * 100.0 ) )
+              .arg( BatchJobStore::cumulativeFramesDone( jobs ) ).arg( BatchJobStore::cumulativeFramesTotal( jobs ) );
+    m_overallLabel->setText( tr( "%1 - %2 of %3 jobs done%4" )
+                             .arg( frames ).arg( done ).arg( jobs.size() )
                              .arg( eta >= 0 ? tr( " - ETA %1" ).arg( formatDuration( eta ) ) : QString() ) );
     Q_UNUSED( active );
 }

@@ -91,6 +91,8 @@ public:
     QueuedJob *find( const QString &id );
     /* r5 A3: a listed job or an entry kept verbatim (m_unreadable) has this id, ignoring case: its files are in use */
     bool idInUse( const QString &id ) const;
+    /* r8 A2: jobs/<id> or jobs/<id>.json is already on disk (ignoring case); newJobId never returns such an id */
+    bool idTakenOnDisk( const QString &id ) const;
     static bool sameJobId( const QString &a, const QString &b );
 
     /* Append a job (Queued, with framesTotal = estimatedFrames). The id must be set and unique. */
@@ -115,8 +117,11 @@ public:
     static void settleUncommitted( QueuedJob *job );
 
     /* The cumulative bar: frames done over frames total across every job that is not Cancelled, so a long
-     * clip weighs more than a short one. Done jobs count as complete. 0..1. */
+     * clip weighs more than a short one. Done jobs count as complete. 0..1, or -1 when a job still to finish has
+     * an unknown total (r8 A3: no estimate and frames pending), and then no percent is shown. */
     static double cumulativeFraction( const QList<QueuedJob> &jobs );
+    /* r8 A3: one job's frames done over its total, 0..1 (Done is 1); -1 when the total is unknown */
+    static double frameFraction( const QueuedJob &job );
     static qint64 cumulativeFramesDone( const QList<QueuedJob> &jobs );
     static qint64 cumulativeFramesTotal( const QList<QueuedJob> &jobs );
     /* Remaining time for the queue at the current rate of the running jobs, -1 when unknown. */

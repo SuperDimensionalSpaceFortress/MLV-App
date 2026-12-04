@@ -86,6 +86,40 @@ bool sameOutputFolder( const OutputFolder &a, const OutputFolder &b )
         && identity::relationOf( a.existing, b.existing, identity::hostPathRules() ) == output_dir_identity::DirRelation::Same;
 }
 
+/* r8 (adversary 15437f24 A1): a link of any kind (symlink, junction, mount point: any reparse point on Windows), or
+ * a path whose kind cannot be read. A missing path is not one. */
+bool isLinkOrUnknown( const QString &path )
+{
+#ifdef Q_OS_WIN
+    std::wstring native = QDir::toNativeSeparators( QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ) ).toStdWString();
+    if( native.compare( 0, 4, L"\\\\?\\" ) != 0 )
+        native = native.compare( 0, 2, L"\\\\" ) == 0 ? L"\\\\?\\UNC\\" + native.substr( 2 ) : L"\\\\?\\" + native;
+    const DWORD attributes = GetFileAttributesW( native.c_str() );
+    if( attributes == INVALID_FILE_ATTRIBUTES )
+    {
+        const DWORD error = GetLastError();
+        return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+    }
+    return ( attributes & FILE_ATTRIBUTE_REPARSE_POINT ) != 0;
+#else
+    return QFileInfo( path ).isSymLink();
+#endif
+}
+
+/* Deletes a folder and what is in it, but never through a link: a link inside is left where it is (so is the folder
+ * that still holds it). */
+void removeFolderKeepingLinks( const QString &folder )
+{
+    const QFileInfoList entries = QDir( folder ).entryInfoList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
+    for( const QFileInfo &entry : entries )
+    {
+        if( isLinkOrUnknown( entry.filePath() ) ) continue;
+        if( entry.isDir() ) removeFolderKeepingLinks( entry.filePath() );
+        else QFile::remove( entry.filePath() );
+    }
+    QDir().rmdir( folder );
+}
+
 /* The CLI's own --export-format parser decides, so the queue and the child never disagree. */
 bool isRenderedFormat( const QString &format )
 {
@@ -309,6 +343,18 @@ void BatchManager::removeJob( const QString &id )
     if( m_pool.isRunning( id ) ) return; /* stop it first */
     const int index = m_store.indexOf( id );
     if( index < 0 ) return;
+    /* r8 (adversary 15437f24 A1): a job whose folder is a link stays listed, so nothing behind the link is deleted;
+     * its row says why. */
+    const QString folder = QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( m_store.at( index ).job.id ) );
+    if( isLinkOrUnknown( folder ) )
+    {
+        m_store.find( id )->message = tr( "Not removed: its folder %1 is a link (or cannot be read), and removing the "
+                                          "job would delete what is behind it. Remove the link, then the job." )
+                                          .arg( QDir::toNativeSeparators( folder ) );
+        persist();
+        emit jobChanged( id );
+        return;
+    }
     /* sol r3 A3: queue.json is saved without the job first; only then are its job document and receipts
      * deleted. If the save fails the job stays in the queue with its files, so a restart never reloads a row
      * whose receipt is gone. */
@@ -338,7 +384,9 @@ void BatchManager::discardJobFiles( const QString &id )
      * Windows, so an id still in use, ignoring case (a listed job, or an entry kept verbatim), keeps them. */
     if( m_store.idInUse( id ) ) return;
     QFile::remove( m_store.jobFilePath( id ) );
-    QDir( QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) ) ).removeRecursively();
+    /* r8 (adversary 15437f24 A1): never through a link, at the job's folder or anywhere below it */
+    const QString folder = QDir( m_store.directory() ).filePath( QStringLiteral("jobs/%1").arg( id ) );
+    if( !isLinkOrUnknown( folder ) ) removeFolderKeepingLinks( folder );
 }
 
 void BatchManager::moveJob( const QString &id, int delta )

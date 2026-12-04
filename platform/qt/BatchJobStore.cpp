@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QPair>
 #include <QUuid>
 
 BatchJobStore::BatchJobStore( const QString &directory )
@@ -115,6 +116,10 @@ bool BatchJobStore::load( QString *error )
     m_jobs.clear();
     m_unreadable = QJsonArray();
     const QJsonArray jobs = jobsValue.toArray();
+    /* r8 (adversary 15437f24 A2): an entry that cannot be read keeps its files, so it reserves its id wherever it
+     * stands in the list. The readable entries are listed after every unreadable one is known; one whose id is
+     * taken (ignoring case) is kept verbatim too. */
+    QList<QPair<QueuedJob, QJsonValue>> readable;
     for( const QJsonValue &value : jobs )
     {
         /* sol r6 A4: an entry that cannot be read is not listed, but it is kept verbatim and saved back */
@@ -129,7 +134,7 @@ bool BatchJobStore::load( QString *error )
         const QJsonValue jobValue = o.value( QStringLiteral("job") );
         if( !jobValue.isObject()
          || !batch_job::fromJson( QJsonDocument( jobValue.toObject() ).toJson(), &q.job, &jobError )
-         || !isSafeJobId( q.job.id ) || indexOf( q.job.id ) >= 0 ) /* r5 A3: indexOf ignores case */
+         || !isSafeJobId( q.job.id ) )
         {
             m_unreadable.append( value );
             continue;
@@ -143,7 +148,12 @@ bool BatchJobStore::load( QString *error )
         q.message = o.value( QStringLiteral("message") ).toString();
         /* sol r8b A3: a queue written before the flag existed still says a job wrote when it has frames done */
         q.outputClaimed = o.value( QStringLiteral("outputClaimed") ).toBool( false ) || q.framesDone > 0;
-        m_jobs.append( q );
+        readable.append( qMakePair( q, value ) );
+    }
+    for( const auto &entry : readable )
+    {
+        if( idInUse( entry.first.job.id ) ) m_unreadable.append( entry.second ); /* r5 A3: ignores case */
+        else m_jobs.append( entry.first );
     }
     return true;
 }
@@ -206,8 +216,19 @@ QString BatchJobStore::newJobId()
         id = QStringLiteral("%1-%2")
                  .arg( QDateTime::currentDateTimeUtc().toString( QStringLiteral("yyyyMMddTHHmmss") ) )
                  .arg( QUuid::createUuid().toString( QUuid::Id128 ).left( 8 ) );
-    } while( idInUse( id ) ); /* r5 A3 sibling */
+    } while( idInUse( id ) || idTakenOnDisk( id ) ); /* r5 A3 sibling */
     return id;
+}
+
+bool BatchJobStore::idTakenOnDisk( const QString &id ) const
+{
+    /* r8 (adversary 15437f24 A2): a kept entry whose id cannot be read may own any name under jobs, so a new id is
+     * never a name already there (a file or folder, ignoring case). */
+    const QStringList names = QDir( QDir( m_directory ).filePath( QStringLiteral("jobs") ) )
+                                  .entryList( QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot );
+    for( const QString &name : names )
+        if( sameJobId( name, id ) || sameJobId( name, id + QStringLiteral(".json") ) ) return true;
+    return false;
 }
 
 bool BatchJobStore::sameJobId( const QString &a, const QString &b )
@@ -327,7 +348,21 @@ void refreshTotals( QueuedJob *job )
     if( clipCount > clipsSeen && job->estimateTotal > 0 && clipCount > 0 )
         sumTotal += job->estimateTotal * ( clipCount - clipsSeen ) / clipCount;
     job->framesDone = sumDone;
-    job->framesTotal = qMax( sumTotal, sumDone );
+    /* r8 (adversary 15437f24 A3): with no estimate, a clip not reached yet or one still open with no total of its own
+     * has frames to come that nobody has counted. The total is then unknown (0) and no percent is shown. A clip DONE
+     * or FAIL settled is complete at its count. */
+    bool unknown = false;
+    if( job->estimateTotal <= 0 )
+    {
+        int counted = 0;
+        for( auto it = job->clipDone.constBegin(); it != job->clipDone.constEnd(); ++it )
+        {
+            if( job->clipTotal.contains( it.key() ) || job->clipSettled.contains( it.key() ) ) ++counted;
+            else unknown = true;
+        }
+        unknown = unknown || counted < clipCount;
+    }
+    job->framesTotal = unknown ? 0 : qMax( sumTotal, sumDone );
 }
 
 } // namespace
@@ -401,7 +436,7 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             else if( ms > job->rateStartMs )
             {
                 job->fps = ( processed - job->rateStartFrames ) * 1000.0 / double( ms - job->rateStartMs );
-                job->etaMs = job->fps > 0.0
+                job->etaMs = job->fps > 0.0 && frameFraction( *job ) >= 0.0 /* r8 A3: no ETA to an unknown total */
                     ? static_cast<qint64>( ( job->framesTotal - job->framesDone ) * 1000.0 / job->fps ) : -1;
             }
         }
@@ -497,8 +532,19 @@ qint64 BatchJobStore::cumulativeFramesDone( const QList<QueuedJob> &jobs )
     return done;
 }
 
+double BatchJobStore::frameFraction( const QueuedJob &job )
+{
+    if( job.state == QueuedJobState::Done ) return 1.0;
+    /* r8 (adversary 15437f24 A3): no total, or fewer than the frames done, is an unknown total, never 100% */
+    if( job.framesTotal <= 0 || job.framesTotal < job.framesDone ) return -1.0;
+    return double( job.framesDone ) / double( job.framesTotal );
+}
+
 double BatchJobStore::cumulativeFraction( const QList<QueuedJob> &jobs )
 {
+    /* r8 A3: a job still to finish whose total is unknown makes the queue's fraction unknown too */
+    for( const QueuedJob &q : jobs )
+        if( !isFinished( q.state ) && frameFraction( q ) < 0.0 ) return -1.0;
     const qint64 total = cumulativeFramesTotal( jobs );
     if( total <= 0 ) return 0.0;
     const double f = double( cumulativeFramesDone( jobs ) ) / double( total );
@@ -509,7 +555,7 @@ qint64 BatchJobStore::cumulativeEtaMs( const QList<QueuedJob> &jobs )
 {
     double fps = 0.0;
     for( const QueuedJob &q : jobs ) if( q.state == QueuedJobState::Running ) fps += q.fps;
-    if( fps <= 0.0 ) return -1;
+    if( fps <= 0.0 || cumulativeFraction( jobs ) < 0.0 ) return -1;
     const qint64 remaining = cumulativeFramesTotal( jobs ) - cumulativeFramesDone( jobs );
     return remaining <= 0 ? 0 : static_cast<qint64>( remaining * 1000.0 / fps );
 }
