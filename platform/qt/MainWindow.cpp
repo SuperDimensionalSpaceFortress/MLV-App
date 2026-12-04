@@ -14208,9 +14208,14 @@ void MainWindow::initGui( void )
                  restartDropFrameRunCount( ui->actionPlay->isChecked(), true );   // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a new run
                  updatePlaybackInfoLabel();   // LOOK-LABEL-PLAYBACK-INFO-1: "DF on" / "DF off"
              } );
-    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): user input on the slider itself (wheel, key, groove, drag) is a seek
-    // even when its value stays (no valueChanged). setValue never emits actionTriggered, so no engine move reaches this.
+    // PLAYBACK-INFO-DF-DROPPED-COUNT-1 r3 (adversary 1fc35084 A1): user input on the slider itself (whole wheel step, key, groove, drag)
+    // restarts the run even when its value stays (no valueChanged). setValue never emits actionTriggered, so no engine move reaches this.
     connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered, this, [this]( int )
+             {
+                 restartDropFrameRunCount( ui->actionPlay->isChecked() );
+             } );
+    // r4 (hub ruling, see restartDropFrameRunCount): a plain press of the handle is a seek too, and sends only sliderPressed
+    connect( ui->horizontalSliderPosition, &QAbstractSlider::sliderPressed, this, [this]()
              {
                  restartDropFrameRunCount( ui->actionPlay->isChecked() );
              } );
@@ -35551,6 +35556,9 @@ void MainWindow::updatePlaybackInfoLabel( bool forceWithdrawal )
 // (deferred within 250 ms of the last relabel, flushed by the timer tick): with frames 800 ms apart the fps gate never fires, and
 // Home while playing kept the last run's "8 dropped". `callerRelabels`: Play start and the DF toggle relabel right after. With no
 // clip loaded the clip paths relabel themselves (openMlv after it sets m_fileLoaded, deleteSession before its slider reset).
+// What counts as a seek (hub ruling 2026-12-03): an input that (a) changes the playback position, (b) is a Stop/Play/Cut/Go-to action,
+// or (c) presses or drags the position slider handle. A wheel movement smaller than one step moves nothing and sends no Qt signal:
+// it is not a seek, so the count may stay (adversary 636e0fad A1 DISTINGUISHED; no wheel hook).
 void MainWindow::restartDropFrameRunCount( bool armed, bool callerRelabels )
 {
     const bool hadShown = m_dropFrameRun.armed;
