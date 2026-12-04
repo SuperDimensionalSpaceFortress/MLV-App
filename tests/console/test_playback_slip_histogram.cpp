@@ -593,10 +593,13 @@ playback_slip::PresentSetupSample framedSetup( double totalMs, int displayFrame,
                                               playback_slip::SetupPart part = playback_slip::SetupPart::BlurUpload )
 {
     playback_slip::PresentSetupSample s = setupSample( totalMs );
-    // the timed part carries the block; Untimed / Count are not timed parts (r1 adversary A5: never index past partsMs),
-    // so the block is left untimed
-    if( static_cast<int>( part ) < static_cast<int>( playback_slip::SetupPart::Untimed ) )
-        s.partsMs[static_cast<size_t>( part )] = totalMs - 0.01;
+    // The chosen timed part alone carries the whole block (r1 adversary pass 2 A7: no 0.01 Program floor to outweigh a
+    // short block). Untimed, Count or any value outside the timed parts leaves the block untimed: the fixture never
+    // indexes outside partsMs (pass 1 A5, pass 2 A6).
+    s.partsMs.fill( 0.0 );
+    const int index = static_cast<int>( part );
+    if( index >= 0 && index < static_cast<int>( playback_slip::SetupPart::Untimed ) )
+        s.partsMs[static_cast<size_t>( index )] = totalMs;
     s.displayFrame = displayFrame;
     return s;
 }
@@ -807,6 +810,116 @@ TEST(PlaybackSlipHistogram, TheFramedFixtureLeavesAnUntimedBlockUntimed)
     ASSERT_FALSE( c.lutRebuilt );
     ASSERT_EQ( 7, u.displayFrame );
     ASSERT_EQ( 7, c.displayFrame );
+    // pass 2 A6: a value below the enum's range writes nothing; A7: a short block is still its chosen part's
+    const playback_slip::PresentSetupSample n = framedSetup( 60.0, 7, static_cast<SetupPart>( -1 ) );
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( n ) == SetupPart::Untimed );
+    ASSERT_FALSE( n.lutRebuilt );
+    const playback_slip::PresentSetupSample shortBlock = framedSetup( 0.015, 7, SetupPart::BlurUpload );
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( shortBlock ) == SetupPart::BlurUpload );
+}
+
+// r1 adversary pass 2 A2: a phantom as the session's FIRST setup is the legacy excluded one, but it is not the
+// allocation: the first real setup is, and the next four measured setups are startup.
+TEST(PlaybackSlipHistogram, AFirstPhantomLeavesTheFirstRealSetupInTheWindow)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    playback_slip::PresentSetupSample phantom;   // frame 0: refused before setup, every part 0
+    phantom.displayFrame = 0;
+    h.notePresentSetup( phantom );
+    for( int f = 1; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );   // f1 the allocation, f2..f4 startup
+    h.notePresentSetup( framedSetup( 70.0, 5 ) );                                // the 4th measured after f1: startup
+    h.notePresentSetup( framedSetup( 9.0, 6 ) );                                 // the 5th: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_TRUE( s.presentSetupFirstKnown );                    // the legacy first is unchanged: the phantom's 0
+    ASSERT_EQ( 6, s.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 1, s.presentSetupOver50Startup );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 9.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+}
+
+// r1 adversary pass 2 A3: a setup that ran but whose total a failed combine zeroed still has its timed parts: it is
+// measured and takes its slot, so the setup after the window stays steady.
+TEST(PlaybackSlipHistogram, AZeroTotalWithTimedPartsIsAMeasuredSetup)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    for( int f = 0; f <= 3; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );   // f0 allocation, f1..f3 startup
+    playback_slip::PresentSetupSample zeroed = framedSetup( 60.0, 4, SetupPart::BlurUpload );
+    zeroed.totalMs = 0.0;                                                        // the total was zeroed, the part was not
+    h.notePresentSetup( zeroed );                                                // f4: the 4th startup slot
+    h.notePresentSetup( framedSetup( 70.0, 5 ) );                                // f5: steady
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 70.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 5, s.presentSetupMaxSteadyFrame );
+}
+
+// r1 adversary pass 2 A4: a phantom is never a steady setup and never the max-setup present.
+TEST(PlaybackSlipHistogram, APhantomNeverSuppliesAMax)
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample phantom;
+    phantom.displayFrame = 5;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    for( int f = 0; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( phantom );                                               // the only record after the window
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 5, s.presentSetupSamplesAfterFirst );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::Count );
+    ASSERT_EQ( -1, s.presentSetupMaxSteadyFrame );
+    ASSERT_EQ( 1, s.presentSetupMaxFrame );                                      // the first measured 8 ms one
+
+    // a session whose only record after the first is a phantom has no max-setup present at all
+    SlipHistogram only;
+    only.reset( 0, kNativeFps );
+    only.notePresentSetup( framedSetup( 8.0, 0 ) );
+    only.notePresentSetup( phantom );
+    const Summary o = only.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, o.presentSetupSamplesAfterFirst );
+    ASSERT_TRUE( o.presentSetupMaxPart == SetupPart::Count );
+    ASSERT_EQ( -1, o.presentSetupMaxFrame );
+    ASSERT_TRUE( o.presentSetupMaxSteadyPart == SetupPart::Count );
+}
+
+// r1 adversary pass 2 A5: a non-finite total never becomes the steady max (+inf is still counted over 50 ms, steady).
+TEST(PlaybackSlipHistogram, ANonFiniteTotalNeverHoldsTheSteadyMax)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );
+    playback_slip::PresentSetupSample inf = framedSetup( 8.0, 1 );
+    inf.totalMs = std::numeric_limits<double>::infinity();
+    h.notePresentSetup( inf );                                                   // measured, not finite: steady
+    for( int f = 2; f <= 5; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( framedSetup( 70.0, 6 ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 2, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 2, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 70.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+
+    for( const double bad : { std::numeric_limits<double>::quiet_NaN(), -std::numeric_limits<double>::infinity() } )
+    {
+        SlipHistogram sole;
+        sole.reset( 0, kNativeFps );
+        sole.notePresentSetup( framedSetup( 8.0, 0 ) );
+        playback_slip::PresentSetupSample odd = framedSetup( 8.0, 1 );
+        odd.totalMs = bad;
+        sole.notePresentSetup( odd );
+        const Summary t = sole.finish( 1000.0, 0 );
+        ASSERT_TRUE( t.presentSetupMaxSteadyPart == SetupPart::Count );
+        ASSERT_EQ( -1, t.presentSetupMaxSteadyFrame );
+        ASSERT_EQ( 0, t.presentSetupOver50 );
+    }
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its

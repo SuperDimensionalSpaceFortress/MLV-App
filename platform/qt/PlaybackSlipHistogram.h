@@ -179,9 +179,23 @@ struct PresentSetupSample
  *  windowed s2) the AMaZE clock was still ramping through f1/f2 (f0 90.8 ms, f1 73.5 ms at about 209 MHz), and the
  *  only setup over 50 ms (50.403 ms blur_upload) and the only interval over 100 ms (104.126 ms) sat on frame 1.
  *  A sample is startup only when its display frame was MEASURED (displayFrame >= 0): an unknown frame is always
- *  steady, so a missing frame can never hide a stall. The window counts MEASURED setups (a finite total > 0): a
- *  present refused before its setup reports all-zero setup keys, ran no setup, and takes no slot (r1 adversary A1). */
+ *  steady, so a missing frame can never hide a stall. The window counts MEASURED setups (presentSetupMeasured) over
+ *  the whole session: the first measured one is the allocation (the one the legacy counters exclude when it comes
+ *  first), the next kPresentSetupStartupSamples are startup. A present refused before its setup reports all-zero
+ *  setup keys and ran no setup: it takes no slot and is neither startup nor steady (r1 adversary passes 1-2). */
 inline constexpr int kPresentSetupStartupSamples = 4;
+
+/*! A setup block ran when its total or any timed part is above zero. A present the viewport or window refused before
+ *  its setup leaves GpuPresentSetupTiming default (every part 0) and its texture timing's setup_ms 0; a setup that
+ *  ran but whose total a failed combine zeroed (r1 adversary pass 2 A3) still has its timed parts. The setup clock is
+ *  QElapsedTimer::nsecsElapsed (QPC-backed, ns resolution), so a setup that ran never reads exactly 0 everywhere. */
+inline bool presentSetupMeasured( const PresentSetupSample &s )
+{
+    if( s.totalMs > 0.0 ) return true;
+    for( const double partMs : s.partsMs )
+        if( partMs > 0.0 ) return true;
+    return false;
+}
 
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
  *  (presentSetupBucket); None only when a session has no setup block after the first. r3 (B1): IdleUnmeasured is a
@@ -650,30 +664,37 @@ public:
      *  session's first is its one-time allocation: kept apart as present_setup_first_ms, counted nowhere else. */
     void notePresentSetup( const PresentSetupSample &s )
     {
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: the startup window's ordinal counts MEASURED setups over the whole
+        // session, the excluded first included, so a phantom (a present refused before its setup) never takes a slot,
+        // even as the first (r1 adversary pass 2 A2). Ordinal 1 is the allocation; 2..1+kPresentSetupStartupSamples
+        // are startup.
+        const bool measured = presentSetupMeasured( s );
+        if( measured ) ++m_setupMeasured;
         if( !m_setupFirstKnown )
         {
             m_setupFirstKnown = true;
             m_setupFirstMs = s.totalMs;
             return;
         }
-        ++m_setupSamples;
-        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: startup only for a MEASURED setup (a finite total above zero) on a
-        // MEASURED frame, inside the first kPresentSetupStartupSamples measured setups. r1 adversary A1: a present refused
-        // before its setup still reports all-zero setup keys; that phantom ran no setup, so it takes no startup slot (it
-        // stays in every existing count exactly as before). A non-finite total (A3) is never startup.
-        const bool measured = std::isfinite( s.totalMs ) && s.totalMs > 0.0;
-        if( measured ) ++m_setupMeasured;
-        const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // A4: every negative frame is the unknown sentinel
-        const bool startup = measured && m_setupMeasured <= kPresentSetupStartupSamples && frame >= 0;
-        if( s.totalMs > kPresentSetupStallMs )
+        ++m_setupSamples;   // every existing count keeps every sample, phantoms included, exactly as before
+        const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // every negative frame is the unknown sentinel
+        // Startup only for a measured setup with a finite total on a measured frame inside the window; an unknown frame
+        // or a non-finite total is never startup. A phantom is neither startup nor steady (it is never over 50 ms).
+        const bool startup = measured && std::isfinite( s.totalMs ) && frame >= 0
+                          && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
+        const bool steady = measured && !startup;
+        if( s.totalMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
         {
             ++m_setupOver50;
             if( startup ) ++m_setupOver50Startup;
             else ++m_setupOver50Steady;
         }
-        // A3: a NaN max never blocks a later compare (finite inputs keep the exact pre-card rule).
-        if( m_setupSamples == 1 || s.totalMs > m_setupMaxMs || ( std::isnan( m_setupMaxMs ) && !std::isnan( s.totalMs ) ) )
+        // The max-setup present is a measured one (a phantom never supplies it); a NaN max never blocks a later compare.
+        // For finite measured inputs this is the exact pre-card rule (the first one taken, then strictly greater).
+        if( measured
+            && ( !m_setupMaxKnown || s.totalMs > m_setupMaxMs || ( std::isnan( m_setupMaxMs ) && !std::isnan( s.totalMs ) ) ) )
         {
+            m_setupMaxKnown = true;
             m_setupMaxMs = s.totalMs;
             m_setupMaxPart = presentSetupMaxPart( s );
             m_setupMaxTail = s.tail;
@@ -682,16 +703,13 @@ public:
             m_setupMaxBucket = presentSetupBucket( s );
             m_setupMaxFrame = frame;
         }
-        if( !startup )
+        // The steady max describes a steady setup with a finite total (a non-finite one is still counted over 50 above).
+        if( steady && std::isfinite( s.totalMs ) && ( !m_setupSteadyMaxKnown || s.totalMs > m_setupMaxSteadyMs ) )
         {
-            ++m_setupSteadySamples;
-            if( m_setupSteadySamples == 1 || s.totalMs > m_setupMaxSteadyMs
-                || ( std::isnan( m_setupMaxSteadyMs ) && !std::isnan( s.totalMs ) ) )
-            {
-                m_setupMaxSteadyMs = s.totalMs;
-                m_setupMaxSteadyPart = presentSetupMaxPart( s );
-                m_setupMaxSteadyFrame = frame;
-            }
+            m_setupSteadyMaxKnown = true;
+            m_setupMaxSteadyMs = s.totalMs;
+            m_setupMaxSteadyPart = presentSetupMaxPart( s );
+            m_setupMaxSteadyFrame = frame;
         }
         if( s.lutRebuilt )
         {
@@ -752,12 +770,12 @@ public:
         out.presentSetupMaxGuiBusyMs = m_setupMaxGuiBusyMs;
         out.presentSetupMaxFullscreen = m_setupMaxFullscreen;
         out.presentSetupMaxBucket = m_setupSamples > 0 ? m_setupMaxBucket : SetupBucket::None;
-        out.presentSetupMaxFrame = m_setupSamples > 0 ? m_setupMaxFrame : -1;
+        out.presentSetupMaxFrame = m_setupMaxKnown ? m_setupMaxFrame : -1;
         out.presentSetupOver50Startup = m_setupOver50Startup;
         out.presentSetupOver50Steady = m_setupOver50Steady;
-        out.presentSetupMaxSteadyMs = m_setupSteadySamples > 0 ? m_setupMaxSteadyMs : 0.0;
-        out.presentSetupMaxSteadyPart = m_setupSteadySamples > 0 ? m_setupMaxSteadyPart : SetupPart::Count;
-        out.presentSetupMaxSteadyFrame = m_setupSteadySamples > 0 ? m_setupMaxSteadyFrame : -1;
+        out.presentSetupMaxSteadyMs = m_setupSteadyMaxKnown ? m_setupMaxSteadyMs : 0.0;
+        out.presentSetupMaxSteadyPart = m_setupSteadyMaxKnown ? m_setupMaxSteadyPart : SetupPart::Count;
+        out.presentSetupMaxSteadyFrame = m_setupSteadyMaxKnown ? m_setupMaxSteadyFrame : -1;
         out.lutRebuildsAfterFirst = m_lutRebuilds;
         out.lutMissFields = m_lutMissFields;
         out.advanceByPath = m_advanceByPath;
@@ -1016,8 +1034,9 @@ private:
     int m_setupMaxFrame = -1;
     int m_setupOver50Startup = 0;
     int m_setupOver50Steady = 0;
-    int m_setupSteadySamples = 0;
-    int m_setupMeasured = 0;   // measured setups after the first (finite total > 0): the startup window's ordinal
+    bool m_setupMaxKnown = false;         // a measured setup after the first supplied the max
+    bool m_setupSteadyMaxKnown = false;   // a steady setup with a finite total supplied the steady max
+    int m_setupMeasured = 0;              // measured setups in the session, the first note included: the window's ordinal
     double m_setupMaxSteadyMs = 0.0;
     SetupPart m_setupMaxSteadyPart = SetupPart::Count;
     int m_setupMaxSteadyFrame = -1;

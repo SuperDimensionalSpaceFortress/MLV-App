@@ -3973,6 +3973,40 @@
         115,
         125
       ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( s . totalMs > 0.0 ) return true ;",
+      "class": "run_proof",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 (adversary passes 1-2): presentSetupMeasured decides whether a texture-present setup block ran, so a present refused before its setup (GpuPresentSetupTiming left default, texture timing setup_ms 0, then shown by the RGB16 readback fallback) takes no slot of the slip histogram's startup window and is neither startup nor steady. The setup total (QElapsedTimer::nsecsElapsed, QPC-backed on Windows, ns resolution) being above zero, or any timed part being above zero (the companion row), is the ONLY signal; no completed flag exists in GpuPresentSetupTiming. It only CLASSIFIES (startup vs steady) and picks the max: every existing count still keeps every sample, and a setup over 50 ms is always above zero, so no stall is ever dropped by it.",
+      "status": "open",
+      "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
+      "lines": [
+        194
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackSlipHistogram.h",
+      "anchor": "if ( partMs > 0.0 ) return true ;",
+      "class": "run_proof",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 (adversary pass 2 A3): the companion of the totalMs row in presentSetupMeasured. A setup that ran but whose total a failed GL AMaZE combine zeroed (llrpGpuPlaybackReconCombineTiming) keeps its timed parts, so any part above zero also proves the block ran. Same clock (QElapsedTimer::nsecsElapsed) and same limits: classification and max selection only; no count drops a sample.",
+      "status": "open",
+      "successor": "PLAYBACK-PRESENT-SETUP-RAN-FLAG-1",
+      "lines": [
+        196
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_slip_histogram.cpp",
+      "anchor": "ASSERT_NEAR ( 0.0 , s . presentSetupMaxSteadyMs , 1 e - 12 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r1 NoSteadySamplesReportsNone (injected values, no clock): with every setup inside the startup window the steady max is the 0.0 'none' value. Negative check, paired with ASSERT_TRUE(s.presentSetupMaxSteadyPart == SetupPart::Count) and ASSERT_EQ(-1, s.presentSetupMaxSteadyFrame); the part and frame sentinels, not this value, say no steady setup was seen.",
+      "lines": [
+        704
+      ]
     }
   ]
 }
