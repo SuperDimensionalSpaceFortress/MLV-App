@@ -4459,6 +4459,16 @@ TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -
                      "Set-Content -LiteralPath '{pid_file}' -Value ('' + $c.Id + ' ' + $c.StartTime.ToFileTimeUtc()); Start-Sleep 90")
 
 
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r5 (adversary A1 on 7e28bd79): the fixture's child is found, checked and stopped through ONE process object whose handle is open, so its pid cannot be
+# reused between the check (the start time the root wrote to the pid file) and the stop. {pid_file} is the file TREE_ROOT_COMMAND / ORPHAN_ROOT_COMMAND writes.
+FIXTURE_CHILD_HELPERS = (
+    "function Get-FixtureChild($Id) { if ($null -eq $Id) { return $null }; $ft = try { [int64]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[1] } catch { $null }; "
+    "$cp = Get-Process -Id $Id -ErrorAction SilentlyContinue; if ($null -eq $cp -or $null -eq $ft) { return $null }; "
+    "try { $null = $cp.Handle; if ((-not $cp.HasExited) -and ($cp.StartTime.ToFileTimeUtc() -eq $ft)) { $cp } } catch { } }\n"
+    "function Test-FixtureChild($Id) { $null -ne (Get-FixtureChild $Id) }\n"
+    "function Stop-FixtureChild($Id) { $cp = Get-FixtureChild $Id; if ($null -ne $cp) { try { $cp.Kill() } catch { } } }\n")
+
+
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r4: a root whose child (cmd) starts ping and exits, so ping is an orphan no tree kill reaches. Its pid and start time go to the file.
 ORPHAN_ROOT_COMMAND = ("$m = Start-Process -FilePath cmd.exe -ArgumentList '/c start /b ping.exe -n 90 127.0.0.1' -NoNewWindow -PassThru; $m.WaitForExit(); "
                        "$c = $null; while ($null -eq $c) { $c = Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + $m.Id) | Where-Object { $_.Name -eq 'PING.EXE' } | Select-Object -First 1 }; "
@@ -4538,7 +4548,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 f"foreach ($a in @('-NoProfile', '-Command', @'\n{root_command.replace('{pid_file}', str(pid_file))}\n'@)) {{ $psi.ArgumentList.Add($a) }}\n"
                 + ("" if job else "function Enter-AttrCudaProcessJob { [pscustomobject]@{ ok = $false; error = 'refused by the test'; closed = $false; selfPid = [int64]$PID; handle = $null } }\n") +
                 "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true\n"
-                f"$childPid = $null; function Test-FixtureChild($id) {{ if ($null -eq $id) {{ return $false }}; $ft = try {{ [int64]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[1] }} catch {{ $null }}; $cp = Get-Process -Id $id -ErrorAction SilentlyContinue; ($null -ne $cp) -and ($null -ne $ft) -and ($cp.StartTime.ToFileTimeUtc() -eq $ft) }}\n"
+                "$childPid = $null\n" + FIXTURE_CHILD_HELPERS.replace("{pid_file}", str(pid_file)) +
                 "try {\n" + block +
                 f"    $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }}\n"
                 "    $childAlive = Test-FixtureChild $childPid\n"
@@ -4546,7 +4556,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "                childAlive = $childAlive; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress\n"
                 "} finally {\n"
                 f"    if ($null -eq $childPid) {{ $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }} }}\n"
-                "    if (Test-FixtureChild $childPid) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }\n"
+                "    Stop-FixtureChild $childPid\n"
                 "    if ($null -ne $app -and -not $app.HasExited) { $app.Kill($true) }\n"
                 "}\n", encoding="utf-8")
             proc = run_pwsh(["-File", str(script)], timeout=300)
@@ -4711,8 +4721,13 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             script = root / "run.ps1"
             script.write_text(
                 "$ErrorActionPreference = 'Stop'\n"
-                f"Import-Module '{module}' -Force -DisableNameChecking\n"
-                f"$childPid = $null; function Test-FixtureChild($id) {{ if ($null -eq $id) {{ return $false }}; $ft = try {{ [int64]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[1] }} catch {{ $null }}; $cp = Get-Process -Id $id -ErrorAction SilentlyContinue; ($null -ne $cp) -and ($null -ne $ft) -and ($cp.StartTime.ToFileTimeUtc() -eq $ft) }}\n"
+                f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+                # r5: warm the job, as the callers do, so the job decides. On the listing proof a cold call (no pins) and a token that is not elevated (a refused same-session pid) are both
+                # unconfirmed whatever the tree does, so this test would pass without a survivor.
+                "$wsw = [Diagnostics.Stopwatch]::StartNew(); $ready = $false\n"
+                "while (-not $ready -and $wsw.Elapsed.TotalSeconds -lt 60) { $ready = & $m { Initialize-VenueBoundedJobType }; if (-not $ready) { Start-Sleep -Milliseconds 50 } }\n"
+                "if (-not $ready) { throw 'the job type never became ready' }\n"
+                "$childPid = $null\n" + FIXTURE_CHILD_HELPERS.replace("{pid_file}", str(pid_file)) +
                 "try {\n"
                 f"    $r = Invoke-VenueBoundedProcess -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-Command', @'\n{TREE_ROOT_COMMAND.format(pid_file=pid_file)}\n'@) -TimeoutSec 6 -CleanupWaitMs 3000\n"
                 f"    $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }}\n"
@@ -4720,7 +4735,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "    [ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; childStarted = ($null -ne $childPid); childAlive = $childAlive } | ConvertTo-Json -Compress\n"
                 "} finally {\n"
                 f"    if ($null -eq $childPid) {{ $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }} }}\n"
-                "    if (Test-FixtureChild $childPid) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }\n"
+                "    Stop-FixtureChild $childPid\n"
                 "}\n", encoding="utf-8")
             proc = run_pwsh(["-File", str(script)], timeout=300)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -5531,7 +5546,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "  $bySession = [ordered]@{ cross = 0; same = 0; null = 0; gone = 0 }\n"
             "  foreach ($k in @($p.pins.Keys)) { if ($p.pins[$k].state -eq 'refused') { $r = $rows[[int64]$k]; $key = $(if ($null -eq $r) { 'gone' } elseif ($null -eq $r.SessionId -or $null -eq $s.rootSessionId) { 'null' } elseif ([int64]$r.SessionId -eq [int64]$s.rootSessionId) { 'same' } else { 'cross' }); $bySession[$key] = 1 + [int]$bySession[$key] } }\n"
             "  $mine = $rows[[int64]$PID].SessionId\n"
-            "} finally { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue; Close-AttrCudaProcessBaselinePins -Pins $p }\n"
+            "} finally { if (-not $c.HasExited) { try { $c.Kill() } catch { } }; Close-AttrCudaProcessBaselinePins -Pins $p }\n"
             "[ordered]@{ ok = $s.ok; error = $s.error; rootSession = $s.rootSessionId; rootSessionType = $(if ($null -ne $s.rootSessionId) { $s.rootSessionId.GetType().Name } else { 'null' }); mine = $mine;\n"
             "            elevated = $p.elevated; refusedBySession = $bySession } | ConvertTo-Json -Compress -Depth 5",
             timeout=120)
@@ -5904,32 +5919,34 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
 
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
-        unconfirmed until it is gone; a process started by something else (WMI) is never listed; a root started before the job was entered is 'root-not-in-job'; Close is idempotent."""
+        unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an
+        open process object and stopped through it, never by number."""
         got = self.snapshot_and_wait(
             "$exe = (Get-Process -Id $PID).Path; $mk = { param($Cmd) $psi = [Diagnostics.ProcessStartInfo]::new($exe); foreach ($a in '-NoProfile', '-Command', $Cmd) { [void]$psi.ArgumentList.Add($a) }; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; [Diagnostics.Process]::Start($psi) }\n"
-            "$before = & $mk 'Start-Sleep 60'; $root = $null; $outside = $null; $orphans = @()\n"
+            "$before = & $mk 'Start-Sleep 60'; $outside = & $mk 'Start-Sleep 60'; $root = $null; $orphans = @()\n"
             "try {\n"
             "  $job = Enter-AttrCudaProcessJob\n"
             "  $wrong = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $before.SafeHandle -WaitMs 200\n"
             "  $alone = [bool]$job.ok -and (@([AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)).Count -eq 1)\n"
             "  $root = & $mk 'cmd.exe /c start /b ping.exe -n 60 127.0.0.1 | Out-Null; Start-Sleep 60'\n"
-            "  $w = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 60 127.0.0.1' }; $outside = [int64]$w.ProcessId\n"
-            "  $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 30) { $orphans = @(foreach ($q in [AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)) { $p = Get-Process -Id ([int]$q) -ErrorAction SilentlyContinue; if ($null -ne $p -and $p.ProcessName -eq 'PING') { [int64]$q } }); if ($orphans.Count -gt 0) { break }; Start-Sleep -Milliseconds 100 }\n"
-            "  $live = @([AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle))\n"
+            # the handle is opened first and the job is read again after it: a pid still listed then is this very process, and it cannot be reused while the object lives
+            "  $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt 30) { $orphans = @(foreach ($q in [AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)) { $p = Get-Process -Id ([int]$q) -ErrorAction SilentlyContinue; if ($null -ne $p -and $p.ProcessName -eq 'PING') { try { $null = $p.Handle; if (@([AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)) -contains $q) { $p } } catch { } } }); if ($orphans.Count -gt 0) { break }; Start-Sleep -Milliseconds 100 }\n"
+            "  $live = @([AttrCudaWin32.ProcessJobNative1]::ListedPids($job.handle)); $outsideAlive = -not $outside.HasExited\n"
             "  $root.Kill(); [void]$root.WaitForExit(5000)\n"
             "  $held = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 1500\n"
-            "  foreach ($q in $orphans) { Stop-Process -Id ([int]$q) -Force -ErrorAction SilentlyContinue }\n"
+            "  foreach ($orphan in $orphans) { $orphan.Kill() }\n"
             "  $gone = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 15000\n"
             "  Close-AttrCudaProcessJob -Job $job; Close-AttrCudaProcessJob -Job $job; Close-AttrCudaProcessJob -Job $null\n"
             "  $after = Wait-AttrCudaProcessJobEmpty -Job $job -RootHandle $root.SafeHandle -WaitMs 200\n"
-            "} finally { foreach ($p in $before, $root) { if ($null -ne $p -and -not $p.HasExited) { $p.Kill($true) } }; foreach ($q in @($orphans) + @($outside)) { if ($null -ne $q) { Stop-Process -Id ([int]$q) -Force -ErrorAction SilentlyContinue } } }\n"
-            "[ordered]@{ ok = $job.ok; error = $job.error; alone = $alone; wrong = $wrong.error; orphans = $orphans.Count; orphanHeld = ((-not $held.confirmed) -and ($orphans.Count -gt 0) -and ($held.survivors -contains $orphans[0]));\n"
-            "            outsideListed = ($live -contains $outside); gone = $gone.confirmed; closed = $job.closed; after = $after.error } | ConvertTo-Json -Compress", timeout=180)
+            "} finally { foreach ($p in @($before, $outside, $root) + $orphans) { if ($null -ne $p -and -not $p.HasExited) { try { $p.Kill($true) } catch { } } } }\n"
+            "[ordered]@{ ok = $job.ok; error = $job.error; alone = $alone; wrong = $wrong.error; orphans = $orphans.Count; orphanHeld = ((-not $held.confirmed) -and ($orphans.Count -gt 0) -and ($held.survivors -contains [int64]$orphans[0].Id));\n"
+            "            outsideAlive = $outsideAlive; outsideListed = ($live -contains [int64]$outside.Id); gone = $gone.confirmed; closed = $job.closed; after = $after.error } | ConvertTo-Json -Compress", timeout=180)
         self.assertTrue(got["ok"], got)
         self.assertTrue(got["alone"], got)
         self.assertEqual(got["wrong"], "root-not-in-job", got)
         self.assertEqual(got["orphans"], 1, got)
         self.assertTrue(got["orphanHeld"], f"an orphan the tree walk cannot reach is a survivor: {got}")
+        self.assertTrue(got["outsideAlive"], f"the outside process was running when the job was read: {got}")
         self.assertFalse(got["outsideListed"], got)
         self.assertTrue(got["gone"], got)
         self.assertTrue(got["closed"], got)
@@ -5976,10 +5993,10 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "  while ($sw.Elapsed.TotalSeconds -lt 15) { $b2 = Get-AttrCudaProcessTreeSnapshot -BaselineOnly; if ($null -ne $b2 -and $b2.ContainsKey([int64]$c.Id)) { break }; Start-Sleep -Milliseconds 200 }\n"
             "  $p2 = Open-AttrCudaProcessBaselinePins -Baseline $b2\n"
             "  $child = $p2.pins[[int64]$c.Id]; $childState = $(if ($null -ne $child) { $child.state } else { 'absent' }); $childBefore = $(if ($null -ne $child) { & $child.probe } else { 'none' })\n"
-            "  Stop-Process -Id $c.Id -Force\n"
+            "  $c.Kill()\n"
             "  $childAfter = 'none'; $sw.Restart(); while ($null -ne $child -and $sw.Elapsed.TotalSeconds -lt 5) { $childAfter = & $child.probe; if ($childAfter -eq 'exited') { break }; Start-Sleep -Milliseconds 100 }\n"
             "  $proof = Test-AttrCudaBaselinePin -Pins $p2 -ProcessId $c.Id\n"
-            "} finally { if (-not $c.HasExited) { Stop-Process -Id $c.Id -Force -ErrorAction SilentlyContinue }; Close-AttrCudaProcessBaselinePins -Pins $p2; Close-AttrCudaProcessBaselinePins -Pins $p }\n"
+            "} finally { if (-not $c.HasExited) { try { $c.Kill() } catch { } }; Close-AttrCudaProcessBaselinePins -Pins $p2; Close-AttrCudaProcessBaselinePins -Pins $p }\n"
             "[ordered]@{ ok = $p.ok; census = $p.census; selfState = $selfState; selfProbe = $selfProbe; childState = $childState; childBefore = $childBefore; childAfter = $childAfter;\n"
             "            proof = $proof.proof; reason = $proof.reason; closed = ($p.closed -and $p2.closed) } | ConvertTo-Json -Compress -Depth 5",
             timeout=60)

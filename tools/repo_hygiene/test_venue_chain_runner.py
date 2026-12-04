@@ -1610,11 +1610,21 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         # clean-kill control read `True False`. Same route as r15's real-tree control: the real root runs, but the process LISTING is injected (the listing before the root, plus what descends
         # from this harness); the module's proof is not widened.
         from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
-        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + f"$r =Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
-                           "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
-        parts = killed.split()
-        self.assertEqual(parts[:2], ["True", "True"], killed)
-        self.assertGreaterEqual(int(parts[2]), 3, f"the injected listing served the baseline, the snapshot and the wait: {killed}")
+        # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r5: the module is warm, as its callers leave it. A clean kill is confirmed on the path production takes, the job object (warm-up as in
+        # test_venue_lease_batch.BoundedProcessKillConfirmedTests). The listing proof cannot be that control: on a host whose token is not elevated, a refused same-session pid is a survivor
+        # (correct, fail closed), so its answer depends on the host. Its run still proves that the three scans happened, which needs the pins (a cold call has none and scans once).
+        run = (f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
+               "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
+        load = f"$m = Import-Module '{MODULE}' -Force -DisableNameChecking -PassThru; & $m {{ Initialize-AttrCudaProcessPinNative }}\n"
+        job_warm = ("$wsw = [Diagnostics.Stopwatch]::StartNew(); $ready = $false\n"
+                    "while (-not $ready -and $wsw.Elapsed.TotalSeconds -lt 60) { $ready = & $m { Initialize-VenueBoundedJobType }; if (-not $ready) { Start-Sleep -Milliseconds 50 } }\n"
+                    "if (-not $ready) { throw 'the job type never became ready' }\n")
+        killed = pwsh_text(load + job_warm + PROCESS_LISTING_FIXTURE + run)
+        self.assertEqual(killed.split()[:2], ["True", "True"], killed)
+        listed = pwsh_text(load + "& $m { $script:VenueBoundedJobType = $false }\n" + PROCESS_LISTING_FIXTURE + run)
+        parts = listed.split()
+        self.assertEqual(parts[0], "True", listed)
+        self.assertGreaterEqual(int(parts[2]), 3, f"the injected listing served the baseline, the snapshot and the wait: {listed}")
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("try { $p.Kill($true) } catch { $killErrored = $true }", body, "a tree kill that threw is recorded, not swallowed")
