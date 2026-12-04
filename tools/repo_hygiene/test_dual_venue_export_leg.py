@@ -5941,6 +5941,61 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["survivorLate"], "False|70001|survivors|root=1|pids=2", got)
         self.assertEqual(got["inTime"], "True|||root=1|pids=1", got)
 
+    def test_pin_r7_no_pin_read_starts_after_the_allowance_is_spent(self) -> None:
+        """r7 (adversary A1 on 3ef5fb12, introduced, major): on the listing fallback a pin proof (a refused pid's reopen, a pinned pid's probe: both native reads) started after the shared
+        cleanup allowance was spent, because only the post-scan check read the clock. The literal: -WaitMs 4000 on a caller clock at 0; the scan moves the clock to 5000 and returns refused
+        baseline pid 600 (parent 999, its listed stamp, session 0) while the root is in session 1. No reopen may start; 600 is recorded 'deadline-exceeded' in pinFailed and the kill is
+        unconfirmed. The same holds for the .others match of 600 and for a direct-parent probe at the wait, and in the snapshot a parent probe after the row's own probe spent -BudgetMs.
+        Controls: inside the allowance the reopen runs and the cross-session 600 confirms."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM + self.SESSION_ROWS +
+            "$global:reopens = 0; $global:fakeMs = 0.0\n"
+            "$ref = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { $global:reopens++; 'denied' }; handle = $null } }\n"
+            "$bl = @{ 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref -Elevated $false\n"
+            "$mk = { param($Others) [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; rootSessionId = 1; members = @(); others = $Others; baseline = $bl; pins = $pins } }\n"
+            "$run = { param($Snap, $Late) $global:reopens = 0; $global:fakeMs = 0.0\n"
+            "  $w = Wait-AttrCudaProcessTreeGone -Snapshot $Snap -WaitMs 4000 -Clock { $global:fakeMs } -Scan $(if ($Late) { { $global:fakeMs = 5000.0; @((SRow 600 999 $old 0)) } } else { { @((SRow 600 999 $old 0)) } })\n"
+            "  [ordered]@{ confirmed = $w.confirmed; error = $w.error; survivors = @($w.survivors); pinFailed = $w.pinFailed; reopens = $global:reopens } }\n"
+            "$o = [ordered]@{}\n"
+            "$o['late'] = & $run (& $mk @{}) $true\n"
+            "$o['lateOthers'] = & $run (& $mk @{ 600 = [int64[]]@($old.Ticks, 999) }) $true\n"
+            "$o['inTime'] = & $run (& $mk @{}) $false\n"
+            # a pinned parent probed after the allowance is spent (the direct-parent rule at the wait): 700, a child of the pinned baseline 600, is in the late scan
+            "$global:lateProbes = 0\n"
+            "$pinned = { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = { if ($global:fakeMs -gt 4000) { $global:lateProbes++ }; 'alive' }; reopen = $null; handle = $null } }\n"
+            "$pinsP = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $pinned -Elevated $false\n"
+            "$snapP = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; rootSessionId = 1; members = @(); others = @{}; baseline = $bl; pins = $pinsP }\n"
+            "$global:fakeMs = 0.0\n"
+            "$wp = Wait-AttrCudaProcessTreeGone -Snapshot $snapP -WaitMs 4000 -Clock { $global:fakeMs } -Scan { $global:fakeMs = 5000.0; @((SRow 600 999 $old 1), (SRow 700 600 $t.AddSeconds(5) 1)) }\n"
+            "$o['parentWait'] = [ordered]@{ confirmed = $wp.confirmed; error = $wp.error; lateProbes = $global:lateProbes; pinFailed = $wp.pinFailed }\n"
+            # the snapshot: baseline 700 (a child of baseline 600) probes 'exited' and spends -BudgetMs inside its own probe; the parent probe of 600 must not start after it
+            "$global:lateProbes = 0; $global:fakeMs = 0.0\n"
+            "$bl2 = @{ 600 = [int64[]]@($old.Ticks, 999); 700 = [int64[]]@($old.AddSeconds(5).Ticks, 600) }\n"
+            "$seam2 = { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = $(if ($Id -eq 700) { { $global:fakeMs = 5000.0; 'exited' } } else { { if ($global:fakeMs -gt 4000) { $global:lateProbes++ }; 'alive' } }); reopen = $null; handle = $null } }\n"
+            "$pins2 = Open-AttrCudaProcessBaselinePins -Baseline $bl2 -OpenPin $seam2 -Elevated $false\n"
+            "$s2 = & $realSnapshot -RootProcessId 100 -Processes @((SRow 100 4 $t 1), (SRow 600 999 $old 1), (SRow 700 600 $old.AddSeconds(5) 1)) -Baseline $bl2 -Pins $pins2 -BudgetMs 4000 -Clock { $global:fakeMs }\n"
+            "$o['snapshot'] = [ordered]@{ ok = $s2.ok; error = $s2.error; lateProbes = $global:lateProbes }\n"
+            "$o | ConvertTo-Json -Compress -Depth 6", timeout=180)
+        for name in ("late", "lateOthers"):
+            c = got[name]
+            self.assertEqual(c["reopens"], 0, f"{name}: no reopen starts once the allowance is spent: {got}")
+            self.assertFalse(c["confirmed"], (name, got))
+            self.assertEqual(c["survivors"], [600], (name, got))
+            self.assertEqual(c["pinFailed"], {"600": "deadline-exceeded"}, (name, got))
+            self.assertEqual(c["error"], "scan-ended-past-the-bound", (name, got))
+        self.assertTrue(got["inTime"]["confirmed"], f"control: inside the allowance the cross-session refused 600 confirms: {got}")
+        self.assertEqual(got["inTime"]["reopens"], 1, got)
+        self.assertEqual(got["inTime"]["pinFailed"], {}, got)
+        pw = got["parentWait"]
+        self.assertEqual(pw["lateProbes"], 0, f"no parent probe starts once the allowance is spent: {got}")
+        self.assertFalse(pw["confirmed"], got)
+        self.assertEqual(pw["pinFailed"], {"600": "deadline-exceeded"}, got)
+        sn = got["snapshot"]
+        self.assertEqual(sn["lateProbes"], 0, f"the snapshot starts no parent probe once -BudgetMs is spent: {got}")
+        self.assertFalse(sn["ok"], got)
+        self.assertEqual(sn["error"], "deadline-exceeded", got)
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an

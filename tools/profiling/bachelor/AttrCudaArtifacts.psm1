@@ -5553,7 +5553,9 @@ function Get-AttrCudaProcessTreeSnapshot {
         $rootSession = $null
         $rowSession = @{}
         # r2 pass 3 (adversary A1 on dcbfe1fe): $AsParent ($true on the direct-parent call) asks the pin for continuity, which no refused pid proves
-        $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent)).proof) }
+        # r7 (adversary A1 on 3ef5fb12): the pin proof is a native read, so with a bound it starts only while -BudgetMs is not spent (a spent bound is no proof: the row stays a member, and the
+    # next budget check returns the typed unknown); a parent proof never starts after the row's own proof spent the bound
+    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not ($BudgetMs -ne 0 -and (& $overBudget))) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent)).proof)) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
         if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
@@ -5719,7 +5721,9 @@ function Wait-AttrCudaProcessTreeGone {
     # judged on its new occupant) against the child's ($childSession, the snapshot's rootSessionId; absent or $null: unreadable, so no refused pid is out of scope)
     $childSession = $null
     $rowSession = @{}
-    $pinProof = { param($ProofPid, $AsParent) $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
+    # r7 (adversary A1 on 3ef5fb12): a pin proof is a native read (a refused pid's reopen, a pinned pid's probe), so the clock is read before EVERY one: once -WaitMs is spent no read starts, the
+    # pid is recorded 'deadline-exceeded' in $pinFailed and counts as no proof (the row stays a survivor; the scan already ended past the bound, so nothing is confirmed)
+    $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -gt $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks

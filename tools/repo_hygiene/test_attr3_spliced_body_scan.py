@@ -362,7 +362,8 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # each: 3 $budgetElapsed calls (the $overBudget block, the baseline dispatch guard, the tree dispatch guard) and 9 $overBudget calls (the 8 above and the baseline's post-query check).
 # r5 (sol r4 B3 sibling): 17 $unknown calls = the 16 above plus the typed unknown for a row with no readable pid (unreadable evidence the decode cannot classify).
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1: 18 $unknown calls = the 17 above plus the typed unknown 'baseline-pins-unavailable' (a -Pins set that is $null, not ok or closed).
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 3))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12): 12 $overBudget calls = the 11 below plus the check inside $inBase before a pin proof (a native read) starts.
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 12), ("R3", "& $budgetElapsed", 3))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -439,9 +440,10 @@ _allow("Wait-AttrCudaProcessTreeGone", _LOCAL_BLOCK, ("R3", "& $inBase", 2))
 # statement: `{ if ($null -ne $Clock) { [double](& $Clock) } else { $ownStopwatch.Elapsed.TotalMilliseconds } }`. 5 calls: the loop test, the scan grant (twice: the floor re-check and the whole seconds
 # left), the post-scan check and the sleep. It reads a clock and runs nothing else. r5 (sol r4 B2): the block now also refuses a read that is not one finite number and takes the larger
 # of that read and the body's own stopwatch; still one `& $Clock` inside it and still 5 calls of it, so the counts are unchanged.
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12): 6 calls = the 5 above plus the read inside $pinProof before every pin proof (a native read) starts.
 _allow("Wait-AttrCudaProcessTreeGone",
        "runs the caller's -Clock block (the elapsed milliseconds of the caller's own clock, the one the bound -WaitMs is measured on) and the body's pure $elapsedMs reader of it; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 5))
+       ("R3", "& $Clock", 1), ("R3", "& $elapsedMs", 6))
 _allow("Get-AttrCudaPresentMonDisplayReport", _LOCAL_BLOCK, ("R3", "& $buildWindow", 2), ("R3", "& $unavailable", 7))
 _allow("Get-AttrCudaSelfHealMetrics", _LOCAL_BLOCK,
        ("R3", "& $count", 4), ("R3", "& $field", 2), ("R3", "& $fps", 2), ("R3", "& $iniFlag", 2), ("R3", "& $readJson", 3),
