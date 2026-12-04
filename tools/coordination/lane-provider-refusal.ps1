@@ -925,6 +925,62 @@ function Get-LaneRolloutLookupTimeoutMs {
     return $script:LANE_ROLLOUT_LOOKUP_TIMEOUT_MS
 }
 
+# r4 (sol r3b blocker): a bounded child whose termination could not be CONFIRMED (killed AND reaped, tree kill clean)
+# is never silently dropped. It is recorded here with its Process handle (so ownership is kept, not Disposed), and a
+# warning names it. The verdict stays fail-safe (the lookup reads null), but the failure is explicit and inspectable.
+$script:LANE_BOUNDED_CHILD_UNCONFIRMED = New-Object System.Collections.Generic.List[object]
+# Test seam, in-process only (never the environment): a scriptblock taking ($process, $tree) that replaces the kill call.
+$script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
+
+function Register-LaneUnconfirmedChild {
+    param(
+        [Parameter(Mandatory)][int]$ProcessId,
+        [AllowNull()]$Process,
+        [Parameter(Mandatory)][string]$Reason,
+        [Parameter(Mandatory)][string]$Detail
+    )
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Add([pscustomobject]@{
+        Pid = $ProcessId; Process = $Process; Reason = $Reason; Detail = $Detail; AtUtc = [datetime]::UtcNow })
+    try { Write-Warning ('lane-bounded-child-termination-unconfirmed pid={0} reason={1}: {2}' -f $ProcessId, $Reason, $Detail) } catch { }
+}
+
+# Kill the child's whole tree, reap it within the grace, and if it is still alive retry on the child alone. Returns $true
+# only when the child is gone AND the tree kill raised nothing (an already-exited child, InvalidOperationException, is
+# not a failure). Otherwise registers the child as unconfirmed and returns $false: the caller must keep the handle.
+function Stop-LaneBoundedChild {
+    param(
+        [Parameter(Mandatory)]$Process,
+        [Parameter(Mandatory)][string]$Context
+    )
+    $grace = $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+    $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
+    $treeError = $null
+    $singleError = $null
+    try {
+        if ($null -ne $hook) { & $hook $Process $true } else { $Process.Kill($true) }
+    } catch [System.InvalidOperationException] { } catch { $treeError = [string]$_.Exception.Message }
+    $gone = $false
+    try { $gone = [bool]$Process.WaitForExit($grace) } catch { $gone = $false }
+    if (-not $gone) {
+        try {
+            if ($null -ne $hook) { & $hook $Process $false } else { $Process.Kill() }
+        } catch [System.InvalidOperationException] { } catch { $singleError = [string]$_.Exception.Message }
+        try { $gone = [bool]$Process.WaitForExit($grace) } catch { $gone = $false }
+    }
+    if ($gone -and $null -eq $treeError) { return $true }
+    $procId = 0
+    try { $procId = [int]$Process.Id } catch { }
+    if ($gone) {
+        Register-LaneUnconfirmedChild -ProcessId $procId -Process $null -Reason 'tree-kill-failed' `
+            -Detail ("[{0}] the child exited but the tree kill failed: {1}" -f $Context, $treeError)
+    } else {
+        $why = if ($singleError) { $singleError } elseif ($treeError) { $treeError } else { 'kill raised nothing and the child did not exit' }
+        Register-LaneUnconfirmedChild -ProcessId $procId -Process $Process -Reason 'process-survived-kill' `
+            -Detail ("[{0}] the child is still alive after kill and a {1} ms reap: {2}" -f $Context, $grace, $why)
+    }
+    return $false
+}
+
 # r3 (adversary r2 pass 3 A1): run a child process with every stream redirected and a hard deadline. Returns its stdout,
 # or $null when it cannot start, overruns $TimeoutMs (its whole tree is killed), exits non-zero, or its stdout does not
 # close within the output grace. The caller's wall clock is bounded by $TimeoutMs + the grace, whatever the child touches.
@@ -936,6 +992,7 @@ function Invoke-LaneBoundedChild {
         [Parameter(Mandatory)][int]$TimeoutMs
     )
     $p = $null
+    $keep = $false   # r4: a child whose termination is unconfirmed keeps its Process handle (it is the only owner left)
     try {
         $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
         foreach ($a in $ArgumentList) { $psi.ArgumentList.Add($a) }
@@ -959,21 +1016,28 @@ function Invoke-LaneBoundedChild {
         if ($wrote) { $p.StandardInput.Close() }
         $left = [int][Math]::Max(0, $TimeoutMs - $sw.ElapsedMilliseconds)
         if (-not $wrote -or -not $p.WaitForExit($left)) {
-            try { $p.Kill($true) } catch { }
-            try { $null = $p.WaitForExit($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS) } catch { }   # reap, bounded
+            if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout')) { $keep = $true }
             return $null
         }
-        # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open
-        if (-not $out.Wait($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS)) { return $null }
+        # WaitForExit() without a deadline would also wait for the redirected streams, which a grandchild can hold open.
+        # The child itself is gone, so there is no handle to keep; but a descendant still holding stdout means the tree is
+        # not provably gone, and that is reported rather than read as an ordinary null.
+        if (-not $out.Wait($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS)) {
+            Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-held-open' `
+                -Detail 'the child exited but a descendant still holds its stdout open; the tree cannot be proven gone'
+            return $null
+        }
         if ($p.ExitCode -ne 0) { return $null }
         return [System.Text.UTF8Encoding]::new($false, $true).GetString($outBuf.ToArray())
     } catch {
         if ($null -ne $p) {
-            try { if (-not $p.HasExited) { $p.Kill($true); $null = $p.WaitForExit($script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS) } } catch { }
+            $live = $true
+            try { $live = -not $p.HasExited } catch { $live = $true }
+            if ($live -and -not (Stop-LaneBoundedChild -Process $p -Context 'exception')) { $keep = $true }
         }
         return $null
     } finally {
-        if ($null -ne $p) { $p.Dispose() }
+        if ($null -ne $p -and -not $keep) { $p.Dispose() }
     }
 }
 

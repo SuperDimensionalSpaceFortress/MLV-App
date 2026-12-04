@@ -3122,6 +3122,88 @@ def test_content_filter_r3_a1_the_rollout_lookup_runs_in_a_child_under_a_hard_de
     assert kind is None  # no rollout, no seam: null
 
 
+_BOUNDED_CHILD_TERMINATION_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$exe = (Get-Process -Id $PID).Path
+function Invoke-Case([string]$Label, [int]$TimeoutMs, $Hook, [string]$Body) {
+    $pidFile = 'TMP\' + $Label + '.pid'
+    $cmd = $Body.Replace('PIDFILE', $pidFile)
+    $script:LANE_BOUNDED_CHILD_KILL_HOOK = $Hook
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED = [System.Collections.Generic.List[object]]::new()
+    $w = @()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $TimeoutMs -WarningVariable w -WarningAction SilentlyContinue -ArgumentList @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $cmd)
+    $ms = $sw.ElapsedMilliseconds
+    $script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
+    $target = 0
+    $alive = $false
+    if (Test-Path $pidFile) {
+        $target = [int](Get-Content $pidFile)
+        $alive = [bool](Get-Process -Id $target -ErrorAction SilentlyContinue)
+    }
+    $u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED)
+    $reason = ''
+    $owned = $false
+    if ($u.Count -ge 1) {
+        $reason = [string]$u[0].Reason
+        try { $owned = ($null -ne $u[0].Process) -and (-not $u[0].Process.HasExited) } catch { $owned = $false }
+    }
+    ('CASE|{0}|null={1}|alive={2}|count={3}|reason={4}|owned={5}|warn={6}|ms={7}' -f $Label, ($null -eq $r), $alive, $u.Count, $reason, $owned, @($w).Count, $ms)
+    if ($alive) { Stop-Process -Id $target -Force -ErrorAction SilentlyContinue }
+}
+$sleep = "[IO.File]::WriteAllText('PIDFILE', [string]`$PID); Start-Sleep -Seconds 120"
+$deny = { param($p, $tree) throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
+$noop = { param($p, $tree) }
+$killThenThrow = { param($p, $tree) $p.Kill($true); throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
+Invoke-Case 'deny' 3000 $deny $sleep
+Invoke-Case 'noop' 3000 $noop $sleep
+Invoke-Case 'cleanup' -5 $deny $sleep
+Invoke-Case 'tree' 3000 $killThenThrow $sleep
+Invoke-Case 'control' 3000 $null $sleep
+$held = "`$g = Start-Process -FilePath '$exe' -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [IO.File]::WriteAllText('PIDFILE', [string]`$g.Id); exit 0"
+Invoke-Case 'held' 10000 $null $held
+"""
+
+
+def test_content_filter_r4_a1_an_unconfirmed_child_termination_is_explicit_and_keeps_ownership(tmp_path):
+    # sol r3b (blocker): Invoke-LaneBoundedChild killed on overrun with `try { Kill($true) } catch { }`, ignored the reap
+    # result, returned ordinary null, and Dispose()d the handle -- so a kill that FAILED (Access is denied) left a live
+    # child that nothing owned or reported. The termination must be CONFIRMED (killed and reaped); when it is not, the
+    # failure is explicit (a registry entry, a warning) and the handle is kept. The timeout branch, the exception-cleanup
+    # branch and a child that exited while a descendant still held stdout open are the same class.
+    script = tmp_path / "bounded-child-termination.ps1"
+    script.write_text(_BOUNDED_CHILD_TERMINATION_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("TMP", str(tmp_path)),
+                      encoding="utf-8", newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=240)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert set(cases) == {"deny", "noop", "cleanup", "tree", "control", "held"}, out.stdout
+    # a kill that throws, and a kill that silently does nothing: the child survives, the failure is explicit, the handle kept
+    for label in ("deny", "noop", "cleanup"):
+        c = cases[label]
+        assert c["null"] == "True" and c["alive"] == "True", (label, c)
+        assert c["count"] == "1" and c["reason"] == "process-survived-kill" and c["owned"] == "True", (label, c)
+        assert int(c["warn"]) >= 1, (label, c)
+    # a tree kill that threw although the parent died: descendant containment is unconfirmed, so it is reported too
+    c = cases["tree"]
+    assert c["null"] == "True" and c["alive"] == "False" and c["count"] == "1" and c["reason"] == "tree-kill-failed", c
+    assert int(c["warn"]) >= 1, c
+    # control: a confirmed kill and reap is silent
+    c = cases["control"]
+    assert c["null"] == "True" and c["alive"] == "False" and c["count"] == "0" and c["warn"] == "0", c
+    # the child exited but a grandchild holds stdout open: nothing can prove the tree is gone, and that is reported
+    c = cases["held"]
+    assert c["null"] == "True" and c["count"] == "1" and c["reason"] == "output-held-open" and int(c["warn"]) >= 1, c
+    assert int(c["ms"]) < 10000, c
+
+
 def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_1(tmp_path, monkeypatch):
     # (a) end to end: this run's genuine terminal cyber_policy event, but the child lookup overruns its deadline (the
     # environment delay seam, which can only make the lookup slower). Ended-incomplete / 1, never refused, within budget.
