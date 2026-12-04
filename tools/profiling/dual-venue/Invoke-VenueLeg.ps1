@@ -880,6 +880,23 @@ if ($isExport) {
     $exportOutcome = Get-DvExportOutcome -ResultToken $token -ExitCode $exitCode -Evidence $exportEvidence -Criteria $exportCriteria
     $exportFinal = $exportOutcome.outcome; $exportDetail = [string]$exportOutcome.detail
     if ((Test-DvOrdinalIn $exportFinal @('PASS', 'FAIL')) -and $identityProblems.Count -gt 0) { $exportFinal = 'INVALID'; $exportDetail = "the job result derives $($exportOutcome.outcome) but the run does not bind: $($identityProblems -join '; ')" }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r9, adversary 4afc0cde A4: a run that does not bind -- summary.json of another observed venue, build or leg -- made the
+    # receipt INVALID but still published dualIsoActiveFrames, dualIsoClassAgrees=true and dualIsoNotAppliedFrames. Evidence that is not this leg's publishes no
+    # dual-ISO class, as the reader already leaves it unread for a log that is not this export's: null with the reason, the failure fields gone)
+    # (the reader's metrics are one PSCustomObject, so its properties are set, added and removed through PSObject.Properties)
+    # (assigned directly, never through $( ), which would unroll the collection into an array that has no by-name lookup)
+    $mprops = $null
+    if ($null -ne $receipt.metrics) { $mprops = $receipt.metrics.PSObject.Properties }
+    if ($identityProblems.Count -gt 0 -and $null -ne $mprops -and ($null -ne $mprops['dualIsoActiveFrames'] -or $null -ne $mprops['dualIsoClassAgrees'])) {
+        $tag = ([string]$identityProblems[0]).Split(':')[0]
+        $unbound = "${tag}: the run does not bind to this leg ($($identityProblems.Count) identity failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable"
+        foreach ($name in 'dualIsoActiveFrames', 'dualIsoClassAgrees') {
+            if ($null -ne $mprops[$name]) { $mprops[$name].Value = $null } else { $mprops.Add([psnoteproperty]::new($name, $null)) }
+            $why = "${name}CouldNotCheck"
+            if ($null -ne $mprops[$why]) { $mprops[$why].Value = $unbound } else { $mprops.Add([psnoteproperty]::new($why, $unbound)) }
+        }
+        $mprops.Remove('dualIsoNotAppliedFrames'); $mprops.Remove('dualIsoClassAgreesFailReason')
+    }
     $receipt.export.verdict = $exportFinal
     Write-Output ("DVE_EXPORT format={0} framesExported={1} exportFps={2} largestStage={3} problems={4}" -f $spec.export.format, $exportEvidence.metrics.framesExported, $exportEvidence.metrics.exportFps, $exportEvidence.metrics.largestStage, @($exportEvidence.problems).Count)
     Complete-Receipt $exportFinal $exportDetail

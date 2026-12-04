@@ -3710,6 +3710,33 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(got["status"], "INVALID", got)
         self.assertTrue(any("EXPORT_SUMMARY_MISMATCH" in x for x in got["reasons"]), got)
 
+    def test_s9_adversary_4afc0cde_a4_a_run_that_does_not_bind_publishes_no_dual_iso_class(self) -> None:
+        """adversary r9 4afc0cde A4: an applied ProRes run whose summary.json names another observed venue (declaredVenue kept) made the receipt INVALID with
+        EXPORT_SUMMARY_MISMATCH, but the receipt still carried dualIsoActiveFrames=30, dualIsoClassAgrees=true and dualIsoNotAppliedFrames=0: evidence that is
+        not this leg's published a dual-ISO class. Sibling row: only summary.json sourceCommit names another build. Control: the same run on its own identity
+        keeps its class and writes PASS."""
+        spec = self.export_spec(EXPORT_LEGS[1], maxframes=30)
+        log = piped_stage_log(30, outcome="applied")
+        rows = {"other_venue": {"observed_venue": "ultra-magnus"}, "other_commit": {"source_commit": "38b985f0b6ec91d5ebf583bf362740f067bc66e7"}}
+        for name, kw in rows.items():
+            with self.subTest(row=name):
+                self.write_export_artifacts(30, fmt="prores", stage=log, **kw)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn("EXPORT_SUMMARY_MISMATCH", receipt["outcomeDetail"])
+                m = receipt["metrics"]
+                self.assertIsNone(m["dualIsoActiveFrames"], m)
+                self.assertIsNone(m["dualIsoClassAgrees"], m)
+                self.assertNotIn("dualIsoNotAppliedFrames", m)
+                self.assertTrue(str(m.get("dualIsoClassAgreesCouldNotCheck")).startswith("EXPORT_SUMMARY_MISMATCH"), m)
+        self.write_export_artifacts(30, fmt="prores", stage=log)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        self.assertEqual(good["metrics"]["dualIsoActiveFrames"], 30, good["metrics"])
+        self.assertIs(good["metrics"]["dualIsoClassAgrees"], True, good["metrics"])
+
     def test_a_missing_evidence_dir_is_incomplete_not_an_exception(self) -> None:
         """adversary r1 A3: an evidence directory that is not there is a typed INCOMPLETE, never a StrictMode throw."""
         spec = self.export_spec(maxframes=30)
@@ -6565,6 +6592,25 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         for c in prop:
             allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable"}
             self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r}")
+
+    def test_s9_adversary_4afc0cde_a5_a_leading_bom_in_a_committed_header_is_unknown(self) -> None:
+        """adversary r9 4afc0cde A5: the r8 rule reads a header that carries a byte-order mark ANYWHERE as 'undecidable', but the build classifier decoded the
+        committed blob with ConvertTo-DvText, which strips a LEADING mark before the shared header cache, so EF BB BF + the real defines read 'emits' for all three
+        macros instead of 'unknown'. The header is now decoded byte for byte, so the mark reaches the rule. Sibling rows: the pipe and render-decode macros through the
+        same cached read, and a mark after the first byte (already 'unknown'). Control: the same header without the mark emits."""
+        macros = ("MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER")
+        body = "".join(f'#define {mac} "x"\n' for mac in macros)
+        headers = {"bom_first": "﻿" + body, "bom_later": body + "﻿\n", "control_plain": body}
+        want = {"bom_first": "unknown", "bom_later": "unknown", "control_plain": "emits"}
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            ids = {name: ExportRenderPipeTimingTests.header_commit(repo, text) for name, text in headers.items()}
+            script = "$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n" + "".join(
+                f"$o['{name}|{mac}'] = & $m {{ param($r, $id, $mac) Get-DvRenderPipeBuildClass -BuildId $id -RepoRoot $r -Macro $mac }} '{repo}' '{sha}' '{mac}'\n"
+                for name, sha in ids.items() for mac in macros) + "$o | ConvertTo-Json -Compress"
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {f"{name}|{mac}": want[name] for name in headers for mac in macros})
 
     def test_s8_adversary_b8f54cec_a2_evidence_of_another_window_publishes_no_dual_iso_class(self) -> None:
         """adversary r8 b8f54cec A2: a stage log of frames 1..480 where RENDER_START declares cutIn=1 cutOut=480 (frames 0..479) read INVALID with

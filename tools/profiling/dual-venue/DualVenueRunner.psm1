@@ -6423,7 +6423,9 @@ function Get-DvRenderPipeBuildClass {
         $kind = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $BuildId)
         if ($kind.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($kind.bytes)).Trim() -cne 'commit') { return 'unknown' }
         $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-p', "${BuildId}:$($script:RenderPipeMarkerPath)")
-        if ($blob.exitCode -eq 0) { $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = (ConvertTo-DvText $blob.bytes) } }
+        # (r9, adversary 4afc0cde A5: decoded byte for byte, never through ConvertTo-DvText, which strips a LEADING byte-order mark that the marker rule reads as
+        # 'undecidable' anywhere else in the header -- EF BB BF before the real defines read 'emits' for every macro instead of 'unknown')
+        if ($blob.exitCode -eq 0) { $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = [Text.UTF8Encoding]::new($false).GetString($blob.bytes) } }
         else {
             # (r2 fix 2, adversary A4 on c2da7e24: a commit whose tree git READ and found without the header is a build before stage timing, so 'older'; a tree that lists it or
             # that git could not read is still 'unknown')
