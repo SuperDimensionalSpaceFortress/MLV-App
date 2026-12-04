@@ -21,9 +21,17 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 #include <QTemporaryDir>
 
 #include <string>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -762,3 +770,171 @@ TEST(BatchManager, ARefusedJobWithAnUnsafeIdDeletesNothing)
         ASSERT_TRUE(QFileInfo::exists( receipt ));
     }
 }
+
+namespace {
+
+/* A folder link: a junction on Windows (needs no special rights), a symlink elsewhere. */
+bool makeFolderLink( const QString &link, const QString &target )
+{
+#ifdef Q_OS_WIN
+    QProcess mklink;
+    mklink.start( QStringLiteral("cmd.exe"),
+                  { QStringLiteral("/c"), QStringLiteral("mklink"), QStringLiteral("/J"),
+                    QDir::toNativeSeparators( link ), QDir::toNativeSeparators( target ) } );
+    return mklink.waitForFinished( 30000 ) && mklink.exitStatus() == QProcess::NormalExit && mklink.exitCode() == 0;
+#else
+    return QFile::link( target, link );
+#endif
+}
+
+/* Removes the link itself, so the temporary folder is never cleaned up through it. */
+struct FolderLink
+{
+    QString path;
+    bool made;
+    FolderLink( const QString &link, const QString &target ) : path( link ), made( makeFolderLink( link, target ) ) {}
+    ~FolderLink()
+    {
+#ifdef Q_OS_WIN
+        QDir().rmdir( path );
+#else
+        QFile::remove( path );
+#endif
+    }
+};
+
+/* Can one queue hold two jobs with output name "clip", the first writing to `first` and the second to `second`? */
+bool bothAccepted( const QString &first, const QString &second )
+{
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    if( !m.loadQueue( &error ) ) return false;
+    if( !m.addJob( cdngJob( QStringLiteral("one"), QStringLiteral("C:/clips/A"), QStringLiteral("clip"), first ), 0, &error ) ) return false;
+    return m.addJob( cdngJob( QStringLiteral("two"), QStringLiteral("C:/clips/B"), QStringLiteral("clip"), second ), 0, &error );
+}
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r7 (adversary ef38a20a A1, the json's input): renders-link is a junction to renders-real,
+ * and the destination folder "new" does not exist yet. Both spellings write to one folder, so the second job is
+ * refused. The same when several folders are missing, when the missing part differs in case or ends in a dot, and
+ * when the folder exists. Folders that really differ are still accepted. */
+TEST(BatchManager, DestinationsThatMeetThroughALinkAreOneFolder)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("renders-real") );
+    const QString other = root.filePath( QStringLiteral("renders-other") );
+    const QString link = root.filePath( QStringLiteral("renders-link") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    ASSERT_TRUE(QDir().mkpath( other ));
+    const FolderLink made( link, real );
+    ASSERT_TRUE(made.made);
+
+    /* missing below the link: both orders, one and three levels, case and trailing dot in the missing part */
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/new"), real + QStringLiteral("/new") ));
+    ASSERT_TRUE(!bothAccepted( real + QStringLiteral("/new"), link + QStringLiteral("/new") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/a/b/c"), real + QStringLiteral("/a/b/c") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/a/../NEW."), real + QStringLiteral("/new") ));
+    /* the folder exists */
+    ASSERT_TRUE(!bothAccepted( link, real ));
+    ASSERT_TRUE(QDir().mkpath( real + QStringLiteral("/made") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/made"), real + QStringLiteral("/made") ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/made/x"), real + QStringLiteral("/made/x") ));
+    /* a link inside a linked folder */
+    const FolderLink second( real + QStringLiteral("/hop"), other );
+    ASSERT_TRUE(second.made);
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/hop/new"), other + QStringLiteral("/new") ));
+    /* really different folders */
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), other + QStringLiteral("/new") ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), real + QStringLiteral("/new2") ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), real ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new/x"), real + QStringLiteral("/new") ));
+    /* the check itself creates nothing */
+    ASSERT_TRUE(!QFileInfo::exists( real + QStringLiteral("/new") ));
+}
+
+/* r7 A1: the same input reaching the queue through queue.json. At launch the later job is refused; an add after a
+ * load is refused too. No child starts: the program does not exist. */
+TEST(BatchManager, LoadedJobsThatMeetThroughALinkAreRefusedAtLaunchAndAtAdd)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("renders-real") );
+    const QString link = root.filePath( QStringLiteral("renders-link") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    const FolderLink made( link, real );
+    ASSERT_TRUE(made.made);
+    QTemporaryDir store;
+    writeQueue( store.path(), QStringLiteral(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j1\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"clip\"}],\"output\":\"%1/new\",\"format\":\"cdng\"}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"j2\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"clip\"}],\"output\":\"%2/new\",\"format\":\"cdng\"}}]}" )
+        .arg( link, real ).toUtf8() );
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("j3"), QStringLiteral("C:/clips/C"), QStringLiteral("CLIP"), real + QStringLiteral("/new") ), 0, &error ));
+    ASSERT_TRUE(error.contains( QStringLiteral("'j1'") ));
+    m.startQueue();
+    const QueuedJob *j1 = findJob( m, QStringLiteral("j1") );
+    const QueuedJob *j2 = findJob( m, QStringLiteral("j2") );
+    ASSERT_TRUE(j1 != nullptr && j2 != nullptr);
+    ASSERT_TRUE(!j1->message.contains( QStringLiteral("also the output") ));
+    ASSERT_TRUE(j2->state == QueuedJobState::Failed);
+    ASSERT_TRUE(j2->message.contains( QStringLiteral("also the output") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+}
+
+/* r7 A1 sibling: the link is there but the folder it points to is not yet (another job will create it). */
+TEST(BatchManager, ALinkToAFolderThatDoesNotExistYetIsFollowed)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("later-real") );
+    const QString link = root.filePath( QStringLiteral("later-link") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    const FolderLink made( link, real );
+    ASSERT_TRUE(made.made);
+    ASSERT_TRUE(QDir().rmdir( real ));
+    ASSERT_TRUE(!bothAccepted( link + QStringLiteral("/new"), real + QStringLiteral("/new") ));
+    ASSERT_TRUE(!bothAccepted( link, real ));
+    ASSERT_TRUE(bothAccepted( link + QStringLiteral("/new"), root.filePath( QStringLiteral("other/new") ) ));
+}
+
+#ifdef Q_OS_WIN
+/* r7 A1 siblings: other Windows spellings of one existing folder above a missing one. An 8.3 short name (skipped
+ * where the volume makes none), and a junction whose own path is longer than 260 characters. */
+TEST(BatchManager, ShortNamesAndLongPathsAboveAMissingFolderAreOneFolder)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString real = root.filePath( QStringLiteral("a folder with a long name") );
+    ASSERT_TRUE(QDir().mkpath( real ));
+    wchar_t shortName[1024] = {};
+    const std::wstring nativeReal = QDir::toNativeSeparators( real ).toStdWString();
+    const DWORD length = GetShortPathNameW( nativeReal.c_str(), shortName, 1024 );
+    if( length > 0 && length < 1024 )
+    {
+        const QString shortSpelling = QString::fromWCharArray( shortName, int( length ) );
+        ASSERT_TRUE(!bothAccepted( shortSpelling + QStringLiteral("\\new"), real + QStringLiteral("/new") ));
+    }
+
+    /* the junction is made at a short path, then its parent is moved to a deep one */
+    const QString holder = root.filePath( QStringLiteral("holder") );
+    ASSERT_TRUE(QDir().mkpath( holder ));
+    ASSERT_TRUE(makeFolderLink( holder + QStringLiteral("/link"), real ));
+    QString deep = root.path();
+    while( deep.size() < 300 ) deep += QStringLiteral("/") + QString( 40, QLatin1Char('d') );
+    ASSERT_TRUE(QDir().mkpath( deep ));
+    ASSERT_TRUE(QDir().rename( holder, deep + QStringLiteral("/holder") ));
+    const QString deepLink = deep + QStringLiteral("/holder/link");
+    const bool refused = !bothAccepted( deepLink + QStringLiteral("/new"), real + QStringLiteral("/new") );
+    ASSERT_TRUE(QDir().rmdir( deepLink ));
+    ASSERT_TRUE(refused);
+}
+#endif
