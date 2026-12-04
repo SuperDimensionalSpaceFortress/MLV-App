@@ -55,11 +55,11 @@ static const char *const kExt = ".lj92bin";
 static const uint32_t kPlantedFrameNumber = 0x00C0FFEEu;
 
 // R7 pins, printed by R7_CleanClipsIndexAndHashAsBefore at 37aa191669420b2ae69ac0d4826c4ece934d4668.
-static const uint64_t kPinSourceIndex = 0ull;
-static const uint64_t kPinLj92Index = 0ull;
-static const uint64_t kPinLj92SourceHashes = 0ull;
-static const uint64_t kPinDecompressedIndex = 0ull;
-static const uint64_t kPinDecompressedSourceHashes = 0ull;
+static const uint64_t kPinSourceIndex = 0x6cbf33dc9f774d21ull;
+static const uint64_t kPinLj92Index = 0x030744e249059b93ull;
+static const uint64_t kPinLj92SourceHashes = 0x44b6b5dffe66ff36ull;
+static const uint64_t kPinDecompressedIndex = 0x1af00d0f4ded7267ull;
+static const uint64_t kPinDecompressedSourceHashes = 0xded4368572ddafc7ull;
 
 struct VidfLoc
 {

@@ -7,6 +7,7 @@
 
 #include "RenderFrameThread.h"
 
+#include "BadFramePlaybackPolicy.h"
 #include "DecodeWorker.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
@@ -1154,6 +1155,14 @@ void RenderFrameThread::setGpuPlaybackReconTextureLutSnapshotGeneration(
 }
 
 //Start rendering
+uint32_t RenderFrameThread::sourceFrameFor( uint32_t requested ) const
+{
+    if( !m_pMlvObject ) return requested;
+    const int64_t source = BadFramePlaybackPolicy::sourceFrameFor(
+        static_cast<int64_t>( requested ), mlvResolveDisplayFrame( m_pMlvObject, requested ) );
+    return static_cast<uint32_t>( source );
+}
+
 void RenderFrameThread::renderFrame(uint32_t frameNumber,
                                     OutputMode outputMode,
                                     bool useGpuBilinearDebayer,
@@ -2279,10 +2288,28 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
     if( rawPixelCount > 0 && m_pMlvObject )
     {
         const double rawStart = mlv_stage_timing_now();
+        /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: decode the SOURCE frame (a known-bad request reads the previous good
+         * frame). A first-time failure marks the frame bad in the core, so one re-resolve gives the substitute; it is
+         * decoded once (at most one retry). If that fails too the slot is zeroed: a stale slot is never shown as a
+         * new frame. */
+        const uint32_t sourceFrame = sourceFrameFor( entry.request.frameNumber );
         slot.reconProvenance.acquisitionSucceeded =
             getMlvRawFrameUint16( m_pMlvObject,
-                                  entry.request.frameNumber,
+                                  sourceFrame,
                                   slot.rawImage16.data() ) == 0;
+        if( !slot.reconProvenance.acquisitionSucceeded )
+        {
+            const uint32_t substitute = sourceFrameFor( entry.request.frameNumber );
+            if( substitute != sourceFrame )
+            {
+                slot.reconProvenance.acquisitionSucceeded =
+                    getMlvRawFrameUint16( m_pMlvObject, substitute, slot.rawImage16.data() ) == 0;
+            }
+            if( !slot.reconProvenance.acquisitionSucceeded )
+            {
+                std::fill( slot.rawImage16.begin(), slot.rawImage16.end(), static_cast<uint16_t>( 0 ) );
+            }
+        }
         /* PLAYBACK-LJ92-DECODE-THROUGHPUT-1: these thread-locals live on THIS thread; drawFrame reads the snapshot. */
         captureRawUint16DecodeTelemetry( slot.rawDecodeTelemetry,
                                          ( mlv_stage_timing_now() - rawStart ) * 1000.0 );
@@ -2435,7 +2462,7 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
     else
     {
         done.outcome = playback_recon_warm_run::run( m_pMlvObject,
-                                                     entry.request.frameNumber,
+                                                     sourceFrameFor( entry.request.frameNumber ),
                                                      entry.warmScale,
                                                      m_imageWidth,
                                                      m_imageHeight,
@@ -2661,7 +2688,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                         if( reducedRc < 0 )
                         {
                             (void)getMlvRawFrameUint16( m_pMlvObject,
-                                                        entry.request.frameNumber,
+                                                        sourceFrameFor( entry.request.frameNumber ),
                                                         slot.rawImage16.data() );
                         }
                     }
@@ -2749,7 +2776,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                             /* The full-res fixes already ran in place: start the
                              * full-resolution recon from a fresh decode. */
                             (void)getMlvRawFrameUint16( m_pMlvObject,
-                                                        entry.request.frameNumber,
+                                                        sourceFrameFor( entry.request.frameNumber ),
                                                         slot.rawImage16.data() );
                         }
                     }
@@ -4732,7 +4759,10 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 ( render_start - requestIssueStageTime ) * 1000.0 );
         }
     }
-    const uint32_t frameNumber = slot.frameNumber;
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: every core render below (raw float for the GPU bilinear/AMaZE uploads,
+     * debayered-16, the inline reduced recon, processed-8 from raw16 / reconned raw16 / scaled) reads the SOURCE
+     * frame; the slot (slot.frameNumber), ReadyFrame and presentation keep the requested one. */
+    const uint32_t frameNumber = sourceFrameFor( slot.frameNumber );
     const OutputMode outputMode = slot.outputMode;
     const bool useGpuBilinearDebayer = m_activeUseGpuBilinearDebayer;
     const bool useGpuAmazeDebayer = m_activeUseGpuAmazeDebayer;

@@ -795,6 +795,10 @@ private:
     void ensureReconWorkerStartedLocked( void );
     void stopReconWorkerLocked( void );
     bool phase3WorkInFlightLocked( void ) const;
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: THE choke point. The frame every decode, recon, GPU upload and processed
+     * render of `requested` reads: the core's resolution (hold the previous good frame; a leading bad run falls
+     * forward; BadFramePlaybackPolicy.h). Slots, presentation, the clock, audio and telemetry keep `requested`. */
+    uint32_t sourceFrameFor( uint32_t requested ) const;
     bool isIdleLocked( void ) const;
     bool isIdleExceptPlaybackLookaheadLocked( int activePlaybackTarget, uint64_t activeGeneration ) const;
     static bool slotStateIsBusy( SlotState state );

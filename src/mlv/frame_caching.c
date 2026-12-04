@@ -59,6 +59,101 @@ static double mlv_debayer_timing_now_seconds(void)
 #define DEBUG(CODE)
 #endif
 
+/* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: frame-health registry. The array is allocated while the clip opens (single
+ * threaded) and freed by freeMlvObject after every worker has drained; entries and the count change atomically. */
+int mlvFrameHealthInit(mlvObject_t * video)
+{
+    if (!video) return 1;
+    free(video->frame_health);
+    video->frame_health = NULL;
+    video->frame_health_frames = 0;
+    video->frame_health_bad_count = 0;
+    const uint64_t frames = video->frames;
+    if (frames == 0) return 0;
+    video->frame_health = (uint8_t *)calloc((size_t)frames, sizeof(uint8_t));
+    if (!video->frame_health) return 1;
+    video->frame_health_frames = frames;
+    return 0;
+}
+
+void mlvFrameHealthFree(mlvObject_t * video)
+{
+    if (!video) return;
+    free(video->frame_health);
+    video->frame_health = NULL;
+    video->frame_health_frames = 0;
+    video->frame_health_bad_count = 0;
+}
+
+int mlvFrameIsKnownBad(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (!video || !video->frame_health || frameIndex >= video->frame_health_frames) return 0;
+#if defined(__GNUC__)
+    return __atomic_load_n(&video->frame_health[frameIndex], __ATOMIC_ACQUIRE) == MLV_FRAME_HEALTH_BAD;
+#else
+    return video->frame_health[frameIndex] == MLV_FRAME_HEALTH_BAD;
+#endif
+}
+
+int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (!video || !video->frame_health || frameIndex >= video->frame_health_frames) return 0;
+#if defined(__GNUC__)
+    const uint8_t previous = __atomic_exchange_n(&video->frame_health[frameIndex], (uint8_t)MLV_FRAME_HEALTH_BAD,
+                                                 __ATOMIC_ACQ_REL);
+    if (previous == MLV_FRAME_HEALTH_BAD) return 0;
+    __atomic_add_fetch(&video->frame_health_bad_count, 1, __ATOMIC_ACQ_REL);
+#else
+    if (video->frame_health[frameIndex] == MLV_FRAME_HEALTH_BAD) return 0;
+    video->frame_health[frameIndex] = MLV_FRAME_HEALTH_BAD;
+    ++video->frame_health_bad_count;
+#endif
+    return 1;
+}
+
+int64_t mlvBadFrameCount(mlvObject_t * video)
+{
+    if (!video || !video->frame_health) return 0;
+#if defined(__GNUC__)
+    return __atomic_load_n(&video->frame_health_bad_count, __ATOMIC_ACQUIRE);
+#else
+    return video->frame_health_bad_count;
+#endif
+}
+
+int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity)
+{
+    if (!video || !out || capacity <= 0 || !video->frame_health) return 0;
+    int written = 0;
+    for (uint64_t i = 0; i < video->frame_health_frames && written < capacity; ++i)
+    {
+        if (mlvFrameIsKnownBad(video, i)) out[written++] = i;
+    }
+    return written;
+}
+
+int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested)
+{
+    if (!video || video->frames == 0) return -1;
+    if (requested >= video->frames) requested = video->frames - 1;
+    if (!mlvFrameIsKnownBad(video, requested)) return (int64_t)requested;
+    for (uint64_t i = requested; i-- > 0; )
+    {
+        if (!mlvFrameIsKnownBad(video, i)) return (int64_t)i;
+    }
+    for (uint64_t i = requested + 1; i < video->frames; ++i)
+    {
+        if (!mlvFrameIsKnownBad(video, i)) return (int64_t)i;
+    }
+    return -1;
+}
+
+/* The cache state a reset leaves on a frame: BAD stays terminal, everything else becomes NOT_CACHED. */
+static uint8_t mlv_cache_reset_state(mlvObject_t * video, uint64_t frameIndex)
+{
+    return mlvFrameIsKnownBad(video, frameIndex) ? MLV_FRAME_BAD : MLV_FRAME_NOT_CACHED;
+}
+
 int mlvCacheWorkerCount(mlvObject_t * video)
 {
     if (!video) return 0;
@@ -360,7 +455,7 @@ static void mlv_cache_ensure_window_admitted(mlvObject_t * video,
             || i < old_start
             || i >= old_end)
         {
-            video->cached_frames[i] = MLV_FRAME_NOT_CACHED;
+            video->cached_frames[i] = mlv_cache_reset_state(video, i);
         }
     }
     video->current_cached_frame_active = 0;
@@ -422,7 +517,8 @@ void mlv_cache_request_playback_preroll(mlvObject_t * video,
     for (uint64_t frame = requestStart; frame <= targetFrame; ++frame)
     {
         if (mlv_frame_in_cache_window(video, frame)
-            && video->cached_frames[frame] == MLV_FRAME_NOT_CACHED)
+            && video->cached_frames[frame] == MLV_FRAME_NOT_CACHED
+            && !mlvFrameIsKnownBad(video, frame))
         {
             requestFrame = frame;
             haveRequest = 1;
@@ -434,7 +530,8 @@ void mlv_cache_request_playback_preroll(mlvObject_t * video,
         && currentFrame > 0
         && currentFrame <= lastFrameInclusive
         && mlv_frame_in_cache_window(video, currentFrame)
-        && video->cached_frames[currentFrame] == MLV_FRAME_NOT_CACHED)
+        && video->cached_frames[currentFrame] == MLV_FRAME_NOT_CACHED
+        && !mlvFrameIsKnownBad(video, currentFrame))
     {
         requestFrame = currentFrame;
         haveRequest = 1;
@@ -564,7 +661,7 @@ static void mark_mlv_uncached_locked(mlvObject_t * video)
     video->cache_next = 0;
     invalidateMlvProcessedPreviewCache(video);
     for (uint64_t i = 0; i < getMlvFrames(video); ++i)
-        video->cached_frames[i] = MLV_FRAME_NOT_CACHED;
+        video->cached_frames[i] = mlv_cache_reset_state(video, i);
 }
 
 static int mlv_cache_resize_transactional(mlvObject_t * video,
@@ -781,7 +878,7 @@ int find_mlv_frame_to_cache(mlvObject_t * video, uint64_t * index) /* Outputs to
     {
         uint64_t requested = video->cache_next;
         video->cache_next = 0;
-        if (mlv_frame_in_cache_window(video, requested))
+        if (mlv_frame_in_cache_window(video, requested) && !mlvFrameIsKnownBad(video, requested))
         {
             *index = requested;
             pthread_mutex_unlock( &video->g_mutexFind );
@@ -793,9 +890,14 @@ int find_mlv_frame_to_cache(mlvObject_t * video, uint64_t * index) /* Outputs to
     uint64_t end = mlv_cache_window_end(video);
     for (uint64_t frame = start; frame < end; ++frame)
     {
-        /* Return index if it is not cached */
+        /* Return index if it is not cached (a known-bad frame is terminal: never picked again) */
         if (video->cached_frames[frame] == MLV_FRAME_NOT_CACHED)
         {
+            if (mlvFrameIsKnownBad(video, frame))
+            {
+                video->cached_frames[frame] = MLV_FRAME_BAD;
+                continue;
+            }
             *index = frame;
             pthread_mutex_unlock( &video->g_mutexFind );
             return 1;
@@ -1057,13 +1159,18 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
 
         if (!demosaic_succeeded)
         {
+            /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a DATA failure (the decode marked the frame bad) is terminal
+             * for this frame only: mark it BAD and go on with the window. Before, the worker left and every
+             * restarted worker re-picked the same lowest NOT_CACHED frame, so nothing past it was ever cached. */
+            const int frame_is_bad = mlvFrameIsKnownBad(video, cache_frame);
             pthread_mutex_lock(&video->g_mutexFind);
             if (cache_generation == video->cache_generation
                 && video->cached_frames[cache_frame] == MLV_FRAME_BEING_CACHED)
             {
-                video->cached_frames[cache_frame] = MLV_FRAME_NOT_CACHED;
+                video->cached_frames[cache_frame] = frame_is_bad ? MLV_FRAME_BAD : MLV_FRAME_NOT_CACHED;
             }
             pthread_mutex_unlock(&video->g_mutexFind);
+            if (frame_is_bad) continue;
             /* A persistent worker/allocation failure would otherwise select
              * the same NOT_CACHED frame immediately and hot-spin forever.
              * Leave the cache thread; a later explicitly started worker may
