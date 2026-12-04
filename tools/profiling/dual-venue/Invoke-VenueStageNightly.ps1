@@ -58,7 +58,7 @@
 #   3  capacity: DISK_FLOOR_REFUSED | HOST_COMMIT_REFUSED | BUILD_GUARD_REFUSED (the refusal text is printed verbatim)
 #   40 AGENT_BUSY (a live claim or queued ticket, another driver holds the venue lock, or um-run RETRACTED a job the agent never claimed)
 #   41 SHARE_UNREACHABLE (the share did not answer by name inside -ProbeTimeoutSec, the agent has no heartbeat, or the share stalled through placement:
-#      UMRUN_NOT_AFTER_PLACEMENT_STALL, the job never visible). A share ROOT this host cannot read (System error 5, no SMB credential) prints the typed
+#      UMRUN_NOT_AFTER_PLACEMENT_STALL, UMRUN_MOVE_ACCESS_DENIED or UMRUN_JOB_METADATA_VERIFY_FAILED, the job never visible). A share ROOT this host cannot read (System error 5, no SMB credential) prints the typed
 #      line `SHARE_ACCESS_DENIED <unc root>` first, then exits 41 too; 'No agent heartbeat' is kept for a readable share whose heartbeat is missing.
 #   42 SOURCE_COMMIT_UNRESOLVED   43 GATE_UNAVAILABLE   44 DLLPAIR_FAILED   45 ASSEMBLE_FAILED   46 STAGE_FAILED   47 STAGE_VERIFY_MISMATCH
 #   48 SMOKE_RUNNER_STAGE_FAILED  49 STAGE_UNRESOLVED (um-run stopped while the agent may still own the job; not retried)  50 STAGE_CAP_EXCEEDED (-MaxTotalSec ran out)
@@ -701,18 +701,19 @@ function Invoke-UmRun([string]$Step, [string]$JobFile, [string[]]$Side, [string]
     # MINI3-CUTOVER-STATE-GAPS-1: um-run throws the typed 'SHARE_ACCESS_DENIED <root>' when the share ROOT cannot be read (System error 5: this host has no SMB
     # credential for it). It is printed verbatim FIRST, so no 'No agent heartbeat' text can come before it, and it keeps the SHARE_UNREACHABLE exit (41).
     if ($msg -match '^SHARE_ACCESS_DENIED (\S.*)$') { $deniedRoot = $Matches[1].Trim(); Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step : the share root $deniedRoot cannot be read (access denied, not a missing heartbeat): store the SMB credential for that host with cmdkey, tools\workstation\README.md step 6b" -Verbatim @("SHARE_ACCESS_DENIED $deniedRoot") }
-    if ($msg -match '^No agent heartbeat') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step : $msg" }
+    if ($msg -match '^No agent heartbeat') { Stop-ShareUnreachable "um-run $Step : $msg" }
     # r2: the drop refuses a cap (this call's deadline) that passed before its claim, before any share write; r3/r4: or during placement, before the job's
     # rename. r5 (Grok G5): the text says what holds in every case: the job was never made visible.
-    if ($msg -match '^UMRUN_NOT_AFTER_CAP_PASSED') { Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId): the $MaxTotalSec s deadline passed before the job was made visible; nothing was submitted ($msg)" }
+    if ($msg -match '^UMRUN_NOT_AFTER_CAP_PASSED(\s|$)') { Stop-Nightly 'STAGE_CAP_EXCEEDED' "um-run $Step ($JobId): the $MaxTotalSec s deadline passed before the job was made visible; nothing was submitted ($msg)" }
     # r5 (Grok G5): r4's placement-stall refusal means the share stalled through every re-derivation and the drop rolled its claim back, the job never visible.
     # That is the share not answering in time with nothing submitted, so SHARE_UNREACHABLE, never the step's generic failure.
-    if ($msg -match '^UMRUN_NOT_AFTER_PLACEMENT_STALL') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step ($JobId): the share stalled while the job was being placed; the job was never made visible, nothing was submitted ($msg)" }
+    if ($msg -match '^UMRUN_NOT_AFTER_PLACEMENT_STALL(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share stalled while the job was being placed; the job was never made visible, nothing was submitted ($msg)" }
     # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: the drop's other two typed share-side refusals. Every throw of both sits before the job's own rename (its
     # catch rolls the claim back), so the job was never visible and nothing was submitted: the share refusing or tearing the job's metadata is
-    # SHARE_UNREACHABLE like the placement stall, not the step's generic failure.
-    if ($msg -match '^UMRUN_MOVE_ACCESS_DENIED') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step ($JobId): the share refused the job's metadata move; the job was never made visible, nothing was submitted ($msg)" }
-    if ($msg -match '^UMRUN_JOB_METADATA_VERIFY_FAILED') { Stop-Nightly 'SHARE_UNREACHABLE' "um-run $Step ($JobId): the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted ($msg)" }
+    # SHARE_UNREACHABLE like the placement stall, not the step's generic failure. Adversary A1/A3: like every SHARE_UNREACHABLE exit these four go through
+    # Stop-ShareUnreachable (the root probe, so a denied root prints SHARE_ACCESS_DENIED first), and the tokens match whole, not as a prefix.
+    if ($msg -match '^UMRUN_MOVE_ACCESS_DENIED(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share refused the job's metadata move; the job was never made visible, nothing was submitted ($msg)" }
+    if ($msg -match '^UMRUN_JOB_METADATA_VERIFY_FAILED(\s|$)') { Stop-ShareUnreachable "um-run $Step ($JobId): the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted ($msg)" }
     $last =$(if ($msg) { $msg } else { Get-LastLine ($c.out + "`n" + $c.err) '\S' })
     Stop-Nightly $FailToken "um-run $Step ($JobId) exit $($c.exit): $(if ($last) { ([string]$last).Trim() })"
 }

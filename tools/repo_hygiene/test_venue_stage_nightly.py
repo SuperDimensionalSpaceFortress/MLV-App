@@ -160,7 +160,7 @@ exit 0
 """
 
 # um-run.ps1 stand-in: the agent is simulated in-process. A JobId whose outbox result exists is refused exactly as UmRunDrop refuses it (UMRUN_JOBID_IN_USE).
-# FAKE_UMRUN_<DLLPAIR|STAGE|SMOKE>: ok (default) | unresolved | retracted | fail | wrongcache (stage only: STAGE_OK, but the cache keeps other bytes) | inuse | inuse-all | movedenied | metaverify.
+# FAKE_UMRUN_<DLLPAIR|STAGE|SMOKE>: ok (default) | unresolved | retracted | fail | wrongcache (stage only: STAGE_OK, but the cache keeps other bytes) | inuse | inuse-all | movedenied | metaverify | noheartbeat | tokenprefix.
 # The line also records the other two waits, the notAfterUtc the drop would write (LEASE-NOT-AFTER-SINGLE-LEG-SUBMITTERS-1; empty = none) and when it was
 # called. LEASE-NOT-AFTER-SUBMITTER-DEADLINE-TIMING-1 r2: for the drop-relative form it computes that value the way UmRunDrop.psm1 does, min(now + budget,
 # cap), refusing a passed cap (UMRUN_NOT_AFTER_CAP_PASSED, also forced by FAKE_UMRUN_<kind>=cappassed), and records the budget and cap it was handed.
@@ -201,6 +201,8 @@ if ($mode -eq 'cappassed') { throw "UMRUN_NOT_AFTER_CAP_PASSED -NotAfterCapUtc '
 if ($mode -eq 'placementstall') { throw "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed between the not-after clock read and the job's rename, more than 15 s on each of 4 reads (fixture); the job was not made visible" }
 if ($mode -eq 'movedenied') { throw "UMRUN_MOVE_ACCESS_DENIED source=$ScriptPath.repub destination=$AgentShare\inbox\$JobId.meta.json attempts=6 cause=another handle holds the destination open probe=OPEN_SHARING_VIOLATION (fixture)" }
 if ($mode -eq 'metaverify') { throw "UMRUN_JOB_METADATA_VERIFY_FAILED $JobId.meta.json did not round-trip to the share (not-after re-publish) (fixture)" }
+if ($mode -eq 'noheartbeat') { throw "No agent heartbeat at $AgentShare (fixture)" }
+if ($mode -eq 'tokenprefix') { throw "UMRUN_MOVE_ACCESS_DENIED_CACHE_MISS $JobId is a different refusal that only starts with the same letters (fixture)" }
 $code = 0
 if ($mode -eq 'fail') { $code = 5; $out = 'RESULT=STAGE_FAILED STEP=fixture EXIT=5' }
 elseif ($kind -eq 'DLLPAIR') {
@@ -624,6 +626,29 @@ class VenueStageNightlyTests(unittest.TestCase):
         self.assert_exit(p, "SHARE_UNREACHABLE")
         self.assertIn("the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
         self.assertIn("UMRUN_JOB_METADATA_VERIFY_FAILED", p.stdout + p.stderr)
+
+    def test_every_share_unreachable_um_run_refusal_asks_the_share_root_first(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 adversary A1: every SHARE_UNREACHABLE exit goes through Stop-ShareUnreachable (a bounded read of the share ROOT; an
+        # access-denied root prints the typed `SHARE_ACCESS_DENIED <root>` line first, then exits 41). The new move-denied and metadata-verify lines, and the two
+        # um-run refusals beside them (placement stall, no heartbeat), used to call Stop-Nightly directly and skipped it. -TestShareRootProbe is a scriptblock, which
+        # -File cannot bind, so a wrapper script passes it.
+        wrapper = self.stubs / "driver-denied-root.ps1"
+        wrapper.write_text("& '" + str(DRIVER).replace("'", "''") + "' @args -TestShareRootProbe { throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') }\n"
+                           "exit $LASTEXITCODE\n", encoding="utf-8")
+        for mode in ("movedenied", "metaverify", "placementstall", "noheartbeat"):
+            with self.subTest(mode=mode):
+                p = subprocess.run(self.args(driver=wrapper), capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+                                   env={**os.environ, "FAKE_CALLS": str(self.calls_log), "FAKE_SHA": SHA, "FAKE_UMRUN_STAGE": mode})
+                self.assert_exit(p, "SHARE_UNREACHABLE")
+                self.assertRegex(p.stdout, r"(?m)^SHARE_ACCESS_DENIED \S", p.stdout + p.stderr)
+                self.assertIn("access denied, not a missing share", p.stdout)
+
+    def test_a_longer_refusal_token_that_only_starts_like_a_mapped_one_is_not_mapped(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 adversary A3: the mapped refusals match their whole token, not a prefix, so UMRUN_MOVE_ACCESS_DENIED_CACHE_MISS (some
+        # other refusal) keeps the step's generic failure instead of being read as a share refusal with the job never visible
+        p = self.run_driver(env={"FAKE_UMRUN_STAGE": "tokenprefix"})
+        self.assert_exit(p, "STAGE_FAILED")
+        self.assertNotIn("never made visible", p.stdout + p.stderr)
 
     # ---------------------------------------------------------------- the owner-footage gate: side files are the build package, never anything else
     def test_side_files_are_only_this_shas_build_package_under_the_build_root(self) -> None:
