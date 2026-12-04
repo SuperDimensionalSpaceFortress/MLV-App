@@ -593,7 +593,10 @@ playback_slip::PresentSetupSample framedSetup( double totalMs, int displayFrame,
                                               playback_slip::SetupPart part = playback_slip::SetupPart::BlurUpload )
 {
     playback_slip::PresentSetupSample s = setupSample( totalMs );
-    s.partsMs[static_cast<size_t>( part )] = totalMs - 0.01;   // the timed part carries the block
+    // the timed part carries the block; Untimed / Count are not timed parts (r1 adversary A5: never index past partsMs),
+    // so the block is left untimed
+    if( static_cast<int>( part ) < static_cast<int>( playback_slip::SetupPart::Untimed ) )
+        s.partsMs[static_cast<size_t>( part )] = totalMs - 0.01;
     s.displayFrame = displayFrame;
     return s;
 }
@@ -710,6 +713,100 @@ TEST(PlaybackSlipHistogram, NoSteadySamplesReportsNone)
     ASSERT_EQ( 0, e.presentSetupOver50Steady );
     ASSERT_TRUE( e.presentSetupMaxSteadyPart == SetupPart::Count );
     ASSERT_EQ( -1, e.presentSetupMaxSteadyFrame );
+}
+
+// r1 adversary pass 1 A1: a present the viewport refused before its setup (then shown by the RGB16 readback fallback) still
+// emits all-zero setup keys. That phantom (no setup ran) must not take a startup slot: the window counts MEASURED setups.
+TEST(PlaybackSlipHistogram, APhantomZeroSetupNeverTakesAStartupSlot)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );                  // first: excluded
+    playback_slip::PresentSetupSample phantom;                     // frame 1: refused before setup, every part 0
+    phantom.displayFrame = 1;
+    h.notePresentSetup( phantom );
+    for( int f = 2; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    h.notePresentSetup( framedSetup( 70.0, 5 ) );                  // the 4th MEASURED setup after the first: startup
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 5, s.presentSetupSamplesAfterFirst );               // the existing count is unchanged (the phantom is in it)
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 1, s.presentSetupOver50Startup );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+    ASSERT_EQ( 5, s.presentSetupMaxFrame );
+
+    // A measured setup after the window is still steady, phantoms or not.
+    SlipHistogram late;
+    late.reset( 0, kNativeFps );
+    late.notePresentSetup( framedSetup( 8.0, 0 ) );
+    for( int f = 1; f <= 4; ++f ) late.notePresentSetup( framedSetup( 8.0, f ) );
+    late.notePresentSetup( phantom );
+    late.notePresentSetup( framedSetup( 70.0, 6 ) );
+    const Summary t = late.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, t.presentSetupOver50Startup );
+    ASSERT_EQ( 1, t.presentSetupOver50Steady );
+    ASSERT_NEAR( 70.0, t.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 6, t.presentSetupMaxSteadyFrame );
+}
+
+// r1 adversary pass 1 A3: a non-finite setup total never becomes the steady maximum (a NaN would block every later compare).
+TEST(PlaybackSlipHistogram, ANanSetupNeverHoldsTheSteadyMax)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    for( int f = 0; f <= 4; ++f ) h.notePresentSetup( framedSetup( 8.0, f ) );
+    playback_slip::PresentSetupSample nan = framedSetup( 8.0, 5, SetupPart::BlurDrain );
+    nan.totalMs = std::numeric_limits<double>::quiet_NaN();
+    h.notePresentSetup( nan );
+    h.notePresentSetup( framedSetup( 70.0, 6, SetupPart::BlurUpload ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( s.presentSetupOver50, s.presentSetupOver50Startup + s.presentSetupOver50Steady );
+    ASSERT_NEAR( 70.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurUpload );
+
+    // +inf is over 50 ms and not measurable: steady, never startup, and the counters still add up.
+    SlipHistogram inf;
+    inf.reset( 0, kNativeFps );
+    inf.notePresentSetup( framedSetup( 8.0, 0 ) );
+    playback_slip::PresentSetupSample big = framedSetup( 8.0, 1 );
+    big.totalMs = std::numeric_limits<double>::infinity();
+    inf.notePresentSetup( big );
+    const Summary i = inf.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, i.presentSetupOver50 );
+    ASSERT_EQ( 0, i.presentSetupOver50Startup );
+    ASSERT_EQ( 1, i.presentSetupOver50Steady );
+}
+
+// r1 adversary pass 1 A4: any negative frame is unknown and reported as the -1 sentinel.
+TEST(PlaybackSlipHistogram, ANegativeFrameIsReportedAsTheUnknownSentinel)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );
+    h.notePresentSetup( framedSetup( 70.0, -2 ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( -1, s.presentSetupMaxFrame );
+    ASSERT_EQ( -1, s.presentSetupMaxSteadyFrame );
+}
+
+// r1 adversary pass 1 A5: the fixture never writes past the timed parts; Untimed / Count leave the whole block untimed.
+TEST(PlaybackSlipHistogram, TheFramedFixtureLeavesAnUntimedBlockUntimed)
+{
+    using playback_slip::SetupPart;
+    const playback_slip::PresentSetupSample u = framedSetup( 60.0, 7, SetupPart::Untimed );
+    const playback_slip::PresentSetupSample c = framedSetup( 60.0, 7, SetupPart::Count );
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( u ) == SetupPart::Untimed );
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( c ) == SetupPart::Untimed );
+    // the members after partsMs are untouched (a write past the array would land on them; lutMiss is not dereferenced here)
+    ASSERT_FALSE( u.lutRebuilt );
+    ASSERT_FALSE( c.lutRebuilt );
+    ASSERT_EQ( 7, u.displayFrame );
+    ASSERT_EQ( 7, c.displayFrame );
 }
 
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its

@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
@@ -178,7 +179,8 @@ struct PresentSetupSample
  *  windowed s2) the AMaZE clock was still ramping through f1/f2 (f0 90.8 ms, f1 73.5 ms at about 209 MHz), and the
  *  only setup over 50 ms (50.403 ms blur_upload) and the only interval over 100 ms (104.126 ms) sat on frame 1.
  *  A sample is startup only when its display frame was MEASURED (displayFrame >= 0): an unknown frame is always
- *  steady, so a missing frame can never hide a stall. */
+ *  steady, so a missing frame can never hide a stall. The window counts MEASURED setups (a finite total > 0): a
+ *  present refused before its setup reports all-zero setup keys, ran no setup, and takes no slot (r1 adversary A1). */
 inline constexpr int kPresentSetupStartupSamples = 4;
 
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
@@ -655,15 +657,22 @@ public:
             return;
         }
         ++m_setupSamples;
-        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: startup only on a MEASURED frame inside the startup window.
-        const bool startup = m_setupSamples <= kPresentSetupStartupSamples && s.displayFrame >= 0;
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: startup only for a MEASURED setup (a finite total above zero) on a
+        // MEASURED frame, inside the first kPresentSetupStartupSamples measured setups. r1 adversary A1: a present refused
+        // before its setup still reports all-zero setup keys; that phantom ran no setup, so it takes no startup slot (it
+        // stays in every existing count exactly as before). A non-finite total (A3) is never startup.
+        const bool measured = std::isfinite( s.totalMs ) && s.totalMs > 0.0;
+        if( measured ) ++m_setupMeasured;
+        const int frame = s.displayFrame >= 0 ? s.displayFrame : -1;   // A4: every negative frame is the unknown sentinel
+        const bool startup = measured && m_setupMeasured <= kPresentSetupStartupSamples && frame >= 0;
         if( s.totalMs > kPresentSetupStallMs )
         {
             ++m_setupOver50;
             if( startup ) ++m_setupOver50Startup;
             else ++m_setupOver50Steady;
         }
-        if( m_setupSamples == 1 || s.totalMs > m_setupMaxMs )
+        // A3: a NaN max never blocks a later compare (finite inputs keep the exact pre-card rule).
+        if( m_setupSamples == 1 || s.totalMs > m_setupMaxMs || ( std::isnan( m_setupMaxMs ) && !std::isnan( s.totalMs ) ) )
         {
             m_setupMaxMs = s.totalMs;
             m_setupMaxPart = presentSetupMaxPart( s );
@@ -671,16 +680,17 @@ public:
             m_setupMaxGuiBusyMs = presentSetupGuiBusyMs( s );
             m_setupMaxFullscreen = s.fullscreen;
             m_setupMaxBucket = presentSetupBucket( s );
-            m_setupMaxFrame = s.displayFrame;
+            m_setupMaxFrame = frame;
         }
         if( !startup )
         {
             ++m_setupSteadySamples;
-            if( m_setupSteadySamples == 1 || s.totalMs > m_setupMaxSteadyMs )
+            if( m_setupSteadySamples == 1 || s.totalMs > m_setupMaxSteadyMs
+                || ( std::isnan( m_setupMaxSteadyMs ) && !std::isnan( s.totalMs ) ) )
             {
                 m_setupMaxSteadyMs = s.totalMs;
                 m_setupMaxSteadyPart = presentSetupMaxPart( s );
-                m_setupMaxSteadyFrame = s.displayFrame;
+                m_setupMaxSteadyFrame = frame;
             }
         }
         if( s.lutRebuilt )
@@ -1007,6 +1017,7 @@ private:
     int m_setupOver50Startup = 0;
     int m_setupOver50Steady = 0;
     int m_setupSteadySamples = 0;
+    int m_setupMeasured = 0;   // measured setups after the first (finite total > 0): the startup window's ordinal
     double m_setupMaxSteadyMs = 0.0;
     SetupPart m_setupMaxSteadyPart = SetupPart::Count;
     int m_setupMaxSteadyFrame = -1;
