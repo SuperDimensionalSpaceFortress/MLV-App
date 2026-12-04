@@ -56,7 +56,7 @@ typedef struct {
     int      black_delta;         /* match black offset                          */
     int      white_darkened;      /* darkened-field clip level                    */
     double   dark_noise;          /* used by final_blend dark-area cap           */
-    int      interp_method;       /* 1 = mean23 (only supported path for v1)     */
+    int      interp_method;       /* 1 = mean23; 0 = AMaZE (igpu_recon_set_amaze_frame) */
     int      use_alias_map;       /* run the 3-pass alias map                    */
     int      use_fullres;         /* run fullres reconstruction                  */
     int      chroma_smooth_method;/* 0 = off, 1 = 2x2; 2/3 stay unsupported      */
@@ -115,7 +115,18 @@ void                igpu_recon_destroy(igpu_recon_backend* b);
 int                 igpu_recon_abi_version(igpu_recon_backend* b);
 const char*         igpu_recon_describe(igpu_recon_backend* b); /* e.g. "CUDA / RTX 4090" */
 
-/* Configure (allocates device buffers sized to the clip). Returns 0 on success. */
+/* The smallest clip a backend accepts (DUALISO-GPU-AMAZE-RECON-CUDA-1 r5, DC-09). The border
+ * stage every interpolation shares reads source row 4, row height - 6 and column width - 5, so
+ * width >= 5 and height >= 6: the CPU recon's own floor (dualiso.c
+ * dualiso_checked_full20_frame_geometry). AMaZE (interp_method 0, igpu_recon_set_amaze_frame) also
+ * needs the CPU AMaZE floor, 33 x 33 (diso_get_full20bit: its 16-pixel reflection border reads
+ * index 32). set_clip, set_amaze_frame and run refuse anything smaller before any upload or launch. */
+#define IGPU_RECON_MIN_WIDTH      5
+#define IGPU_RECON_MIN_HEIGHT     6
+#define IGPU_RECON_AMAZE_MIN_DIM  33
+
+/* Configure (allocates device buffers sized to the clip). Returns 0 on success,
+ * -1 for a clip under IGPU_RECON_MIN_WIDTH x IGPU_RECON_MIN_HEIGHT (nothing changes). */
 int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip);
 int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts);
 
@@ -202,6 +213,37 @@ int igpu_recon_set_reduced_iso_notch(igpu_recon_backend* b, int enable);
  * set; otherwise -1 and nothing changes. Older DLLs omit the symbol and the
  * host then calls igpu_recon_set_clip as before. Returns 0 on success. */
 int igpu_recon_set_iso_pattern(igpu_recon_backend* b, const int* is_bright);
+
+/* Optional extension, resolved by name by MLVApp and outside the required
+ * ABI-v2 symbol set (DUALISO-GPU-AMAZE-RECON-CUDA-1). The AMaZE interpolation
+ * (igpu_recon_frame_t.interp_method == 0) on the GPU, round 1 (hybrid): the
+ * host runs the CPU AMaZE demosaic and hands its clamped planes over here; the
+ * backend runs the Dual-ISO edge stages (gray, edge direction, edge interp) and
+ * the shared downstream. The planes are the CPU's red/green/blue float planes
+ * in the squeezed row order (row r starts at plane + r * plane_stride floats,
+ * plane_rows rows, plane_rows == clip height, plane_stride >= width + 2),
+ * squeezed[height] maps a frame row to its plane row (each in [0, plane_rows)),
+ * and fullres_mask is u8[1<<20]: 1 where the DOUBLE fullres curve of the CPU
+ * edge pass is above 0.8 for that 20-bit raw value. fullres_mask_generation
+ * changes whenever the mask contents change (0 = always upload).
+ * The call copies everything before it returns, and the frame is ONE-SHOT: it
+ * serves the next igpu_recon_run only and every run clears it. An interp-0 run
+ * with no fresh frame returns 3. Call it right before the run, under the same
+ * lock as the run. Older DLLs omit the symbol; the host then keeps AMaZE on the
+ * CPU. Returns 0 on success, -1 on a bad argument, a clip under
+ * IGPU_RECON_AMAZE_MIN_DIM in either dimension included (nothing is kept). */
+typedef struct {
+    const float*   red;
+    const float*   green;
+    const float*   blue;
+    const int*     squeezed;
+    int            plane_stride;
+    int            plane_rows;
+    const uint8_t* fullres_mask;
+    uint64_t       fullres_mask_generation;
+} igpu_recon_amaze_frame_t;
+
+int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_frame_t* frame);
 
 #ifdef __cplusplus
 } /* extern "C" */

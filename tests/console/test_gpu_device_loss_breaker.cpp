@@ -447,7 +447,15 @@ const QStringList & nonEmittingUnlockBodies()
         // DUALISO-CONFIGURE-CACHE-1: same shape as the notch-symbol body above: swaps one fake-backend function pointer under the lock, runs no backend call, captures no device loss, emits nothing.
         QStringLiteral("llrpSetFakeGpuBackendIsoPatternSymbolForTesting"),
         QStringLiteral("llrawproc_gpu_recon_backend_available_guarded"),
-        QStringLiteral("llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture"),
+        // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture left this list: it
+        // now captures and emits, so it is a discovered section in the census line of the test below.
+        // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: same shape as the iso-pattern symbol body above (one fake function pointer
+        // swapped under the lock, no backend call, nothing captured or emitted).
+        QStringLiteral("llrpSetFakeGpuBackendAmazeFrameSymbolForTesting"),
+        // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: reads whether the loaded backend resolved igpu_recon_set_amaze_frame,
+        // under the lock (it may load the DLL, like llrawproc_gpu_recon_backend_available_guarded); no CUDA call is
+        // captured and nothing is emitted.
+        QStringLiteral("llrawproc_gpu_export_amaze_symbol_present"),
         QStringLiteral("llrpGpuPlaybackReconReleaseRetainedDeviceBayer16"),
         QStringLiteral("llrpGpuPlaybackReconRetainedOutstandingCount"),
         QStringLiteral("llrpGpuPlaybackReconClipDimsChangeRefusals"),
@@ -589,10 +597,14 @@ bool r4SlotPinHolds(const QString & source, const QString & name)
 TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing)
 {
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    // Discovered, not listed (CoS I2). Exactly these four sections capture under the backend mutex and emit after
+    // Discovered, not listed (CoS I2). Exactly these five sections capture under the backend mutex and emit after
     // it: a new one that scans first is added to this line on purpose; one that does not also fails the next line.
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A2 sibling, r4 census): the device-to-GL copy is a CUDA call made
+    // under the backend mutex, so it now captures its code, scans for a device loss as the one statement just ahead of
+    // its unlock, and emits a failed copy after the unlock. It moved from nonEmittingUnlockBodies to this line.
     ASSERT_EQ(std::string("llrpGpuPlaybackReconDrainCudaErrorsAtTeardown, llrpGpuPlaybackReconPreuploadFrame, "
-                          "llrawproc_gpu_recon_run_backend, llrpGpuPlaybackReconResetGlTextureResources"),
+                          "llrawproc_gpu_recon_run_backend, llrpGpuPlaybackReconResetGlTextureResources, "
+                          "llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture"),
               capturingUnlockCensus(llrawproc).sites.join(QStringLiteral(", ")).toStdString());
     ASSERT_EQ(std::string(), capturingUnlocksWithoutSuppression(llrawproc).join(QStringLiteral(", ")).toStdString());
     // Fifth-site mutants: a copy of the teardown drain under a new name, with its scan moved after the unlock or
@@ -610,11 +622,11 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     {
         const QString withFifth = llrawproc + QStringLiteral("\n") + replacedOnce(fifthSite, scanThenUnlock, fifthShape);
         const CapturingUnlockCensus census = capturingUnlockCensus(withFifth);
-        ASSERT_EQ(5, (int)census.sites.size());
+        ASSERT_EQ(6, (int)census.sites.size()); // the five real sections + the mutant
         ASSERT_EQ(std::string("llrpFifthCapturingSiteMutant"), census.missing.join(QStringLiteral(", ")).toStdString());
     }
     // ...and the same copy left in its scanning shape is discovered and passes.
-    ASSERT_EQ(5, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());
+    ASSERT_EQ(6, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(llrawproc + QStringLiteral("\n") + fifthSite).size());
     // r3 (CoS I3): the two guards hold on this tree, and every listed non-emitting body still holds an unlock.
     ASSERT_EQ(std::string(), columnZeroOneLineDefinitions(llrawproc).join(QStringLiteral(", ")).toStdString());
@@ -623,12 +635,12 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
         ASSERT_EQ(body.toStdString() + " holds an unlock",
                   body.toStdString() + (backendUnlockOwners(llrawproc).contains(body) ? " holds an unlock" : " holds no unlock"));
     // RED row (the CoS I3 reproduction): the fifth copy written as a one-line definition with its scan dropped. The
-    // census alone still finds the four sections and nothing missing; both guards report it.
+    // census alone still finds the five real sections and nothing missing; both guards report it.
     const QString oneLineFifth = replacedOnce(
         replacedOnce(fifthSite, scanThenUnlock, QStringLiteral("    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n")),
         QStringLiteral("int llrpFifthCapturingSiteMutant(int wait_ms)\n{"), QStringLiteral("int llrpFifthKR(int wait_ms) {"));
     const QString withOneLineFifth = llrawproc + QStringLiteral("\n") + oneLineFifth;
-    ASSERT_EQ(4, (int)capturingUnlockCensus(withOneLineFifth).sites.size());
+    ASSERT_EQ(5, (int)capturingUnlockCensus(withOneLineFifth).sites.size());
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(withOneLineFifth).size());
     ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.count(QLatin1Char('\n')) + 2).toStdString(),
               columnZeroOneLineDefinitions(withOneLineFifth).join(QStringLiteral(", ")).toStdString());
@@ -651,7 +663,9 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
     for (const char * call : {"    llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
-                              "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n"})
+                              "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
+                              // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the device-to-GL copy's scan.
+                              "    if(copy_captured) llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);\n"})
     {
         const QString mutant = replacedOnce(llrawproc, QString::fromLatin1(call), QString());
         ASSERT_EQ(1, (int)capturingUnlocksWithoutSuppression(mutant).size());
