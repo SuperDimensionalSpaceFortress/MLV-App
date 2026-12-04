@@ -3399,32 +3399,56 @@ function Get-DvLogRecordDiscardedText {
 # hold a `:`) is never part of it.
 $script:DvSourceLocationPath = [regex]::new('\A(?:[A-Za-z]:[\\/]|[\\/]|[^\s:()\\/]+[\\/]|[^=:(\\/]+[\\/]|[^\s=:()\\/]+\.[A-Za-z]+\z)[^:"<>|*?\x00-\x1f]*\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
+# r3: a path (or one folder) in which every folder closes the parentheses it opens, so no pair crosses a separator
+$script:DvBalancedFolders = [regex]::new('\A(?:[^\\/()]|(?<o>\()|(?<-o>\))|(?(o)(?!))[\\/])*(?(o)(?!))\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
 function Get-DvTextBeforeSourceLocation {
     <#
     .SYNOPSIS
-    VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2 (sol r1 B1; adversary A1 and A2 on cf51c441): the part of the text cut from a run-log line
-    (Get-DvLogRecordDiscardedText) that comes BEFORE its source location. Text a reader may not ignore; '' when the cut text is the location and nothing else.
-    The location is ` (<path>:<line>)` at the end of the line (`:%2)` for the old writer, see Get-DvLogRecordBody). It starts at the ` (` that the final `)`
-    closes, counting parentheses from the end, so an unclosed group before it (`(C:/x( key=1) (MainWindow.cpp:123)`) is never part of it. When a directory
-    holds a stray `)` (`(C:/build x) y/MainWindow.cpp:1)`) nothing pairs, and it starts at the LAST ` (`: whatever follows that one is inside the location
-    however the line is read. A location whose path does not match $script:DvSourceLocationPath is not one, and the whole text is returned. Linear.
+    VENUE-LEG-SWAP-INTERVAL-APPLIED-CRITERION-1 r2 (sol r1 B1; adversary A1 and A2 on cf51c441), r3 (adversary A1 and A2 on 1867dbbf): the part of the text
+    cut from a run-log line (Get-DvLogRecordDiscardedText) that a reader may not ignore. '' when the cut text is the source location and nothing else.
+    The location is ` (<path>:<line>)` at the end of the line (`:%2)` for the old writer, see Get-DvLogRecordBody). Folder names may hold ` (` and `)`, so where
+    it starts is not always certain. Text after the LAST ` (` is inside it however the line is read. Text before that counts (`(C:/x( key=1) (src/b x)/M.cpp:1)`),
+    except folder names when the WHOLE text is a valid location too: a folder that ends at a separator (`(C:/my key=2/build (x/M.cpp:1)`), and the words before
+    the last ` (` in its own folder (`(C:/my key=2 (x86)/M.cpp:1)`). A `(...)` group is dropped only in a finished folder of a path whose every folder closes
+    its own parentheses; after a folder that does not, nothing is dropped. Unclear text counts: a reader may then refuse, it never reads a second declaration as none.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return '' }
-    $start = -1
-    $depth = 0
-    for ($i = $Text.Length - 1; $i -ge 1; $i--) {
-        if ($Text[$i] -ceq [char]')') { $depth++ }
-        elseif ($Text[$i] -ceq [char]'(') {
-            if ($depth -gt 1) { $depth-- }
-            elseif ($depth -eq 1 -and $Text[$i - 1] -ceq [char]' ') { $start = $i - 1; break }
-        }
-    }
-    if ($start -lt 0) { $start = $Text.LastIndexOf(' (', [StringComparison]::Ordinal) }
+    $start = $Text.LastIndexOf(' (', [StringComparison]::Ordinal)
     if ($start -lt 0) { return $Text }
-    $m = [regex]::Match($Text.Substring($start), '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-    if (-not $m.Success -or -not $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value)) { return $Text }
-    $Text.Substring(0, $start)
+    $isLocation = {
+        param([string]$x)
+        $m = [regex]::Match($x, '\A \((?<p>.+):(?:[0-9]+|%2)\)\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        $m.Success -and $script:DvSourceLocationPath.IsMatch($m.Groups['p'].Value)
+    }
+    $whole = & $isLocation $Text
+    # the location's own `(` and its `:<line>)` pair with each other, so they stay out of the folder check
+    $clean = $whole -and $script:DvBalancedFolders.IsMatch($Text.Substring(2, $Text.Length - 3))
+    while ($start -gt 0 -and -not (& $isLocation $Text.Substring($start))) {
+        if (-not $clean) { return $Text }
+        $start = $Text.LastIndexOf(' (', $start - 1, [StringComparison]::Ordinal)
+    }
+    if ($start -le 0) { return $(if ($whole) { '' } else { $Text }) }
+    $before = $Text.Substring(0, $start)
+    $separators = [char[]]@([char]'/', [char]'\')
+    $from = $before.IndexOfAny($separators)
+    if (-not $whole -or $from -lt 0) { return $before }
+    $kept = [System.Text.StringBuilder]::new($before.Substring(0, $from + 1))
+    while ($true) {
+        $end = $before.IndexOfAny($separators, $from + 1)
+        $folder = $(if ($end -lt 0) { $before.Substring($from + 1) } else { $before.Substring($from + 1, $end - $from - 1) })
+        if (-not $script:DvBalancedFolders.IsMatch($folder)) { [void]$kept.Append($before.Substring($from + 1)); break }
+        if ($end -lt 0) {
+            # a name that ends here carries no value, so it declares nothing (`(C:/my session (x/M.cpp:1)`)
+            if (-not $clean -or $folder.IndexOf([char]'(') -ge 0) { [void]$kept.Append([regex]::Replace($folder, '[A-Za-z0-9_]+\z', '')) }
+            break
+        }
+        if (-not $clean -and $folder.IndexOf([char]'(') -ge 0) { [void]$kept.Append($folder.Substring($folder.IndexOf([char]'('), $folder.LastIndexOf([char]')') - $folder.IndexOf([char]'(') + 1)) }
+        [void]$kept.Append($before[$end])
+        $from = $end
+    }
+    $kept.ToString()
 }
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
