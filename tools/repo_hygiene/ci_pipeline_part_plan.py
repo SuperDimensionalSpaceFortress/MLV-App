@@ -216,14 +216,19 @@ def _yaml_scalar(text: str) -> str:
     owner name; ONCE_PER_RUN_WORK still catches the copy by its work.
     """
     text = text.strip()
-    if len(text) >= 2 and text[0] == text[-1] == '"':
+    # A quoted scalar may be followed by a comment (adversary pass 4 A2: `"Test ..." # duplicate`).
+    double = re.fullmatch(r'("(?:[^"\\]|\\.)*")(?:\s+#.*)?', text)
+    if double:
         try:
-            value = json.loads(text)
+            value = json.loads(double.group(1))
         except ValueError:
             return text
         return value if isinstance(value, str) else text
-    if len(text) >= 2 and text[0] == text[-1] == "'":
-        return text[1:-1].replace("''", "'")
+    single = re.fullmatch(r"'((?:[^']|'')*)'(?:\s+#.*)?", text)
+    if single:
+        return single.group(1).replace("''", "'")
+    if text[:1] in ("'", '"'):
+        return text
     comment = re.search(r"\s#", text)
     return text[: comment.start()].rstrip() if comment else text
 
@@ -243,11 +248,20 @@ def _steps(part_job: str) -> list[tuple[str, int, list[str]]]:
 
 
 def _normalized_code(line: str) -> str:
-    return line.lower().replace("/", "\\")
+    """Lowercased, `/` read as `\\`, and `\\.\\` and repeated separators collapsed (pass 4 A2: `profiling\\.\\x.ps1`)."""
+    text = line.lower().replace("/", "\\")
+    previous = None
+    while previous != text:
+        previous = text
+        text = re.sub(r"\\+", r"\\", text).replace("\\.\\", "\\")
+    return text
 
 
 def owned_work_problems(part_job: str) -> list[str]:
-    """Each owner step's distinctive work must sit in exactly one code line of the job, inside that step."""
+    """Each owner step's distinctive work must occur exactly once in the job's code lines, inside that step.
+
+    Occurrences are counted, not lines (pass 4 A2: two invocations joined by `;` on one line).
+    """
     lines = _job_lines(part_job)
     owner_span: dict[str, range] = {}
     for name, start, body in _steps(part_job):
@@ -256,11 +270,35 @@ def owned_work_problems(part_job: str) -> list[str]:
     problems: list[str] = []
     for name, markers in ONCE_PER_RUN_WORK.items():
         for marker in markers:
-            hits = [i for i, line in enumerate(lines) if not _is_comment(line) and marker in _normalized_code(line)]
+            counts = {i: _normalized_code(line).count(marker) for i, line in enumerate(lines) if not _is_comment(line)}
+            hits = [i for i, count in counts.items() if count]
             span = owner_span.get(name, range(0))
-            if len(hits) != 1 or hits[0] not in span:
-                problems.append(f"OWNED WORK {marker!r} of {name!r} found on {len(hits)} code lines, owner step span {span}")
+            if sum(counts.values()) != 1 or hits[0] not in span:
+                problems.append(f"OWNED WORK {marker!r} of {name!r} occurs {sum(counts.values())} times, owner step span {span}")
     return problems
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _direct_children(body: list[str], key_index: int, child_indent: int) -> list[int]:
+    """Indices in `body` of the direct children of the block key at `key_index`, all at `child_indent`.
+
+    The span runs while lines are indented at least `child_indent`. It is refused (empty) when its first
+    line is indented otherwise, or when it ends on a line indented deeper than the key itself (adversary
+    pass 4 A1: `with:` children at 9 spaces put a `path: |` scalar's content at the 10-space key depth).
+    """
+    span = []
+    for k in range(key_index + 1, len(body)):
+        if _indent(body[k]) < child_indent:
+            if _indent(body[k]) > _indent(body[key_index]):
+                return []
+            break
+        span.append(k)
+    if not span or _indent(body[span[0]]) != child_indent:
+        return []
+    return [k for k in span if _indent(body[k]) == child_indent]
 
 
 def _fixed_line_positions(part_job: str) -> dict[str, list[int]]:
@@ -282,20 +320,14 @@ def _fixed_line_positions(part_job: str) -> dict[str, list[int]]:
         if [step for step, _s, _b in steps].count(name) != 1:
             continue
         if name == PIPELINE_STEP:
-            run = next((k for k, line in enumerate(body) if line == "        run: |"), None)
-            if run is not None:
-                positions["pipeline"] += [
-                    start + k for k in range(run + 1, len(body))
-                    if body[k].startswith("          ") and not body[k].startswith("           ")
-                ]
+            # Only the run block's own top-level statements: a later key's block scalar is not the run body.
+            run = [k for k, line in enumerate(body) if line == "        run: |"]
+            if len(run) == 1:
+                positions["pipeline"] += [start + k for k in _direct_children(body, run[0], 10)]
         elif name == UPLOAD_STEP and sum(line.startswith("        uses: actions/upload-artifact@") for line in body) == 1:
             with_at = [k for k, line in enumerate(body) if line == "        with:"]
             if len(with_at) == 1:
-                for k in range(with_at[0] + 1, len(body)):
-                    if not body[k].startswith("         "):
-                        break
-                    if body[k].startswith("          ") and not body[k].startswith("           "):
-                        positions["upload"].append(start + k)
+                positions["upload"] += [start + k for k in _direct_children(body, with_at[0], 10)]
     return positions
 
 

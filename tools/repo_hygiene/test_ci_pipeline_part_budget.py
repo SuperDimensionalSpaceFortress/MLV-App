@@ -13,6 +13,7 @@ LookAssist fixture renders take 60-90 s each. The assignment now uses measured w
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -20,6 +21,7 @@ import subprocess
 import tempfile
 import unicodedata
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 from tools.repo_hygiene import ci_pipeline_part_plan as plan
@@ -49,8 +51,11 @@ def parts_over_budget(load_millis: list[int]) -> list[int]:
 
     The budget is not a parameter (adversary A7): a caller cannot price against another number. A load
     that is not a whole number of milliseconds (NaN compares false with everything) is refused. The loads
-    are read once into a list first (adversary pass 3 A4: validation consumed an iterator).
+    are read once into a list first (adversary pass 3 A4: validation consumed an iterator); only a list,
+    a tuple or an iterator of loads is read (pass 4 A8: a mapping would be read as its keys).
     """
+    if not isinstance(load_millis, (list, tuple, Iterator)):
+        raise ValueError(f"part loads must be a list, a tuple or an iterator of loads: {load_millis!r}")
     load_millis = list(load_millis)
     if not all(plan._is_whole(millis) for millis in load_millis):
         raise ValueError(f"part loads must be whole milliseconds: {load_millis!r}")
@@ -934,7 +939,26 @@ class PipelineStepBodyPinTests(unittest.TestCase):
 
 
 PWSH = shutil.which("pwsh")
-PARITY_STEP = "      - name: Display parity (software GL required, never skipped)\n"
+# r2, adversary pass 4 A3/A4: the seeds price the work a part does outside its shards, measured as
+# (job time - shard time). An early `return` in an owned step, a new step, or a sleep added to a
+# shared step changes that work without touching a weight or a part reference, so the whole part job
+# outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
+# non-blank lines with their indentation, line comments dropped. A change here is a decision to
+# re-measure the seeds when it adds work, then re-pin.
+PART_JOB_SHA256 = "13b6783cc207a93162f1bff021fa6d5936fbbc8ffb7f1dd0a1b6afe16ad4c0ec"
+
+
+def _part_job_fingerprint(part_job: str) -> str:
+    lines = _ps_lines(part_job)
+    try:
+        first, _run, last = _step_span(lines)
+    except ValueError as error:
+        return f"MISSING: {error}"
+    kept = [line.rstrip(" \t") for line in lines[:first] + lines[last + 1 :] if not _is_dropped(line.strip(" \t"))]
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
+
+
+PARITY_STEP ="      - name: Display parity (software GL required, never skipped)\n"
 UPLOAD_NAME = "          name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}\n"
 
 
@@ -1105,6 +1129,79 @@ class PartJobStructureTests(unittest.TestCase):
     def test_parts_over_budget_reads_an_iterator_once(self) -> None:
         # pass 3 A4: validation consumed the iterator, so the over-budget part went unreported.
         self.assertEqual(parts_over_budget(iter([PART_BUDGET_SECONDS * 1000 + 1])), [1])
+        # pass 4 A8: a mapping was read as its keys, so {1: over budget} priced part 1 at 1 ms.
+        for bad in ({1: PART_BUDGET_SECONDS * 1000 + 1}, {PART_BUDGET_SECONDS * 1000 + 1}, "1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parts_over_budget(bad)
+
+    def _upload_step(self) -> str:
+        start = self.part_job.index("      - name: Upload pipeline crash forensics\n")
+        return self.part_job[start:]
+
+    def test_pass_four_inputs_are_refused_by_the_readers(self) -> None:
+        upload = self._upload_step()
+        tail = upload[upload.index("        with:\n") :]
+        paths = [line.strip() for line in tail.split("\n") if line.strip().startswith("${{ runner.temp }}")]
+        # A1: `with:` children at 9 spaces put the `path: |` content at the 10-space key depth.
+        moved = (
+            "        env:\n         ORACLE_NOTE: |\n          path: |\n"
+            "        with:\n         name: shared\n         if-no-files-found: ignore\n         path: |\n"
+            + "".join(f"          {path}\n" for path in paths)
+            + "          " + UPLOAD_NAME.strip() + "\n"
+        )
+        # A2: a quoted, commented duplicate name; a `.\` path segment; two invocations on one line.
+        provenance = "          & tools\\profiling\\test-gui-smoke-screenshot-provenance.ps1\n"
+        first_step = "      - name: Test screenshot fresh-render provenance gate\n"
+        for label, job in (
+            ("A1 with children at 9 spaces", self.part_job.replace(tail, moved, 1)),
+            ("A1 pipeline lines under a later env scalar", self.part_job.replace(
+                "          $partText = '${{ matrix.part }}'\n", "", 1).replace(
+                PARITY_STEP, "        env:\n         NOTE: |\n          $partText = '${{ matrix.part }}'\n" + PARITY_STEP, 1)),
+            ("A2 quoted name with a comment", self.part_job.replace(first_step, (
+                '      - name: "Test screenshot fresh-render provenance gate" # duplicate\n'
+                "        if: needs.protected-check-route.outputs.product == 'true'\n"
+                "        run: |\n          & tools\\profiling\\.\\test-gui-smoke-screenshot-provenance.ps1\n"
+            ) + first_step, 1)),
+            ("A2 two invocations on one line", self.part_job.replace(
+                provenance, provenance.rstrip("\n") + "; " + provenance.strip() + "\n", 1)),
+            ("A7 quoted owner name with a comment", self.part_job.replace(
+                PARITY_STEP, '      - name: "Display parity (software GL required, never skipped)" # keep\n', 1)),
+        ):
+            with self.subTest(case=label):
+                self.assertNotEqual(job, self.part_job)
+                self.assertTrue(self._refused(job) or _part_job_fingerprint(job) != PART_JOB_SHA256)
+                if not label.startswith("A7"):
+                    self.assertTrue(self._refused(job), "the plan readers themselves refuse it")
+        # A7: a quoted, commented owner name is the same step name.
+        self.assertEqual(plan._yaml_scalar('"Display parity (software GL required, never skipped)" # keep'),
+                         "Display parity (software GL required, never skipped)")
+
+    def test_the_part_job_outside_the_pinned_step_is_pinned(self) -> None:
+        # pass 4 A3, A4: an early `return` in an owned step, or a new step that sleeps on every part,
+        # changes what a part does without touching a part reference or a weight.
+        self.assertEqual(_part_job_fingerprint(self.part_job), PART_JOB_SHA256, (
+            "the Windows Product Oracles part job changed outside the pinned pipeline step. If the change "
+            "adds work to a part, re-measure the seeds in tools/testing/pipeline_test_weights.json (the "
+            "command is above the job's timeout-minutes), then set PART_JOB_SHA256 to the value shown"
+        ))
+        run_line = "        run: |\n"
+        parity_run = self.part_job.index(run_line, self.part_job.index(PARITY_STEP)) + len(run_line)
+        for label, job in (
+            ("A3 early return in parity", self.part_job[:parity_run] + "          return\n" + self.part_job[parity_run:]),
+            ("A4 a new step on every part", self.part_job.replace(PARITY_STEP, (
+                "      - name: Extra runner wait\n"
+                "        if: needs.protected-check-route.outputs.product == 'true'\n"
+                "        run: Start-Sleep -Seconds 330\n"
+            ) + PARITY_STEP, 1)),
+            ("sleep in a shared step", self.part_job.replace(
+                "          python -m pip check\n", "          python -m pip check\n          Start-Sleep 330\n", 1)),
+        ):
+            with self.subTest(case=label):
+                self.assertNotEqual(job, self.part_job)
+                self.assertNotEqual(_part_job_fingerprint(job), PART_JOB_SHA256)
+        # A comment or a blank line alone does not move the pin.
+        commented = self.part_job.replace(PARITY_STEP, "      # a note\n\n" + PARITY_STEP, 1)
+        self.assertEqual(_part_job_fingerprint(commented), _part_job_fingerprint(self.part_job))
 
 
 if __name__ == "__main__":
