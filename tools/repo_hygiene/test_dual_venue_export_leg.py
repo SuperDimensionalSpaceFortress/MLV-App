@@ -1870,7 +1870,8 @@ class ExportRenderPipeTimingTests(unittest.TestCase):
 
     # --- r4: adversary pass 8 on 7c66c004 (A4, A6; A1, A2, A3, A5 stay OPEN in the PR body)
     @staticmethod
-    def header_commit(repo: Path, header: str) -> str:
+    def header_commit(repo: Path, header: str | bytes) -> str:
+        # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, Grok CoS G1: bytes are committed as they are, so a row can carry a byte no Python str encodes to)
         import subprocess
         def git(*args: str) -> str:
             return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL).stdout.strip()
@@ -1878,7 +1879,7 @@ class ExportRenderPipeTimingTests(unittest.TestCase):
             repo.mkdir(parents=True, exist_ok=True)
             git("init", "-q"); git("config", "user.email", "unit@example.invalid"); git("config", "user.name", "unit"); git("config", "core.autocrlf", "false")
         (repo / "src" / "debug").mkdir(parents=True, exist_ok=True)
-        (repo / "src" / "debug" / "StageTiming.h").write_bytes(header.encode())
+        (repo / "src" / "debug" / "StageTiming.h").write_bytes(header if isinstance(header, bytes) else header.encode())
         git("add", "src"); git("commit", "-q", "-m", "header")
         return git("rev-parse", "HEAD")
 
@@ -6599,8 +6600,9 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
         macros instead of 'unknown'. The header is now decoded byte for byte, so the mark reaches the rule. Sibling rows: the pipe and render-decode macros through the
         same cached read, and a mark after the first byte (already 'unknown'). Control: the same header without the mark emits."""
         macros = ("MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED", "MLV_STAGE_EXPORT_PIPE_WRITE", "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER")
-        body = "".join(f'#define {mac} "x"\n' for mac in macros)
-        headers = {"bom_first": "﻿" + body, "bom_later": body + "﻿\n", "control_plain": body}
+        # (-3 r1, Grok CoS G1 prevention: the rows are RAW BYTES committed as they are, so the table covers the decode step too, not only the rule after it)
+        body = b"".join(f'#define {mac} "x"\n'.encode("ascii") for mac in macros)
+        headers = {"bom_first": b"\xef\xbb\xbf" + body, "bom_later": body + b"\xef\xbb\xbf\n", "control_plain": body}
         want = {"bom_first": "unknown", "bom_later": "unknown", "control_plain": "emits"}
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d) / "repo"
@@ -6611,6 +6613,115 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
             proc, got = run_pwsh_json(script)
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(got, {f"{name}|{mac}": want[name] for name in headers for mac in macros})
+
+    # ---- EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1: Grok CoS G1 (#983 comment 7416830968) and factory OPEN A1 (adversary 4afc0cde)
+
+    BUILD_READ = ("$o[{name!r}] = & $m {{ param($r, $id, $mac) $a = Get-DvRenderPipeBuildRead -BuildId $id -RepoRoot $r -Macro $mac\n"
+                  "  $b = Get-DvRenderPipeBuildRead -BuildId $id -RepoRoot $r -Macro $mac\n"
+                  "  $hk = \"$r|$($id.ToLowerInvariant())|$($script:RenderPipeMarkerPath)\"\n"
+                  "  [ordered]@{{ class = $a.class; unread = $a.unread; again = $b.class; headerCached = $script:RenderPipeHeaderCache.ContainsKey($hk); "
+                  "classCached = $script:RenderPipeBuildClassCache.ContainsKey(\"$hk|$mac\") }} }} '{repo}' '{sha}' '{mac}'\n")
+
+    def build_reads(self, rows: dict[str, bytes], mac: str) -> dict:
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d) / "repo"
+            ids = {name: ExportRenderPipeTimingTests.header_commit(repo, data) for name, data in rows.items()}
+            script = "$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n" + "".join(
+                self.BUILD_READ.format(name=name, repo=repo, sha=sha, mac=mac) for name, sha in ids.items()) + "$o | ConvertTo-Json -Compress -Depth 4"
+            proc, got = run_pwsh_json(script)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        return got
+
+    def test_s10_3r1_grok_g1_the_raw_byte_table_reads_through_the_strict_decode(self) -> None:
+        """Grok CoS G1 on 304812e6: the build reader decoded the committed header with a LENIENT UTF-8 decoder, which maps each invalid byte to U+FFFD. The r8
+        guard did not refuse U+FFFD, so a lone 0x85 never reached it as the C1 control, and '#define MACRO<0xFF> "x"' read as another, DECIDED macro ('older',
+        cached) where GCC defines MACRO with a warning. The header is now decoded strictly: invalid UTF-8 is 'unknown', unread, and neither header nor class is
+        cached; U+FFFD from any other path is in the guard class. The table is RAW BYTES committed as they are (Grok's prevention), so it covers the decode step.
+        Rows: lone 0x85, 0xFF directly after the macro name, a truncated multibyte sequence (end and mid-line), the same C1 control and U+FFFD as VALID UTF-8
+        (the guard), and the byte-order mark first and later. Controls: the plain header emits, and a valid e-acute after the name is another macro (GCC reads
+        valid UTF-8 as identifier characters, test_s3 pins it against gcc -E -dM), both decided and cached."""
+        dual = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED"
+        body = b"".join(f'#define {mac} "x"\n'.encode("ascii") for mac in ("MLV_STAGE_EXPORT_PIPE_WRITE", dual, "MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER"))
+        other = body.replace(f'#define {dual} "x"\n'.encode("ascii"), b"")
+        decode_fails = {"lone_0x85": body + b"\x85\n",
+                        "ff_after_name": other + f"#define {dual}".encode("ascii") + b'\xff "x"\n',
+                        "truncated_multibyte_end": body + b"\xe2\x82",
+                        "truncated_multibyte_mid": body + b"int dve\xc3;\n"}
+        guarded = {"c1_valid_utf8": body + b"\xc2\x85\n", "fffd_valid_utf8": body + b"\xef\xbf\xbd\n",
+                   "bom_first": b"\xef\xbb\xbf" + body, "bom_later": body + b"\xef\xbb\xbf\n"}
+        controls = {"control_plain": (body, "emits"), "control_extended_after_name": (other + f"#define {dual}".encode("ascii") + b'\xc3\xa9 "x"\n', "older")}
+        for name, data in decode_fails.items():
+            with self.assertRaises(UnicodeDecodeError, msg=name):
+                data.decode("utf-8")
+        got = self.build_reads({**decode_fails, **guarded, **{k: v[0] for k, v in controls.items()}}, dual)
+        for name in decode_fails:
+            self.assertEqual(got[name], {"class": "unknown", "unread": True, "again": "unknown", "headerCached": False, "classCached": False}, name)
+        for name in guarded:
+            self.assertEqual({k: got[name][k] for k in ("class", "unread", "again", "classCached")},
+                             {"class": "unknown", "unread": True, "again": "unknown", "classCached": False}, name)
+        for name, (_, want) in controls.items():
+            self.assertEqual(got[name], {"class": want, "unread": False, "again": want, "headerCached": True, "classCached": True}, name)
+
+    def test_s10_3r1_grok_g1_property_generated_raw_bytes_against_an_exact_decode_oracle(self) -> None:
+        """FIX-ROUND-CLASS-SWEEP-1 item 4 for G1: 40 seeded headers, each a define / undef / text sequence with ONE raw byte from 0x80..0xFF or a C0 control at a
+        random place, committed as bytes. Oracle: Python's strict UTF-8 decode. A header it refuses must read 'unknown', unread and uncached; any other must read
+        'unknown' or, when gcc is on PATH, gcc's own answer (defined = emits, undefined = older) -- never the other decided class."""
+        import random
+        dual = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED"
+        rng = random.Random(202612041)
+        pool = list(range(0x80, 0x100)) + list(range(0x00, 0x09)) + list(range(0x0E, 0x20))
+        rows: dict[str, bytes] = {}
+        for i in range(40):
+            text = "".join(rng.choice([f'#define {dual} "m"\n', f"#undef {dual}\n", "int dve;\n"]) for _ in range(rng.randint(1, 4))).encode("ascii")
+            k = rng.randint(0, len(text))
+            rows[f"p{i:02d}"] = text[:k] + bytes([rng.choice(pool)]) + text[k:] + f"/* {i} */\n".encode("ascii")
+        gcc = shutil.which("gcc")
+        oracle = {}
+        for name, data in rows.items():
+            try:
+                data.decode("utf-8")
+                oracle[name] = "decodes"
+            except UnicodeDecodeError:
+                oracle[name] = "refused"
+        self.assertGreater(sum(v == "refused" for v in oracle.values()), 5, "the seed no longer generates invalid UTF-8, so the property proves little")
+        got = self.build_reads(rows, dual)
+        for name, data in rows.items():
+            if oracle[name] == "refused":
+                self.assertEqual(got[name], {"class": "unknown", "unread": True, "again": "unknown", "headerCached": False, "classCached": False}, (name, data))
+                continue
+            allowed = {"unknown"}
+            if gcc:
+                out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", "-"], input=data, capture_output=True)
+                if out.returncode == 0:
+                    allowed.add("emits" if re.search(rf"^#define {dual}(?![A-Za-z0-9_$])", out.stdout.decode("latin-1"), re.M) else "older")
+            self.assertIn(got[name]["class"], allowed, (name, data))
+
+    def test_s10_3r1_adversary_4afc0cde_a1_a_header_git_did_not_read_refuses_the_run(self) -> None:
+        """adversary r9 4afc0cde A1: DV_GIT_TIMEOUT_SECONDS=1 turned a full read's 'older' (and EXPORT_PROFILE_FOREIGN) into 'unknown' for both capability reads,
+        and 'unknown' kept the log's own reading, so the applied ProRes fixture published dualIsoActiveFrames, dualIsoClassAgrees=true and PASS: a shorter git
+        timeout admitted evidence. An 'unknown' for a build the id NAMES but git did not read (a bounded failure, exit -1: here git cannot start, the same typed
+        failure a timeout gives) is now EXPORT_PROFILE_FOREIGN with the class unread. Sibling rows: a seeded header this model cannot decide (a NUL) reads the
+        same; an id git answers is no commit here ('0' * 40) keeps the r1 reading and carries no such problem. Control: the same run with git answering is PASS."""
+        head = ExportRenderPipeTimingTests.head_sha()
+        clean = piped_stage_log(480, outcome="applied")
+        cut = "& (Get-Module DualVenueRunner) { $script:DvGitExecutable = 'C:\\no-such-dir\\git-missing.exe' }\n"
+        proc, got = evidence_cases([self.ctl(clean, buildId=head)], prelude=cut)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assert_class_unread(got[0], "EXPORT_PROFILE_FOREIGN")
+        self.assertTrue(any("could not be read" in p and "git did not answer" in p for p in got[0]["problems"]), got[0]["problems"])
+        undecidable = "e" * 40
+        with tempfile.TemporaryDirectory() as d:
+            text = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8") + "\x00\n"
+            p = Path(d) / "StageTiming-nul.h"
+            p.write_bytes(text.encode("utf-8"))
+            proc, got = evidence_cases([self.ctl(clean, buildId=undecidable), self.ctl(clean, buildId="0" * 40), self.ctl(clean, buildId=head)],
+                                       prelude=self.SEED_HEADERS, DVE_SEED=f"{undecidable}={p}")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assert_class_unread(got[0], "EXPORT_PROFILE_FOREIGN")
+        self.assertTrue(any("cannot decide" in p for p in got[0]["problems"]), got[0]["problems"])
+        self.assertFalse(any("could not be read" in p for p in got[1]["problems"]), got[1]["problems"])
+        self.assertEqual(got[2]["problems"], [], got[2])
+        self.assertEqual(got[2]["outcome"], "PASS", got[2])
 
     def test_s8_adversary_b8f54cec_a2_evidence_of_another_window_publishes_no_dual_iso_class(self) -> None:
         """adversary r8 b8f54cec A2: a stage log of frames 1..480 where RENDER_START declares cutIn=1 cutOut=480 (frames 0..479) read INVALID with

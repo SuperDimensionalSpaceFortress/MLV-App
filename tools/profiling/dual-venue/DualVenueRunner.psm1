@@ -6209,7 +6209,9 @@ function Get-DvRenderPipeMarkerState {
     # sees no directive. HUB RULING r8: a header that can be read two ways is 'undecidable', never a new parsing rule. A header that carries a byte this model does not
     # read -- a C0 or C1 control other than tab, LF, VT, FF and CR, DEL, or a byte-order mark anywhere -- is therefore 'undecidable', which the caller reads as 'unknown')
     # (r9: the module stays ASCII -- test_venue_not_after pins it -- so the byte-order mark U+FEFF joins the class as [char]0xFEFF, never as the literal character)
-    if ([regex]::IsMatch($Text, '[\x00-\x08\x0E-\x1F\x7F-\x9F' + [char]0xFEFF + ']')) { return 'undecidable' }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, Grok CoS G1 on 304812e6: U+FFFD joins the class too. The build reader now decodes strictly, so an invalid UTF-8 byte
+    # never arrives here as U+FFFD from it; any other read path that replaced a byte it could not decode hands over a header this model cannot read byte for byte)
+    if ([regex]::IsMatch($Text, '[\x00-\x08\x0E-\x1F\x7F-\x9F' + [char]0xFEFF + [char]0xFFFD + ']')) { return 'undecidable' }
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, adversary ed274274 A1: GCC, which builds this repo, splices a backslash and a newline separated by blanks too, and C's
     # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary 1d41caaa A2: translation phase 1 maps the nine trigraphs BEFORE the splice -- the C files build with
@@ -6239,7 +6241,10 @@ function Get-DvRenderPipeMarkerState {
     $directives = [System.Collections.Generic.List[object]]::new()
     # (r3, adversary 4cd5d57c A2: a macro name ends where the C identifier ends, and GCC continues an identifier with '$', a UCN (\uXXXX, \UXXXXXXXX) or any
     # extended character, so '#undef MACRO<U+00E9>' (an e-acute) is another macro and never clears MACRO; the include-guard match reads the same boundary)
-    $idEnd = '(?![A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F])'
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, Grok CoS G1: only a DECODED extended character continues the name, as GCC reads valid UTF-8 -- test_s3 pins that
+    # against gcc -E -dM. An undecodable byte is never one: the build reader refuses it before this model runs, and U+FFFD is excluded here as well as refused above,
+    # so 'MACRO<0xFF>' is never read as a different, decided macro)
+    $idEnd = '(?![A-Za-z0-9_$]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|[^\x00-\x7F' + [char]0xFFFD + '])'
     # (r6, adversary 09ae7d0e A1: a text line can invoke a macro an unread include defined -- 'DVE_RESTORE' expanding to _Pragma("pop_macro(\"M\")") -- so each
     # directive records whether a text line carrying an identifier (outside string and character literals) sits before it, and $textAtEnd whether one follows
     # the last; the loop below reads them only after an include that unsettles the macro)
@@ -6402,17 +6407,31 @@ function Get-DvRenderPipeMarkerState {
 function Get-DvRenderPipeBuildClass {
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: -Macro asks the same question of another stage macro, here MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED, whether the build publishes
     # the dual-ISO applied signal; each macro is its own cache entry)
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1: the class alone; Get-DvRenderPipeBuildRead also says whether an 'unknown' is one this repo could not READ)
     param([AllowNull()][AllowEmptyString()][string]$BuildId, [string]$RepoRoot = '',
           [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
+    (Get-DvRenderPipeBuildRead -BuildId $BuildId -RepoRoot $RepoRoot -Macro $Macro).class
+}
+
+function Get-DvRenderPipeBuildRead {
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, adversary 4afc0cde A1: DV_GIT_TIMEOUT_SECONDS=1 turned the 'older' a full read gives into 'unknown', and an 'unknown'
+    # kept the reading the log itself gives, so a shorter git timeout admitted a foreign log as PASS. 'unknown' now comes in two kinds: unread = $false when this repo
+    # cannot NAME the build (no id, or git answered that the id is no commit here), which keeps the r1 reading; unread = $true when the id names a build whose header
+    # could not be READ or decided -- git did not answer (a bounded failure, exit -1), the tree could not be listed, the bytes are not UTF-8, or the model reads
+    # 'undecidable' -- which the caller refuses, because a read that did not finish proves nothing about the build. Neither is ever cached.)
+    param([AllowNull()][AllowEmptyString()][string]$BuildId, [string]$RepoRoot = '',
+          [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
+    $unnamed = [pscustomobject]@{ class = 'unknown'; unread = $false; why = $null }
     if ([string]::IsNullOrEmpty($RepoRoot)) { $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')) }
     # (r2 fix 1, pass 4 A4: git and the runner accept a commit id in either case, so one build is one class however it is spelled)
     # (r2 fix 2, adversary A4 on c2da7e24: \z, not $, which also matched before a trailing newline; an id that is present but not one 40-hex token is 'malformed', which
     # the reader types, never 'unknown')
-    if ([string]::IsNullOrEmpty($BuildId)) { return 'unknown' }
-    if ([string]$BuildId -cnotmatch '\A[0-9a-fA-F]{40}\z') { return 'malformed' }
+    if ([string]::IsNullOrEmpty($BuildId)) { return $unnamed }
+    if ([string]$BuildId -cnotmatch '\A[0-9a-fA-F]{40}\z') { return [pscustomobject]@{ class = 'malformed'; unread = $false; why = $null } }
     $BuildId = $BuildId.ToLowerInvariant()
+    $unread = { param($w) [pscustomobject]@{ class = 'unknown'; unread = $true; why = "build $BuildId's $($script:RenderPipeMarkerPath) could not be read: $w" } }
     $key = "$RepoRoot|$BuildId|$($script:RenderPipeMarkerPath)|$Macro"
-    if ($script:RenderPipeBuildClassCache.ContainsKey($key)) { return $script:RenderPipeBuildClassCache[$key] }
+    if ($script:RenderPipeBuildClassCache.ContainsKey($key)) { return [pscustomobject]@{ class = $script:RenderPipeBuildClassCache[$key]; unread = $false; why = $null } }
     # (r2 fix 1, pass 4 A5: only a header that was READ decides a class, and only a decided class is cached: a failed lookup -- no such object yet, a header git could not
     # read, git not answering -- is 'unknown' this time and is asked again next time, never 'older')
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r3, adversary 9a8772dd A4: the header is READ once per build and every macro is decided from those same bytes, so the pipe
@@ -6421,17 +6440,29 @@ function Get-DvRenderPipeBuildClass {
     $hkey = "$RepoRoot|$BuildId|$($script:RenderPipeMarkerPath)"
     if (-not $script:RenderPipeHeaderCache.ContainsKey($hkey)) {
         $kind = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $BuildId)
-        if ($kind.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($kind.bytes)).Trim() -cne 'commit') { return 'unknown' }
+        # (-3 r1 A1: a bounded failure, exit -1, is git NOT answering, so the id may well name a commit here; any other failure is git's own answer that it does not)
+        if ($kind.exitCode -eq -1) { return (& $unread "git did not answer cat-file -t ($($kind.stderr))") }
+        if ($kind.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($kind.bytes)).Trim() -cne 'commit') { return $unnamed }
         $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-p', "${BuildId}:$($script:RenderPipeMarkerPath)")
         # (r9, adversary 4afc0cde A5: decoded byte for byte, never through ConvertTo-DvText, which strips a LEADING byte-order mark that the marker rule reads as
         # 'undecidable' anywhere else in the header -- EF BB BF before the real defines read 'emits' for every macro instead of 'unknown')
-        if ($blob.exitCode -eq 0) { $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = [Text.UTF8Encoding]::new($false).GetString($blob.bytes) } }
+        # (-3 r1, Grok CoS G1 on 304812e6: STRICT UTF-8. The lenient decoder mapped each invalid byte to U+FFFD, which the r8 guard did not refuse, so a lone 0x85 never
+        # reached it as the C1 control U+0085, and 'MACRO<0xFF>' read as another, decided macro. A header that is not valid UTF-8 is unread, and neither the header nor
+        # the class is cached)
+        if ($blob.exitCode -eq 0) {
+            $decoded = $null
+            try { $decoded = [Text.UTF8Encoding]::new($false, $true).GetString($blob.bytes) }
+            catch [Text.DecoderFallbackException] { return (& $unread 'the header is not valid UTF-8') }
+            $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = $decoded }
+        }
+        elseif ($blob.exitCode -eq -1) { return (& $unread "git did not answer cat-file -p ($($blob.stderr))") }
         else {
             # (r2 fix 2, adversary A4 on c2da7e24: a commit whose tree git READ and found without the header is a build before stage timing, so 'older'; a tree that lists it or
             # that git could not read is still 'unknown')
             # (r4, CI DG-GIT-PATHLIST on c7ec3ab8: -z, so the listing is NUL-terminated and never quoted; any byte at all is a listed path)
             $tree = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('ls-tree', '-z', '--name-only', $BuildId, '--', $script:RenderPipeMarkerPath)
-            if ($tree.exitCode -ne 0 -or $tree.bytes.Length -gt 0) { return 'unknown' }
+            if ($tree.exitCode -ne 0) { return (& $unread "git could not list the tree (exit $($tree.exitCode))") }
+            if ($tree.bytes.Length -gt 0) { return (& $unread 'the tree lists the header but git could not read it') }
             $script:RenderPipeHeaderCache[$hkey] = [pscustomobject]@{ text = $null }
         }
     }
@@ -6439,12 +6470,12 @@ function Get-DvRenderPipeBuildClass {
     if ($null -ne $header.text) {
         # (r4 fix 2, adversary A5: a header whose define this model cannot decide is 'unknown', never cached)
         $markerState = Get-DvRenderPipeMarkerState ([string]$header.text) -Macro $Macro
-        if ($markerState -ceq 'undecidable') { return 'unknown' }
+        if ($markerState -ceq 'undecidable') { return (& $unread "this model cannot decide whether it defines $Macro") }
         $class = $(if ($markerState -ceq 'defined') { 'emits' } else { 'older' })
     }
     else { $class = 'older' }
     $script:RenderPipeBuildClassCache[$key] = $class
-    $class
+    [pscustomobject]@{ class = $class; unread = $false; why = $null }
 }
 
 function Test-DvExportStageLogRecords {
@@ -7116,7 +7147,8 @@ function Get-DvExportEvidence {
     else {
         $m.profileFramesSucceeded = $null; $m['profileFramesSucceededCouldNotCheck'] = 'a ProRes export is timed by the stage-timing log, not the export stage profiler'
         $buildClass = $RenderPipeBuildClass.ToLowerInvariant()   # (r2 fix 1, advisory A9: ValidateSet admits any case, so DERIVE derives too)
-        if ($buildClass -ceq 'derive') { $buildClass = Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId }
+        $buildRead = $null   # (-3 r1, adversary 4afc0cde A1: whether a derived 'unknown' is a build this repo could not read, refused below)
+        if ($buildClass -ceq 'derive') { $buildRead = Get-DvRenderPipeBuildRead -BuildId $ExpectedBuildId; $buildClass = $buildRead.class }
         # EXPORT-RENDER-PIPE-TIMING-1: the clip's dual-ISO class and renderPipeTimed are read from the stage log below; a log from an older build (or no log) leaves each
         # null with its reason and adds NO problem, so a receipt written before that card re-derives the same outcome (the leg's criteria, not the reader, refuse it)
         $why = "$($script:ExportRenderPipeOlderBuild): the rendered export path records no llrawproc_dual_iso stage, so a ProRes leg cannot read its clip's dual-ISO class"
@@ -7354,6 +7386,12 @@ function Get-DvExportEvidence {
             if ($buildClass -ceq 'malformed') {
                 $problems.Add("EXPORT_PROFILE_FOREIGN: the expected build id is not one 40-hex commit id, so stage-timing.log cannot be bound to the build the job ran")
             }
+            # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-3 r1, adversary 4afc0cde A1: a build the id NAMES but whose header was not read -- git did not answer under a shorter
+            # DV_GIT_TIMEOUT_SECONDS, an undecodable or undecidable header -- is no build this repo cannot name, so it never keeps the log's own reading: a full read of
+            # the same build may give 'older' and FOREIGN. Refused, the same tag as an id that cannot be bound)
+            if ($null -ne $buildRead -and $buildRead.unread) {
+                $problems.Add("EXPORT_PROFILE_FOREIGN: $($buildRead.why), so stage-timing.log cannot be bound to the build the job ran")
+            }
             if ($cardSeen.Count -gt 0 -and $buildClass -ceq 'older') {
                 $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($cardSeen -join ' / '), which build $ExpectedBuildId cannot emit (its src/debug/StageTiming.h defines no EXPORT-RENDER-PIPE-TIMING-1 stage), so the log is not the build's the job ran")
             }
@@ -7372,8 +7410,18 @@ function Get-DvExportEvidence {
             # MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED writes an outcome marker after every llrawproc_dual_iso record, so its log with dual-ISO records and no marker is an
             # INCOMPLETE capture (INVALID, never the r3 reading of a build without the signal); and markers beside a build that cannot write them are not its log.
             # A build this repo cannot name keeps the reading the log itself gives.
-            $signalClass = $(if ($perStage['llrawproc_dual_iso'].Count -gt 0 -or $records.outcomeRecords -gt 0) { Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId -Macro $script:ExportDualIsoSignalMacro } else { 'unknown' })
-            if ($signalClass -ceq 'emits' -and $perStage['llrawproc_dual_iso'].Count -gt 0 -and $records.outcomeRecords -eq 0) {
+            # (-3 r1, adversary 4afc0cde A1: a header the id names and git did not read leaves the class unread and refuses the run, never the log's own reading)
+            $signalRead = $(if ($perStage['llrawproc_dual_iso'].Count -gt 0 -or $records.outcomeRecords -gt 0) { Get-DvRenderPipeBuildRead -BuildId $ExpectedBuildId -Macro $script:ExportDualIsoSignalMacro } else { [pscustomobject]@{ class = 'unknown'; unread = $false; why = $null } })
+            $signalClass = $signalRead.class
+            if ($signalRead.unread) {
+                $unreadSignal = "whether build $ExpectedBuildId publishes the dual-ISO applied signal is unread: $($signalRead.why)"
+                $problems.Add("EXPORT_PROFILE_FOREIGN: $unreadSignal, so stage-timing.log cannot be bound to the build the job ran")
+                $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unreadSignal
+                $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $unreadSignal
+                $m.Remove('dualIsoNotAppliedFrames'); $m.Remove('dualIsoClassAgreesFailReason')
+                $classMismatch = $false; $classDetail = $null; $productFailure = $null
+            }
+            elseif ($signalClass -ceq 'emits' -and $perStage['llrawproc_dual_iso'].Count -gt 0 -and $records.outcomeRecords -eq 0) {
                 $incompleteSignal = "the capture is incomplete: build $ExpectedBuildId publishes the dual-ISO applied signal (its src/debug/StageTiming.h defines $($script:ExportDualIsoSignalMacro)) but stage-timing.log carries llrawproc_dual_iso and no $($script:ExportDualIsoOutcomeList) record"
                 $problems.Add("EXPORT_PROFILE_ABSENT: $incompleteSignal, so the run reads no product result")
                 $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $incompleteSignal
@@ -7386,8 +7434,12 @@ function Get-DvExportEvidence {
             # r6 (sol r5 B2): the render-decode mark has its own macro. A build whose StageTiming.h defines the outcome markers and not
             # MLV_STAGE_LLRAWPROC_DUAL_ISO_RENDER (22d1a0a7) never writes a mark, so a log that carries one beside it is not its log: foreign, and the class unread below.
             if ($records.renderMarks -gt 0) {
-                $renderClass = Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId -Macro $script:ExportDualIsoRenderMacro
-                if ($renderClass -ceq 'older') {
+                $renderRead = Get-DvRenderPipeBuildRead -BuildId $ExpectedBuildId -Macro $script:ExportDualIsoRenderMacro
+                $renderClass = $renderRead.class
+                if ($renderRead.unread) {   # (-3 r1, adversary 4afc0cde A1 sibling psm1:7388)
+                    $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($records.renderMarks) render-decode mark(s), and whether build $ExpectedBuildId can write them is unread: $($renderRead.why), so the log cannot be bound to the build the job ran")
+                }
+                elseif ($renderClass -ceq 'older') {
                     $problems.Add("EXPORT_PROFILE_FOREIGN: stage-timing.log carries $($records.renderMarks) render-decode mark(s) ($($script:ExportDualIsoRenderMark)), which build $ExpectedBuildId cannot write (its src/debug/StageTiming.h defines no $($script:ExportDualIsoRenderMacro)), so the log is not the build's the job ran")
                 }
             }
