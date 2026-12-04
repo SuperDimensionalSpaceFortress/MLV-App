@@ -572,6 +572,16 @@
       ]
     },
     {
+      "path": "src/mlv/video_mlv.c",
+      "anchor": "if ( ctx -> period_us <= 0.0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient walk, mlv_vidf_continues_recording(): period_us is the clip's NOMINAL frame period from MLVI sourceFpsNom/Denom (file metadata, not a measured time). A clip with no frame rate gives 0, and then the timestamp-continuity rule is simply not applied (the candidate block needs its chain check instead). Never a measured duration and never proof that a stage ran.",
+      "lines": [
+        3391
+      ]
+    },
+    {
       "path": "tests/console/test_clip_golden.cpp",
       "anchor": "if ( sample . value ( QStringLiteral ( \"raw_uint16_ms\" ) ) . toDouble ( ) > 0.0 ) {",
       "class": "run_proof",
