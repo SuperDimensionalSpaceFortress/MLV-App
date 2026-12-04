@@ -242,6 +242,59 @@ class PlanCheckStallTests(unittest.TestCase):
             "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
         self.assertIn("ANSWERED=False ON=[exe a.exe]", out, out)
 
+    # ---- r3 (adversary-a5eb5b23.json A3/A5), each RED on a5eb5b23 ----
+
+    def test_r3_a3_a_held_progress_lock_never_holds_the_waiter_past_its_end(self) -> None:
+        # A3: another thread holds the progress record's lock from before the call until long after its end (2 s). The waiter only ever TRIES the lock (TryEnter(0)),
+        # so it returns at its end, never after a blocking Enter (pre-launch), a 1000 ms try (post-launch) or a 250 ms try (after the loop).
+        # RED on a5eb5b23: the pre-launch blocking Enter never returned (the holder never lets go), and the run hit the 180 s subprocess timeout.
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 30.0; stalledOn = ''; finished = $false })\n"
+            "$e = [Threading.ManualResetEventSlim]::new($false)\n"
+            "$h = [powershell]::Create(); [void]$h.AddScript('param($p, $e) [Threading.Monitor]::Enter($p.SyncRoot); $e.Set(); [Threading.Thread]::Sleep(20000)').AddArgument($p).AddArgument($e); $ha = $h.BeginInvoke()\n"
+            "[void]$e.Wait(10000)\n"
+            "$end = $clock.Elapsed.TotalSeconds + 2.0\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $end) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(15000)' -Argument $p -TimeoutSec 10 -Clock $c -EndSec $end -Progress $p -StallSec 30 } $clock $p $end\n"
+            "$over = $clock.Elapsed.TotalSeconds - $end\n"
+            "'ANSWERED=' + $r.answered + ' OVER=' + $over.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)")
+        m = re.search(r"ANSWERED=False OVER=(-?[0-9.]+)", out)
+        self.assertIsNotNone(m, out)
+        self.assertLess(float(m.group(1)), 0.2, f"the waiter ran past its end waiting on a held lock: {out}")
+
+    def test_r3_a5_an_end_that_passed_first_is_the_refusal_never_a_later_stall_the_waiter_sees(self) -> None:
+        # A5, the waiter's latch: hash end 2 s, stall bound 3 s (so the end always expires first), one 1 MiB zip read and then 6 s with no progress; the waiter is away
+        # 5 s, past both. The end is judged first and no stall is latched after it: a plain no-answer refusal naming no file.
+        # RED on a5eb5b23: the later stall won and the refusal named stalled=packageZip.
+        share = self.stage("end-first-waiter", zip_mib=3)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 5000; $script:VenueTestArtifactChunkDelayMs = 6000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 2 -ArtifactStallSec 3\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] ERR=' + $r.error")
+        self.assertIn("STATE=UNREACHABLE STALL=[] ERR=the cached artifacts could not be hashed: no answer in ", out, out)
+
+    def test_r3_a5_the_worker_latches_no_stall_once_the_end_has_passed(self) -> None:
+        # A5, the worker's latch: the same schedule, but the worker resumes (4 s after its read, past the 2 s end) before the waiter (away 8 s) looks. The worker sees
+        # the end passed, latches nothing and stops; its late answer is never acted on.
+        # RED on a5eb5b23: the worker latched the 4 s gap as a stall after the end and the refusal named stalled=packageZip.
+        share = self.stage("end-first-worker", zip_mib=3)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 8000; $script:VenueTestArtifactChunkDelayMs = 4000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 2 -ArtifactStallSec 3\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] ERR=' + $r.error")
+        self.assertIn("STATE=UNREACHABLE STALL=[] ERR=the cached artifacts could not be hashed: ", out, out)
+        self.assertIn("is never acted on", out, out)
+
+    def test_r3_a5_control_a_stall_that_expired_before_the_end_is_still_the_stall(self) -> None:
+        # the control: stall bound 1 s, hash end 30 s, 6 s with no progress after the first read and the waiter away 3 s. The stall expired first and is named.
+        # GREEN on a5eb5b23 and after the fix.
+        share = self.stage("stall-first", zip_mib=3)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 3000; $script:VenueTestArtifactChunkDelayMs = 6000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 30 -ArtifactStallSec 1\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()

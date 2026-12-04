@@ -1138,6 +1138,9 @@ function Get-VenueStagedBuildManifest {
                             [Threading.Monitor]::Enter($p.SyncRoot)
                             try {
                                 $t = $p.clock.Elapsed.TotalSeconds
+                                # r3 (adversary-a5eb5b23.json A5): the hash's END is judged before the stall. Once it has passed, no stall is latched (an end that passed
+                                # first is the refusal, never a later stall) and the worker stops: no further lookup, open, read or typed result after the end.
+                                if (-not ($p.stalled -or $p.stalledOn) -and $null -ne $p.endSec -and $t -gt [double]$p.endSec) { return $false }
                                 $first = -not ($p.launched -eq $true)
                                 if ($first) { $p.launched = $true }
                                 elseif (-not ($p.stalled -or $p.stalledOn) -and ($t - [double]$p.atSec) -gt [double]$p.stallSec) {
@@ -1213,7 +1216,9 @@ function Get-VenueStagedBuildManifest {
                                 [Threading.Monitor]::Enter($prog.SyncRoot)
                                 try {
                                     $t = $prog.clock.Elapsed.TotalSeconds
-                                    if (-not ($prog.stalled -or $prog.stalledOn) -and ($t - [double]$prog.atSec) -gt [double]$prog.stallSec) { $prog.stalledOn = [string]$prog.file; $prog.stalledBytes = [int64]$prog.bytes; $prog.stalled = $true }
+                                    # r3 (A5): never a stall latched after the hash's end has passed
+                                    $endGone = ($null -ne $prog.endSec -and $t -gt [double]$prog.endSec)
+                                    if (-not ($prog.stalled -or $prog.stalledOn) -and -not $endGone -and ($t - [double]$prog.atSec) -gt [double]$prog.stallSec) { $prog.stalledOn = [string]$prog.file; $prog.stalledBytes = [int64]$prog.bytes; $prog.stalled = $true }
                                     $prog.atSec = $t; $prog.finished = $true
                                 } finally { [Threading.Monitor]::Exit($prog.SyncRoot) }
                             }
@@ -1261,8 +1266,9 @@ function Get-VenueStagedBuildManifest {
             # -ArtifactProbeScript that never stamps it is held to -ArtifactStallSec from the hash's start. 0 = off: one bound over all files, as before.
             $progress = $null
             if ($ArtifactStallSec -gt 0) {
+                # r3 (adversary-a5eb5b23.json A5): endSec = the hash's end on the same clock, so the worker judges the end before the stall as the waiter does
                 $progress = [hashtable]::Synchronized(@{ clock = $callClock; atSec = $callClock.Elapsed.TotalSeconds; file = ''; bytes = [int64]0; stallSec = $ArtifactStallSec; stalledOn = ''; finished = $false
-                        stalled = $false; stalledBytes = [int64]0 })
+                        stalled = $false; stalledBytes = [int64]0; endSec = [double]$hashEnd })
                 foreach ($it in $items) { $it.progress = $progress; $it.chunkDelayMs = $script:VenueTestArtifactChunkDelayMs; $it.openLog = $script:VenueTestArtifactOpenLog }
             }
             $probeText = $(if ($TestArtifactDelayMs -gt 0 -and $null -eq $ArtifactProbeScript) { "param(`$items)`n[Threading.Thread]::Sleep($TestArtifactDelayMs)`n& {" + $probe.ToString() + "`n} `$items" } else { $probe.ToString() })
@@ -1429,16 +1435,25 @@ function Invoke-VenueBoundedRead {
         # and here is not a share that stopped moving, and the worker never starts its I/O against a deadline already spent (the call's ends above still bound it).
         # With -Progress the worker's output goes to $out, so a stall can still hand back what it emitted before it (A5: a typed MISSING / MISMATCH found earlier).
         $out = $null
+        # VENUE-PLAN-CHECK-HASH-TIMEOUT-1 r3 (hub ruling HUB-TICK 20261204T1704Z; adversary passes 3-5, the worker or waiter paused between two of its own statements):
+        # A GAP THE WAITER OR THE WORKER OBSERVED PAST THE STALL BOUND IS A STALL; A THREAD PAUSE IS A STALL. An in-process worker that is descheduled cannot be told apart
+        # from one blocked in the kernel on the share, and the plan check's contract is a BOUNDED, NO-CLAIM refusal: a plan refused on such a gap claims nothing and its leg
+        # is retried. So a pause of either thread past -StallSec is judged as the stall it looks like, and no window between two statements is chased further.
+        # r3 (adversary-a5eb5b23.json A3): the waiter only ever TRIES the record's lock with no wait (TryEnter(0)), here, after the launch, in the loop and after it:
+        # a blocking Enter (or a timed try) could hold the waiter past the call's end while a paused worker holds the lock. A miss skips that stamp or judgement.
+        # r3 (A5): an end that has passed is judged BEFORE the stall, and no stall is latched once an end has passed (the worker reads the same end from .endSec).
+        $endsPassed = { (($TimeoutSec - $waitClock.Elapsed.TotalSeconds) -le 0) -or ($null -ne $Clock -and ($EndSec - $Clock.Elapsed.TotalSeconds) -le 0) -or ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0) }
         if ($watchStall) {
-            [Threading.Monitor]::Enter($Progress.SyncRoot)
-            try { if (-not ($Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = $Progress.clock.Elapsed.TotalSeconds } }
-            finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
+            if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
+                try { if (-not ($Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = $Progress.clock.Elapsed.TotalSeconds } }
+                finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
+            }
             $in = [Management.Automation.PSDataCollection[psobject]]::new(); $in.Complete()
             $out = [Management.Automation.PSDataCollection[psobject]]::new()
             $async = $ps.BeginInvoke($in, $out)
             # r2 iteration 2 (adversary-a4712ed4.json A5): stamped again right AFTER the launch unless the worker already stamped its own launch, so a caller paused between
             # the stamp above and BeginInvoke spends none of the deadline either (the worker's first publication never checks a gap; this is the waiter's view of the launch)
-            if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 1000)) {
+            if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
                 try { if (-not ($Progress.launched -eq $true -or $Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = $Progress.clock.Elapsed.TotalSeconds } }
                 finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
             }
@@ -1475,13 +1490,16 @@ function Invoke-VenueBoundedRead {
                 # stops. finished counts only as a real [bool] $true (a string 'false' is not finished).
                 # r2 iteration 2 (adversary-a4712ed4.json A4): the lock is only TRIED (never a blocking Enter): a worker paused while holding it is mid-publication, so this
                 # slice skips the stall judgement and stays short, and the ends above are still enforced. A7: the same boundary as the worker (a stall is a gap OVER stallSec).
+                # r3 (adversary-a5eb5b23.json A5): the ends are judged BEFORE the stall: an end that has passed ends the wait as that end, and no stall is latched after it
+                if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }
                 if ($watchStall) {
                     if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
                         try {
                             $stallLeft = $StallSec - ($Progress.clock.Elapsed.TotalSeconds - [double]$Progress.atSec)
                             $workerFinished = ($Progress.finished -is [bool] -and $Progress.finished)
                             $latched = ($Progress.stalled -eq $true -or [bool]$Progress.stalledOn)
-                            if (-not $latched -and -not $workerFinished -and -not ($stallLeft -ge 0)) {
+                            # r3 (A5): the ends are read again live under the lock, so a stall is never latched once one of them has passed
+                            if (-not $latched -and -not $workerFinished -and -not ($stallLeft -ge 0) -and -not (& $endsPassed)) {
                                 $Progress.stalledOn = [string]$Progress.file; $Progress.stalledBytes = [int64]$Progress.bytes; $Progress.stalled = $true; $latched = $true
                             }
                         } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
@@ -1500,13 +1518,17 @@ function Invoke-VenueBoundedRead {
         # last look. Also expired: a gap the worker itself recorded (stalledOn, sticky, so a later stamp cannot hide it from a waiter that was descheduled across it), and, for a
         # worker that never says it finished (an offline probe that does not stamp), the gap this waiter observes at the answer.
         # r2 iteration 2 (A4): tried with a short bound, never a blocking Enter; a worker that holds the lock is not done, so a miss here leaves the no-answer path below
-        if ($watchStall -and -not $stalled -and [Threading.Monitor]::TryEnter($Progress.SyncRoot, 250)) {
-            try {
-                if ($Progress.stalled -eq $true -or $Progress.stalledOn) { $stalled = $true }
-                elseif ($done -and -not ($Progress.finished -is [bool] -and $Progress.finished) -and ($Progress.clock.Elapsed.TotalSeconds - [double]$Progress.atSec) -gt $StallSec) {
-                    $Progress.stalledOn = [string]$Progress.file; $Progress.stalledBytes = [int64]$Progress.bytes; $Progress.stalled = $true; $stalled = $true
-                }
-            } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
+        # r3 (adversary-a5eb5b23.json A3): TryEnter(0), never a timed try past the end. On a miss the worker is mid-publication; a stall it latched earlier is still read
+        # (stalled is sticky, set last of the three latch fields and only before an end, so the unlocked read is safe). A5: no stall is latched here once an end has passed.
+        if ($watchStall -and -not $stalled) {
+            if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
+                try {
+                    if ($Progress.stalled -eq $true -or $Progress.stalledOn) { $stalled = $true }
+                    elseif ($done -and -not ($Progress.finished -is [bool] -and $Progress.finished) -and ($Progress.clock.Elapsed.TotalSeconds - [double]$Progress.atSec) -gt $StallSec -and -not (& $endsPassed)) {
+                        $Progress.stalledOn = [string]$Progress.file; $Progress.stalledBytes = [int64]$Progress.bytes; $Progress.stalled = $true; $stalled = $true
+                    }
+                } finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
+            } elseif ($Progress.stalled -eq $true) { $stalled = $true }
         }
         if ($stalled) {
             if (-not $done) { $abandoned = $true; $script:VenueAbandonedReads++; try { [void]$ps.BeginStop($null, $null) } catch { } }
