@@ -77,6 +77,12 @@ $lift = @('Resolve-HeavySlotPython', 'Get-ProcessIdentity', 'Test-EpochMillisClo
     # BACHELOR-THERMAL-GATE-AGENT-THRESHOLD-PARITY-1 r2: Invoke-QueuedJob calls it for the heat rule it publishes
     'Get-AgentHeatRule')
 foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn) "agent defines $name"; . ([scriptblock]::Create($fn.Extent.Text)) }
+# AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census Invoke-QueuedJob runs every slice (lifted when present, so a base agent still runs).
+foreach ($name in @('Get-AgentUtcNow', 'Get-JobMonitorCensusLimits', 'ConvertTo-MonitorIdentity', 'Get-MonitorRootStartEpochMs', 'Get-SnapshotDescendantIdentities',
+        'Start-MonitorSnapshotSample', 'Receive-MonitorSnapshotSample', 'Stop-MonitorSnapshotSample', 'Get-MonitorChildRows', 'New-JobMonitorCensus',
+        'Add-JobMonitorTracked', 'Invoke-JobMonitorGate', 'Get-MonitorFilteredDescendants', 'Update-JobMonitorDescendants', 'Stop-JobMonitorCensus')) {
+    $fn = Find-Function $name; if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
 # The function under change: lifted when present, so a base agent runs every behavioural case and fails each on behaviour.
 $classifyFn = Find-Function 'Get-GateExemptClass'
 if ($null -ne $classifyFn) { . ([scriptblock]::Create($classifyFn.Extent.Text)) }

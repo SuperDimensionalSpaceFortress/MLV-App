@@ -148,6 +148,14 @@ foreach ($name in @('Close-LeaseBatchAfterRelease', 'ConvertTo-UtcDateTime', 'Ge
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if ($null -eq $fn) { $liftMissing.Add($name) } else { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
+# AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census; lifted when present, so the snapshot cases run (RED) against a base agent.
+$liftCensus = @('Get-AgentUtcNow', 'Get-JobMonitorCensusLimits', 'ConvertTo-MonitorIdentity', 'Get-MonitorRootStartEpochMs', 'Get-SnapshotDescendantIdentities',
+    'Start-MonitorSnapshotSample', 'Receive-MonitorSnapshotSample', 'Stop-MonitorSnapshotSample', 'Get-MonitorChildRows', 'New-JobMonitorCensus',
+    'Add-JobMonitorTracked', 'Invoke-JobMonitorGate', 'Get-MonitorFilteredDescendants', 'Update-JobMonitorDescendants', 'Stop-JobMonitorCensus')
+foreach ($name in $liftCensus) {
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    if ($null -eq $fn) { $liftMissing.Add($name) } else { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
 $paramDefaults = @{}
 foreach ($p in $ast.ParamBlock.Parameters) { if ($p.DefaultValue -is [System.Management.Automation.Language.ConstantExpressionAst]) { $paramDefaults[$p.Name.VariablePath.UserPath] = $p.DefaultValue.Value } }
 
@@ -1230,7 +1238,10 @@ try {
         'renew-collect-after-slow-slice', 'renew-stale-still-demotes', 'renew-gap-dst-fallback', 'renew-exit-stamp-transient-step', 'renew-exit-stamp-dst',
         'renew-exit-stamp-late-known-limit', 'renew-gap-reverted-step-known-limit', 'renew-gap-reverted-step-base-neighbour',
         'renew-call-start-before-process-start', 'renew-gap-prestart-stall-no-false-stop', 'renew-gap-reverted-step-record-wall-demotes',
-        'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection')
+        'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection',
+        # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1
+        'snapfast-healthy-tree', 'snapfast-slow-snapshot-budget', 'snapfast-branch-failure', 'snapfast-branch-failure-reversed', 'snapfast-root-unpinned',
+        'snapfast-root-contradicted', 'snapfast-opening-tick-lease-stop', 'snapfast-cutoff-exit-at-cutoff', 'snapfast-cutoff-exit-before-cutoff')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -1965,7 +1976,10 @@ function Exit-HeavySlot {
     $qjCases = @('notafter-queuedjob-pregate', 'notafter-queuedjob-gate', 'notafter-queuedjob-post-admission', 'notafter-prelaunch-marker', 'notafter-prelaunch-confirm', 'notafter-meta-unreadable',
         'queuedjob-cancel-post-admission', 'notafter-meta-sticky', 'liveness-queuedjob', 'liveness-root-shape',
         'queuedjob-queue-expired-post-admission', 'queuedjob-holder-lost-prelaunch', 'batch-close-before-reuse', 'queuedjob-lease-coverage-at-launch',
-        'lease-start-post-start-cleanup-throws')
+        'lease-start-post-start-cleanup-throws',
+        # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census through the REAL Invoke-QueuedJob loop (scripted provider, fake clock)
+        'snapfast-healthy-tree', 'snapfast-slow-snapshot-budget', 'snapfast-branch-failure', 'snapfast-branch-failure-reversed', 'snapfast-root-unpinned',
+        'snapfast-root-contradicted', 'snapfast-opening-tick-lease-stop', 'snapfast-cutoff-exit-at-cutoff', 'snapfast-cutoff-exit-before-cutoff')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -5820,6 +5834,150 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             foreach ($f2 in @(Get-ChildItem -LiteralPath $fx -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'jPc[HP]*' })) { Remove-Item -LiteralPath $f2.FullName -Force -ErrorAction SilentlyContinue }
         }
     }
+    # ------------------------------------------------------------ AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census through the REAL caller
+    # Invoke-QueuedJob runs for real past a fake heavy-slot.py lease grant; its child is a fake process on a FAKE clock (Get-AgentUtcNow; the
+    # child's WaitForExit advances it), the snapshot sample and the filtered child read are a scripted provider (each read advances the clock by
+    # its cost and is traced), and the renew tick, the stop routes and every CIM read are traced. RED on fork/master 37aa1916: the base monitor
+    # walks the tree with per-descendant reads (traced as walk:<pid>), tracks nothing from the provider, and adjudicates exit from a later sample.
+    if (@($qjCases | Where-Object { $_ -like 'snapfast-*' -and (Test-CaseSelected $_) }).Count -gt 0) {
+        $sfT0 = [DateTime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc)   # inside the US fall-back hour (CDT -> CST at 07:00Z)
+        function New-SfRow([int]$Id, [int]$Parent, $StartSec) {
+            return [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $(if ($null -ne $StartSec) { $sfT0.AddSeconds([double]$StartSec).ToLocalTime() } else { $null }); ExecutablePath = "C:\unit\p$Id.exe" }
+        }
+        # root 7000 (started at t0); 7001 > 7002 and 7003 under it; 7009 claims root as parent but is OLDER (a reused pid: never adopted);
+        # 7020 is unrelated; 7031/7032 are an unrelated parent cycle; the root's own row names 7002 as its parent (a cycle back into the tree).
+        $sfHealthyRows = @((New-SfRow 7000 7002 0), (New-SfRow 7001 7000 1), (New-SfRow 7002 7001 2), (New-SfRow 7003 7000 3), (New-SfRow 7009 7000 -100),
+            (New-SfRow 7020 4 1), (New-SfRow 7031 7032 1), (New-SfRow 7032 7031 1))
+        $sfHealthyChildren = @{ '7000' = @((New-SfRow 7001 7000 1), (New-SfRow 7003 7000 3), (New-SfRow 7009 7000 -100)); '7001' = @((New-SfRow 7002 7001 2)) }
+        function Invoke-SnapFastCase([string]$JobId, [hashtable]$Spec) {
+            $script:SfSpec = $Spec; $script:SfTrace = [System.Collections.Generic.List[string]]::new(); $script:SfNow = $sfT0
+            $script:SfMaxWaitMs = 0.0; $script:SfOverlap = 0; $script:SfInFlight = $null; $script:SfMonitoring = $false; $script:SfLeaseStop = $false
+            $script:SfStopTree = [System.Collections.Generic.List[int]]::new(); $script:SfStopVerified = [System.Collections.Generic.List[int]]::new()
+            $meta = ([ordered]@{ timeoutSec = [int]$Spec.timeoutSec; maxQueueAgeSec = 600; notAfterUtc = [DateTime]::UtcNow.AddSeconds(600).ToString('o') } | ConvertTo-Json -Compress)
+            $job = Reset-QueuedJobCase @{ request = 'active' } $JobId $meta
+            $p = [pscustomobject]@{ Id = 7000; ExitCode = 0; exitAt = $sfT0.AddSeconds([double]$Spec.exitAfterSec); startUtc = $sfT0; pinned = (-not $Spec.unpinned) }
+            $p | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $script:SfNow -ge $this.exitAt }
+            $p | Add-Member -MemberType ScriptProperty -Name ExitTime -Value { if ($script:SfNow -ge $this.exitAt) { $this.exitAt.ToLocalTime() } else { throw 'unit: not exited' } }
+            $p | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($this.pinned) { $this.startUtc.ToLocalTime() } else { throw 'unit: access denied' } }
+            $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $to = $script:SfNow.AddMilliseconds([double]$ms); if ($this.exitAt -gt $script:SfNow -and $this.exitAt -lt $to) { $to = $this.exitAt }; $script:SfNow = $to; return ($script:SfNow -ge $this.exitAt) }
+            $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+            $script:SfProc = $p
+            $script:SfRealTick = (Get-Command Invoke-QuietLeaseRenewTick -CommandType Function).ScriptBlock
+            $script:SfRealLeaseStop = (Get-Command Get-LeaseBatchJobStop -CommandType Function).ScriptBlock
+            function Get-AgentUtcNow { return $script:SfNow }
+            function Start-WindowlessRedirectedProcess { param([string]$FilePath, [string[]]$ArgumentList, [string]$OutFile, [string]$ErrFile, [string]$WorkingDirectory, [hashtable]$Environment) $script:QJ.launches.Add("$FilePath"); return [pscustomobject]@{ Process = $script:SfProc; OutStream = $null; ErrStream = $null } }
+            function Complete-WindowlessRedirectedProcess { param($Launch) }
+            function Set-LaunchedMarkerFields { param($Marker, $Identity) $Marker | Add-Member -NotePropertyName childStartEpochMs -NotePropertyValue $(if ($script:SfSpec.unpinned) { $null } else { ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds() }) -Force; $script:SfMonitoring = $true }
+            function Write-StartedMarkerVerified { param([string]$Path, $Marker) return $true }
+            function Get-ProcessIdentity { param([int]$ProcessId) if ($script:SfMonitoring) { $script:SfTrace.Add("identity:$ProcessId") }; return [pscustomobject]@{ exists = $false; processId = $ProcessId; startUtc = $null; startEpochMs = $null; imagePath = $null; commandLine = $null } }
+            function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter, [string[]]$Property, [uint32]$OperationTimeoutSec) $script:SfTrace.Add("cim:$Filter"); return @() }
+            function Get-DescendantProcessIdentities { param([int]$ParentProcessId, [scriptblock]$OnEach) if ($null -ne $OnEach) { $null = & $OnEach }; $script:SfTrace.Add("$(if ($script:SfProc.HasExited) { 'cleanup-walk' } else { 'walk' }):$ParentProcessId"); return @() }
+            function Stop-ProcessTree { param([int]$RootProcessId, [string]$RootStartUtc, $RootStartEpochMs, [string]$RootImagePath) $script:SfTrace.Add("stop-tree:$RootProcessId"); $script:SfStopTree.Add($RootProcessId); return @() }
+            function Stop-VerifiedProcessIdentities { param([AllowEmptyCollection()][object[]]$Identities) $script:SfTrace.Add('stop-verified'); foreach ($i in @($Identities)) { if ($null -ne $i) { $script:SfStopVerified.Add([int]$i.processId) } }; return @($script:SfStopVerified) }
+            function Invoke-QuietLeaseRenewTick { if ($script:SfMonitoring) { $script:SfTrace.Add('tick'); if ($null -ne $script:SfSpec.tickHook) { & $script:SfSpec.tickHook }; return }; & $script:SfRealTick }
+            function Get-LeaseBatchJobStop { param($Admission, $Lease) if ($script:SfLeaseStop) { return [pscustomobject]@{ reason = 'lease-end'; why = 'unit: the opening tick consumed the lease allowance' } }; return (& $script:SfRealLeaseStop -Admission $Admission -Lease $Lease) }
+            function Start-MonitorSnapshotSample { param([int]$Generation, [int]$OperationTimeoutSec = 5)
+                $script:SfTrace.Add("snapshot:g$Generation")
+                if ($null -ne $script:SfInFlight -and -not $script:SfInFlight.done) { $script:SfOverlap++ }
+                $s = [pscustomobject]@{ generation = $Generation; startedUtc = $script:SfNow; doneAt = $script:SfNow.AddMilliseconds([double]$script:SfSpec.snapCostMs); abandoned = $false; done = $false }
+                $script:SfInFlight = $s; return $s }
+            function Receive-MonitorSnapshotSample { param($Sample, [int]$WaitMs = 0)
+                $before = $script:SfNow
+                if ($script:SfNow -lt $Sample.doneAt) { $script:SfNow = $script:SfNow.AddMilliseconds([Math]::Min([double]$WaitMs, ($Sample.doneAt - $script:SfNow).TotalMilliseconds)) }
+                $waited = ($script:SfNow - $before).TotalMilliseconds; if ($waited -gt $script:SfMaxWaitMs) { $script:SfMaxWaitMs = $waited }
+                if ($script:SfNow -lt $Sample.doneAt) { return [pscustomobject]@{ completed = $false; ok = $false; rows = @(); why = 'in-flight' } }
+                $Sample.done = $true
+                if ($script:SfSpec.snapOk -eq $false) { return [pscustomobject]@{ completed = $true; ok = $false; rows = @(); why = 'unit: snapshot failed' } }
+                return [pscustomobject]@{ completed = $true; ok = $true; rows = @($script:SfSpec.snapRows); why = $null } }
+            function Stop-MonitorSnapshotSample { param($Sample) $Sample.abandoned = $true; $script:SfTrace.Add('snapshot-stop') }
+            function Get-MonitorChildRows { param([int]$ParentProcessId, [int]$OperationTimeoutSec = 5)
+                $script:SfTrace.Add("filtered:$ParentProcessId"); $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.filteredCostMs)
+                if (@($script:SfSpec.failPids) -contains $ParentProcessId) { return [pscustomobject]@{ ok = $false; rows = @(); why = 'unit: branch read failed' } }
+                $kids = if ($null -ne $script:SfSpec.children -and $script:SfSpec.children.ContainsKey("$ParentProcessId")) { @($script:SfSpec.children["$ParentProcessId"]) } else { @() }
+                return [pscustomobject]@{ ok = $true; rows = $kids; why = $null } }
+            try { $null = Invoke-QueuedJob -Job $job } finally { Exit-HeavySlot }
+            $pub = @($script:QJ.published)
+            return [pscustomobject]@{ result = $(if ($pub.Count -gt 0) { $pub[0] } else { $null }); trace = @($script:SfTrace); stopTree = @($script:SfStopTree); stopVerified = @($script:SfStopVerified | Sort-Object -Unique)
+                maxWaitMs = $script:SfMaxWaitMs; overlap = $script:SfOverlap; census = @($script:Log | Where-Object { $_ -like "job-monitor census job=$JobId *" }) }
+        }
+        # Reads in the monitor (before the job's end): snapshot, filtered, raw CIM, per-descendant walk and identity reads.
+        function Get-SfMonitorReads($Out) { return @($Out.trace | Where-Object { $_ -match '^(snapshot:|filtered:|cim:|walk:|identity:)' }) }
+        function Format-Sf($Out) { return "exit=$($Out.result.exitCode) timedOut=$($Out.result.timedOut) verified=[$($Out.stopVerified -join ',')] tree=[$($Out.stopTree -join ',')] maxWaitMs=$($Out.maxWaitMs) overlap=$($Out.overlap) census=[$($Out.census -join ' | ')] trace=[$(($Out.trace | Select-Object -First 60) -join ' ')]" }
+        function Assert-SfReadsGated([string]$Case, $Out) {
+            # A2/A5: every provider read is preceded by a tick (the gate's opening tick) and followed by one (the gate re-run after it).
+            $t = @($Out.trace | Where-Object { $_ -ne 'snapshot-stop' })
+            for ($i = 0; $i -lt $t.Count; $i++) {
+                if ($t[$i] -notmatch '^(snapshot:|filtered:)') { continue }
+                Assert-True ($i -gt 0 -and $t[$i - 1] -ceq 'tick' -and $i + 1 -lt $t.Count -and $t[$i + 1] -ceq 'tick') "${Case}: provider read [$($t[$i])] at $i is gated by a tick before and after it: $(Format-Sf $Out)"
+            }
+        }
+    }
+    if (Test-Case 'snapfast-healthy-tree') {
+        $o = Invoke-SnapFastCase 'jSfHealthy' @{ timeoutSec = 600; exitAfterSec = 12; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0 -and $o.result.timedOut -eq $false) "snapfast-healthy-tree: the job exits 0 in time: $(Format-Sf $o)"
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-healthy-tree: the snapshot tracks exactly the verified descendants (7009, an older reused pid, and the unrelated cycle are not adopted) and post-exit cleanup revalidates them: $(Format-Sf $o)"
+        $reads = @(Get-SfMonitorReads $o)
+        Assert-True (@($reads | Where-Object { $_ -notlike 'snapshot:*' }).Count -eq 0 -and @($reads).Count -ge 2) "snapfast-healthy-tree: the monitor reads ONLY the snapshot (one query per slice; no per-descendant, filtered or root re-read): $(Format-Sf $o)"
+        Assert-True ($o.overlap -eq 0 -and $o.maxWaitMs -le 2000) "snapfast-healthy-tree: one sample in flight, waited within its bound: $(Format-Sf $o)"
+        Assert-SfReadsGated 'snapfast-healthy-tree' $o
+        $ord = if (Get-Command Get-SnapshotDescendantIdentities -ErrorAction SilentlyContinue) { @((Get-SnapshotDescendantIdentities -Rows $sfHealthyRows -RootProcessId 7000 -RootStartEpochMs ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds()).identities | ForEach-Object { $_.processId }) -join ',' } else { 'missing' }
+        Assert-True ($ord -ceq '7002,7001,7003') "snapfast-healthy-tree: child before parent, cycles cut: [$ord]"
+        $results.snapfastHealthyTree = [ordered]@{ verified = $o.stopVerified; reads = $reads.Count; census = $o.census }
+    }
+    # CIM-WALK-SLOW-SNAPSHOT-BUDGET-1 (acceptance row): a 60 s snapshot with 50 ms filtered reads never holds the monitor thread past the 2 s
+    # bound, is never sampled twice at once, and the filtered fallback still tracks the tree.
+    if (Test-Case 'snapfast-slow-snapshot-budget') {
+        $o = Invoke-SnapFastCase 'jSfSlow' @{ timeoutSec = 600; exitAfterSec = 30; snapOk = $true; snapCostMs = 60000; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0) "snapfast-slow-snapshot-budget: the job exits 0: $(Format-Sf $o)"
+        Assert-True ($o.maxWaitMs -gt 0 -and $o.maxWaitMs -le 2000 -and $o.overlap -eq 0 -and @($o.trace | Where-Object { $_ -like 'snapshot:*' }).Count -eq 1 -and $o.trace -contains 'snapshot-stop') "snapfast-slow-snapshot-budget: the slow sample is waited on at most 2000 ms, abandoned, and never overlapped by a second: $(Format-Sf $o)"
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 2) "snapfast-slow-snapshot-budget: the budgeted filtered fallback tracks the tree: $(Format-Sf $o)"
+        Assert-True (@($o.trace | Where-Object { $_ -match '^(walk:|cim:|identity:)' }).Count -eq 0) "snapfast-slow-snapshot-budget: no unbudgeted walk or raw read in the monitor: $(Format-Sf $o)"
+        Assert-SfReadsGated 'snapfast-slow-snapshot-budget' $o
+        $results.snapfastSlowSnapshotBudget = [ordered]@{ maxWaitMs = $o.maxWaitMs; snapshots = @($o.trace | Where-Object { $_ -like 'snapshot:*' }).Count; census = $o.census }
+    }
+    # A1: a failed branch withholds only its own unverified descendants; the healthy sibling's subtree stays tracked (both orders).
+    foreach ($sfBf in @(@{ name = 'snapfast-branch-failure'; kids = @((New-SfRow 7001 7000 1), (New-SfRow 7003 7000 3), (New-SfRow 7005 7000 $null)) },
+            @{ name = 'snapfast-branch-failure-reversed'; kids = @((New-SfRow 7003 7000 3), (New-SfRow 7005 7000 $null), (New-SfRow 7001 7000 1)) })) {
+        if (-not (Test-Case $sfBf.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfBf$($sfBf.name.Length)" @{ timeoutSec = 600; exitAfterSec = 8; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 50
+            children = @{ '7000' = $sfBf.kids; '7001' = @((New-SfRow 7002 7001 2)); '7003' = @((New-SfRow 7004 7003 4)) }; failPids = @(7001) }
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0) "$($sfBf.name): the job exits 0: $(Format-Sf $o)"
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7003,7004') "$($sfBf.name): 7001's failed read withholds only its descendants (7002), 7005 without creation evidence is withheld, the healthy 7003 > 7004 stays tracked: $(Format-Sf $o)"
+        Assert-SfReadsGated $sfBf.name $o
+        $results[$sfBf.name] = [ordered]@{ verified = $o.stopVerified; census = $o.census }
+    }
+    # A3: an unpinned root (no handle start, no marker start) and a snapshot that contradicts the held root both fail closed: nothing new is
+    # tracked, and the monitor makes no per-descendant, filtered or root read.
+    foreach ($sfRc in @(@{ name = 'snapfast-root-unpinned'; unpinned = $true; rows = $sfHealthyRows; last = 'root-unpinned'; snaps = 0 },
+            @{ name = 'snapfast-root-contradicted'; unpinned = $false; rows = @(@($sfHealthyRows | Where-Object { $_.ProcessId -ne 7000 }) + @(New-SfRow 7000 4 500)); last = 'root-contradicted'; snaps = -1 })) {
+        if (-not (Test-Case $sfRc.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfRc$($sfRc.name.Length)" @{ timeoutSec = 600; exitAfterSec = 8; snapOk = $true; snapCostMs = 90; snapRows = $sfRc.rows; filteredCostMs = 50; children = $sfHealthyChildren; unpinned = $sfRc.unpinned }
+        $reads = @(Get-SfMonitorReads $o)
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0 -and $o.stopVerified.Count -eq 0) "$($sfRc.name): fails closed, nothing tracked: $(Format-Sf $o)"
+        Assert-True (@($reads | Where-Object { $_ -notlike 'snapshot:*' }).Count -eq 0 -and ($sfRc.snaps -lt 0 -or $reads.Count -eq $sfRc.snaps)) "$($sfRc.name): no filtered, per-descendant or root re-read$(if ($sfRc.snaps -eq 0) { ', and no snapshot either' }): $(Format-Sf $o)"
+        Assert-True (@($o.census | Where-Object { $_ -match "last=$($sfRc.last)$" }).Count -eq 1) "$($sfRc.name): the census records $($sfRc.last): $(Format-Sf $o)"
+        $results[$sfRc.name] = [ordered]@{ reads = $reads.Count; census = $o.census }
+    }
+    # A2/A5: the census's opening tick consumes the lease allowance (the batch lease stop is due after it): the monitor reaches the stop
+    # decision with an EMPTY provider trace.
+    if (Test-Case 'snapfast-opening-tick-lease-stop') {
+        $o = Invoke-SnapFastCase 'jSfTick' @{ timeoutSec = 600; exitAfterSec = 60; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren; tickHook = { $script:SfLeaseStop = $true } }
+        $iStop = [Array]::IndexOf([string[]]$o.trace, 'stop-tree:7000')
+        $before = if ($iStop -ge 0) { @($o.trace[0..$iStop] | Where-Object { $_ -match '^(snapshot:|filtered:|cim:|walk:|identity:)' }) } else { @('no-stop') }
+        Assert-True ($iStop -ge 0 -and $before.Count -eq 0 -and $o.trace[0] -ceq 'tick') "snapfast-opening-tick-lease-stop: the opening tick comes first and no provider read precedes the stop: before=[$($before -join ' ')] $(Format-Sf $o)"
+        Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 124 -and [string]$o.result.admission.leaseStop.reason -ceq 'lease-end' -and $o.stopTree.Count -eq 1) "snapfast-opening-tick-lease-stop: the job is stopped at the lease's bound (124, leaseStop recorded, one tree stop): $(Format-Sf $o)"
+        $results.snapfastOpeningTickLeaseStop = [ordered]@{ trace = @($o.trace | Select-Object -First 6) }
+    }
+    # A4: one UTC cutoff for the loop, the census, the wait and the exit adjudication: a child that exits AT the cutoff is a timeout (124),
+    # even though it is gone when the exit is adjudicated; one that exits 1 ms before it is not.
+    foreach ($sfCo in @(@{ name = 'snapfast-cutoff-exit-at-cutoff'; exitAfterSec = 20.0; timedOut = $true; exit = 124 }, @{ name = 'snapfast-cutoff-exit-before-cutoff'; exitAfterSec = 19.999; timedOut = $false; exit = 0 })) {
+        if (-not (Test-Case $sfCo.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfCo$($sfCo.name.Length)" @{ timeoutSec = 20; exitAfterSec = $sfCo.exitAfterSec; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.timedOut -eq $sfCo.timedOut -and $o.result.exitCode -eq $sfCo.exit) "$($sfCo.name): timedOut=$($sfCo.timedOut) exit=$($sfCo.exit): $(Format-Sf $o)"
+        Assert-True ($o.stopTree.Count -eq 0 -and ($o.stopVerified -join ',') -ceq '7001,7002,7003') "$($sfCo.name): the exited root is never tree-stopped; its tracked descendants are revalidated and stopped: $(Format-Sf $o)"
+        if ($sfCo.timedOut) { Assert-True ([string]$o.result.stderr -match 'timed out after 20s') "$($sfCo.name): stderr names the timeout: [$($o.result.stderr)]" }
+        $results[$sfCo.name] = [ordered]@{ timedOut = $o.result.timedOut; exitCode = $o.result.exitCode }
+    }
     # ------------------------------------------------------------ BACHELOR-LEASE-RENEW-MARGIN-1 r1: a slow monitor slice keeps the renew gap well inside 120 s
     # #834's fullscreen-s1 CUDA leg on Bachelor was demoted (exit 124) 2 of 2: renews started 75-95 s apart (cadence 60 s, ticked once per job-monitor
     # slice) and the agent measured the gap between successful renews to the NEXT slice's collection, 123.8-125.7 s > LeaseRenewStaleSec 120. Here
@@ -5899,7 +6057,9 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         # the same fix at every GetCommandName() comparison in this suite.
         $rsQj =$ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-QueuedJob' }, $true)
         $rsLoop = if ($null -ne $rsQj) { $rsQj.Find({ param($n) $n -is [System.Management.Automation.Language.WhileStatementAst] -and $n.Condition.Extent.Text -match '\$jobProcess\.HasExited' }, $true) } else { $null }
-        $rsCalls = if ($null -ne $rsLoop) { @($rsLoop.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq'Get-DescendantProcessIdentities' }, $true)) } else { @() }
+        # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the loop's census is now Update-JobMonitorDescendants (snapshot + budgeted filtered fallback);
+        # every census call in the loop, of either name, must carry the bare tick (its read gate runs it before and after every provider read).
+        $rsCalls = if ($null -ne $rsLoop) { @($rsLoop.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -in @('Get-DescendantProcessIdentities', 'Update-JobMonitorDescendants') }, $true)) } else { @() }
         # r4 (adversary pass 7 A3): "wired" is read from the AST, never from the call's text: the -OnEach parameter (space or colon form) must be
         # bound to a script block whose one statement is Invoke-QuietLeaseRenewTick. A block comment inside the call carrying that text, which
         # the old regex over the call's extent accepted, binds nothing and is not wired (proved on a synthetic loop below).
