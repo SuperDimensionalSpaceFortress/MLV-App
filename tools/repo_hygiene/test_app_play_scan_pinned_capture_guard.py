@@ -14,9 +14,11 @@ sources, never by line number. Every mutation is applied to an in-memory copy; n
 
 from __future__ import annotations
 
+import random
 import re
 import unittest
 
+from tools.repo_hygiene import app_play_reviewed_text as art
 from tools.repo_hygiene import app_play_scan as aps
 from tools.repo_hygiene.app_play_scan import scan_app_play_sources
 from tools.repo_hygiene.test_playback_clip_length_gate import _load_play_sources
@@ -41,6 +43,12 @@ UNPACED_HOLD = r"pinnedUnpacedHoldReached\(\s*m_playbackSmokeTargetPresentedFram
 PACED_HOLD = r"pacedMeasuredHoldReached\(([^;]*?)m_playbackSmokeTargetPresentedFrames\s*,\s*m_sourceAdvance\.consumed\(\)"
 RESET_WINDOW = r"m_playbackSmokePinnedWindow\s*=\s*playback_frame_range::PinnedWindowPresents\(\)\s*;"
 RESET_LAST = r"m_playbackSmokeLastPresentedFrame\s*=\s*-1\s*;"
+
+
+# two places between pinned regions: after the present region of notePlaybackSmokePresentedFrame, and after the target assignment
+GAP_IN_NOTE = r"const\s+auto\s+avgSmokeMs\s*=\s*\[this\]"
+GAP_IN_SMOKE = 'forceLoopOffForAutomation( "gui-smoke-measured" );'
+SMOKE_GAP = re.escape(GAP_IN_SMOKE)
 
 
 class _PinnedCaptureCase(unittest.TestCase):
@@ -69,10 +77,27 @@ class _PinnedCaptureCase(unittest.TestCase):
         return mutated
 
     def _assert_all_caught(self, mutations: dict[str, dict[str, str]]) -> None:
+        """Refused by the reviewed-text pin itself. Only a row that is a ``#define`` or a line splice may be left to the whole scan."""
         for name, mutated in mutations.items():
             with self.subTest(name):
-                problems = scan_app_play_sources(mutated)
+                problems = art.scan_reviewed_text(mutated)
+                if not problems and "macro" in name:
+                    problems = scan_app_play_sources(mutated)
                 self.assertTrue(problems, f"the scan did not go red on: {name}")
+
+    def _assert_statements_refused(self, statements, pattern: str) -> None:
+        """Each statement alone, inserted before ``pattern``."""
+        for statement in statements:
+            with self.subTest(statement[:90]):
+                self.assertTrue(art.scan_reviewed_text(self._insert_before(pattern, statement)), f"accepted: {statement[:160]}")
+
+    def _in_function(self, function_signature: str, old: str, new: str) -> dict[str, str]:
+        """``old`` replaced by ``new`` at its first occurrence AFTER the named function's signature."""
+        text = self.sources[MW]
+        found = text.index(old, text.index(function_signature))
+        mutated = dict(self.sources)
+        mutated[MW] = text[:found] + new + text[found + len(old):]
+        return mutated
 
 
 class PinnedCaptureControlTests(_PinnedCaptureCase):
@@ -84,6 +109,53 @@ class PinnedCaptureControlTests(_PinnedCaptureCase):
 
     def test_the_unmutated_real_sources_scan_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
+
+    def test_every_pinned_file_is_scanned_and_every_pin_is_read(self) -> None:
+        self.assertEqual(sorted(path for path in art.PIN_PATHS if path not in self.sources), [])
+        pins = art.pinned()
+        entries, counts = art.current(self.sources)
+        for group, found in entries.items():
+            self.assertEqual(sorted(found), sorted(pins[group]), group)
+        self.assertEqual(counts, pins["callees"])
+        self.assertEqual(art.build(self.sources), pins)
+
+    # -- edits that change no code, and edits outside the pinned text, pass -----------------------------------
+
+    def test_a_comment_or_whitespace_edit_inside_pinned_text_passes(self) -> None:
+        mutated = self._sub(ARM_GUARD, lambda m: "// a new comment; m_playbackSmokeActive = false;\n\n\t  " + m.group(0).replace(" ", "\n        ")
+                            + " /* another { } return; */ ")
+        self.assertNotEqual(mutated[MW], self.sources[MW])
+        mutated[HDR] = self._sub(r"return\s+counterStartFrame\s*\+\s*1\s*;", "return   counterStartFrame+1 /* one past */ ;", HDR)[HDR]
+        self.assertEqual(scan_app_play_sources(mutated), [])
+
+    def test_an_edit_outside_the_pinned_text_passes(self) -> None:
+        mutated = self._insert_before(GAP_IN_NOTE, "const int unrelatedTelemetryValue = 3; Q_UNUSED( unrelatedTelemetryValue );")
+        mutated[MW] = mutated[MW].replace(GAP_IN_SMOKE, GAP_IN_SMOKE + "\n    qInfo().noquote() << QStringLiteral( \"new %1\" ).arg( 1 );", 1)
+        self.assertEqual(scan_app_play_sources(mutated), [])
+
+    def test_whitespace_that_changes_tokens_is_a_change(self) -> None:
+        """`++m` and `+ +m` differ only by a space, and so do a directive line and the same line joined to the next one."""
+        self.assertTrue(art.scan_reviewed_text(self._sub(r"\+\+m_playbackSmokePresentedFrames;", "+ +m_playbackSmokePresentedFrames;")))
+        self.assertNotEqual(art.canonical("#define A\nB"), art.canonical("#define A B\n"))
+        self.assertNotEqual(art.canonical("a - - b"), art.canonical("a -- b"))
+        self.assertNotEqual(art.canonical('f( "a b" )'), art.canonical('f( "a  b" )'))
+        self.assertEqual(art.canonical("a/**/=b ; // c"), art.canonical("a = b;"))
+
+    def test_the_finding_names_the_change_and_the_re_pin_command(self) -> None:
+        problems = art.scan_reviewed_text(self._sub(LAST_PRESENTED_WRITE, "m_playbackSmokeLastPresentedFrame = 0;"))
+        self.assertTrue(any("`present`" in p and "m_playbackSmokeLastPresentedFrame = 0 ;" in p and art.REPIN_COMMAND in p for p in problems), problems)
+        lost = art.scan_reviewed_text(self._sub(TARGET_ASSIGN, "m_playbackSmokeTargetPresentedFrames = 0;"))
+        self.assertTrue(any("`smoke-target`: its last text is gone" in p and art.REPIN_COMMAND in p for p in lost), lost)
+
+    def test_the_re_pin_report_prints_the_diff_and_the_new_entry_and_writes_nothing(self) -> None:
+        before = art.PIN_FILE.read_bytes()
+        report = "\n".join(art.repin_report(self._sub(LAST_PRESENTED_WRITE, "m_playbackSmokeLastPresentedFrame = qMax( 0, 1 );"), self.sources))
+        self.assertIn("-m_playbackSmokeLastPresentedFrame = static_cast < int > ( displayFrame ) ;", report)
+        self.assertIn("+m_playbackSmokeLastPresentedFrame = qMax ( 0 , 1 ) ;", report)
+        self.assertIn('"regions": {"present": {"sha256": "', report)
+        self.assertIn("=== callees qMax", report)
+        self.assertEqual(art.repin_report(self.sources, self.sources), [])
+        self.assertEqual(art.PIN_FILE.read_bytes(), before)
 
 
 class PinnedCaptureMembershipTests(_PinnedCaptureCase):
@@ -521,105 +593,6 @@ class PinnedCaptureAdversaryR3FixTests(_AdversaryR3Case):
         })
 
 
-class PinnedCaptureLambdaExitTests(_AdversaryR3Case):
-    """r4 (hosted CI on c2620052, merge ref with master 58a0353f): LOOK-LABEL-PLAYBACK-INFO-1 added a local lambda to
-    MainWindow::runGuiPlaybackSmoke whose body is `return ...;`. A lambda's return / break / continue / goto bind to the lambda, never to
-    the function that holds it, so they cannot make a pinned site unreachable; the exit count went 50 -> 51 on that alone. The class: an
-    exit is attributed to the innermost function-like scope, and only a `throw` (which leaves an invoked lambda) still counts from inside
-    one. The mutations that kill a pinned site must still go red."""
-
-    # the exact construct master added (platform/qt/MainWindow.cpp, LOOK-LABEL-PLAYBACK-INFO-1), byte for byte apart from indentation
-    LOOK_LABEL_LAMBDA = ("const auto lookLabelExpectedDrawn = [this]() {\n"
-                         "            return m_lookLabelFullscreenShown ? m_lookLabelOverlayText : m_lookLabelText;\n"
-                         "        };")
-
-    EXIT_FINDING = "return/throw/break/continue/goto before its last pinned site"
-
-    def _before_target(self, addition: str) -> dict[str, str]:
-        return self._sub(TARGET_ASSIGN, lambda m: addition + "\n    " + m.group(0))
-
-    def _assert_exit_counted(self, mutations: dict[str, dict[str, str]]) -> None:
-        """Each mutation must raise the EXIT-COUNT finding itself (not merely some finding). Read from the pinned-capture layer alone: it
-        is the layer that owns the count, and it costs well under half a full scan (the CI shards have a budget)."""
-        for name, mutated in mutations.items():
-            with self.subTest(name):
-                text = mutated[MW]
-                blank, keep = aps.strip_cpp(text)
-                problems = aps._scan_pinned_capture(blank, keep, mutated.get(aps.PINNED_CAPTURE_HEADER, ""),
-                                                    mutated.get(aps.HEADER_SOURCE, ""), text)
-                self.assertTrue(any(self.EXIT_FINDING in problem for problem in problems), f"the exit was not counted: {name}: {problems}")
-
-    def test_r4_the_master_look_label_lambda_scans_clean(self) -> None:
-        self.assertEqual(scan_app_play_sources(self._before_target(self.LOOK_LABEL_LAMBDA)), [])
-
-    def test_r4_exits_bound_to_a_lambda_scan_clean(self) -> None:
-        clean = {
-            "a capture-less lambda with no parameter list": "auto lambdaNoParams = [&] { return 0; };",
-            "a mutable lambda with a trailing return type": "auto lambdaMutable = [=]() mutable -> int { return 1; };",
-            "a noexcept lambda": "auto lambdaNoexcept = []( int v ) noexcept { if( v ) return v; return 0; };",
-            "a lambda with its own loop": ("auto lambdaLoop = []() { for( int i = 0; i < 2; ++i ) { if( i ) break; continue; } "
-                                           "switch( 1 ) { case 1: break; } return 0; };"),
-            "a lambda inside a lambda": "auto lambdaOuter = []() { auto lambdaInner = []() -> int { return 1; }; return lambdaInner(); };",
-            "a lambda passed as an argument": "std::function<int()> lambdaArg( []() { return 2; } );",
-            "a lambda returned from a lambda": "auto lambdaMaker = []() { return []() { return 3; }; };",
-            "a lambda inside an initialiser": "int lambdaInit[1]{ []() { return 4; }() };",
-        }
-        self._assert_clean_together(clean)
-
-    def _assert_clean_together(self, clean: dict[str, str]) -> None:
-        """One scan of every clean addition at once (each scan of the real tree costs about two seconds, and the CI shards have a budget);
-        only when that is red is each addition scanned alone, so the failure names the case."""
-        if scan_app_play_sources(self._before_target("\n    ".join(clean.values()))) == []:
-            return
-        for name, addition in clean.items():
-            with self.subTest(name):
-                self.assertEqual(scan_app_play_sources(self._before_target(addition)), [], f"red on a lambda-bound exit: {addition}")
-        self.fail("the clean additions are red together but clean one by one")
-
-    def test_r4_an_exit_that_leaves_the_function_is_still_caught(self) -> None:
-        self._assert_exit_counted({
-            # (a throw in a capture-less lambda and a guarded return in a bare block are cases of the property below)
-            "a throw inside an invoked lambda": self._before_target("[]() { throw 0; }();"),
-            "a guarded return just after a lambda closes": self._before_target("auto lambdaThen = []() { return 0; }; if( true ) return 0;"),
-            "a return inside a GNU statement expression": self._before_target("int statementExpression = ({ if( true ) return 0; 0; });"),
-            "a return inside a statement expression in an array initialiser": self._before_target(
-                "int statementArray[1]{ ({ if( true ) return 0; 0; }) };"),
-            "a return inside a statement expression inside a lambda's call arguments": self._before_target(
-                "[]( int ) {}( ({ if( true ) return 0; 0; }) );"),
-        })
-
-    def test_r4_generated_exits_by_scope_follow_the_grammar(self) -> None:
-        """Property: every exit keyword x every enclosing scope, checked against the grammar's oracle -- an exit leaves the function iff it is
-        a `throw` (it propagates out of an invoked lambda) or no lambda body encloses it. The scan goes red exactly when it leaves. (A goto
-        outside a lambda is also refused outright by the r3 B1 rule; inside one it is bound to the lambda since r4.) Every leaving case is
-        scanned alone -- each must raise the exit count by itself -- and the lambda-bound ones together, through the full scan."""
-        exits = {"return": "if( true ) return 0;", "throw": "if( true ) throw 0;", "break": "while( true ) { if( true ) break; }",
-                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }",
-                 "goto": "if( true ) goto scopeLabel_K; scopeLabel_K: ;"}
-        # (wrapper with `{}` where the exit goes, does a lambda body enclose the exit); outside a lambda even a break / continue of its own
-        # loop is one of the function's counted exits (every exit before the last pinned site is reviewed by count)
-        scopes = {
-            "bare": ("{}", False),
-            "in an if block": ("if( options.targetPresentedFrames >= 0 ) { {} }", False),
-            "in an invoked lambda": ("[&]() { {} return 0; }();", True),
-            "in a capture-less lambda": ("auto scopeLambda_K = [] { {} };", True),
-            "in a lambda in a lambda": ("auto scopeOuter_K = []() { auto scopeInner_K = [&]() mutable { {} }; };", True),
-            "in a statement expression": ("(void)({ {} 0; });", False),
-        }
-        leaving: dict[str, dict[str, str]] = {}
-        bound: dict[str, str] = {}
-        for keyword, exit_text in exits.items():
-            for scope_name, (wrapper, in_lambda) in scopes.items():
-                addition = wrapper.replace("{}", exit_text, 1).replace("_K", "_" + keyword)
-                if keyword == "throw" or not in_lambda:
-                    leaving[f"{keyword} {scope_name}"] = self._before_target(addition)
-                else:
-                    bound[f"{keyword} {scope_name}"] = addition
-        self.assertEqual((len(leaving), len(bound)), (18, 12))
-        self._assert_exit_counted(leaving)
-        self._assert_clean_together(bound)
-
-
 class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
     """Fable H4: a #define of an unrelated generic word that only the pinned-capture statements happen to contain fails with a message that
     names the pinned capture, not the source-frame counter."""
@@ -631,424 +604,253 @@ class PinnedCaptureMacroMessageTests(_PinnedCaptureCase):
                             for problem in problems), problems)
 
 
-# r6 (sol r5 B1, DC-01): a binding of a pinned input spelled THROUGH THE OBJECT or with a parenthesised declarator. The five spellings of the review
-# (`int *p = &this->m;`, `int ( &a ) = m;`, `int &a = this->m;`, and the same for the sibling members) returned [] from the full scan.
-_BINDING_MEMBERS = {   # member -> its declared type (MainWindow.h)
+class PinnedCaptureLambdaExitTests(_PinnedCaptureCase):
+    """r4: every exit keyword in every scope. Until r9 an exit inside a lambda was clean, which took a scope analysis. The pin has none: an added
+    exit is refused both inside pinned text and between two pinned regions, where the guard text of every exit is pinned."""
+
+    def test_every_added_exit_is_refused_in_pinned_text_and_between_regions(self) -> None:
+        exits = {"return": "if( true ) return 0;", "throw": "if( true ) throw 0;", "break": "while( true ) { if( true ) break; }",
+                 "continue": "for( int i = 0; i < 1; ++i ) { if( true ) continue; }", "goto": "if( true ) goto scopeLabel; scopeLabel: ;"}
+        scopes = ("{}", "if( options.targetPresentedFrames >= 0 ) { {} }", "[&]() { {} return 0; }();", "(void)({ {} 0; });")
+        statements = [scope.replace("{}", text, 1) for text in exits.values() for scope in scopes]
+        statements += ["int statementArray[1]{ ({ if( true ) return 0; 0; }) };", "[]( int ) {}( ({ if( true ) return 0; 0; }) );",
+                       "auto safe = []() noexcept(true) { return 0; }; if( true ) return;"]
+        self._assert_statements_refused(statements, SMOKE_GAP)
+        self._assert_statements_refused(statements[::5], TARGET_ASSIGN)
+
+    def test_an_edited_guard_of_an_existing_exit_between_regions_is_refused(self) -> None:
+        for old in ("if( measuredState != playback_frame_range::PlayStopState::Reached", "if( !windowedSmoke &&"):
+            self.assertIn(old, self.sources[MW])
+            for constant in ("true || ", "-1 || ", "+1 || ", "0x1p0 || ", "!0u || ", "1 == 1 || "):
+                with self.subTest(old=old, constant=constant):
+                    mutated = self._in_function("int MainWindow::runGuiPlaybackSmoke(", old, old.replace("if( ", "if( " + constant))
+                    self.assertTrue(art.scan_reviewed_text(mutated))
+
+    def test_a_block_or_a_directive_around_a_region_is_refused(self) -> None:
+        stop = r"if\(\s*m_playbackSmokeTargetPresentedFrames\s*>\s*0\s*\n\s*&&\s*m_playbackSmokePresentedFrames\s*>="
+        loop = r"beginMeasuredDispatchLoop\(\)\s*;"
+        for pattern in (stop, loop):
+            for opener in ("if( false )", "while( false )", "if( true ) {} else", "switch( 0 )", "label:", "#if 0\n", "%:if 0\n", "??=if 0\n",
+                           "\f#if 0\n", "\v#if 0\n", "if( false ) {", "auto never = [&]() {", "( 0, [&]() {"):
+                with self.subTest(pattern=pattern[:30], opener=opener):
+                    self.assertTrue(art.scan_reviewed_text(self._insert_before(pattern, opener)))
+        wrapped = self._sub(r"(?s)(beginMeasuredDispatchLoop\(\)\s*;.*?endMeasuredDispatchLoop\(\)\s*;)", lambda m: "int x = 0; if( x ) { int y = 0; " + m.group(0) + " }")
+        self.assertTrue(art.scan_reviewed_text(wrapped))
+        self.assertTrue(art.scan_reviewed_text(self._prepend("#if 0")))
+
+
+# member -> its declared type (MainWindow.h)
+_BINDING_MEMBERS = {
     "m_playbackSmokeTargetPresentedFrames": "int", "m_playbackSmokeActive": "bool", "m_playRequiredSourceFrames": "int64_t",
     "m_playRequestedSeconds": "double", "m_playPaceFps": "double", "m_playbackSmokeSessionId": "uint64_t",
 }
-# (name, the text before the member, using {T} for its type). Each one binds the member to a name or an address a later write can go through.
-_BINDING_QUALIFIERS = ("", "this->", "this ->", "( this )->", "( *this ).", "( this->", "(*this).")
-_BINDING_HEADS = {
-    "pointer": "{T} *p = &",
-    "pointer paren": "{T} *p = &( ",
-    "reference": "{T} &a = ",
-    "reference paren declarator": "{T} ( &a ) = ",
-    "reference brace init": "{T} &a{ ",
-    "reference call init": "{T} &a( ",
-    "paren declarator brace init": "{T} ( &a ){ ",
-    "paren declarator call init": "{T} ( &a )( ",
-    "forwarding reference": "auto &&a = ",
-    "paren forwarding reference": "{T} ( &&a ) = ",
-    "cast to reference": "static_cast<{T} &>( ",
-    "addressof": "std::addressof( ",
-    "ref wrapper": "std::ref( ",
-    "swap": "std::swap( ",
-    "pre-increment": "++",
-    "pre-decrement": "--",
-}
+_BINDING_QUALIFIERS = ("", "this->", "this ->", "( this )->", "( *this ).", "( this->", "(*this).", "self->", "this[0].")
+_BINDING_HEADS = ("{T} *p = &", "{T} *p = &( ", "{T} &a = ", "{T} ( &a ) = ", "{T} &a{ ", "{T} &a( ", "{T} ( &a ){ ", "{T} ( &a )( ", "auto &&a = ",
+                  "{T} ( &&a ) = ", "static_cast<{T} &>( ", "std::addressof( ", "std::ref( ", "std::swap( ", "++", "--",
+                  "auto &&a = ( 0, ", "auto &&a = cond ? ", "const auto &&a( g( 1, ", "{T} *p = &( 0, ", "{T} *p = &( true ? ")
 
 
 class PinnedCaptureBindingQualifierTests(_PinnedCaptureCase):
-    @staticmethod
-    def _escapes(before: str, member: str) -> bool:
-        code = before + member
-        return aps._ESCAPE_BEFORE.search(aps._collapsed_before(code, len(before))) is not None
-
-    def test_r6_generated_bindings_through_the_object_are_escapes(self) -> None:
-        """Property: every binding head x every qualifier x every pinned member, checked against its construction (each one IS a binding, so the
-        oracle says escape). The bare member was the only operand the pre-r6 pattern knew."""
-        missed = []
-        checked = 0
+    def test_every_generated_binding_of_every_member_is_a_finding_between_regions(self) -> None:
+        """r6, r7: every binding head x qualifier x member. The oracle is the construction: each one names the member once more. All bindings of
+        one member go into one scan, and the finding must report every one of them as a new piece."""
         for member, type_name in _BINDING_MEMBERS.items():
-            for head_name, head in _BINDING_HEADS.items():
-                for qualifier in _BINDING_QUALIFIERS:
-                    before = "x = 1; " + head.replace("{T}", type_name) + qualifier
-                    checked += 1
-                    if not self._escapes(before, member):
-                        missed.append(f"{head_name} / {qualifier!r} / {member}")
-        self.assertGreater(checked, 600)
-        self.assertEqual(missed, [])
-
-    def test_r6_generated_by_value_reads_through_the_object_are_not_escapes(self) -> None:
-        """Property, the other side: a read through the object that binds nothing stays a read (the oracle is the by-value spelling)."""
-        for member in _BINDING_MEMBERS:
-            for qualifier in ("", "this->", "( *this ).", "( this )->"):
-                for read in ("int v = ", "return ", "if( ", "foo( 1, ", "x == ", "y + ", "qMax( 0, ", "s << ", "z ? 1 : "):
-                    with self.subTest(member=member, qualifier=qualifier, read=read):
-                        self.assertFalse(self._escapes(read + qualifier, member), read + qualifier + member)
-
-    def test_r6_review_repro_qualified_pointer_to_the_target_is_caught(self) -> None:
-        mutated = self._insert_before(ARM_GUARD, "int *captureTargetPtr = &this->m_playbackSmokeTargetPresentedFrames; *captureTargetPtr = 0;")
-        problems = scan_app_play_sources(mutated)
-        self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
-
-    def test_r6_review_repro_parenthesised_reference_declarator_is_caught(self) -> None:
-        mutated = self._insert_before(ARM_GUARD, "int ( &captureTargetAlias ) = m_playbackSmokeTargetPresentedFrames; captureTargetAlias = 0;")
-        problems = scan_app_play_sources(mutated)
-        self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
-
-    def test_r6_review_repro_qualified_reference_initialiser_is_caught(self) -> None:
-        mutated = self._insert_before(ARM_GUARD, "int &captureTargetAlias = this->m_playbackSmokeTargetPresentedFrames; captureTargetAlias = 0;")
-        problems = scan_app_play_sources(mutated)
-        self.assertTrue(any("m_playbackSmokeTargetPresentedFrames escapes" in problem for problem in problems), problems)
-
-    def test_r7_a_forwarding_reference_bound_to_any_expression_is_an_escape(self) -> None:
-        """r7 (fable r6 blocker 2, adversary A1): the `&&` declarator took only an object path after its `=`; the single-`&` alternatives take
-        ANY expression (`bool &a = cond ? m : m`). The guard contract says "any `&` / `&&` declarator initialised from an expression that holds a
-        pinned name", so the `&&` heads x non-path expressions are checked against their construction (each one binds the member)."""
-        heads = ("auto &&a = ", "auto &&a{ ", "auto &&a( ", "const auto &&a = ", "{T} ( &&a ) = ", "{T} &&a = ", "auto ( &&a ) = ")
-        expressions = ("( 0, ", "true ? ", "false ? other : ", "f( ", "g( 1, ", "qMax( 0, ", "( ", "1 + ", "cond ? ( ", "0, ", "( 0, ( ")
-        missed, checked = [], 0
-        for member, type_name in _BINDING_MEMBERS.items():
-            for head in heads:
-                for expression in expressions:
-                    before = "x = 1; " + head.replace("{T}", type_name) + expression
-                    checked += 1
-                    if not self._escapes(before, member):
-                        missed.append(before + member)
-        self.assertGreater(checked, 400)
-        self.assertEqual(missed, [])
-
-    def test_r7_a_forwarding_reference_is_not_a_logical_and(self) -> None:
-        """The other side: `a && b` between two reads binds nothing (no declarator head), and a read on the right of a statement boundary is free."""
-        for member in _BINDING_MEMBERS:
-            for read in ("if( ready && ", "return ready && ", "bool both = ready && ", "x = y; z = ready && ( 0, ", "int v = ( 0, "):
-                with self.subTest(member=member, read=read):
-                    self.assertFalse(self._escapes(read, member), read + member)
-
-    def test_r6_sibling_members_with_a_qualified_binding_are_caught_by_the_full_scan(self) -> None:
-        """The sweep: the same qualified binding over each sibling input, through the full scan (the scanners are separate: the counter, the
-        requirement, the budget and the pace each have their own use loop)."""
-        for member, type_name in _BINDING_MEMBERS.items():
-            if member == "m_playbackSmokeTargetPresentedFrames":
-                continue
+            statements = [f"x{index} = 1; " + head.replace("{T}", type_name) + qualifier + member + " ); "
+                          for index, (head, qualifier) in enumerate((h, q) for h in _BINDING_HEADS for q in _BINDING_QUALIFIERS)]
+            mutated = self._insert_before(SMOKE_GAP, "\n    ".join(statements))
+            problems = [p for p in art.scan_reviewed_text(mutated) if f"`{member} @ {MW}`" in p]
+            base = len(art.name_pieces(art.canonical(self.sources[MW]), member))
             with self.subTest(member):
-                mutated = self._insert_before(ARM_GUARD, f"{type_name} *siblingPtr = &this->{member}; *siblingPtr = 0;")
-                problems = scan_app_play_sources(mutated)
-                self.assertTrue(any(f"{member} escapes" in problem for problem in problems), problems)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"({base + len(statements)} pieces, reviewed {base};", problems[0])
+
+    def test_an_existing_read_between_regions_turned_into_a_write_is_refused(self) -> None:
+        """The count of a name does not change here; the statement text does."""
+        text = self.sources[MW]
+        code_start = re.search(GAP_IN_NOTE, text).start()
+        for member, write in (("m_playbackSmokePresentedFrames", "m_playbackSmokePresentedFrames = 0"), ("displayFrame", "displayFrame = 0"),
+                              ("m_playbackSmokeSessionId", "++m_playbackSmokeSessionId")):
+            found = re.compile(rf"\(\s*{member}\s*\)").search(text, code_start)
+            self.assertIsNotNone(found, member)
+            mutated = dict(self.sources)
+            mutated[MW] = text[:found.start()] + f"( {write} )" + text[found.end():]
+            with self.subTest(member):
+                self.assertTrue(art.scan_reviewed_text(mutated))
 
 
 class PinnedCaptureAdversaryR6Tests(_PinnedCaptureCase):
-    """r6 fix iteration 1 (adversary pass on ae89a8a2): A1 long identifiers, A2 pointer copies / conditionals / `this[0]`, A4 alternative
-    assignment tokens, A5 `noexcept( expr )` lambdas, A6 a reference cast over a helper call, A7 a negative offset."""
+    """r6 and r7: long identifiers, pointer copies, conditionals, alternative assignment tokens, a reference cast over a call."""
 
-    def _assert_each_line_flagged(self, statements: list[tuple[str, str, str]]) -> None:
-        """ONE scan for the whole group (a scan of the 2 MB source is the cost): each statement stands on its own line, and the scan must flag
-        THAT line with its member name and verb."""
-        block = "\n    ".join(statement for statement, _, _ in statements)
-        mutated = self._insert_before(ARM_GUARD, block)
-        text = mutated[MW]
-        problems = scan_app_play_sources(mutated)
-        for statement, name, verb in statements:
-            with self.subTest(statement=statement[:70]):
-                line = text.count("\n", 0, text.index(statement)) + 1
-                self.assertTrue(any(f"MainWindow.cpp:{line}:" in problem and f"{name} {verb}" in problem for problem in problems),
-                                (statement[:80], line, [p[:160] for p in problems if f":{line}:" in p]))
-
-    def test_a1_a_long_alias_name_does_not_push_the_binding_out_of_the_window(self) -> None:
-        self._assert_each_line_flagged([
-            (f"uint64_t &{'a' * 87} = displayFrame; {'a' * 87} = 0;", "displayFrame", "escapes"),
-            (f"uint64_t &{'c' * 100} = displayFrame; {'c' * 100} = 0;", "displayFrame", "escapes"),
-            (f"uint64_t &{'d' * 400} = displayFrame; {'d' * 400} = 0;", "displayFrame", "escapes"),
-            (f"double &{'b' * 150} = m_playRequestedSeconds; {'b' * 150} = 3600;", "m_playRequestedSeconds", "escapes"),
-        ])
-
-    def test_a2_pointer_copies_conditionals_and_subscripted_this_are_bindings(self) -> None:
-        self._assert_each_line_flagged([
-            ("auto *self1 = this; bool &alias1 = self1->m_playbackSmokeActive; alias1 = false;", "m_playbackSmokeActive", "escapes"),
-            ("bool &alias2 = this[0].m_playbackSmokeActive; alias2=false;", "m_playbackSmokeActive", "escapes"),
-            ("uint64_t &alias3 = true ? displayFrame : displayFrame; alias3 = 0;", "displayFrame", "escapes"),
-            ("auto *self4 = this; int64_t &alias4 = self4->m_playRequiredSourceFrames; alias4 = 0;", "m_playRequiredSourceFrames", "escapes"),
-            ("double &alias5 = true ? m_playPaceFps : m_playPaceFps; alias5 = 1.0;", "m_playPaceFps", "escapes"),
-            ("auto *self6 = this; int *p6 = &self6->m_playbackSmokeTargetPresentedFrames; *p6 = 0;", "m_playbackSmokeTargetPresentedFrames", "escapes"),
-        ])
-
-    def test_r7_a_forwarding_reference_bound_to_an_expression_is_an_escape_in_the_full_scan(self) -> None:
-        """r7 (fable r6 blocker 2, adversary A1 first input): the two review repros, and their siblings over the other pinned inputs."""
-        self._assert_each_line_flagged([
-            ("auto &&alias7 = (0, displayFrame); alias7 = 0;", "displayFrame", "escapes"),
-            ("auto &&alias8 = true ? displayFrame : displayFrame; alias8 = 0;", "displayFrame", "escapes"),
-            ("auto &&alias9 = ( 0, m_playRequiredSourceFrames ); alias9 = 0;", "m_playRequiredSourceFrames", "escapes"),
-            ("auto &&alias10 = true ? m_playPaceFps : m_playPaceFps; alias10 = 1.0;", "m_playPaceFps", "escapes"),
-            ("auto &&alias11 = ( 0, m_playbackSmokeTargetPresentedFrames ); alias11 = 0;", "m_playbackSmokeTargetPresentedFrames", "escapes"),
-        ])
-
-    def test_a4_and_eq_or_eq_xor_eq_are_writes(self) -> None:
-        self._assert_each_line_flagged([
-            ("displayFrame and_eq 0;", "displayFrame", "written"),
-            ("displayFrame xor_eq 1;", "displayFrame", "written"),
-            ("displayFrame or_eq 1;", "displayFrame", "written"),
-            ("m_playRequiredSourceFrames and_eq 0;", "m_playRequiredSourceFrames", "written"),
-            ("m_playRequestedSeconds or_eq 1;", "m_playRequestedSeconds", "written"),
-        ])
-        problems = scan_app_play_sources(self._insert_before(ARM_GUARD, "m_sourceAdvance.startFrame and_eq 0;"))
-        self.assertTrue(any("m_sourceAdvance" in problem for problem in problems), problems)
-
-    def test_a6_a_reference_cast_over_a_helper_call_is_an_escape(self) -> None:
-        self._assert_each_line_flagged([
-            ("const_cast<uint64_t &>( qMax( displayFrame, uint64_t( 0 ) ) ) = 0;", "displayFrame", "escapes"),
-            ("const_cast<bool &>( qMin( m_playbackSmokeActive, true ) ) = false;", "m_playbackSmokeActive", "escapes"),
-        ])
-
-    def test_a5_a_noexcept_expression_lambda_return_is_the_lambdas_own(self) -> None:
-        lambdas = []
-        for index, specifier in enumerate(("noexcept(true)", "noexcept(false)", "mutable noexcept( sizeof( int ) > 2 )", "noexcept(true) -> int",
-                                           "mutable noexcept(true)")):
-            for body_index, body in enumerate(("return 0;", "goto label; label: return 0;")):
-                lambdas.append(f"auto safe_{index}_{body_index} = []() {specifier} {{ {body.replace('label', f'lbl_{index}_{body_index}')} }};")
-        mutated = self._insert_before(TARGET_ASSIGN, "\n    ".join(lambdas))
-        self.assertEqual(scan_app_play_sources(mutated), [])
-
-    def test_a5_a_noexcept_lambda_is_still_not_a_free_pass_for_a_real_exit(self) -> None:
-        mutated = self._insert_before(TARGET_ASSIGN, "auto safe_noexcept = []() noexcept(true) { return 0; }; if( true ) return;")
-        self.assertTrue(any("return/throw/break/continue/goto" in problem for problem in scan_app_play_sources(mutated)))
-
-    def test_a7_a_negative_offset_reads_like_str_count(self) -> None:
-        for text in ("a\nb\nc", "", "\n\n", "abc"):
-            for offset in (-1, -2, -7):
-                self.assertEqual(aps._line_of(text, offset), text.count("\n", 0, offset) + 1, (text, offset))
-
-    def test_the_word_run_cap_keeps_the_nearest_characters(self) -> None:
-        code = "x &" + "q" * 500 + " = m_a"
-        collapsed = aps._collapsed_before(code, len(code) - len("m_a"))
-        self.assertTrue(collapsed.endswith("&" + "q" * aps._WORD_RUN_CAP + " = "), collapsed)
+    def test_the_review_inputs_are_refused_between_regions(self) -> None:
+        self._assert_statements_refused([
+            *(f"uint64_t &{letter * size} = displayFrame; {letter * size} = 0;" for letter, size in (("a", 87), ("c", 100), ("d", 400))),
+            f"double &{'b' * 150} = m_playRequestedSeconds; {'b' * 150} = 3600;",
+            "int *captureTargetPtr = &this->m_playbackSmokeTargetPresentedFrames; *captureTargetPtr = 0;",
+            "auto *self1 = this; bool &alias1 = self1->m_playbackSmokeActive; alias1 = false;",
+            "bool &alias2 = this[0].m_playbackSmokeActive; alias2=false;", "uint64_t &alias3 = true ? displayFrame : displayFrame; alias3 = 0;",
+            "auto *self4 = this; int64_t &alias4 = self4->m_playRequiredSourceFrames; alias4 = 0;",
+            "double &alias5 = true ? m_playPaceFps : m_playPaceFps; alias5 = 1.0;",
+            "auto &&alias7 = (0, displayFrame); alias7 = 0;", "auto &&alias8 = true ? displayFrame : displayFrame; alias8 = 0;",
+            "auto &&alias9 = ( 0, m_playRequiredSourceFrames ); alias9 = 0;", "auto &&alias11 = ( 0, m_playbackSmokeTargetPresentedFrames ); alias11 = 0;",
+            "displayFrame and_eq 0;", "displayFrame xor_eq 1;", "m_playRequiredSourceFrames and_eq 0;", "m_playRequestedSeconds or_eq 1;",
+            "m_sourceAdvance.startFrame and_eq 0;", "const_cast<uint64_t &>( qMax( displayFrame, uint64_t( 0 ) ) ) = 0;",
+            "const_cast<bool &>( qMin( m_playbackSmokeActive, true ) ) = false;"], GAP_IN_NOTE)
 
 
 class PinnedCaptureAdversaryR8Tests(_PinnedCaptureCase):
-    """r8 (adversary pass on a2e68825): A1 a declarator out of the window by a long initialiser, A2 a reference-type alias, A3 alternative tokens,
-    A4 a local callee that shadows a reviewed one, A5 a digraph / trigraph / form-feed directive, A6 a constant-true condition over an exit."""
+    """r8 (adversary passes 7 and 8): every input, refused by the pin."""
 
-    def _lines_flagged(self, statements: list[tuple[str, str]], block_before: str = ARM_GUARD) -> None:
-        """ONE scan for the group: each statement stands on its own line and the scan must flag THAT line with the fragment."""
-        mutated = self._insert_before(block_before, "\n    ".join(statement for statement, _ in statements))
-        text = mutated[MW]
-        problems = scan_app_play_sources(mutated)
-        for statement, fragment in statements:
-            with self.subTest(statement=statement[:70]):
-                line = text.count("\n", 0, text.index(statement)) + 1
-                self.assertTrue(any(f"MainWindow.cpp:{line}:" in problem and fragment in problem for problem in problems),
-                                (statement[:80], line, [p[:160] for p in problems if f":{line}:" in p]))
+    def test_pass_7_and_8_statements_are_refused_between_regions(self) -> None:
+        terms = "0, "
+        statements = [
+            f"auto &&captureAlias = ({terms * 32}displayFrame); captureAlias = 0;", f"auto &&captureAlias2 = ({terms * 250}displayFrame); captureAlias2 = 0;",
+            f"uint64_t &captureAlias3 = ({terms * 32}displayFrame); captureAlias3 = 0;", f"uint64_t &captureAlias4{{ ({terms * 32}displayFrame) }}; captureAlias4 = 0;",
+            f"int64_t &&captureAlias5 = ({terms * 32}m_playRequiredSourceFrames); captureAlias5 = 0;", f"double &&captureAlias6 = ({terms * 32}m_playPaceFps); captureAlias6 = 0;",
+            "using CaptureRef = uint64_t &; CaptureRef alias = displayFrame; alias = 0;", "typedef uint64_t &CaptureTypedef; CaptureTypedef alias2 = displayFrame; alias2 = 0;",
+            "decltype(auto) alias3 = ( displayFrame ); alias3 = 0;", "std::reference_wrapper<uint64_t> wrapped( displayFrame ); wrapped.get() = 0;",
+            "using SourceRef = int64_t &; SourceRef alias4 = m_playRequiredSourceFrames; alias4 = 0;",
+            "using DeclRef = decltype( ( m_playPaceFps ) ); DeclRef alias5 = m_playPaceFps; alias5 = 1.0;",
+            "auto *bitandAlias = (bitand displayFrame); *bitandAlias = 0;", "uint64_t bitand bitandRef = displayFrame; bitandRef = 0;",
+            "auto and andRef = displayFrame; andRef = 0;", "uint64_t &digraphBrace <% displayFrame %>; digraphBrace = 0;",
+            "uint64_t digraphIndex<:1:>; digraphIndex<:0:> = displayFrame;", "m_playPaceFps or_eq 1;", "bool notFlag = not m_playbackSmokeActive;",
+            "struct CaptureHelper { void arg( uint64_t &v ) { v = 0; } }; CaptureHelper helper; helper.arg( displayFrame );",
+            "struct CaptureQ { static void qMax( uint64_t &v ) { v = 0; } }; CaptureQ::qMax( displayFrame );",
+            "struct CaptureF { void operator()( uint64_t &v ) { v = 0; } }; CaptureF qMax; qMax( displayFrame );",
+            "struct CaptureI { void insert( int64_t &v ) { v = 0; } }; CaptureI box; box.insert( m_playRequiredSourceFrames );",
+            "struct CaptureHelper { void (arg)( uint64_t &v ) { v = 0; } }; CaptureHelper helper; helper.arg( displayFrame );",
+            "struct CaptureFn { void operator()( uint64_t &v ) { v=0; } }; CaptureFn unused, qMax; qMax(displayFrame);",
+            "struct CaptureFn2 { void operator()( uint64_t &v ) { v=0; } }; CaptureFn2 unused2, *qMax = nullptr; qMax(displayFrame);",
+            "auto &&captureAlias = ( [] {}(), displayFrame ); captureAlias = 0;", "auto &&captureAlias2 = ( [] { helper(); }(), displayFrame ); captureAlias2 = 0;",
+            f"auto &&captureAlias3 = ({terms * 1100}displayFrame); captureAlias3 = 0;", f"uint64_t &captureAlias4 = ({terms * 7500}displayFrame); captureAlias4 = 0;",
+            "int64_t &&captureAlias5 = ( [] {}(), m_playRequiredSourceFrames ); captureAlias5 = 0;", "uint64_t *captureP = &( 0, displayFrame ); *captureP = 0;",
+            "uint64_t *captureP2 = &( true ? displayFrame : displayFrame ); *captureP2 = 0;", f"uint64_t *captureP3 = &( {terms * 40}displayFrame ); *captureP3 = 0;",
+            "int64_t *captureP4 = &( 0, m_playRequiredSourceFrames ); *captureP4 = 0;", "double *captureP5 = &( true ? m_playPaceFps : m_playPaceFps ); *captureP5 = 1.0;",
+            "using CaptureRef = uint64_t (&); CaptureRef alias = displayFrame; alias = 0;", "using CaptureRef2 = uint64_t ( & ); CaptureRef2 alias2 = displayFrame; alias2 = 0;",
+            "using CaptureRef3 = uint64_t && ; CaptureRef3 alias3 = displayFrame;"]
+        self._assert_statements_refused(statements, GAP_IN_NOTE)
+        self.assertTrue(art.scan_reviewed_text(self._insert_before(ARM_GUARD, "\n".join(statements))))
 
-    def _in_function(self, function_signature: str, old: str, new: str) -> dict[str, str]:
-        """``old`` replaced by ``new`` at its first occurrence AFTER the named function's signature."""
-        text = self.sources[MW]
-        at = text.index(function_signature)
-        found = text.index(old, at)
-        mutated = dict(self.sources)
-        mutated[MW] = text[:found] + new + text[found + len(old):]
-        return mutated
+    def test_a_shadowing_declaration_alone_is_refused(self) -> None:
+        """No protected member is named: the declaration of an accepted helper's name is the only change."""
+        self._assert_statements_refused([
+            "struct CaptureHelper { void arg( uint64_t &v ) { v = 0; } };", "struct CaptureHelper { void ((arg))( uint64_t &v ) { v = 0; } };",
+            "struct CaptureI { void insert( int64_t &v ) { v = 0; } };", "F qMax;", "F unused, qMax;", "F unused, ( qMax );", "F a, *qMax = {};", "F a, &qMax = b;",
+            "uint64_t (*qMin)( int );", "auto bool01 = []( bool &v ) { v = false; };", "struct PlaybackGateCounters { int &a; };",
+            "template<class ...arg> void g( arg... );", "void" + " " * 121 + "arg( int &v );", "bool ::bool01( bool &value );"], GAP_IN_NOTE)
 
-    def test_a1_a_declarator_is_found_in_the_whole_statement_not_a_window(self) -> None:
-        padding = "0, " * 32
-        self._lines_flagged([
-            (f"auto &&captureAlias = ({padding}displayFrame); captureAlias = 0;", "displayFrame escapes"),
-            (f"auto &&captureAlias2 = ({'0, ' * 250}displayFrame); captureAlias2 = 0;", "displayFrame escapes"),
-            (f"uint64_t &captureAlias3 = ({padding}displayFrame); captureAlias3 = 0;", "displayFrame escapes"),
-            (f"uint64_t &captureAlias4{{ ({padding}displayFrame) }}; captureAlias4 = 0;", "displayFrame escapes"),
-            (f"int64_t &&captureAlias5 = ({padding}m_playRequiredSourceFrames); captureAlias5 = 0;", "m_playRequiredSourceFrames escapes"),
-            (f"double &&captureAlias6 = ({padding}m_playPaceFps); captureAlias6 = 0;", "m_playPaceFps escapes"),
-        ])
-
-    def test_a1_oracle_the_escape_holds_for_every_padding_length_and_not_for_a_binary_and(self) -> None:
-        for terms in (0, 1, 5, 20, 31, 32, 33, 60, 100, 250, 600):
-            for head in ("auto &&a = (", "uint64_t &a = (", "uint64_t &a{ (", "int (&a) = (", "const auto &a( "):
-                code = f"x(); {head}{'0, ' * terms}displayFrame ); "
-                self.assertTrue(aps._escapes(code, code.index("displayFrame")), (head, terms))
-        for harmless in ("y = flags & mask; use( displayFrame );", "if( a && b ) { use( displayFrame ); }", "z = p & q == displayFrame;",
-                         "auto v = {0, displayFrame};", "f( a & g, displayFrame );"):
-            self.assertFalse(aps._escapes(harmless, harmless.index("displayFrame")), harmless)
-
-    def test_a2_a_reference_type_alias_is_refused(self) -> None:
-        self._lines_flagged([
-            ("using CaptureRef = uint64_t &; CaptureRef alias = displayFrame; alias = 0;", "reference TYPE spelling"),
-            ("typedef uint64_t &CaptureTypedef; CaptureTypedef alias2 = displayFrame; alias2 = 0;", "reference TYPE spelling"),
-            ("decltype(auto) alias3 = ( displayFrame ); alias3 = 0;", "reference TYPE spelling"),
-            ("std::reference_wrapper<uint64_t> wrapped( displayFrame ); wrapped.get() = 0;", "reference TYPE spelling"),
-            ("using SourceRef = int64_t &; SourceRef alias4 = m_playRequiredSourceFrames; alias4 = 0;", "reference TYPE spelling"),
-            ("using DeclRef = decltype( ( m_playPaceFps ) ); DeclRef alias5 = m_playPaceFps; alias5 = 1.0;", "reference TYPE spelling"),
-        ])
-
-    def test_a3_alternative_tokens_digraphs_and_trigraphs_are_refused(self) -> None:
-        self._lines_flagged([
-            ("auto *bitandAlias = (bitand displayFrame); *bitandAlias = 0;", "alternative spelling `bitand`"),
-            ("uint64_t bitand bitandRef = displayFrame; bitandRef = 0;", "alternative spelling `bitand`"),
-            ("auto and andRef = displayFrame; andRef = 0;", "alternative spelling `and`"),
-            ("uint64_t &digraphBrace <% displayFrame %>; digraphBrace = 0;", "alternative spelling `<%`"),
-            ("uint64_t digraphIndex<:1:>; digraphIndex<:0:> = displayFrame;", "alternative spelling `<:`"),
-            ("m_playPaceFps or_eq 1;", "alternative spelling `or_eq`"),
-            ("bool notFlag = not m_playbackSmokeActive;", "alternative spelling `not`"),
-        ])
-
-    def test_a4_a_local_callee_that_shadows_a_reviewed_one_is_refused(self) -> None:
-        for name, statement in (
-                ("arg", "struct CaptureHelper { void arg( uint64_t &v ) { v = 0; } }; CaptureHelper helper; helper.arg( displayFrame );"),
-                ("qMax", "struct CaptureQ { static void qMax( uint64_t &v ) { v = 0; } }; CaptureQ::qMax( displayFrame );"),
-                ("qMax", "struct CaptureF { void operator()( uint64_t &v ) { v = 0; } }; CaptureF qMax; qMax( displayFrame );"),
-                ("insert", "struct CaptureI { void insert( int64_t &v ) { v = 0; } }; CaptureI box; box.insert( m_playRequiredSourceFrames );")):
-            with self.subTest(statement[:60]):
-                problems = scan_app_play_sources(self._insert_before(ARM_GUARD, statement))
-                self.assertTrue(any(f"by-value callee `{name}` is declared" in problem for problem in problems), [p[:140] for p in problems])
-
-    def test_a4_oracle_the_declaration_counter_reads_declarations_and_not_calls(self) -> None:
-        blank = "void f() { x = qMax( 1, 2 ); return qMax( a, b ); if( c ) qMax( d, e ); obj.arg( v ); g( reason, qMax( 1, t ) ); }"
-        self.assertEqual(aps._callee_declaration_counts(blank), {})
-        for declared in ("void arg( int &v );", "uint64_t Foo::qMax( uint64_t &v ) { return v; }", "F qMax;", "F qMax{};", "struct qMax {};",
-                         "void g( F qMax )"):
-            name = "qMax" if "qMax" in declared else "arg"
-            self.assertEqual(aps._callee_declaration_counts(declared).get(name), 1, declared)
-
-    def test_a5_a_digraph_trigraph_or_form_feed_directive_is_a_directive(self) -> None:
-        for name, opener, closer in (("digraph", "%:if 0", "%:endif"), ("trigraph", "??=if 0", "??=endif"), ("form feed", "\f#if 0", "\f#endif"),
-                                     ("vertical tab", "\v#if 0", "\v#endif"), ("spaced digraph", "%: if 0", "%: endif")):
-            with self.subTest(name):
-                mutated = self._sub(TARGET_ASSIGN, lambda m, o=opener, c=closer: f"{o}\n;\n{m.group(0)}\n{c}\n;")
-                problems = scan_app_play_sources(mutated)
-                self.assertTrue(any("conditional-compilation directive" in problem for problem in problems), [p[:140] for p in problems])
+    def test_a_directive_in_any_spelling_around_pinned_text_is_refused(self) -> None:
+        for opener, closer in (("%:if 0", "%:endif"), ("??=if 0", "??=endif"), ("\f#if 0", "\f#endif"), ("\v#if 0", "\v#endif"), ("%: if 0", "%: endif")):
+            with self.subTest(repr(opener)):
+                self.assertTrue(art.scan_reviewed_text(self._sub(TARGET_ASSIGN, lambda m, o=opener, c=closer: f"{o}\n;\n{m.group(0)}\n{c}\n;")))
         self.assertTrue(scan_app_play_sources(self._prepend("%:define highWater 1")))
 
-    def test_a5_oracle_the_directive_pattern_reads_every_spelling_the_preprocessor_does(self) -> None:
-        for lead in ("#", "%:", "??=", " #", "\t%:", "\f#", "\v#", "# ", "%: "):
-            for word in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
-                self.assertIsNotNone(aps._CONDITIONAL_DIRECTIVE.search(f"x;\n{lead}{word} 0\n"), (lead, word))
-        for spelling in ("#define highWater 1", "%:define highWater 1", "??=define highWater 1", "\f%: define highWater 1"):
-            self.assertIsNotNone(aps._DEFINE.search(spelling), spelling)
-        for not_a_directive in ("x = 1 % :if;", "a ? b %: c", "y = \"#if\";"):
-            self.assertIsNone(aps._CONDITIONAL_DIRECTIVE.search(aps.strip_cpp(not_a_directive)[0]), not_a_directive)
-
-    def test_a6_a_constant_true_condition_over_an_exit_is_refused(self) -> None:
+    def test_a_constant_true_condition_over_an_exit_is_refused(self) -> None:
         guard = "if( !m_playbackSmokeActive ) return;"
+        constants = ("0x1", "01", "1U", "1.0", "0b1", "2L", "0x10", "1", "!0", "-1", "+1", "0x1p0", "!0u", "true", "( true )", "1 == 1")
         for function in ("void MainWindow::notePlaybackSmokePresentedFrame(", "void MainWindow::finishPlaybackSmokeTelemetry("):
-            for variant in ("if( true || !m_playbackSmokeActive ) return;", "if( !m_playbackSmokeActive || 1 ) return;", "if( 1 ) return;",
-                            "if( ( true ) || !m_playbackSmokeActive ) return;", "if( !m_playbackSmokeActive || !0 ) return;"):
+            for variant in [f"if( !m_playbackSmokeActive || {c} ) return;" for c in constants] + ["if( true || !m_playbackSmokeActive ) return;", "if( 1 ) return;"]:
                 with self.subTest(function=function[:40], variant=variant):
-                    problems = scan_app_play_sources(self._in_function(function, guard, variant))
-                    self.assertTrue(any("constant-true condition" in problem for problem in problems), [p[:140] for p in problems])
+                    self.assertTrue(art.scan_reviewed_text(self._in_function(function, guard, variant)))
 
-    def test_a6_oracle_the_constant_guard_reads_a_constant_operand_and_not_a_comparison(self) -> None:
-        for red in ("if( true || x ) return;", "if( x || true ) return;", "if( x || 1 ) return;", "if( 1 || x ) return;", "if( ( 1 ) ) return;",
-                    "if( a && ( b || true ) ) return;", "if( !0 ) return;", "else if( true ) return;"):
-            self.assertIsNotNone(aps._CONSTANT_GUARD.search(red), red)
-        for clean in ("if( n == 1 || x ) return;", "if( x || n > 1 ) return;", "if( x < 1 || y ) return;", "if( !m_playbackSmokeActive ) return;",
-                      "if( frames >= 10 ) return;", "if( a && b ) return;"):
-            self.assertIsNone(aps._CONSTANT_GUARD.search(clean), clean)
-
-
-class PinnedCaptureAdversaryR8Iteration2Tests(_PinnedCaptureCase):
-    """r8 fix iteration 2 (adversary pass 8 on 5dff23ee): A1 any nonzero numeric literal, A2 a parenthesised or comma-listed declarator, A3 a nested
-    block / a statement longer than the cap, A4 `&( expr )`, A5 `using R = T (&);`, A6 a line splice in a header."""
-
-    _lines_flagged = PinnedCaptureAdversaryR8Tests._lines_flagged
-    _in_function = PinnedCaptureAdversaryR8Tests._in_function
-
-    def test_a1_every_nonzero_numeric_literal_is_a_constant_true_condition(self) -> None:
-        guard = "if( !m_playbackSmokeActive ) return;"
-        for function, literals in (("void MainWindow::notePlaybackSmokePresentedFrame(", ("0x1", "01", "1U", "1.0", "0b1", "2L", "0x10")),
-                                   ("void MainWindow::finishPlaybackSmokeTelemetry(", ("0x1", "1.0"))):
-            for literal in literals:
-                with self.subTest(function=function[:44], literal=literal):
-                    problems = scan_app_play_sources(self._in_function(function, guard, f"if( !m_playbackSmokeActive || {literal} ) return;"))
-                    self.assertTrue(any("constant-true condition" in problem for problem in problems), [p[:140] for p in problems])
-
-    def test_a1_oracle_the_zero_spellings_stay_clean_and_the_nonzero_ones_are_red(self) -> None:
-        for literal in ("1", "7", "0x1", "0X1F", "01", "07", "1U", "1u", "1UL", "1.0", "1.", ".5", "0.5", "1e3", "0b1", "1'0", "2L", "0x10"):
-            for text in (f"if( x || {literal} ) return;", f"if( {literal} || x ) return;", f"if( {literal} ) return;"):
-                self.assertIsNotNone(aps._CONSTANT_GUARD.search(text), text)
-        for literal in ("0", "00", "0x0", "0X00", "0.0", "0.", ".0", "0u", "0UL", "0b0"):
-            for text in (f"if( x || {literal} ) return;", f"if( {literal} || x ) return;", f"if( {literal} ) return;"):
-                self.assertIsNone(aps._CONSTANT_GUARD.search(text), text)
-        # (`if( f( 1 ) || y )` -- a call whose only argument is a literal, right before `||` -- also reads red: the guard fails closed on a constant
-        # next to `||`, and an exit governed by such a condition is reviewed in PINNED_CAPTURE_EXITS; no exit of the real tree has one)
-        for clean in ("if( n == 0x1 || x ) return;", "if( x || n > 1U ) return;", "if( x[1] || y ) return;", "if( f( a, b ) || y ) return;"):
-            self.assertIsNone(aps._CONSTANT_GUARD.search(clean), clean)
-
-    def test_a2_a_parenthesised_or_comma_listed_declarator_is_a_declaration(self) -> None:
-        for name, statement in (
-                ("arg", "struct CaptureHelper { void (arg)( uint64_t &v ) { v = 0; } }; CaptureHelper helper; helper.arg( displayFrame );"),
-                ("qMax", "struct CaptureFn { void operator()( uint64_t &v ) { v=0; } }; CaptureFn unused, qMax; qMax(displayFrame);"),
-                ("qMax", "struct CaptureFn2 { void operator()( uint64_t &v ) { v=0; } }; CaptureFn2 unused2, *qMax = nullptr; qMax(displayFrame);")):
-            with self.subTest(statement[:60]):
-                problems = scan_app_play_sources(self._insert_before(ARM_GUARD, statement))
-                self.assertTrue(any(f"by-value callee `{name}` is declared" in problem for problem in problems), [p[:140] for p in problems])
-
-    def test_a2_oracle_the_declaration_counter_reads_the_extra_declarator_spellings(self) -> None:
-        for declared, name in (("void (arg)( int &v );", "arg"), ("F unused, qMax;", "qMax"), ("F a, *qMax = {};", "qMax"), ("F a, &qMax = b;", "qMax"),
-                               ("uint64_t (*qMin)( int );", "qMin"), ("void ( insert )( int &v ) {}", "insert")):
-            self.assertEqual(aps._callee_declaration_counts(declared).get(name), 1, declared)
-        for call in ("f( reason, qMax( 1, 2 ) );", "x = f( a, qMax );", "return ( qMax )( a, b );", "g( a, qMax, b );", "obj.arg( v ); p->insert( v );"):
-            self.assertEqual(aps._callee_declaration_counts(call), {}, call)
-
-    def test_a3_a_nested_block_and_a_statement_past_the_cap_are_escapes(self) -> None:
-        self._lines_flagged([
-            ("auto &&captureAlias = ( [] {}(), displayFrame ); captureAlias = 0;", "displayFrame escapes"),
-            ("auto &&captureAlias2 = ( [] { helper(); }(), displayFrame ); captureAlias2 = 0;", "displayFrame escapes"),
-            (f"auto &&captureAlias3 = ({'0, ' * 1100}displayFrame); captureAlias3 = 0;", "displayFrame escapes"),
-            (f"uint64_t &captureAlias4 = ({'0, ' * 7500}displayFrame); captureAlias4 = 0;", "displayFrame escapes"),
-            ("int64_t &&captureAlias5 = ( [] {}(), m_playRequiredSourceFrames ); captureAlias5 = 0;", "m_playRequiredSourceFrames escapes"),
-        ])
-
-    def test_a3_oracle_the_statement_start_skips_a_nested_block_and_stops_at_a_real_boundary(self) -> None:
-        for terms in (0, 5, 1000, 1100, 6000, 7500, 9000):
-            code = f"x(); auto &&a = ({'0, ' * terms}displayFrame ); "
-            self.assertTrue(aps._escapes(code, code.index("displayFrame")), terms)
-        for text in ("x(); auto &&a = ( [] {}(), displayFrame );", "x(); auto &&a = ( [] { f(); g(); }(), displayFrame );",
-                     "x(); auto &&a = ( [] { if( c ) { f(); } }(), displayFrame );"):
-            self.assertTrue(aps._escapes(text, text.index("displayFrame")), text)
-        for harmless in ("x(); if( c ) { f(); } use( displayFrame );", "x(); foo( [] { g(); }, displayFrame );", "x(); { f(); } y = displayFrame;",
-                         "x(); if( c ) { f(); }\n    else { g(); }\n    use( displayFrame );"):
-            self.assertFalse(aps._escapes(harmless, harmless.index("displayFrame")), harmless)
-
-    def test_a4_an_address_of_a_parenthesised_expression_is_an_escape(self) -> None:
-        self._lines_flagged([
-            ("uint64_t *captureP = &( 0, displayFrame ); *captureP = 0;", "displayFrame escapes"),
-            ("uint64_t *captureP2 = &( true ? displayFrame : displayFrame ); *captureP2 = 0;", "displayFrame escapes"),
-            (f"uint64_t *captureP3 = &( {'0, ' * 40}displayFrame ); *captureP3 = 0;", "displayFrame escapes"),
-            ("int64_t *captureP4 = &( 0, m_playRequiredSourceFrames ); *captureP4 = 0;", "m_playRequiredSourceFrames escapes"),
-            ("double *captureP5 = &( true ? m_playPaceFps : m_playPaceFps ); *captureP5 = 1.0;", "m_playPaceFps escapes"),
-        ])
-
-    def test_a4_oracle_a_unary_address_of_is_an_escape_and_a_binary_and_is_not(self) -> None:
-        for red in ("p = &( 0, displayFrame );", "f( &( a ? displayFrame : b ) );", "x = y, &( 0, displayFrame );", "return &( 0, displayFrame );",
-                    "if( c ) q = &( displayFrame );"):
-            self.assertTrue(aps._escapes(red, red.index("displayFrame")), red)
-        for clean in ("y = flags & ( mask | displayFrame );", "return ( a & ( b | displayFrame ) );", "z = f( a ) & ( 1 << displayFrame );",
-                      "z = v[0] & ( 1 << displayFrame );"):
-            self.assertFalse(aps._escapes(clean, clean.index("displayFrame")), clean)
-
-    def test_a5_a_parenthesised_reference_in_an_alias_is_refused_in_both_sources(self) -> None:
-        self._lines_flagged([("using CaptureRef = uint64_t (&); CaptureRef alias = displayFrame; alias = 0;", "reference TYPE spelling"),
-                             ("using CaptureRef2 = uint64_t ( & ); CaptureRef2 alias2 = displayFrame; alias2 = 0;", "reference TYPE spelling"),
-                             ("using CaptureRef3 = uint64_t && ; CaptureRef3 alias3 = displayFrame;", "reference TYPE spelling")])
-        problems = scan_app_play_sources(self._prepend("using CaptureRef = uint64_t (&);", MWH))
-        self.assertTrue(any("MainWindow.h" in problem and "reference TYPE spelling" in problem for problem in problems), [p[:140] for p in problems])
-
-    def test_a6_a_line_splice_in_a_scanned_header_is_refused(self) -> None:
+    def test_a_line_splice_or_a_header_alias_is_refused(self) -> None:
         spliced_helper = ("inline int64_t pinnedWindowObservedFra\\\nmes( int targetPresentedFrames, const PinnedWindowPre\\\nsents &w ) "
                           "{ return targetPresentedFrames; }")
         spliced_writer = "public: void captureReset(){ m_playbackSmokeTargetPresent\\\nedFrames=0; }"
         for path, text in ((HDR, spliced_helper), (MWH, spliced_writer)):
             with self.subTest(path):
-                problems = scan_app_play_sources(self._prepend(text, path))
-                self.assertTrue(any(f"{path}:" in problem and "line splice" in problem for problem in problems), [p[:140] for p in problems])
+                self.assertTrue(art.scan_reviewed_text(self._prepend(text, path)))
+        # a reference alias in MainWindow.h does nothing until it is used; its use names the operand
+        mutated = self._insert_before(GAP_IN_NOTE, "CaptureRef alias = displayFrame; alias = 0;")
+        mutated[MWH] = "using CaptureRef = uint64_t (&);\n" + mutated[MWH]
+        self.assertTrue(art.scan_reviewed_text(mutated))
+        self.assertTrue(art.scan_reviewed_text(self._prepend("inline void z( MainWindow *w ) { w->m_playbackSmokeActive = false; }", MWH)))
+
+
+class PinnedCaptureAdversaryR9Tests(_PinnedCaptureCase):
+    """Adversary pass 9 on 221a97a1 (A1-A5): each input returned [] there, and the pin refuses each one."""
+
+    GUARD = "if( !m_playbackSmokeActive ) return;"
+    NOTE = "void MainWindow::notePlaybackSmokePresentedFrame("
+
+    def pass_9_inputs(self) -> dict[str, dict[str, str]]:
+        def after_guard(addition: str) -> dict[str, str]:
+            return self._in_function(self.NOTE, self.GUARD, self.GUARD + "\n    " + addition)
+        body = self._in_function(self.NOTE, self.GUARD, "{ uint64_t displayFrame(0);\n    " + self.GUARD)
+        end = body[MW].index("\n}\n", body[MW].index("{ uint64_t displayFrame(0);"))
+        body[MW] = body[MW][:end] + "\n}" + body[MW][end:]
+        helper = "static QString bool01( bool value )\n{\n"
+        self.assertEqual(self.sources[MW].count(helper), 1)
+        by_reference = "static QString bool01( const bool &value )\n{\n    const_cast<bool &>( value ) = false;\n"
+        called = after_guard("bool01( m_playbackSmokeActive );")
+        called[MW] = called[MW].replace(helper, by_reference)
+        alone = dict(self.sources)
+        alone[MW] = alone[MW].replace(helper, by_reference)
+        shadow = "{ void operator()( uint64_t &v ) { v = 0; } };"
+        return {
+            **{f"A1 {constant}": self._in_function(self.NOTE, self.GUARD, f"if( !m_playbackSmokeActive || {constant} ) return;")
+               for constant in ("-1", "+1", "0x1p0", "!0u")},
+            "A2": after_guard("auto &&alias = ( int{0} + 0, " + "0, " * 40 + "displayFrame ); alias = 0;"),
+            "A3 ((arg))": after_guard("struct Capture { void ((arg))(uint64_t &v) { v=0; } }; Capture c; c.arg(displayFrame);"),
+            "A3 (qMax)": after_guard(f"struct F {shadow} F unused, (qMax); qMax(displayFrame);"),
+            "A3 121 spaces": after_guard("struct Capture { void" + " " * 121 + "arg(uint64_t &v) { v=0; } }; Capture c; c.arg(displayFrame);"),
+            "A4": body, "A5 called": called, "A5 the helper alone": alone,
+        }
+
+    def test_pass_9_inputs_are_refused(self) -> None:
+        self._assert_all_caught(self.pass_9_inputs())
+
+
+class PinnedCapturePropertyTests(_PinnedCaptureCase):
+    """Any single-token edit inside a pinned region is refused, whatever the token is."""
+
+    @staticmethod
+    def _source_of(code: str) -> str:
+        """Source text whose token text is ``code``."""
+        return re.sub(r"(?<= )(#|%:)(?= )", r"\n\1", code.replace(f" {art.END_OF_DIRECTIVE} ", "\n")).replace("\x01", " ")
+
+    def test_rebuilt_source_has_the_same_token_text(self) -> None:
+        for path in (MW, HDR):
+            code = art.canonical(self.sources[path])
+            self.assertEqual(art.canonical(self._source_of(code)), code, path)
+
+    def test_seeded_single_token_edits_inside_a_region_are_always_refused(self) -> None:
+        rng = random.Random(951_009)
+        pool = ["0", "1", "true", "false", "!", "&", "&&", "*", "-", "++", "(", ")", "{", "}", ";", ",", "=", "displayFrame", "auto", "return", "if",
+                "x", "qMax", "this", "->", "<%", "bitand", '"s"', "'c'", "1.0", "::", "else"]
+        regions = sorted(art.REGIONS)
+        seen = set()
+        for step in range(70):
+            region = regions[step % len(regions)] if step < len(regions) else rng.choice(regions)
+            path, function, first, last = art.REGIONS[region]
+            code = art.canonical(self.sources[path])
+            start, end = art.region_span(code, function, first, last)
+            tokens = code[start:end].split()
+            at = rng.randrange(len(tokens))
+            kind = rng.choice(("delete", "insert", "replace", "duplicate"))
+            edited = list(tokens)
+            if kind == "delete":
+                del edited[at]
+            elif kind == "duplicate":
+                edited.insert(at, tokens[at])
+            elif kind == "insert":
+                edited.insert(at, rng.choice(pool))
+            else:
+                edited[at] = rng.choice([token for token in pool if token != tokens[at]])
+            if edited == tokens:
+                continue
+            seen.add((region, kind))
+            mutated = dict(self.sources)
+            mutated[path] = self._source_of(code[:start] + " " + " ".join(edited) + code[end:])
+            with self.subTest(region=region, kind=kind, at=at, token=tokens[at]):
+                self.assertTrue(art.scan_reviewed_text(mutated))
+        self.assertGreaterEqual(len({region for region, _ in seen}), len(regions) - 1)
 
 
 class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
-    """r6 (sol r5 B2): the scan was made faster so the regression file's weight leaves the merged Ubuntu shards their headroom. The faster
-    paths are checked against the exact per-character / count-from-zero oracles they replaced."""
+    """r6: the faster paths of the scan are checked against the exact per-character / count-from-zero versions they replaced."""
 
     @staticmethod
     def _reference_strip(text: str) -> tuple[str, str]:
-        """strip_cpp with the whole-run fast path switched off: the original one-character-at-a-time tokenizer, which is the oracle."""
         original = aps._PLAIN_RUN
         aps._PLAIN_RUN = re.compile(r"(?!)")
         try:
@@ -1057,7 +859,6 @@ class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
             aps._PLAIN_RUN = original
 
     def test_r6_the_run_fast_path_of_strip_cpp_equals_the_per_character_tokenizer(self) -> None:
-        import random
         rng = random.Random(881_006)
         alphabet = ["/", "/", "*", "\"", "'", "\\", "R", "R\"x(", ")x\"", "(", ")", "0", "1", "9", ".", "e", "+", "-", "x", "u8", "L", "_",
                     "a", "b", " ", " ", "\n", "\n", "\r\n", "//", "/*", "*/", "1'000", "0x1'0", "'a'", "\"s\"", "m_playbackSmokeActive", "{", "}", ";"]
@@ -1069,11 +870,10 @@ class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
                 self.assertEqual(aps.strip_cpp.__wrapped__(self.sources[path]), self._reference_strip(self.sources[path]))
 
     def test_r6_line_of_equals_the_count_from_zero_oracle(self) -> None:
-        import random
         rng = random.Random(881_007)
         for _ in range(200):
             text = "".join(rng.choice("ab \n\n;") for _ in range(rng.randint(0, 80)))
-            for offset in sorted({0, len(text), len(text) + 5, *(rng.randint(0, len(text) + 2) for _ in range(6))}):
+            for offset in sorted({-1, -7, 0, len(text), len(text) + 5, *(rng.randint(0, len(text) + 2) for _ in range(6))}):
                 self.assertEqual(aps._line_of(text, offset), text.count("\n", 0, offset) + 1, (text, offset))
 
     @staticmethod
@@ -1108,7 +908,6 @@ class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
         return spans
 
     def test_r6_function_spans_equal_the_character_walk_oracle(self) -> None:
-        import random
         rng = random.Random(881_008)
         pieces = ["void MainWindow::f( int a )\n", "int MainWindow::g()\n{", "{", "}", " x; ", "if( a ) {", "\n", "MainWindow::h( )", ";", "(", ")"]
         for _ in range(300):
@@ -1116,54 +915,6 @@ class PinnedCaptureScanSpeedTests(_PinnedCaptureCase):
             self.assertEqual(aps.function_spans(blank), self._reference_spans(blank), repr(blank))
         real = aps.strip_cpp(self.sources[MW])[0]
         self.assertEqual(aps.function_spans(real), self._reference_spans(real))
-
-    def test_r7_word_matches_equal_the_word_boundary_regex_oracle(self) -> None:
-        """r7 (blocker 1): a member's uses are found by the literal first (30x faster than a leading `\\b` over 2 MB) with the boundary checked by
-        hand; the oracle is the `\\b<word>\\b` regex it replaced, on generated text (identifier runs glued to the word, digits, underscores, a
-        word that overlaps itself) and on every pinned member of the real source."""
-        import random
-        rng = random.Random(881_009)
-        words = ["m_a", "m_ab", "m_m", "displayFrame", "m_playbackSmokeActive"]
-        pieces = ["m_a", "m_ab", "m_m", "m_mm", "_m_m", "displayFrame", "xdisplayFrame", "displayFrame_", "displayFrame9", "m_playbackSmokeActive",
-                  "m_playbackSmokeActiveX", " ", " ", ";", "(", ")", "->", ".", "9", "_", "\n", "a", "é", "::"]
-        for _ in range(600):
-            text = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 30)))
-            for word in words:
-                expected = [(m.start(), m.end()) for m in re.finditer(rf"\b{word}\b", text)]
-                self.assertEqual([(m.start(), m.end()) for m in aps._word_matches(text, word)], expected, (word, text))
-        blank = aps.strip_cpp(self.sources[MW])[0]
-        for member in aps.PINNED_CAPTURE_MEMBERS:
-            expected = [(m.start(), m.end()) for m in re.finditer(rf"\b{member}\b", blank)]
-            self.assertTrue(expected, member)
-            self.assertEqual([(m.start(), m.end()) for m in aps._word_matches(blank, member)], expected, member)
-        # the old goto search: a slice to the span end, then a filter on the span start (the boundary look-behind sees the character before it)
-        for _ in range(400):
-            text = "".join(rng.choice(["goto", "xgoto", "goto_", "goto9", " ", ";", "{", "}", "a", "_", "\n"]) for _ in range(rng.randint(0, 24)))
-            span_start = rng.randint(0, len(text))
-            span_end = rng.randint(span_start, len(text))
-            old = [(m.start(), m.end()) for m in re.finditer(r"\bgoto\b", text[:span_end]) if m.start() >= span_start]
-            self.assertEqual([(m.start(), m.end()) for m in aps._word_matches(text, "goto", span_start, span_end)], old, (text, span_start, span_end))
-
-    def test_r7_lead_finditer_equals_finditer_for_every_converted_pattern_and_falls_back_for_the_rest(self) -> None:
-        blank, keep = aps.strip_cpp(self.sources[MW])
-        converted = ("_ACTION_PLAY", "_ACTION_LOOP", "_HANDLER_START", "_SET_PLAYING", "_INVOKE_METHOD", "_SPACE_BINDING", "_GATED_CALL")
-        for name in converted:
-            pattern = getattr(aps, name)
-            self.assertIsNotNone(aps._tail_of(pattern), name)
-            for label, text in (("blank", blank), ("keep", keep)):
-                with self.subTest(name, text=label):
-                    self.assertEqual([m.span() for m in aps._lead_finditer(pattern, text)], [m.span() for m in pattern.finditer(text)])
-        # a pattern with a top-level alternative, a look-behind first, a group first or no boundary is searched as it is
-        for source in (r"\bQKeyEvent\b|\bKey_Space\b", r"(?<!::)\bprogrammaticStop\s*\(", r"\b(?:decltype|typeof)\b", r"programmaticStop\s*\(", r"\b\s*x"):
-            self.assertIsNone(aps._tail_of(re.compile(source)), source)
-        import random
-        rng = random.Random(881_010)
-        for source in (r"\bQKeyEvent\b|\bKey_Space\b", r"(?<!::)\bprogrammaticStop\s*\(", r"\bactionPlay\s*->\s*setChecked\s*\(\s*false\s*\)"):
-            pattern = re.compile(source)
-            for _ in range(200):
-                text = "".join(rng.choice(["QKeyEvent", "xQKeyEvent", "Key_Space", "programmaticStop (", "::programmaticStop(", "actionPlay->setChecked(false)",
-                                           "_actionPlay ->setChecked( false )", " ", ";", "\n"]) for _ in range(rng.randint(0, 12)))
-                self.assertEqual([m.span() for m in aps._lead_finditer(pattern, text)], [m.span() for m in pattern.finditer(text)], (source, text))
 
     def test_r6_a_shared_function_spans_list_is_never_the_cached_one(self) -> None:
         blank = aps.strip_cpp(self.sources[MW])[0]
