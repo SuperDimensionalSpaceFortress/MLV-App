@@ -3060,19 +3060,20 @@ def test_content_filter_r2_pass2_identity_is_ordinal_and_no_reparse_point_is_fol
     assert _rollout_event_kind(tmp_path, stderr, parent) is None
 
 
-def _rollout_event_kind_child(tmp_path, stderr, root, prelude=None, timeout_ms=None):
+def _rollout_event_kind_child(tmp_path, stderr, root, prelude=None, timeout_ms=None, env_timeout_ms=None):
     # r3: the lookup with test-only parameters; returns (kind, elapsed ms of the lookup call, the child pid alive after it)
     (tmp_path / "ev-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
     pid_file = tmp_path / "child.pid"
     if pid_file.exists():
         pid_file.unlink()
     extra = ""
+    env_set = f"$env:MLV_ROLLOUT_LOOKUP_TIMEOUT_MS = '{env_timeout_ms}'; " if env_timeout_ms is not None else ""
     if prelude is not None:
         (tmp_path / "ev-prelude.ps1").write_text(prelude, encoding="utf-8", newline="")
         extra += f" -TestChildPrelude ([IO.File]::ReadAllText('{tmp_path / 'ev-prelude.ps1'}'))"
     if timeout_ms is not None:
         extra += f" -TimeoutMs {timeout_ms}"
-    cmd = (f"$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'; "
+    cmd = (f"{env_set}$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'; "
            f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); "
            "$sw = [Diagnostics.Stopwatch]::StartNew(); "
            f"$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)){extra} -ErrorAction Stop; "
@@ -3120,6 +3121,88 @@ def test_content_filter_r3_a1_the_rollout_lookup_runs_in_a_child_under_a_hard_de
     assert kind == "provider-content-filter"
     kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty)
     assert kind is None  # no rollout, no seam: null
+
+
+def _oracle_stderr_session_id(text):
+    # the contract of Get-CodexStderrSessionId, stated independently: codex's own header is the block between its first and
+    # second "--------" rule, within the first 40 lines. The id is trusted only when that block is CLOSED by the second rule
+    # and names exactly one well-formed id; an unclosed block, a second id line or a missing id is null.
+    sid_re = re.compile(r"^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
+    rules, found, n = 0, [], 0
+    for line in re.split(r"\r\n|[\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", text):
+        n += 1
+        if n > 40:
+            return None
+        t = line.strip()
+        if t == "--------":
+            rules += 1
+            if rules >= 2:
+                return found[0] if len(found) == 1 else None
+            continue
+        if rules == 1:
+            m = sid_re.match(t)
+            if m:
+                found.append(m.group(1))
+    return None
+
+
+def test_content_filter_r5_a1_an_incomplete_header_never_names_this_runs_session(tmp_path):
+    # sol r4 blocker, its EXACT input: no complete codex header, only a header-shaped fragment naming ANOTHER recent session
+    # that did hit the filter. The id must not be read (the header is not closed), so that session's rollout is never
+    # consulted and the run books ended-incomplete / 1, never refused / 125.
+    other = REAL_CODEX_CONTENT_FILTER_SID
+    fragment = ("--------\nsession id: " + other + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", fragment, "Review PR #880", exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # PRF-01 through the lookup itself, plus control: the same text WITH the closing rule is read.
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    assert _rollout_event_kind(tmp_path, fragment, root) is None
+    closed = fragment.replace(REAL_CODEX_CONTENT_FILTER_LINE, "--------\n" + REAL_CODEX_CONTENT_FILTER_LINE, 1)
+    assert _rollout_event_kind(tmp_path, closed, root) == "provider-content-filter"
+
+
+def test_content_filter_r5_a1_session_id_parser_matches_an_exact_oracle_on_generated_headers(tmp_path):
+    # differential test (class: parser contract): generated line sequences against _oracle_stderr_session_id above.
+    import random
+    rng = random.Random(20261204)
+    sids = ["01a1fd53-87c0-7263-acef-538460993546", "01a22d27-0000-7000-8000-00000000abcd"]
+    pool = ["--------", "--------", "session id: " + sids[0], "session id: " + sids[1], "session id: NOT-AN-ID",
+            "Session id: " + sids[0], "workdir: C:\\x", "model: m", "user", "ERROR: flagged", "", "  --------  ",
+            "session id: " + sids[0] + " "]
+    cases = []
+    for _ in range(300):
+        n = rng.randint(0, 8)
+        lines = [rng.choice(pool) for _ in range(n)]
+        if rng.random() < 0.1:
+            lines = ["x"] * rng.randint(30, 44) + lines
+        cases.append(rng.choice(["\n", "\r\n"]).join(lines))
+    (tmp_path / "gen-cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    cmd = (f". '{REFUSAL_HELPER}'; "
+           f"$c = Get-Content -Raw -Encoding utf8 '{tmp_path / 'gen-cases.json'}' | ConvertFrom-Json -NoEnumerate; "
+           "$o = foreach ($t in $c) { [string](Get-CodexStderrSessionId -Text ([string]$t)) }; "
+           "ConvertTo-Json -Compress -InputObject @($o)")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr + out.stdout
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert len(got) == len(cases)
+    bad = [(c, g, _oracle_stderr_session_id(c)) for c, g in zip(cases, got) if (g or None) != _oracle_stderr_session_id(c)]
+    assert not bad, bad[:3]
+
+
+def test_content_filter_r5_h1_the_public_timeout_override_never_exceeds_the_environment_ceiling(tmp_path):
+    # sol r4 hardening: MLV_ROLLOUT_LOOKUP_TIMEOUT_MS lowers the lookup deadline; an explicit -TimeoutMs may lower it
+    # further but never raise it past that ceiling.
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    pid_file = tmp_path / "child.pid"
+    hang = f"[IO.File]::WriteAllText('{pid_file}', [string]$PID); Start-Sleep -Seconds 120"
+    kind, ms, alive = _rollout_event_kind_child(tmp_path, stderr, root, prelude=hang, timeout_ms=600000, env_timeout_ms=3000)
+    assert kind is None, kind
+    assert 3000 <= ms < 3000 + 4000, ms
+    assert alive == "False", alive
 
 
 _BOUNDED_CHILD_TERMINATION_PS = r"""

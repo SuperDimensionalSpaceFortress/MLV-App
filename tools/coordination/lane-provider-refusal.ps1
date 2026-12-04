@@ -900,12 +900,18 @@ function Get-LaneLocalPathState {
 function Get-CodexStderrSessionId {
     param([AllowEmptyString()][AllowNull()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $null }
-    $rules = 0; $n = 0
+    # r5 (sol r4 blocker, PRF-01): the id is trusted only when the header block is COMPLETE, i.e. closed by the second rule.
+    # A header-shaped fragment (tool text, a truncated stderr) with an id line and no closing rule reads null, as does a
+    # block that names two id lines (ambiguous).
+    $rules = 0; $n = 0; $ids = New-Object System.Collections.Generic.List[string]
     foreach ($l in @(Split-LaneLines -Text $Text)) {
         if (++$n -gt 40) { return $null }
         $t = $l.Trim()
-        if (Test-LaneOrdinalEq $t '--------') { if (++$rules -ge 2) { return $null }; continue }
-        if ($rules -eq 1 -and $t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { return $Matches[1] }
+        if (Test-LaneOrdinalEq $t '--------') {
+            if (++$rules -ge 2) { if ($ids.Count -eq 1) { return $ids[0] } else { return $null } }
+            continue
+        }
+        if ($rules -eq 1 -and $t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $ids.Add($Matches[1]) }
     }
     return $null
 }
@@ -1116,7 +1122,7 @@ function Get-CodexRolloutProviderEventKind {
         [AllowEmptyString()][AllowNull()][string]$Text,   # the run's stderr (its header carries the session id)
         [Parameter(Mandatory)][datetime]$NotBefore,       # the runner's own start; a session a day older is not this run
         [AllowEmptyString()][AllowNull()][string]$Answer = '',  # the answer Get-ProviderRefusal judges: one means no lookup
-        [int]$TimeoutMs = 0,                              # 0: Get-LaneRolloutLookupTimeoutMs (15 s unless lowered)
+        [int]$TimeoutMs = 0,                              # 0: the ceiling; > 0 lowers it, never raises it
         [string]$TestChildPrelude = ''                    # test seam only: PowerShell run in the child before the lookup
     )
     # A2: look only when the event could change the verdict -- a NO-ANSWER kind is never read beside an answer, and never
@@ -1141,7 +1147,9 @@ function Get-CodexRolloutProviderEventKind {
         if ($root.StartsWith('\\') -or $root.StartsWith('//') -or -not [System.IO.Path]::IsPathFullyQualified($root)) { return $null }
         $helper = $script:LANE_PROVIDER_REFUSAL_SCRIPT
         if ([string]::IsNullOrEmpty($helper)) { return $null }
-        $deadline = if ($TimeoutMs -gt 0) { $TimeoutMs } else { Get-LaneRolloutLookupTimeoutMs }
+        # r5 (sol r4 hardening): an explicit -TimeoutMs may only LOWER the environment-selected ceiling, never raise it.
+        $ceiling = Get-LaneRolloutLookupTimeoutMs
+        $deadline = if ($TimeoutMs -gt 0) { [Math]::Min($TimeoutMs, $ceiling) } else { $ceiling }
         $exe = [Environment]::ProcessPath
         if ([string]::IsNullOrEmpty($exe) -or [System.IO.Path]::GetFileNameWithoutExtension($exe) -notin @('pwsh')) {
             $exe = Join-Path $PSHOME 'pwsh.exe'
