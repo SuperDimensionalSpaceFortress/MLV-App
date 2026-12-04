@@ -3081,12 +3081,13 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
     return 2;
 }
 
+/* r5 (opus key3 B1): the rule (dng.h), compiled on every host. Bytes decide before the link count: a second name given to
+ * the partial by another process raises the count too, so a risen count never outweighs different bytes. */
 int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, int source_same)
 {
-    (void)bytes_same;
-    (void)links_rose;
-    (void)source_same;
-    return number_same == 1 ? 0 : 2;
+    if(number_same == 1 || bytes_same == 1) return 0;
+    if(bytes_same == 0) return 2;
+    return links_rose == 1 && source_same == 1 ? 0 : 2;
 }
 
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
@@ -3354,7 +3355,17 @@ static int dng_fd_identity(int fd, unsigned long long * id_volume, unsigned long
     return 0;
 #endif
 }
+#if !defined(_WIN32) && !defined(__WIN32)
+/* r5 (fable B1): the identity of the held file `fd` read again (kept as it was when that fails or fd is -1). Used after
+ * each of this writer's own renames and writes: some file systems make the number out of the start cluster or the
+ * directory slot, so it changes then, and an older number would not match the writer's own file any more. */
+static void dng_refresh_identity(int fd, unsigned long long * id_volume, unsigned long long * id_file)
+{
+    if(fd >= 0) (void)dng_fd_identity(fd, id_volume, id_file);
+}
+#endif
 static int dng_name_identity(const char * path, unsigned long long * id_volume, unsigned long long * id_file);
+static int dng_fd_names_and_size(int fd, long * links, long long * size);
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file);
 static void dng_seam_add_name(const char * existing, const char * new_name); /* r4 B1: called above its definition */
 
@@ -3587,6 +3598,96 @@ static int dng_move_file_w(const wchar_t * from_w, const wchar_t * to_w, int rep
 }
 #endif
 
+#if !defined(_WIN32) && !defined(__WIN32)
+/* r5 (opus key3 B1): flags that open a file only to compare its bytes: never through a symbolic link, and never waiting
+ * for the other end of a FIFO */
+#if defined(O_NOFOLLOW) && defined(O_NONBLOCK)
+#define DNG_OPEN_COMPARE_FLAGS (O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+#elif defined(O_NOFOLLOW)
+#define DNG_OPEN_COMPARE_FLAGS (O_RDONLY | O_NOFOLLOW)
+#else
+#define DNG_OPEN_COMPARE_FLAGS O_RDONLY
+#endif
+static int dng_open_for_compare(const char * path)
+{
+    const int fd = open(path, DNG_OPEN_COMPARE_FLAGS);
+    if(fd >= 0 || errno != ENAMETOOLONG) return fd;
+    int dirfd = -1;
+    const char * leaf = NULL;
+    if(dng_open_dir_of(path, &dirfd, &leaf)) return -1;
+    const int at_fd = openat(dirfd, leaf, DNG_OPEN_COMPARE_FLAGS);
+    dng_close_dir(dirfd);
+    return at_fd;
+}
+
+/* r5: reads up to `size` bytes at `offset`, all of them unless the file ends first; the count, or -1 on an error */
+static long long dng_read_at(int fd, unsigned char * data, size_t size, long long offset)
+{
+    size_t done = 0;
+    while(done < size)
+    {
+        const ssize_t got = pread(fd, data + done, size - done, (off_t)(offset + (long long)done));
+        if(got < 0 && errno == EINTR) continue;
+        if(got < 0) return -1;
+        if(got == 0) break;
+        done += (size_t)got;
+    }
+    return (long long)done;
+}
+
+/* r5 (opus key3 B1): whether the bytes of `path` are the held file's: 1 equal, 0 different (or `path` is not a regular
+ * file), -1 when either cannot be read. Sizes are not asked: both files are read to their ends. */
+static int dng_name_has_bytes_of(const char * path, int held_fd)
+{
+    if(held_fd < 0) return -1;
+    const int fd = dng_open_for_compare(path);
+    if(fd < 0) return -1;
+    int same = -1;
+    struct stat st;
+    const size_t buffer_bytes = (size_t)1 << 16;
+    unsigned char * buffer = (unsigned char*)malloc(2 * buffer_bytes);
+    if(buffer && fstat(fd, &st) == 0)
+    {
+        if(!S_ISREG(st.st_mode)) same = 0;
+        else
+        {
+            (void)fsync(held_fd); /* a network drive: the bytes are on the server before the other name is read */
+            for(long long offset = 0; same == -1; offset += (long long)buffer_bytes)
+            {
+                const long long held_got = dng_read_at(held_fd, buffer, buffer_bytes, offset);
+                const long long got = dng_read_at(fd, buffer + buffer_bytes, buffer_bytes, offset);
+                if(held_got < 0 || got < 0) break;
+                if(got != held_got || memcmp(buffer, buffer + buffer_bytes, (size_t)got) != 0) same = 0;
+                else if((size_t)got < buffer_bytes) same = 1;
+            }
+        }
+    }
+    free(buffer);
+    close(fd);
+    return same;
+}
+
+/* r5 (opus key3 B1): whether `to`, just published from `from`, is this writer's file (dngPublishedFinalOutcome): 0 or 2.
+ * Read on the held descriptor where it is readable, otherwise on `from`, while that still has this file's number. */
+static int dng_published_outcome(const char * from, const char * to, int held_fd, unsigned long long from_volume,
+                                 unsigned long long from_file, int number_same, int links_rose)
+{
+    if(number_same == 1) return 0;
+    unsigned long long volume = 0, file = 0;
+    const int source_id = dng_name_identity(from, &volume, &file);
+    const int source_same = source_id < 0 ? -1 : (source_id == 0 && volume == from_volume && file == from_file);
+    int bytes_same = dng_name_has_bytes_of(to, held_fd);
+    if(bytes_same < 0 && source_same == 1)
+    {
+        const int source_fd = dng_open_for_compare(from);
+        if(source_fd >= 0 && dng_fd_identity(source_fd, &volume, &file) == 0 && volume == from_volume && file == from_file)
+            bytes_same = dng_name_has_bytes_of(to, source_fd);
+        if(source_fd >= 0) close(source_fd);
+    }
+    return dngPublishedFinalOutcome(number_same, bytes_same, links_rose, source_same);
+}
+#endif
+
 /* r7 (adversary dea6e562 A1): gives `from` the name `to` only when nothing is named `to`. r2 (adversary 5d26a69f A1):
  * on success `from` no longer names the file on every path (POSIX: the link's old name is removed here; a no-replace
  * rename or the Windows move consumed it), so the caller removes nothing by that name: once it is free, another writer
@@ -3611,12 +3712,17 @@ static int dng_move_file_w(const wchar_t * from_w, const wchar_t * to_w, int rep
  * it and is removed again (that file keeps `from`); otherwise `to` is left, since it may be a final another writer
  * published meanwhile. The gap that stays needs a same-user rename of this writer's tokened name between two calls, and
  * the frame fails then too. FAT and exFAT make a file id out of the directory slot, so a swap into the same slot cannot
- * be told apart there. */
+ * be told apart there.
+ * r5 (opus key3 B1): some drives give each name of one file its own number (sshfs, SMB noserverino), so on POSIX a `to`
+ * whose number differs is not refused for that alone: dng_published_outcome asks the bytes and the link count, and only a
+ * `to` those do not show to be this file answers 2. held_fd is the caller's descriptor of this file (POSIX; -1 = none).
+ * r5 (fable B1): its number is read again on held_fd before each comparison. */
 static int dng_publish_no_clobber(const char * from, const char * to, unsigned long long from_volume,
-                                  unsigned long long from_file)
+                                  unsigned long long from_file, int held_fd)
 {
     if(dng_replace_failure_stage == 5) return 3; /* test seam: no hard links and no atomic no-replace rename */
 #if defined(_WIN32) || defined(__WIN32)
+    (void)held_fd; /* the move is by handle and gives one file one name, so nothing is read back */
     wchar_t * from_w = dng_long_path_w(from, NULL);
     wchar_t * to_w = dng_long_path_w(to, NULL);
     int ret = 2;
@@ -3630,7 +3736,11 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     free(to_w);
     return ret;
 #else
+    long links_before = -1, links_after = -1;
+    long long held_size = -1;
+    dng_refresh_identity(held_fd, &from_volume, &from_file);
     if(!dng_name_is_file(from, from_volume, from_file)) return 2; /* r4: nothing changed */
+    const int have_links = held_fd >= 0 && dng_fd_names_and_size(held_fd, &links_before, &held_size) == 0;
     if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27)
         dng_seam_add_name(from, from); /* test seam: another process takes the name `from` right before the link */
     int linked = link(from, to);
@@ -3654,14 +3764,20 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     if(linked == 0)
     {
         unsigned long long to_volume = 0, to_file = 0, left_volume = 0, left_file = 0;
-        if(dng_name_identity(to, &to_volume, &to_file) != 0) return 2; /* r4: not shown to be this file */
+        const int to_id = dng_name_identity(to, &to_volume, &to_file);
+        if(to_id == 1) return 2; /* r4: another process took the final away again */
         if(dng_replace_failure_stage == 26 || dng_replace_failure_stage == 27)
             to_file++; /* test seam: the final reports a file number of its own */
-        if(to_volume != from_volume || to_file != from_file)
+        dng_refresh_identity(held_fd, &from_volume, &from_file);
+        const int links_rose = !have_links || dng_fd_names_and_size(held_fd, &links_after, &held_size) != 0
+                                   ? -1 : links_after > links_before;
+        const int number_same = to_id != 0 ? -1 : (to_volume == from_volume && to_file == from_file);
+        if(dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, links_rose) != 0)
         {
             /* r4 (sol B2): another file was linked, or another writer replaced `to` since; only a file that still has
              * the name `from` was linked here */
-            if(dng_name_identity(from, &left_volume, &left_file) == 0 && left_volume == to_volume && left_file == to_file)
+            if(to_id == 0 && dng_name_identity(from, &left_volume, &left_file) == 0 && left_volume == to_volume
+               && left_file == to_file)
                 dng_remove_name_of_file(to, to_volume, to_file);
             return 2;
         }
@@ -3682,9 +3798,15 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
          * otherwise the typed refusal (3); checking the name's absence before a replacing rename left a window in
          * which another writer's final was clobbered. */
         const int renamed = dng_rename_noreplace(from, to);
-        /* r4 (sol B2): read back; a file that is not this one is left, the rename gave it its only name */
-        if(renamed == 0 && !dng_name_is_file(to, from_volume, from_file)) return 2;
-        return renamed;
+        if(renamed != 0) return renamed;
+        /* r4 (sol B2): read back; a file that is not this one is left, the rename gave it its only name. r5: the number
+         * is read again after the rename, and a different one alone does not refuse (a rename raises no link count) */
+        unsigned long long to_volume = 0, to_file = 0;
+        const int to_id = dng_name_identity(to, &to_volume, &to_file);
+        if(to_id == 1) return 2;
+        dng_refresh_identity(held_fd, &from_volume, &from_file);
+        const int number_same = to_id != 0 ? -1 : (to_volume == from_volume && to_file == from_file);
+        return dng_published_outcome(from, to, held_fd, from_volume, from_file, number_same, -1);
     }
     return 2;
 #endif
@@ -3947,8 +4069,11 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
  * that it is off this file (absent, or another file) ends with 0; at most 8 tries, then 1. r3 (A2): the aside's removal
  * is checked (dng_remove_name_of_file); while the aside still names this file the answer is 1. */
 static int dng_take_final_name_off_file(const char * dng_filename, const char * aside, unsigned long long id_volume,
-                                        unsigned long long id_file, int * was_this_file)
+                                        unsigned long long id_file, intptr_t held, int * was_this_file)
 {
+    /* r5 (fable B1): `held` is the caller's pin of this file (POSIX a descriptor, Windows a HANDLE; -1 = none). The number
+     * is read again on it after this function's own rename, which changes it where it is made out of the directory slot
+     * (FAT, exFAT): the moved file would otherwise read as another writer's final and be put back under the final's name */
     *was_this_file = 0;
     for(int attempt = 0; attempt < 8; attempt++)
     {
@@ -3967,11 +4092,13 @@ static int dng_take_final_name_off_file(const char * dng_filename, const char * 
         const int moved = final_w && aside_w && MoveFileExW(final_w, aside_w, 0);
         free(final_w);
         free(aside_w);
+        if(moved && held != (intptr_t)INVALID_HANDLE_VALUE) (void)dng_handle_identity((HANDLE)held, &id_volume, &id_file);
 #else
         /* r2 (adversary d7fb14c2 A2): an atomic no-replace rename only, never a replacing one: the aside name was freed,
          * so another writer may have created a file under it meanwhile, and that file is never overwritten. Where none
          * exists (or the name is taken) the final's name stays, and the commit never reports it removed. */
         const int moved = dng_rename_noreplace(dng_filename, aside) == 0;
+        dng_refresh_identity((int)held, &id_volume, &id_file);
 #endif
         if(!moved) return 1;
         unsigned long long moved_volume = 0, moved_file = 0;
@@ -3985,7 +4112,7 @@ static int dng_take_final_name_off_file(const char * dng_filename, const char * 
             if(dng_remove_name_of_file(aside, id_volume, id_file) != 0) return 1;
         }
         else if(moved_id != 0) return 1; /* r4 (fable, opus): the aside may still be this file, and then is not shown off */
-        else if(dng_publish_no_clobber(aside, dng_filename, moved_volume, moved_file) == 0)
+        else if(dng_publish_no_clobber(aside, dng_filename, moved_volume, moved_file, -1) == 0)
         {
             /* another writer's final, published in between: back under its name, which consumed the aside name (r2,
              * adversary 5d26a69f A1: never removed again, it may already be another writer's) */
@@ -4139,6 +4266,24 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         /* r3 (adversary 7c02dc03 A1): the reservation's identity, read on its handle */
         unsigned long long reserve_volume = 0, reserve_file = 0;
         const int have_reserve_id = dng_fd_identity(reserve_fd, &reserve_volume, &reserve_file) == 0;
+        int reserve_pin = reserve_fd;
+#if defined(O_PATH) && defined(O_NOFOLLOW)
+        /* r5 (opus key3 H1): an SMB server refuses a rename over a file that is open there. An O_PATH descriptor pins the
+         * reservation without opening it on the server, so the real one is closed before the rename, as the base did.
+         * Where that cannot be had (no O_PATH, as on macOS, or a path too long) the reservation stays open as in r4. */
+        if(have_reserve_id)
+        {
+            unsigned long long path_volume = 0, path_file = 0;
+            const int path_pin = open(aside, O_PATH | O_NOFOLLOW);
+            if(path_pin >= 0 && dng_fd_identity(path_pin, &path_volume, &path_file) == 0 && path_volume == reserve_volume
+               && path_file == reserve_file)
+            {
+                close(reserve_fd);
+                reserve_pin = path_pin;
+            }
+            else if(path_pin >= 0) close(path_pin);
+        }
+#endif
         /* r4 (class of sol B3): the rename replaces whatever the aside name is, so it runs only while that is this
          * writer's reservation, held open so its identity stays its own (one gap between the check and the rename stays,
          * as for an unlink) */
@@ -4150,7 +4295,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         }
         if(!moved && have_reserve_id) /* this writer's own empty reservation, only while the name still names it */
             dng_remove_name_of_file(aside, reserve_volume, reserve_file);
-        close(reserve_fd);
+        close(reserve_pin);
         if(moved) break;
         if(rename_errno == ENOENT) vanished = 1;
         else break;
@@ -4162,6 +4307,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         free(aside);
         return vanished ? -1 : 1; /* nothing was moved: the final is untouched */
     }
+    /* r5 (fable B1): read again after the rename, as Windows does above */
+    dng_refresh_identity(pin, &file_volume, &file_id);
 #endif
     if(dng_replace_failure_stage == 24) /* test seam: another process takes the aside name right after the move */
         dng_seam_add_name(aside, aside);
@@ -4182,8 +4329,10 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         fd = -1;
     }
 #else
+    int restore_is_own_file = 1;
     if(!dng_name_is_file(aside, file_volume, file_id))
     {
+        restore_is_own_file = 0;
         /* r4: the aside is not the file that was opened, so it is not written. When that file has no name left, another
          * writer replaced it with its own final, which was the one moved: it goes back (below). Otherwise another
          * process put its own file under the aside name, and that file is left there. */
@@ -4284,6 +4433,13 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
 #else
     if(fd >= 0 && close(fd) != 0) failed = 1;
 #endif
+    /* r5 (fable B1): the number is read again on the pin after the truncation and the writes, which change it where it is
+     * made out of the start cluster (a FAT driver); the comparisons below would take the writer's own file for another */
+#if defined(_WIN32) || defined(__WIN32)
+    (void)dng_handle_identity(pin, &file_volume, &file_id);
+#else
+    dng_refresh_identity(pin, &file_volume, &file_id);
+#endif
     /* 3: put the file back under the final's name */
     int restore_refused = 0;
     int final_name_left = 0; /* r1 (adversary 2a283ffb A3) */
@@ -4297,9 +4453,12 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
 #else
         /* r4 (class of sol B2): checked before, so another process's file is not renamed over the final, and read back
          * after, so only this file under the final's name is success */
-        if(!dng_name_is_file(aside, file_volume, file_id) || dng_rename_partial(aside, dng_filename) != 0
-           || !dng_name_is_file(dng_filename, file_volume, file_id))
-            failed = 1;
+        if(!dng_name_is_file(aside, file_volume, file_id) || dng_rename_partial(aside, dng_filename) != 0) failed = 1;
+        else
+        {
+            dng_refresh_identity(pin, &file_volume, &file_id); /* r5 (fable B1): after the rename */
+            if(!dng_name_is_file(dng_filename, file_volume, file_id)) failed = 1;
+        }
 #endif
         /* the bytes are new: after a failure the final's name stays absent, resume redoes it. r3 (adversary 7c02dc03 A1):
          * the aside is removed only while it still names this file. r4: asked after a success too (POSIX rename does
@@ -4321,7 +4480,8 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
          * on every damaged failure, not only after a second name was counted (a link can follow the last count). */
         int final_was_this_file = 0;
         if(aside_left
-           || dng_take_final_name_off_file(dng_filename, aside, file_volume, file_id, &final_was_this_file) != 0)
+           || dng_take_final_name_off_file(dng_filename, aside, file_volume, file_id, (intptr_t)pin, &final_was_this_file)
+                  != 0)
             final_name_left = 1;
         if(final_was_this_file) has_other_names = 1;
     }
@@ -4331,7 +4491,13 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
         /* 0 consumed the aside name (r2); 4 (r3, adversary b8af20ff A2): the old final is back but the aside still names
          * it; the frame fails here anyway (failed is set) and the aside is not removed again. r4: only the file moved
          * aside is put back, never another process's file under the aside name (2, nothing changed) */
-        const int restored = dng_publish_no_clobber(aside, dng_filename, restore_volume, restore_file);
+#if defined(_WIN32) || defined(__WIN32)
+        const int held_fd = -1;
+#else
+        /* r5: the pin holds this final's own file, not another writer's that was moved in its place (checked above) */
+        const int held_fd = restore_is_own_file ? pin : -1;
+#endif
+        const int restored = dng_publish_no_clobber(aside, dng_filename, restore_volume, restore_file, held_fd);
         /* DNG-PUBLISH-RACE-HARDEN-1 (adversary 646e6838 A1): no atomic no-replace publication here: the aside keeps
          * the old bytes under this writer's tokened name rather than risk replacing a final published meanwhile */
         if(restored == 3) restore_refused = 1;
@@ -4377,6 +4543,9 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
     if(partial_pin < 0) have_partial_id = 0;
 #endif
     if(fflush(open_partial) != 0 || ferror(open_partial)) ret = 1;
+#if !defined(_WIN32) && !defined(__WIN32)
+    dng_refresh_identity(partial_pin, &partial_volume, &partial_file); /* r5 (fable B1): after the last write */
+#endif
     /* r4 (sol B3, adversary 2d3ca47a A3): with no identity no name can be shown to be this file: nothing is published or
      * removed, and the outcome says that the partial is left */
     if(!have_partial_id) ret = DNG_COMMIT_PARTIAL_LEFT;
@@ -4437,7 +4606,12 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
             dng_seam_add_name(partial_filename, partial_filename);
         if(dng_replace_failure_stage == 23) /* test seam: another writer publishes its final first */
             dng_seam_add_name(NULL, dng_filename);
-        const int published = dng_publish_no_clobber(partial_filename, dng_filename, partial_volume, partial_file);
+#if defined(_WIN32) || defined(__WIN32)
+        const int held_fd = -1;
+#else
+        const int held_fd = partial_pin;
+#endif
+        const int published = dng_publish_no_clobber(partial_filename, dng_filename, partial_volume, partial_file, held_fd);
         if(dng_replace_failure_stage == 23) /* test seam: then another process takes the closed partial's name */
             dng_seam_add_name(partial_filename, partial_filename);
         if(published == 1) continue; /* a final appeared: replace it in its own file */
@@ -4455,6 +4629,9 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
      * again (another writer may hold it by then); otherwise the partial goes */
     /* r3 (adversary 7c02dc03 A1): only while the name still names this writer's partial. r4 (sol B3): with no identity it
      * is left; (adversary 8b16bb02 A4): a frame whose partial cannot be shown gone is not reported as success */
+#if !defined(_WIN32) && !defined(__WIN32)
+    dng_refresh_identity(partial_pin, &partial_volume, &partial_file); /* r5 (fable B1) */
+#endif
     if(!partial_consumed && have_partial_id
        && dng_remove_name_of_file(partial_filename, partial_volume, partial_file) != 0 && ret == 0)
         ret = DNG_COMMIT_PARTIAL_LEFT;
