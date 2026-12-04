@@ -1,0 +1,391 @@
+/*!
+ * \file PlaybackAvSyncPolicy.h
+ * \brief PLAYBACK-AV-SYNC-CONTINUOUS-1: continuous audio/video drift correction while playing (pure, header-only).
+ *
+ * Audio only plays with Drop Frame Mode ON. After the audio start (StartEngine::sync) the audible content is
+ * frameMs(anchorFrame) + (now - anchorPresentMs), where (anchorFrame, anchorPresentMs) is the present the consumer in
+ * finishPresentedFrame handed to syncAndPlay. The video timeline does NOT keep wall time: while a frame is still drawing
+ * the next tick is cut down to one frame period (playback_native_pace::shapedTickTimeDiffMs, hadPendingAdvance) and the
+ * pace guard carries at most one frame of credit (NativePaceGuard::spend, kMaxCarryFrames). So every render stall (the
+ * warm-up of a new quality, an Auto quality change, a scale change, a sustained under-pace) is forfeited by the video
+ * while the audio runs on: the owner hears the audio drift ahead of the picture.
+ *
+ * At every present (before the audio consumer, so a resync it asks for is applied in the same present, and before the
+ * tick that follows it) the Controller measures the drift = audio timeline - frameMs(displayFrame) (positive: the video
+ * is late) against a threshold of 1.5 frames (45 ms floor, so frame truncation and present jitter never trigger it):
+ *  - video late  -> CatchUpVideo: the next drop-frame tick adds the missing frames to its request INSIDE the pace guard's
+ *                   grant (the guard stays the ceiling; it is never bypassed), so the timeline jumps to where the audio is.
+ *  - video ahead -> ResyncAudio: the audio is re-sought to the present frame (requestPlaybackAudioSync, the conform-gated
+ *                   sole writer of m_tryToSyncAudio; the consumer applies it with its duplicate-sync memo).
+ *  - catch-ups that do not take effect (kMaxIneffectiveCatchUps in a row) -> ResyncAudio, cause Ineffective.
+ * Every ResyncAudio is rate limited (kMinAudioResyncIntervalMs, and at most kStormMaxAudioResyncs per kStormWindowMs);
+ * a refused one is Suppressed. Nothing here reads the audio thread: the audio clock is the wall-clock anchor only.
+ *
+ * MLVAPP_PLAYBACK_AV_SYNC: "0" off, "1" on everywhere, unset (or anything else) on interactively and off under automation
+ * pacing isolation. Off in legacy audio mode (MLVAPP_PLAYBACK_AUDIO_SYNC_LEGACY=1: its re-seek blocks the GUI thread).
+ */
+
+#ifndef PLAYBACKAVSYNCPOLICY_H
+#define PLAYBACKAVSYNCPOLICY_H
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+namespace playback_av_sync
+{
+
+inline constexpr double kThresholdFrames = 1.5;
+inline constexpr double kMinThresholdMs = 45.0;
+inline constexpr double kHysteresisFraction = 0.5;
+inline constexpr double kMaxCatchUpMs = 2000.0;
+inline constexpr int kMaxIneffectiveCatchUps = 3;
+/*! Must stay above playback_audio_start::kDuplicateSyncWindowMs (static_assert in test_playback_av_sync_policy.cpp):
+ *  two resyncs closer than the memo window at one frame would be folded into one by the consumer. */
+inline constexpr double kMinAudioResyncIntervalMs = 500.0;
+inline constexpr double kStormWindowMs = 2000.0;
+inline constexpr int kStormMaxAudioResyncs = 3;
+inline constexpr double kSettleTimeoutFrames = 4.0;
+inline constexpr double kWarmupWindowMs = 2000.0;
+inline constexpr double kStallGapFrames = 4.0;
+inline constexpr double kStallGapFloorMs = 150.0;
+inline constexpr double kCatchUpLogIntervalMs = 1000.0;
+
+inline bool fpsUsable( double fps ) { return std::isfinite( fps ) && fps > 0.0; }
+
+/*! 1.5 frame periods, never under 45 ms. 0 for a fps that is not finite and positive (ineligible). */
+inline double thresholdMs( double fps )
+{
+    if( !fpsUsable( fps ) ) return 0.0;
+    const double t = kThresholdFrames * 1000.0 / fps;
+    return t > kMinThresholdMs ? t : kMinThresholdMs;
+}
+
+inline double frameMs( double frame, double fps ) { return frame * 1000.0 / fps; }
+
+/*! The audio content audible at \a nowMs after a sync anchored at (\a anchorFrame, \a anchorPresentMs). */
+inline double audioTimelineMs( int anchorFrame, double anchorPresentMs, double nowMs, double fps )
+{
+    return frameMs( static_cast<double>( anchorFrame ), fps ) + ( nowMs - anchorPresentMs );
+}
+
+/*! audio - picture at \a nowMs; positive = the video is late. */
+inline double driftMs( int anchorFrame, double anchorPresentMs, double nowMs, int displayFrame, double fps )
+{
+    return audioTimelineMs( anchorFrame, anchorPresentMs, nowMs, fps ) - frameMs( static_cast<double>( displayFrame ), fps );
+}
+
+/*! MLVAPP_PLAYBACK_AV_SYNC (\a envValue, null when unset), resolved once at startup. */
+inline bool enabledFor( const char *envValue, bool automationPacingIsolated, bool legacyAudio )
+{
+    if( legacyAudio ) return false;
+    if( envValue && std::strcmp( envValue, "0" ) == 0 ) return false;
+    if( envValue && std::strcmp( envValue, "1" ) == 0 ) return true;
+    return !automationPacingIsolated;
+}
+
+/*! An fps override (playback fps != the clip's) is out of scope: the audio runs at the clip's rate. */
+inline bool fpsMatchesFor( double playbackFps, double mlvFps )
+{
+    return fpsUsable( mlvFps ) && std::isfinite( playbackFps )
+        && std::fabs( playbackFps - mlvFps ) <= 1e-3 * mlvFps;
+}
+
+struct Eligibility
+{
+    bool enabled = false;
+    bool playing = false;
+    bool audioOutput = false;
+    bool dropFrame = false;
+    bool conformAllowsAudio = false;
+    bool clipHasAudio = false;
+    bool syncPending = false;
+    bool fpsMatches = false;
+};
+
+inline bool eligible( const Eligibility &e )
+{
+    return e.enabled && e.playing && e.audioOutput && e.dropFrame && e.conformAllowsAudio && e.clipHasAudio
+        && !e.syncPending && e.fpsMatches;
+}
+
+enum class Action { None, CatchUpVideo, ResyncAudio, Suppressed };
+enum class Cause { None, QualityChange, Stall, Warmup, Underpace, AudioBehind, Ineffective };
+
+inline const char *actionName( Action a )
+{
+    switch( a )
+    {
+    case Action::CatchUpVideo: return "catch_up_video";
+    case Action::ResyncAudio: return "resync_audio";
+    case Action::Suppressed: return "suppressed";
+    case Action::None: break;
+    }
+    return "none";
+}
+
+inline const char *causeName( Cause c )
+{
+    switch( c )
+    {
+    case Cause::QualityChange: return "quality_change";
+    case Cause::Stall: return "stall";
+    case Cause::Warmup: return "warmup";
+    case Cause::Underpace: return "underpace";
+    case Cause::AudioBehind: return "audio_behind";
+    case Cause::Ineffective: return "ineffective";
+    case Cause::None: break;
+    }
+    return "none";
+}
+
+struct Decision
+{
+    Action action = Action::None;
+    Cause cause = Cause::None;
+    double driftMs = 0.0;
+    double thresholdMs = 0.0;
+    double catchUpFrames = 0.0;
+};
+
+class Controller
+{
+public:
+    /*! The consumer applied a sync at this present: the audio now plays frameMs( \a frame ) at \a presentMs. Ends any
+     *  correction in progress (its drift was measured against the old anchor). */
+    void anchor( int frame, double presentMs )
+    {
+        m_anchorValid = frame >= 0 && std::isfinite( presentMs );
+        m_anchorFrame = frame;
+        m_anchorMs = presentMs;
+        resetCorrection();
+    }
+
+    /*! The audio stopped, the clip changed, or Play toggled: there is no audio clock to follow. Clears the pending
+     *  catch-up, the settle latch, the excursion and the storm ring. */
+    void clearAnchor()
+    {
+        m_anchorValid = false;
+        resetCorrection();
+        m_stormCount = 0;
+        m_lastResyncValid = false;
+        m_lastPresentValid = false;
+        m_discontinuity = Cause::None;
+    }
+
+    bool anchorValid() const { return m_anchorValid; }
+    int anchorFrame() const { return m_anchorFrame; }
+    double anchorMs() const { return m_anchorMs; }
+
+    /*! A known render discontinuity (Auto quality, scale or quality mode change): labels the next present's action. */
+    void noteDiscontinuity( Cause cause ) { m_discontinuity = cause; }
+
+    Decision onPresent( const Eligibility &e, int displayFrame, double timelinePos, double nowMs, double fps )
+    {
+        return Decision();   // RED stub (commit 1): the drift check is not implemented yet
+        Decision d;
+        if( !eligible( e ) || !m_anchorValid || !fpsUsable( fps ) || !std::isfinite( nowMs )
+         || !std::isfinite( timelinePos ) )
+        {
+            m_excursion = false;
+            return d;
+        }
+        const double periodMs = 1000.0 / fps;
+        const double t = thresholdMs( fps );
+        const double drift = driftMs( m_anchorFrame, m_anchorMs, nowMs, displayFrame, fps );
+        if( !std::isfinite( drift ) )
+        {
+            m_excursion = false;
+            return d;
+        }
+        d.thresholdMs = t;
+        d.driftMs = drift;
+
+        const double gapMs = m_lastPresentValid ? nowMs - m_lastPresentMs : 0.0;
+        m_lastPresentValid = true;
+        m_lastPresentMs = nowMs;
+        const bool qualityFlag = m_discontinuity == Cause::QualityChange;
+        m_discontinuity = Cause::None;
+
+        // A catch-up no tick took (an early-return tick: the paced or pinned hold), or one taken by a tick that never
+        // reported back, is dropped after kSettleTimeoutFrames periods; it stays counted as ineffective.
+        if( ( m_pendingFrames > 0.0 || m_taken ) && nowMs - m_pendingSinceMs >= kSettleTimeoutFrames * periodMs )
+        {
+            m_pendingFrames = 0.0;
+            m_taken = false;
+        }
+        if( m_settling )
+        {
+            if( displayFrame >= static_cast<int>( std::floor( m_settlePos + 1e-9 ) ) )
+            {
+                // Took effect unless the drift still GREW by half a frame or more since it was asked for (the count was
+                // raised then). Under a sustained render latency of L frames the pace guard (one frame of carry, the
+                // startup wait not owed) floors the picture at about L - 1 frames behind: a catch-up that holds the line
+                // there did its job, and an audio resync would only restart the same floor.
+                if( drift < m_pendingIssueDriftMs + 0.5 * periodMs ) m_ineffective = 0;
+                m_settling = false;
+            }
+            else if( nowMs - m_settleAppliedMs >= kSettleTimeoutFrames * periodMs )
+            {
+                m_settling = false;   // never landed: stays counted
+            }
+        }
+
+        if( std::fabs( drift ) < t * kHysteresisFraction )
+        {
+            m_excursion = false;
+            m_ineffective = 0;
+            return d;
+        }
+        // The hysteresis band [T/2, T): no new excursion starts there, but a late-video excursion already open keeps
+        // catching up until the drift is back under T/2. Stopping at T instead leaves every other tick of a sustained
+        // under-pace with no catch-up, and the guard forfeits that tick's leftover credit: the drift creeps up again.
+        if( std::fabs( drift ) < t && !( m_excursion && drift > 0.0 ) ) return d;
+        if( drift <= -t ) return resync( d, Cause::AudioBehind, nowMs );
+
+        // the video is late by a threshold or more, or inside an open excursion
+        m_excursion = true;
+        const Cause cause = classify( qualityFlag, gapMs, nowMs, periodMs );
+        if( m_pendingFrames > 0.0 || m_taken || m_settling ) return d;   // never a second correction in flight
+        if( m_ineffective >= kMaxIneffectiveCatchUps ) return resync( d, Cause::Ineffective, nowMs );
+
+        double frames = audioTimelineMs( m_anchorFrame, m_anchorMs, nowMs, fps ) * fps / 1000.0 - timelinePos;
+        const double maxFrames = kMaxCatchUpMs * fps / 1000.0;
+        if( !std::isfinite( frames ) || frames < 0.0 ) frames = 0.0;
+        if( frames > maxFrames ) frames = maxFrames;
+        if( !( frames > 0.0 ) ) return d;
+        m_pendingFrames = frames;
+        m_pendingSinceMs = nowMs;
+        m_pendingIssueDriftMs = drift;
+        ++m_ineffective;
+        d.action = Action::CatchUpVideo;
+        d.cause = cause;
+        d.catchUpFrames = frames;
+        return d;
+    }
+
+    /*! The drop-frame tick: the pending catch-up frames, once; else 0. */
+    double takeCatchUpFrames()
+    {
+        return 0.0;   // RED stub (commit 1)
+        if( !( m_pendingFrames > 0.0 ) ) return 0.0;
+        const double frames = m_pendingFrames;
+        m_pendingFrames = 0.0;
+        m_taken = true;
+        return frames;
+    }
+
+    /*! After the tick that took a catch-up (a no-op otherwise): arms the settle latch at the timeline position the tick
+     *  reached. The present that shows that position (or kSettleTimeoutFrames periods) settles it. */
+    void noteCatchUpApplied( double timelinePosAfter, double nowMs )
+    {
+        if( !m_taken ) return;
+        m_taken = false;
+        if( !std::isfinite( timelinePosAfter ) || !std::isfinite( nowMs ) ) return;
+        m_settling = true;
+        m_settlePos = timelinePosAfter;
+        m_settleAppliedMs = nowMs;
+    }
+
+    bool catchUpPending() const { return m_pendingFrames > 0.0 || m_taken; }
+    bool settling() const { return m_settling; }
+    int ineffectiveCount() const { return m_ineffective; }
+    bool excursion() const { return m_excursion; }
+
+private:
+    void resetCorrection()
+    {
+        m_pendingFrames = 0.0;
+        m_taken = false;
+        m_settling = false;
+        m_excursion = false;
+        m_ineffective = 0;
+    }
+
+    Cause classify( bool qualityFlag, double gapMs, double nowMs, double periodMs ) const
+    {
+        if( qualityFlag ) return Cause::QualityChange;
+        const double stallMs = kStallGapFrames * periodMs > kStallGapFloorMs ? kStallGapFrames * periodMs : kStallGapFloorMs;
+        if( gapMs >= stallMs ) return Cause::Stall;
+        if( nowMs - m_anchorMs < kWarmupWindowMs ) return Cause::Warmup;
+        return Cause::Underpace;
+    }
+
+    Decision resync( Decision d, Cause cause, double nowMs )
+    {
+        d.cause = cause;
+        int inWindow = 0;
+        for( int i = 0; i < m_stormCount; ++i )
+            if( nowMs - m_stormRing[i] < kStormWindowMs ) ++inWindow;
+        if( ( m_lastResyncValid && nowMs - m_lastResyncMs < kMinAudioResyncIntervalMs )
+         || inWindow >= kStormMaxAudioResyncs )
+        {
+            d.action = Action::Suppressed;
+            return d;
+        }
+        // the ring keeps the newest kStormMaxAudioResyncs resyncs
+        if( m_stormCount < kStormMaxAudioResyncs ) m_stormRing[m_stormCount++] = nowMs;
+        else
+        {
+            for( int i = 1; i < kStormMaxAudioResyncs; ++i ) m_stormRing[i - 1] = m_stormRing[i];
+            m_stormRing[kStormMaxAudioResyncs - 1] = nowMs;
+        }
+        m_lastResyncValid = true;
+        m_lastResyncMs = nowMs;
+        d.action = Action::ResyncAudio;
+        return d;
+    }
+
+    bool m_anchorValid = false;
+    int m_anchorFrame = 0;
+    double m_anchorMs = 0.0;
+
+    double m_pendingFrames = 0.0;
+    double m_pendingSinceMs = 0.0;
+    double m_pendingIssueDriftMs = 0.0;
+    bool m_taken = false;
+
+    bool m_settling = false;
+    double m_settlePos = 0.0;
+    double m_settleAppliedMs = 0.0;
+
+    bool m_excursion = false;
+    int m_ineffective = 0;
+    Cause m_discontinuity = Cause::None;
+
+    bool m_lastPresentValid = false;
+    double m_lastPresentMs = 0.0;
+
+    bool m_lastResyncValid = false;
+    double m_lastResyncMs = 0.0;
+    double m_stormRing[kStormMaxAudioResyncs] = {};
+    int m_stormCount = 0;
+};
+
+/*! catch_up_video log lines: at most one per kCatchUpLogIntervalMs; the line carries how many catch-ups it stands for. */
+class CatchUpLogCoalescer
+{
+public:
+    /*! A catch-up happened at \a nowMs. True when it is logged now; \a coalesced is then the catch-ups the line stands
+     *  for (this one included). */
+    bool note( double nowMs, int *coalesced )
+    {
+        ++m_folded;
+        if( m_logged && nowMs - m_lastLogMs < kCatchUpLogIntervalMs ) return false;
+        if( coalesced ) *coalesced = m_folded;
+        m_folded = 0;
+        m_logged = true;
+        m_lastLogMs = nowMs;
+        return true;
+    }
+    void reset() { m_logged = false; m_folded = 0; m_lastLogMs = 0.0; }
+
+private:
+    bool m_logged = false;
+    double m_lastLogMs = 0.0;
+    int m_folded = 0;
+};
+
+} // namespace playback_av_sync
+
+#endif // PLAYBACKAVSYNCPOLICY_H
