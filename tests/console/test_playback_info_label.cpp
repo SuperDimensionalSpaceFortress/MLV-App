@@ -3637,3 +3637,23 @@ TEST(PlaybackInfoLabel, DfCountR3I2AHeldDragThatLeavesThePositionAloneIsAnnounce
     ASSERT_TRUE(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"))
                     .contains(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::actionTriggered,")));
 }
+
+// r4 (hub ruling 2026-12-03, what counts as a seek): an input that changes the position, a Stop/Play/Cut/Go-to action, or a press or
+// drag of the slider handle. A plain press on the handle sends no actionTriggered and no valueChanged, only sliderPressed. A wheel
+// movement smaller than one step is not a seek, so the slider has no wheel handler.
+TEST(PlaybackInfoLabel, DfCountR4APressOfTheSliderHandleRestartsTheRunAndASubStepWheelHasNoHook)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const int pressAt = source.indexOf(QStringLiteral("connect( ui->horizontalSliderPosition, &QAbstractSlider::sliderPressed,"));
+    ASSERT_TRUE(pressAt >= 0);
+    ASSERT_TRUE(source.mid(pressAt, source.indexOf(QStringLiteral("} );"), pressAt) - pressAt).contains(restartCall));
+
+    // JumpSlider hands every press to QSlider, which sends sliderPressed when the handle is under the cursor
+    const QString press = functionBody(readRepoFile(QStringLiteral("platform/qt/JumpSlider.cpp")),
+                                       QStringLiteral("void JumpSlider::mousePressEvent(QMouseEvent *event)"));
+    ASSERT_EQ(1, static_cast<int>(press.count(QStringLiteral("QSlider::mousePressEvent(event);"))));
+    ASSERT_FALSE(press.contains(QStringLiteral("return")));
+
+    ASSERT_FALSE(readRepoFile(QStringLiteral("platform/qt/JumpSlider.h")).contains(QStringLiteral("wheelEvent")));
+}
