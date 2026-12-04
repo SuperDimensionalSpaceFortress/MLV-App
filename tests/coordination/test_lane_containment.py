@@ -4735,6 +4735,18 @@ def test_codex_pin_promoter_probes_every_lane_tier_and_records_each_model(tmp_pa
         assert "model=" + m in written["gate"]["execProbe"], written["gate"]
 
 
+@pytest.mark.parametrize("fraction", ["", ".5", ".707255", ".7072559", ".000000000", ".707255900"])
+def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, fraction):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1: ConvertFrom-Json made a [datetime] of some stamps, so a real pin
+    # recorded '12/04/2026 03:25:08'. Every fraction length must reach the pin as the cache wrote it.
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + fraction + "Z"
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol", "gpt-6-luna", "gpt-6-astra"), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
+
+
 def test_codex_pin_promoter_probes_one_model_once_when_two_tiers_resolve_to_it(tmp_path):
     cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6-luna"))
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None,

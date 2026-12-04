@@ -386,14 +386,16 @@ historical receipts.
 Which mode a read-only codex key lane really runs is decided in
 `Invoke-Lane.ps1` (`$windowsSandbox`): when the codex pin is in force
 (`pinState=PINNED`) it is the pin's mode, `windowsSandbox` in
-`tools/coordination/codex-pin.json` (`elevated` for 0.160.1); the
+`tools/coordination/codex-pin.json` (`elevated` for 0.168.0); the
 **unelevated** mode (PR #329) is only the fallback for a lane that is not
 pinned (including `PIN_MODEL_UNPROBED`: the pin's `probedModels` do not list
 the lane's resolved model, so the global CLI runs it). That is the REQUESTED mode; a codex build that ignores the key
 leaves `authority.windowsSandbox` reading
 `requested-<mode>-ignored-by-codex` instead (see the tamper paragraph
 above), and that lane ran codex's default sandbox, which is neither column of
-the table below. Both were measured on codex-cli 0.160.1, one Windows host, example.com
+the table below. The table is NOT re-measured on the pinned 0.168.0: its
+promotion proved that writes are denied, not that egress is blocked.
+Both were measured on codex-cli 0.160.1, one Windows host, example.com
 only, nothing uploaded, through `codex sandbox -c 'windows.sandbox="<mode>"' -P
 ':read-only' -- pwsh ...` with the same script run outside any sandbox as the
 control. Before this the risk was only inferred.

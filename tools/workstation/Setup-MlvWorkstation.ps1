@@ -43,7 +43,7 @@ param(
     [string]$GitName = 'Layi',
     [string]$GitEmail = 'kidfob@gmail.com',
     [string]$QtVersion = '6.10.2',
-    [string]$CodexPinVersion = '0.160.1',
+    [string]$CodexPinVersion = '0.168.0',
     # Capped at 16 TB (the Windows per-file limit): the MB value (GB * 1024) must fit the uint32 the pagefile setting takes, or the step would
     # fail AFTER it had turned automatic pagefile management off (adversary A10).
     # 0 = leave as is; otherwise 8..16384. The initial size is 8192 MB, so a maximum below 8 GB is an invalid initial/maximum pair that would be rejected AFTER
@@ -127,7 +127,7 @@ $LeaseFile = 'HUB-LEASE.json'
 $SourceUserProfile = 'C:\Users\obabalola'
 $ReferenceVersions = [ordered]@{
     git = '2.40.0'; gh = '2.97.0'; pwsh = '7.6.9'; python = '3.14.3'; node = '24.14.0'; npm = '8.17.0'
-    claude = '2.1.322'; codex = '0.167.1 (lanes pinned to 0.160.1)'; qt = '6.10.2 mingw_64'; mingw = 'mingw1310_64'
+    claude = '2.1.322'; codex = '0.167.1 (lanes pinned to 0.168.0)'; qt = '6.10.2 mingw_64'; mingw = 'mingw1310_64'
     openssh = 'OpenSSH_for_Windows_9.5p1'; ram = '64 GiB'; cpus = '16 logical'; pagefile = '8192/32768 MB'
 }
 

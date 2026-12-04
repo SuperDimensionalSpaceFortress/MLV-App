@@ -365,8 +365,9 @@ if ($Model) {
             Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
         }
         $resolved = [string]$mj.resolvedModel
-        $fetchedProp = $mj.PSObject.Properties['fetchedAt']
-        if ($null -ne $fetchedProp) { $modelsFetchedAt = [string]$fetchedProp.Value }
+        # Read from the resolver's raw text: ConvertFrom-Json turns a short enough ISO stamp into a
+        # [datetime], and [string] then drops its zone ('12/04/2026 03:25:08' in a real pin).
+        if ($mr.out -match '"fetchedAt":\s*"([^"]+)"') { $modelsFetchedAt = $Matches[1] }
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }
         $probeTiersByModel[$resolved] += $tierName
         Add-Step "model-$tierName" "OK: $resolved"
