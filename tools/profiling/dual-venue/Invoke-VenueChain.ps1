@@ -41,7 +41,7 @@
 #      criteria.supplementary block for the backend; ultra-magnus's own claim FREE and no live ticket (Get-VenueSupplementaryIdle, never a process scan); the build ALREADY staged in its
 #      cache (the chain stages and builds nothing); the venue's claim taken (one shot, never waited on) and, UNDER it before any work, still no live ticket (else YIELDED_TO_TICKET:
 #      released at once, so a waiter that queued meanwhile is served first); one quiet probe (-MaxWaitSec 0) QUIET or COOLDOWN_UNMET. Anything else is one typed
-#      `SUPPLEMENTARY_SKIPPED leg=<n> trigger=<t> reason=<R>` line (NO_SUPPLEMENTARY_CRITERIA, BACKEND_NOT_IN_SPEC, SPEC_UNREADABLE, CHAIN_STOPPED, DEADLINE_NEAR, UM_BUSY, YIELDED_TO_TICKET, UM_NOT_QUIET,
+#      `SUPPLEMENTARY_SKIPPED leg=<n> trigger=<t> reason=<R>` line (NO_SUPPLEMENTARY_CRITERIA, BACKEND_NOT_IN_SPEC, SPEC_UNREADABLE, SPEC_CHANGED_AFTER_PLAN, SPEC_READ_TIMEOUT, CHAIN_STOPPED, DEADLINE_NEAR, UM_BUSY, YIELDED_TO_TICKET, UM_NOT_QUIET,
 #      UM_SHARE_UNREACHABLE, UM_SHARE_UNKNOWN, UM_REMOTE_JOB_UNRESOLVED, BUILD_NOT_STAGED, SUPPLEMENTARY_ERROR) and the chain goes on. A run writes `LEG <n> SUPPLEMENTARY_RUN` then SUPPLEMENTARY_RAN | SUPPLEMENTARY_FAILED |
 #      SUPPLEMENTARY_TIMEOUT, each with `venue=ultra-magnus role=supplementary`, its own receipt (Invoke-VenueLeg) and leg-<n>-ultra-magnus-supplementary.out.txt. It is a bounded child
 #      (-SupplementaryMaxSec, 1800, and never past the chain deadline). A supplementary result lives ONLY in CHAIN_RESULT's `supplementary` list: it is never in `legs`, never in ran / failed /
@@ -68,7 +68,16 @@
 # VENUE-CHAIN-STREAK-DETAIL-NORMALISE-1: the leading reason token, else the text with every number replaced by #, so 'freeDiskGiB 42.4 < 50' and '41.9 < 50' are one fault),
 # or the first one carried an owner-only detail token; the rest are NOT_RUN VENUE_UNHEALTHY_STREAK. 8 replaces 0 or 7 (it stops the chain, 7 does not); codes 2-6 above are kept.
 # -UnhealthyStreakStop 0 switches off the COUNT rule only: the owner-only first-occurrence stop applies whatever N is.
-# -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) / -TestSpecReadDelaySec (a spec read that
+# stalls) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# PLAN PREFLIGHT (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1; EVERY-FRAME-VISUAL-LEG-SPEC-1 r3 adversary A1/A5/A6/A8 and r1 A2). Before CHAIN_START, a probe or a claim, every planned spec
+# is judged by VenueLegSpecPreflight.psm1, the ONE preflight the lease batch calls too: its bytes are read with the bounded read (what is left before -DeadlineUtc less 2 s, under a
+# 120 s cap); the leg's own refusals (Get-VenueLegSpecRefusal: schema, backend, shape, visual-capture pair, scale, display, card, legId) are a usage refusal (exit 2, `CHAIN_USAGE
+# LEG_SPEC_INVALID|BAD_BACKEND ...`); a spec the chain's own outputs would write into (-ChainLog by identity, a runner-owned name in -RunDir) is `CHAIN_USAGE LEG_SPEC_IS_CHAIN_OUTPUT
+# ...`; a read that does not answer within its cap is `CHAIN_USAGE SPEC_READ_TIMEOUT ...`. A read cut short by -DeadlineUtc itself is NOT a usage refusal: the plan falls through to the
+# deadline guard (exit 3, `LEG <n> NOT_RUN DEADLINE reason=deadline-before-leg`, CHAIN_RESULT), as an expired deadline always did. Each plan entry keeps the sha256 and text of the
+# bytes judged for it; a supplementary offer judges eligibility from that text after a bounded re-read proves the path still holds those bytes (else one typed final
+# `SUPPLEMENTARY_SKIPPED ... reason=SPEC_CHANGED_AFTER_PLAN`), and never writes the entry's digest.
 [CmdletBinding(DefaultParameterSetName = 'Chain')]
 param(
     [ValidateSet('bachelor', 'ultra-magnus')][string]$Venue = 'bachelor',
@@ -99,6 +108,7 @@ param(
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(60, 14400)][int]$SupplementaryMaxSec = 1800,
     [Parameter(ParameterSetName = 'Chain')][string]$SupplementaryAgentShare = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 600)][int]$TestSupplementaryCapSec = 0,
+    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 3600.0)][double]$TestSpecReadDelaySec = 0,
     [Parameter(ParameterSetName = 'Chain')][string]$ChainLog = '',
     [Parameter(ParameterSetName = 'Chain')][switch]$PreferQuietWindows,
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 50)][int]$UnhealthyStreakStop = 3,
@@ -120,6 +130,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2: the bounded supplementary child's warm-up (Invoke-VenueBoundedProcess, below), as the lease batch runner does: the job type's background
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
@@ -187,6 +199,32 @@ function L([string]$Message) {
 # caller) never replaces the observed result, CHAIN_RESULT or the next leg.
 function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text) } catch { } }
 
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (header, PLAN PREFLIGHT): the bounded read's cap, and $planDeadlineHit, set when -DeadlineUtc itself left no room for a read (or cut one short): the
+# plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
+$specReadCapSec = 120.0
+$planDeadlineHit = $false
+function Read-PlanSpec([string]$Path) {
+    # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
+    # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
+    $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
+    $capBound = ($bound -ge $specReadCapSec)
+    $rd = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0))
+    if ($rd.state -ceq 'TIMEOUT') { return [pscustomobject]@{ state = $(if ($capBound) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound } }
+    [pscustomobject]@{ state = $rd.state; bytes = $rd.bytes; error = $rd.error; bound = $bound }
+}
+function Get-PlanSpecText([byte[]]$Bytes) {
+    # decoded BOM-detected, as File.ReadAllText does (the text the legId and the planned leg type are read from)
+    try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$Bytes), [Text.Encoding]::UTF8, $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { '' }
+}
+function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecText, [string]$LegBackend, [string]$PlannedSha) {
+    # EFVLS r3 A8 / r1 A2: the refusals Invoke-VenueLeg throws before it generates or submits anything, judged on THESE bytes by the predicate the lease batch calls
+    # (Get-VenueLegSpecRefusal), so a spec the leg refuses costs no probe, claim or queue place. The strict legType read is this plan's own (Get-VenuePlannedLegType).
+    $strictType = Get-VenuePlannedLegType -SpecText $SpecText   # the planning read's own strict type (the same text), never a re-read at classification
+    $rf = try { Get-VenueLegSpecRefusal -Bytes $Bytes -Path $Path -Backend $LegBackend -PlannedLegType $strictType }
+    catch { [pscustomobject]@{ code = 'LEG_SPEC_INVALID'; message = "'$Path' cannot be run: the leg spec cannot be judged ($($_.Exception.Message -replace '\s+', ' '))" } }
+    if ($rf.code) { Stop-Usage "$($rf.code) $($rf.message)$(if ($PlannedSha) { " (planned_sha256=$PlannedSha)" }); no probe or claim is taken on it" }
+}
+
 # The planned legs: name, spec path, backend ('' = whatever the spec lists, as Invoke-VenueLeg does with no -Backend).
 $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
@@ -200,8 +238,20 @@ if ($LegSet) {
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
     foreach ($e in $sp.plan) {
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
+        # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, r1 A2, as the lease batch's -LegSet route): one bounded read of the entry's path; its bytes must be the ones the planner
+        # judged (SPEC_CHANGED_AFTER_PREFLIGHT otherwise), and they must pass the leg's own refusals before any probe or claim. Their text is kept for the supplementary offer (A5).
+        $eRead = Read-PlanSpec ([string]$e.specPath)
+        if ($eRead.state -ceq 'TIMEOUT') { Stop-Usage "SPEC_READ_TIMEOUT '$($e.specPath)' cannot be run: the leg spec could not be read within $([Math]::Round($eRead.bound, 1)) s (planned_sha256=$($e.specSha256)); no probe or claim is taken on it" }
+        if ($eRead.state -ceq 'FAILED') { Stop-Usage "LEG_SPEC_UNREADABLE '$($e.specPath)' could not be read after the leg-set planner judged it ($($eRead.error -replace '\s+', ' ')) (planned_sha256=$($e.specSha256))" }
+        $eText = ''
+        if ($eRead.state -ceq 'OK') {
+            $eSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$eRead.bytes)
+            if ($eSha -cne [string]$e.specSha256) { Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $eSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no probe or claim is taken on bytes the planner did not judge" }
+            $eText = Get-PlanSpecText ([byte[]]$eRead.bytes)
+            Assert-PlanSpecRunnable ([string]$e.specPath) ([byte[]]$eRead.bytes) $eText ([string]$e.backend) ([string]$e.specSha256)
+        } else { $planDeadlineHit = $true }
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256
-            plannedLegType = $(if ($ePlanned -is [string] -and ($ePlanned -ceq 'export' -or $ePlanned -ceq 'playback')) { $ePlanned } else { 'unknown' }) })
+            plannedLegType = $(if ($ePlanned -is [string] -and ($ePlanned -ceq 'export' -or $ePlanned -ceq 'playback')) { $ePlanned } else { 'unknown' }); specText = $eText })
     }
 } else {
     $seq = 0
@@ -214,15 +264,47 @@ if ($LegSet) {
         # an unread spec has no planned hash to bind the child to.
         # (r2, adversary A2: a direct assignment, so an empty file is a zero-length array; `$x = try { <empty array> }` enumerates it to $null and the hash then threw)
         # r6 (adversary-fa329743.json A4): the spec is read ONCE at planning; its legId and its planned leg type both come from that one decoded text (the same bytes the hash covers)
-        try { [byte[]]$specBytes = [IO.File]::ReadAllBytes($path) } catch { Stop-Usage "LEG_SPEC_UNREADABLE '$path' could not be read to plan it ($($_.Exception.Message -replace '\s+', ' '))" }
-        $specSha256 = ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([byte[]]$specBytes)) -replace '-', '').ToLowerInvariant()
-        $specText = try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$specBytes), [Text.Encoding]::UTF8, $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { '' }
+        # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A1): that one read is the shared BOUNDED read, never a synchronous ReadAllBytes a stalled share could hold past -DeadlineUtc.
+        # No answer within the 120 s cap is the typed SPEC_READ_TIMEOUT; a read the deadline itself cut short leaves the entry unjudged and the plan falls through to the deadline guard.
+        $specRead = Read-PlanSpec $path
+        if ($specRead.state -ceq 'TIMEOUT') { Stop-Usage "SPEC_READ_TIMEOUT '$path' cannot be run: the leg spec could not be read within $([Math]::Round($specRead.bound, 1)) s; no probe or claim is taken on it" }
+        if ($specRead.state -ceq 'FAILED') { Stop-Usage "LEG_SPEC_UNREADABLE '$path' could not be read to plan it ($($specRead.error -replace '\s+', ' '))" }
+        $specJudged = ($specRead.state -ceq 'OK')
+        if (-not $specJudged) { $planDeadlineHit = $true }
+        $specBytes = [byte[]]::new(0)
+        if ($specJudged) { $specBytes = [byte[]]$specRead.bytes }
+        $specSha256 = $(if ($specJudged) { Get-VenueLegSpecSha256 -Bytes $specBytes } else { '' })
+        $specText = Get-PlanSpecText $specBytes
         $legId = try { [string](($specText | ConvertFrom-Json).legId) } catch { '' }
         if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$') { $legId = [IO.Path]::GetFileNameWithoutExtension($path) }
         $plannedType = Get-VenuePlannedLegType -SpecText $specText   # r6 (adversary-de8e3799.json A3): read at planning, before any leg runs
+        # EFVLS r3 A8 / r1 A2: the leg's own refusals on these bytes, before CHAIN_START, a probe or a claim
+        if ($specJudged) { Assert-PlanSpecRunnable $path $specBytes $specText $(if ($Backend) { $Backend } else { '' }) '' }
         for ($r = 1; $r -le $Repeats; $r++) {
-            $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $specSha256; plannedLegType = $plannedType })
+            $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f ($plan.Count + 1), $legId, $(if ($Backend) { $Backend } else { 'spec' })); spec = $path; backend = $(if ($Backend) { $Backend } else { '' }); specSha256 = $specSha256; plannedLegType = $plannedType; specText = $specText })
         }
+    }
+}
+
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A6): the chain's outputs must not be able to write into a judged spec. -ChainLog is appended to from CHAIN_START on, every probe's output
+# is redirected to <RunDir>\quiet-<name>-<phase>.out.txt, and so on: a spec that IS one of them (by name, by another spelling or by a hard link: the same file identity) is refused
+# here, before CHAIN_START, by the shared identity guard (Get-VenueChainOutputRefusal). Its reads are bounded like the spec read; the deadline cutting them short falls through to the
+# deadline guard, as above.
+if (-not $planDeadlineHit) {
+    $guarded = @{}
+    foreach ($pe in $plan) {
+        $gp = [string]$pe.spec
+        if ($guarded.ContainsKey($gp)) { continue }
+        $guarded[$gp] = $true
+        $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+        $loc = Get-VenueFileLocationWithin -Path $gp -BoundSec $gBound
+        $og = $(if ($loc.state -ceq 'OK') { Get-VenueChainOutputRefusal -Spec $loc -RunDir $RunDir -ChainLog $ChainLog -BoundSec (Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0) } else { $null })
+        if ($loc.state -ceq 'TIMEOUT' -or ($null -ne $og -and $og.state -ceq 'TIMEOUT')) {
+            if ($gBound -lt 30.0) { $planDeadlineHit = $true; break }
+            Stop-Usage "SPEC_READ_TIMEOUT '$gp' cannot be run: where the leg spec is could not be read within 30 s$(if ($null -ne $og) { " ($($og.reason))" }); no probe or claim is taken on it"
+        }
+        if ($loc.state -cne 'OK') { Stop-Usage "LEG_SPEC_UNREADABLE '$gp' cannot be located ($($loc.error -replace '\s+', ' ')); no probe or claim is taken on it" }
+        if ($og.state -ceq 'REFUSED') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT '$gp' cannot be run: $($og.reason); no probe or claim is taken on it" }
     }
 }
 
@@ -367,7 +449,15 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($null -eq $st) { $st = @{ done = $false; nextUtc = [DateTime]::MinValue }; $suppState[$Leg.name] = $st }
     if ($st.done) { return }
     if ($Trigger -ceq 'held' -and [DateTime]::UtcNow -lt $st.nextUtc) { return }
-    $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A1): eligibility is judged from the PLANNED bytes (the text this entry was planned and shape-checked from), never from a
+    # second read whose bytes the child is not bound to. A bounded re-read first proves the path still holds them: bytes swapped after planning are one typed final skip, before
+    # ultra-magnus is claimed or probed (the child would refuse them anyway). A read the deadline cuts short is DEADLINE_NEAR (retried), one that fails is SPEC_UNREADABLE (final).
+    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec (Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0)
+    if ($sRead.state -ceq 'TIMEOUT') { Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' 'the leg spec did not answer a bounded re-read (30 s, or the room before the deadline)' $false; return }
+    if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }
+    $sNowSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$sRead.bytes)
+    if ($sNowSha -cne [string]$Leg.specSha256) { Write-SuppSkip $Leg $Trigger 'SPEC_CHANGED_AFTER_PLAN' "planned_sha256=$($Leg.specSha256) read_sha256=$sNowSha" $true; return }
+    $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend -SpecText ([string]$Leg.specText)
     if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
     $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
@@ -487,7 +577,8 @@ foreach ($leg in $plan) {
     $legPreFF = $false; $legPreFFLine = ''; $legReFF = $false; $legReFFLine = ''   # r4: a FOREIGN_FLOOR on ANY probe of this leg sticks across GATE_BUSY retries of the same leg, never into the next
     $legWaitStart = [DateTime]::UtcNow   # the supplementary 'held' clock: how long this leg has waited in any gate
     while (-not $ran) {
-        if ([DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-before-leg' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-before-leg"; break }
+        # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: $planDeadlineHit = the deadline left the plan preflight no room; that plan ends here, before any probe, exactly as an expired deadline does)
+        if ($planDeadlineHit -or [DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-before-leg' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-before-leg"; break }
         # (a0) held more than -SupplementaryHeldSec in a gate: offer the same leg on ultra-magnus (header item 6); the Bachelor path below is unchanged
         if ($suppEnabled -and ([DateTime]::UtcNow - $legWaitStart).TotalSeconds -ge $SupplementaryHeldSec) { Invoke-Supplementary $leg 'held' }
         # (a) a better quiet window, waited for WITHOUT the claim

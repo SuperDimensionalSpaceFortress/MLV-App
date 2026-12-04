@@ -7168,9 +7168,9 @@ exit 0
         after the Bachelor leg ran on the planned bytes."""
         dv = self.mutated_runner([])
         spec = self.tmp / "supp-leg.json"
-        spec.write_text(json.dumps({"legId": "supp-leg", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        spec.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "scaleFactor": 1, "legId": "supp-leg", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         twin = self.tmp / "supp-leg-visual-twin.json"
-        twin.write_text(json.dumps({"legId": "supp-leg-visual-twin", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        twin.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "scaleFactor": 1, "legId": "supp-leg-visual-twin", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         planned = hashlib.sha256(spec.read_bytes()).hexdigest()
         um_share = self.tmp / "um-share"
         (um_share / "cache").mkdir(parents=True)
@@ -7343,15 +7343,18 @@ exit 0
             self.assertEqual(m.group(1), m.group(1).upper().replace(".JSON", ".json"), "the spec stayed spelled off its on-disk name, so the test is the key split's input")
 
     def test_planned_hash_bind_r2_a2_chain_a_zero_byte_legspec_is_planned_with_the_empty_bytes_hash(self) -> None:
-        """A2: `$x = try { <empty byte array> }` enumerated to $null and the hash threw outside the usage catch; an empty file is bytes like any other."""
+        """A2: `$x = try { <empty byte array> }` enumerated to $null and the hash threw outside the usage catch; an empty file is bytes like any other.
+        VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): those bytes are now judged before any probe or claim by the leg's own predicate, which refuses an empty file (not one JSON
+        object) exactly as Invoke-VenueLeg would after the claim: the typed usage refusal, no hash error, no leg launched. (Before A8 the empty bytes' hash went to a child that refused them.)"""
         dv = self.mutated_runner([])
         empty = self.tmp / "empty-leg.json"
         empty.write_bytes(b"")
         fx = self.chain_fixture(dv, None, None)
         proc = self.run_fixture_chain(dv, fx, ["-LegSpec", str(empty), "-Backend", "cuda", "-NoSupplementary"])
         self.assertNotIn("HashData", proc.stderr, proc.stdout + proc.stderr)
-        legs = self.fixture_legs()
-        self.assertEqual([l["expect"] for l in legs], [hashlib.sha256(b"").hexdigest()], proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(f"CHAIN_USAGE LEG_SPEC_INVALID '{empty}' is not a JSON object", proc.stderr, proc.stdout + proc.stderr)
+        self.assertEqual(self.fixture_legs(), [], "no leg is launched on bytes the leg refuses")
 
     def test_planned_hash_bind_r2_a3_chain_called_with_native_error_preference_still_types_the_refusal_and_runs_the_next_leg(self) -> None:
         """A3: a caller's $PSNativeCommandUseErrorActionPreference = $true reached the raw leg launch and turned the refusal's exit 1 into a terminating error."""
@@ -7484,9 +7487,9 @@ exit 0
     def supp_swap_run(self, *extra: str, hang: bool = False, squat: bool = False):
         dv = self.mutated_runner([("Invoke-VenueChain.ps1", self.SUPP_RUN_ANCHOR, self.SUPP_SQUAT)] if squat else [])
         spec = self.tmp / "supp-leg.json"
-        spec.write_text(json.dumps({"legId": "supp-leg", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        spec.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "scaleFactor": 1, "legId": "supp-leg", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         twin = self.tmp / "supp-leg-visual-twin.json"
-        twin.write_text(json.dumps({"legId": "supp-leg-visual-twin", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        twin.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "scaleFactor": 1, "legId": "supp-leg-visual-twin", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         um_share = self.tmp / "um-share"
         (um_share / "cache").mkdir(parents=True)
         (um_share / "cache" / f"playback-attr-3-cuda-{self.sha[:12]}-build.json").write_text('{"fixture":"staged-on-ultra-magnus"}', encoding="utf-8")

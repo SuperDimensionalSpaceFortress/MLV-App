@@ -41,6 +41,10 @@ requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32",
 
 SHA = "a" * 40
 MANIFEST = "b" * 64
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
+# (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
+VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
+SUPP_SPEC_BASE = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "backends": ["cpu"], "scaleFactor": 1}
 
 # Wait-VenueQuiet stand-in. Mode per call from FAKE_QUIET_MODES (comma list, the last repeats), counted per run dir. Records each call with whether
 # THIS run's claim was held at that moment (the claim file exists and names this run dir).
@@ -318,7 +322,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         cls.specs = []
         for name in ("fx-a", "fx-b", "fx-c"):
             p = cls.tmp / f"{name}.json"
-            p.write_text(json.dumps({"legId": name}), encoding="utf-8")
+            p.write_text(json.dumps({**VALID_SPEC, "legId": name}), encoding="utf-8")
             cls.specs.append(p)
 
     @classmethod
@@ -364,8 +368,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertGreater(found, 0, f"mutation anchor not in the runner: {old!r}")
         if count is not None:
             self.assertEqual(found, count, f"mutation anchor count changed: {old!r}")
+        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
-        copy_with_siblings(MODULE, d)
         return d / RUNNER.name
 
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
@@ -442,6 +446,93 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.run_chain(rd, [self.specs[0]], runner=mut, deadline_sec=8)
         pre = [c for c in self.quiet_calls() if "maxWait=600" in c]
         self.assertTrue(pre and all("ownClaimHeld=True" in c for c in pre), pre)
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A1/A6/A8/A9, r1 A2)
+    def assert_refused_before_any_venue_work(self, r: subprocess.CompletedProcess, rd: Path, code: str, spec: Path) -> None:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(code, r.stderr, r.stdout + r.stderr)
+        self.assertIn(spec.name, r.stderr)
+        self.assertEqual(self.quiet_calls(), [], "no quiet probe may run before the leg's own spec check")
+        self.assertEqual(self.leg_calls(), [], "no leg may start (not even the good first one)")
+        self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
+
+    def test_efvls_r3_a8_r1_a2_a_spec_the_leg_refuses_is_refused_before_any_probe_or_claim(self) -> None:
+        """EFVLS r3 A8 / r1 A2: the chain probed, claimed and re-probed, and only then did Invoke-VenueLeg throw DVE_LEG_SPEC_INVALID on a spec it refuses (a schema it does not
+        know, a backend the spec does not list, a visualCapture opt-out without its reason). The leg's own predicate (the shared Get-VenueLegSpecRefusal, the one the lease batch's
+        preflight calls) now runs on every plan spec before CHAIN_START: exit 2, the typed code, no probe, no leg, no claim."""
+        cases = {
+            "schema-v0": ({**VALID_SPEC, "schema": "mlv-app/dual-venue-leg/v0"}, (), "LEG_SPEC_INVALID"),
+            "backend-not-listed": ({**VALID_SPEC, "backends": ["cpu"]}, ("-Backend", "cuda"), "BAD_BACKEND"),
+            "opt-out-without-reason": ({**VALID_SPEC, "visualCapture": False}, (), "LEG_SPEC_INVALID"),
+            "no-card": ({k: v for k, v in VALID_SPEC.items() if k != "card"}, (), "LEG_SPEC_INVALID"),
+        }
+        for label, (spec, extra, code) in cases.items():
+            with self.subTest(label):
+                bad = self.case / f"bad-{label}.json"
+                bad.write_text(json.dumps({**spec, "legId": f"bad-{label}"}), encoding="utf-8")
+                rd = self.case / f"lane-A8-{label}"
+                r = self.run_chain(rd, [self.specs[0], bad], *extra)
+                self.assert_refused_before_any_venue_work(r, rd, code, bad)
+
+    def test_efvls_r3_a1_a_stalled_spec_read_ends_at_the_deadline_with_exit_3(self) -> None:
+        """EFVLS r3 A1: the -LegSpec read was a synchronous ReadAllBytes with no bound, so a share that stopped answering held the chain past -DeadlineUtc. The read is now the
+        shared bounded read: with the deadline 6 s out and a read that would take 60 s, the chain ends well inside the read's stall, through the existing deadline guard
+        (exit 3, CHAIN_RESULT NOT_RUN DEADLINE), with no probe and no claim."""
+        rd = self.case / "lane-A1-stall"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", deadline_sec=6)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertLess(took, 40.0, f"the stalled read held the chain {took:.1f} s")
+        res = chain_result(r.stdout)
+        self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")])
+        self.assertEqual(self.quiet_calls(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_efvls_r3_a1_a_stalled_spec_read_with_room_left_is_typed_spec_read_timeout(self) -> None:
+        """EFVLS r3 A1 (the read's own cap): a read that does not answer within its cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (exit 2) before any probe
+        or claim. The 120 s cap is cut to 2 s in a copy of the runner so the row does not wait two minutes."""
+        mut = self.mutated_runner("$specReadCapSec = 120.0\n", "$specReadCapSec = 2.0\n", count=1)
+        rd = self.case / "lane-A1-cap"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
+        self.assertLess(time.monotonic() - t0, 40.0)
+        self.assert_refused_before_any_venue_work(r, rd, "SPEC_READ_TIMEOUT", self.specs[0])
+
+    def test_efvls_r3_a6_a_chain_output_that_is_the_spec_is_refused_before_chain_start(self) -> None:
+        """EFVLS r3 A6: the chain appended CHAIN_START to a -ChainLog that is the spec (or a hard link of it), and redirected a probe's output over a spec placed at a probe
+        output name in -RunDir, so the judged bytes changed under the leg. The shared file-identity guard refuses each before CHAIN_START; the spec bytes are untouched."""
+        good = self.case / "leg.json"
+        good.write_text(json.dumps({**VALID_SPEC, "legId": "fx-leg"}), encoding="utf-8")
+        link = self.case / "also.log"
+        os.link(good, link)
+        run_spec_dir = self.case / "lane-A6-runname"
+        run_spec_dir.mkdir()
+        in_run = run_spec_dir / "quiet-01-fx-leg-spec-pre-claim.out.txt"
+        in_run.write_text(good.read_text(encoding="utf-8"), encoding="utf-8")
+        cases = {
+            "chainlog-is-the-spec": (good, self.case / "lane-A6-self", ("-ChainLog", str(good))),
+            "chainlog-is-a-hard-link-of-the-spec": (good, self.case / "lane-A6-link", ("-ChainLog", str(link))),
+            "spec-at-a-probe-output-name": (in_run, run_spec_dir, ()),
+        }
+        for label, (spec, rd, extra) in cases.items():
+            with self.subTest(label):
+                before = spec.read_bytes()
+                r = self.run_chain(rd, [spec], *extra)
+                self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
+                self.assertEqual(spec.read_bytes(), before, "a chain output wrote into the judged spec")
+
+    def test_efvls_r3_a9_an_expired_deadline_with_a_valid_plan_still_exits_3_with_chain_result(self) -> None:
+        """EFVLS r3 A9 (NOT-ON-MASTER; a guard for this card's GOAL): a deadline already past never becomes a usage refusal. With no room to read, the spec is not read and the
+        plan falls through to the existing guard: exit 3, CHAIN_RESULT with every leg NOT_RUN DEADLINE, no probe."""
+        rd = self.case / "lane-A9"
+        r = self.run_chain(rd, [self.specs[0], self.specs[1]], deadline_sec=-60)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")] * 2)
+        self.assertIn("LEG 01-fx-a-spec NOT_RUN DEADLINE reason=deadline-before-leg", r.stdout)
+        self.assertEqual(self.quiet_calls(), [])
 
     # ---------------------------------------------------------------- EXIT 6
     def test_exit6_not_measured_leg_is_not_run_and_the_chain_stops(self) -> None:
@@ -985,7 +1076,7 @@ class VenueChainRunnerTests(unittest.TestCase):
 
     def test_leg_failed_and_not_run_legs_neither_count_nor_reset(self) -> None:
         extra_spec = self.case / "fx-d.json"
-        extra_spec.write_text(json.dumps({"legId": "fx-d"}), encoding="utf-8")
+        extra_spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-d"}), encoding="utf-8")
         four = [*self.specs, extra_spec]
         # K, K, [fx-c exits 3: LEG_FAILED], K -> the third K is the third in a row, so the chain stops at leg 4 and exit 8 replaces 7
         r, res, log, _ = self.streak_chain("lane-LF", [self.K, self.K, "PASS", self.K], specs=four, FAKE_LEG_FAIL_LEAF="fx-c.json", FAKE_LEG_FAIL_CODE="3")
@@ -1106,9 +1197,12 @@ switch ($mode) {
 """
 
 FAKE_LEG_V = r"""
-param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '')
+param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$ExpectSpecSha256 = '')
 $leaf = Split-Path -Leaf $LegSpec
 Add-Content -LiteralPath $env:FAKE_LEG_LOG -Value ("START {0} {1} {2} {3}" -f [DateTime]::UtcNow.Ticks, $leaf, $Venue, $BuildManifestSha256.Substring(0, 8))
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: FAKE_LEG_SHA_LOG records the planned hash each child is bound to; FAKE_SWAP_SPEC_PATH/TEXT rewrite a spec after the Bachelor leg (bytes swapped after planning)
+if ($env:FAKE_LEG_SHA_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_SHA_LOG -Value ("{0} {1} {2}" -f $leaf, $Venue, $ExpectSpecSha256) }
+if ($Venue -eq 'bachelor' -and $env:FAKE_SWAP_SPEC_PATH) { [IO.File]::WriteAllText($env:FAKE_SWAP_SPEC_PATH, $env:FAKE_SWAP_SPEC_TEXT) }
 if ($Venue -eq 'ultra-magnus' -and $env:FAKE_UM_LEG_SLEEP) { Start-Sleep -Milliseconds ([int]([double]$env:FAKE_UM_LEG_SLEEP * 1000)) }
 # VENUE-UM-SUPP-REMOTE-IDENTITY-AND-CACHE-BOUND-1: a client that SUBMITTED a remote job (prints its id when FAKE_UM_JOB_ID is set) and then never returns: the chain's bounded
 # child kills it, and the remote job it submitted is still out there. FAKE_JOB_DONE_ON_LEG: the leg of that name finishing is what lands the remote job's result in the share.
@@ -1146,10 +1240,10 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         cls.specs = []        # carry criteria.supplementary for cpu: offered on ultra-magnus
         for name in ("sp-a", "sp-b"):
             p = cls.tmp / f"{name}.json"
-            p.write_text(json.dumps({"legId": name, "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+            p.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": name, "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
             cls.specs.append(p)
         cls.bare = cls.tmp / "bare.json"   # no supplementary block
-        cls.bare.write_text(json.dumps({"legId": "bare", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
+        cls.bare.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "bare", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
         cls.staged_text = '{"fixture":"staged-on-ultra-magnus"}'
 
     @classmethod
@@ -1211,8 +1305,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), count, f"mutation anchor count changed: {old!r}")
+        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
-        copy_with_siblings(MODULE, d)
         return d / RUNNER.name
 
     # ---------------------------------------------------------------- (a) after each Bachelor leg, when ultra-magnus is idle
@@ -1247,6 +1341,34 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertTrue(all("maxWait=0" in c and "adm=120" in c for c in um_probes), um_probes)
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         self.assertFalse((self.claims / "bachelor.claim.json").exists())
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A4)
+    def test_efvls_r3_a5_supplementary_eligibility_is_judged_from_the_planned_bytes(self) -> None:
+        """EFVLS r3 A5: supplementary eligibility came from a SECOND read of the path while the child was bound to the planned hash. A spec planned with no supplementary
+        block and replaced after the Bachelor leg with one that has it passed eligibility, took ultra-magnus's claim and probe, and only the child refused the bytes. The
+        offer now judges the planned bytes after a bounded re-read proves the path still holds them: a typed final skip, no ultra-magnus claim, probe or leg."""
+        planned = self.case / "swap.json"
+        planned.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "swap", "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
+        swapped = json.dumps({**SUPP_SPEC_BASE, "legId": "swap", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}})
+        rd = self.case / "lane-A5"
+        r = self.run_chain(rd, [planned], env=self.env(FAKE_SWAP_SPEC_PATH=str(planned), FAKE_SWAP_SPEC_TEXT=swapped))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([(l, v) for l, v, _ in self.starts()], [("swap.json", "bachelor")], "a supplementary leg ran on bytes nobody planned")
+        self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed for bytes nobody planned")
+        sup = chain_result(r.stdout)["supplementary"]
+        self.assertEqual([(s["status"], s["reason"]) for s in sup], [("SKIPPED", "SPEC_CHANGED_AFTER_PLAN")], sup)
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
+    def test_efvls_r3_a4_the_supplementary_path_never_changes_the_planned_digest(self) -> None:
+        """EFVLS r3 A4 (NOT-ON-MASTER; a guard): every child of a planned entry, Bachelor repeats and ultra-magnus offers alike, is bound to the sha256 of the planned bytes."""
+        import hashlib
+        sha_log = self.case / "leg-sha.log"
+        rd = self.case / "lane-A4"
+        r = self.run_chain(rd, [self.specs[0]], "-Repeats", "2", env=self.env(FAKE_LEG_SHA_LOG=str(sha_log)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        want = hashlib.sha256(self.specs[0].read_bytes()).hexdigest()
+        rows = [l.split() for l in sha_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(v, s) for _, v, s in rows], [("bachelor", want), ("ultra-magnus", want), ("bachelor", want), ("ultra-magnus", want)], rows)
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected
     def test_busy_ultra_magnus_is_a_typed_skip_and_bachelor_is_unaffected(self) -> None:
@@ -1570,7 +1692,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # ---------------------------------------------------------------- module helpers
     def test_spec_skip_reasons(self) -> None:
         both = self.case / "both.json"
-        both.write_text(json.dumps({"legId": "x", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        both.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "x", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         junk = self.case / "junk.json"
         junk.write_text("{not json", encoding="utf-8")
         def skip(path: Path, backend: str) -> str:

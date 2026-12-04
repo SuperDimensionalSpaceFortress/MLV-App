@@ -961,6 +961,29 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *extra]
         return args, e
 
+    def test_efvls_r3_a8_the_scalar_route_refuses_what_the_leg_refuses_before_any_claim(self) -> None:
+        """EFVLS r3 A8 (batch sibling, VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1): the -LegSpec route ran only the shape predicate, so a schema the leg does not know, a backend
+        the spec does not list, an opt-out with no reason or a spec with no card opened a lease and ended LEG_FAILED in the leg. It now runs the shared leg-spec predicate
+        (VenueLegSpecPreflight.psm1, the one the -LegPlan route and the chain call): exit 2, typed, before any probe, claim or lease."""
+        base = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-bad", "backends": ["cpu"], "scaleFactor": 1}
+        cases = {
+            "schema-v0": ({**base, "schema": "mlv-app/dual-venue-leg/v0"}, (), "schema is 'mlv-app/dual-venue-leg/v0'"),
+            "backend-not-listed": (base, ("-Backend", "cuda"), "backend 'cuda' is not one of this leg's backends"),
+            "opt-out-without-reason": ({**base, "visualCapture": False}, (), "visualCapture false needs a visualCaptureOptOutReason"),
+            "no-card": ({k: v for k, v in base.items() if k != "card"}, (), "the spec has no card"),
+        }
+        for label, (spec, extra, why) in cases.items():
+            with self.subTest(label):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                bad = self.case / f"bad-{label}.json"
+                bad.write_text(json.dumps(spec), encoding="utf-8")
+                r = self.run_batch([bad], *extra)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("BATCH_USAGE LEG_SPEC_INVALID", r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(self.kinds(), [], "no probe, lease or leg may run")
+                self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+
     def kinds(self) -> list[str]:
         """The event order: OPEN / CLOSE (um-run), QUIET:<mode>, LEG:<leaf>:<leaseBatch>."""
         rows = []
