@@ -604,7 +604,7 @@ def head_commit(rev: str = "HEAD") -> str:
 
 def write_capture(root: Path, listed: Path | None = None, *, leg=FILM_AGXOFF_LEG, flavor="film", reported=None, subject_flavor=None,
                   honored=True, grade="none", tamper_result=False, spec_sha=None, summary=None, result_bytes=None, alter_frames=False,
-                  commit=None, receipt_bytes=None, evidence_dir=None, result_edit=None, receipt_edit=None):
+                  commit=None, receipt_bytes=None, evidence_dir=None, result_edit=None, receipt_edit=None, log_text=None):
     """A capture's dual-venue receipt as Invoke-VenueLeg.ps1 writes the fields the regrade derives from: admission.headCommit (here the
     repo's HEAD, where the legs and look receipts are committed), subject.legSpecSha256 (the committed leg spec's LF-normalised sha256), the
     flavor fields, and evidence.localEvidenceDir + the sha256 of result.json (presetGrade), summary.json (lookFlavor, lookFlavorReported,
@@ -621,14 +621,23 @@ def write_capture(root: Path, listed: Path | None = None, *, leg=FILM_AGXOFF_LEG
     apply = {"analysis": "raw", "flavor": reported or flavor}
     if grade != "none":
         apply["grade"] = grade
+    # r2 pass-4 A3: the app's literal trace lines (log.raw) and the hashed run log that holds them, as the smoke writer keeps them
+    apply_line = (f"2026-12-04T20:00:01Z INTERACTION_TRACE event=look_assist.apply.result analysis=raw flavor={reported or flavor}"
+                  + (f" grade={grade}" if grade != "none" else ""))
+    state_line = (f"2026-12-04T20:00:02Z INTERACTION_TRACE event=gui_smoke.visual_state look_assist_enabled=1 receipt_supplied=1 "
+                  f"look_assist_flavor={reported or flavor}")
     result_doc = {"inputBindings": {"receipt": {"path": "staged.marxml", "sha256": spec_look.get("receiptSha256")}},
                   "log": {"visualState": {"look_assist_enabled": 1, "look_assist_flavor": reported or flavor, "receipt_supplied": 1},
-                          "lookAssistApply": apply},
+                          "lookAssistApply": apply, "raw": {"lookAssistApply": apply_line, "visualState": state_line}},
                   "visualQuality": {"lookAssist": {"presetGrade": grade}}}
     if result_edit is not None:
         result_edit(result_doc)
     result = result_bytes or json.dumps(result_doc).encode("utf-8")
     (ev / "result.json").write_bytes(result + (b" " if tamper_result else b""))
+    log_doc = (log_text if log_text is not None else
+               "2026-12-04T20:00:00Z INTERACTION_TRACE event=playback.start\n" + apply_line + "\n" + state_line + "\n").encode("utf-8")
+    (ev / "logs").mkdir()
+    (ev / "logs" / "smoke-run.log").write_bytes(log_doc)
     summary_doc = {"lookLeg": True, "lookAssistForced": True, "lookFlavor": subject_flavor or flavor, "lookFlavorReported": reported or flavor,
                    "lookReceiptSha256": spec_look.get("receiptSha256"), "clipId": "M16-1243", "sourceCommit": "0123456789ab" + "0" * 28}
     summary_doc.update(summary or {})
@@ -646,7 +655,7 @@ def write_capture(root: Path, listed: Path | None = None, *, leg=FILM_AGXOFF_LEG
                "look": {"legType": "look", "lookFlavor": subject_flavor or flavor, "lookFlavorReported": reported or flavor,
                         "lookFlavorHonored": honored},
                "evidence": {"localEvidenceDir": evidence_dir if evidence_dir is not None else str(ev),
-                            "resultJsonSha256": hashlib.sha256(result).hexdigest(),
+                            "resultJsonSha256": hashlib.sha256(result).hexdigest(), "logSha256": hashlib.sha256(log_doc).hexdigest(),
                             "summaryJsonSha256": hashlib.sha256(summary_bytes).hexdigest(),
                             "contactFramesJsonSha256": hashlib.sha256(manifest).hexdigest()}}
     if receipt_edit is not None:
@@ -692,10 +701,26 @@ def independent_regrade(arr, data):
     return out
 
 
+VERDICT_SHIM = """
+import hashlib, importlib.util, json, sys
+status, tool = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("lfd_verdict_shim", tool)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+def verdict(path, repo):
+    data = open(path, "rb").read()
+    ev = json.loads(data.decode("utf-8-sig")).get("evidence", {}).get("localEvidenceDir")
+    return {"sha256": hashlib.sha256(data).hexdigest(), "status": status, "legType": "look", "evidenceDir": ev,
+            "reasons": ["VENUE_ANCHOR_ABSENT (test shim)"] if status == "ADVISORY" else ["SHIM_REFUSED (test shim)"]}
+m.runner_receipt_verdict = verdict
+sys.exit(m.main(sys.argv[3:]))
+"""
+
+
 class FlavorRegradeHarness(FlavorDiffHarness):
     def run_regrade(self, tiles: dict, v1: bytes | None, v2: bytes | None, *, state=STATE_OFF, film: dict | None = None,
                     frames: dict | None = None, extra=(), out_dir: Path | None = None, v3: bytes | None = None, tool: Path = TOOL,
-                    capture: tuple | None = None):
+                    capture: tuple | None = None, verdict: str | None = "ADVISORY"):
         self.runs += 1
         run = self.tmp / f"regrade{self.runs}"
         stage = run / ".claude-state" / "stage"
@@ -705,7 +730,11 @@ class FlavorRegradeHarness(FlavorDiffHarness):
             paths[name] = stage / f"film-{name}-shade.u16"
             if data is not None:
                 paths[name].write_bytes(data)
-        args = [sys.executable, str(tool), "regrade", "--cinematic-frames", str(cin_dir), "--cinematic-listed", str(cin_list),
+        # r2: a capture-bound run asks the dual-venue validator (pwsh Test-DvReceiptValid) for its verdict on the receipt. The synthetic
+        # capture has no committed consent, so the test runs the CLI through VERDICT_SHIM, which stands in for that ONE call with the
+        # verdict `verdict` names (None = the real validator); the CLI itself has no switch that skips it.
+        head = [sys.executable, str(tool)] if capture is None or verdict is None else [sys.executable, "-c", VERDICT_SHIM, verdict, str(tool)]
+        args = [*head, "regrade", "--cinematic-frames", str(cin_dir), "--cinematic-listed", str(cin_list),
                 "--v1-table", str(paths["v1"]), "--v2-table", str(paths["v2"]),
                 "--cinematic-receipt-id", "r-cinematic", "--clip-id", "M16-1243", "--venue", "bachelor", "--build-sha", "0123456789ab"]
         if state is not None:
@@ -953,6 +982,16 @@ def load_tool_module(name: str):
     return module
 
 
+def tiny_png(seed: int = 0) -> bytes:
+    """A real 1x1 RGB PNG without PIL (signature, IHDR, IDAT, IEND), so the frame checks run on every host."""
+    import zlib
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes([0, seed % 256, 40, 50]))) + chunk(b"IEND", b""))
+
+
 def pure_identity_table() -> bytes:
     """The identity tables without numpy (Y R G B, uint16 little-endian), so a refusal after the table read is reachable on every host."""
     return struct.pack("<65536H", *range(65536)) * 4
@@ -1075,9 +1114,10 @@ class CaptureBoundR2Tests(FlavorRegradeHarness):
 
     def test_r2_a8_a9_a10_every_bound_frame_failure_is_capture_frames_unbound(self) -> None:
         module = load_tool_module("lfd_r2_frames")
-        png = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+        png = tiny_png()
         good = {"frame-00.png": png, "frame-00.json": json.dumps({"index": 0, "saved": True, "display_frame": 30}).encode(),
-                "frame-01.png": png + b"1", "frame-01.json": json.dumps({"index": 1, "saved": True, "display_frame": 70}).encode()}
+                "frame-01.png": tiny_png(7), "frame-01.json": json.dumps({"index": 1, "saved": True, "display_frame": 70,
+                                                                          "look_assist_enabled": True}).encode()}
         deep = ("[" * 100000 + "0" + "]" * 100000).encode()
         rows = {
             "duplicate_index": dict(good, **{"frame-01.json": b'{"index": 0, "saved": true, "display_frame": 70}'}),
@@ -1092,6 +1132,16 @@ class CaptureBoundR2Tests(FlavorRegradeHarness):
             "zero_byte_png": dict(good, **{"frame-00.png": b""}),
             "jpeg_as_png": dict(good, **{"frame-00.png": b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"}),
             "no_saved_frame": {"frame-00.png": png, "frame-00.json": b'{"index": 0, "saved": false}'},
+            # pass 4: A4 a frame captured with Look Assist off; A5 a signature-only PNG no saved sidecar names, and an unsaved frame's PNG;
+            # A11 a sidecar with a byte-order mark; A14 an index no tile file name can carry
+            "look_assist_off": dict(good, **{"frame-01.json": b'{"index": 1, "saved": true, "look_assist_enabled": false}'}),
+            "look_assist_zero": dict(good, **{"frame-01.json": b'{"index": 1, "saved": true, "look_assist_enabled": 0}'}),
+            "signature_only_orphan": dict(good, **{"frame-02.png": b"\x89PNG\r\n\x1a\n"}),
+            "unsaved_png": dict(good, **{"frame-02.png": tiny_png(9), "frame-02.json": b'{"index": 2, "saved": false}'}),
+            "bom_sidecar": dict(good, **{"frame-01.json": b'\xef\xbb\xbf{"index": 1, "saved": true}'}),
+            "huge_index": dict(good, **{"frame-01.json": ('{"index": ' + "9" * 300 + ', "saved": true}').encode()}),
+            "negative_index": dict(good, **{"frame-01.json": b'{"index": -1, "saved": true}'}),
+            "overflow_float": dict(good, **{"frame-01.json": b'{"index": 1, "saved": true, "elapsed_ms": 1e400}'}),
         }
         self.assertEqual(module.verify_capture_frames(self.write_frames("ok", good), self.bound_of(good)), [0, 1])
         for name, files in rows.items():
@@ -1114,6 +1164,87 @@ class CaptureBoundR2Tests(FlavorRegradeHarness):
                 with self.assertRaises(module.Refusal) as caught:
                     module.verify_capture_frames(d, self.bound_of(good))
                 self.assertEqual(caught.exception.code, 18)
+
+    # ---- r2 pass 4 (adversary-17928077.json) ----
+    @unittest.skipIf(shutil.which("pwsh") is None, "the dual-venue validator runs under pwsh")
+    def test_p4_a1_a2_a_receipt_the_dual_venue_validator_does_not_pass_is_not_evidence(self) -> None:
+        # A2's input: a production PASS receipt with no consent / venue-table admission and no full evidence set. The REAL validator
+        # (Test-DvReceiptValid via regrade-receipt-verdict.ps1) re-derives admission, evidence, clip / venue / build and the outcome, and
+        # refuses it; at 17928077 the same receipt reached the table read (valid).
+        proc, out = self.run_regrade({0: None}, None, None, capture=self.capture(), verdict=None)
+        self.assertRefused(proc, out, "capture-receipt-not-evidence", "Test-DvReceiptValid status='INVALID'")
+
+    def test_p4_a2_only_an_advisory_verdict_on_the_pinned_bytes_is_evidence(self) -> None:
+        for status in ("INVALID", "INCOMPLETE", "VERIFIED_OFFLINE_TEST", "NO_SIGNAL", "ERROR"):
+            with self.subTest(status=status):
+                proc, out = self.run_regrade({0: None}, None, None, capture=self.capture(), verdict=status)
+                self.assertRefused(proc, out, "capture-receipt-not-evidence", f"status={status!r}")
+        module = load_tool_module("lfd_p4_verdict")
+        verdict = module.runner_receipt_verdict(self.tmp / "absent-receipt.json", self.tmp / "not-a-repo")
+        self.assertEqual(verdict["status"], "ERROR")
+
+    def test_p4_a3_a_literal_trace_line_or_run_log_that_contradicts_the_parsed_record_is_refused(self) -> None:
+        def raw_graded(d):
+            d["log"]["raw"]["lookAssistApply"] += " grade=film-v3"
+
+        def raw_disabled(d):
+            d["log"]["raw"]["visualState"] = d["log"]["raw"]["visualState"].replace("look_assist_enabled=1", "look_assist_enabled=0")
+
+        def raw_absent(d):
+            del d["log"]["raw"]
+        for edit, needle in ((raw_graded, "log.raw.lookAssistApply says grade='film-v3'"),
+                             (raw_disabled, "log.raw.visualState says look_assist_enabled='0'"), (raw_absent, "log.raw.lookAssistApply")):
+            with self.subTest(edit=edit.__name__):
+                proc, out = self.regrade(self.capture(result_edit=edit))
+                self.assertRefused(proc, out, "capture-grade-unbound", needle)
+        later = ("2026-12-04T20:00:01Z INTERACTION_TRACE event=look_assist.apply.result analysis=raw flavor=film\n"
+                 "2026-12-04T20:00:02Z INTERACTION_TRACE event=gui_smoke.visual_state look_assist_enabled=1 receipt_supplied=1 look_assist_flavor=film\n"
+                 "2026-12-04T20:00:03Z INTERACTION_TRACE event=look_assist.apply.result analysis=raw flavor=film grade=film-v3\n")
+        proc, out = self.regrade(self.capture(log_text=later))
+        self.assertRefused(proc, out, "capture-grade-unbound", "the hashed run log's last look_assist.apply.result line")
+
+    def test_p4_a6_an_overflowing_number_is_non_finite_and_a_state_annotation_never_vetoes(self) -> None:
+        proc, out = self.regrade(self.capture(receipt_bytes=lambda r: (json.dumps(r)[:-1] + ', "unused": 1e400}').encode("utf-8")))
+        self.assertRefused(proc, out, "capture-receipt-unreadable", "non-finite")
+        self.runs += 1
+        state = self.tmp / f"state-overflow-{self.runs}.json"
+        state.write_bytes(b'{"agx": 1e400}')
+        proc, out = self.run_regrade({0: None}, None, None, state=None, capture=self.capture(), extra=("--cinematic-state", str(state)))
+        self.assertEqual(proc.returncode, 19, proc.stdout + proc.stderr)
+        self.assertIn("REGRADE_STATE_DISAGREES the state file", proc.stderr)
+        self.assertIn("non-finite", proc.stderr)
+
+    def test_p4_a7_a8_git_reads_disable_replace_refs_traces_and_lazy_fetch(self) -> None:
+        module = load_tool_module("lfd_p4_git")
+        env = module._git_env()
+        for k, v in (("GIT_TRACE", "0"), ("GIT_TRACE2", "0"), ("GIT_TRACE2_EVENT", "0"), ("GIT_TRACE2_PERF", "0"), ("GIT_NO_LAZY_FETCH", "1")):
+            self.assertEqual(env.get(k), v, k)
+        seen = []
+        real = subprocess.run
+
+        def spy(cmd, *a, **kw):
+            seen.append(list(cmd))
+            return real(cmd, *a, **kw)
+        subprocess.run = spy
+        try:
+            module._git(ROOT, "rev-parse", "HEAD")
+        finally:
+            subprocess.run = real
+        self.assertEqual(seen[0][:2], ["git", "--no-replace-objects"])
+
+    def test_p4_a9_a_valid_run_with_an_unbound_film_side_is_refused(self) -> None:
+        proc, out = self.run_regrade({0: None}, None, None, capture=self.capture(), film={0: None})
+        self.assertRefused(proc, out, "film-side-unbound")
+
+    def test_p4_a11_a_staged_listing_with_a_byte_order_mark_is_unbound(self) -> None:
+        make = self.capture()
+
+        def bom(listed):
+            made = make(listed)
+            listed.write_bytes(b"\xef\xbb\xbf" + listed.read_bytes())
+            return made
+        proc, out = self.regrade(bom)
+        self.assertRefused(proc, out, "capture-frames-unbound", "byte-order mark")
 
     def write_frames(self, name, files):
         d = self.tmp / f"frames-{name}-{self.runs}"
@@ -1604,17 +1735,16 @@ class RegradeV3Tests(FlavorRegradeHarness):
     def test_without_v3_every_output_is_byte_identical_to_the_merged_tool(self) -> None:
         base = merged_tool(self, self.tmp, "warmth-merge-tool")
         cin = {0: tile(88), 1: tile(89, letterbox=4)}
-        film = {i: graded(a) for i, a in cin.items()}
         v1, v2 = known_tables(lift=300, split=900), known_tables(lift=1300, split=2300)
         runs = []
         # LOOK-REGRADE-CAPTURE-BOUND-STATE-1: this tool is valid only with a capture-bound state (the capture's receipt, below); the #358
         # tool took the state file's word. Every re-graded tile and every metric are still the #358 tool's; only "state" (now the derived
         # state) and the added "stateDisagreements" differ in the metrics, and the sheet's header names the derived state.
+        # r2 (pass-4 A9): a valid run takes no --film-* side (it is bound to no receipt), so the comparison runs without one on both tools.
         self.runs += 1
         capture_root = self.tmp / f"capture{self.runs}"
         for tool, cap in ((TOOL, lambda listed: write_capture(capture_root, listed)), (base, None)):
-            proc, out = self.run_regrade(cin, v1, v2, film=film, frames={"cinematic": {0: 30, 1: 70}, "film": {0: 34, 1: 99}}, tool=tool,
-                                         capture=cap)
+            proc, out = self.run_regrade(cin, v1, v2, frames={"cinematic": {0: 30, 1: 70}}, tool=tool, capture=cap)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             metrics = json.loads((out / "regrade-metrics.json").read_text(encoding="utf-8"))
             # the table paths name each run's own stage directory; everything else must match byte for byte

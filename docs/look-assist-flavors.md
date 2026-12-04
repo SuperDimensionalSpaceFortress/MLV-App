@@ -270,7 +270,11 @@ with `look_assist_enabled=1` at the derived flavor and `receipt_supplied=1`, `lo
 and the same grade, `inputBindings.receipt` hashing to the look receipt); the look receipt is read only in the canonical
 shape the app's `ReceiptLoader` reads identically; every bound frame is checked (plain files that hash to the manifest,
 PNG signatures, strict sidecars with unique integer indices) before any imaging import; and the clip, venue, build and
-receipt labels must be the capture's own (`capture-label-mismatch`). The app lays Film's grade whenever it applies
+receipt labels must be the capture's own (`capture-label-mismatch`). The receipt itself is judged by the one dual-venue
+validator every receipt reader uses (`Test-DvReceiptValid`, through `tools/profiling/regrade-receipt-verdict.ps1`, as
+`New-VenueFlavorPair.ps1` does): only status `ADVISORY` on the pinned bytes, for a look leg, is evidence. The app's
+literal trace lines (`log.raw`) and the hashed run log must say what the parsed records say, and a valid run takes no
+`--film-*` side (`film-side-unbound`: that side is bound to no receipt). The app lays Film's grade whenever it applies
 Film, so no capture today is Film-toned and ungraded: a valid Film re-grade waits on a producer for one.
 `--illustrative` still composes an eyeball-only strip, marked `valid=false` with every reason; it is never evidence.
 

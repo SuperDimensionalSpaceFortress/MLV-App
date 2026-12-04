@@ -785,7 +785,10 @@ WHY
     flavor and the same grade; inputBindings.receipt hashing to the look receipt). The look receipt is read only in the canonical shape the
     app's ReceiptLoader reads the same way (a <receipt> root of whitespace-separated lookAssistEnabled / agx / lutEnabled / filterEnabled
     leaves). Every bound frame is checked before any imaging import: plain files hashing to the manifest, PNG signatures, strict sidecars
-    with unique integer indices.
+    with unique integer indices. The receipt itself must pass the dual-venue validator (Test-DvReceiptValid via
+    tools/profiling/regrade-receipt-verdict.ps1, needs pwsh): status ADVISORY on the pinned bytes, for a look leg. The app's literal trace
+    lines (result log.raw) and the hashed run log must agree with the parsed records. A valid run takes no --film-* side
+    (film-side-unbound: it is bound to no receipt).
 
 INPUT
     --cinematic-frames / --cinematic-listed   the staged Cinematic capture (hash-verified, as above)
@@ -907,11 +910,23 @@ def _no_non_finite(constant):
     raise CaptureUnbound(f"a JSON document carries the non-finite number {constant}")
 
 
-def strict_json(data, what):
-    """One JSON document from bytes: UTF-8 (a BOM allowed), no member named twice in any object, no NaN / Infinity, nesting the parser can
-    hold. Anything else is CaptureUnbound naming `what`."""
+def _finite_float(text):
+    # r2 pass-4 A6: an exponent overflow (1e400) parses to infinity without ever reaching parse_constant
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise CaptureUnbound(f"a JSON document carries the non-finite number {text}")
+    return value
+
+
+def strict_json(data, what, bom=True):
+    """One JSON document from bytes: UTF-8 (a BOM allowed unless bom=False), no member named twice in any object, no NaN / Infinity and no
+    number that overflows to one, nesting the parser can hold. Anything else is CaptureUnbound naming `what`."""
     try:
-        return json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_members, parse_constant=_no_non_finite)
+        if not bom and data.startswith(b"\xef\xbb\xbf"):
+            # r2 pass-4 A11: the staged-frame readers (make-contact-sheet.py) decode plain utf-8, so a BOM there means another document
+            raise CaptureUnbound("it starts with a byte-order mark, which the staged-frame reader does not accept")
+        return json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_members, parse_constant=_no_non_finite,
+                          parse_float=_finite_float)
     except CaptureUnbound as exc:
         raise CaptureUnbound(f"{what}: {exc}") from None
     except (ValueError, RecursionError) as exc:
@@ -935,15 +950,22 @@ def _hex64(v):
 
 
 def _git_env():
-    """The parent environment without any GIT_* variable (r2 A16): an inherited GIT_DIR / GIT_WORK_TREE would pick another repository despite
-    -C, and GIT_TRACE* would append to whatever file it names (an evidence file included)."""
-    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    """The environment Invoke-DvGit gives git (DualVenueRunner.psm1:513-528), for a read-only evidence read: no inherited GIT_* variable
+    (r2 A16: GIT_DIR / GIT_WORK_TREE would pick another repository despite -C, GIT_TRACE* would append to the file it names); every trace
+    target forced off, because git reads these from the environment BEFORE a trace2.*Target in the global or system config (r2 pass-4 A8);
+    no lazy fetch in a partial clone (a read must not write the object store); no prompt, no pager."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update({"GIT_TRACE": "0", "GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0", "GIT_NO_LAZY_FETCH": "1",
+                "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"})
+    return env
 
 
 def _git(repo, *args, stdin=None):
     import subprocess
     try:
-        proc = subprocess.run(["git", "-C", str(repo), *args], input=stdin, capture_output=True, timeout=120, env=_git_env())
+        # --no-replace-objects (r2 pass-4 A7): a refs/replace/<id> ref would swap the commit or blob read under the receipt's own id
+        proc = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), *args], input=stdin, capture_output=True, timeout=120,
+                              env=_git_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise CaptureUnbound(f"git {args[0]} could not run ({type(exc).__name__})") from None
     if proc.returncode != 0:
@@ -1063,6 +1085,31 @@ def _listing_map(doc, what):
     return out
 
 
+RECEIPT_VERDICT_SCRIPT = "tools/profiling/regrade-receipt-verdict.ps1"
+_LOG_TOKEN = re.compile(r'([A-Za-z0-9_]+)=("[^"]*"|\S+)')   # Convert-PlaybackLogLineToObject's token pattern (gui-smoke-length-gate.ps1:579)
+
+
+def _log_tokens(line):
+    """{key: raw value} of one app trace line, as Convert-PlaybackLogLineToObject tokenizes it (quotes trimmed); a key named twice keeps the
+    LAST value, as that parser's ordered dictionary does."""
+    return {m.group(1): m.group(2).strip('"') for m in _LOG_TOKEN.finditer(line)}
+
+
+def runner_receipt_verdict(receipt_path, repo):
+    """The dual-venue validator's verdict on the receipt (regrade-receipt-verdict.ps1 -> Test-DvReceiptValid): {sha256, status, legType,
+    evidenceDir, reasons}. r2 pass-4 A1/A2: admission (consent and venue table committed at headCommit, in this history), the evidence set
+    (every hashed file, the playback block, the verbatim metrics, the evidence's own clip / venue / build) and the PASS/FAIL outcome are
+    RE-DERIVED there, by the one validator every receipt reader uses, never re-implemented here. Any failure is status ERROR."""
+    import subprocess
+    try:
+        proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(Path(repo) / RECEIPT_VERDICT_SCRIPT),
+                               "-ReceiptPath", str(receipt_path), "-RepoRoot", str(repo)], capture_output=True, timeout=600)
+        doc = strict_json(proc.stdout.strip().splitlines()[-1], "the validator's verdict line")
+        return doc if isinstance(doc, dict) else {"status": "ERROR", "reasons": ["the verdict is not a JSON object"]}
+    except Exception as exc:   # pwsh absent, a timeout, no output: never a traceback, never evidence
+        return {"status": "ERROR", "reasons": [f"the validator could not run ({type(exc).__name__})"]}
+
+
 def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO_ROOT):
     """(derived, reasons) from the capture's own receipt. derived holds tone, grade, agx, lut, filter (None = unbound) and where each was
     read; reasons names every field that is unbound or not the engine's Film picture. Nothing here ever raises: every failure fails closed."""
@@ -1106,6 +1153,18 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
     for key in ("receiptId", "legId", "card"):
         if not (isinstance(receipt.get(key), str) and receipt[key]):
             not_evidence.append(f"{key} is absent")
+    if not not_evidence:
+        verdict = runner_receipt_verdict(receipt_path, repo)
+        derived["receipt"]["validator"] = {k: verdict.get(k) for k in ("status", "legType", "reasons")}
+        ev_dir = evidence.get("localEvidenceDir")
+        if verdict.get("sha256") != pinned_sha256:
+            not_evidence.append("the validator did not read the pinned bytes (the receipt changed after it was hashed)")
+        elif verdict.get("status") != "ADVISORY" or verdict.get("legType") != "look":
+            not_evidence.append(f"Test-DvReceiptValid status={verdict.get('status')!r} legType={verdict.get('legType')!r}: "
+                                + "; ".join(str(r) for r in (verdict.get("reasons") or [])[:6]))
+        elif not (isinstance(ev_dir, str) and isinstance(verdict.get("evidenceDir"), str)
+                  and os.path.normcase(os.path.abspath(verdict["evidenceDir"])) == os.path.normcase(os.path.abspath(ev_dir))):
+            not_evidence.append("the validator re-derived another evidence directory than evidence.localEvidenceDir")
     if not_evidence:
         reasons.append("capture-receipt-not-evidence (" + "; ".join(not_evidence) + ")")
         return derived, reasons
@@ -1122,7 +1181,7 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
             reasons.append(f"capture-{label}-unbound (unexpected {type(exc).__name__})")
         return None
 
-    def evidence_json(name, key):
+    def evidence_bytes(name, key):
         ev_dir, sha = evidence.get("localEvidenceDir"), evidence.get(key)
         if not isinstance(ev_dir, str) or not ev_dir or not _hex64(sha):
             raise CaptureUnbound(f"the receipt names no evidence.localEvidenceDir and evidence.{key}")
@@ -1130,6 +1189,10 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
         raw = _read_file(path, name)
         if _sha256_hex(raw) != sha:
             raise CaptureUnbound(f"{path} does not hash to the receipt's evidence.{key}")
+        return raw, path
+
+    def evidence_json(name, key):
+        raw, path = evidence_bytes(name, key)
         return strict_json(raw, str(path)), path
 
     summary = field("summary", lambda: evidence_json("summary.json", "summaryJsonSha256")[0])
@@ -1192,7 +1255,33 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
         raw = "none" if raw is None or raw == "" else raw
         if raw != g:
             raise CaptureUnbound(f"{path} log.lookAssistApply grade={raw!r} is not visualQuality.lookAssist.presetGrade={g!r}")
-        return g, f"{path} visualQuality.lookAssist.presetGrade (= log.lookAssistApply)"
+        # r2 pass-4 A3: the parsed objects are projections of the app's literal trace lines, which the result keeps (log.raw, written at
+        # run-release-gui-smoke.ps1:3144-3157 from the LAST such line of the run, :2292 / :2319) and the hashed run log holds. The literal
+        # lines must carry the same tokens, and they must be the run log's last apply / visual-state lines: a record that says otherwise
+        # anywhere along that chain is two states, never certified.
+        lines = _obj(_obj(doc, "log"), "raw")
+        log_text = None
+        for key, event, parsed, fields in (("lookAssistApply", "look_assist.apply.result", apply, ("flavor", "grade")),
+                                           ("visualState", "gui_smoke.visual_state", vs,
+                                            ("look_assist_enabled", "look_assist_flavor", "receipt_supplied"))):
+            line = lines.get(key)
+            if not isinstance(line, str) or f"event={event}" not in line:
+                raise CaptureUnbound(f"{path} log.raw.{key} is not the app's literal {event} line")
+            tokens = _log_tokens(line)
+            for f in fields:
+                pv, rv = parsed.get(f), tokens.get(f)
+                if (pv is None) != (rv is None) or (rv is not None and rv != str(pv)):
+                    raise CaptureUnbound(f"{path} log.raw.{key} says {f}={rv!r}, the parsed log.{key} says {pv!r}")
+            if log_text is None:
+                log_raw, _ = evidence_bytes("logs/smoke-run.log", "logSha256")
+                try:
+                    log_text = log_raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    raise CaptureUnbound("the hashed run log is not UTF-8") from None
+            last = [ln.strip() for ln in log_text.splitlines() if f"event={event}" in ln]
+            if not last or last[-1] != line.strip():
+                raise CaptureUnbound(f"the hashed run log's last {event} line is not {path} log.raw.{key}")
+        return g, f"{path} visualQuality.lookAssist.presetGrade (= log.lookAssistApply = log.raw = the hashed run log)"
     got = field("grade", grade)
     if got is not None:
         derived["grade"], derived["sources"]["grade"] = got
@@ -1265,7 +1354,7 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
         manifest = _listing_map(doc, str(path))
         if listed_path is None:
             raise CaptureUnbound("no staged listing was given to compare with the manifest")
-        listed = _listing_map(strict_json(_read_file(listed_path, "the staged listing"), "the staged listing"), "the staged listing")
+        listed = _listing_map(strict_json(_read_file(listed_path, "the staged listing"), "the staged listing", bom=False), "the staged listing")
         if listed != manifest:
             raise CaptureUnbound(f"the staged listing {listed_path} is not the capture's hashed contact-frames manifest ({len(listed)} vs "
                                  f"{len(manifest)} entries, {len(set(listed.items()) ^ set(manifest.items()))} differ)")
@@ -1336,6 +1425,16 @@ def verify_bound_frames(staged, bound):
             raise Refusal(EXIT_REGRADE_INVALID, f"REGRADE_INVALID capture-frames-unbound ({name}: {exc}). Nothing is written.") from None
 
 
+MAX_FRAME_INDEX = 9999   # r2 pass-4 A14: an index lands in a tile file name (regrade-v1-NN.png); a 300-digit one is no frame
+
+
+def _png_framed(data):
+    """The PNG framing a decoder needs (r2 pass-4 A5): the signature, an IHDR chunk of 13 bytes first, an IEND chunk last. The pixels are
+    decoded later, inside the typed refusal."""
+    return (len(data) >= 8 + 25 + 12 and data.startswith(PNG_SIGNATURE) and data[8:16] == b"\x00\x00\x00\x0dIHDR"
+            and data[-12:] == b"\x00\x00\x00\x00IEND\xaeB`\x82")
+
+
 def verify_capture_frames(frames_dir, bound):
     """r2 A8-A10: BEFORE the imaging import or any frame read by the shared helpers, the bound capture frames are read here, hash-verified,
     and shape-checked, so every bound-frame failure is the one typed REGRADE_INVALID capture-frames-unbound (exit 18):
@@ -1365,21 +1464,27 @@ def verify_capture_frames(frames_dir, bound):
             raise unbound(f"{name} is unreadable ({type(exc).__name__})") from None
         if _sha256_hex(data) != bound[name]:
             raise unbound(f"{name} does not hash to the manifest's sha256")
-        if name.endswith(".png") and not data.startswith(PNG_SIGNATURE):
-            raise unbound(f"{name} is not a PNG (no PNG signature)")
+        if name.endswith(".png") and not _png_framed(data):
+            raise unbound(f"{name} is not a PNG (signature, IHDR first, IEND last)")
         blobs[name] = data
     saved, indices = [], {}
     for name in sorted(n for n in bound if n.endswith(".json")):
         try:
-            doc = strict_json(blobs[name], f"the sidecar {name}")
+            doc = strict_json(blobs[name], f"the sidecar {name}", bom=False)
         except CaptureUnbound as exc:
             raise unbound(str(exc)) from None
         if not isinstance(doc, dict):
             raise unbound(f"the sidecar {name} is not a JSON object")
         index, flag, disp, ref = doc.get("index"), doc.get("saved"), doc.get("display_frame"), doc.get("path")
-        if type(index) is not int or type(flag) is not bool or not (disp is None or type(disp) is int) \
-                or ref not in (None, "", name[:-5] + ".png"):
-            raise unbound(f"the sidecar {name} is not index=<integer>, saved=<true|false>, display_frame=<integer|null>, path=<own png>")
+        if type(index) is not int or not 0 <= index <= MAX_FRAME_INDEX or type(flag) is not bool \
+                or not (disp is None or type(disp) is int) or ref not in (None, "", name[:-5] + ".png"):
+            raise unbound(f"the sidecar {name} is not index=<integer 0..{MAX_FRAME_INDEX}>, saved=<true|false>, "
+                          "display_frame=<integer|null>, path=<own png>")
+        # r2 pass-4 A4: the app writes the per-frame Look Assist flag (MainWindow.cpp:12751, :32347); a frame captured with it off is
+        # not a frame of the state the receipt binds
+        enabled = doc.get("look_assist_enabled", True)
+        if not (enabled is True or (type(enabled) is int and enabled == 1)):
+            raise unbound(f"the sidecar {name} says look_assist_enabled={enabled!r}: captured with Look Assist off")
         if index in indices:
             raise unbound(f"the sidecars {indices[index]} and {name} both name index {index}")
         indices[index] = name
@@ -1387,6 +1492,11 @@ def verify_capture_frames(frames_dir, bound):
             if name[:-5] + ".png" not in bound:
                 raise unbound(f"the saved sidecar {name} has no {name[:-5]}.png in the manifest")
             saved.append(index)
+    # r2 pass-4 A5: every PNG the manifest binds is a saved frame's own image (a PNG no saved sidecar names is never read, so never checked)
+    saved_pngs = {indices[i][:-5] + ".png" for i in saved}
+    stray = sorted(n for n in bound if n.endswith(".png") and n not in saved_pngs)
+    if stray:
+        raise unbound(f"the manifest binds PNGs that are no saved frame's image: {', '.join(stray[:4])}")
     if not saved:
         raise unbound("the manifest holds no saved (saved=true) frame")
     return sorted(saved)
@@ -1444,6 +1554,11 @@ def compose_regrade(args):
         # an --illustrative strip is an eyeball aid and is ALWAYS marked invalid, whatever the capture binds (adversary A7)
         valid = False
         reasons = reasons + ["illustrative (--illustrative composes an eyeball-only strip: never evidence)"]
+    if valid and args.film_frames is not None:
+        # r2 pass-4 A9: the optional Film side names no capture receipt, so its MAD would publish frames nothing binds next to valid=true
+        valid = False
+        reasons = reasons + ["film-side-unbound (--film-frames / --film-listed are bound to no capture receipt; compose the evidence strip "
+                             "without them, or with --illustrative)"]
     for line in disagreements:
         print(f"REGRADE_STATE_DISAGREES {line} (the receipt wins)", file=sys.stderr)
     if not valid and not args.illustrative:
