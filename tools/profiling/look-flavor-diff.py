@@ -779,19 +779,29 @@ WHY
     (visualQuality.lookAssist.presetGrade), AgX / LUT / filter from the look receipt (.marxml) its leg spec binds, both read as the
     blobs committed at the receipt's admission.headCommit; the hashed summary.json must agree (flavor, lookReceiptSha256), and the
     staged frames must be the receipt's hashed contact-frames manifest. A field no record binds fails closed. --illustrative still composes the strip, valid=false: an eyeball aid, never evidence.
+    r2: only a production receipt (schema mlv-app/dual-venue-receipt/v1, admission.mode production, outcome PASS or FAIL, a clip id) is
+    read; the committed leg spec must be for its leg, card and clip, and admission.headCommit a commit. The result.json must also show the
+    app applied that look (log.visualState look_assist_enabled=1 at the derived flavor, receipt_supplied=1; log.lookAssistApply naming the
+    flavor and the same grade; inputBindings.receipt hashing to the look receipt). The look receipt is read only in the canonical shape the
+    app's ReceiptLoader reads the same way (a <receipt> root of whitespace-separated lookAssistEnabled / agx / lutEnabled / filterEnabled
+    leaves). Every bound frame is checked before any imaging import: plain files hashing to the manifest, PNG signatures, strict sidecars
+    with unique integer indices.
 
 INPUT
     --cinematic-frames / --cinematic-listed   the staged Cinematic capture (hash-verified, as above)
     --capture-receipt PATH --capture-receipt-sha256 HEX   the capture's dual-venue receipt.json and the sha256 the caller pins for it.
                           Without them, or when the bytes do not hash to the pin, every field is unbound: REGRADE_INVALID.
-    --cinematic-state     optional JSON object {"agx": bool, "lut": bool, "filter": bool, "tone": str, "source": str}: an annotation
-                          only. Each field it states that the receipt contradicts is reported (REGRADE_STATE_DISAGREES on stderr and
-                          stateDisagreements in the metrics); the receipt wins.
+    --cinematic-state     optional JSON object {"agx": bool, "lut": bool, "filter": bool, "tone": str, "grade": str, "source": str}: an
+                          annotation only. Each field it states that the receipt contradicts (value or JSON type) is reported
+                          (REGRADE_STATE_DISAGREES on stderr and stateDisagreements in the metrics); the receipt wins. An unreadable or
+                          non-object file is reported the same way, never a refusal.
     --v1-table / --v2-table   4 x 65536 uint16 little-endian, Y R G B (pipeline test LookAssistFilmGrade.DumpTablesWhenAsked)
     --v3-table            optional (LOOK-ASSIST-FILM-FLAVOR-3): a third table, film-v3; adds a v3 column and the v3 metrics (below).
                           Without it every output is byte-identical to the two-table mode.
     --film-frames / --film-listed   optional: the real Film capture, for MAD(v2(C), Film) on tiles frame-matched with Cinematic
-    --clip-id --venue --build-sha --cinematic-receipt-id --film-receipt-id   header text only
+    --clip-id --venue --build-sha --cinematic-receipt-id --film-receipt-id   header text only. With a readable capture receipt the
+                          first four must be empty or the capture's own (receiptId, subject.clipId, venue.name, a prefix of the
+                          summary's sourceCommit), else capture-label-mismatch; the sheet and metrics then print the capture's values.
     --out-dir             must contain a `.claude-state` path segment (owner footage)
     --illustrative        compose an eyeball-only strip even with an invalid state: ALWAYS valid=false in the metrics, the OK line and a
                           banner on the strip (never evidence), whatever the capture binds.
@@ -805,8 +815,10 @@ RE-GRADE (per 8-bit pixel value c, per channel)
 REFUSALS: 12, 13, 14, 16 as above, and
     18  REGRADE_INVALID         the capture's receipt is absent, unreadable or not the pinned bytes, names two flavors, or does not bind
                                 tone=film, grade=none, AgX, LUT and filter off and the staged frames (each reason named: capture-<field>-unbound,
-                                capture-tone-not-film, capture-already-graded, <stage>=True). It is refused before any table, imaging
-                                import or frame read, so it refuses on every host.
+                                capture-tone-not-film, capture-already-graded, <stage>=True, capture-receipt-not-evidence,
+                                capture-identity-mismatch, capture-label-mismatch). It is refused before any table, imaging
+                                import or frame read, so it refuses on every host. capture-frames-unbound for a bound frame that
+                                fails its checks comes after the table read and before the imaging import.
     19  REGRADE_TABLE_INVALID   a table file is missing, unreadable or not 4 x 65536 uint16.
     21  TABLE_UNBOUND           with --expect-table-sha256: the newest table's sha256 is not the expected one (a stale candidate table
                                 must never be graded under the shipped grade's name). Nothing is written.
@@ -868,6 +880,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DUAL_VENUE_REL = "tools/profiling/dual-venue"
 CONTACT_FRAMES_SCHEMA = "mlv-app/dual-venue-contact-frames/v1"   # DualVenueRunner.psm1 $script:ContactFramesSchema
 CONTACT_FRAME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(png|json)")   # $script:ContactFrameNamePattern
+RECEIPT_SCHEMA = "mlv-app/dual-venue-receipt/v1"   # DualVenueRunner.psm1 $script:ReceiptSchema
+CLIP_ID = re.compile(r"[A-Za-z][0-9]{2}-[0-9]{3,4}")   # $script:ClipIdPattern (ASCII digits)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 class CaptureUnbound(Exception):
@@ -887,11 +902,16 @@ def _no_duplicate_members(pairs):
     return seen
 
 
+def _no_non_finite(constant):
+    # r2 A7: NaN / Infinity / -Infinity are not JSON; Python's parser accepts them unless told otherwise
+    raise CaptureUnbound(f"a JSON document carries the non-finite number {constant}")
+
+
 def strict_json(data, what):
-    """One JSON document from bytes: UTF-8 (a BOM allowed), no member named twice in any object, nesting the parser can hold. Anything else is
-    CaptureUnbound naming `what`."""
+    """One JSON document from bytes: UTF-8 (a BOM allowed), no member named twice in any object, no NaN / Infinity, nesting the parser can
+    hold. Anything else is CaptureUnbound naming `what`."""
     try:
-        return json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_members)
+        return json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_members, parse_constant=_no_non_finite)
     except CaptureUnbound as exc:
         raise CaptureUnbound(f"{what}: {exc}") from None
     except (ValueError, RecursionError) as exc:
@@ -914,10 +934,16 @@ def _hex64(v):
     return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) is not None
 
 
+def _git_env():
+    """The parent environment without any GIT_* variable (r2 A16): an inherited GIT_DIR / GIT_WORK_TREE would pick another repository despite
+    -C, and GIT_TRACE* would append to whatever file it names (an evidence file included)."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
 def _git(repo, *args, stdin=None):
     import subprocess
     try:
-        proc = subprocess.run(["git", "-C", str(repo), *args], input=stdin, capture_output=True, timeout=120)
+        proc = subprocess.run(["git", "-C", str(repo), *args], input=stdin, capture_output=True, timeout=120, env=_git_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise CaptureUnbound(f"git {args[0]} could not run ({type(exc).__name__})") from None
     if proc.returncode != 0:
@@ -955,32 +981,68 @@ def committed_leg_spec(repo, commit, want):
     raise CaptureUnbound(f"no leg spec committed at {commit[:12]} under {DUAL_VENUE_REL}/legs hashes to the receipt's legSpecSha256 {want}")
 
 
-def _marxml_stage(data, tag):
-    """True/False from the look receipt's <tag>0|1</tag>; None unless the tag occurs EXACTLY ONCE in the whole document (the app walks every
-    element, nested ones included, and a later one wins), as a direct child of the root, with no children of its own."""
+# r2 A5: the leaf elements the app's ReceiptLoader walk handles with readElementText (src/batch/ReceiptLoader.cpp: lookAssistEnabled :602,
+# agx :436, lutEnabled :696, filterEnabled :711). An element the walk has no handler for ENDS the walk at its end tag (the loop stops on
+# the first EndElement it lands on), so any stage after it keeps the app's default: a look receipt is read only in this canonical shape.
+LOOK_RECEIPT_TAGS = ("lookAssistEnabled", "agx", "lutEnabled", "filterEnabled")
+
+
+def _marxml_canonical(data):
+    """None when the look receipt is in the one shape where Python and the app's ReceiptLoader provably read the same values, else the reason:
+    the root is an un-namespaced <receipt>; every child is a leaf from LOOK_RECEIPT_TAGS with no attribute, each starting on whitespace (the
+    walk's readNext after a handled element lands ON an adjacent start tag and the loop's own readNext then skips it); no namespace, comment,
+    CDATA, DOCTYPE or processing instruction other than the XML declaration."""
     import xml.etree.ElementTree as ET
+    body = data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+    if b"<!" in body or b"xmlns" in body or body.count(b"<?") > (1 if body.startswith(b"<?xml") else 0):
+        return "it carries a namespace, comment, CDATA, DOCTYPE or processing instruction"
     try:
         root = ET.fromstring(data)
-    except (ET.ParseError, ValueError, RecursionError):
+    except Exception as exc:   # ParseError, an unknown encoding (LookupError, r2 A6), deep nesting: never a traceback
+        return f"it is not one readable XML document ({type(exc).__name__})"
+    if root.tag != "receipt":
+        return f"its root is <{root.tag}>, not <receipt>"
+    children = list(root)
+    for n, child in enumerate(children):
+        if child.tag not in LOOK_RECEIPT_TAGS or len(child) or child.attrib:
+            return f"<{child.tag}> is not a plain leaf the app's receipt walk reads ({', '.join(LOOK_RECEIPT_TAGS)})"
+        before = root.text if n == 0 else children[n - 1].tail
+        if not before or before.strip():
+            return f"<{child.tag}> does not start on whitespace after the element before it"
+    return None
+
+
+def _marxml_stage(data, tag):
+    """True/False from the look receipt's <tag>0|1</tag>; None unless the receipt is canonical (_marxml_canonical) and the tag occurs EXACTLY
+    ONCE, its text exactly 0 or 1 (no surrounding space)."""
+    try:
+        if _marxml_canonical(data) is not None:
+            return None
+        import xml.etree.ElementTree as ET
+        found = list(ET.fromstring(data).iter(tag))
+    except Exception:
         return None
-    if len(list(root.iter(tag))) != 1:
+    if len(found) != 1:
         return None
-    direct = root.findall(tag)
-    if len(direct) != 1 or len(direct[0]) != 0:
-        return None
-    text = (direct[0].text or "").strip()
+    text = found[0].text or ""
     return None if text not in ("0", "1") else text == "1"
 
 
 def read_state_file(path):
-    """The --cinematic-state file as read (an annotation only since LOOK-REGRADE-CAPTURE-BOUND-STATE-1: never an authority)."""
+    """(state, problem): the --cinematic-state file as read. It is an annotation only since LOOK-REGRADE-CAPTURE-BOUND-STATE-1, never an
+    authority, so an unreadable or non-object file is a reported problem (r2 A12), never a refusal that hides the capture's own verdict."""
     try:
         state = strict_json(_read_file(path, "the Cinematic state file"), "the Cinematic state file")
     except CaptureUnbound as exc:
-        raise Refusal(EXIT_INPUT_INVALID, f"PAIR_INPUT_INVALID the Cinematic state file {path} is unreadable: {exc}") from None
+        return None, f"the state file {path} is unreadable ({exc})"
     if not isinstance(state, dict):
-        raise Refusal(EXIT_INPUT_INVALID, "PAIR_INPUT_INVALID the Cinematic state file is not a JSON object")
-    return state
+        return None, f"the state file {path} is not a JSON object"
+    return state, None
+
+
+def _same_value(a, b):
+    """Equal AND of the same JSON type (r2 A12): 0, 0.0 and false are three different claims."""
+    return type(a) is type(b) and a == b
 
 
 def _listing_map(doc, what):
@@ -1030,6 +1092,26 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
         reasons.append("capture-receipt-unreadable (not a JSON object)")
         return derived, reasons
     subject, look, evidence = _obj(receipt, "subject"), _obj(receipt, "look"), _obj(receipt, "evidence")
+    # r2 A3: only a production dual-venue receipt with a signal outcome is evidence (Test-DvReceiptValid: OFFLINE_TEST_RECEIPT, OUTCOME_UNKNOWN,
+    # NO_SIGNAL, subject.clipId absent / not a clip id). Anything else certifies nothing, whatever its fields say.
+    not_evidence = []
+    if receipt.get("schema") != RECEIPT_SCHEMA:
+        not_evidence.append(f"schema={receipt.get('schema')!r}, not {RECEIPT_SCHEMA!r}")
+    if _obj(receipt, "admission").get("mode") != "production":
+        not_evidence.append(f"admission.mode={_obj(receipt, 'admission').get('mode')!r}: only a production receipt is evidence")
+    if receipt.get("outcome") not in ("PASS", "FAIL"):
+        not_evidence.append(f"outcome={receipt.get('outcome')!r} carries no signal")
+    if not (isinstance(subject.get("clipId"), str) and CLIP_ID.fullmatch(subject["clipId"])):
+        not_evidence.append(f"subject.clipId={subject.get('clipId')!r} is not a clip id")
+    for key in ("receiptId", "legId", "card"):
+        if not (isinstance(receipt.get(key), str) and receipt[key]):
+            not_evidence.append(f"{key} is absent")
+    if not_evidence:
+        reasons.append("capture-receipt-not-evidence (" + "; ".join(not_evidence) + ")")
+        return derived, reasons
+    derived["labels"] = {"receiptId": receipt["receiptId"], "clipId": subject["clipId"],
+                         "venue": _obj(receipt, "venue").get("name") if isinstance(_obj(receipt, "venue").get("name"), str) else None}
+    holder = {}   # the hashed result.json, read once by grade() and checked again by stages()
 
     def field(label, fn):
         try:
@@ -1069,10 +1151,20 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
     else:
         derived["tone"] = named["look.lookFlavorReported"]
         derived["sources"]["tone"] = "receipt look.lookFlavorReported (= subject/look.lookFlavor and the hashed summary.json, honoured)"
+    if isinstance(summary, dict):
+        # r2 A3: the evidence's own clip id is the receipt's; r2 A11: its sourceCommit is the build the labels name
+        if "clipId" in summary and summary.get("clipId") != subject["clipId"]:
+            reasons.append(f"capture-identity-mismatch (summary.json clipId={summary.get('clipId')!r}, the receipt names {subject['clipId']!r})")
+        sc = summary.get("sourceCommit")
+        derived["labels"]["build"] = sc if isinstance(sc, str) and re.fullmatch(r"[0-9a-f]{7,64}", sc) else None
+
+    def is_one(v):
+        return type(v) is int and v == 1   # the log parser's integer 1 (never True, 1.0 or "1")
 
     # grade: the hashed result.json the receipt names.
     def grade():
         doc, path = evidence_json("result.json", "resultJsonSha256")
+        holder["result"] = (doc, path)
         # adversary r1 pass 2 A1: every flavor the app reported in this hashed result (the gui_smoke.visual_state line, wherever the
         # result carries it) must be the derived tone; a contradiction is two flavors, never certified.
         for where in ("log", "visualQuality"):
@@ -1082,10 +1174,25 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
                                f"{derived['tone']!r})")
                 derived["tone"] = None
                 break
+        # r2 A2: the app's own records of the apply are bound too, not only their projection. log.visualState says Look Assist was ON at the
+        # derived flavor; log.lookAssistApply (the parsed look_assist.apply.result line presetGrade is projected from,
+        # run-release-gui-smoke.ps1:2994) names that flavor and the same grade (no grade= token is 'none').
+        vs = _obj(_obj(doc, "log"), "visualState")
+        if not is_one(vs.get("look_assist_enabled")) or vs.get("look_assist_flavor") != derived["tone"]:
+            raise CaptureUnbound(f"{path} log.visualState is not look_assist_enabled=1 at look_assist_flavor={derived['tone']!r} "
+                                 f"(look_assist_enabled={vs.get('look_assist_enabled')!r}, look_assist_flavor={vs.get('look_assist_flavor')!r})")
+        apply = _obj(doc, "log").get("lookAssistApply")
+        if not isinstance(apply, dict) or apply.get("flavor") != derived["tone"]:
+            raise CaptureUnbound(f"{path} log.lookAssistApply does not name the flavor {derived['tone']!r} "
+                                 f"({apply.get('flavor') if isinstance(apply, dict) else apply!r})")
         g = _obj(_obj(doc, "visualQuality"), "lookAssist").get("presetGrade")
         if not isinstance(g, str) or not g:
             raise CaptureUnbound(f"{path} carries no visualQuality.lookAssist.presetGrade")
-        return g, f"{path} visualQuality.lookAssist.presetGrade"
+        raw = apply.get("grade")
+        raw = "none" if raw is None or raw == "" else raw
+        if raw != g:
+            raise CaptureUnbound(f"{path} log.lookAssistApply grade={raw!r} is not visualQuality.lookAssist.presetGrade={g!r}")
+        return g, f"{path} visualQuality.lookAssist.presetGrade (= log.lookAssistApply)"
     got = field("grade", grade)
     if got is not None:
         derived["grade"], derived["sources"]["grade"] = got
@@ -1097,7 +1204,14 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
             raise CaptureUnbound("the receipt names no admission.headCommit (the revision its leg spec and look receipt are committed at)")
         if not _hex64(spec_sha):
             raise CaptureUnbound("the receipt names no subject.legSpecSha256")
+        # r2 A4: the id must name a COMMIT (a tree id lists and reads the same paths, and is not a revision anything was admitted at)
+        if _git(repo, "cat-file", "-t", commit).strip() != b"commit":
+            raise CaptureUnbound(f"admission.headCommit {commit[:12]} is not a commit object")
         spec, spec_path = committed_leg_spec(repo, commit, spec_sha)
+        # r2 A3: the committed spec is for the leg, card and clip the receipt names (Test-DvReceiptValid LEG_SPEC_MISMATCH)
+        if not isinstance(spec, dict) or any(spec.get(k) != v for k, v in (("legId", receipt["legId"]), ("card", receipt["card"]),
+                                                                             ("clipId", subject["clipId"]))):
+            raise CaptureUnbound(f"the committed leg spec {spec_path} is for another leg, card or clip than the receipt names")
         spec_look = _obj(spec, "look")
         spec_flavor = spec_look.get("lookFlavor") or "classic"
         if derived["tone"] is not None and spec_flavor != derived["tone"]:
@@ -1112,15 +1226,32 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
             raise CaptureUnbound(f"the leg spec {spec_path} names look.receipt {rel!r}, not a look-receipts/<name>.marxml")
         if not isinstance(summary, dict) or summary.get("lookReceiptSha256") != want:
             raise CaptureUnbound(f"the hashed summary.json's lookReceiptSha256 is not the leg spec's look.receiptSha256 {want}")
+        # r2 A1: the GUI smoke applied exactly this receipt: its launch binding (result.inputBindings.receipt, and evidence.inputs.receipt
+        # where the result carries one) hashes to it and the app's visual state says a receipt was supplied
+        if "result" not in holder:
+            raise CaptureUnbound("the hashed result.json is unbound (above), so nothing binds the receipt the GUI smoke applied")
+        doc, path = holder["result"]
+        bindings = [("inputBindings.receipt", _obj(doc, "inputBindings").get("receipt"))]
+        inputs = _obj(doc, "evidence").get("inputs")
+        if isinstance(inputs, dict) and "receipt" in inputs:
+            bindings.append(("evidence.inputs.receipt", inputs.get("receipt")))
+        for where, b in bindings:
+            if not isinstance(b, dict) or b.get("sha256") != want:
+                raise CaptureUnbound(f"{path} {where} does not bind the look receipt {want} the leg spec names")
+        if not is_one(_obj(_obj(doc, "log"), "visualState").get("receipt_supplied")):
+            raise CaptureUnbound(f"{path} log.visualState.receipt_supplied is not 1: the app did not report applying a receipt")
         mbytes = _git(repo, "cat-file", "blob", f"{commit}:{DUAL_VENUE_REL}/{rel}")
         if _sha256_hex(mbytes) != want:
             raise CaptureUnbound(f"the look receipt {rel} committed at {commit[:12]} does not hash to its leg spec's look.receiptSha256")
         return mbytes, f"{rel} (sha256 {want}, committed at {commit[:12]}, bound by leg spec {spec_path})"
     marxml = field("look-receipt", stages)
+    canonical = None if marxml is None else field("look-receipt", lambda: _marxml_canonical(marxml[0]))
     for stage, tag in REGRADE_RECEIPT_STAGES:
-        value = None if marxml is None else _marxml_stage(marxml[0], tag)
+        value = None if marxml is None else field(stage, lambda tag=tag: _marxml_stage(marxml[0], tag))
         if value is None:
-            why = "the look receipt is unbound (above)" if marxml is None else f"{marxml[1]} carries no single <{tag}>0|1</{tag}>"
+            why = ("the look receipt is unbound (above)" if marxml is None else
+                   f"{marxml[1]} is not read the way the app reads it: {canonical}" if canonical else
+                   f"{marxml[1]} carries no single <{tag}>0|1</{tag}>")
             reasons.append(f"capture-{stage}-unbound ({why})")
         else:
             derived[stage] = value
@@ -1155,20 +1286,35 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
     return derived, reasons
 
 
-def regrade_state(state_path, receipt_path=None, pinned_sha256=None, listed_path=None, repo=REPO_ROOT):
-    """(valid, state, reasons, disagreements). LOOK-REGRADE-CAPTURE-BOUND-STATE-1: every field is DERIVED from the capture's own receipt
-    (capture_bound_state); the --cinematic-state file, when given, is only compared with it, and every field where it disagrees is reported
-    (the receipt wins). valid only when the receipt binds tone=film, grade=none, AgX, LUT and filter off, and the staged frames."""
-    claimed = read_state_file(state_path) if state_path is not None else None
+REGRADE_LABEL_ARGS = (("cinematic_receipt_id", "--cinematic-receipt-id", "receiptId"), ("clip_id", "--clip-id", "clipId"),
+                      ("venue", "--venue", "venue"), ("build_sha", "--build-sha", "build"))
+
+
+def regrade_state(state_path, receipt_path=None, pinned_sha256=None, listed_path=None, repo=REPO_ROOT, labels=None):
+    """(valid, state, reasons, disagreements, frames). LOOK-REGRADE-CAPTURE-BOUND-STATE-1: every field is DERIVED from the capture's own
+    receipt (capture_bound_state); the --cinematic-state file, when given, is only compared with it, and every field where it disagrees is
+    reported (the receipt wins). valid only when the receipt binds tone=film, grade=none, AgX, LUT and filter off, and the staged frames.
+    labels ({arg dest: value}, r2 A11): a non-empty caller label that is not the capture's own is capture-label-mismatch; state["labels"]
+    then holds what the sheet and metrics print (the capture's own value wherever the receipt binds one)."""
     derived, reasons = capture_bound_state(receipt_path, pinned_sha256, listed_path, repo)
-    disagreements = []
+    claimed, problem = read_state_file(state_path) if state_path is not None else (None, None)
+    disagreements = [problem] if problem else []
     if claimed is not None:
-        for field in ("tone", "agx", "lut", "filter"):
-            if field in claimed and derived.get(field) is not None and claimed.get(field) != derived[field]:
+        for field in ("tone", "grade", "agx", "lut", "filter"):
+            if field in claimed and derived.get(field) is not None and not _same_value(claimed.get(field), derived[field]):
                 disagreements.append(f"{field}: state file says {claimed.get(field)!r}, the capture's receipt says {derived[field]!r}")
+    shown = dict(labels or {})
+    bound = derived.get("labels")
+    if bound is not None:
+        for dest, flag, key in REGRADE_LABEL_ARGS:
+            mine, given = bound.get(key), shown.get(dest) or ""
+            if given and (mine is None or not (mine.startswith(given) if key == "build" else mine == given)):
+                reasons.append(f"capture-label-mismatch ({flag} {given[:64]!r} is not the capture's {mine!r})")
+            if mine is not None:
+                shown[dest] = mine[:12] if key == "build" else mine
     state = {"agx": derived["agx"], "lut": derived["lut"], "filter": derived["filter"], "tone": derived["tone"], "grade": derived["grade"],
              "source": "capture-bound: " + ("; ".join(f"{k} <- {v}" for k, v in derived["sources"].items()) or "nothing bound"),
-             "receipt": derived.get("receipt"), "stateFile": claimed}
+             "receipt": derived.get("receipt"), "stateFile": claimed, "labels": shown}
     return not reasons, state, reasons, disagreements, derived.get("frames")
 
 
@@ -1190,6 +1336,95 @@ def verify_bound_frames(staged, bound):
             raise Refusal(EXIT_REGRADE_INVALID, f"REGRADE_INVALID capture-frames-unbound ({name}: {exc}). Nothing is written.") from None
 
 
+def verify_capture_frames(frames_dir, bound):
+    """r2 A8-A10: BEFORE the imaging import or any frame read by the shared helpers, the bound capture frames are read here, hash-verified,
+    and shape-checked, so every bound-frame failure is the one typed REGRADE_INVALID capture-frames-unbound (exit 18):
+      * the staging directory holds exactly the manifest's names, each a plain file whose bytes hash to the manifest entry;
+      * every sidecar is a strict JSON object whose index is an integer named by no other sidecar, saved is true or false, display_frame
+        (when present) an integer or null and path (when present) its own <stem>.png;
+      * every *.png starts with the PNG signature, and every saved sidecar's own PNG is in the manifest.
+    Returns the saved indices."""
+    def unbound(why):
+        return Refusal(EXIT_REGRADE_INVALID, f"REGRADE_INVALID capture-frames-unbound ({why}). Nothing is written.")
+    d = Path(frames_dir)
+    try:
+        present = sorted(p.name for p in d.iterdir())
+    except OSError as exc:
+        raise unbound(f"the staging directory {d} is unreadable ({type(exc).__name__})") from None
+    if present != sorted(bound):
+        raise unbound(f"the staging directory holds {len(present)} files, the manifest lists {len(bound)}; "
+                      f"{len(set(present) ^ set(bound))} differ")
+    blobs = {}
+    for name in sorted(bound):
+        path = d / name
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise unbound(f"{name} is not a plain file of the staging directory")
+            data = path.read_bytes()
+        except OSError as exc:
+            raise unbound(f"{name} is unreadable ({type(exc).__name__})") from None
+        if _sha256_hex(data) != bound[name]:
+            raise unbound(f"{name} does not hash to the manifest's sha256")
+        if name.endswith(".png") and not data.startswith(PNG_SIGNATURE):
+            raise unbound(f"{name} is not a PNG (no PNG signature)")
+        blobs[name] = data
+    saved, indices = [], {}
+    for name in sorted(n for n in bound if n.endswith(".json")):
+        try:
+            doc = strict_json(blobs[name], f"the sidecar {name}")
+        except CaptureUnbound as exc:
+            raise unbound(str(exc)) from None
+        if not isinstance(doc, dict):
+            raise unbound(f"the sidecar {name} is not a JSON object")
+        index, flag, disp, ref = doc.get("index"), doc.get("saved"), doc.get("display_frame"), doc.get("path")
+        if type(index) is not int or type(flag) is not bool or not (disp is None or type(disp) is int) \
+                or ref not in (None, "", name[:-5] + ".png"):
+            raise unbound(f"the sidecar {name} is not index=<integer>, saved=<true|false>, display_frame=<integer|null>, path=<own png>")
+        if index in indices:
+            raise unbound(f"the sidecars {indices[index]} and {name} both name index {index}")
+        indices[index] = name
+        if flag:
+            if name[:-5] + ".png" not in bound:
+                raise unbound(f"the saved sidecar {name} has no {name[:-5]}.png in the manifest")
+            saved.append(index)
+    if not saved:
+        raise unbound("the manifest holds no saved (saved=true) frame")
+    return sorted(saved)
+
+
+REGRADE_LABEL_MAX = 64
+
+
+def _bounded(text):
+    text = str(text or "")
+    return text if len(text) <= REGRADE_LABEL_MAX else text[:REGRADE_LABEL_MAX - 3] + "..."
+
+
+def regrade_header(valid, reasons, labels, state, film_receipt_id, with_v3, table_bound=None):
+    """(header lines, column labels) of the regrade sheet. r2 A13: an invalid sheet's FIRST line starts with the illustrative banner, so no
+    label can push it off the canvas, and every caller label is bounded. r2 A11: the source column names the capture's own tone."""
+    lines = [] if valid else ["ILLUSTRATIVE ONLY, NOT EVIDENCE: REGRADE-INVALID (" + "; ".join(reasons) + ")"]
+    tone = state.get("tone")
+    source = "CINEMATIC" if tone in (None, "cinematic") else f"{str(tone).upper()}-TONE"
+    title = source.title()
+    column_labels = (f"{source} (the {title} capture)", f"FILM-V1 re-graded from the {title} capture", f"FILM-V2 re-graded from the {title} capture")
+    if with_v3:
+        column_labels = (f"{source} (capture)", "FILM-V1 re-graded", "FILM-V2 re-graded", "FILM-V3 re-graded")
+    layout = f"LEFT={title}  then v1, v2, v3 re-grades" if with_v3 else f"LEFT={title}  MIDDLE=v1 re-grade  RIGHT=v2 re-grade"
+    cols = "v1 / v2 / v3" if with_v3 else "v1 / v2"
+    lines += [
+        f"clip={_bounded(labels.get('clip_id'))}  venue={_bounded(labels.get('venue'))}  build={_bounded(labels.get('build_sha'))}  {layout}",
+        f"receipts: capture={_bounded(labels.get('cinematic_receipt_id'))}  film={_bounded(film_receipt_id)}  capture-bound state: "
+        f"tone={tone} grade={state.get('grade')} agx={state.get('agx')} lut={state.get('lut')} filter={state.get('filter')}",
+        f"frame-locked: every column is the SAME captured frame; the {cols} columns are re-graded from the {title} capture "
+        "(Y then R/G/B tables, round(c*257), /257, round)",
+        "  |  ".join(column_labels),
+    ]
+    if table_bound is not None:
+        lines.append(f"table bound: {table_bound[0]} sha256={table_bound[1]} (--expect-table-sha256)")
+    return lines, column_labels
+
+
 def regrade(arr, tables):
     """Y first, then each channel's own table, at index round(c * 257); back to 8 bits by round(v / 257)."""
     idx = np.rint(arr.astype(np.float64) * 257.0).astype(np.int64)
@@ -1201,8 +1436,10 @@ def regrade(arr, tables):
 
 def compose_regrade(args):
     require_local(args.out_dir)
-    valid, state, reasons, disagreements, bound_frames = regrade_state(args.cinematic_state, getattr(args, "capture_receipt", None),
-                                                                       getattr(args, "capture_receipt_sha256", None), args.cinematic_listed)
+    valid, state, reasons, disagreements, bound_frames = regrade_state(
+        args.cinematic_state, getattr(args, "capture_receipt", None), getattr(args, "capture_receipt_sha256", None), args.cinematic_listed,
+        labels={dest: getattr(args, dest, "") for dest, _flag, _key in REGRADE_LABEL_ARGS})
+    labels = state["labels"]
     if args.illustrative and valid:
         # an --illustrative strip is an eyeball aid and is ALWAYS marked invalid, whatever the capture binds (adversary A7)
         valid = False
@@ -1224,11 +1461,21 @@ def compose_regrade(args):
         raise Refusal(EXIT_TABLE_UNBOUND, f"TABLE_UNBOUND the {versions[-1]} table {getattr(args, f'{versions[-1]}_table')} has sha256 "
                                           f"{table_sha[versions[-1]]}, not the expected {expected}: a table other than the bound one is never "
                                           "graded under its name. Nothing is written.")
+    saved_indices = verify_capture_frames(args.cinematic_frames, bound_frames) if valid else None
     _load_imaging()
     tables = {v: regrade_tables(table_bytes[v]) for v in versions}
-    staged, frames = load_side(args.cinematic_frames, args.cinematic_listed, "Cinematic")
+    try:
+        staged, frames = load_side(args.cinematic_frames, args.cinematic_listed, "Cinematic")
+    except Exception as exc:
+        if not valid:
+            raise
+        # r2 A9: on the evidence path every frame failure (a file changed after verify_capture_frames read it) is the one typed refusal
+        raise Refusal(EXIT_REGRADE_INVALID, f"REGRADE_INVALID capture-frames-unbound ({exc}). Nothing is written.") from None
     if valid:
         verify_bound_frames(staged, bound_frames)
+        if sorted(f.get("index") for f in frames) != saved_indices:
+            raise Refusal(EXIT_REGRADE_INVALID, "REGRADE_INVALID capture-frames-unbound (the frames read for the compose are not the saved frames "
+                                                "the manifest was verified to hold). Nothing is written.")
     by = {f.get("index"): f for f in frames}
     film_staged = film_by = None
     if args.film_frames is not None:
@@ -1246,7 +1493,14 @@ def compose_regrade(args):
     font = mcs._load_font(22)
     tiles, panels, full = [], [], {}
     for index in indices:
-        c = read_rgb(staged, by[index], "Cinematic")
+        try:
+            c = read_rgb(staged, by[index], "Cinematic")
+        except Exception as exc:
+            if not valid:
+                raise
+            # r2 A10: a bound frame that does not decode as an image is the typed refusal, never a traceback
+            raise Refusal(EXIT_REGRADE_INVALID, f"REGRADE_INVALID capture-frames-unbound (tile {index} does not decode: "
+                                                f"{type(exc).__name__}). Nothing is written.") from None
         refuse_empty_tile(c, index, "REGRADE_TILE_EMPTY")
         arr = {"cinematic": c, **{v: regrade(c, tables[v]) for v in versions}}
         keep = ~(luma_of(c).max(axis=1) <= LETTERBOX_MAX_LUMA)
@@ -1282,26 +1536,11 @@ def compose_regrade(args):
         full[index] = arr
         panels.append((tile, [fit(arr[s], column) for s in sides]))
 
-    banner = "" if valid else "  REGRADE-INVALID (" + "; ".join(reasons) + "): ILLUSTRATIVE ONLY, NOT EVIDENCE"
-    column_labels = ("CINEMATIC (the Cinematic capture)", "FILM-V1 re-graded from the Cinematic capture", "FILM-V2 re-graded from the Cinematic capture")
-    if with_v3:
-        column_labels = ("CINEMATIC (capture)", "FILM-V1 re-graded", "FILM-V2 re-graded", "FILM-V3 re-graded")
-    layout = ("LEFT=Cinematic  then v1, v2, v3 re-grades" if with_v3 else "LEFT=Cinematic  MIDDLE=v1 re-grade  RIGHT=v2 re-grade")
+    header, column_labels = regrade_header(valid, reasons, labels, state, args.film_receipt_id, with_v3,
+                                           None if expected is None else (versions[-1], expected))
     tile_h = panels[0][1][0].height
     sheet = Image.new("RGB", (SHEET_WIDTH, HEADER_HEIGHT + len(panels) * (ROW_LABEL_HEIGHT + tile_h)), (8, 8, 8))
     draw = ImageDraw.Draw(sheet)
-    header = [
-        f"clip={args.clip_id}  venue={args.venue}  build={args.build_sha}  {layout}{banner}",
-        f"receipts: cinematic={args.cinematic_receipt_id}  film={args.film_receipt_id}  capture-bound state: tone={state.get('tone')} "
-        f"grade={state.get('grade')} agx={state.get('agx')} lut={state.get('lut')} filter={state.get('filter')}",
-        "frame-locked: every column is the SAME captured frame; the v1 / v2 columns are re-graded from the Cinematic capture "
-        "(Y then R/G/B tables, round(c*257), /257, round)" if not with_v3 else
-        "frame-locked: every column is the SAME captured frame; the v1 / v2 / v3 columns are re-graded from the Cinematic capture "
-        "(Y then R/G/B tables, round(c*257), /257, round)",
-        "  |  ".join(column_labels),
-    ]
-    if expected is not None:
-        header.append(f"table bound: {versions[-1]} sha256={expected} (--expect-table-sha256)")
     for i, text in enumerate(header):
         draw.text((10, 8 + i * 34), text, fill=(255, 255, 255) if valid else (255, 120, 120), font=font)
     for n, (tile, cols) in enumerate(panels):
@@ -1325,8 +1564,8 @@ def compose_regrade(args):
     ratio = means["dS"]["v2"] / means["dS"]["v1"] if means["dS"]["v1"] != 0 else None
     doc = {
         "schema": SCHEMA_METRICS_REGRADE,
-        "clipId": args.clip_id, "venue": args.venue, "buildSha12": args.build_sha,
-        "receiptIds": {"cinematic": args.cinematic_receipt_id, "film": args.film_receipt_id},
+        "clipId": labels.get("clip_id"), "venue": labels.get("venue"), "buildSha12": labels.get("build_sha"),
+        "receiptIds": {"cinematic": labels.get("cinematic_receipt_id"), "film": args.film_receipt_id},
         "valid": valid, "invalidReasons": reasons, "state": state, "stateDisagreements": disagreements,
         "tables": {v: {"path": str(getattr(args, f"{v}_table")), "sha256": table_sha[v]} for v in versions},
         "letterboxMaxLuma": LETTERBOX_MAX_LUMA, "frameMatchTolerance": FRAME_MATCH_TOLERANCE,
