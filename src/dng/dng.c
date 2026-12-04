@@ -3055,9 +3055,11 @@ int dngPartialWriterAliveFromKill(int kill_rc, int kill_errno)
 
 /* r7 (adversary c5d51302 A2): the test-only failure seam (dng.h). */
 static volatile int dng_replace_failure_stage = 0;
+static volatile unsigned long long dng_seam_number_shift = 0; /* r5 test seam 28: added to every file number read */
 
 void dngSetReplaceFailureForTesting(int stage)
 {
+    dng_seam_number_shift = 0;
     dng_replace_failure_stage = stage;
 }
 
@@ -3077,6 +3079,14 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
     if(noreplace_errno == EOPNOTSUPP) return 3;
 #endif
     return 2;
+}
+
+int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, int source_same)
+{
+    (void)bytes_same;
+    (void)links_rose;
+    (void)source_same;
+    return number_same == 1 ? 0 : 2;
 }
 
 /* the errno dngCommitPartial leaves with DNG_COMMIT_NO_ATOMIC_PUBLISH */
@@ -3318,23 +3328,31 @@ static int dng_rename_partial(const char * partial, const char * final_name)
 
 /* DNG-PUBLISH-RACE-HARDEN-1 r3 (adversary 7c02dc03 A1/A2): which file the open descriptor `fd` is (POSIX st_dev and
  * st_ino, Windows volume serial and file index), read on the handle, never through a name another process could have
- * given to another file. 0 with the identity, 1 when it cannot be read. */
+ * given to another file. 0 with the identity, 1 when it cannot be read (the arguments are then unchanged). */
+#if defined(_WIN32) || defined(__WIN32)
+static int dng_handle_identity(HANDLE h, unsigned long long * id_volume, unsigned long long * id_file)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if(!GetFileInformationByHandle(h, &info)) return 1;
+    *id_volume = (unsigned long long)info.dwVolumeSerialNumber;
+    *id_file = (((unsigned long long)info.nFileIndexHigh << 32) | (unsigned long long)info.nFileIndexLow)
+               + dng_seam_number_shift;
+    return 0;
+}
+#endif
 static int dng_fd_identity(int fd, unsigned long long * id_volume, unsigned long long * id_file)
 {
 #if defined(_WIN32) || defined(__WIN32)
     const intptr_t handle = _get_osfhandle(fd);
     if(handle == -1) return 1;
-    BY_HANDLE_FILE_INFORMATION info;
-    if(!GetFileInformationByHandle((HANDLE)handle, &info)) return 1;
-    *id_volume = (unsigned long long)info.dwVolumeSerialNumber;
-    *id_file = ((unsigned long long)info.nFileIndexHigh << 32) | (unsigned long long)info.nFileIndexLow;
+    return dng_handle_identity((HANDLE)handle, id_volume, id_file);
 #else
     struct stat st;
     if(fstat(fd, &st) != 0) return 1;
     *id_volume = (unsigned long long)st.st_dev;
-    *id_file = (unsigned long long)st.st_ino;
-#endif
+    *id_file = (unsigned long long)st.st_ino + dng_seam_number_shift;
     return 0;
+#endif
 }
 static int dng_name_identity(const char * path, unsigned long long * id_volume, unsigned long long * id_file);
 static int dng_remove_name_of_file(const char * path, unsigned long long id_volume, unsigned long long id_file);
@@ -3546,14 +3564,12 @@ static int dng_move_file_w(const wchar_t * from_w, const wchar_t * to_w, int rep
         return 1;
     }
     int ret = 1;
-    BY_HANDLE_FILE_INFORMATION info;
+    unsigned long long h_volume = 0, h_file = 0;
     const size_t name_bytes = wcslen(to_w) * sizeof(wchar_t);
     FILE_RENAME_INFO * rename_info = (FILE_RENAME_INFO*)calloc(1, sizeof(FILE_RENAME_INFO) + name_bytes);
     if(!rename_info) *move_error = ERROR_NOT_ENOUGH_MEMORY;
-    else if(!GetFileInformationByHandle(h, &info)) *move_error = GetLastError();
-    else if((unsigned long long)info.dwVolumeSerialNumber != id_volume
-            || (((unsigned long long)info.nFileIndexHigh << 32) | (unsigned long long)info.nFileIndexLow) != id_file)
-        *move_error = ERROR_FILE_INVALID;
+    else if(dng_handle_identity(h, &h_volume, &h_file) != 0) *move_error = GetLastError();
+    else if(h_volume != id_volume || h_file != id_file) *move_error = ERROR_FILE_INVALID;
     else
     {
         if(dng_replace_failure_stage == 20 && seam_name) /* test seam: another process takes the name after the check */
@@ -3615,8 +3631,8 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     return ret;
 #else
     if(!dng_name_is_file(from, from_volume, from_file)) return 2; /* r4: nothing changed */
-    if(dng_replace_failure_stage == 20) /* test seam: another process takes the name `from` right before the link */
-        dng_seam_add_name(from, from);
+    if(dng_replace_failure_stage == 20 || dng_replace_failure_stage == 27)
+        dng_seam_add_name(from, from); /* test seam: another process takes the name `from` right before the link */
     int linked = link(from, to);
     if(linked != 0 && errno == ENAMETOOLONG)
     {
@@ -3639,6 +3655,8 @@ static int dng_publish_no_clobber(const char * from, const char * to, unsigned l
     {
         unsigned long long to_volume = 0, to_file = 0, left_volume = 0, left_file = 0;
         if(dng_name_identity(to, &to_volume, &to_file) != 0) return 2; /* r4: not shown to be this file */
+        if(dng_replace_failure_stage == 26 || dng_replace_failure_stage == 27)
+            to_file++; /* test seam: the final reports a file number of its own */
         if(to_volume != from_volume || to_file != from_file)
         {
             /* r4 (sol B2): another file was linked, or another writer replaced `to` since; only a file that still has
@@ -3861,7 +3879,8 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
     int missing = 0;
     if(dng_file_id_w(path, &info, &missing)) return missing ? 1 : -1;
     *id_volume = (unsigned long long)info.dwVolumeSerialNumber;
-    *id_file = ((unsigned long long)info.nFileIndexHigh << 32) | (unsigned long long)info.nFileIndexLow;
+    *id_file = (((unsigned long long)info.nFileIndexHigh << 32) | (unsigned long long)info.nFileIndexLow)
+               + dng_seam_number_shift;
     return 0;
 #else
     struct stat st;
@@ -3878,7 +3897,7 @@ static int dng_name_identity(const char * path, unsigned long long * id_volume, 
     }
     if(rc != 0) return errno == ENOENT ? 1 : -1;
     *id_volume = (unsigned long long)st.st_dev;
-    *id_file = (unsigned long long)st.st_ino;
+    *id_file = (unsigned long long)st.st_ino + dng_seam_number_shift;
     return 0;
 #endif
 }
@@ -4213,6 +4232,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
     int failed = !truncated;
     if(truncated)
     {
+        if(dng_replace_failure_stage == 28) dng_seam_number_shift = 1; /* test seam: the rewrite changes the file number */
         if(dng_replace_failure_stage == 9) /* test seam: another process links the aside after the truncation */
         {
             const size_t alias_bytes = strlen(dng_filename) + sizeof(".seam-link");
@@ -4316,6 +4336,7 @@ static int dng_copy_into_existing_final(FILE * partial, const char * dng_filenam
          * the old bytes under this writer's tokened name rather than risk replacing a final published meanwhile */
         if(restored == 3) restore_refused = 1;
     }
+    if(dng_replace_failure_stage == 28) dng_seam_number_shift = 0; /* test seam: only this file's number changed */
 #if defined(_WIN32) || defined(__WIN32)
     if(pin != INVALID_HANDLE_VALUE) CloseHandle(pin); /* r2 (adversary d7fb14c2 A1): only after the take-away */
     free(aside_w);

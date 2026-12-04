@@ -1507,6 +1507,73 @@ TEST(CdngSequenceExport, AReplaceThatLeavesItsPartialBehindIsNotSuccess)
     ASSERT_EQ(std::string("new frame"), replaceTestOnlyPartialBytes(dir.path()));
 }
 
+/* r5 (opus key3 B1 on 83a8c497): the rule for a final just published by name. Every input is listed: the same number or
+ * equal bytes are this file, different bytes are another file, and unreadable bytes need a risen link count together
+ * with an unchanged partial name. A different or unreadable number alone never decides. */
+TEST(CdngSequenceExport, PublishedFinalOutcomeNeverFailsOnTheFileNumberAlone)
+{
+    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 0, 1)); /* sshfs: a number per name, the link count is always 1 */
+    ASSERT_EQ(0, dngPublishedFinalOutcome(0, 1, 1, 1)); /* SMB noserverino */
+    ASSERT_EQ(0, dngPublishedFinalOutcome(0, -1, 1, 1));
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 0, 0, 0)); /* control: another program's file */
+    ASSERT_EQ(2, dngPublishedFinalOutcome(0, 0, 1, 1)); /* control: the final was replaced after the link */
+    for( int number = -1; number <= 1; ++number )
+        for( int bytes = -1; bytes <= 1; ++bytes )
+            for( int rose = -1; rose <= 1; ++rose )
+                for( int source = -1; source <= 1; ++source )
+                {
+                    const bool ours = number == 1 || bytes == 1 || ( bytes == -1 && rose == 1 && source == 1 );
+                    ASSERT_EQ(ours ? 0 : 2, dngPublishedFinalOutcome(number, bytes, rose, source));
+                }
+}
+
+#ifndef Q_OS_WIN
+/* r5 (opus key3 B1): no other process acts, but the published final reports a file number of its own (seam stage 26, as
+ * sshfs and SMB noserverino do). The frame is published: success, the whole frame under the final's name, no partial. */
+TEST(CdngSequenceExport, ANewFinalWithAFileNumberOfItsOwnIsPublished)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(26);
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(std::string("fresh frame"), replaceTestBytes(freshPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
+/* r5 control: on such a drive another process's file really was linked (seam stage 27). Its bytes differ, so the frame
+ * fails, and that file keeps both names: no number shows that one of them is this writer's to remove. */
+TEST(CdngSequenceExport, AForeignFinalWithAFileNumberOfItsOwnIsRefusedAndLeft)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceAddNameHookOn addName;
+    const QString freshPath = QDir(dir.path()).filePath(QStringLiteral("A_000001.dng"));
+    dngSetReplaceFailureForTesting(27);
+    ASSERT_EQ(1, replaceTestExport(QFile::encodeName(freshPath), "fresh frame"));
+    ASSERT_EQ(1, g_replaceTestAddNameCalls);
+    ASSERT_EQ(std::string("other writer's final"), replaceTestBytes(freshPath));
+    ASSERT_EQ(std::string("other writer's final"), replaceTestOnlyPartialBytes(dir.path()));
+}
+#endif
+
+/* r5 (fable B1 on 83a8c497): a plain re-export with no other process, where emptying and writing the final's file changes
+ * its file number (seam stage 28, a FAT driver that makes the number out of the start cluster). The number is read again
+ * on the held file before every later comparison, so the writer's own file never fails its own check. */
+TEST(CdngSequenceExport, AReExportWhoseRewriteChangesTheFileNumberIsPublished)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ReplaceFailureSeamOff seamOff;
+    const QString finalPath = QDir(dir.path()).filePath(QStringLiteral("A_000000.dng"));
+    replaceTestWriteFile(finalPath, "old final bytes");
+    dngSetReplaceFailureForTesting(28);
+    ASSERT_EQ(0, replaceTestExport(QFile::encodeName(finalPath), "new frame"));
+    ASSERT_EQ(std::string("new frame"), replaceTestBytes(finalPath));
+    ASSERT_EQ(0, replaceTestPartials(dir.path()));
+}
+
 namespace {
 /* r4 (B1 of all three keys on 2d3ca47a): the static functions of a C source that are called above their first declaration
  * as one platform compiles it. `windows` picks which side of an `#if _WIN32` style block counts; any other condition

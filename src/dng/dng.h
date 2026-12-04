@@ -178,6 +178,14 @@ int dngCommitPartial(FILE * dngf, char * partial_filename, const char * dng_file
  * 1 the target exists, 2 another failure, 3 no atomic no-replace rename (none compiled, ENOSYS, EINVAL, ENOTSUP,
  * EOPNOTSUPP). */
 int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive_compiled);
+/* DNG-PUBLISH-RACE-HARDEN-1 r5 (opus key3 B1): the pure rule for a POSIX final that was just published by link() or by a
+ * no-replace rename, any host: 0 it is this writer's file, 2 it is not shown to be. Every argument is 1 yes, 0 no, -1
+ * unknown: `number_same` the final has the held file's number, `bytes_same` its bytes equal the held file's,
+ * `links_rose` the held file gained a name during the link, `source_same` the partial's name still has the held file's
+ * number. Some drives (sshfs, SMB with noserverino) give two names of one file two numbers, so a different number alone
+ * never fails: equal bytes prove this file, different bytes prove another one. When the bytes cannot be read, a risen
+ * link count together with an unchanged partial name is the proof. */
+int dngPublishedFinalOutcome(int number_same, int bytes_same, int links_rose, int source_same);
 /* INAPP-BATCH-SPLIT-B-RUNNER-1 r7 (adversary c5d51302 A2), test-only: makes the next commits over an EXISTING final fail
  * at one step, so the fail-closed path can be shown on any host. 0 = off, 1 = opening the existing final fails,
  * 2 = a write into the existing final fails.
@@ -207,9 +215,12 @@ int dngNoLinkPublishOutcome(int noreplace_rc, int noreplace_errno, int primitive
  * and when the write failed another process then takes its name, 22 = another process takes the aside name before it is
  * renamed over the final, 23 = another writer publishes its final first and another process then takes the closed
  * partial's name, 24 = another process takes the aside name right after the final was moved there. 25 = every checked
- * removal of a name of the file fails without effect (as 16, with no write failure). */
+ * removal of a name of the file fails without effect (as 16, with no write failure).
+ * r5 (opus key3 B1, fable B1 on 83a8c497): 26 = POSIX, a final published by link() reports a file number of its own (sshfs,
+ * SMB noserverino), 27 = as 26 with the file swap of 20, 28 = the existing final's file number changes when its file is
+ * emptied and written (a FAT driver that makes the number out of the start cluster). */
 void dngSetReplaceFailureForTesting(int stage);
-/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24 above the commit calls this hook with the
+/* DNG-PUBLISH-RACE-HARDEN-1 r2, test-only: at stages 8, 9, 11 to 24 and 27 above the commit calls this hook with the
  * aside's path and the extra name, in the moment another process could add that name to the file (existing NULL: in the
  * moment another writer could create a new file named new_name). The writer itself never adds a name: the test's hook
  * does (in test code, which the product build never compiles). NULL (the default) = nothing is added, so the stage then
