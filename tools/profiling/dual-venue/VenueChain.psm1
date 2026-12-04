@@ -1509,6 +1509,14 @@ function Invoke-VenueBoundedRead {
             # the time the stamp happens to run: a caller descheduled after BeginInvoke returned no longer moves the interval's start past a gap the worker already spent
             # (a pause between this sample and the launch counts toward the stall, the conservative side: a thread pause is a stall)
             $launchAtSec = $Progress.clock.Elapsed.TotalSeconds
+            # r5 fix iteration 2 (adversary-335614bc.json A1): and the launch is STAMPED in the record (that time, launchStamped) under the lock BEFORE BeginInvoke, so the
+            # worker's first publication, however soon it runs, always judges its gap since the launch: a caller descheduled after BeginInvoke can no longer let a worker
+            # that paused past the bound publish first, unjudged, and finish clean. (The worker does not exist yet, so the lock is free; the stamp after the launch below
+            # is only the fallback for a record some other holder had locked here.)
+            if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
+                try { if (-not ($Progress.launched -eq $true -or $Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = [Math]::Max([double]$Progress.atSec, $launchAtSec); & $stampView $Progress.atSec; $Progress.launchStamped = $true } }
+                finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
+            }
             $async = $ps.BeginInvoke($in, $out)
             if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
             # Test-only (r3 pass 7, adversary-aad8eb66.json A1): hands the worker's output collection to a test, which can then hold its lock as a paused producer does
@@ -1517,7 +1525,8 @@ function Invoke-VenueBoundedRead {
             # the stamp above and BeginInvoke spends none of the deadline either (the worker's first publication never checks a gap; this is the waiter's view of the launch)
             if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
                 # r3 pass 6 (adversary-739331e3.json A1): launchStamped tells the worker's first publication to judge the gap since this stamp
-                try { if (-not ($Progress.launched -eq $true -or $Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = [Math]::Max([double]$Progress.atSec, $launchAtSec); & $stampView $Progress.atSec; $Progress.launchStamped = $true } }
+                # r5 fix iteration 2: only when the pre-launch stamp above missed the lock (launchStamped unset); it never moves a stamped launch
+                try { if (-not ($Progress.launchStamped -eq $true -or $Progress.launched -eq $true -or $Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = [Math]::Max([double]$Progress.atSec, $launchAtSec); & $stampView $Progress.atSec; $Progress.launchStamped = $true } }
                 finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
             }
         } else { $async = $ps.BeginInvoke() }

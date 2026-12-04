@@ -452,6 +452,17 @@ class PlanCheckStallTests(unittest.TestCase):
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
         self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
 
+    def test_r5_i2_a1_a_worker_that_publishes_first_while_the_caller_is_away_still_has_its_launch_gap_judged(self) -> None:
+        # adversary-335614bc.json A1, its input: the caller descheduled 3 s right after BeginInvoke, the worker paused 1.5 s after its launch (stall bound 1 s) and then
+        # hashing the healthy fixture promptly, all before the caller resumes. The launch is stamped before BeginInvoke, so the worker's first publication judges the
+        # 1.5 s gap: a stall on the first file. RED on 335614bc: launchStamped was unset at that publication, the gap was skipped, the hash finished and was STAGED.
+        share = self.stage("i2-first-pub-unjudged", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPostBeginDelayMs = 3000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 1 -TestArtifactDelayMs 1500\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
+
     def test_r5_i1_a3_no_open_is_issued_once_the_progress_gap_has_expired(self) -> None:
         # A3: the worker is parked 3 s (stall bound 1 s, hash end 300 s) at its second check-only publication on the exe, which is now the pre-OPEN check; it resumes,
         # measures the gap and stops: the exe is never opened. RED on fa751c00: there was no pre-open check, so the second check-only publication was the first
