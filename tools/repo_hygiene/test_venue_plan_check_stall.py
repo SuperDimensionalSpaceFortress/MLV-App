@@ -295,6 +295,29 @@ class PlanCheckStallTests(unittest.TestCase):
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
         self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
 
+    # ---- r3 pass 6 (adversary-739331e3.json A1/A2), each RED on 739331e3 ----
+
+    def test_r3_p6_a1_a_worker_paused_after_its_launch_past_the_stall_bound_is_a_stall(self) -> None:
+        # A1, its input verbatim: the healthy fixture, the worker paused 3 s after its launch (-TestArtifactDelayMs 3000) and the waiter away 5 s, stall bound 1 s. The
+        # waiter stamped the launch, so the worker's first publication judges the gap since that stamp (a thread pause is a stall). RED on 739331e3: the first
+        # publication skipped the gap check and overwrote the launch stamp, and the plan was STAGED.
+        share = self.stage("launch-gap", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 5000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1 -TestArtifactDelayMs 3000\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
+
+    def test_r3_p6_a2_a_typed_refusal_kept_on_a_stall_still_names_the_file_that_stalled(self) -> None:
+        # A2, its input: the package zip absent (MISSING at once), then the exe's reads 1.5 s apart (stall bound 1 s). BUILD_ARTIFACT_MISSING is kept and artifactStall
+        # names the exe. RED on 739331e3: the typed branch dropped the stall, so the plan omitted stalled=exe:<name>.
+        share = self.stage("missing-then-stall-named", zip_mib=1)
+        (share / "cache" / NAMES["packageZip"]).unlink()
+        r, _, both = self.call(share, "-TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1", chunk_delay_ms=1500)
+        self.assertEqual(r["state"], "STAGED", both)
+        self.assertTrue(r["artifactProblem"].startswith("BUILD_ARTIFACT_MISSING "), both)
+        self.assertEqual(r["artifactStall"], "exe " + NAMES["exe"], both)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
@@ -310,6 +333,12 @@ class PlanCheckWiringTests(unittest.TestCase):
         self.assertIn("-ArtifactStallSec 60 -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }", text)
         # the token and exit stay SHARE_UNREACHABLE; the file is an added field
         self.assertRegex(text, r"Stop-PlanRefused 'SHARE_UNREACHABLE' \$it\.item \"[^\n]*\$\(\$st\.error\)\$\(if \(\$st\.artifactStall\) \{ ' stalled=' \+")
+
+    def test_r3_p6_a2_a_typed_artifact_refusal_names_the_stalled_file_too(self) -> None:
+        # adversary-739331e3.json A2 sibling Invoke-VenueLeaseBatch.ps1:1783: the typed BUILD_ARTIFACT_* refusal carries stalled=<label>:<name> when the hash also stalled.
+        # RED on 739331e3: that refusal named no stall.
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertRegex(text, r"Stop-PlanRefused \$ap\[0\] \$it\.item \"[^\n]*\$\(\$ap\[1\]\)\$\(if \(\$st\.artifactStall\) \{ ' stalled=' \+")
 
 
 if __name__ == "__main__":

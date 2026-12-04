@@ -1114,6 +1114,8 @@ function Get-VenueStagedBuildManifest {
         # hash is taken here, once the manifest content is sound: artifactProblem is '' (all three match), BUILD_ARTIFACT_MISSING or BUILD_ARTIFACT_MISMATCH (first word = the typed
         # code), or $null (not asked, or the digests were not read). An artifact read that does not answer is UNREACHABLE, as a manifest read that does not answer is.
         $artifactProblem = $null
+        # r3 pass 6 (adversary-739331e3.json A2): a typed refusal kept on a stall still names the file that stalled
+        $typedStall = $null
         if ($VerifyArtifacts -and $problem -ceq '') {
             $names = Get-VenueStagedArtifactNames -SourceCommit $SourceCommit
             $cacheDir = $AgentShare.TrimEnd('\') + '\cache'
@@ -1143,7 +1145,10 @@ function Get-VenueStagedBuildManifest {
                                 if (-not ($p.stalled -or $p.stalledOn) -and $null -ne $p.endSec -and $t -gt [double]$p.endSec) { return $false }
                                 $first = -not ($p.launched -eq $true)
                                 if ($first) { $p.launched = $true }
-                                elseif (-not ($p.stalled -or $p.stalledOn) -and ($t - [double]$p.atSec) -gt [double]$p.stallSec) {
+                                # r3 pass 6 (adversary-739331e3.json A1): the first publication judges the gap too once the waiter stamped the launch (launchStamped, set
+                                # AFTER BeginInvoke, so that gap is the worker's own time, never the caller's): a worker paused after its launch past the bound is a stall,
+                                # and its first stamp never overwrites that expired interval. Unstamped (the worker beat the waiter's stamp), there is no gap to judge.
+                                if ((-not $first -or $p.launchStamped -eq $true) -and -not ($p.stalled -or $p.stalledOn) -and ($t - [double]$p.atSec) -gt [double]$p.stallSec) {
                                     $p.stalledOn = $(if ($p.file) { [string]$p.file } else { $newFile }); $p.stalledBytes = [int64]$p.bytes; $p.stalled = $true
                                 }
                                 if ($p.stalled -or $p.stalledOn) { return $false }
@@ -1281,6 +1286,7 @@ function Get-VenueStagedBuildManifest {
             $known = @(@($ar.partial) | ForEach-Object { [string]$_ } | Where-Object { $_.StartsWith('MISSING:') -or $_.StartsWith('MISMATCH:') })
             $typedOnStall = (-not $ar.answered -and $ar.stalled -eq $true -and $known.Count -gt 0)
             if (-not $ar.answered -and -not $typedOnStall) { return [pscustomobject]@{ state = 'UNREACHABLE'; sha256 = $null; path = $path; error = "the cached artifacts could not be hashed: $($ar.error)"; contentProblem = $null; artifactProblem = $null; artifactsUnhashed = $true; artifactStall = $ar.stalledOn } }
+            if ($typedOnStall -and $ar.stalledOn) { $typedStall = [string]$ar.stalledOn }
             $lines = @($(if ($ar.answered) { $ar.value } else { $known }) | ForEach-Object { [string]$_ })
             $missing = @($lines | Where-Object { $_.StartsWith('MISSING:') } | ForEach-Object { $p = $_.Split(':', 3); "$($p[1]) $($p[2])" })
             $differs = @($lines | Where-Object { $_.StartsWith('MISMATCH:') } | ForEach-Object { $p = $_.Split(':', 4); "$($p[1]) $($p[2]) hashes to $($p[3])" })
@@ -1294,7 +1300,7 @@ function Get-VenueStagedBuildManifest {
                 elseif ($differs.Count) { "BUILD_ARTIFACT_MISMATCH the cached artifact does not hash to the build manifest's digest in ${cacheDir}: $($differs -join '; ') (the leg job throws after the lease opened)" }
                 else { '' })
         }
-        return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = $artifactProblem }
+        return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = $artifactProblem; artifactStall = $typedStall }
     }
     [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null }
 }
@@ -1454,7 +1460,8 @@ function Invoke-VenueBoundedRead {
             # r2 iteration 2 (adversary-a4712ed4.json A5): stamped again right AFTER the launch unless the worker already stamped its own launch, so a caller paused between
             # the stamp above and BeginInvoke spends none of the deadline either (the worker's first publication never checks a gap; this is the waiter's view of the launch)
             if ([Threading.Monitor]::TryEnter($Progress.SyncRoot, 0)) {
-                try { if (-not ($Progress.launched -eq $true -or $Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = $Progress.clock.Elapsed.TotalSeconds } }
+                # r3 pass 6 (adversary-739331e3.json A1): launchStamped tells the worker's first publication to judge the gap since this stamp
+                try { if (-not ($Progress.launched -eq $true -or $Progress.stalled -eq $true -or $Progress.stalledOn -or ($Progress.finished -is [bool] -and $Progress.finished))) { $Progress.atSec = $Progress.clock.Elapsed.TotalSeconds; $Progress.launchStamped = $true } }
                 finally { [Threading.Monitor]::Exit($Progress.SyncRoot) }
             }
         } else { $async = $ps.BeginInvoke() }
