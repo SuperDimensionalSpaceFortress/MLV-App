@@ -6518,6 +6518,82 @@ class ExportRenderDualIsoAppliedSignalTests(unittest.TestCase):
             if c["seq"][-1] in ("define", "undef"):
                 self.assertEqual(got[c["name"]], "defined" if c["seq"][-1] == "define" else "undefined", c["text"])
 
+    def test_s8_adversary_b8f54cec_a1_a_byte_the_model_does_not_read_makes_the_header_undecidable(self) -> None:
+        """adversary r8 b8f54cec A1: '#<NUL>define M "x"' read 'undefined' (the build class 'older', conforming marker evidence EXPORT_PROFILE_FOREIGN) though gcc,
+        which reads a NUL as blank space, defines M. HUB RULING r8: a header readable two ways is 'undecidable', never a new parsing rule; so a header carrying a C0 /
+        C1 control other than tab, LF, VT, FF and CR, a DEL, or a byte-order mark is 'undecidable' (the caller's 'unknown', never ON or OFF).
+        Property (FIX-ROUND-CLASS-SWEEP-1 item 4): 40 seeded headers, each a define / undef sequence with one such byte at a random place, against
+        `gcc -E -dM -std=c99`: the reader is gcc's answer or 'undecidable', never the other decided answer. The plain whitespace bytes stay decided."""
+        import random
+        dual = "MLV_STAGE_LLRAWPROC_DUAL_ISO_APPLIED"
+        real = (ROOT / "src" / "debug" / "StageTiming.h").read_text(encoding="utf-8")
+        line60 = real.splitlines(keepends=True)
+        at = next(i for i, l in enumerate(line60) if re.match(rf"#define {dual}\b", l))
+        cases = [{"name": "a1_adversary", "text": f'#\x00define {dual} "llrawproc_dual_iso_applied"\n', "want": "undecidable"},
+                 {"name": "a1_real_header_nul_in_line", "text": "".join(line60[:at] + ["#\x00" + line60[at][1:]] + line60[at + 1:]), "want": "undecidable"},
+                 {"name": "a1_nul_elsewhere", "text": real + "\x00\n", "want": "undecidable"},
+                 {"name": "a1_bom_first", "text": "﻿" + f'#define {dual} "x"\n', "want": "undecidable"},
+                 {"name": "a1_del", "text": f'#define {dual} "x"\x7f\n', "want": "undecidable"},
+                 {"name": "a1_c1_control", "text": f'#define {dual} "x"\n\x85', "want": "undecidable"},
+                 {"name": "control_real_header", "text": real, "want": "defined"},
+                 {"name": "control_c_whitespace", "text": f'#\t\v\fdefine {dual} "x"\r\n', "want": "defined"},
+                 {"name": "control_undef", "text": f'#define {dual} "x"\n#undef {dual}\n', "want": "undefined"}]
+        rng = random.Random(202612048)
+        odd = [chr(c) for c in list(range(0x00, 0x09)) + list(range(0x0E, 0x20)) + [0x7F]]
+        prop = []
+        for i in range(40):
+            text = "".join(rng.choice([f'#define {dual} "m"\n', f"#undef {dual}\n", "int dve;\n"]) for _ in range(rng.randint(1, 4)))
+            k = rng.randint(0, len(text))
+            prop.append({"name": f"p{i:02d}", "text": text[:k] + rng.choice(odd) + text[k:]})
+        gcc = shutil.which("gcc")
+        if gcc:
+            for c in prop + [cases[0]]:
+                out = subprocess.run([gcc, "-E", "-dM", "-std=c99", "-x", "c", "-"], input=c["text"].encode("latin-1"), capture_output=True)
+                if out.returncode == 0:
+                    c["gcc"] = "defined" if re.search(rf"^#define {dual}(?![A-Za-z0-9_$])", out.stdout.decode("latin-1"), re.M) else "undefined"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases + prop), encoding="utf-8")
+            proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n$o = [ordered]@{}\n"
+                                      "foreach ($c in (Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json)) {\n"
+                                      "    $o[$c.name] = & $m { param($t, $mac) Get-DvRenderPipeMarkerState -Text $t -Macro $mac } ([string]$c.text) '" + dual + "'\n"
+                                      "}\n$o | ConvertTo-Json -Compress", DVE_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual({c["name"]: got[c["name"]] for c in cases}, {c["name"]: c["want"] for c in cases})
+        if gcc:
+            self.assertEqual(cases[0].get("gcc"), "defined", "gcc no longer defines the macro through '#<NUL>define', so the adversary row proves nothing")
+        for c in prop:
+            allowed = {"undecidable", c["gcc"]} if "gcc" in c else {"undecidable"}
+            self.assertIn(got[c["name"]], allowed, f"{c['name']}: the reader decided against gcc: {c['text']!r}")
+
+    def test_s8_adversary_b8f54cec_a2_evidence_of_another_window_publishes_no_dual_iso_class(self) -> None:
+        """adversary r8 b8f54cec A2: a stage log of frames 1..480 where RENDER_START declares cutIn=1 cutOut=480 (frames 0..479) read INVALID with
+        EXPORT_STAGE_WINDOW_MISMATCH, yet published dualIsoActiveFrames=480 and dualIsoClassAgrees=true, which the receipt writer copies. Every typed EXPORT_ failure
+        of the read now leaves the class unread (null with the reason), as EXPORT_RECORD_INVALID and EXPORT_PROFILE_FOREIGN already did. Sibling rows: a RENDER_START
+        out= leaf that is not the manifest's .mov (EXPORT_OUTPUT_MISMATCH), and a stage-frame count that is not the batch's (EXPORT_STAGE_WINDOW_MISMATCH at the count
+        check). Control: the same log on its own window keeps its class."""
+        log = piped_stage_log(480, outcome="applied")
+        shifted = re.sub(r"frame=(\d+)", lambda m: f"frame={int(m[1]) + 1}", log)
+        other_leaf = self.ctl(log)
+        other_leaf["batch"] = other_leaf["batch"].replace("out=view-0.mov", "out=view-9.mov")
+        short_batch = self.ctl(log)
+        short_batch["batch"] = re.sub(r"exported=480", "exported=479", short_batch["batch"])
+        proc, got = evidence_cases([self.ctl(shifted), other_leaf, short_batch, self.ctl(log)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        for name, g, tag in (("shifted_window", got[0], "EXPORT_STAGE_WINDOW_MISMATCH"), ("other_leaf", got[1], "EXPORT_OUTPUT_MISMATCH"),
+                             ("short_batch", got[2], "EXPORT_")):
+            with self.subTest(row=name):
+                self.assertTrue(any(str(p).startswith(tag) for p in g["problems"]), g["problems"])
+                self.assertEqual(g["outcome"], "INVALID", g)
+                self.assertIsNone(g["metrics"]["dualIsoActiveFrames"], g["metrics"])
+                self.assertIsNone(g["metrics"]["dualIsoClassAgrees"], g["metrics"])
+                self.assertTrue(str(g["metrics"]["dualIsoClassAgreesCouldNotCheck"]).startswith("EXPORT_"), g["metrics"])
+                self.assertNotIn("dualIsoNotAppliedFrames", g["metrics"])
+                self.assertFalse(g["classMismatch"], g)
+        self.assertEqual(got[3]["problems"], [], got[3])
+        self.assertEqual(got[3]["metrics"]["dualIsoActiveFrames"], 480, got[3])
+        self.assertIs(got[3]["metrics"]["dualIsoClassAgrees"], True, got[3])
+
     # ---- r2: adversary r1b 1d41caaa A1 (hub ruling 20261202T1848Z option (a)): the earlier-decode set-aside applies only to a log that carries the applied signal
     S2_BASE_READER = "97f01e8b06668c5b7cc5a9edca686002cea14192"   # the PR base: the reader before this card, which has no earlier-decode logic at all
     S2_PIPE_BUILD = "38b985f0b6ec91d5ebf583bf362740f067bc66e7"    # EXPORT-RENDER-PIPE-TIMING-1 r1: a build that writes the pipe stages and no applied signal

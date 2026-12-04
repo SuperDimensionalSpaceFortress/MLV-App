@@ -6205,6 +6205,10 @@ function Get-DvRenderPipeMarkerState {
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1: -Macro names another of the header's stage macros, read by the same model; the default is this card's)
     param([AllowNull()][AllowEmptyString()][string]$Text, [ValidatePattern('\A[A-Za-z_][A-Za-z0-9_]*\z')][string]$Macro = 'MLV_STAGE_EXPORT_PIPE_WRITE')
     if ([string]::IsNullOrEmpty($Text)) { return 'undefined' }
+    # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r8, adversary b8f54cec A1: GCC reads a NUL as blank space, so '#<NUL>define M' defines M where the directive rule below
+    # sees no directive. HUB RULING r8: a header that can be read two ways is 'undecidable', never a new parsing rule. A header that carries a byte this model does not
+    # read -- a C0 or C1 control other than tab, LF, VT, FF and CR, DEL, or a byte-order mark anywhere -- is therefore 'undecidable', which the caller reads as 'unknown')
+    if ([regex]::IsMatch($Text, '[\x00-\x08\x0E-\x1F\x7F-\x9F﻿]')) { return 'undecidable' }
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2, adversary ed274274 A1: GCC, which builds this repo, splices a backslash and a newline separated by blanks too, and C's
     # horizontal whitespace is space, tab, form feed and vertical tab -- '#def\<space><newline>ine' and a form feed before '#define' read a live macro as absent)
     # (EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-2 r1b, adversary 1d41caaa A2: translation phase 1 maps the nine trigraphs BEFORE the splice -- the C files build with
@@ -7431,6 +7435,16 @@ function Get-DvExportEvidence {
             # (a class an earlier typed rule already left unread keeps that rule's reason -- DUALISO_OUTCOME_WINDOW_MISMATCH names the frames -- never this generic one)
             elseif ($invalid.Count -gt 0 -and ($null -ne $m.dualIsoActiveFrames -or $null -ne $m.dualIsoClassAgrees)) { $unread ="EXPORT_RECORD_INVALID: stage-timing.log is not the producer's record ($($invalid.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable" }
             elseif ($foreign.Count -gt 0) { $unread = "EXPORT_PROFILE_FOREIGN: stage-timing.log is not bound to build $ExpectedBuildId, so its dual-ISO signal is not this run's and the class is not readable" }
+            # (r8, adversary b8f54cec A2: a log of another window -- frames 1..24 where RENDER_START declares 0..23 -- still published dualIsoActiveFrames=24 and
+            # dualIsoClassAgrees=true. Every other typed EXPORT_ failure of this read (window, output binding, an absent or unreadable profile) also makes the evidence not
+            # this export's, so it leaves the class unread too; a rule that already left the class unread keeps its own reason)
+            else {
+                $integrity = @($problems | Where-Object { ([string]$_).StartsWith('EXPORT_', [StringComparison]::Ordinal) })
+                if ($integrity.Count -gt 0 -and ($null -ne $m.dualIsoActiveFrames -or $null -ne $m.dualIsoClassAgrees -or $classMismatch -or $null -ne $productFailure)) {
+                    $tag = ([string]$integrity[0]).Split(':')[0]
+                    $unread = "${tag}: the evidence is not this export's ($($integrity.Count) typed failure(s)), so its dual-ISO signal is not read as this run's and the class is not readable"
+                }
+            }
             if ($dualSeen -and $null -ne $unread) {
                 $m.dualIsoActiveFrames = $null; $m['dualIsoActiveFramesCouldNotCheck'] = $unread
                 $m.dualIsoClassAgrees = $null; $m['dualIsoClassAgreesCouldNotCheck'] = $unread
