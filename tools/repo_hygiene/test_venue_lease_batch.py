@@ -1185,6 +1185,42 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         pre = b["hostSnapshot"]["pre"]
         self.assertEqual((pre["state"], pre["cpuLoopIterations"], pre["cpuLoopMs"]), ("PARTIAL", None, None), pre)
 
+    def test_host_snapshot_r3_a1_no_capture_is_sent_when_the_claim_expires_inside_its_window(self) -> None:
+        # adversary-72f4d419.json A1: the claim's last good expiry is a few seconds away when the capture is due (every renewal came back BUSY during a 45 s open wait on a 60 s claim),
+        # so the capture's job, which may start up to half the bound later and runs half the bound, would outlive it. RED: the claim was not yet past its expiry, so the check
+        # passed and a capture job with a start-by time past that expiry was sent. Now nothing is sent and the pre entry names the claim.
+        r = self.run_batch(self.specs[:1], "-ClaimTtlSec", "60", "-ClaimRenewSec", "20", FAKE_OPEN_SLEEP="45,0", FAKE_OPEN_CLAIM_READONLY="1,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1 = self.batches()[0]
+        pre = b1["hostSnapshot"]["pre"]
+        self.assertEqual(pre["state"], "UNREADABLE", b1["hostSnapshot"])
+        self.assertIn("claim", pre["reason"], pre)
+        batch1_end = next(int(l.split(" ", 1)[0]) for l in self.events_raw() if "lease-batch-close-" in l)
+        first_quiet = next(int(l.split(" ", 1)[0]) for l in self.events_raw() if " QUIET " in l)
+        self.assertFalse([x for x in self.snap_events() if int(x.split(" ", 1)[0]) < first_quiet], "a capture job was sent before the first probe of a claim about to expire")
+        self.assertGreater(batch1_end, first_quiet)
+
+    def test_host_snapshot_r3_a2_no_capture_when_the_idle_allowance_is_mostly_spent(self) -> None:
+        # adversary-72f4d419.json A2: the agent's idle bound is 130 s, which holds two 60 s captures, but 20 s of it went to the open (counted from its send), so a capture
+        # could outlast it and the agent would release the lease before the first leg. RED: the gate read the published bound, not what was left of it.
+        r = self.run_batch(self.specs[:1], "-ProbeIdleMarginSec", "10", FAKE_IDLE_SEC="130", FAKE_OPEN_SLEEP="20,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b1 = self.batches()[0]
+        pre = b1["hostSnapshot"]["pre"]
+        self.assertEqual(pre["state"], "UNREADABLE", b1["hostSnapshot"])
+        self.assertIn("idle", pre["reason"], pre)
+        first_quiet = next(int(l.split(" ", 1)[0]) for l in self.events_raw() if " QUIET " in l)
+        self.assertFalse([x for x in self.snap_events() if int(x.split(" ", 1)[0]) < first_quiet], "a pre capture was sent with too little idle time left")
+
+    def test_host_snapshot_r3_a3_a_batch_refused_for_its_idle_bound_still_logs_both_phases(self) -> None:
+        # adversary-72f4d419.json A3: the published idle bound (60 s) is not above -ProbeIdleMarginSec (60 s), so the batch is refused after the lease opened. RED: the post line was
+        # written and the pre line was not, so the batch log had one phase line.
+        r = self.run_batch(self.specs[:1], FAKE_IDLE_SEC="60")
+        self.assertEqual(r.returncode, 15, r.stdout + r.stderr)
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        for phase in ("pre", "post"):
+            self.assertEqual(len(re.findall(rf" HOST_SNAPSHOT batch=1 phase={phase} state=UNREADABLE ", log)), 1, (phase, log))
+
     def test_host_snapshot_the_venue_script_only_reads(self) -> None:
         text = self.SNAP_JOB.read_text(encoding="ascii")
         code = "\n".join(_mixed_clock_code(l) for l in text.splitlines())
