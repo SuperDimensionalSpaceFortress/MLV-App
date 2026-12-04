@@ -29764,6 +29764,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             setupSample.tail.runnerSleepMs = tail.runner_sleep_ms;
             setupSample.tail.runnerSleeps = tail.runner_sleeps;
             setupSample.fullscreen = isFullScreen();
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this same present's display frame (startup vs steady)
+            setupSample.displayFrame = slipSample.displayFrame;
             m_playbackSlipHistogram.notePresentSetup( setupSample );
         }
     }
@@ -33014,6 +33016,16 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                << QStringLiteral("present_setup_max_gui_idle_waits=%1").arg( maxTail.guiIdleWaits )
                << QStringLiteral("present_setup_max_runner_sleep_ms=%1").arg( maxTail.runnerSleepMs, 0, 'f', 3 )
                << QStringLiteral("present_setup_max_runner_sleeps=%1").arg( maxTail.runnerSleeps );
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: startup vs steady setups (appended; existing keys keep their order).
+        // present_setup_over_50ms == present_setup_over_50ms_startup + present_setup_over_50ms_steady.
+        fields << QStringLiteral("present_setup_max_frame=%1").arg( slip.presentSetupMaxFrame )
+               << QStringLiteral("present_setup_over_50ms_startup=%1").arg( slip.presentSetupOver50Startup )
+               << QStringLiteral("present_setup_over_50ms_steady=%1").arg( slip.presentSetupOver50Steady )
+               << QStringLiteral("present_setup_max_steady_ms=%1").arg( slip.presentSetupMaxSteadyMs, 0, 'f', 3 )
+               << QStringLiteral("present_setup_max_steady_part=%1").arg(
+                      QLatin1String( setupPartName( slip.presentSetupMaxSteadyPart ) ) )
+               << QStringLiteral("present_setup_max_steady_frame=%1").arg( slip.presentSetupMaxSteadyFrame )
+               << QStringLiteral("present_setup_startup_samples=%1").arg( playback_slip::kPresentSetupStartupSamples );
         qInfo().noquote() << fields.join( QLatin1Char(' ') );
         for( const SlipRecord &r : slip.slipLines )
         {

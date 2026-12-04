@@ -585,6 +585,133 @@ TEST(PlaybackSlipHistogram, PresentSetupLutMissFieldsTallyRebuildsByGroupInFirst
     ASSERT_TRUE( e.presentSetupMaxPart == playback_slip::SetupPart::Count );
 }
 
+// PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: setups 1..kPresentSetupStartupSamples after the excluded first one, on a
+// MEASURED frame, are startup; the rest (and every unknown frame) are steady. The two over-50 counters sum to the total.
+namespace
+{
+playback_slip::PresentSetupSample framedSetup( double totalMs, int displayFrame,
+                                              playback_slip::SetupPart part = playback_slip::SetupPart::BlurUpload )
+{
+    playback_slip::PresentSetupSample s = setupSample( totalMs );
+    s.partsMs[static_cast<size_t>( part )] = totalMs - 0.01;   // the timed part carries the block
+    s.displayFrame = displayFrame;
+    return s;
+}
+}
+
+TEST(PlaybackSlipHistogram, PresentSetupStartupAndSteadySplitSumsToTheTotal)
+{
+    using playback_slip::SetupPart;
+    ASSERT_EQ( 4, playback_slip::kPresentSetupStartupSamples );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 400.0, 0 ) );     // first: allocation, apart
+    h.notePresentSetup( framedSetup( 9.0, 1 ) );       // sample 1: startup
+    h.notePresentSetup( framedSetup( 50.403, 2 ) );    // sample 2: startup (the 7291db15 shape)
+    h.notePresentSetup( framedSetup( 8.0, 3 ) );       // sample 3: startup
+    h.notePresentSetup( framedSetup( 30.0, 4 ) );      // sample 4: startup (the last one)
+    h.notePresentSetup( framedSetup( 6.0, 5 ) );       // sample 5: steady
+    h.notePresentSetup( framedSetup( 10.914, 6, SetupPart::BlurDrain ) );   // steady max
+    h.notePresentSetup( framedSetup( 7.0, 7 ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 7, s.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 1, s.presentSetupOver50Startup );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+    ASSERT_EQ( s.presentSetupOver50, s.presentSetupOver50Startup + s.presentSetupOver50Steady );
+    ASSERT_NEAR( 50.403, s.presentSetupMaxMs, 1e-12 );
+    ASSERT_TRUE( s.presentSetupMaxPart == SetupPart::BlurUpload );
+    ASSERT_EQ( 2, s.presentSetupMaxFrame );
+    // the largest of samples 5 and later, never the startup 30 ms on sample 4
+    ASSERT_NEAR( 10.914, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurDrain );
+    ASSERT_EQ( 6, s.presentSetupMaxSteadyFrame );
+}
+
+TEST(PlaybackSlipHistogram, ASteadyStallIsCountedSteadyWithItsFrame)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 400.0, 0 ) );   // first: excluded
+    for( int f = 1; f <= 4; ++f ) h.notePresentSetup( framedSetup( 5.0, f ) );   // startup, all quiet
+    for( int f = 5; f < 300; ++f ) h.notePresentSetup( framedSetup( 4.0, f ) );
+    h.notePresentSetup( framedSetup( 60.0, 300, SetupPart::BlurUpload ) );
+    h.notePresentSetup( framedSetup( 4.0, 301 ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( s.presentSetupOver50, s.presentSetupOver50Startup + s.presentSetupOver50Steady );
+    ASSERT_NEAR( 60.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 300, s.presentSetupMaxSteadyFrame );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurUpload );
+    ASSERT_EQ( 300, s.presentSetupMaxFrame );
+}
+
+TEST(PlaybackSlipHistogram, AnUnknownFrameIsNeverStartup)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 400.0, -1 ) );   // first: excluded (frame unknown)
+    h.notePresentSetup( framedSetup( 70.0, -1 ) );    // sample 1, inside the window, but its frame was not measured
+    h.notePresentSetup( framedSetup( 3.0, 2 ) );      // sample 2: startup
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 70.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( -1, s.presentSetupMaxSteadyFrame );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurUpload );
+    ASSERT_EQ( -1, s.presentSetupMaxFrame );
+}
+
+TEST(PlaybackSlipHistogram, TheStrictEdgeHoldsForBothCounters)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 400.0, 0 ) );   // first: excluded
+    h.notePresentSetup( framedSetup( 50.0, 1 ) );    // startup sample at exactly 50: not over
+    for( int f = 2; f <= 4; ++f ) h.notePresentSetup( framedSetup( 1.0, f ) );
+    h.notePresentSetup( framedSetup( 50.0, 5 ) );    // steady sample at exactly 50: not over
+    h.notePresentSetup( framedSetup( 50.0, -1 ) );   // unknown-frame (steady) at exactly 50: not over
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 0, s.presentSetupOver50 );
+    ASSERT_EQ( 0, s.presentSetupOver50Startup );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 50.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_EQ( 5, s.presentSetupMaxSteadyFrame );   // ties keep the earlier steady present
+}
+
+TEST(PlaybackSlipHistogram, NoSteadySamplesReportsNone)
+{
+    using playback_slip::SetupPart;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 400.0, 0 ) );   // first: excluded
+    for( int f = 1; f <= 4; ++f ) h.notePresentSetup( framedSetup( 55.0 + f, f ) );   // all startup, all over 50
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 4, s.presentSetupOver50 );
+    ASSERT_EQ( 4, s.presentSetupOver50Startup );
+    ASSERT_EQ( 0, s.presentSetupOver50Steady );
+    ASSERT_NEAR( 0.0, s.presentSetupMaxSteadyMs, 1e-12 );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::Count );
+    ASSERT_EQ( std::string( "none" ), std::string( playback_slip::setupPartName( s.presentSetupMaxSteadyPart ) ) );
+    ASSERT_EQ( -1, s.presentSetupMaxSteadyFrame );
+    ASSERT_EQ( 4, s.presentSetupMaxFrame );
+
+    // An empty session reports none everywhere.
+    SlipHistogram empty;
+    empty.reset( 0, kNativeFps );
+    const Summary e = empty.finish( 1000.0, 0 );
+    ASSERT_EQ( -1, e.presentSetupMaxFrame );
+    ASSERT_EQ( 0, e.presentSetupOver50Startup );
+    ASSERT_EQ( 0, e.presentSetupOver50Steady );
+    ASSERT_TRUE( e.presentSetupMaxSteadyPart == SetupPart::Count );
+    ASSERT_EQ( -1, e.presentSetupMaxSteadyFrame );
+}
+
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its
 // own start; the max-setup present's window is bucketed by a pre-registered first-match rule.
 namespace

@@ -170,7 +170,16 @@ struct PresentSetupSample
     PresentTailSample tail;         // PLAYBACK-PRESENT-TAIL-TIMING-1
     bool tailKnown = false;         // a GpuDisplayWindow recon present reported its tail
     bool fullscreen = false;
+    int displayFrame = -1;          // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: this present's frame; -1 = unknown
 };
+
+/*! PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: setup samples 1..kPresentSetupStartupSamples after the excluded first one
+ *  are STARTUP (play-start cost); later ones are STEADY. Evidence: in receipts 7291db15 and 08c74a5e (Bachelor CUDA
+ *  windowed s2) the AMaZE clock was still ramping through f1/f2 (f0 90.8 ms, f1 73.5 ms at about 209 MHz), and the
+ *  only setup over 50 ms (50.403 ms blur_upload) and the only interval over 100 ms (104.126 ms) sat on frame 1.
+ *  A sample is startup only when its display frame was MEASURED (displayFrame >= 0): an unknown frame is always
+ *  steady, so a missing frame can never hide a stall. */
+inline constexpr int kPresentSetupStartupSamples = 4;
 
 /*! PLAYBACK-PRESENT-TAIL-TIMING-1: what the window before a setup block held. Pre-registered, first match wins
  *  (presentSetupBucket); None only when a session has no setup block after the first. r3 (B1): IdleUnmeasured is a
@@ -352,6 +361,14 @@ struct Summary
     double presentSetupMaxGuiBusyMs = -1.0;            // -1 when not known
     bool presentSetupMaxFullscreen = false;
     SetupBucket presentSetupMaxBucket = SetupBucket::None;
+    // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: where the setups over 50 ms fell. Invariant:
+    // presentSetupOver50 == presentSetupOver50Startup + presentSetupOver50Steady.
+    int presentSetupMaxFrame = -1;                           // the max-setup present's display frame; -1 = unknown/none
+    int presentSetupOver50Startup = 0;                       // over 50 ms on a startup sample (measured frame)
+    int presentSetupOver50Steady = 0;                        // over 50 ms on a steady sample (incl. unknown frame)
+    double presentSetupMaxSteadyMs = 0.0;                    // the largest steady setup; 0 when none
+    SetupPart presentSetupMaxSteadyPart = SetupPart::Count;  // of that present; Count = none
+    int presentSetupMaxSteadyFrame = -1;                     // of that present; -1 = none/unknown
     int lutRebuildsAfterFirst = 0;
     std::vector<std::pair<std::string, long long>> lutMissFields;   // group -> rebuilds, in first-seen order
     // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: the texture-present parts of the slip presents, per path
@@ -638,7 +655,14 @@ public:
             return;
         }
         ++m_setupSamples;
-        if( s.totalMs > kPresentSetupStallMs ) ++m_setupOver50;
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: startup only on a MEASURED frame inside the startup window.
+        const bool startup = m_setupSamples <= kPresentSetupStartupSamples && s.displayFrame >= 0;
+        if( s.totalMs > kPresentSetupStallMs )
+        {
+            ++m_setupOver50;
+            if( startup ) ++m_setupOver50Startup;
+            else ++m_setupOver50Steady;
+        }
         if( m_setupSamples == 1 || s.totalMs > m_setupMaxMs )
         {
             m_setupMaxMs = s.totalMs;
@@ -647,6 +671,17 @@ public:
             m_setupMaxGuiBusyMs = presentSetupGuiBusyMs( s );
             m_setupMaxFullscreen = s.fullscreen;
             m_setupMaxBucket = presentSetupBucket( s );
+            m_setupMaxFrame = s.displayFrame;
+        }
+        if( !startup )
+        {
+            ++m_setupSteadySamples;
+            if( m_setupSteadySamples == 1 || s.totalMs > m_setupMaxSteadyMs )
+            {
+                m_setupMaxSteadyMs = s.totalMs;
+                m_setupMaxSteadyPart = presentSetupMaxPart( s );
+                m_setupMaxSteadyFrame = s.displayFrame;
+            }
         }
         if( s.lutRebuilt )
         {
@@ -707,6 +742,12 @@ public:
         out.presentSetupMaxGuiBusyMs = m_setupMaxGuiBusyMs;
         out.presentSetupMaxFullscreen = m_setupMaxFullscreen;
         out.presentSetupMaxBucket = m_setupSamples > 0 ? m_setupMaxBucket : SetupBucket::None;
+        out.presentSetupMaxFrame = m_setupSamples > 0 ? m_setupMaxFrame : -1;
+        out.presentSetupOver50Startup = m_setupOver50Startup;
+        out.presentSetupOver50Steady = m_setupOver50Steady;
+        out.presentSetupMaxSteadyMs = m_setupSteadySamples > 0 ? m_setupMaxSteadyMs : 0.0;
+        out.presentSetupMaxSteadyPart = m_setupSteadySamples > 0 ? m_setupMaxSteadyPart : SetupPart::Count;
+        out.presentSetupMaxSteadyFrame = m_setupSteadySamples > 0 ? m_setupMaxSteadyFrame : -1;
         out.lutRebuildsAfterFirst = m_lutRebuilds;
         out.lutMissFields = m_lutMissFields;
         out.advanceByPath = m_advanceByPath;
@@ -962,6 +1003,13 @@ private:
     double m_setupMaxGuiBusyMs = -1.0;
     bool m_setupMaxFullscreen = false;
     SetupBucket m_setupMaxBucket = SetupBucket::None;
+    int m_setupMaxFrame = -1;
+    int m_setupOver50Startup = 0;
+    int m_setupOver50Steady = 0;
+    int m_setupSteadySamples = 0;
+    double m_setupMaxSteadyMs = 0.0;
+    SetupPart m_setupMaxSteadyPart = SetupPart::Count;
+    int m_setupMaxSteadyFrame = -1;
     int m_lutRebuilds = 0;
     std::vector<std::pair<std::string, long long>> m_lutMissFields;
 
