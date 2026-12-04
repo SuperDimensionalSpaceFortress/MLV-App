@@ -1160,6 +1160,13 @@ try {
     $qjb3 = Get-FunctionBody 'Invoke-QueuedJob'
     $iCheck = $qjb3.IndexOf('$leaseStop = Get-LeaseBatchJobStop -Admission $script:Admission -Lease $script:QuietLease'); $iBreak = $qjb3.IndexOf('if ($null -ne $leaseStop) { break }')
     $iKill = $qjb3.IndexOf('elseif ($null -ne $leaseStop) {'); $iTree = $qjb3.IndexOf('Stop-ProcessTree -RootProcessId $jobProcess.Id', [Math]::Max(0, $iKill))
+    # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1 r3: the due-stop routes call Stop-JobTreeWithTracked, which runs the same tree stop first.
+    $iTreeR3 = $qjb3.IndexOf('Stop-JobTreeWithTracked -Process $jobProcess', [Math]::Max(0, $iKill))
+    if ($iTreeR3 -ge 0 -and ($iTree -lt 0 -or $iTreeR3 -lt $iTree)) {
+        $jtFn = Get-FunctionBody 'Stop-JobTreeWithTracked'
+        Assert-True ($null -ne $jtFn -and $jtFn.IndexOf('Stop-ProcessTree -RootProcessId $Process.Id') -ge 0) "batch r3: Stop-JobTreeWithTracked stops the whole tree from the root"
+        $iTree = $iTreeR3
+    }
     $iTimeout = $qjb3.IndexOf('$timedOut = $true')
     $iClose = $qjb3.IndexOf('if ($null -ne $leaseStop) { Close-LeaseBatch -Reason "job-stopped-$($leaseStop.reason)"'); $iRes = $qjb3.IndexOf('$result = [pscustomobject]@{')
     Assert-True ($iCheck -ge 0 -and $iCheck -lt $iBreak -and $iBreak -lt $iKill -and $iKill -lt $iTree -and $iTree -lt $iTimeout) "batch r3: the monitor loop checks the bound every slice and a stopped job's whole tree is killed ($iCheck < $iBreak < $iKill < $iTree < $iTimeout)"
