@@ -337,12 +337,21 @@ function ConvertTo-UmSshFileUri([string]$Full) {
         # Reserved are COM1-9 and LPT1-9 only (COM0 and LPT0 are ordinary names: pass on d6654262 A3). Win32 drops the
         # spaces between the name and the dot or stream colon, so 'NUL .txt' and 'COM1 :s' are the device too (A4).
         $deviceRx = '^(?:CON|PRN|AUX|NUL|COM[1-9' + $sup + ']|LPT[1-9' + $sup + ']|CONIN\$|CONOUT\$) *(?:[.:]|$)'
-        foreach ($s in $parts) {
-            if ($s -eq '' -or $s -eq '.' -or $s -eq '..' -or $s -match '[. ]$' -or $s.Contains('/') -or $s -match $deviceRx) {
+        # The server and share of '\\?\UNC\srv\share' are the root, not file names: the plain spelling keeps a device
+        # name or a trailing dot there as it is ('\\AUX\share', '\\srv.example.com.\share'), so only '', '.' and '..',
+        # which the file: URI would fold away, are refused in them (pass on 48eb2228 A2).
+        $rootCount = if ($Full -match '^\\\\\?\\UNC\\') { 2 } else { 0 }
+        if ($parts.Count -lt $rootCount) { throw [System.ArgumentException]::new('an extended UNC path with no share has no file: URI form') }
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            $s = $parts[$i]
+            if ($s -eq '' -or $s -eq '.' -or $s -eq '..' -or $s.Contains('/') -or ($i -ge $rootCount -and ($s -match '[. ]$' -or $s -match $deviceRx))) {
                 throw [System.ArgumentException]::new('an extended path with literal dot, space or device-name segments has no file: URI form')
             }
         }
     }
+    # A '\\.\' (or '//?/', '//./') device path is normalized by Win32, but its root is only '\\.\': a '..' that climbs
+    # out of its drive or share names no file, so it is refused, never folded onto another share (pass on 48eb2228 A1).
+    $device = $Full -match '^[\\/]{2}[?.][\\/]'
     $p = $Full.Replace('\', '/')
     # The Win32 extended and device prefixes ('\\?\' and '\\.\') name a drive ('\\?\C:\x') or a share
     # ('\\?\UNC\srv\share\x') and are not a UNC host called '?': strip them to the plain spelling first
@@ -354,14 +363,33 @@ function ConvertTo-UmSshFileUri([string]$Full) {
         elseif ($ext -match '^[A-Za-z]:/') { $p = $ext }
         else { throw [System.ArgumentException]::new('a device path has no file: URI form') }
     }
+    # Win32's root is the drive ('C:\') or the server and share ('\\srv\share\'): '.', '..' and empty segments are
+    # folded here, below that root and never above it, before the URI exists. The URI folds '..' itself with the
+    # server as its only root, so '\\localhost\C$\..\Windows\r.json' would lose the share 'C$' and name
+    # '\\localhost\Windows\r.json' (pass on 48eb2228 A1).
     if ($p.StartsWith('//')) {
-        $rest = $p.Substring(2); $cut = $rest.IndexOf('/')
-        if ($cut -lt 1) { throw [System.ArgumentException]::new('not a UNC file path') }
-        $prefix = 'file://' + $rest.Substring(0, $cut); $tail = $rest.Substring($cut + 1)
+        $segs = @($p.Substring(2).Split('/'))
+        if ($segs.Count -lt 2 -or @('', '.', '..') -contains $segs[0] -or @('', '.', '..') -contains $segs[1]) {
+            throw [System.ArgumentException]::new('not a UNC file path')
+        }
+        # Win32 keeps a share's trailing dot or space ('\\srv\share.'), but the .NET Framework URI (Windows PowerShell
+        # 5.1) strips it and names the share 'share': such a share has no file: form that holds on both engines.
+        if ($segs[1] -match '[. ]$') { throw [System.ArgumentException]::new('a share name ending in a dot or space has no file: URI form') }
+        $prefix = 'file://' + $segs[0]; $rootSegs = @($segs[1]); $below = @($segs | Select-Object -Skip 2)
     } elseif ($p -match '^[A-Za-z]:/') {
-        $prefix = 'file:///' + $p.Substring(0, 2); $tail = $p.Substring(3)
+        $prefix = 'file:///' + $p.Substring(0, 2); $rootSegs = @(); $below = @($p.Substring(3).Split('/'))
     } else { throw [System.ArgumentException]::new('not an absolute file path') }
-    return $prefix + '/' + (($tail.Split('/') | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
+    $kept = [System.Collections.Generic.List[string]]::new()
+    foreach ($s in $below) {
+        if ($s -eq '' -or $s -eq '.') { continue }
+        if ($s -eq '..') {
+            if ($kept.Count -gt 0) { $kept.RemoveAt($kept.Count - 1) }
+            elseif ($device) { throw [System.ArgumentException]::new('a device path whose .. leaves its drive or share has no file: URI form') }
+            continue
+        }
+        $kept.Add($s)
+    }
+    return $prefix + '/' + ((@($rootSegs) + @($kept) | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/')
 }
 # The receipt writer's one-time cold-start cost (assembly loads and first-use compilation of WebClient, the file:
 # request handler and the URI builder) must not be charged to the post-budget grace: on a loaded host it can take

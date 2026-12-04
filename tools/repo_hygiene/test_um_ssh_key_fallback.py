@@ -1043,6 +1043,73 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if (have == "THROW") != want]
             self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
 
+    def test_R5_dot_segments_and_unc_roots_follow_the_win32_root(self):
+        """Adversary pass on 48eb2228 A1/A2. A1: '\\\\localhost\\C$\\..\\Windows\\r.json' became a file: URI whose own
+        dot folding let '..' eat the share (LocalPath '\\\\localhost\\Windows\\r.json'); Win32 keeps the share as the
+        root ('\\\\localhost\\C$\\Windows\\r.json'). A2: the server and share of '\\\\?\\UNC\\AUX\\share' or
+        '\\\\?\\UNC\\srv.example.com.\\share' are the root, not file names, yet were refused as a device or a trailing
+        dot. Differential over generated spellings against an exact oracle of the Win32 rules (probed with
+        GetFullPath): plain UNC folds '.', '..' and empty segments below the share and never above it; a plain drive
+        folds below 'X:\\'; a '\\\\.\\' device path folds too, but its root is only '\\\\.\\', so a '..' that would climb
+        out of the drive or share has no file: form and is refused; a '\\\\?\\' path refuses '', '.', '..' segments, and
+        its server and share are checked only for '', '.' and '..'. A share ending in a dot or space is refused in every
+        spelling: the .NET Framework URI (Windows PowerShell 5.1) strips it. The URI lowercases the server."""
+        import random
+        rnd = random.Random(20261204)
+        below_names = ["a", "b.json", "..", ".", "", "C$", "x y"]
+        servers = ["srv", "AUX", "srv.example.com.", "NUL", "com1", "localhost"]
+        shares = ["share", "C$", "AUX", "share.", "..", "."]
+
+        def fold(segs, device):
+            out = []
+            for s in segs:
+                if s in ("", "."):
+                    continue
+                if s == "..":
+                    if out:
+                        out.pop()
+                    elif device:
+                        return None
+                    continue
+                out.append(s)
+            return out
+
+        spellings, expected = [], []
+        for _ in range(240):
+            segs = [rnd.choice(below_names) for _ in range(rnd.randint(0, 4))]
+            kind = rnd.choice(["unc", "drive", "dev-unc", "dev-drive", "ext-unc", "ext-drive"])
+            if kind.endswith("unc"):
+                server, share = rnd.choice(servers), rnd.choice(shares)
+                lead = {"unc": "\\\\", "dev-unc": "\\\\.\\UNC\\", "ext-unc": "\\\\?\\UNC\\"}[kind]
+                spelled = lead + server + "\\" + share + "\\" + "".join(s + "\\" for s in segs) + "r.json"
+                root = "\\\\" + server.lower() + "\\" + share + "\\"
+                # A share ending in a dot: Win32 keeps it, the .NET Framework URI strips it, so it is refused on both.
+                bad_root = share in (".", "..") or share.endswith(".")
+            else:
+                lead = {"drive": "", "dev-drive": "\\\\.\\", "ext-drive": "\\\\?\\"}[kind]
+                spelled = lead + "C:\\" + "".join(s + "\\" for s in segs) + "r.json"
+                root = "C:\\"
+                bad_root = False
+            if kind.startswith("ext"):
+                folded = None if any(s in ("", ".", "..") for s in segs) else list(segs)
+            else:
+                folded = fold(segs, kind.startswith("dev"))
+            want = "THROW" if bad_root or folded is None else root + "\\".join(folded + ["r.json"])
+            spellings.append(spelled)
+            expected.append(want)
+        self.assertFalse(any("|" in s for s in spellings))
+        # The two findings' own inputs, verbatim.
+        spellings += ["\\\\localhost\\C$\\..\\Windows\\r.json", "\\\\?\\UNC\\AUX\\share\\r.json",
+                      "\\\\?\\UNC\\server.example.com.\\share\\r.json"]
+        expected += ["\\\\localhost\\C$\\Windows\\r.json", "\\\\aux\\share\\r.json",
+                     "\\\\server.example.com.\\share\\r.json"]
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            got = self._file_uri_local_paths(spellings, shell=shell)
+            bad = [(s, want, have) for s, want, have in zip(spellings, expected, got) if have != want]
+            self.assertEqual(bad[:10], [], "%s: %d of %d spellings disagree with the oracle" % (label, len(bad), len(spellings)))
+
     def test_R4_a_failed_receipt_write_says_why_instead_of_staying_silent(self):
         """r3 finding: the receipt write's bare catch swallowed every failure, so a missing receipt could not be
         explained (the hosted log held no um-ssh stderr to tell a stall from a throw). A write that fails (here:
