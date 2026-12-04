@@ -83,6 +83,8 @@ def load_weights_from_text(text: str) -> dict:
     data = json.loads(text)
     if data.get("schema") != 1 or data.get("unit") != "milliseconds":
         raise ValueError("pipeline test weights: unexpected schema or unit")
+    if not isinstance(data.get("testMillis"), dict) or not isinstance(data.get("partSeedMillis"), list):
+        raise ValueError("pipeline test weights: testMillis must be an object and partSeedMillis a list")
     numbers = [data.get("defaultTestMillis"), *data.get("partSeedMillis", []), *data.get("testMillis", {}).values()]
     if not data.get("partSeedMillis") or not all(_is_whole(number) and 0 <= number <= MAX_MILLIS for number in numbers):
         raise ValueError(
@@ -116,28 +118,34 @@ def shard_millis(shard: Shard, weights: dict) -> int:
     return sum(table.get(name, default) for name in shard.tests)
 
 
-def _code_lines(part_job: str) -> list[str]:
-    """The job's lines, stripped, with blank lines and `#` comment lines dropped."""
-    stripped = (line.strip() for line in part_job.replace("\r\n", "\n").split("\n"))
-    return [line for line in stripped if line and not line.startswith("#")]
+def _job_lines(part_job: str) -> list[str]:
+    """The job's non-blank lines, unstripped (indentation is how YAML nests), CR dropped."""
+    return [line.rstrip("\r") for line in part_job.replace("\r\n", "\n").split("\n") if line.strip()]
+
+
+def _is_comment(line: str) -> bool:
+    return line.lstrip().startswith("#")
 
 
 def strategy_block(part_job: str) -> list[str]:
     """The `strategy:` key of the part job and everything nested under it, stripped, comments dropped.
 
     PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1 adversary A1: an `exclude:`, `include:` or second axis
-    there dispatches a different set of jobs than `$partCount` splits the shards over.
+    there dispatches a different set of jobs than `$partCount` splits the shards over. A YAML comment
+    ends nothing, at any indentation (adversary pass 2 A1): the block ends at the first code line
+    indented 4 spaces or less.
     """
-    lines = part_job.replace("\r\n", "\n").split("\n")
+    lines = _job_lines(part_job)
     starts = [i for i, line in enumerate(lines) if line == "    strategy:"]
     if len(starts) != 1:
         return [f"MISSING: {len(starts)} strategy keys"]
     block = ["strategy:"]
     for line in lines[starts[0] + 1 :]:
-        if line.strip() and not line.startswith("     "):
+        if _is_comment(line):
+            continue
+        if not line.startswith("     "):
             break
-        if line.strip() and not line.strip().startswith("#"):
-            block.append(line.strip())
+        block.append(line.strip())
     return block
 
 
@@ -151,40 +159,96 @@ ONCE_PER_RUN_OWNERS: dict[str, int] = {
     "Display parity (software GL required, never skipped)": 2,
 }
 OWNER_IF = "if: needs.protected-check-route.outputs.product == 'true' && matrix.part == {owner}"
-# Every other line of the part job that may name `matrix.part`: the check name, the part number the
-# pipeline step reads (its `if ($part -eq 2)` legs are pinned by the step-body test) and the artifact name.
-OTHER_MATRIX_PART_LINES: tuple[str, ...] = (
+_OWNER_IF_SHAPE = re.compile(re.escape(OWNER_IF).replace(r"\{owner\}", r"([0-9]+)"))
+# A context that tells one part from another. Actions expressions ignore case and also take
+# `matrix['part']` and `strategy.job-index` (adversary pass 2 A3), so any whole word `matrix` or
+# `strategy`, in any case and any line (comments and block scalars too), is a part reference.
+PART_REFERENCE = re.compile(r"(?i)\b(matrix|strategy)\b")
+STEP_IF_INDENT = "        if: "
+# Every line of the part job, other than an owner step's `if:`, that may reference the part: the
+# check name, the strategy block, the part number the pipeline step reads (its `if ($part -eq 2)`
+# legs are pinned by the step-body test), the dispatch check, and the artifact name. Each exactly once.
+OTHER_PART_REFERENCE_LINES: tuple[str, ...] = (
     "name: Windows Product Oracles part ${{ matrix.part }}/{count}",
+    "strategy:",
+    "matrix:",
     "$part = [int]'${{ matrix.part }}'",
+    "if ([int]'${{ strategy.job-total }}' -ne $partCount -or $part -lt 1 -or $part -gt $partCount) "
+    "{ throw \"the part matrix dispatched ${{ strategy.job-total }} jobs and this is part $part, "
+    "but the shard plan is split over $partCount parts\" }",
     "name: windows-product-oracles-pipeline-crash-forensics-part-${{ matrix.part }}",
 )
 
 
-def stray_matrix_part_lines(part_job: str, part_count: int) -> list[str]:
-    """Code lines naming `matrix.part` that are neither an exact owner `if:` nor one of the fixed lines.
+def _steps(part_job: str) -> list[tuple[str, int, list[str]]]:
+    """(step name, index of its first line, its lines) for every step; an unnamed step is `<unnamed N>`."""
+    lines = _job_lines(part_job)
+    starts = [i for i, line in enumerate(lines) if line.startswith("      - ")]
+    steps = []
+    for number, start in enumerate(starts):
+        end = starts[number + 1] if number + 1 < len(starts) else len(lines)
+        body = lines[start:end]
+        names = [line[len("      - name: ") :] for line in body[:1] if line.startswith("      - name: ")]
+        names += [line[len("        name: ") :] for line in body[1:] if line.startswith("        name: ")]
+        steps.append((names[0] if names else f"<unnamed {number}>", start, body))
+    return steps
 
-    Adversary A3: a part-gated step outside the owner table, or a `matrix.part` test inside a run
-    body, gives a part work its seed does not price. Each fixed line must also occur exactly once.
-    """
-    allowed = [line.replace("{count}", str(part_count)) for line in OTHER_MATRIX_PART_LINES]
-    owner_ifs = {OWNER_IF.format(owner=owner) for owner in ONCE_PER_RUN_OWNERS.values()}
-    named = [line for line in _code_lines(part_job) if "matrix.part" in line]
-    stray = [line for line in named if line not in owner_ifs and line not in allowed]
-    stray += [f"MISSING OR REPEATED: {line}" for line in allowed if named.count(line) != 1]
-    return stray
+
+def _step_if(body: list[str]) -> str | None:
+    """The step's own `if:` key, stripped (None when it has none at step-key depth)."""
+    for line in body:
+        if line.startswith("      - if: "):
+            return line[len("      - ") :].strip()
+        if line.startswith(STEP_IF_INDENT):
+            return line.strip()
+    return None
 
 
 def once_per_run_owners(part_job: str) -> dict[str, int]:
-    """Step name -> the part its exact owner `if:` line names; a step whose `if:` has another shape maps to 0."""
+    """Step name -> the part its exact owner `if:` names, for every step whose `if:` references the part.
+
+    A step whose `if:` references the part in any other shape maps to 0; a step name used twice maps
+    as `DUPLICATE <name>` (adversary pass 2 A2: a copied step under the same name ran twice).
+    """
     owners: dict[str, int] = {}
-    current_step = None
-    for line in _code_lines(part_job):
-        if line.startswith("- name: "):
-            current_step = line[len("- name: ") :]
-        elif current_step is not None and line.startswith("if: ") and "matrix.part" in line:
-            match = re.fullmatch(re.escape(OWNER_IF).replace(r"\{owner\}", r"([0-9]+)"), line)
-            owners[current_step] = int(match.group(1)) if match else 0
+    seen: list[str] = []
+    for name, _start, body in _steps(part_job):
+        condition = _step_if(body)
+        if name in seen:
+            owners[f"DUPLICATE {name}"] = 0
+        seen.append(name)
+        if condition is None or not PART_REFERENCE.search(condition):
+            continue
+        match = _OWNER_IF_SHAPE.fullmatch(condition)
+        owners[name] = int(match.group(1)) if match else 0
     return owners
+
+
+def stray_matrix_part_lines(part_job: str, part_count: int) -> list[str]:
+    """Lines referencing the part that are neither an owner step's `if:` key nor one of the fixed lines.
+
+    Adversary A3: a part-gated step outside the owner table, a part test inside a run body, or an
+    owner-shaped `if:` hidden in a block scalar gives a part work its seed does not price.
+    """
+    allowed = [line.replace("{count}", str(part_count)) for line in OTHER_PART_REFERENCE_LINES]
+    owner_if_lines = set()
+    for name, start, body in _steps(part_job):
+        if name in ONCE_PER_RUN_OWNERS:
+            for offset, line in enumerate(body):
+                if line.startswith(STEP_IF_INDENT) or line.startswith("      - if: "):
+                    owner_if_lines.add(start + offset)
+                    break
+    stray: list[str] = []
+    found: list[str] = []
+    for index, line in enumerate(_job_lines(part_job)):
+        if not PART_REFERENCE.search(line) or index in owner_if_lines:
+            continue
+        if line.strip() in allowed:
+            found.append(line.strip())
+        else:
+            stray.append(line.strip())
+    stray += [f"MISSING OR REPEATED: {line}" for line in allowed if found.count(line) != 1]
+    return stray
 
 
 def assign_parts(shards: list[Shard], weights: dict, part_count: int) -> tuple[dict[str, int], list[int]]:

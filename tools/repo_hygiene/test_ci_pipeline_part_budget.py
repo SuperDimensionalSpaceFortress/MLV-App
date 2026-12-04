@@ -42,8 +42,11 @@ MIN_SLACK_FACTOR = MEASURED_WORST_RATIO / HEADROOM_FRACTION
 def parts_over_budget(load_millis: list[int]) -> list[int]:
     """1-based numbers of the parts whose table price (seed + shards) exceeds PART_BUDGET_SECONDS.
 
-    The budget is not a parameter (adversary A7): a caller cannot price against another number.
+    The budget is not a parameter (adversary A7): a caller cannot price against another number. A load
+    that is not a whole number of milliseconds (NaN compares false with everything) is refused.
     """
+    if not all(plan._is_whole(millis) for millis in load_millis):
+        raise ValueError(f"part loads must be whole milliseconds: {load_millis!r}")
     return [part for part, millis in enumerate(load_millis, start=1) if millis > PART_BUDGET_SECONDS * 1000]
 
 
@@ -120,7 +123,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
     "$partCount = 5",
     "$part = [int]'${{ matrix.part }}'",
-    "if ([int]'${{ strategy.job-total }}' -ne $partCount) { throw \"the part matrix dispatched ${{ strategy.job-total }} jobs, but the shard plan is split over $partCount parts\" }",
+    "if ([int]'${{ strategy.job-total }}' -ne $partCount -or $part -lt 1 -or $part -gt $partCount) { throw \"the part matrix dispatched ${{ strategy.job-total }} jobs and this is part $part, but the shard plan is split over $partCount parts\" }",
     "$weightTable = Get-Content -LiteralPath 'tools\\testing\\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable",
     "if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw \"pipeline test weights have an unexpected schema or unit\" }",
     "$partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })",
@@ -473,6 +476,19 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertEqual(parts_over_budget(heavy_load), [heavy_part_of["heavy"]])
         # A part exactly at the budget passes; one millisecond over does not.
         self.assertEqual(parts_over_budget([PART_BUDGET_SECONDS * 1000, PART_BUDGET_SECONDS * 1000 + 1]), [2])
+        for bad in ([float("nan")], [1.5], [True]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parts_over_budget(bad)
+
+    def test_a_table_without_its_maps_is_refused_at_load(self) -> None:
+        # adversary pass 2 A9: a missing testMillis loaded, then raised KeyError at the first price.
+        for text in (
+            '{"schema": 1, "unit": "milliseconds", "partSeedMillis": [1, 2, 3, 4, 5], "defaultTestMillis": 717}',
+            '{"schema": 1, "unit": "milliseconds", "partSeedMillis": [1, 2, 3, 4, 5], "defaultTestMillis": 717, "testMillis": []}',
+            '{"schema": 1, "unit": "milliseconds", "partSeedMillis": 5, "defaultTestMillis": 717, "testMillis": {}}',
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                plan.load_weights_from_text(text)
 
     def test_the_dispatched_parts_are_exactly_the_planned_parts(self) -> None:
         # Adversary A1: `exclude: [{part: 5}]` beside `part: [1, 2, 3, 4, 5]` dispatched 4 jobs for a
@@ -486,12 +502,19 @@ class PipelinePartBudgetTests(unittest.TestCase):
             "        include:\n          - part: 6\n",
             "        shard: [a, b]\n",
             "      max-parallel: 2\n",
+            # adversary pass 2 A1: a dedented comment does not end the YAML block.
+            "# strategy comment\n        exclude:\n          - part: 5\n        include:\n          - part: 6\n",
+            "\n  # note\n\n        exclude:\n          - part: 5\n",
         ):
             with self.subTest(extra=extra):
                 mutated = self.part_job.replace(matrix_line, matrix_line + extra, 1)
                 self.assertNotEqual(plan.strategy_block(mutated), plan.strategy_block(self.part_job))
-        # The step itself refuses a dispatch that differs from the plan.
-        self.assertIn("if ([int]'${{ strategy.job-total }}' -ne $partCount) { throw", self.part_job)
+        # The step itself refuses a dispatch that differs from the plan, and a part number outside it
+        # (exclude 5 + include 6 dispatches five jobs, so the count alone would pass).
+        self.assertIn(
+            "if ([int]'${{ strategy.job-total }}' -ne $partCount -or $part -lt 1 -or $part -gt $partCount) { throw",
+            self.part_job,
+        )
 
     def test_no_part_carries_once_per_run_work_its_seed_does_not_price(self) -> None:
         # Adversary A3: display parity gated `(matrix.part == 2 || matrix.part == 5)` ran twice.
@@ -499,7 +522,7 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertEqual(plan.stray_matrix_part_lines(self.part_job, self.part_count), [])
         parity_if = "if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 2\n"
         self.assertEqual(self.part_job.count(parity_if), 1)
-        for mutated in (
+        for number, mutated in enumerate((
             self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "(matrix.part == 2 || matrix.part == 5)")),
             self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "matrix.part >= 2")),
             self.part_job.replace(
@@ -507,9 +530,43 @@ class PipelinePartBudgetTests(unittest.TestCase):
                 "      - name: Build pipeline_tests\n        if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 5\n",
             ),
             self.part_job.replace("          $glDll = ", "          if ('${{ matrix.part }}' -eq '5') { }\n          $glDll = ", 1),
-        ):
-            with self.subTest(mutated=mutated[:0]):
-                self.assertNotEqual(mutated, self.part_job)
+            # adversary pass 2 A2: the parity step copied before itself under the same name, gated on part 1.
+            self.part_job.replace(
+                "      - name: Display parity (software GL required, never skipped)\n        " + parity_if,
+                "      - name: Display parity (software GL required, never skipped)\n        "
+                + parity_if.replace("matrix.part == 2", "matrix.part == 1")
+                + "        run: echo copy\n"
+                + "      - name: Display parity (software GL required, never skipped)\n        "
+                + parity_if,
+                1,
+            ),
+            # adversary pass 2 A3: bracket access on the real condition, the owner shape hidden in an env scalar.
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "matrix['part'] == 0")).replace(
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n",
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n          ORACLE_FIXTURE: |\n            "
+                + parity_if.strip()
+                + "\n",
+                1,
+            ),
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "MATRIX.part == 2")),
+            self.part_job.replace(parity_if, parity_if.replace("matrix.part == 2", "strategy.job-index == 1")),
+            self.part_job.replace(
+                "          $glDll = ", "          # ${{ strategy.job-index }}\n          $glDll = ", 1
+            ),
+            self.part_job.replace(
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n",
+                "          MLVAPP_REQUIRE_DISPLAY_PARITY_GL: \"1\"\n          ORACLE_PART: |\n            # ${{ matrix.part }}\n",
+                1,
+            ),
+            self.part_job.replace(
+                "      - name: Display parity (software GL required, never skipped)\n",
+                "      - if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 5\n        run: echo unnamed\n"
+                "      - name: Display parity (software GL required, never skipped)\n",
+                1,
+            ),
+        )):
+            with self.subTest(mutation=number):
+                self.assertTrue(mutated != self.part_job, f"mutation {number} did not change the job")
                 self.assertTrue(
                     plan.once_per_run_owners(mutated) != plan.ONCE_PER_RUN_OWNERS
                     or plan.stray_matrix_part_lines(mutated, self.part_count) != []

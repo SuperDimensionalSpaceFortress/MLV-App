@@ -815,8 +815,8 @@ jobs:
           # Estimates, not bounds: the 240-second child bound below is what limits a shard.
           $partCount = 5
           $part = [int]'${{ matrix.part }}'
-          # A matrix that dispatches fewer (or more) jobs than the plan splits over would leave shards unrun.
-          if ([int]'${{ strategy.job-total }}' -ne $partCount) { throw "the part matrix dispatched ${{ strategy.job-total }} jobs, but the shard plan is split over $partCount parts" }
+          # A dispatch of more or fewer jobs than the plan's parts, or a part number outside 1..$partCount, would leave shards unrun.
+          if ([int]'${{ strategy.job-total }}' -ne $partCount -or $part -lt 1 -or $part -gt $partCount) { throw "the part matrix dispatched ${{ strategy.job-total }} jobs and this is part $part, but the shard plan is split over $partCount parts" }
           $weightTable = Get-Content -LiteralPath 'tools\testing\pipeline_test_weights.json' -Raw | ConvertFrom-Json -AsHashtable
           if ($weightTable.schema -ne 1 -or $weightTable.unit -ne 'milliseconds') { throw "pipeline test weights have an unexpected schema or unit" }
           $partLoad = @($weightTable.partSeedMillis | ForEach-Object { [long]$_ })
