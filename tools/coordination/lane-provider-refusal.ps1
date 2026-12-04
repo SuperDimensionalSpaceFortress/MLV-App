@@ -903,15 +903,28 @@ function Get-CodexStderrSessionId {
     # r5 (sol r4 blocker, PRF-01): the id is trusted only when the header block is COMPLETE, i.e. closed by the second rule.
     # A header-shaped fragment (tool text, a truncated stderr) with an id line and no closing rule reads null, as does a
     # block that names two id lines (ambiguous).
-    $rules = 0; $n = 0; $ids = New-Object System.Collections.Generic.List[string]
-    foreach ($l in @(Split-LaneLines -Text $Text)) {
-        if (++$n -gt 40) { return $null }
-        $t = $l.Trim()
+    # r5 (adversary A2): the block must also be codex's OWN header by shape, not any "--------" pair printed later as tool
+    # output: the first rule opens within the first four lines with no role marker (user / exec / codex ...) before it;
+    # every non-blank line inside is a "key: value" line; and the closing rule is followed directly by the "user" marker
+    # (the prompt echo). Anything else reads null.
+    $lines = @(Split-LaneLines -Text $Text)
+    $rules = 0; $ids = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($i -ge 40) { return $null }
+        $t = $lines[$i].Trim()
         if (Test-LaneOrdinalEq $t '--------') {
-            if (++$rules -ge 2) { if ($ids.Count -eq 1) { return $ids[0] } else { return $null } }
+            if (++$rules -eq 1) { if ($i -gt 3) { return $null }; continue }
+            if ($ids.Count -ne 1 -or ($i + 1) -ge $lines.Count) { return $null }
+            if (-not (Test-LaneOrdinalEq $lines[$i + 1].Trim() 'user')) { return $null }
+            return $ids[0]
+        }
+        if ($rules -eq 0) {
+            foreach ($role in @('user', 'exec', 'codex', 'tool', 'assistant', 'thinking')) { if (Test-LaneOrdinalEq $t $role) { return $null } }
             continue
         }
-        if ($rules -eq 1 -and $t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $ids.Add($Matches[1]) }
+        if ($t.Length -eq 0) { continue }
+        if ($t -cnotmatch '^[A-Za-z][A-Za-z ]*:( |$)') { return $null }
+        if ($t -cmatch '^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $ids.Add($Matches[1]) }
     }
     return $null
 }
@@ -937,6 +950,9 @@ function Get-LaneRolloutLookupTimeoutMs {
 $script:LANE_BOUNDED_CHILD_UNCONFIRMED = New-Object System.Collections.Generic.List[object]
 # Test seam, in-process only (never the environment): a scriptblock taking ($process, $tree) that replaces the kill call.
 $script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
+# Test seam, in-process only: a scriptblock run after the request is written and before the deadline is measured (it
+# simulates a parent descheduled between the two). Never read from the environment.
+$script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $null
 
 function Register-LaneUnconfirmedChild {
     param(
@@ -1004,6 +1020,8 @@ function Invoke-LaneBoundedChild {
     )
     $p = $null
     $keep = $false   # r4: a child whose termination is unconfirmed keeps its Process handle (it is the only owner left)
+    # r5: the deadline clock starts BEFORE the process does, so start-up time counts against it
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
         foreach ($a in $ArgumentList) { $psi.ArgumentList.Add($a) }
@@ -1020,14 +1038,18 @@ function Invoke-LaneBoundedChild {
         $out = $p.StandardOutput.BaseStream.CopyToAsync($outBuf)
         $null = $p.StandardError.ReadToEndAsync()   # drained so a chatty child never blocks on a full pipe
         # the request goes in asynchronously under the same deadline: a child that never reads stdin cannot block a write
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         # strict: a request that cannot be encoded (a lone surrogate) throws here, in the cleanup branch, never a mangled send
         $inBytes = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($StdinText)
         $in = $p.StandardInput.BaseStream.WriteAsync($inBytes, 0, $inBytes.Length)
         $wrote = $in.Wait($TimeoutMs)
         if ($wrote) { $p.StandardInput.Close() }
+        $hook = $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK
+        if ($null -ne $hook) { & $hook }
         $left = [int][Math]::Max(0, $TimeoutMs - $sw.ElapsedMilliseconds)
-        if (-not $wrote -or -not $p.WaitForExit($left)) {
+        # r5 (adversary A1): the deadline is a deadline on the RESULT, not only on the wait. A parent descheduled past it
+        # finds the child already exited (WaitForExit(0) is true), so the elapsed time is checked as well: a result that
+        # arrives after the deadline reads null, and the (already exited) child is still reaped through the same path.
+        if (-not $wrote -or -not $p.WaitForExit($left) -or $sw.ElapsedMilliseconds -gt $TimeoutMs) {
             if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout')) { $keep = $true }
             return $null
         }
@@ -1040,6 +1062,8 @@ function Invoke-LaneBoundedChild {
             return $null
         }
         if ($p.ExitCode -ne 0) { return $null }
+        # r5 (adversary A1): the output grace wait above can also carry the call past the deadline
+        if ($sw.ElapsedMilliseconds -gt $TimeoutMs) { return $null }
         return [System.Text.UTF8Encoding]::new($false, $true).GetString($outBuf.ToArray())
     } catch {
         if ($null -ne $p) {
