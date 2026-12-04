@@ -307,9 +307,10 @@ if (-not $planDeadlineHit) {
     $guardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($pe in $plan) { if ($guardSeen.Add([string]$pe.spec)) { $guardSpecs.Add([string]$pe.spec) } }
     $chainLogFs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ChainLog) } catch { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog '$ChainLog' is not a file system path ($($_.Exception.Message -replace '\s+', ' ')); no probe or claim is taken" }
+    # (r1 adversary pass 3 A5: the ticket folders are this invocation's outputs only in ticket mode; -NoTicket never touches them, as on base)
     $claimFiles = @((Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir))
-    $ticketDirs = @((Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir))
-    if ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir; $ticketDirs += Get-VenueTicketDir -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
+    $ticketDirs = @($(if (-not [bool]$NoTicket) { Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir }))
+    if ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir; if (-not [bool]$NoTicket) { $ticketDirs += Get-VenueTicketDir -Venue 'ultra-magnus' -ClaimDir $ClaimDir } }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs @($RunDir) `
         -OutputTopPatterns @('^chain\.log\z', '^gate\.log\z', '^quiet-.+\.out\.txt\z', '^leg-.+\.out\.txt\z') -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline
@@ -475,14 +476,18 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec" $false; return }
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
+    # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
         $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
-        if ($sBound -lt 30.0 -or $remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
+        if ($sBound -lt 30.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' 'the leg spec did not answer a bounded 30 s re-read' $false; return
     }
     if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }
     $sNowSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$sRead.bytes)
     if ($sNowSha -cne [string]$Leg.specSha256) { Write-SuppSkip $Leg $Trigger 'SPEC_CHANGED_AFTER_PLAN' "planned_sha256=$($Leg.specSha256) read_sha256=$sNowSha" $true; return }
+    # (r1 adversary pass 3 A7: the re-read spent part of the room; the launch room is judged again, and the claim's lifetime below uses this fresh value, never the one before the read)
+    $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+    if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (after the leg spec's re-read)" $false; return }
     $idle = Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir
     if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "holder $($idle.holder) liveTickets=$($idle.liveTickets)" $false; return }
     $share = $SupplementaryAgentShare

@@ -35,13 +35,25 @@ public static class VenueLegSpecNative {
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
         bytes = null; error = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
-        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } return File.ReadAllBytes(path); });
-        try { if (!t.Wait(timeoutMs)) { return 2; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
+        // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
+        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } if (Past(notAfterTicks)) { throw new TimeoutException("the absolute end passed before the read started"); } return File.ReadAllBytes(path); });
+        try { if (!t.Wait(WaitMs(timeoutMs, notAfterTicks))) { return 2; } }
+        catch (AggregateException e) { if (Past(notAfterTicks) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (Past(notAfterTicks)) { return 2; }
         bytes = t.Result;
         return 0;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
+    static int WaitMs(int timeoutMs, long notAfterTicks) {
+        if (notAfterTicks <= 0) { return timeoutMs; }
+        long left = (notAfterTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
+        return (int)Math.Max(0L, Math.Min((long)timeoutMs, left));
+    }
+    // r1 adversary pass 3 A4: a folder that exists but whose attributes cannot be read is an error (fail closed), never "absent" (Directory.Exists maps a denied lookup to false)
+    static bool DirPresent(string d) {
+        try { return (File.GetAttributes(d) & FileAttributes.Directory) != 0; } catch (FileNotFoundException) { return false; } catch (DirectoryNotFoundException) { return false; }
+    }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [StructLayout(LayoutKind.Sequential)]
@@ -77,19 +89,20 @@ public static class VenueLegSpecNative {
             foreach (string s in specs) { sk.Add(Identity(s)); }
             foreach (string f in files) { if (Present(f)) { op.Add(f); ok.Add(Identity(f)); } }
             foreach (string d in topDirs) {
-                if (!Directory.Exists(d)) { continue; }
+                if (!DirPresent(d)) { continue; }
                 foreach (string f in Directory.EnumerateFiles(d)) {
                     string leaf = Path.GetFileName(f);
                     foreach (string pat in topPatterns) { if (Regex.IsMatch(leaf, pat, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) { op.Add(f); ok.Add(Identity(f)); break; } }
                 }
             }
             foreach (string d in deepDirs) {
-                if (!Directory.Exists(d)) { continue; }
+                if (!DirPresent(d)) { continue; }
                 foreach (string f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories)) { op.Add(f); ok.Add(Identity(f)); }
             }
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!t.Wait(timeoutMs)) { return 2; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        try { if (!t.Wait(WaitMs(timeoutMs, notAfterTicks))) { return 2; } }
+        catch (AggregateException e) { if (Past(notAfterTicks)) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (Past(notAfterTicks)) { return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;

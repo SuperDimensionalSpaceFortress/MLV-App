@@ -586,6 +586,20 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertTrue(self.claim_path.exists(), "the judged spec was deleted as a stale claim")
         self.assertEqual(self.claim_path.read_bytes(), before)
 
+    def test_r1_adv3_a5_a_ticketless_chain_never_judges_the_ticket_folder(self) -> None:
+        """r1 adversary pass 3 A5 (8fbc12ff): with -NoTicket the chain never touches <ClaimDir>\\bachelor.tickets (as on base), yet the identity census scanned it and a dangling link
+        there refused the run. The ticket folders are outputs only in ticket mode."""
+        tickets = self.claims / "bachelor.tickets"
+        tickets.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(self.case / "gone.json", tickets / "stale.json")
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        rd = self.case / "lane-A5-3"
+        r = self.run_chain(rd, [self.specs[0]], "-NoTicket", "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
     def test_r1_adv_a15_a_provider_qualified_chainlog_that_is_another_file_is_accepted(self) -> None:
         """r1 adversary A15: -ChainLog 'FileSystem::<path>' (which the log writer accepts) failed the guard's .NET path read and a distinct log was refused as the spec."""
         log = self.case / "chain-other.log"
