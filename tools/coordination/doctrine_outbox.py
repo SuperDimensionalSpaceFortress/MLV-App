@@ -529,7 +529,13 @@ def parse_git_version(text: str) -> tuple[int, int, int] | None:
     return None if found is None else (int(found.group(1)), int(found.group(2)), int(found.group(3) or 0))
 
 
-def _is_a_promisor_clone(bus: pathlib.Path, entries: list[str]) -> bool:
+def _nul_fields(raw: bytes) -> list[str]:
+    """The non-empty fields of a NUL-separated git listing, split on the BYTES and only then decoded: text mode turns a CR
+    inside a path or a config key into a newline (adversary A2 of adversary-ec5df448.json)."""
+    return [field.decode("utf-8", errors="replace") for field in raw.split(b"\0") if field]
+
+
+def _is_a_promisor_clone(bus: pathlib.Path, entries: list[bytes]) -> bool:
     """Whether the `git config -z --get-regexp` entries (`key` NL `value`, or a bare `key`) of the promisor keys make `bus` a
     promisor clone, by git's OWN reading. extensions.partialclone names the remote: always a promisor. remote.<name>.promisor
     is a git BOOLEAN, so a false spelling is NOT a promisor (adversary A2 of adversary-16d9c475.json: key presence read as
@@ -539,13 +545,14 @@ def _is_a_promisor_clone(bus: pathlib.Path, entries: list[str]) -> bool:
     # A key set more than once stays a promisor if ANY occurrence is true: git's promisor-remote list takes a remote on each
     # true occurrence and a later false never drops it, so `true` then `false` still lazy-fetches although `git config
     # --get` prints false (measured; DISTINGUISH for adversary A1 of adversary-73733db2.json). So every entry counts.
-    if any(entry.partition("\n")[0].lower().startswith("extensions.") for entry in entries):
+    # The entries are BYTES: the first newline byte ends the key, whatever control character the remote's name holds.
+    if any(entry.partition(b"\n")[0].lower().startswith(b"extensions.") for entry in entries):
         return True
-    rc, out, _err = git_try(bus, "config", "-z", "--bool", "--get-regexp", r"^remote\..*\.promisor$",
-                          extra_env=NO_LAZY_FETCH_ENV)
-    if rc != 0:   # a value git cannot read as a boolean, or the setting changed between the two reads: unknown is a promisor
+    proc = _run_git(bus, ["config", "-z", "--bool", "--get-regexp", r"^remote\..*\.promisor$"],
+                    extra_env=NO_LAZY_FETCH_ENV, raw=True)
+    if proc.returncode != 0:   # a value git cannot read as a boolean, or the setting changed between the two reads: unknown is a promisor
         return True
-    return any(entry.partition("\n")[2] != "false" for entry in out.split("\0") if entry)
+    return any(entry.partition(b"\n")[2] != b"false" for entry in proc.stdout.split(b"\0") if entry)
 
 
 def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
@@ -560,11 +567,11 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
     version = parse_git_version(text)
     if version is not None and version >= NO_LAZY_FETCH_MIN_GIT:
         return
-    rc, out, _err = git_try(bus, "config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$",
-                          extra_env=NO_LAZY_FETCH_ENV)
-    if rc != 0 or not out:   # rc 1: no promisor setting. Any other rc is an unreadable bus, which the tip lookup reports as such
+    proc = _run_git(bus, ["config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
+                    extra_env=NO_LAZY_FETCH_ENV, raw=True)
+    if proc.returncode != 0 or not proc.stdout:   # rc 1: no promisor setting. Any other rc is an unreadable bus, which the tip lookup reports as such
         return
-    if not _is_a_promisor_clone(bus, [entry for entry in out.split("\0") if entry]):
+    if not _is_a_promisor_clone(bus, [entry for entry in proc.stdout.split(b"\0") if entry]):
         return
     required = ".".join(str(n) for n in NO_LAZY_FETCH_MIN_GIT[:2])
     found = f"git {'.'.join(str(n) for n in version)}" if version else f"an unparseable `git --version` ({text.strip()[:80]!r})"
@@ -574,15 +581,21 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
 
 def _run_git(repo: pathlib.Path, args: list[str], input_text: str | None = None,
              extra_env: dict[str, str] | None = None,
-             drop_env: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
-    # No lazy fetch for any git this tool starts (adversary A1 of adversary-af88250e.json, class sweep): it reads and writes
-    # its own repository and the bus, never to download an object a partial clone lacks; the object a read needs is there or
-    # the read fails. `extra_env` is applied after, so a caller can still say otherwise.
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", **NO_LAZY_FETCH_ENV}
+             drop_env: tuple[str, ...] = (), raw: bool = False) -> subprocess.CompletedProcess:
+    """One git call. stdout is text with universal newlines, or with `raw` the exact bytes (a listing that is split into paths
+    or keys, see _nul_fields); stderr is text either way."""
+    # No lazy-fetch setting here (opus r7 B3): this launcher also serves the drain and the bus reads, where a partial clone
+    # must fetch as it always did, or bus_file_at reads a blob not yet local as a file the bus does not have. A read of the
+    # commit check names NO_LAZY_FETCH_ENV itself.
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     for name in drop_env:
         env.pop(name, None)
     if extra_env:
         env.update(extra_env)
+    if raw:
+        proc = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", *args],
+                              capture_output=True, timeout=120, env=env)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace"))
     # This tool decides line-ending fidelity for the bytes it appends, byte-prefix-verified
     # in Python before any git call; the host's global core.autocrlf must not silently
     # renormalize a committed CRLF target back to LF underneath that check.
@@ -611,7 +624,7 @@ def has_lone_cr(raw: bytes) -> bool:
     return _LONE_CR_RE.search(raw) is not None
 
 
-def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bool]:
+def git_show_item_text(repo: pathlib.Path, spec: str, commit_check: bool = True) -> tuple[int, str, str, bool]:
     """(returncode, text, stderr, lone_cr) of `git show <spec>`: the text read by item_text_from_bytes and stripped as git_try strips
     it, and whether the blob held a lone CR (has_lone_cr, judged on the raw bytes before any strip). The bytes are the
     COMMITTED ones: a replace ref never substitutes another blob or tree for the one screened (adversary A1 of
@@ -624,11 +637,15 @@ def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bo
     # in edits_branch_item (adversary A2 of adversary-73733db2.json: a range that holds the add skips that, and the blob was
     # read by an old git in a partial clone). A refusal is a failed read, before any `git show` starts: every caller already
     # refuses or reports a non-zero returncode, and stderr names the guard's code.
-    try:
-        require_no_lazy_fetch_honoured(repo)
-    except Unknown as e:
-        return 128, "", str(e), False
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1", **NO_LAZY_FETCH_ENV}
+    # `commit_check=False` is load_outbox_items, the drain and debt read, which is not a commit check (opus r7 B3): it reads
+    # the same committed bytes but may fetch them in a partial clone of the project, as it always did.
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
+    if commit_check:
+        try:
+            require_no_lazy_fetch_honoured(repo)
+        except Unknown as e:
+            return 128, "", str(e), False
+        env.update(NO_LAZY_FETCH_ENV)
     proc = subprocess.run(
         ["git", "-C", str(repo), "--no-replace-objects", "-c", "core.commitGraph=false",
          "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "show", spec],
@@ -654,20 +671,20 @@ def git_try(repo: pathlib.Path, *args: str, extra_env: dict[str, str] | None = N
 def path_at(repo: pathlib.Path, rev: str, path: str) -> bool | None:
     """Whether `path` is in `rev`'s tree: True or False only from a tree git READ; None when the read failed (a bad rev,
     an unreadable tree object). `cat-file -e` exits non-zero for absent AND unreadable alike, so its rc proves nothing."""
-    proc = _run_git(repo, ["ls-tree", "-z", "--full-tree", "--name-only", rev, "--", path])
+    proc = _run_git(repo, ["ls-tree", "-z", "--full-tree", "--name-only", rev, "--", path], raw=True)
     if proc.returncode != 0:
         return None
-    return path in proc.stdout.split("\0")
+    return path in _nul_fields(proc.stdout)
 
 
 def git_paths(repo: pathlib.Path, *args: str) -> list[str]:
     """The paths a git path-list command prints, NUL-separated (`-z`). Without it git quotes a
     non-ASCII path (`"agents/caf\\303\\251.md"`, core.quotepath), which matches no prefix or set
     entry, so a path test on the plain output silently misses it (bus de09cae)."""
-    proc = _run_git(repo, [args[0], "-z", *args[1:]])  # before any `--`, or git reads -z as a pathspec
+    proc = _run_git(repo, [args[0], "-z", *args[1:]], raw=True)  # before any `--`, or git reads -z as a pathspec
     if proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} (in {repo}): {proc.stderr.strip()}")
-    return [p for p in proc.stdout.split("\0") if p]
+    return _nul_fields(proc.stdout)
 
 
 # The commit check judges each commit by ITS OWN objects (adversary A1 of adversary-b78eb760.json): with replace refs
@@ -704,10 +721,10 @@ def git_paths_committed(repo: pathlib.Path, *args: str) -> list[str]:
     """`git_paths(...)` with replace refs ignored and no lazy fetch (see COMMITTED_READ_ENV)."""
     _require_committed_read_safe(repo)
     proc = _run_git(repo, ["--no-replace-objects", args[0], "-z", *args[1:]], extra_env=COMMITTED_READ_ENV,
-                    drop_env=NO_REPLACE_DROP_ENV)
+                    drop_env=NO_REPLACE_DROP_ENV, raw=True)
     if proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} (in {repo}): {proc.stderr.strip()}")
-    return [p for p in proc.stdout.split("\0") if p]
+    return _nul_fields(proc.stdout)
 
 
 def cat_file_blob(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, str] | None = None) -> bytes:
@@ -716,11 +733,11 @@ def cat_file_blob(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, 
     for a missing path and for a bad ref, a non-blob or an unreadable object, so when it fails the
     path is looked up with `git ls-tree`, which exits 0 with no output only when `ref` is readable
     and carries no such path. Anything else raises Refusal TIP_BLOB_READ_FAILED, so a read failure
-    is never mistaken for an empty file. Neither call lazy-fetches (NO_LAZY_FETCH_ENV, as _run_git; class sweep of adversary
-    A1 of adversary-af88250e.json); `extra_env` is applied on top of it and reaches both git calls."""
+    is never mistaken for an empty file. `extra_env` (opt-in, NO_LAZY_FETCH_ENV for a read-only bus) reaches both git calls;
+    None leaves the environment untouched."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "cat-file", "blob", f"{ref}:{path}"],
-        capture_output=True, timeout=120, env={**os.environ, **NO_LAZY_FETCH_ENV, **(extra_env or {})},
+        capture_output=True, timeout=120, **({"env": {**os.environ, **extra_env}} if extra_env else {}),
     )
     if proc.returncode == 0:
         return proc.stdout
@@ -1247,9 +1264,9 @@ def require_tool_at_ref(repo: pathlib.Path, ref: str) -> None:
         raise Unknown("TOOL_ABSENT_AT_REF", f"{OUTBOX_DIR}/ is not at {ref}")
 
 
-def added_in(repo: pathlib.Path, ref: str, path: str) -> str | None:
-    """The commit that ADDED this path on `ref`, or None if it cannot be found."""
-    out = git(repo, "log", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path)
+def added_in(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, str] | None = None) -> str | None:
+    """The commit that ADDED this path on `ref`, or None if it cannot be found. `extra_env`: NO_LAZY_FETCH_ENV for the commit check."""
+    out = git(repo, "log", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path, extra_env=extra_env)
     return out or None
 
 
@@ -1269,7 +1286,7 @@ def load_outbox_items(repo: pathlib.Path, ref: str) -> list[dict]:
         if not ITEM_NAME_RE.match(name):
             items.append({"path": p, "name": name, "error": f"ITEM_BAD_FILENAME: {name}"})
             continue
-        rc, text, err, lone_cr = git_show_item_text(repo, f"{ref}:{p}")
+        rc, text, err, lone_cr = git_show_item_text(repo, f"{ref}:{p}", commit_check=False)
         if rc != 0:
             raise GitError(f"git show {ref}:{p} (in {repo}): {err}")
         if not text.endswith("\n"):
@@ -2592,9 +2609,9 @@ AS_COMMITTED_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
 AS_COMMITTED_DROP_ENV = ("GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE")
 
 
-def git_as_committed(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+def git_as_committed(repo: pathlib.Path, *args: str, raw: bool = False) -> subprocess.CompletedProcess:
     """`git <args>` reading the history exactly as committed (AS_COMMITTED_ARGS above), in this one process."""
-    return _run_git(repo, [*AS_COMMITTED_ARGS, *args], extra_env=AS_COMMITTED_ENV, drop_env=AS_COMMITTED_DROP_ENV)
+    return _run_git(repo, [*AS_COMMITTED_ARGS, *args], extra_env=AS_COMMITTED_ENV, drop_env=AS_COMMITTED_DROP_ENV, raw=raw)
 
 
 def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
@@ -2614,8 +2631,8 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
         require_no_lazy_fetch_honoured(repo)
     except Unknown:
         return False
-    proc = git_as_committed(repo, "diff-tree", "-z", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha)
-    if proc.returncode != 0 or item not in proc.stdout.split("\0"):
+    proc = git_as_committed(repo, "diff-tree", "-z", "--no-commit-id", "--name-only", "-r", "--diff-filter=M", sha, raw=True)
+    if proc.returncode != 0 or item not in _nul_fields(proc.stdout):
         return False
     proc = git_as_committed(repo, "rev-parse", "--verify", "--quiet", f"{DEFAULT_REF}^{{commit}}")
     target = proc.stdout.strip()
@@ -2629,8 +2646,8 @@ def edits_branch_item(repo: pathlib.Path, sha: str, item: str) -> bool:
         return False
     for rev in (target, *bases):
         # True or False only from a tree git READ (as path_at); a failed read is not absence.
-        proc = git_as_committed(repo, "ls-tree", "-z", "--full-tree", "--name-only", rev, "--", item)
-        if proc.returncode != 0 or item in proc.stdout.split("\0"):
+        proc = git_as_committed(repo, "ls-tree", "-z", "--full-tree", "--name-only", rev, "--", item, raw=True)
+        if proc.returncode != 0 or item in _nul_fields(proc.stdout):
             return False
     return True
 
@@ -2714,7 +2731,7 @@ def find_sent_ledger(repo: pathlib.Path, ledger: pathlib.Path | None) -> pathlib
     own = repo / LEDGER_REL
     if ledger_present(own):
         return own
-    rc, common, _err = git_try(repo, "rev-parse", "--git-common-dir")
+    rc, common, _err = git_try(repo, "rev-parse", "--git-common-dir", extra_env=NO_LAZY_FETCH_ENV)
     if rc == 0 and common:
         main_git = (repo / common).resolve()
         if main_git.name == ".git" and ledger_present(main_git.parent / LEDGER_REL):
@@ -2741,7 +2758,7 @@ def _item_key(repo: pathlib.Path, rev: str, path: str) -> tuple[dict, str] | Non
         return None
     src = item["meta"]["source_commit"]
     if src == "PENDING":
-        src = added_in(repo, rev, path) or "PENDING"
+        src = added_in(repo, rev, path, extra_env=NO_LAZY_FETCH_ENV) or "PENDING"
     return item, idempotency_key(src, item["meta"]["target"], item["body"])
 
 
@@ -2792,7 +2809,7 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
     the guard would otherwise run on a partial key set without saying so. Both fail closed (exit 2; pre-push refuses)."""
     require_configured()
     for end in [e for e in re.split(r"\.{2,3}", rev_range) if e]:
-        rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}")
+        rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}", extra_env=NO_LAZY_FETCH_ENV)
         if rc != 0:
             raise Unknown("RANGE_UNRESOLVED", rev_range)
     shas = git_committed(repo, "rev-list", "--no-merges", "--reverse", rev_range).split()
@@ -2993,15 +3010,15 @@ def _remote_default_base(repo: pathlib.Path, remote: str, local_sha: str) -> str
     # Invariant: a base comes only from a branch in pre_push_refs, by its whole name after refs/heads/.
     guarded = [ref[len("refs/heads/"):] for ref in PRE_PUSH_REFS if ref.startswith("refs/heads/")]
     candidates: list[str] = []
-    rc, out, _err = git_try(repo, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
+    rc, out, _err = git_try(repo, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD", extra_env=NO_LAZY_FETCH_ENV)
     if rc == 0 and out.startswith(f"{remote}/") and out[len(remote) + 1:] in guarded:
         candidates.append(out)
     candidates.extend(f"{remote}/{name}" for name in guarded)
     for cand in candidates:
-        rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/{cand}^{{commit}}")
+        rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/{cand}^{{commit}}", extra_env=NO_LAZY_FETCH_ENV)
         if rc != 0:
             continue
-        rc, base, _err = git_try(repo, "merge-base", f"refs/remotes/{cand}", local_sha)
+        rc, base, _err = git_try(repo, "merge-base", f"refs/remotes/{cand}", local_sha, extra_env=NO_LAZY_FETCH_ENV)
         if rc == 0 and base:
             return base
     return None
@@ -3064,7 +3081,7 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     if data.get("stop_hook_active"):
         return 0
     since = int(time.time()) - HOOK_STOP_WINDOW_S
-    rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
+    rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range, extra_env=NO_LAZY_FETCH_ENV)
     if rc != 0:
         return 0
     added = set(git_paths_committed(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=",

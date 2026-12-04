@@ -12,6 +12,7 @@ Named mutations (each turns the named test red, then is reverted):
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import re
@@ -1217,6 +1218,74 @@ def test_the_old_git_promisor_guard_agrees_with_git_on_generated_spellings(tmp_p
     assert not disagreements, disagreements
 
 
+def _set_env_config(monkeypatch, *pairs: tuple[str, str]) -> None:
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(pairs)))
+    for n, (key, value) in enumerate(pairs):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{n}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{n}", value)
+
+
+@pytest.mark.parametrize("value,admitted", [("false", True), ("true", False)])
+def test_a_carriage_return_in_a_promisor_key_does_not_change_the_old_git_answer(tmp_path, monkeypatch, value, admitted):
+    """Adversary A2 (adversary-ec5df448.json), its literal key: git output read in text mode turned the CR inside the remote
+    name into the newline that ends a key, so the value read was `break.promisor\\nfalse` and a full clone was refused. The
+    config output is read as bytes now. Control: the same key set to true on an old git still refuses."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n")}, f"edit the item\n\n{EDIT_TRAILER}")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5\n")
+    assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}   # control: a normal full clone
+    _set_env_config(monkeypatch, ("remote.line\rbreak.promisor", value))
+    if admitted:
+        assert ob.check_commits(src, "refs/remotes/fork/feature..HEAD", []) == {}
+    else:
+        with pytest.raises(ob.GitError, match="GIT_TOO_OLD_FOR_NO_LAZY_FETCH"):
+            ob.check_commits(src, "refs/remotes/fork/feature..HEAD", [])
+
+
+def test_the_old_git_promisor_guard_agrees_with_git_on_generated_remote_names(tmp_path, monkeypatch):
+    """Differential test against git itself for the KEY half (the spellings test above covers the value half): for every
+    generated remote name git accepts, holding control characters, separators and key look-alikes, the guard refuses
+    exactly when `git config --bool --get <key>` does not print false."""
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5\n")
+    pieces = ["\r", "\r\r", " ", "\t", "\x0b", "\x0c", "\x1c", "\x1d", "\x7f", "\u0085", " ", "=", ".", "é", "日本",
+              "\rfalse", "false\r", "\rtrue\r", ".promisor", "extensions.partialclone", "\rextensions.partialclone"]
+    names = [f"{head}{piece}{tail}" for piece in pieces for head, tail in (("a", "b"), ("a", ""), ("", "b"))]
+    disagreements = []
+    for name in names:
+        for value in ("false", "0x0", "true", "1k", "junk"):
+            key = f"remote.{name}.promisor"
+            _set_env_config(monkeypatch, (key, value))
+            oracle = subprocess.run(["git", "-C", str(repo), "config", "--bool", "--get", key], capture_output=True)
+            git_says_promisor = not (oracle.returncode == 0 and oracle.stdout.strip() == b"false")
+            try:
+                ob.require_no_lazy_fetch_honoured(repo)
+                refused = False
+            except ob.Unknown as e:
+                assert e.code == "GIT_TOO_OLD_FOR_NO_LAZY_FETCH"
+                refused = True
+            if refused != git_says_promisor:
+                disagreements.append((name, value, oracle.returncode, oracle.stdout, refused))
+    assert not disagreements, disagreements
+
+
+@pytest.mark.parametrize("name", ["plain.md", "a\rb.md", "a\r\nb.md", "end\r", "é\r.md"])
+def test_a_path_list_keeps_a_carriage_return_in_a_path(tmp_path, name):
+    """The sibling sites of the same adversary finding: a path git lists NUL-separated was read in text mode too, so a CR in
+    it became a newline. Built with mktree (Windows cannot hold such a file), read by every path-list helper."""
+    src, base = _range_repo(tmp_path)
+    blob = subprocess.run(["git", "-C", str(src), "hash-object", "-w", "--stdin"], input=b"x\n", capture_output=True, check=True).stdout.strip()
+    entry = b"100644 blob " + blob + b"\t" + name.encode("utf-8") + b"\0"
+    tree = subprocess.run(["git", "-C", str(src), "mktree", "-z"], input=entry, capture_output=True, check=True).stdout.decode().strip()
+    sha = git(src, "commit-tree", tree, "-m", "odd name")
+    assert ob.git_paths(src, "ls-tree", "-r", "--name-only", sha) == [name]
+    assert ob.git_paths_committed(src, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha) == [name]
+    assert ob.path_at(src, sha, name) is True
+    assert ob.path_at(src, base, name) is False
+
+
 @pytest.mark.parametrize("values", [("true", "false"), ("true", "0x0"), ("false", "true")])
 def test_an_overridden_true_promisor_setting_still_lazy_fetches_so_an_old_git_refuses(tmp_path, monkeypatch, values):
     """DISTINGUISH for adversary A1 of adversary-73733db2.json, which asked that `promisor = true` followed by `promisor =
@@ -1254,7 +1323,8 @@ def test_an_old_git_in_a_partial_clone_refuses_an_item_read_when_the_range_holds
     """Adversary A2 (adversary-73733db2.json): when the range holds the commit that ADDS the item, check_commit skips
     edits_branch_item (and its old-git guard), and git_show_item_text read the blob with only GIT_NO_LAZY_FETCH, which a git
     older than 2.44 ignores, so a partial clone could fetch it. The guard now runs inside git_show_item_text, so every item
-    read (check_commit, check_commit_bare, load_outbox_items, _item_key) refuses on an old git in a partial clone."""
+    read of the commit check (check_commit, check_commit_bare, _item_key) refuses on an old git in a partial clone. The drain's
+    read (load_outbox_items) is not a commit check and reads as on master (opus r7 B3)."""
     src, base = _pushed_branch_repo(tmp_path)
     monkeypatch.setattr(ob, "git_version_text", lambda: "git version 2.43.5.windows.1\n")
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
@@ -1264,8 +1334,7 @@ def test_an_old_git_in_a_partial_clone_refuses_an_item_read_when_the_range_holds
     with pytest.raises(ob.GitError) as refused:
         ob.check_commits(src, f"{base}..HEAD", [])
     assert "GIT_TOO_OLD_FOR_NO_LAZY_FETCH" in str(refused.value)
-    with pytest.raises(ob.GitError):
-        ob.load_outbox_items(src, "HEAD")
+    assert [i["path"] for i in ob.load_outbox_items(src, "HEAD") if "error" not in i] == [EDIT_ITEM]
     # adversary A1 (adversary-3144d818.json): a refused read is a read failure, never "not an item" (None skipped the check).
     with pytest.raises(ob.GitError) as caught:
         ob._item_key(src, "HEAD", EDIT_ITEM)
@@ -1337,6 +1406,100 @@ def test_every_git_read_of_the_commit_check_sets_no_lazy_fetch(tmp_path, monkeyp
     assert ob.check_commits(src, rev_range, []) == {}
     assert seen, "the spy saw no git process"
     assert [call for call, lazy in seen if lazy != "1"] == []
+    # With a sent ledger the check also keys the edited item, whose PENDING source commit is another git read (added_in).
+    ledger = tmp_path / "sent.jsonl"
+    ledger.write_text(json.dumps({"key": "0" * 16}) + "\n", encoding="utf-8")
+    seen.clear()
+    assert ob.check_commits(src, rev_range, [], ledger=ledger) == {}
+    assert any(call.endswith("log --diff-filter=A") for call, _lazy in seen), seen
+    assert [call for call, lazy in seen if lazy != "1"] == []
+
+
+def test_the_hook_entries_of_the_commit_check_set_no_lazy_fetch(tmp_path, monkeypatch):
+    """r8 (opus B3) took the setting out of the one launcher, so the reads the hook commands make BEFORE check_commit (the
+    stop hook's range walk, the pre-push base lookup) name it themselves: the commit check still never fetches."""
+    src, base = _pushed_branch_repo(tmp_path)
+    git(src, "update-ref", "refs/remotes/fork/master", base)
+    real = subprocess.run
+    seen: list[tuple[list, str | None]] = []
+
+    def spy(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git" and "--version" not in cmd:
+            seen.append((cmd, (kwargs.get("env") or {}).get("GIT_NO_LAZY_FETCH")))
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ob.subprocess, "run", spy)
+    monkeypatch.setattr(ob, "PRE_PUSH_REFS", ("refs/heads/master",))
+    assert ob._remote_default_base(src, "fork", git(src, "rev-parse", "HEAD")) == base
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+    tool_calls = [(cmd, lazy) for cmd, lazy in seen if "core.safecrlf=false" in cmd and "user.name=t" not in cmd]
+    assert tool_calls and [cmd for cmd, lazy in tool_calls if lazy != "1"] == []
+
+
+def _blob_none_clone(tmp_path: Path, origin: Path, name: str) -> Path:
+    """A partial clone that holds commits and trees and NO blob (nothing is checked out, so nothing was fetched)."""
+    git(origin, "config", "uploadpack.allowFilter", "true")
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+    clone = tmp_path / name
+    subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", origin.as_uri(), str(clone)], check=True, capture_output=True)
+    return clone
+
+
+def _holds(repo: Path, oid: str) -> bool:
+    """Whether the object store of `repo` holds `oid`, asked so that the question itself cannot fetch it."""
+    listed = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch-all-objects", "--batch-check"], capture_output=True, text=True,
+                            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=60, check=True).stdout
+    return any(line.split(" ", 1)[0] == oid for line in listed.splitlines())
+
+
+def test_a_partial_bus_clone_answers_from_the_published_content_never_absent(tmp_path):
+    """opus r7 B3: r7 set GIT_NO_LAZY_FETCH on EVERY git call, and bus_file_at reads a failed `git show` as "no such file",
+    so on a blob:none bus clone a published item read as "TRAPS.md does not exist". The bus reads fetch, as on master."""
+    bare, hand_sha = _bus_with_hand_entry(tmp_path)
+    clone = _blob_none_clone(tmp_path, bare, "bus-partial")
+    tip = git(clone, "rev-parse", "origin/master")
+    blob = git(clone, "rev-parse", f"{hand_sha}:TRAPS.md")
+    assert not _holds(clone, blob), "the fixture is not a partial clone"
+    item = ob.parse_item(item_text(published_as=hand_sha[:12], body="### Hand written finding\nwritten by hand, no marker\n"))
+    assert ob.verify_published_as(clone, tip, item) is None
+    assert "### Hand written finding" in ob.bus_file_at(clone, tip, "TRAPS.md")
+    assert ob.key_on_bus(clone, tip, "TRAPS.md", "0" * 16) is False
+
+
+def test_a_drain_through_a_partial_bus_clone_publishes_as_on_master(tmp_path):
+    """opus r7 B3, the write half: `git worktree add` checks out blobs a partial clone lacks, and the drain finds the
+    marker of an item already on the bus. Neither may fail or answer "absent" for want of a fetch."""
+    bare, _seed = init_bus(tmp_path)
+    src = init_source(tmp_path)
+    add_item(src, "20261203-through-a-partial-clone.md", body="### Through a partial clone\nbody\n")
+    report = ob.drain(src, _blob_none_clone(tmp_path, bare, "bus-partial"), "HEAD", tmp_path / "sent-1.jsonl", [], push=True)
+    assert report["pushed"] is True and len(report["published"]) == 1 and report["refused"] == []
+    again = ob.drain(src, _blob_none_clone(tmp_path, bare, "bus-partial-2"), "HEAD", tmp_path / "sent-2.jsonl", [], push=True)
+    assert again["published"] == [] and len(again["already_sent"]) == 1
+
+
+@pytest.mark.parametrize("range_of", ["edit_only", "full"])
+def test_the_commit_check_never_fetches_in_a_partial_clone_and_the_drain_read_does(tmp_path, range_of):
+    """Control for the same change, by behaviour and not only by environment: in a blob:none clone of the project the check
+    refuses on the item blob it lacks and leaves it missing; the drain's item read (not a commit check) reads it, as on master."""
+    src, base = _pushed_branch_repo(tmp_path)
+    _commit(src, {EDIT_ITEM: item_text(body="### Example finding\nEdited body text.\n"), "agents/b.md": "b\n"},
+            f"edit the item\n\n{EDIT_TRAILER}")
+    origin = tmp_path / "project.git"
+    subprocess.run(["git", "clone", "-q", "--bare", "--no-local", str(src), str(origin)], check=True, capture_output=True)
+    pushed = git(src, "rev-parse", "refs/remotes/fork/feature")
+    clone = _blob_none_clone(tmp_path, origin, "project-partial")
+    git(clone, "update-ref", ob.DEFAULT_REF, base)
+    blob = git(clone, "rev-parse", f"HEAD:{EDIT_ITEM}")
+    assert not _holds(clone, blob), "the fixture is not a partial clone"
+    try:
+        refused = ob.check_commits(clone, f"{pushed if range_of == 'edit_only' else base}..HEAD", []) != {}
+    except ob.GitError:
+        refused = True
+    assert refused and not _holds(clone, blob)
+    assert [i["path"] for i in ob.load_outbox_items(clone, "HEAD") if "error" not in i] == [EDIT_ITEM]
+    assert _holds(clone, blob)
 
 
 def test_the_commit_check_reads_refuse_on_an_old_git_in_a_partial_clone(tmp_path, monkeypatch):
