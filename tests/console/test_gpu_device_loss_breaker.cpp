@@ -476,8 +476,11 @@ TEST(GpuDeviceLossBreaker, EverySerializingLockSiteReChecksSuppressionAfterAcqui
         QStringLiteral("    if(1)\n    {\n        available = llrawproc_gpu_export_backend_available_named("));
     const QStringList guardedMissing = llrawprocLockSitesWithoutAReCheck(noGuardedRecheck);
     ASSERT_EQ(1, (int)guardedMissing.size());
+    // (r6 merge: anchored on the definition's opening brace, not the forward declaration: master's
+    // llrawproc_gpu_export_amaze_symbol_present now holds a lock between the two.)
     const int guardedLock = llrawproc.indexOf(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);"),
-        llrawproc.indexOf(QStringLiteral("static int llrawproc_gpu_recon_backend_available_guarded(")));
+        llrawproc.indexOf(QStringLiteral("static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)\n{")));
+    ASSERT_TRUE(guardedLock > 0);
     ASSERT_EQ(QStringLiteral("llrawproc.c:%1").arg(llrawproc.left(guardedLock).count(QLatin1Char('\n')) + 1).toStdString(),
               guardedMissing.at(0).toStdString());
     const QString liveRecheck = QStringLiteral(
@@ -784,7 +787,7 @@ bool r4SlotPinHolds(const QString & source, const QString & name)
 TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing)
 {
     const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
-    // Discovered, not listed (CoS I2). Exactly these five sections capture under the backend mutex and emit after
+    // Discovered, not listed (CoS I2). Exactly these six sections capture under the backend mutex and emit after
     // it: a new one that scans first is added to this line on purpose; one that does not also fails the next line.
     // (PLAYBACK-BACKEND-SETTING-UI-1 r3 added the guarded availability check: a failed create's device loss.)
     // DUALISO-GPU-AMAZE-RECON-CUDA-1 (r2 adversary A2 sibling, r4 census): the device-to-GL copy is a CUDA call made
@@ -816,7 +819,7 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
         ASSERT_EQ(std::string("llrpFifthCapturingSiteMutant"), census.missing.join(QStringLiteral(", ")).toStdString());
     }
     // ...and the same copy left in its scanning shape is discovered and passes.
-    ASSERT_EQ(6, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());
+    ASSERT_EQ(7, (int)capturingUnlockCensus(llrawproc + QStringLiteral("\n") + fifthSite).sites.size());   // six real + the copy (r6 merge)
     ASSERT_EQ(0, (int)capturingUnlocksWithoutSuppression(llrawproc + QStringLiteral("\n") + fifthSite).size());
     // r3 (CoS I3): the two guards hold on this tree, and every listed non-emitting body still holds an unlock.
     ASSERT_EQ(std::string(), columnZeroOneLineDefinitions(llrawproc).join(QStringLiteral(", ")).toStdString());
@@ -825,7 +828,7 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
         ASSERT_EQ(body.toStdString() + " holds an unlock",
                   body.toStdString() + (backendUnlockOwners(llrawproc).contains(body) ? " holds an unlock" : " holds no unlock"));
     // RED row (the CoS I3 reproduction): the fifth copy written as a one-line definition with its scan dropped. The
-    // census alone still finds the five real sections and nothing missing; both guards report it.
+    // census alone still finds the six real sections and nothing missing; both guards report it.
     const QString oneLineFifth = replacedOnce(
         replacedOnce(fifthSite, scanThenUnlock, QStringLiteral("    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n")),
         QStringLiteral("int llrpFifthCapturingSiteMutant(int wait_ms)\n{"), QStringLiteral("int llrpFifthKR(int wait_ms) {"));
