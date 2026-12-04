@@ -1242,7 +1242,8 @@ try {
         # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1
         'snapfast-healthy-tree', 'snapfast-slow-snapshot-budget', 'snapfast-branch-failure', 'snapfast-branch-failure-reversed', 'snapfast-root-unpinned',
         'snapfast-root-contradicted', 'snapfast-opening-tick-lease-stop', 'snapfast-cutoff-exit-at-cutoff', 'snapfast-cutoff-exit-before-cutoff',
-        'snapfast-r1-a3-reused-parent-snapshot', 'snapfast-r1-a3-reused-parent-fallback', 'snapfast-r1-a6-late-unwind-keeps-verified', 'snapfast-r1-a8-start-throws', 'snapfast-r1-a4-wall-step-back')
+        'snapfast-r1-a3-reused-parent-snapshot', 'snapfast-r1-a3-reused-parent-fallback', 'snapfast-r1-a6-late-unwind-keeps-verified', 'snapfast-r1-a8-start-throws', 'snapfast-r1-a4-wall-step-back',
+        'snapfast-r1p2-a1-sibling-after-budget-stop', 'snapfast-r1p2-a6-no-wait-past-cutoff', 'snapfast-r1p2-a9-partial-snapshot-falls-back')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -1981,7 +1982,8 @@ function Exit-HeavySlot {
         # AGENT-JOB-MONITOR-SNAPSHOT-FAST-PATH-1: the monitor census through the REAL Invoke-QueuedJob loop (scripted provider, fake clock)
         'snapfast-healthy-tree', 'snapfast-slow-snapshot-budget', 'snapfast-branch-failure', 'snapfast-branch-failure-reversed', 'snapfast-root-unpinned',
         'snapfast-root-contradicted', 'snapfast-opening-tick-lease-stop', 'snapfast-cutoff-exit-at-cutoff', 'snapfast-cutoff-exit-before-cutoff',
-        'snapfast-r1-a3-reused-parent-snapshot', 'snapfast-r1-a3-reused-parent-fallback', 'snapfast-r1-a6-late-unwind-keeps-verified', 'snapfast-r1-a8-start-throws', 'snapfast-r1-a4-wall-step-back')
+        'snapfast-r1-a3-reused-parent-snapshot', 'snapfast-r1-a3-reused-parent-fallback', 'snapfast-r1-a6-late-unwind-keeps-verified', 'snapfast-r1-a8-start-throws', 'snapfast-r1-a4-wall-step-back',
+        'snapfast-r1p2-a1-sibling-after-budget-stop', 'snapfast-r1p2-a6-no-wait-past-cutoff', 'snapfast-r1p2-a9-partial-snapshot-falls-back')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -5858,11 +5860,12 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $script:SfStopTree = [System.Collections.Generic.List[int]]::new(); $script:SfStopVerified = [System.Collections.Generic.List[int]]::new()
             $meta = ([ordered]@{ timeoutSec = [int]$Spec.timeoutSec; maxQueueAgeSec = 600; notAfterUtc = [DateTime]::UtcNow.AddSeconds(600).ToString('o') } | ConvertTo-Json -Compress)
             $job = Reset-QueuedJobCase @{ request = 'active' } $JobId $meta
+            $script:BeatHook = $Spec.beatHook
             $p = [pscustomobject]@{ Id = 7000; ExitCode = 0; exitAt = $sfT0.AddSeconds([double]$Spec.exitAfterSec); startUtc = $sfT0; pinned = (-not $Spec.unpinned) }
             $p | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $script:SfNow -ge $this.exitAt }
             $p | Add-Member -MemberType ScriptProperty -Name ExitTime -Value { if ($script:SfNow -ge $this.exitAt) { $this.exitAt.AddSeconds([double]$script:SfSpec.wallStepSec).ToLocalTime() } else { throw 'unit: not exited' } }
             $p | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($this.pinned) { $this.startUtc.ToLocalTime() } else { throw 'unit: access denied' } }
-            $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) $to = $script:SfNow.AddMilliseconds([double]$ms); if ($this.exitAt -gt $script:SfNow -and $this.exitAt -lt $to) { $to = $this.exitAt }; $script:SfNow = $to; return ($script:SfNow -ge $this.exitAt) }
+            $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) if ($script:SfNow -ge $sfT0.AddSeconds([double]$script:SfSpec.timeoutSec)) { $script:SfTrace.Add('late-wait') }; $to = $script:SfNow.AddMilliseconds([double]$ms); if ($this.exitAt -gt $script:SfNow -and $this.exitAt -lt $to) { $to = $this.exitAt }; $script:SfNow = $to; return ($script:SfNow -ge $this.exitAt) }
             $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
             $script:SfProc = $p
             $script:SfRealTick = (Get-Command Invoke-QuietLeaseRenewTick -CommandType Function).ScriptBlock
@@ -5903,7 +5906,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $par = if ($null -ne $script:SfSpec.parentRows -and $script:SfSpec.parentRows.ContainsKey("$ParentProcessId")) { $script:SfSpec.parentRows["$ParentProcessId"] } else { @(foreach ($l in @($script:SfSpec.children.Values)) { foreach ($x in @($l)) { if ([int]$x.ProcessId -eq $ParentProcessId) { $x } } }) | Select-Object -First 1 }
                 return [pscustomobject]@{ ok = $true; rows = $kids; parent = $par; why = $null } }
             function Get-AgentWallUtcNow { return $script:SfNow.AddSeconds([double]$script:SfSpec.wallStepSec) }
-            try { $null = Invoke-QueuedJob -Job $job } finally { Exit-HeavySlot }
+            try { $null = Invoke-QueuedJob -Job $job } finally { Exit-HeavySlot; $script:BeatHook = $null }
             $pub = @($script:QJ.published)
             return [pscustomobject]@{ result = $(if ($pub.Count -gt 0) { $pub[0] } else { $null }); trace = @($script:SfTrace); stopTree = @($script:SfStopTree); stopVerified = @($script:SfStopVerified | Sort-Object -Unique)
                 maxWaitMs = $script:SfMaxWaitMs; overlap = $script:SfOverlap; census = @($script:Log | Where-Object { $_ -like "job-monitor census job=$JobId *" }) }
@@ -6009,6 +6012,23 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     if (Test-Case 'snapfast-r1-a8-start-throws') {
         $o = Invoke-SnapFastCase 'jSfA8' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $true; snapStartThrows = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
         Assert-True ($null -ne $o.result -and $o.result.exitCode -eq 0 -and ($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r1-a8-start-throws: a sample that cannot start falls back; the job is never abandoned: $(Format-Sf $o)"
+    }
+    # r1 pass-2 fixes (adversary 3abdf742; each RED on 3abdf742, GREEN after): A1 a budget stop in one descent keeps the timely read's
+    # later siblings, A6 no wait starts after the job cutoff, A9 a snapshot with an unverifiable row is partial and falls back.
+    if (Test-Case 'snapfast-r1p2-a1-sibling-after-budget-stop') {
+        $o = Invoke-SnapFastCase 'jSfP2A1' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 4500
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2), (New-SfRow 7003 7001 3)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r1p2-a1-sibling-after-budget-stop: 7003, verified by the same timely read as 7002, is kept after 7002's descent ran out of budget: $(Format-Sf $o)"
+    }
+    if (Test-Case 'snapfast-r1p2-a6-no-wait-past-cutoff') {
+        $o = Invoke-SnapFastCase 'jSfP2A6' @{ timeoutSec = 20; exitAfterSec = 60; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren
+            beatHook = { param($a) if ($script:SfNow -gt $sfT0.AddSeconds(15) -and $script:SfNow -lt $sfT0.AddSeconds(20)) { $script:SfNow = $sfT0.AddSeconds(20.5) } } }
+        Assert-True ($o.trace -notcontains 'late-wait' -and $null -ne $o.result -and $o.result.timedOut -eq $true -and $o.result.exitCode -eq 124) "snapfast-r1p2-a6-no-wait-past-cutoff: a heartbeat that spends the job budget is followed by the stop, never by a wait: $(Format-Sf $o)"
+    }
+    if (Test-Case 'snapfast-r1p2-a9-partial-snapshot-falls-back') {
+        $o = Invoke-SnapFastCase 'jSfP2A9' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 90; snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 $null), (New-SfRow 7002 7001 2)); filteredCostMs = 50
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 1) "snapfast-r1p2-a9-partial-snapshot-falls-back: a row without creation evidence makes the snapshot partial, and the filtered fallback tracks 7001 > 7002: $(Format-Sf $o)"
     }
     if (Test-Case 'snapfast-r1-a4-wall-step-back') {
         $o = Invoke-SnapFastCase 'jSfA4' @{ timeoutSec = 20; exitAfterSec = 20.0; wallStepSec = -60; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }

@@ -768,8 +768,10 @@ function Get-SnapshotDescendantIdentities {
             if ($byParent.ContainsKey($f.pid)) {
                 $f.kids = @(foreach ($r in $byParent[$f.pid]) {
                     $id = ConvertTo-MonitorIdentity -Row $r
-                    # r1 fix (adversary A3): no tolerance between a parent and a child: a child older than its parent is a reused pid.
-                    if ($null -eq $id -or $id.startEpochMs -lt $f.startMs) { $withheld++; continue }
+                    # r1 pass 2 fix (adversary 3abdf742 A9): a row with no creation evidence is UNVERIFIED (withheld: the snapshot is partial);
+                    # r1 fix (adversary A3): a child older than its parent (no tolerance) is a reused pid, not a descendant (not partial).
+                    if ($null -eq $id) { $withheld++; continue }
+                    if ($id.startEpochMs -lt $f.startMs) { continue }
                     if (-not $visited.Add($id.processId)) { continue }
                     $id
                 })
@@ -885,8 +887,9 @@ function Get-MonitorFilteredDescendants {
             $pid0 = ConvertTo-MonitorIdentity -Row $read.parent
             if ($null -eq $pid0 -or $pid0.startEpochMs -ne $ParentStartMs) { $state.complete = $false; $state.why = "branch-parent-unverified pid=$ParentPid"; return }
         }
+        # r1 pass 2 fix (adversary 3abdf742 A1): every child this timely read verified is kept, even after a deeper descent ran out of
+        # budget; only the descent (a new read) stops.
         foreach ($r in @($read.rows)) {
-            if ($state.stopped) { return }
             $id = ConvertTo-MonitorIdentity -Row $r
             if ($null -eq $id) { $state.complete = $false; $state.why = "branch-unverified pid=$($r.ProcessId)"; continue }
             # r1 fix (adversary A3): no tolerance between a parent and a child (both creation times are the kernel's, read the same way): a
@@ -895,8 +898,7 @@ function Get-MonitorFilteredDescendants {
             if (-not $visited.Add($id.processId)) { continue }
             # r1 fix (adversary A6): kept as soon as its timely read verified it, so a later cutoff that ends the walk never drops it.
             $out.Add($id)
-            & $walk $id.processId $id.startEpochMs $false
-            if ($state.stopped) { return }
+            if (-not $state.stopped) { & $walk $id.processId $id.startEpochMs $false }
         }
     }
     & $walk ([int]$Census.rootPid) ([Int64]$Census.rootStartEpochMs) $true
@@ -932,7 +934,7 @@ function Update-JobMonitorDescendants {
         elseif ($null -ne $Census.inFlight -and -not $Census.inFlight.abandoned) {
             $sample = $Census.inFlight
             # r1 fix (adversary A1): the wait is computed from a fresh clock reading, never from the gate's earlier one.
-            $waitMs = [int][Math]::Max(0, [Math]::Min($boundMs, ((& $Cutoff) - (Get-AgentUtcNow)).TotalMilliseconds))
+            $waitMs = [int][Math]::Max(0, [Math]::Floor([Math]::Min($boundMs, ((& $Cutoff) - (Get-AgentUtcNow)).TotalMilliseconds)))   # floored (3abdf742 A6): never rounded up past the cutoff
             $r = Receive-MonitorSnapshotSample -Sample $sample -WaitMs $waitMs
             $g = Invoke-JobMonitorGate -OnEach $OnEach -Cutoff $Cutoff
             if (-not $r.completed) { Stop-MonitorSnapshotSample -Sample $sample; $snapWhy = "late: not complete within $($boundMs) ms" }
@@ -947,6 +949,10 @@ function Update-JobMonitorDescendants {
                     # r1 fix (adversary A5): the sample is committed only when its indexing also finished before the governing cutoff.
                     if (((& $Cutoff) - (Get-AgentUtcNow)).TotalMilliseconds -le 0) { $v = [pscustomobject]@{ ok = $false; reason = "late-commit"; identities = @(); withheld = 0 } }
                     if ($v.reason -ceq "late-commit") { $snapWhy = "late: indexed after the governing cutoff"; $g = [pscustomobject]@{ now = (Get-AgentUtcNow); cutoff = $g.cutoff; remainingMs = 0 } }
+                    elseif ($v.ok -and $v.withheld -gt 0) {
+                        # r1 pass 2 fix (adversary 3abdf742 A9): a partial snapshot keeps what it verified and still falls back (budget permitting).
+                        Add-JobMonitorTracked -Census $Census -Identities $v.identities; $snapWhy = "partial: $($v.withheld) row(s) without creation evidence"
+                    }
                     elseif ($v.ok) { Add-JobMonitorTracked -Census $Census -Identities $v.identities; $Census.snapshotsAccepted++; $coverage = "snapshot"; $snapWhy = $null }
                     else { $coverage = $v.reason; $why = "snapshot generation $($sample.generation) $($v.reason)"; $Census.snapshotsRejected++; $snapWhy = $null }
                 }
@@ -5212,9 +5218,13 @@ function Invoke-QueuedJob {
             $waitCut = $jobCutoffUtc
             $leaseCut = Get-JobMonitorLeaseCutoff -Admission $script:Admission -Lease $script:QuietLease   # r1 fix (adversary A7): wake when the lease stop falls due
             if ($null -ne $leaseCut -and $leaseCut -lt $waitCut) { $waitCut = $leaseCut }
-            $remainingMs = [Math]::Max(1, [int][Math]::Min($waitSliceMs, ($waitCut - (Get-AgentUtcNow)).TotalMilliseconds))
-            $remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
-            [void]$jobProcess.WaitForExit($remainingMs)
+            # r1 pass 2 fix (adversary 3abdf742 A6): no wait starts once the job cutoff has passed, and none is granted past it.
+            $jobLeftMs = [Math]::Floor(($jobCutoffUtc - (Get-AgentUtcNow)).TotalMilliseconds)
+            if ($jobLeftMs -ge 1) {
+                $remainingMs = [int][Math]::Min($jobLeftMs, [Math]::Max(1, [Math]::Floor([Math]::Min($waitSliceMs, ($waitCut - (Get-AgentUtcNow)).TotalMilliseconds))))
+                $remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
+                [void]$jobProcess.WaitForExit($remainingMs)
+            }
         }
         Stop-JobMonitorCensus -Census $census   # an asynchronous stop request only (r1 fix, adversary A2); the census log is written after the stop decision (A9)
         # A4: the exit is adjudicated against the SAME cutoff: an exit at or after it (or one whose time cannot be read, observed now at or
