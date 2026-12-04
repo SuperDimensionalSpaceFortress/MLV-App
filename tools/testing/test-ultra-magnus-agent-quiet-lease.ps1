@@ -5839,16 +5839,17 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     # child's WaitForExit advances it), the snapshot sample and the filtered child read are a scripted provider (each read advances the clock by
     # its cost and is traced), and the renew tick, the stop routes and every CIM read are traced. RED on fork/master 37aa1916: the base monitor
     # walks the tree with per-descendant reads (traced as walk:<pid>), tracks nothing from the provider, and adjudicates exit from a later sample.
+    # The row table is built unconditionally (pure, no I/O): the case lists below name it whether or not a snapfast case is selected.
+    $sfT0 = [DateTime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc)   # inside the US fall-back hour (CDT -> CST at 07:00Z)
+    function New-SfRow([int]$Id, [int]$Parent, $StartSec) {
+        return [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $(if ($null -ne $StartSec) { $sfT0.AddSeconds([double]$StartSec).ToLocalTime() } else { $null }); ExecutablePath = "C:\unit\p$Id.exe" }
+    }
+    # root 7000 (started at t0); 7001 > 7002 and 7003 under it; 7009 claims root as parent but is OLDER (a reused pid: never adopted);
+    # 7020 is unrelated; 7031/7032 are an unrelated parent cycle; the root's own row names 7002 as its parent (a cycle back into the tree).
+    $sfHealthyRows = @((New-SfRow 7000 7002 0), (New-SfRow 7001 7000 1), (New-SfRow 7002 7001 2), (New-SfRow 7003 7000 3), (New-SfRow 7009 7000 -100),
+        (New-SfRow 7020 4 1), (New-SfRow 7031 7032 1), (New-SfRow 7032 7031 1))
+    $sfHealthyChildren = @{ '7000' = @((New-SfRow 7001 7000 1), (New-SfRow 7003 7000 3), (New-SfRow 7009 7000 -100)); '7001' = @((New-SfRow 7002 7001 2)) }
     if (@($qjCases | Where-Object { $_ -like 'snapfast-*' -and (Test-CaseSelected $_) }).Count -gt 0) {
-        $sfT0 = [DateTime]::new(2026, 11, 1, 6, 30, 0, [DateTimeKind]::Utc)   # inside the US fall-back hour (CDT -> CST at 07:00Z)
-        function New-SfRow([int]$Id, [int]$Parent, $StartSec) {
-            return [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $(if ($null -ne $StartSec) { $sfT0.AddSeconds([double]$StartSec).ToLocalTime() } else { $null }); ExecutablePath = "C:\unit\p$Id.exe" }
-        }
-        # root 7000 (started at t0); 7001 > 7002 and 7003 under it; 7009 claims root as parent but is OLDER (a reused pid: never adopted);
-        # 7020 is unrelated; 7031/7032 are an unrelated parent cycle; the root's own row names 7002 as its parent (a cycle back into the tree).
-        $sfHealthyRows = @((New-SfRow 7000 7002 0), (New-SfRow 7001 7000 1), (New-SfRow 7002 7001 2), (New-SfRow 7003 7000 3), (New-SfRow 7009 7000 -100),
-            (New-SfRow 7020 4 1), (New-SfRow 7031 7032 1), (New-SfRow 7032 7031 1))
-        $sfHealthyChildren = @{ '7000' = @((New-SfRow 7001 7000 1), (New-SfRow 7003 7000 3), (New-SfRow 7009 7000 -100)); '7001' = @((New-SfRow 7002 7001 2)) }
         function Invoke-SnapFastCase([string]$JobId, [hashtable]$Spec) {
             $script:SfSpec = $Spec; $script:SfTrace = [System.Collections.Generic.List[string]]::new(); $script:SfNow = $sfT0
             $script:SfMaxWaitMs = 0.0; $script:SfOverlap = 0; $script:SfInFlight = $null; $script:SfMonitoring = $false; $script:SfLeaseStop = $false
