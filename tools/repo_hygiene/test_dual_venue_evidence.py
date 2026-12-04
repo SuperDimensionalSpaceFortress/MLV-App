@@ -6620,6 +6620,15 @@ class LookAssistEvidenceTests(unittest.TestCase):
             # ...the same for quoted text that closes early, and for any place but the first field (no app build writes it elsewhere)
             (off, self.log("diagnostic=\"a\\\" look_assist_enabled=0 b\" look_assist_flavor=none"), "NOT_HONOURED", "first field"),
             (off, self.log("look_assist_flavor=none look_assist_enabled=0"), "NOT_HONOURED", "first field"),
+            # r7b (sol B1 on 1a818f59, its input verbatim, and its body form): a longer name that contains the key is another name, not a second key
+            (off, "interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)", "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 xlook_assist_enabled=1"), "HONOURED", None),
+            (off, self.log("look_assist_enabled=0 look_assist_enabled2=1 look_assist_enabled_x=1"), "HONOURED", None),
+            # ...while a real ON record with a glued name beside it, or a glued name alone, is never off
+            (off, self.log("look_assist_enabled=1 xlook_assist_enabled=0"), "NOT_HONOURED", "look_assist_enabled=1"),
+            (off, self.log("xlook_assist_enabled=0 look_assist_enabled=1"), "NOT_HONOURED", "first field"),
+            (off, self.log("xlook_assist_enabled=1"), "NOT_HONOURED", "carries no look_assist_enabled"),
+            (off, self.log("look_assist_enabled=0 \u00e9look_assist_enabled=1"), "NOT_HONOURED", "more than once"),
             # the ON arm's discarded-text rule is NOT this card (card=owed): it still refuses the path-segment location, pinned as it was
             (on, self.log("look_assist_enabled=1 look_assist_flavor=classic (C:/build/look_assist_enabled/MainWindow.cpp:10716)"), "NOT_HONOURED", "text cut at its location"),
         ]
@@ -6686,7 +6695,21 @@ class LookAssistEvidenceTests(unittest.TestCase):
             (rec + "look_assist_enabled=\"0\"", False, "look_assist_enabled=\"0\""),
             # the key inside another field's value is no field of the record
             (rec + "note=look_assist_enabled=0", False, "not a field"),
-            (rec + "xlook_assist_enabled=0", False, "not a field"),
+            # r7b (sol B1 on 1a818f59, its input verbatim, and its body form): a longer name that contains the key is another name, not a second key
+            ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)", True, ""),
+            (rec + "look_assist_enabled=0 xlook_assist_enabled=1", True, ""),
+            (rec + "look_assist_enabled=0 look_assist_enabled2=1 look_assist_enabled_x=1", True, ""),
+            # ...a glued name alone is no look_assist_enabled (still refused), and a real ON record with a glued name beside it is never off
+            (rec + "xlook_assist_enabled=0", False, "absent"),
+            (rec + "xlook_assist_enabled=1", False, "absent"),
+            (rec + "look_assist_enabled2=0", False, "absent"),
+            (rec + "look_assist_enabled=1 xlook_assist_enabled=0", False, "look_assist_enabled=1"),
+            (rec + "xlook_assist_enabled=0 look_assist_enabled=1", False, "first field"),
+            (rec + "xlook_assist_enabled=1 look_assist_enabled=0", False, "first field"),
+            # ...and a non-ASCII char is no name char to the parser, which reads the key after it, so that mention still counts
+            (rec + "look_assist_enabled=0 \u00e9look_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 \u212alook_assist_enabled=1", False, "named 2 times"),
+            (rec + "look_assist_enabled=0 x-look_assist_enabled=1", False, "named 2 times"),
             # r1b pass 2 A2: a token inside a quoted span ('...' is no quote to the parser, which read it as the integer 0)
             (rec + "diagnostic=' look_assist_enabled=0 end'", False, "quoted span"),
             (rec + "note=\"a look_assist_enabled=0\"", False, "quoted span"),
@@ -6925,11 +6948,12 @@ class LookAssistEvidenceTests(unittest.TestCase):
         """DVE-LOOK-ASSIST-OFF-RUNLOG-EVIDENCE-1 r3 (adversary pass 6 A1, generated inputs): a valid OFF record whose Qt source location is built from random
         path pieces around the key. A mention of look_assist_enabled (any case) is PATH TEXT -- never a second key -- when a '/' or '\\' sits earlier in its
         whitespace-delimited token or right after it, unless '=' (a value to the parser), ')' or the end of the text follows it. The reference below states that
-        rule; the gui-smoke gate (any occurrence, both cultures) and Get-DvLookAssistEvidence's OFF arm (mentions bounded by non-name characters, as
-        Get-DvLookKeyTokens counts them) must agree with it on every generated line, and a mention that '=' follows is never read as off."""
+        rule; the gui-smoke gate (both cultures) and Get-DvLookAssistEvidence's OFF arm must agree with it on every generated line, and a mention that '='
+        follows is never read as off. r7b (sol B1 on 1a818f59): ONE rule for both readers -- a mention is the whole name, bounded by non-name characters
+        (ASCII letter, digit, underscore) on both sides, as Get-DvLookKeyTokens counts it; the gate used to count any occurrence."""
         key = "look_assist_enabled"
 
-        def counted(text: str, bounded: bool) -> int:
+        def counted(text: str) -> int:
             n, low = 0, text.lower()
             at = low.find(key)
             while at >= 0:
@@ -6937,7 +6961,7 @@ class LookAssistEvidenceTests(unittest.TestCase):
                 prev = text[at - 1] if at > 0 else ""
                 nxt = text[end] if end < len(text) else ""
                 name = lambda c: c != "" and (c.isascii() and (c.isalnum() or c == "_"))
-                if not (bounded and (name(prev) or name(nxt))):
+                if not (name(prev) or name(nxt)):
                     start = at
                     while start > 0 and not text[start - 1].isspace():
                         start -= 1
@@ -6951,17 +6975,19 @@ class LookAssistEvidenceTests(unittest.TestCase):
 
         rng = random.Random(20261203)
         # r4 pass 9 A1: " (x)" puts a ' (' inside the location path itself
-        pieces = ["/", "\\", key, key.upper(), "Look_Assist_Enabled", "-", ".", " ", "x", "=1", "_", "d", " (x)"]
+        # r7b: "9" and "é" beside "x", "_" and "d", so names glued on either side (and a non-ASCII neighbour, which bounds a name) are generated
+        pieces = ["/", "\\", key, key.upper(), "Look_Assist_Enabled", "-", ".", " ", "x", "=1", "_", "d", " (x)", "9", "é", "x" + key + "=1", "-" + key + "=1"]
         paths = ["C:/build/" + "".join(rng.choice(pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
         paths += ["C:/build/look_assist_enabled-build", "C:/b/x-look_assist_enabled-y", "C:/b/look_assist_enabled=1/x", "C:/b/look_assist_enabled files",
-                  "C:/build/my look_assist_enabled files (x)", "C:/b (x) look_assist_enabled y", "C:/b) x look_assist_enabled y/(z"]
+                  "C:/build/my look_assist_enabled files (x)", "C:/b (x) look_assist_enabled y", "C:/b) x look_assist_enabled y/(z",
+                  "C:/build/xlook_assist_enabled=1"]
         body = "look_assist_enabled=0 look_assist_flavor=none"
         locs = [f" ({p}/MainWindow.cpp:10716)" for p in paths]
         gui_lines = ["interaction_trace event=gui_smoke.visual_state " + body + loc for loc in locs]
         # r4 (adversary pass 8 A2): a second family puts the random pieces in the record BODY (no location), where no whole-word mention is path text
-        body_pieces = ["/", "\\", key, key.upper(), " ", "x", "=1", ":1", "p=C:/", "-", " /tail"]
-        noises = ["".join(rng.choice(body_pieces) for _ in range(rng.randint(1, 7))) for _ in range(120)]
-        noises += ["path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail", "C:/a/look_assist_enabled-b"]
+        body_pieces = ["/", "\\", key, key.upper(), " ", "x", "=1", ":1", "p=C:/", "-", " /tail", "_", "9", "\u00e9", " x" + key + "=1"]
+        noises = ["".join(rng.choice(body_pieces) for _ in range(rng.randint(1, 7))) for _ in range(240)]
+        noises += ["path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail", "C:/a/look_assist_enabled-b", "xlook_assist_enabled=1"]
         body_lines = [f"look_assist_enabled=0 {n} look_assist_flavor=none" for n in noises]
         # r5 (adversary pass 11 A2): a third family whose BODY names no look_assist_enabled and whose location holds the generated pieces (=0 included).
         # The location never supplies the field, so neither reader may ever read one of these lines as off
@@ -6995,13 +7021,12 @@ class LookAssistEvidenceTests(unittest.TestCase):
         # the body family: the gate and the DVE OFF arm agree with the reference on the whole body, and the A2 shapes are refused by both
         body_seen = {True: 0, False: 0}
         for j, b in enumerate(body_lines):
-            want_gui = counted(body_gui[j], bounded=False) == 1
-            want_dve = counted(b, bounded=True) == 1
-            body_seen[want_gui] += 1
+            want = counted(b) == 1
+            body_seen[want] += 1
             with self.subTest(body=b):
-                self.assertIs(gui_all[len(gui_lines) + j], want_gui, "invariant culture")
-                self.assertIs(gui_all[total + len(gui_lines) + j], want_gui, "tr-TR")
-                self.assertEqual(dve_all[len(locs) + j]["verdict"], "HONOURED" if want_dve else "NOT_HONOURED", dve_all[len(locs) + j]["reason"])
+                self.assertIs(gui_all[len(gui_lines) + j], want, "invariant culture")
+                self.assertIs(gui_all[total + len(gui_lines) + j], want, "tr-TR")
+                self.assertEqual(dve_all[len(locs) + j]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve_all[len(locs) + j]["reason"])
         for shape in ("path=C:/x look_assist_enabled:1 /tail", "path=C:/x look_assist_enabled /tail"):
             j = noises.index(shape)
             self.assertFalse(gui_all[len(gui_lines) + j], shape)
@@ -7012,17 +7037,15 @@ class LookAssistEvidenceTests(unittest.TestCase):
         dve = dve_all[:len(locs)]
         seen = {True: 0, False: 0}
         for k, loc in enumerate(locs):
-            want_gui = counted(gui_lines[k], bounded=False) == 1
-            want_dve = counted(loc, bounded=True) == 0
-            seen[want_gui] += 1
+            want = counted(body + loc) == 1
+            seen[want] += 1
             with self.subTest(loc=loc):
-                self.assertIs(gui[k], want_gui, "invariant culture")
-                self.assertIs(gui[k + len(locs)], want_gui, "tr-TR")
-                self.assertEqual(dve[k]["verdict"], "HONOURED" if want_dve else "NOT_HONOURED", dve[k]["reason"])
-                # soundness: a mention that '=' follows is never path text (the gate counts any occurrence; the DVE arm the bounded ones)
-                if re.search(r"(?i)look_assist_enabled=", loc):
-                    self.assertFalse(gui[k])
+                self.assertIs(gui[k], want, "invariant culture")
+                self.assertIs(gui[k + len(locs)], want, "tr-TR")
+                self.assertEqual(dve[k]["verdict"], "HONOURED" if want else "NOT_HONOURED", dve[k]["reason"])
+                # soundness: a whole-name mention that '=' follows is never path text, for either reader
                 if re.search(r"(?i)(?<![A-Za-z0-9_])look_assist_enabled=", loc):
+                    self.assertFalse(gui[k])
                     self.assertNotEqual(dve[k]["verdict"], "HONOURED")
         self.assertGreater(seen[True], 20, "too few generated lines read off: the completeness side proved nothing")
         self.assertGreater(seen[False], 20, "too few generated lines were refused: the soundness side proved nothing")

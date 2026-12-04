@@ -822,7 +822,7 @@ function Test-GuiSmokeLookAssistOff {
     # start, outside any quoted span ("..." or '...') of the text before it.
     # r2 (pass 3 A1): the quoted-span test is ONE left-to-right scan (Get-GuiSmokeQuoteStates), not two independent parity counts, which both read
     # even for diagnostic="'"' look_assist_enabled=0 end'. r2 (pass 3 A2): the bare 'assist_enabled' needle also counted a source path such as
-    # (C:/build/assist_enabled/MainWindow.cpp:10716); now a second mention is look_assist_enabled anywhere (any case, quoted or not) or a
+    # (C:/build/assist_enabled/MainWindow.cpp:10716); now a second mention is the whole name look_assist_enabled (any case, quoted or not) or a
     # FIELD-SHAPED key outside every quoted span whose key part ends in assist_enabled (which keeps a U+212A Kelvin homoglyph key refused).
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return [pscustomobject]@{ off = $false; reason = 'no gui_smoke.visual_state line' } }
@@ -839,10 +839,15 @@ function Test-GuiSmokeLookAssistOff {
     # by '/' or '\' AND followed by '/', '\' or '.' -- can hold no value for any reader (no '=', ':', space or end follows it), so it is not counted
     # r3 pass 6 A1 (its input: `(C:/build/look_assist_enabled-build/MainWindow.cpp:10716)`): the rule is the token, not the two neighbours
     # (Test-GuiSmokePathMention): a '/' or '\' earlier in the mention's token or right after it makes it path text, unless '=', ')' or the end follows it
+    # r7b (sol B1 on 1a818f59, its input: `... look_assist_enabled=0 (C:/build/xlook_assist_enabled=1/MainWindow.cpp:10716)`): the key inside a longer
+    # name is another name. A mention is the WHOLE name, with no ASCII letter, digit or underscore before or after it: the boundary of
+    # Get-DvLookKeyTokens (DualVenueRunner.psm1) and the key charset of Convert-PlaybackLogLineToObject, so no key the parser reads is skipped
     $mentions = [System.Collections.Generic.List[int]]::new()
     $at = $Line.IndexOf('look_assist_enabled', $oic)
     while ($at -ge 0) {
-        if (-not (Test-GuiSmokePathMention -Text $Line -At $at -Length 19)) { $mentions.Add($at) }
+        $glued = ($at -gt 0 -and [regex]::IsMatch([string]$Line[$at - 1], '[A-Za-z0-9_]')) -or
+            ($at + 19 -lt $Line.Length -and [regex]::IsMatch([string]$Line[$at + 19], '[A-Za-z0-9_]'))
+        if (-not $glued -and -not (Test-GuiSmokePathMention -Text $Line -At $at -Length 19)) { $mentions.Add($at) }
         $at = $Line.IndexOf('look_assist_enabled', $at + 1, $oic)
     }
     $lookCount = $mentions.Count
