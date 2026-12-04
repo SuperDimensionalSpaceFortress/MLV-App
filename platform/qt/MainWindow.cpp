@@ -33005,10 +33005,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                << QStringLiteral("present_setup_max_qt_paint_swaps=%1").arg( maxTail.qtPaintSwaps )
                << QStringLiteral("present_setup_max_qt_paint_swap_max_ms=%1").arg( maxTail.qtPaintSwapMaxMs, 0, 'f', 3 )
                << QStringLiteral("present_setup_max_grab_swaps=%1").arg( maxTail.grabSwaps )
+               // r2 (r1 adversary pass 3 A2): "none" also when only phantoms followed the first (no measured max)
                << QStringLiteral("present_setup_max_display=%1").arg(
-                      slip.presentSetupSamplesAfterFirst == 0 ? QStringLiteral("none")
-                      : slip.presentSetupMaxFullscreen       ? QStringLiteral("fullscreen")
-                                                             : QStringLiteral("windowed") )
+                      QLatin1String( playback_slip::presentSetupMaxDisplayName( slip ) ) )
                << QStringLiteral("present_setup_max_bucket=%1").arg(
                       QLatin1String( playback_slip::setupBucketName( slip.presentSetupMaxBucket ) ) )
                // r3 (B1): the window's yields, so a probe that saw none reads as such (gui_busy_ms is then -1)

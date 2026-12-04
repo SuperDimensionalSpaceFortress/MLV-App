@@ -243,19 +243,23 @@ inline SetupBucket presentSetupBucket( const PresentSetupSample &s )
 }
 
 /*! The part that took the most of \a s: the largest timed part, or UNTIMED when what no part timed is larger.
- *  Ties go to the earlier part. */
+ *  Ties go to the earlier part. A non-finite part timed nothing: it is skipped, so a NaN part never wins by blocking
+ *  every compare (r2, r1 adversary pass 3 A5). For finite parts this is the exact earlier rule. */
 inline SetupPart presentSetupMaxPart( const PresentSetupSample &s )
 {
     double timed = 0.0;
-    int best = 0;
+    int best = -1;
     for( int i = 0; i < static_cast<int>( SetupPart::Untimed ); ++i )
     {
-        timed += s.partsMs[static_cast<size_t>( i )];
-        if( s.partsMs[static_cast<size_t>( i )] > s.partsMs[static_cast<size_t>( best )] ) best = i;
+        const double partMs = s.partsMs[static_cast<size_t>( i )];
+        if( !std::isfinite( partMs ) ) continue;
+        timed += partMs;
+        if( best < 0 || partMs > s.partsMs[static_cast<size_t>( best )] ) best = i;
     }
+    const double bestMs = best < 0 ? 0.0 : s.partsMs[static_cast<size_t>( best )];
     const double untimed = s.totalMs - timed;
-    if( untimed > s.partsMs[static_cast<size_t>( best )] ) return SetupPart::Untimed;
-    return static_cast<SetupPart>( best );
+    if( untimed > bestMs ) return SetupPart::Untimed;
+    return static_cast<SetupPart>( best < 0 ? 0 : best );
 }
 
 /*! One presented frame, as notePlaybackSmokePresentedFrame sees it. Times are wall ms on the same
@@ -393,7 +397,17 @@ struct Summary
         textureGuiLateSlips {};
     std::array<playback_texture_split::PartSums, static_cast<int>( playback_texture_split::Path::Count )>
         textureAllSlips {};
+    // r2 (r1 adversary pass 3 A2): a MEASURED setup after the first supplied the max (a phantom never does)
+    bool presentSetupMaxKnown = false;
 };
+
+/*! present_setup_max_display: the max-setup present's display, or "none" when no measured setup after the first
+ *  supplied the max (no setup after the first, or only phantoms after it; r2, r1 adversary pass 3 A2). */
+inline const char *presentSetupMaxDisplayName( const Summary &s )
+{
+    if( s.presentSetupSamplesAfterFirst == 0 || !s.presentSetupMaxKnown ) return "none";
+    return s.presentSetupMaxFullscreen ? "fullscreen" : "windowed";
+}
 
 class SlipHistogram
 {
@@ -667,9 +681,11 @@ public:
         // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: the startup window's ordinal counts MEASURED setups over the whole
         // session, the excluded first included, so a phantom (a present refused before its setup) never takes a slot,
         // even as the first (r1 adversary pass 2 A2). Ordinal 1 is the allocation; 2..1+kPresentSetupStartupSamples
-        // are startup.
+        // are startup. r2 (r1 adversary pass 3 A1): ordinal 1 is never startup, even when a phantom took the legacy
+        // exclusion (it is then counted steady: fail-closed). The ordinal saturates past the window (pass 3 A4), so it
+        // never overflows however long the session.
         const bool measured = presentSetupMeasured( s );
-        if( measured ) ++m_setupMeasured;
+        if( measured && m_setupMeasured <= 1 + kPresentSetupStartupSamples ) ++m_setupMeasured;
         if( !m_setupFirstKnown )
         {
             m_setupFirstKnown = true;
@@ -681,7 +697,7 @@ public:
         // Startup only for a measured setup with a finite total on a measured frame inside the window; an unknown frame
         // or a non-finite total is never startup. A phantom is neither startup nor steady (it is never over 50 ms).
         const bool startup = measured && std::isfinite( s.totalMs ) && frame >= 0
-                          && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
+                          && m_setupMeasured >= 2 && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
         const bool steady = measured && !startup;
         if( s.totalMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
         {
@@ -776,6 +792,7 @@ public:
         out.presentSetupMaxSteadyMs = m_setupSteadyMaxKnown ? m_setupMaxSteadyMs : 0.0;
         out.presentSetupMaxSteadyPart = m_setupSteadyMaxKnown ? m_setupMaxSteadyPart : SetupPart::Count;
         out.presentSetupMaxSteadyFrame = m_setupSteadyMaxKnown ? m_setupMaxSteadyFrame : -1;
+        out.presentSetupMaxKnown = m_setupMaxKnown;
         out.lutRebuildsAfterFirst = m_lutRebuilds;
         out.lutMissFields = m_lutMissFields;
         out.advanceByPath = m_advanceByPath;

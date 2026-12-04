@@ -922,6 +922,114 @@ TEST(PlaybackSlipHistogram, ANonFiniteTotalNeverHoldsTheSteadyMax)
     }
 }
 
+// r2 (r1 adversary pass 3 A1): after a phantom FIRST setup, the first measured one is the allocation (ordinal 1): it is
+// never startup, so the startup count never exceeds kPresentSetupStartupSamples. The allocation is then steady.
+TEST(PlaybackSlipHistogram, AnAllocationAfterAPhantomFirstIsNeverStartup)
+{
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    playback_slip::PresentSetupSample phantom;   // frame 0: refused before setup, every part 0
+    phantom.displayFrame = 0;
+    h.notePresentSetup( phantom );
+    for( int f = 1; f <= 5; ++f ) h.notePresentSetup( framedSetup( 70.0, f ) );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 5, s.presentSetupOver50 );
+    ASSERT_EQ( 4, s.presentSetupOver50Startup );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_EQ( s.presentSetupOver50, s.presentSetupOver50Startup + s.presentSetupOver50Steady );
+    ASSERT_TRUE( s.presentSetupOver50Startup <= playback_slip::kPresentSetupStartupSamples );
+    ASSERT_EQ( 1, s.presentSetupMaxSteadyFrame );   // the allocation (f1) is the steady one
+
+    // Any run of phantoms before the allocation changes nothing: still at most four startup.
+    SlipHistogram many;
+    many.reset( 0, kNativeFps );
+    for( int f = 0; f < 3; ++f )
+    {
+        playback_slip::PresentSetupSample p;
+        p.displayFrame = f;
+        many.notePresentSetup( p );
+    }
+    for( int f = 3; f <= 12; ++f ) many.notePresentSetup( framedSetup( 70.0, f ) );
+    const Summary m = many.finish( 1000.0, 0 );
+    ASSERT_EQ( 10, m.presentSetupOver50 );
+    ASSERT_EQ( 4, m.presentSetupOver50Startup );
+    ASSERT_EQ( 6, m.presentSetupOver50Steady );
+}
+
+// r2 (r1 adversary pass 3 A2): present_setup_max_display is "none" when only phantoms followed the first setup.
+TEST(PlaybackSlipHistogram, TheMaxDisplayIsNoneWithoutAMeasuredMax)
+{
+    playback_slip::PresentSetupSample first = framedSetup( 8.0, 0, playback_slip::SetupPart::Program );
+    first.fullscreen = true;
+    playback_slip::PresentSetupSample phantom;   // frame 1: a fullscreen fallback present, every part 0
+    phantom.displayFrame = 1;
+    phantom.fullscreen = true;
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( first );
+    h.notePresentSetup( phantom );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupSamplesAfterFirst );
+    ASSERT_EQ( std::string( "none" ), std::string( playback_slip::presentSetupMaxDisplayName( s ) ) );
+
+    // A measured max keeps its display: fullscreen and windowed as before.
+    playback_slip::PresentSetupSample full = framedSetup( 9.0, 2 );
+    full.fullscreen = true;
+    SlipHistogram f;
+    f.reset( 0, kNativeFps );
+    f.notePresentSetup( first );
+    f.notePresentSetup( phantom );
+    f.notePresentSetup( full );
+    ASSERT_EQ( std::string( "fullscreen" ),
+               std::string( playback_slip::presentSetupMaxDisplayName( f.finish( 1000.0, 0 ) ) ) );
+    SlipHistogram w;
+    w.reset( 0, kNativeFps );
+    w.notePresentSetup( first );
+    w.notePresentSetup( framedSetup( 9.0, 1 ) );
+    ASSERT_EQ( std::string( "windowed" ),
+               std::string( playback_slip::presentSetupMaxDisplayName( w.finish( 1000.0, 0 ) ) ) );
+    // No setup after the first at all: none.
+    SlipHistogram e;
+    e.reset( 0, kNativeFps );
+    e.notePresentSetup( first );
+    ASSERT_EQ( std::string( "none" ), std::string( playback_slip::presentSetupMaxDisplayName( e.finish( 1000.0, 0 ) ) ) );
+}
+
+// r2 (r1 adversary pass 3 A5, and pass 2 A8 for the overall max): a NaN part times nothing, so it never names the
+// max part; the largest finite part does.
+TEST(PlaybackSlipHistogram, ANanPartNeverNamesTheMaxPart)
+{
+    using playback_slip::SetupPart;
+    playback_slip::PresentSetupSample odd;
+    odd.displayFrame = -1;   // unknown frame: steady
+    odd.totalMs = 70.0;
+    odd.partsMs[static_cast<size_t>( SetupPart::Program )] = std::numeric_limits<double>::quiet_NaN();
+    odd.partsMs[static_cast<size_t>( SetupPart::BlurUpload )] = 60.0;
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( odd ) == SetupPart::BlurUpload );
+    SlipHistogram h;
+    h.reset( 0, kNativeFps );
+    h.notePresentSetup( framedSetup( 8.0, 0 ) );
+    h.notePresentSetup( odd );
+    const Summary s = h.finish( 1000.0, 0 );
+    ASSERT_EQ( 1, s.presentSetupOver50Steady );
+    ASSERT_TRUE( s.presentSetupMaxSteadyPart == SetupPart::BlurUpload );
+    ASSERT_TRUE( s.presentSetupMaxPart == SetupPart::BlurUpload );
+
+    // every part NaN with a finite total: the whole block is untimed (as an all-zero block is)
+    playback_slip::PresentSetupSample allNan;
+    allNan.totalMs = 70.0;
+    for( double &p : allNan.partsMs ) p = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( allNan ) == SetupPart::Untimed );
+    // finite parts keep the earlier rule: ties go to the earlier part, a larger remainder is untimed
+    playback_slip::PresentSetupSample tie;
+    tie.totalMs = 20.0;
+    tie.partsMs[static_cast<size_t>( SetupPart::Program )] = 10.0;
+    tie.partsMs[static_cast<size_t>( SetupPart::BlurUpload )] = 10.0;
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( tie ) == SetupPart::Program );
+    tie.totalMs = 41.0;
+    ASSERT_TRUE( playback_slip::presentSetupMaxPart( tie ) == SetupPart::Untimed );
+}
+
 // PLAYBACK-PRESENT-TAIL-TIMING-1: each setup block carries the window from the previous present's swap return to its
 // own start; the max-setup present's window is bucketed by a pre-registered first-match rule.
 namespace
