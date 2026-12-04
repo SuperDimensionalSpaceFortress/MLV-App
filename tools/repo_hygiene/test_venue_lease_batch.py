@@ -301,10 +301,10 @@ if ($JobId -like 'venue-quiet-probe-caps-*') {
     return [pscustomobject]@{ jobId = $JobId; exitCode = $(if ($cm -eq 'exit1') { 1 } else { 0 }); endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); admission = [pscustomobject]@{ label = 'exempt-light' }; stdout = [string]$env:FAKE_CAPS_JSON }
 }
 if ($JobId -like 'venue-quiet-probe-host-*') {
-    # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: the read-only host snapshot, logged apart (<FAKE_CAPS_EVENTS>.snap) so every other case reads the same event order.
+    # BACHELOR-HOST-SNAPSHOT-PER-BATCH-1: the read-only host snapshot, logged apart (<share>\fake-snap-events.log) so every other case reads the same event order.
     # FAKE_SNAP_MODES per call: ok (default) | throw | hang | exit1 | garbage | empty | partial | badvalues | reply. FAKE_SNAP_BOOTS per call: the boot time reported.
     # FAKE_SNAP_JSON (mode reply): the JSON printed, verbatim. FAKE_SNAP_HANG_SEC: how long a hang lasts.
-    $snapLog = "$($env:FAKE_CAPS_EVENTS).snap"
+    $snapLog = Join-Path $AgentShare 'fake-snap-events.log'
     $i = $(if (Test-Path -LiteralPath $snapLog) { @(Get-Content -LiteralPath $snapLog).Count } else { 0 })
     Add-Content -LiteralPath $snapLog -Value ("{0} SNAP {1} claimHeld={2} notAfter={3} timeout={4} queue={5} script={6}" -f [DateTime]::UtcNow.Ticks, $JobId, [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH)), $NotAfterUtc, $TimeoutSec, $MaxQueueWaitSec, (Split-Path -Leaf $ScriptPath))
     function PickSnap([string]$List, [string]$Default) { $v = @(([string]$List) -split ',' | Where-Object { $_ }); if ($v.Count -eq 0) { return $Default }; $v[[Math]::Min($i, $v.Count - 1)] }
@@ -1051,7 +1051,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                    "acOnline": True, "cpuLoopIterations": 600000000, "cpuLoopMs": 812.5, "host": "FAKE-BACHELOR"}
 
     def snap_events(self) -> list[str]:
-        p = Path(str(self.caps_events) + ".snap")
+        p = self.share / "fake-snap-events.log"
         return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
 
     def test_host_snapshot_every_batch_result_carries_one_before_and_after_its_legs(self) -> None:
