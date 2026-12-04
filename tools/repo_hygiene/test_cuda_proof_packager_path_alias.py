@@ -361,7 +361,7 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         " foreach ($s in 0..30) { [System.IO.File]::WriteAllText((Join-Path $parent ('mlvapp-local-cuda-proof-H-' +"
         " $now.AddSeconds(-$s).ToString('yyyyMMdd-HHmmss') + '.zip')), 'RUN A PACKET') }")
 
-    def package_with_race_in_the_packet_step(self, race: str, *args: str) -> subprocess.CompletedProcess:
+    def package_with_race_in_the_packet_step(self, race: str, *args: str, prelude: str = "") -> subprocess.CompletedProcess:
         """Runs the packager with Compress-Archive shadowed by a function that first runs `race`
         (PowerShell: another process acting AFTER every check of the packet name, r3 adversary
         8520f1a7 A1), then calls the real cmdlet with the packager's own arguments."""
@@ -370,6 +370,7 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
             "function global:Compress-Archive { param([string[]]$Path, [string]$DestinationPath, [switch]$Force)\n"
             f"  {race}\n"
             "  Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters }\n"
+            f"{prelude}\n"
             f"try {{ & {_ps_quote(str(PACKAGER))} -RepoRoot {_ps_quote(str(self.make_stub_repo('')))} "
             # parameter names stay bare (a quoted '-RunRoot' binds as a positional value)
             + " ".join(a if a.startswith("-") else _ps_quote(a) for a in args)
@@ -525,6 +526,75 @@ class CudaProofPackagerPathAliasTests(unittest.TestCase):
         self.assertIn("repeats the entry name summary.json", out)
         self.assertFalse(packet.exists(), out)
         self.left_temp_named_in_the_failure(proc)
+
+    # ---- r4 adversary 511aadb6 A1-A3 -------------------------------------------------------------
+
+    def test_r4b_a1_packet_replaced_between_the_existence_test_and_the_hold_is_not_replaced(self) -> None:
+        run = self.make_run("run-hold-gap")
+        packet = self.tmp / "packet.zip"
+        packet.write_text("OLD PACKET", encoding="utf-8")
+        marker = self.tmp / "run-a-wrote.txt"
+        # Another run acts right after the packager's own first existence test of the packet name.
+        prelude = (
+            "function global:Test-Path { param([string]$LiteralPath, [string]$PathType)\n"
+            "  $answer = Microsoft.PowerShell.Management\\Test-Path @PSBoundParameters\n"
+            f"  if ($LiteralPath -eq {_ps_quote(str(packet))} -and (Get-PSCallStack)[1].FunctionName -eq '<ScriptBlock>'"
+            " -and -not $global:raced) { $global:raced = $true\n"
+            f"    try {{ [System.IO.File]::Delete($LiteralPath); [System.IO.File]::WriteAllText($LiteralPath, 'RUN A PACKET');"
+            f" [System.IO.File]::WriteAllText({_ps_quote(str(marker))}, 'yes') }} catch {{ }} }}\n"
+            "  return $answer }")
+        proc = self.package_with_race_in_the_packet_step("", "-RunRoot", str(run), "-PacketPath", str(packet), prelude=prelude)
+        out = proc.stdout + proc.stderr
+        if marker.exists():
+            self.assertNotEqual(proc.returncode, 0, out)
+            self.assertIn("Refusing to package", out)
+            self.assertEqual(packet.read_text(encoding="utf-8"), "RUN A PACKET", out)
+        else:
+            self.assertEqual(proc.returncode, 0, out)
+            self.assertTrue(packet.read_bytes().startswith(b"PK"), out)
+
+    def test_r4b_a2_existing_explicit_packet_inside_the_run_root_is_still_replaced(self) -> None:
+        run = self.make_run("run-inside")
+        packet = run / "packet.zip"
+        packet.write_text("OLD PACKET", encoding="utf-8")
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet), repo=self.make_stub_repo(""))
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertTrue(packet.read_bytes().startswith(b"PK"), out)
+        self.assertEqual([p.name for p in run.iterdir() if p.suffix == ".zip"], ["packet.zip"], out)
+
+    def test_r4b_a3_directory_entry_that_is_not_an_empty_run_directory_is_never_published(self) -> None:
+        for label, name, count, data in (("repeated", "summary.json/", 2, "FOREIGN"), ("file", "summary.json/", 1, ""),
+                                         ("backslash", "summary.json\\", 1, ""), ("foreign", "other/", 1, ""),
+                                         ("data", "sub/", 1, "FOREIGN"), ("twice", "sub/", 2, "")):
+            with self.subTest(label=label):
+                self.tmp = Path(self._tmp.name).resolve() / f"case-{label}"
+                self.tmp.mkdir()
+                run = self.make_run("run")
+                (run / "sub").mkdir()
+                (run / "sub" / "a.txt").write_text("a", encoding="utf-8")
+                packet = self.tmp / "packet.zip"
+                race = (
+                    "Microsoft.PowerShell.Archive\\Compress-Archive @PSBoundParameters;"
+                    " $z = [System.IO.Compression.ZipFile]::Open($DestinationPath, 'Update');"
+                    f" foreach ($k in 1..{count}) {{ $s = $z.CreateEntry({_ps_quote(name)}).Open();"
+                    f" $b = [System.Text.Encoding]::UTF8.GetBytes({_ps_quote(data)}); $s.Write($b, 0, $b.Length); $s.Dispose() }};"
+                    " $z.Dispose(); return")
+                proc = self.package_with_race_in_the_packet_step(race, "-RunRoot", str(run), "-PacketPath", str(packet))
+                out = proc.stdout + proc.stderr
+                self.assertNotEqual(proc.returncode, 0, out)
+                self.assertIn("Refusing to package", out)
+                self.assertFalse(packet.exists(), out)
+                self.left_temp_named_in_the_failure(proc)
+
+    def test_r4b_a3_run_with_an_empty_directory_still_packages(self) -> None:
+        run = self.make_run("run-empty-dir")
+        (run / "empty").mkdir()
+        (run / "outer" / "inner").mkdir(parents=True)
+        packet = self.tmp / "packet.zip"
+        proc = self.package("-RunRoot", str(run), "-PacketPath", str(packet), repo=self.make_stub_repo(""))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(packet.read_bytes().startswith(b"PK"))
 
     def test_r4_a2_temp_archive_another_reader_holds_is_left_and_named(self) -> None:
         run = self.make_run("run-reader")

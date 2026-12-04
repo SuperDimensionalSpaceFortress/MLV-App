@@ -408,18 +408,21 @@ $proofPaths = [ordered]@{
 }
 Add-ProofHold -Path $summaryFullPath
 Assert-DistinctProofPaths -Paths $proofPaths
-$packetExistedAtCheck = Test-Path -LiteralPath $packetFullPath
 # r3 (adversary 7888b239 A1): an explicit packet that exists now is the one the caller asked to
-# replace. It is held from here on (no other process can replace, rename or delete it), and the
-# packet step replaces only that physical file.
+# replace, and the packet step replaces only that physical file. r4 (adversary 511aadb6 A1/A2):
+# opening it IS the existence check. The handle stays open, so nobody rewrites the file and its file
+# id is never reused; it shares read and delete, so a packet inside the run root can still be read.
 $packetOldHold = $null
-if ($packetExistedAtCheck -and -not $packetDefaulted -and -not $DryRun) {
-    Initialize-PathIdentityType
-    $packetOldHold = [MlvProofPathIdentity]::HoldFile($packetFullPath)
-    if ($packetOldHold.IsInvalid) {
-        throw "Refusing to package: cannot hold the existing packet $packetFullPath to replace it."
+if (-not $packetDefaulted -and -not $DryRun) {
+    try {
+        $packetOldHold = [System.IO.File]::Open($packetFullPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'Read, Delete')
+        $script:proofHolds.Add($packetOldHold)
     }
-    $script:proofHolds.Add($packetOldHold)
+    catch {
+        if (Test-Path -LiteralPath $packetFullPath) {
+            throw "Refusing to package: cannot hold the existing packet $packetFullPath to replace it."
+        }
+    }
 }
 
 $summarizerResult = Invoke-ProofSummarizer `
@@ -591,8 +594,8 @@ if ((Test-Path -LiteralPath $packetFullPath) -and -not $packetReplaceable) {
     throw $packetRefusal
 }
 # r3 (adversary 7888b239 A1): the name in the held directory must still be the packet held since
-# the check (a junction moved meanwhile names another run's packet); both are held from here on.
-if ($packetReplaceable -and ([MlvProofPathIdentity]::Identity($packetFullPath) -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold))) {
+# the check (a junction moved meanwhile names another run's packet).
+if ($packetReplaceable -and ([MlvProofPathIdentity]::Identity($packetFullPath) -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold.SafeFileHandle))) {
     throw $packetRefusal
 }
 $manifest["status"] = "created"
@@ -625,16 +628,26 @@ try {
         [System.Security.Cryptography.SHA256]::HashData([System.IO.File]::ReadAllBytes($manifestPath)))
     $archived = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     $entryCount = 0
+    $entryNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $runDirs = @(Get-ChildItem -LiteralPath $runRootResolved -Recurse -Directory | ForEach-Object {
+        Get-RelativeArtifactPath -Root $runRootResolved -Path $_.FullName
+    })
     Add-Type -AssemblyName System.IO.Compression
     $zipStream = [MlvProofPathIdentity]::ReadStream($packetHold)
     try {
         $zip = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Read, $true)
         foreach ($entry in $zip.Entries) {
             $entryName = $entry.FullName -replace '\\', '/'
-            if ($entryName.EndsWith('/')) { continue }
             # r4 (adversary 37ea0309 A1): a repeated name would hide the first entry's hash.
+            if (-not $entryNames.Add($entryName.TrimEnd('/'))) { throw "it repeats the entry name $entryName" }
+            if ($entryName.EndsWith('/')) {
+                # r4 (adversary 511aadb6 A3): a directory entry is empty and names a directory of this run.
+                if ($entry.Length -ne 0 -or $runDirs -cnotcontains $entryName.Substring(0, $entryName.Length - 1)) {
+                    throw "its directory entry $entryName is not an empty entry for a directory of this run"
+                }
+                continue
+            }
             $entryCount++
-            if ($archived.ContainsKey($entryName)) { throw "it repeats the entry name $entryName" }
             $entryStream = $entry.Open()
             try { $archived[$entryName] = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($entryStream)) }
             finally { $entryStream.Dispose() }
@@ -657,13 +670,21 @@ try {
     $packetOwnId = [MlvProofPathIdentity]::HandleIdentity($packetHold)
     if ($packetReplaceable) {
         # r3 (adversary 631e8917 A2): the base replaced an explicit read-only packet (Remove-Item
-        # -Force). The held old packet (same physical file, checked above) loses ReadOnly and is
-        # deleted through its own handle; the rename below then never replaces anything.
+        # -Force). The old packet is held for delete only now, after the last reader, and must still
+        # be the physical file held since the check. It loses ReadOnly and is deleted through its
+        # own handle; the rename below then never replaces anything.
+        $packetOldDelete = [MlvProofPathIdentity]::HoldFile($packetFullPath)
+        $script:proofHolds.Add($packetOldDelete)
+        $packetOldId = [MlvProofPathIdentity]::HandleIdentity($packetOldDelete)
+        if (-not $packetOldId -or $packetOldId -ne [MlvProofPathIdentity]::HandleIdentity($packetOldHold.SafeFileHandle)) {
+            throw $packetRefusal
+        }
         $packetAttributes = [System.IO.File]::GetAttributes($packetFullPath)
         if ($packetAttributes -band [System.IO.FileAttributes]::ReadOnly) {
             [System.IO.File]::SetAttributes($packetFullPath, $packetAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
         }
-        [MlvProofPathIdentity]::MarkDelete($packetOldHold)
+        [MlvProofPathIdentity]::MarkDelete($packetOldDelete)
+        $packetOldDelete.Dispose()
         $packetOldHold.Dispose()
     }
     try {
