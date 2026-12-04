@@ -3135,6 +3135,14 @@ LATE_READ_SCENARIOS = {
     "late-app-owns-from-its-classing": {"threads": 1, "procs": [{**_APP, "pathFail": 3, "pathMode": "empty"}]},
     "reads-fail-while-tracked": {"procs": [{**_APP, "to": 7, "goneAt": 7, "pathFailFrom": 5, "pathMode": "empty", "startFailFrom": 5}]},
     "reads-fail-as-seen-gone": {"procs": [{**_APP, "to": 7, "goneAt": 6, "pathFailFrom": 6, "pathMode": "empty", "startFailFrom": 6}]},
+    # CORE-PARTITION-EXITED-PINNED-APP-LISTING-1 (Bachelor leg 48d488e0, 2026-12-03: others = [{unidentified, pid = the measured pid 103580}]): the pinned
+    # app is seen exited (pass 7 reads enumeration 6's HasExited on the held handle) and the same pass's listing, and the next, still carry it, its Path no
+    # longer readable (path-unread), both reads failing (both-unread), or its Path still reading (readable). Each -unpinned twin is the same with no handle
+    # held, where the pid can be reused, so it still refuses.
+    **{f"exited-still-listed-{what}{pin}": {"procs": [{**_APP, "to": 8, "goneAt": 6, **reads, **extra}]}
+       for what, reads in (("path-unread", {"pathFailFrom": 7, "pathMode": "empty"}), ("both-unread", {"pathFailFrom": 7, "pathMode": "empty", "startFailFrom": 7}),
+                           ("readable", {}))
+       for pin, extra in (("", {}), ("-unpinned", {"handleFail": 1}))},
     "other-path-once-readable": {"procs": [_APP, {**_Q, "id": 400, "startSec": 1, "exe": "other", "pathFail": 3, "pathMode": "empty"}]},
     "recycled-start-unread": {"procs": [_APP, {**_Q, "id": 300, "startSec": 1, "startFail": 2, "recycleAt": 3}]},
     "recycled-path-unread": {"procs": [_APP, {**_Q, "id": 300, "startSec": 1, "pathFail": 2, "pathMode": "empty", "recycleAt": 3}]},
@@ -3611,6 +3619,37 @@ class CorePartitionR10Tests(unittest.TestCase):
                 self.assertEqual([case["app"], case["instances"], case["unidentified"], case["vwhy"]], [5000, [5000], [5000], "same-path-instance-unidentified"], case)
         successor = self.late_read("recycled-over-alive-both-unread")
         self.assertEqual([successor["unidentified"], successor["vwhy"]], [[300], "same-path-instance-unidentified"], f"a successor unread both ways left no record: {successor}")
+
+    def test_exited_pinned_app_still_listed_is_the_same_instance_not_a_competitor(self) -> None:
+        """CORE-PARTITION-EXITED-PINNED-APP-LISTING-1, Bachelor leg 48d488e0 (others = [{unidentified, pid 103580}], the measured pid itself; FAIL
+        appAffinityObserved). The helper holds the app's handle, so its pid cannot be reused (ruled), and a listing on that pid after the held handle reported
+        the exit is the app being torn down. RED on 37aa1916: recorded unidentified. With no handle held the pid can be reused, so each -unpinned twin still
+        refuses (fail-closed)."""
+        for what in ("path-unread", "both-unread", "readable"):
+            with self.subTest(what=what):
+                case = self.late_read(f"exited-still-listed-{what}")
+                self.assertEqual(case["unidentified"], [], f"the exited app's own listing was recorded as a competitor: {case}")
+                self.assertEqual([case["app"], case["instances"]], [5000, [5000]], case)
+                self.assertIn(case["vwhy"], self.ACCEPTED, case)
+                self.assertNotIn("same-path-instance-unidentified", case["why"], case)
+                unpinned = self.late_read(f"exited-still-listed-{what}-unpinned")
+                self.assertEqual([unpinned["unidentified"], unpinned["vwhy"]], [[5000], "same-path-instance-unidentified"], f"an unpinned pid was trusted: {unpinned}")
+
+    def test_no_fake_reuses_a_pid_whose_exit_a_held_handle_reported(self) -> None:
+        """CORE-PARTITION-EXITED-PINNED-APP-LISTING-1 ruling: while the helper holds a process's handle its pid is not reused. A double the helper tracks at
+        first sight with its handle held (no handleFail, both reads good on its first listing) and whose held handle reports its exit (goneAt) keeps that
+        handle to the helper's end, so no later double may take its pid; a scenario that needs a successor on the pid models the predecessor unpinned."""
+        def fails_at(p: dict, read: str, n: int) -> bool:
+            up, frm, at = p.get(f"{read}Fail"), p.get(f"{read}FailFrom"), p.get(f"{read}FailAt")
+            return up == -1 or (up is not None and n <= up) or (frm is not None and n >= frm) or at == n
+        bad = []
+        for name, spec in LATE_READ_SCENARIOS.items():
+            procs = spec["procs"]
+            for i, p in enumerate(procs):
+                tracked_pinned = not p.get("handleFail") and p["from"] <= p.get("to", 0) and not fails_at(p, "path", p["from"]) and not fails_at(p, "start", p["from"])
+                if tracked_pinned and p.get("goneAt", 999) < 999 and p.get("exitedNullAt") is None and any(q["id"] == p["id"] for q in procs[i + 1:]):
+                    bad.append(name)
+        self.assertEqual(bad, [], "these fakes model pid reuse while the helper holds the handle")
 
     def test_handover_a_successor_reading_a_gone_tracked_key_never_resolves_its_unread_first_sight(self) -> None:
         """Adversary pass 6 A1 on 0a40778b, closed by hub ruling 1 of HUB-TICK 20261106T0752Z. P0 on pid 300 is tracked and gone, and a successor on that pid gets P0's
