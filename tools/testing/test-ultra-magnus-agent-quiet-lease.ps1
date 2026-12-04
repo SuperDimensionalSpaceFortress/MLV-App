@@ -1249,7 +1249,9 @@ try {
         'snapfast-r2-a4-step-back-genuine-branch-fallback', 'snapfast-r2-a2-no-dispatch-after-drain', 'snapfast-r2-a2-grant-fits-at-dispatch',
         'snapfast-r2-a5-in-flight-across-jobs', 'snapfast-r2-a7-start-stamped-before-dispatch', 'snapfast-r2-a8-census-bounded',
         'snapfast-r2p3-a1-no-stop-request', 'snapfast-r2p3-a4-no-stale-wait-grant', 'snapfast-r2p3-a8-counters', 'snapfast-r2p3-a12-pidless-row-partial',
-        'snapfast-r2p3-a13-unverified-marker-stamp')
+        'snapfast-r2p3-a13-unverified-marker-stamp', 'snapfast-r2p4-a1-stall-before-first-check', 'snapfast-r2p4-a3-wait-within-sample-age',
+        'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
+        'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -1994,7 +1996,9 @@ function Exit-HeavySlot {
         'snapfast-r2-a4-step-back-genuine-branch-fallback', 'snapfast-r2-a2-no-dispatch-after-drain', 'snapfast-r2-a2-grant-fits-at-dispatch',
         'snapfast-r2-a5-in-flight-across-jobs', 'snapfast-r2-a7-start-stamped-before-dispatch', 'snapfast-r2-a8-census-bounded',
         'snapfast-r2p3-a1-no-stop-request', 'snapfast-r2p3-a4-no-stale-wait-grant', 'snapfast-r2p3-a8-counters', 'snapfast-r2p3-a12-pidless-row-partial',
-        'snapfast-r2p3-a13-unverified-marker-stamp')
+        'snapfast-r2p3-a13-unverified-marker-stamp', 'snapfast-r2p4-a1-stall-before-first-check', 'snapfast-r2p4-a3-wait-within-sample-age',
+        'snapfast-r2p4-a5-sub-threshold-step', 'snapfast-r2p4-a5-step-before-census', 'snapfast-r2p4-a6-parent-gone-child-kept',
+        'snapfast-r2p4-a7-marker-verified-on-retry', 'snapfast-r2p4-a8-refused-sample-not-counted', 'snapfast-r2p4-a11-empty-pid-row')
     if (@($qjCases | Where-Object { Test-CaseSelected $_ }).Count -gt 0) {
         Write-SuiteProgress 'group-queuedjob-setup'
         # STAGE-JOB-LEASE-EXEMPT-1 r2: Invoke-QueuedJob classifies the job through Get-GateExemptClass, which reads both patterns.
@@ -5870,7 +5874,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $script:SfMaxWaitMs = 0.0; $script:SfMonitoring = $false; $script:SfLeaseStop = $false
             # r2: keepInFlight carries the agent's in-flight sample (and the overlap count) into a second job on the same agent (A5).
             if (-not $Spec.keepInFlight) { $script:SfOverlap = 0; $script:SfInFlight = $null; $script:MonitorSnapshotInFlight = $null }
-            $script:MonitorCensusLimits = $Spec.limits; $script:SfCensusMs = [System.Collections.Generic.List[double]]::new()
+            $script:MonitorCensusLimits = $Spec.limits; $script:SfCensusMs = [System.Collections.Generic.List[double]]::new(); $script:SfFirstWaitMs = $null
             # r2 (A3/A4): the wall clock steps by wallStepSec at wallStepAtSec (monotonic, from t0); with no wallStepAtSec it is offset throughout.
             $script:SfWallOf = { param([DateTime]$t) if ($null -ne $script:SfSpec.wallStepAtSec -and $t -lt $sfT0.AddSeconds([double]$script:SfSpec.wallStepAtSec)) { return $t }; return $t.AddSeconds([double]$script:SfSpec.wallStepSec) }
             $script:SfStopTree = [System.Collections.Generic.List[int]]::new(); $script:SfStopVerified = [System.Collections.Generic.List[int]]::new()
@@ -5880,7 +5884,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $p = [pscustomobject]@{ Id = 7000; ExitCode = 0; exitAt = $sfT0.AddSeconds([double]$Spec.exitAfterSec); startUtc = $sfT0; pinned = (-not ($Spec.unpinned -or $Spec.handleUnpinned)) }
             $p | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $script:SfNow -ge $this.exitAt }
             $p | Add-Member -MemberType ScriptProperty -Name ExitTime -Value { if ($script:SfNow -ge $this.exitAt) { (& $script:SfWallOf $this.exitAt).ToLocalTime() } else { throw 'unit: not exited' } }
-            $p | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($this.pinned) { $this.startUtc.ToLocalTime() } else { throw 'unit: access denied' } }
+            $p | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($null -ne $script:SfSpec.startTimeCostMs -and -not $script:SfSpec.stSpent) { $script:SfSpec.stSpent = $true; $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.startTimeCostMs) }
+                if ($this.pinned) { $this.startUtc.ToLocalTime() } else { throw 'unit: access denied' } }
             $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms) if ($script:SfNow -ge $sfT0.AddSeconds([double]$script:SfSpec.timeoutSec)) { $script:SfTrace.Add('late-wait') }; if ($null -ne $script:SfSpec.cut) { if (-not $script:SfSpec.armed) { $script:SfSpec.armed = $true; $script:SfTrace.Add('cut-armed') }; if ($script:SfNow -ge $script:SfSpec.cut) { $script:SfTrace.Add('wait-past-cut') } };$to = $script:SfNow.AddMilliseconds([double]$ms); if ($this.exitAt -gt $script:SfNow -and $this.exitAt -lt $to) { $to = $this.exitAt }; $script:SfNow = $to; return ($script:SfNow -ge $this.exitAt) }
             $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
             $script:SfProc = $p
@@ -5890,7 +5895,12 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             function Start-WindowlessRedirectedProcess { param([string]$FilePath, [string[]]$ArgumentList, [string]$OutFile, [string]$ErrFile, [string]$WorkingDirectory, [hashtable]$Environment) $script:QJ.launches.Add("$FilePath"); return [pscustomobject]@{ Process = $script:SfProc; OutStream = $null; ErrStream = $null } }
             function Complete-WindowlessRedirectedProcess { param($Launch) }
             function Set-LaunchedMarkerFields { param($Marker, $Identity) $Marker | Add-Member -NotePropertyName childStartEpochMs -NotePropertyValue $(if ($script:SfSpec.unpinned) { $null } else { ([DateTimeOffset]$sfT0).ToUnixTimeMilliseconds() }) -Force; $script:SfMonitoring = $true }
-            function Write-StartedMarkerVerified { param([string]$Path, $Marker) return (-not $script:SfSpec.markerUnverified) }
+            # r2 (c90083d6 A7/A5): markerFailFirst fails only the first write (verified on the first retry); markerCostMs is time spent in it.
+            function Write-StartedMarkerVerified { param([string]$Path, $Marker)
+                $script:SfSpec.mwCalls = 1 + [int]$script:SfSpec.mwCalls
+                if ($null -ne $script:SfSpec.markerCostMs -and $script:SfSpec.mwCalls -eq 1) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.markerCostMs) }
+                if ($script:SfSpec.markerFailFirst -and $script:SfSpec.mwCalls -eq 1) { return $false }
+                return (-not $script:SfSpec.markerUnverified) }
             function Get-ProcessIdentity { param([int]$ProcessId) if ($script:SfMonitoring) { $script:SfTrace.Add("identity:$ProcessId") }; return [pscustomobject]@{ exists = $false; processId = $ProcessId; startUtc = $null; startEpochMs = $null; imagePath = $null; commandLine = $null } }
             function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter, [string[]]$Property, [uint32]$OperationTimeoutSec) $script:SfTrace.Add("cim:$Filter"); return @() }
             function Get-DescendantProcessIdentities { param([int]$ParentProcessId, [scriptblock]$OnEach) if ($null -ne $OnEach) { $null = & $OnEach }; $script:SfTrace.Add("$(if ($script:SfProc.HasExited) { 'cleanup-walk' } else { 'walk' }):$ParentProcessId"); return @() }
@@ -5898,7 +5908,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             function Stop-VerifiedProcessIdentities { param([AllowEmptyCollection()][object[]]$Identities) $script:SfTrace.Add('stop-verified'); $script:Log.Add('unit-stop-decision-reached'); foreach ($i in @($Identities)) { if ($null -ne $i) { $script:SfStopVerified.Add([int]$i.processId) } }; return @($script:SfStopVerified) }
             function Invoke-QuietLeaseRenewTick { if ($script:SfMonitoring) { $script:SfTrace.Add('tick'); if ($null -ne $script:SfSpec.tickHook) { & $script:SfSpec.tickHook }; return }; & $script:SfRealTick }
             function Get-LeaseBatchJobStop { param($Admission, $Lease) if ($script:SfLeaseStop) { return [pscustomobject]@{ reason = 'lease-end'; why = 'unit: the opening tick consumed the lease allowance' } }; return (& $script:SfRealLeaseStop -Admission $Admission -Lease $Lease) }
-            function Start-MonitorSnapshotSample { param([int]$Generation, [int]$OperationTimeoutSec = 5, [double]$DispatchLeftMs = -1)
+            function Start-MonitorSnapshotSample { param([int]$Generation, [int]$OperationTimeoutSec = 5, [double]$DispatchLeftMs = -1, [Int64]$DispatchDeadlineTs = 0)
                 $script:SfTrace.Add("snapshot:g$Generation")
                 if ($script:SfSpec.snapStartThrows) { throw 'unit: BeginInvoke resource failure' }
                 if ($null -ne $script:SfInFlight -and -not $script:SfInFlight.done) { $script:SfOverlap++ }
@@ -5913,6 +5923,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $before = $script:SfNow
                 if ($script:SfNow -lt $Sample.doneAt) { $script:SfNow = $script:SfNow.AddMilliseconds([Math]::Min([double]$WaitMs, ($Sample.doneAt - $script:SfNow).TotalMilliseconds)) }
                 $waited = ($script:SfNow - $before).TotalMilliseconds; if ($waited -gt $script:SfMaxWaitMs) { $script:SfMaxWaitMs = $waited }
+                if (-not $Sample.abandoned -and $null -eq $script:SfFirstWaitMs) { $script:SfFirstWaitMs = $waited }   # r2 (c90083d6 A3)
+                if ($script:SfSpec.snapRefused -and $script:SfNow -ge $Sample.doneAt) { $Sample.done = $true; return [pscustomobject]@{ completed = $true; ok = $false; rows = @(); why = 'dispatch deadline passed before the CIM call started' } }   # r2 (c90083d6 A8)
                 if ($script:SfNow -lt $Sample.doneAt) { return [pscustomobject]@{ completed = $false; ok = $false; rows = @(); why = 'in-flight' } }
                 # r2 (A2): draining a completed abandoned sample costs drainCostMs (EndInvoke + Dispose).
                 if ($Sample.abandoned -and -not $Sample.done) { $script:SfTrace.Add('drain'); if ($null -ne $script:SfSpec.drainCostMs) { $script:SfNow = $script:SfNow.AddMilliseconds([double]$script:SfSpec.drainCostMs) } }
@@ -5944,7 +5956,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             try { $null = Invoke-QueuedJob -Job $job } finally { Exit-HeavySlot; $script:BeatHook = $null; $script:MonitorCensusLimits = $null }
             $pub = @($script:QJ.published)
             return [pscustomobject]@{ result = $(if ($pub.Count -gt 0) { $pub[0] } else { $null }); trace = @($script:SfTrace); stopTree = @($script:SfStopTree); stopVerified = @($script:SfStopVerified | Sort-Object -Unique)
-                maxWaitMs = $script:SfMaxWaitMs; overlap = $script:SfOverlap; census = @($script:Log | Where-Object { $_ -like "job-monitor census job=$JobId *" }); censusMs = @($script:SfCensusMs) }
+                maxWaitMs = $script:SfMaxWaitMs; overlap = $script:SfOverlap; census = @($script:Log | Where-Object { $_ -like "job-monitor census job=$JobId *" }); censusMs = @($script:SfCensusMs); firstWaitMs = $script:SfFirstWaitMs }
         }
         # Reads in the monitor (before the job's end): snapshot, filtered, raw CIM, per-descendant walk and identity reads.
         function Get-SfMonitorReads($Out) { return @($Out.trace | Where-Object { $_ -match '^(snapshot:|filtered:|cim:|walk:|identity:)' }) }
@@ -6159,6 +6171,49 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     if (Test-Case 'snapfast-r2p3-a13-unverified-marker-stamp') {
         $o = Invoke-SnapFastCase 'jSfP3A13' @{ timeoutSec = 600; exitAfterSec = 6; handleUnpinned = $true; markerUnverified = $true; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
         Assert-True ($o.stopVerified.Count -eq 0 -and @($o.census | Where-Object { $_ -match 'last=root-unpinned$' }).Count -eq 1) "snapfast-r2p3-a13-unverified-marker-stamp: an unverified marker's start never pins the root: $(Format-Sf $o)"
+    }
+    # r2 fixes for adversary pass 4 on c90083d6 (each RED on c90083d6, GREEN after; no pass has reviewed them).
+    # A1 (shape 2): the monitor stalls (20.2 s) before its first liveness check; the root exited at 20.04 s and the wall stepped +60 s after it.
+    if (Test-Case 'snapfast-r2p4-a1-stall-before-first-check') {
+        $o = Invoke-SnapFastCase 'jSfP4A1' @{ timeoutSec = 20; exitAfterSec = 20.04; wallStepAtSec = 20.1; wallStepSec = 60; startTimeCostMs = 20200; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.result -and $o.result.timedOut -eq $true -and $o.result.exitCode -eq 124) "snapfast-r2p4-a1-stall-before-first-check: the exit after the cutoff is a timeout although no liveness check preceded it: $(Format-Sf $o)"
+    }
+    # A3: BeginInvoke returned 1.9 s after the pre-dispatch stamp; the monitor waits only the 100 ms left of the sample's 2 s bound.
+    if (Test-Case 'snapfast-r2p4-a3-wait-within-sample-age') {
+        $o = Invoke-SnapFastCase 'jSfP4A3' @{ timeoutSec = 600; exitAfterSec = 4; beginCostMs = 1900; snapOk = $true; snapCostMs = 3800; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True ($null -ne $o.firstWaitMs -and $o.firstWaitMs -le 150) "snapfast-r2p4-a3-wait-within-sample-age: first wait $($o.firstWaitMs) ms <= what is left of the 2 s bound: $(Format-Sf $o)"
+    }
+    # A5: a 200 ms wall step back (under the detection threshold) between the root's and its child's creation, and (variant) a 60 s step during
+    # the launched-marker write, before the census exists: the genuine branch 7001 > 7002 stays tracked in both.
+    foreach ($sfP4A5 in @(@{ name = 'snapfast-r2p4-a5-sub-threshold-step'; at = 0.01; step = -0.2; c1 = -0.18; c2 = -0.17; cost = $null },
+            @{ name = 'snapfast-r2p4-a5-step-before-census'; at = 0.005; step = -60; c1 = -59; c2 = -58; cost = 10 })) {
+        if (-not (Test-Case $sfP4A5.name)) { continue }
+        $o = Invoke-SnapFastCase "jSfP4A5$($sfP4A5.name.Length)" @{ timeoutSec = 600; exitAfterSec = 6; wallStepAtSec = $sfP4A5.at; wallStepSec = $sfP4A5.step; markerCostMs = $sfP4A5.cost; snapOk = $true; snapCostMs = 90; filteredCostMs = 50
+            snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 $sfP4A5.c1), (New-SfRow 7002 7001 $sfP4A5.c2)); children = @{} }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002') "$($sfP4A5.name): the genuine branch is tracked: $(Format-Sf $o)"
+    }
+    # A6: 7001 exits before its own filtered read (its row is gone, its pid not reused); its child 7002 (younger) stays reachable.
+    if (Test-Case 'snapfast-r2p4-a6-parent-gone-child-kept') {
+        $o = Invoke-SnapFastCase 'jSfP4A6' @{ timeoutSec = 600; exitAfterSec = 6; snapOk = $false; snapCostMs = 10; snapRows = @(); filteredCostMs = 50
+            children = @{ '7000' = @((New-SfRow 7001 7000 1)); '7001' = @((New-SfRow 7002 7001 2)) }; parentRows = @{ '7001' = $null } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002') "snapfast-r2p4-a6-parent-gone-child-kept: 7002 is tracked after its parent's row vanished: $(Format-Sf $o)"
+    }
+    # A7: the handle's start is unreadable and the first launched-marker write fails; the retry verifies it and the census is pinned then.
+    if (Test-Case 'snapfast-r2p4-a7-marker-verified-on-retry') {
+        $o = Invoke-SnapFastCase 'jSfP4A7' @{ timeoutSec = 600; exitAfterSec = 6; handleUnpinned = $true; markerFailFirst = $true; snapOk = $true; snapCostMs = 90; snapRows = $sfHealthyRows; filteredCostMs = 50; children = $sfHealthyChildren }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001,7002,7003') "snapfast-r2p4-a7-marker-verified-on-retry: the census is pinned by the marker verified on retry: $(Format-Sf $o)"
+    }
+    # A8: the worker refused at its dispatch deadline (no CIM call): it is not counted as a query.
+    if (Test-Case 'snapfast-r2p4-a8-refused-sample-not-counted') {
+        $o = Invoke-SnapFastCase 'jSfP4A8' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapRefused = $true; snapCostMs = 10; snapRows = @(); filteredCostMs = 50; children = $sfHealthyChildren }
+        $nf = @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count
+        Assert-True (@($o.census | Where-Object { $_ -match " queries=$nf " }).Count -eq 1) "snapfast-r2p4-a8-refused-sample-not-counted: queries counts only the $nf filtered reads: $(Format-Sf $o)"
+    }
+    # A11: a child row whose pid is '' is no identity (never tracked as pid 0); the sample is partial and falls back.
+    if (Test-Case 'snapfast-r2p4-a11-empty-pid-row') {
+        $emptyPid = [pscustomobject]@{ ProcessId = ''; ParentProcessId = 7000; CreationDate = $sfT0.AddSeconds(1).ToLocalTime(); ExecutablePath = 'C:\unit\fixture.exe' }
+        $o = Invoke-SnapFastCase 'jSfP4A11' @{ timeoutSec = 600; exitAfterSec = 3; snapOk = $true; snapCostMs = 90; snapRows = @((New-SfRow 7000 4 0), (New-SfRow 7001 7000 1), $emptyPid); filteredCostMs = 50; children = @{ '7000' = @((New-SfRow 7001 7000 1)) } }
+        Assert-True (($o.stopVerified -join ',') -ceq '7001' -and @($o.trace | Where-Object { $_ -like 'filtered:*' }).Count -ge 1) "snapfast-r2p4-a11-empty-pid-row: '' is withheld, never pid 0, and the fallback runs: $(Format-Sf $o)"
     }
     # ------------------------------------------------------------ BACHELOR-LEASE-RENEW-MARGIN-1 r1: a slow monitor slice keeps the renew gap well inside 120 s
     # #834's fullscreen-s1 CUDA leg on Bachelor was demoted (exit 124) 2 of 2: renews started 75-95 s apart (cadence 60 s, ticked once per job-monitor
