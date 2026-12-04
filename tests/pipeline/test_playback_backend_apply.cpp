@@ -494,7 +494,7 @@ void storeSafeStart(const char *renderer, const char *driver)
 {
     const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
     s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartEnabled), true);
-    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartGlRenderer), QString::fromLatin1(renderer));
+    s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartGlRenderer), QString::fromUtf8(renderer));
     s->setValue(QString::fromLatin1(GpuDeviceLossBreakerCore::kKeySafeStartDriver), QString::fromLatin1(driver));
     s->sync();
 }
@@ -643,6 +643,24 @@ TEST(PlaybackBackendApply, TheStoredCardAtAnotherDriverInEitherReadClearsTheSafe
 TEST(PlaybackBackendApply, AStoredNameOfOnlyTheVendorOrANumberNeverLiftsTheSafeStart)
 {
     for (const char *name : {"NVIDIA", "NVIDIA|PCIe|SSE2", "1", "nvidia nvidia"})
+    {
+        Scope scope;
+        CudaDllScope dll(true);
+        BreakerScope breaker;
+        playback_backend::writeSetting(playback_backend::Backend::Auto);
+        storeSafeStart(name, "610.74");
+        breaker.startAndOpenAClip({Card{kCardName, "610.74"}});
+        assertStillSafe(breaker);
+        ASSERT_EQ(std::string(kCardName) + " @ 610.74", storedIdentity());
+    }
+}
+
+// r8 (adversary A1 on e8b135b5): the adversary's stored names, through the settings store as UTF-8: the vendor's words, a
+// trademark sign or a combining mark after the vendor's name, a number in exponent form. Each is unknown, so the card read is
+// recorded and the flag stays.
+TEST(PlaybackBackendApply, AStoredNameOfVendorWordsANumberOrNonAsciiNeverLiftsTheSafeStart)
+{
+    for (const char *name : {"NVIDIA Corporation", "NVIDIA\xC2\xAE", "NVIDIA\xCD\x8F", "1e3", "NVIDIA(R)"})
     {
         Scope scope;
         CudaDllScope dll(true);

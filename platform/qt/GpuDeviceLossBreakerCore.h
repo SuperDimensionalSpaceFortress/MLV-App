@@ -275,23 +275,84 @@ inline std::string rendererKey(const std::string & renderer)
     return out;
 }
 
-/* Every NVIDIA card name holds a word other than the vendor's with an ASCII letter in it ("geforce", "rtx", "a100"). A key
- * without one names no card, so the identity is unknown, never a change: only punctuation or code points this rule does not
- * know to be blank (r6 adversary A1), only the vendor's name ("nvidia", "NVIDIA/PCIe/SSE2", "NVIDIA" and a zero-width
- * space) or only a number ("3060", a QVariant 1) (r7b, adversary A3 on 5762235b). The key is rendererKey's: lower case,
- * words split by one space. */
+/* A word as a number prints: QVariant and QString::number give "1", "-2.5", "1e+03", "inf" and "nan". In a key, so lower
+ * case. */
+inline bool isNumberWord(const std::string & key, std::size_t start, std::size_t end)
+{
+    std::size_t i = start;
+    if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+    if (key.compare(i, end - i, "inf") == 0 || key.compare(i, end - i, "nan") == 0) return true;
+    std::size_t digits = 0;
+    while (i < end && key[i] >= '0' && key[i] <= '9') ++i, ++digits;
+    if (i < end && key[i] == '.')
+        for (++i; i < end && key[i] >= '0' && key[i] <= '9'; ++i) ++digits;
+    if (digits == 0) return false;
+    if (i < end && key[i] == 'e')
+    {
+        ++i;
+        if (i < end && (key[i] == '+' || key[i] == '-')) ++i;
+        std::size_t exponent = 0;
+        while (i < end && key[i] >= '0' && key[i] <= '9') ++i, ++exponent;
+        if (exponent == 0) return false;
+    }
+    return i == end;
+}
+
+/* Every NVIDIA card name holds a model word: a run of ASCII letters and digits with a letter in it that is not the vendor's
+ * ("geforce", "rtx", "a10", "t4"). A key without one names no card, so the identity is unknown, never a change: only
+ * punctuation or code points this rule does not know to be blank (r6 adversary A1), only a number ("3060", a QVariant 1,
+ * "1e3", "nan") (r7b, adversary A3 on 5762235b; r8, e8b135b5:A1), or only the vendor's words and marks: "nvidia",
+ * "corporation" and the "(R)" and "(TM)" of a trademark ("NVIDIA/PCIe/SSE2", "NVIDIA Corporation", "NVIDIA(R)"). The key is
+ * rendererKey's: lower case, words split by one space. */
 inline bool namesACard(const std::string & key)
 {
     for (std::size_t start = 0; start < key.size();)
     {
         std::size_t end = key.find(' ', start);
         if (end == std::string::npos) end = key.size();
-        if (key.compare(start, end - start, "nvidia") != 0)
-            for (std::size_t i = start; i < end; ++i)
-                if (key[i] >= 'a' && key[i] <= 'z') return true;
+        // A number in brackets or quotes ("(1e+3)", "'1'") is still a number.
+        std::size_t first = start, last = end;
+        const auto numberChar = [&key](std::size_t k) {
+            return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9') || key[k] == '+' || key[k] == '-' || key[k] == '.';
+        };
+        while (first < last && !numberChar(first)) ++first;
+        while (last > first && !numberChar(last - 1)) --last;
+        if (!isNumberWord(key, first, last))
+        {
+            for (std::size_t i = start; i < end;)
+            {
+                const auto alnum = [&key](std::size_t k) { return (key[k] >= 'a' && key[k] <= 'z') || (key[k] >= '0' && key[k] <= '9'); };
+                if (!alnum(i))
+                {
+                    ++i;
+                    continue;
+                }
+                std::size_t runEnd = i;
+                bool letter = false;
+                for (; runEnd < end && alnum(runEnd); ++runEnd) letter = letter || key[runEnd] >= 'a';
+                const std::string run = key.substr(i, runEnd - i);
+                if (letter && run != "nvidia" && run != "corporation" && run != "r" && run != "tm") return true;
+                i = runEnd;
+            }
+        }
         start = end + 1;
     }
     return false;
+}
+
+/* r8 (e8b135b5:A1): a name with any code point outside printable ASCII that prints something ("NVIDIA" and U+00AE, or U+034F,
+ * a combining mark) is unknown, never a card: no NVIDIA card's name has one, and the rule cannot tell what such a name says.
+ * A code point that prints nothing (isBlankCodePoint) and a byte that is not UTF-8 stay blanks, as in rendererKey. */
+inline bool printableAsciiName(const std::string & renderer)
+{
+    for (std::size_t i = 0; i < renderer.size();)
+    {
+        std::size_t len = 1;
+        const unsigned int cp = nextCodePoint(renderer, i, &len);
+        if (cp != kNotUtf8 && !isBlankCodePoint(cp) && cp > 0x7e) return false;
+        i += len;
+    }
+    return true;
 }
 
 /* An NVIDIA driver version: "610.74", "550.54.14". Not the GL version string another vendor's or a software renderer's
@@ -331,7 +392,7 @@ inline std::string nvidiaDriverFromWindowsVersion(unsigned int build, unsigned i
 /* Both halves known, and an NVIDIA card's. Anything else is UNKNOWN: never the same and never a change. */
 inline bool identityKnown(const GpuIdentity & id)
 {
-    return namesACard(rendererKey(id.renderer)) && isNvidiaDriver(id.driver);
+    return printableAsciiName(id.renderer) && namesACard(rendererKey(id.renderer)) && isNvidiaDriver(id.driver);
 }
 
 enum class IdentityVerdict

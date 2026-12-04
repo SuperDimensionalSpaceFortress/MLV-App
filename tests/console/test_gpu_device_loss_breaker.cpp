@@ -448,6 +448,65 @@ TEST(GpuDeviceLossBreaker, AStoredNameOfOnlyTheVendorOrANumberNamesNoCard)
     ASSERT_TRUE(cards > 1000);
 }
 
+// r8 (adversary A1 on e8b135b5): a stored name made only of the vendor's words and marks ("NVIDIA Corporation", "NVIDIA(R)"),
+// only a number as one prints ("1e3", "nan"), or with any code point outside printable ASCII that prints something ("NVIDIA"
+// and U+00AE, "NVIDIA" and U+034F) is unknown: the card read is recorded and the flag stays. Real names with a one-letter
+// model word ("NVIDIA T4") stay cards. Then names generated from tokens joined by one blank gap, against an oracle stated over
+// the tokens: a card exactly when no token is outside printable ASCII and a model token comes before any bus suffix.
+TEST(GpuDeviceLossBreaker, AStoredNameOfOnlyVendorWordsANumberOrNonAsciiIsUnknown)
+{
+    using Id = core::GpuIdentity;
+    const Id card = {"NVIDIA GeForce RTX 3060", "610.74"};
+    for (const char * name : {"NVIDIA Corporation", "NVIDIA\xC2\xAE", "NVIDIA\xCD\x8F", "1e3", "NVIDIA(R)", "NVIDIA(TM) Corporation",
+                              "1E+3", "-2.5e-7", "(1e+3)", "nan", "inf", "NVIDIA Corporation/PCIe/SSE2", "RTX 3060\xC2\xAE"})
+    {
+        const core::IdentityCheck check = core::checkIdentity(Id{name, "610.74"}, {card}, Id());
+        ASSERT_EQ(std::string(name) + " record " + card.renderer,
+                  std::string(name) + (check.verdict == core::IdentityVerdict::Record ? " record " : " not-record ") + check.record.renderer);
+    }
+    for (const char * name : {"NVIDIA A10", "NVIDIA T4", "Quadro P1000", "NVIDIA RTX 2000E Ada Generation", "NVIDIA GeForce RTX 3060 Ti"})
+        ASSERT_EQ(std::string(name) + " changed",
+                  std::string(name) + (core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 4090", "610.74") ? " changed" : " kept"));
+    const std::vector<std::string> tokens = {"NVIDIA", "Corporation", "1e3", "1E+3", "nan", "(R)", "3060",
+                                             "NVIDIA\xC2\xAE", "NVIDIA\xCD\x8F", "RTX", "A10", "T4", "/PCIe/SSE2"};
+    const int kFirstNonAscii = 7, kLastNonAscii = 8, kFirstModel = 9, kLastModel = 11, kSuffix = 12;
+    const std::vector<std::string> gaps = {" ", "\xC2\xA0", "\xE2\x80\x8B", "\t"};
+    const int n = static_cast<int>(tokens.size());
+    int cases = 0;
+    int cards = 0;
+    for (int length = 1, total = n; length <= 4; ++length, total *= n)
+    {
+        for (int code = 0; code < total; ++code)
+        {
+            for (std::size_t gap = 0; gap < gaps.size(); ++gap)
+            {
+                std::string name;
+                bool model = false, suffixSeen = false, nonAscii = false;
+                for (int i = 0, rest = code; i < length; ++i, rest /= n)
+                {
+                    const int t = rest % n;
+                    if (i > 0) name += gaps[gap];
+                    name += tokens[t];
+                    if (t == kSuffix) suffixSeen = true;
+                    if (t >= kFirstNonAscii && t <= kLastNonAscii) nonAscii = true;
+                    if (t >= kFirstModel && t <= kLastModel && !suffixSeen) model = true;
+                }
+                const bool oracle = model && !nonAscii;
+                ++cases;
+                if (oracle) ++cards;
+                const bool got = core::identityChanged(name, "610.74", "NVIDIA GeForce RTX 4090", "610.74");
+                if (got != oracle)
+                {
+                    const std::string tag = "code=" + std::to_string(code) + "/" + std::to_string(length) + " gap=" + std::to_string(gap);
+                    ASSERT_EQ(tag + (oracle ? " changed" : " kept"), tag + (got ? " changed" : " kept"));
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(cases > 100000);
+    ASSERT_TRUE(cards > 10000);
+}
+
 TEST(GpuDeviceLossBreaker, NoticesNeverAskForARebootOrRestart)
 {
     const std::vector<std::string> notices = {
