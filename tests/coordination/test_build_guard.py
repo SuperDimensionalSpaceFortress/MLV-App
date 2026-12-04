@@ -1350,6 +1350,12 @@ def _admitted_line(done: subprocess.CompletedProcess) -> str:
     return next((l for l in done.stderr.splitlines() if "[build-guard] admitted label=" in l), "")
 
 
+def _private_mutex(box: dict) -> list:
+    # r4: a test that expects a typed BUSY inside a ~2 s deadline gets its own slot mutex: the default Global\MLV-BuildGuardSlot is shared
+    # by every guard on the host, so a parallel chunk run (or a live lane) made it read heldBy=[acquire-mutex-busy] instead of the holder.
+    return ["-MutexName", f"Local\\MLV-BuildGuardTest-r4-{os.getpid()}-{abs(hash(str(box['dir'])))}"]
+
+
 def _slots_of(done: subprocess.CompletedProcess) -> int:
     m = re.search(r" slots=(\d+) ", _admitted_line(done) + " ")
     assert m, done.stdout + done.stderr
@@ -1512,8 +1518,9 @@ def test_n_slots_a_third_build_is_refused_slot_busy_when_n_is_two(box) -> None:
 def test_n_slots_seeded_live_slot_locks_fill_n_and_refuse(box) -> None:
     holder, ticks = _live_holder()
     try:
-        _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
-        _seed_lock(_slot_lock(box, 2), holder.pid, ticks)
+        # r4: the holders record the N they took their share at (3); a record without one is an unknown N and limits the count to 1.
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 3)
+        _seed_slots_record(_slot_lock(box, 2), holder.pid, ticks, 3)
         done = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
         assert done.returncode == 3, done.stdout + done.stderr
         assert "BUILD_SLOT_BUSY" in done.stdout and f"pid={holder.pid}" in done.stdout
@@ -1534,11 +1541,12 @@ def test_n_slots_a_slot_above_n_held_by_a_wider_guard_still_counts(box) -> None:
     # A guard that computed N = 4 holds slot 4; this one computes N = 2: slot 4 is one in use, slot 1 is free, so it is admitted.
     holder, ticks = _live_holder()
     try:
-        _seed_lock(_slot_lock(box, 4), holder.pid, ticks)
+        # r4: the wider guard recorded its N (4); a record without one is an unknown N and limits the count to 1.
+        _seed_slots_record(_slot_lock(box, 4), holder.pid, ticks, 4)
         ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
         assert ok.returncode == 0, ok.stdout + ok.stderr
         assert "slotIndex=1" in _admitted_line(ok)
-        _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 4)
         busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
         assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
         assert "slot4" in busy.stdout, busy.stdout
@@ -1547,21 +1555,36 @@ def test_n_slots_a_slot_above_n_held_by_a_wider_guard_still_counts(box) -> None:
         holder.wait()
 
 
-def test_n_slots_a_live_legacy_lock_counts_as_one_slot_in_use(box) -> None:
+def test_n_slots_a_live_legacy_lock_limits_n_to_one_and_the_newcomer_waits(box) -> None:
+    # r4 sol B1 (was: a live legacy lock counted as one slot in use and an N = 2 or 3 build joined it). An older guard's record has no N,
+    # and that guard may have taken the whole host share (-j16 with no compiler peer), so a divided-share build beside it over-commits
+    # the host: the legacy holder limits the count to ONE, like a numbered slot whose record cannot be read.
     holder, ticks = _live_holder()
     try:
         _write_lock(box, holder.pid, ticks, expires_in_minutes=60)
-        # N = 2: the legacy holder is one, so this build takes slot 1 and leaves the legacy lock alone.
-        fragment = f"Write-Output \"held1=$(Test-Path -LiteralPath '{_slot_lock(box, 1)}')\""
-        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", fragment])
-        assert ok.returncode == 0, ok.stdout + ok.stderr
-        assert "held1=True" in ok.stdout
+        for slots in ("2", "3"):
+            busy = _guard(box, BIG_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-BuildSlots", slots], ["-Command", _marker_command(box)])
+            assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+            assert "1 of 1 slots in use" in busy.stdout, busy.stdout
+            assert "legacy" in busy.stdout and f"pid={holder.pid}" in busy.stdout, busy.stdout
+            assert not box["marker"].exists(), "nothing runs beside a live legacy holder"
+            assert not any(box["dir"].glob("build-slot-?.lock")), "no numbered slot is taken beside a live legacy holder"
         assert box["lock"].exists(), "a live legacy lock is never removed"
-        # N = 2 with the legacy holder and slot 1 held: refused, and the refusal names the legacy holder.
-        _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
-        busy = _guard(box, BIG_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "2"], ["-Command", _marker_command(box)])
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_r4_sol_b1_repro_32_procs_46gb_count_3_a_live_legacy_j16_holder_makes_the_newcomer_wait(box) -> None:
+    # The reviewer's literal input: 32 processors, 46 GB free, canonical count 3, a live legacy -j16 holder. Before: slot 1 and -j5 beside
+    # the legacy holder (21 jobs, 52.5 GB budgeted against 46 GB). After: wait.
+    holder, ticks = _live_holder()
+    try:
+        _write_lock(box, holder.pid, ticks, expires_in_minutes=60)
+        busy = _heavy(box, "run", [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-Command", _marker_command(box)],
+                      extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=[{"freePhysGB": 46, "freeCommitGB": 60}])
         assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
-        assert "legacy" in busy.stdout and f"pid={holder.pid}" in busy.stdout, busy.stdout
+        assert "1 of 1 slots in use" in busy.stdout and "legacy" in busy.stdout, busy.stdout
         assert not box["marker"].exists()
     finally:
         holder.kill()
@@ -1572,7 +1595,7 @@ def test_n_slots_an_expired_legacy_lock_does_not_count(box) -> None:
     _write_lock(box, os.getpid(), 1, expires_in_minutes=-1)
     holder, ticks = _live_holder()
     try:
-        _seed_lock(_slot_lock(box, 1), holder.pid, ticks)
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 2)   # r4: a holder that recorded its N (an unknown N limits the count to 1)
         ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "2"], ["-Command", "cmd /c exit 0"])
         assert ok.returncode == 0, ok.stdout + ok.stderr
         assert "slotIndex=2" in _admitted_line(ok)
@@ -1641,14 +1664,14 @@ def test_n_slots_adversary_a3_a_slot_record_with_an_out_of_range_expiry_is_a_hel
     holder, ticks = _live_holder()
     try:
         _seed_slots_record(_slot_lock(box, 8), holder.pid, ticks, None, expires_ticks=9223372036854775807)
-        done = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03", "-BuildSlots", "1"], ["-Command", "cmd /c exit 0"])
+        done = _guard(box, OK_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-BuildSlots", "1"], ["-Command", "cmd /c exit 0"])
         assert done.returncode == 3, done.stdout + done.stderr
         assert "BUILD_GUARD_ERROR" not in done.stdout and "BUILD_SLOT_BUSY" in done.stdout, done.stdout
         assert "expiresUtc=unreadable" in done.stdout, done.stdout
         # The legacy lock with the same record is read the same way.
         _slot_lock(box, 8).unlink()
         _seed_slots_record(box["lock"], holder.pid, ticks, None, expires_ticks=9223372036854775807)
-        legacy = _guard(box, OK_MEMORY, [], [*FAST, "-DeadlineMinutes", "0.03"], ["-Command", "cmd /c exit 0"])
+        legacy = _guard(box, OK_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03"], ["-Command", "cmd /c exit 0"])
         assert legacy.returncode == 3 and "BUILD_GUARD_ERROR" not in legacy.stdout, legacy.stdout + legacy.stderr
     finally:
         holder.kill()
@@ -1986,17 +2009,102 @@ def test_n_slots_adversary2_a2_a_numbered_slot_whose_record_cannot_be_read_limit
         holder.wait()
 
 
-@pytest.mark.parametrize("value", [1.6, 0, 9, True, [1]])
+@pytest.mark.parametrize("value", [1.6, 0, 9, True, [1], None])
 def test_n_slots_adversary2_a3_a_slots_field_that_is_not_a_whole_number_1_to_8_is_not_recorded(box, value) -> None:
+    # 4921c603-A3: [int]1.6 is 2, so a malformed field must not read as a recorded N. r4 sol B1 sibling: "not recorded" is an UNKNOWN N
+    # (the holder may have taken the whole share), which limits the count to ONE, like a record that cannot be read at all. Before r4
+    # this guard joined such holders (slotIndex=3 beside two of them).
     holder, ticks = _live_holder()
     try:
         _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, value)
         _seed_slots_record(_slot_lock(box, 2), holder.pid, ticks, value)
-        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "8"], ["-Command", "cmd /c exit 0"])
-        assert ok.returncode == 0 and "slotIndex=3" in _admitted_line(ok), ok.stdout + ok.stderr
+        busy = _guard(box, BIG_MEMORY, [], [*FAST, *_private_mutex(box), "-DeadlineMinutes", "0.03", "-BuildSlots", "8"], ["-Command", _marker_command(box)])
+        assert busy.returncode == 3 and "BUILD_SLOT_BUSY" in busy.stdout, busy.stdout + busy.stderr
+        assert "2 of 1 slots in use" in busy.stdout, busy.stdout
+        assert not box["marker"].exists()
     finally:
         holder.kill()
         holder.wait()
+
+
+def test_r4_sol_b1_sibling_a_recorded_n_still_admits_beside_a_holder_of_the_same_n(box) -> None:
+    # The fail-closed rule is for an UNKNOWN N only: two builds that both recorded N = 3 still run side by side.
+    holder, ticks = _live_holder()
+    try:
+        _seed_slots_record(_slot_lock(box, 1), holder.pid, ticks, 3)
+        ok = _guard(box, BIG_MEMORY, [], ["-BuildSlots", "3"], ["-Command", "cmd /c exit 0"])
+        assert ok.returncode == 0 and "slotIndex=2" in _admitted_line(ok), ok.stdout + ok.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r4: Fable B1 (exclusive-short holds every slot) and B2 (the memory bound counts the 2-job minimum) ----
+
+
+def test_r4_fable_b1_an_exclusive_short_build_on_a_count_3_host_is_one_build_at_the_single_build_share(box) -> None:
+    # exclusive-short is whole-machine in heavy-slot (it takes every slot), so one build runs: slots=1 and the single-build job count,
+    # never the share of 3 (-j5, a third of the pre-PR -j16).
+    shared = _heavy(box, "run", ["-Command", "cmd /c exit 0"], extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+    assert " slots=3 slotBasis=heavy-slot-count:3:user+computed " in _admitted_line(shared) + " " and "jobs=5 " in _admitted_line(shared)
+    for override in ([], ["-BuildSlots", "8"]):
+        done = _heavy(box, "run", ["-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "12", *override, "-Command", "cmd /c exit 0"],
+                      extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None}, memory=BIG_MEMORY)
+        assert done.returncode == 0, done.stdout + done.stderr
+        line = _admitted_line(done)
+        assert " slots=1 " in line and "slotBasis=heavy-slot-whole:3:user+" in line and "jobs=16 " in line, line
+        assert _stub_calls(box)[-1]["slotEnv"]["count"] == "3", "heavy-slot still gets the canonical count"
+
+
+def test_r4_fable_b1_sibling_print_jobs_for_an_exclusive_short_build_answers_the_single_build_share(box) -> None:
+    done = _print_jobs(box, BIG_MEMORY, [], ["-HostLogicalProcessors", "32", "-HeavySlotClass", "exclusive-short", "-HeavySlotEtaMinutes", "12"],
+                       env_extra={**_reg(user="3"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB)})
+    assert done.returncode == 0 and done.stdout.strip() == "-j16", done.stdout + done.stderr
+    assert " slots=1 " in _admitted_line(done) + " " and "heavy-slot-whole:3:user+" in _admitted_line(done), _admitted_line(done)
+
+
+@pytest.mark.parametrize("floor, per_job, free, expected_slots", [
+    ("1", None, 7, 1),       # (i)   7 GB free, 3 slots of 2 jobs = 15 GB budgeted against 7 GB
+    ("0", None, 3, 1),       # (ii)  the floor off: the 2-job minimum still costs 5 GB per build
+    ("6", "4", 13, 1),       # (iii) per-job 4 GB: the 2-job minimum costs 8 GB per build, so floor(13 / 8) = 1
+    ("1", None, 10, 2),      # 2 builds of 2 jobs = 10 GB fit in 10 GB
+    ("6", None, 46, 4),      # the default floor and per-job: unchanged (4 builds of 4 jobs = 40 GB)
+    ("6", "4", 46, 4),       # floor(46 / max(6, 8)) = 5, threads bind at 4
+])
+def test_r4_fable_b2_n_never_commits_more_than_the_free_sample_at_the_two_job_minimum(box, floor, per_job, free, expected_slots) -> None:
+    extra = ["-HostLogicalProcessors", "32", "-MinFreePhysGB", floor, *(["-PerJobPeakGB", per_job] if per_job else [])]
+    done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], [], extra, env_extra=NO_SLOT_PIN)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == expected_slots, _admitted_line(done)
+    jobs = int(done.stdout.strip().removeprefix("-j"))
+    per = float(per_job or 2.5)
+    # The invariant, for every N >= 2: N builds at their job count stay inside the free sample.
+    if expected_slots >= 2:
+        assert expected_slots * jobs * per <= free, (expected_slots, jobs, per, free)
+
+
+def test_r4_fable_b2_an_override_never_goes_past_the_two_job_minimum_bound(box) -> None:
+    done = _print_jobs(box, [{"freePhysGB": 7, "freeCommitGB": 60}], [], ["-HostLogicalProcessors", "32", "-MinFreePhysGB", "1", "-BuildSlots", "8"],
+                       env_extra=NO_SLOT_PIN)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _slots_of(done) == 1 and "override-memory-capped" in _admitted_line(done), _admitted_line(done)
+
+
+def test_r4_fable_b2_differential_the_per_build_memory_floor_matches_an_exact_oracle(box) -> None:
+    # Oracle: fractions.Fraction. N by memory = floor(free / max(floor, 2 x per-job)); every N >= 2 fits N x 2 x per-job inside free.
+    from fractions import Fraction
+    import math
+    # The test seam (MLV_BUILD_GUARD_TEST_SEAM=1, set for every guard here) takes -PerJobPeakGB as given, so the oracle takes it as given too.
+    for floor, per_job, free in [("1", "2.5", 7), ("0", "2.5", 3), ("6", "4", 13), ("1", "3", 12), ("2", "1", 9), ("5", "2.5", 15), ("6", "2.5", 94)]:
+        per = Fraction(per_job)
+        bound = max(Fraction(floor), 2 * per)
+        expected = max(1, min(8, math.floor(Fraction(free) / bound)))   # 128 processors: the processor bound is 16, above 8
+        done = _print_jobs(box, [{"freePhysGB": free, "freeCommitGB": 60}], [],
+                           ["-HostLogicalProcessors", "128", "-MinFreePhysGB", floor, "-PerJobPeakGB", per_job], env_extra=NO_SLOT_PIN)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert _slots_of(done) == expected, (floor, per_job, free, expected, _admitted_line(done))
+        if expected >= 2:
+            assert expected * 2 * per <= free, (floor, per_job, free)
 
 
 def test_n_slots_print_jobs_takes_no_slot(box) -> None:

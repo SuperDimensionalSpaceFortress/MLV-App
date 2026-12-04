@@ -24,8 +24,9 @@
 #      Every slot file 1..8 is looked at under the one slot mutex, not only 1..N: a slot above this guard's N held by a guard that
 #      computed a larger N counts as in use. Each slot record carries the N its holder divided its jobs by ("slots"), and a guard
 #      is admitted only while the slots in use stay below the SMALLEST N among itself and every live holder that recorded one
-#      (a build at N = 1 took the whole share, so nobody joins it); a numbered slot whose record cannot be read has an unknown N
-#      and limits the count to 1 (fail closed).
+#      (a build at N = 1 took the whole share, so nobody joins it); a holder whose N is UNKNOWN limits the count to 1 (fail closed):
+#      a numbered slot whose record cannot be read or whose slots field is missing or not a whole number 1..8 (r4, sol B1), and the
+#      legacy lock below.
 #      HEAVY SLOT FIRST: the machine heavy slot below is taken before the build slot. The guard strips every INHERITED HEAVY_SLOT_*
 #      variable from the heavy-slot it starts and gives it HEAVY_SLOT_COUNT = the CANONICAL count (r2), read fresh from the registry
 #      (Machine scope first, then User scope; a whole number 1..16; anything else, a failed read, or absent is 1, fail closed), never
@@ -37,15 +38,21 @@
 #      Only a CANONICAL holder counts (r3, adversary bc7014fd-A1): a lease whose holder named a slot owner, or an inherited
 #      HEAVY_SLOT_HELD whose held record proves one slot of the canonical set. A bogus or foreign inherited value, and a lease heavy-slot
 #      admitted without its slot (owner=none), hold nothing: the computed N and its per-build share apply, never N = 1 with 16 jobs.
+#      A build that asked heavy-slot for --class exclusive-short holds EVERY slot of the canonical set (installed heavy-slot.ps1:598,
+#      :278-286), so one build runs: N = 1 and the single-build job count (r4, fable B1; slotBasis=heavy-slot-whole:<count>:<scope>+...).
+#      Each build keeps the 2-job minimum, so N's memory bound divides by max(-MinFreePhysGB, 2 x the per-job GB), not the floor alone
+#      (r4, fable B2): N x 2 jobs x per-job GB stays inside the free sample, and the override's memory cap uses the same divisor.
 #      A lock is reclaimed (per slot) when its owner pid is dead (pid + start time must both match, so a reused pid does not hold
 #      it), or when it has expired. No slot freed by the deadline prints  BUILD_SLOT_BUSY ... heldBy=[slot<k> ...; ...]  and
 #      exits 3. A slot is held ONLY around the build command, is released in finally, and must never be held
 #      across a venue leg (Bachelor / Ultra-Magnus jobs are not gated by this script).
 #      LEGACY LOCK (an older guard still running in another worktree holds -LockPath itself, build-slot.lock): it is read under the
 #      same mutex the older guard creates it under, with the same stale rules, and while it is held and unexpired it counts as one
-#      slot in use (heldBy names it legacy). This guard never writes it, and reclaims it only when it is stale, as an older guard
-#      would. An older guard does not see build-slot-<k>.lock, so while one is still in use it can run beside the N slots (one
-#      build more than N at most, each still behind its own memory floor); that ends once every worktree carries this guard.
+#      slot in use AND limits the count to 1 (heldBy names it legacy; r4, sol B1): an older guard's record has no N and it may have taken
+#      the whole host share (-j16), so a divided-share build waits for it instead of joining it (21 jobs against a 16-job budget).
+#      This guard never writes it, and reclaims it only when it is stale, as an older guard would. An older guard does not see
+#      build-slot-<k>.lock, so while one is still in use it can run beside the N slots (one build more than N at most, each still
+#      behind its own memory floor); that ends once every worktree carries this guard.
 #   3. Job count (BUILD-GUARD-JOBS-SCALE-TO-HOST-1): scaled to the host, min(logical processors, floor(free physical GB / 2.5)),
 #      clamped to [2, 16] (the old fixed -j4 came from a much smaller host); halved (never below 2) when another live cc1plus or
 #      mingw32-make process exists on this host. The inputs and the binding one are on the "admitted" log line. See
@@ -764,6 +771,17 @@ function Get-BuildSlotPath([string]$LockPath, [int]$Index) {
     return [IO.Path]::Combine($dir, $name)
 }
 
+function Get-BuildGuardSlotFloorGB([hashtable]$Options) {
+    # r4 (fable B2): the per-build memory the slot count divides the free sample by: the larger of the memory floor and what one build costs at
+    # the 2-job minimum (2 x the per-job GB Resolve-BuildGuardJobInputs picks: the measured 2.5 outside the test seam, only ever raised there).
+    # A floor that is not a number reads as 0. Pure but for that one read of the seam switch.
+    $floor = 0.0
+    try { $floor = [double]$Options['MinFreePhysGB'] } catch { $floor = 0.0 }
+    if ([double]::IsNaN($floor)) { $floor = 0.0 }
+    $perJob = (Resolve-BuildGuardJobInputs -Options $Options -ActualProcessors 1).PerJobGB
+    return [math]::Max($floor, 2.0 * [double]$perJob)
+}
+
 function Get-BuildGuardSlotProcs([hashtable]$Options) {
     # The processor count the slot count scales to, read like Get-BuildGuardJobs reads it: the test seam's count as given, else the host's
     # (the lower of .NET's and the OS's). r2 adversary a0ef2b66-A3: outside the seam N is the HOST's count, never a tightened
@@ -929,11 +947,14 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
         # The legacy lock first: an older guard's live, unexpired hold is one slot in use (header item 2, LEGACY LOCK).
         $legacy = Get-BuildSlotLockState ([string]$Options.LockPath)
         if ($legacy.Refused) { return @{ Acquired = $false; Held = ''; Refused = $legacy.Refused } }
-        if (-not $legacy.Free) { $inUse++; $helds.Add('legacy ' + $legacy.Held) }
-        $index = 0
         # adversary d060c362-A1: a holder took its job share assuming at most ITS N concurrent builds, so the limit is the smallest N
         # among this guard and every live holder that recorded one (a guard at N = 1 with 16 jobs admits nobody beside it).
+        # r4 (sol B1): a holder whose N is UNKNOWN limits the count to 1: an older guard's record has none (it may have taken the whole
+        # host share, -j16 with no compiler peer), and neither has a numbered slot whose record cannot be read or whose slots field is
+        # missing or not a whole number 1..8. A divided-share build beside such a holder over-commits the host, so it waits for it.
         $limit = $n
+        if (-not $legacy.Free) { $inUse++; $limit = 1; $helds.Add('legacy ' + $legacy.Held) }
+        $index = 0
         for ($k = 1; $k -le 8; $k++) {
             $st = Get-BuildSlotLockState (Get-BuildSlotPath ([string]$Options.LockPath) $k)
             if ($st.Refused) { return @{ Acquired = $false; Held = ''; Refused = $st.Refused } }
@@ -941,7 +962,7 @@ function Invoke-BuildSlotAcquire([hashtable]$Options, [string]$Label, [int]$Mute
                 if ($index -eq 0 -and $k -le $n) { $index = $k }
             } else {
                 $inUse++
-                if ([int]$st['Slots'] -ge 1 -and [int]$st['Slots'] -lt $limit) { $limit = [int]$st['Slots'] }
+                if ([int]$st['Slots'] -ge 1) { if ([int]$st['Slots'] -lt $limit) { $limit = [int]$st['Slots'] } } else { $limit = 1 }
                 if ($st['Unreadable']) { $limit = 1 }
                 $helds.Add(('slot{0} {1}' -f $k, $st.Held))
             }
@@ -1131,16 +1152,21 @@ function Test-BuildGuardUnderHeavySlot($Lease, [bool]$NoSlot, [hashtable]$Option
     #  - otherwise (no lease: the shim is missing or failed open): an inherited HEAVY_SLOT_HELD whose held record proves one slot of the
     #    canonical set (Test-HeavySlotHeldCanonical, the check Enter-HeavySlot passes it through on). A bogus value or another set's holder
     #    serialises nothing.
+    #  - Whole (r4, fable B1): the build asked for --class exclusive-short, which heavy-slot makes whole-machine (it takes EVERY slot of the
+    #    set), so one build runs and the count does not divide its share: N = 1. Only a build that takes the slot itself (its own lease, or
+    #    -NoSlot standing for one) can say so: an inherited holder's class is not read from its held record, and its record must name
+    #    exactly one slot to be canonical at all.
+    $whole = ($null -ne $Options -and $Options.ContainsKey('HeavySlotClass') -and $Options['HeavySlotClass'] -is [string] -and $Options['HeavySlotClass'] -ceq 'exclusive-short')
     if ($null -ne $Lease) {
-        if ($null -ne $Lease['Owner']) { return @{ Under = $true; Why = '' } }
-        return @{ Under = $false; Why = 'the lease was admitted with owner=none (heavy-slot ran its holder without the slot)' }
+        if ($null -ne $Lease['Owner']) { return @{ Under = $true; Why = ''; Whole = $whole } }
+        return @{ Under = $false; Why = 'the lease was admitted with owner=none (heavy-slot ran its holder without the slot)'; Whole = $false }
     }
-    if ($NoSlot -and (Resolve-HeavySlotCmd $Options)) { return @{ Under = $true; Why = '' } }
+    if ($NoSlot -and (Resolve-HeavySlotCmd $Options)) { return @{ Under = $true; Why = ''; Whole = $whole } }
     $held = [string]$env:HEAVY_SLOT_HELD
-    if (-not $held.Trim()) { return @{ Under = $false; Why = '' } }
+    if (-not $held.Trim()) { return @{ Under = $false; Why = ''; Whole = $false } }
     $notCanonical = Test-HeavySlotHeldCanonical $held ([int]$CanonicalCount.Count)
-    if ($notCanonical) { return @{ Under = $false; Why = (('inherited HEAVY_SLOT_HELD={0} is not a canonical holder ({1})' -f $held, $notCanonical) -replace '[\x00-\x1f]', '?') } }
-    return @{ Under = $true; Why = '' }
+    if ($notCanonical) { return @{ Under = $false; Why = (('inherited HEAVY_SLOT_HELD={0} is not a canonical holder ({1})' -f $held, $notCanonical) -replace '[\x00-\x1f]', '?'); Whole = $false } }
+    return @{ Under = $true; Why = ''; Whole = $false }
 }
 
 function Get-HeavySlotLane {
@@ -2051,13 +2077,17 @@ function Invoke-BuildGuard {
         # or a lease heavy-slot admitted without its slot (owner=none): those builds run without the slot, at the computed N and its share.
         $under = Test-BuildGuardUnderHeavySlot -Lease $heavy -NoSlot ([bool]$NoSlot) -Options $o -CanonicalCount $heavyCount
         if ($under.Why) { Write-BuildGuardLog ('heavy-slot: {0}; the heavy-slot count does not cap N' -f $under.Why) }
-        $heavyCap = if ($under.Under) { [int]$heavyCount.Count } else { 0 }
+        # r4 (fable B1): an exclusive-short build holds every slot of the set, so only ONE build runs and its share is not divided.
+        $heavyCap = if ($under.Under -and $under.Whole) { 1 } elseif ($under.Under) { [int]$heavyCount.Count } else { 0 }
+        $heavyBasisTag = if ($under.Under -and $under.Whole) { 'heavy-slot-whole' } else { 'heavy-slot-count' }
         while ($true) {
             $mem = Get-BuildGuardMemory -Options $o
             $memOk = [bool]$exempt -or ($mem.PhysGB -ge $o.MinFreePhysGB -and $mem.CommitGB -ge $o.MinFreeCommitGB)
             # N from this admission sample (header item 2). The processor count is read once, and only when memory alone allows N >= 2.
             $slotFree = Get-BuildGuardJobsFreeGB $mem
-            $floorGB = [double]$o.MinFreePhysGB
+            # r4 (fable B2): each build keeps the 2-job minimum at the per-job budget, so N's memory bound divides by what ONE build costs at
+            # that minimum, not by the floor alone: max(-MinFreePhysGB, 2 x per-job GB). The override's memory cap below uses it too.
+            $floorGB = Get-BuildGuardSlotFloorGB $o
             if ($slotOverride.Slots -gt 0) {
                 # adversary d060c362-A2: an override never goes past the memory bound, so every one of its N builds keeps its own floor
                 # of the admission sample (8 slots on 10 GB gave 8 x -j2 against 10 GB). It may still go past the processor bound.
@@ -2074,7 +2104,8 @@ function Invoke-BuildGuard {
             }
             if ($heavyCap -gt 0) {
                 if ($heavyCap -lt $slotCount) { $slotCount = $heavyCap }
-                $slotBasis = 'heavy-slot-count:{0}:{1}+{2}' -f $heavyCap, $heavyCount.Scope, $slotBasis
+                # whole-machine: the registry count is named (not the cap of 1), so the line still shows what heavy-slot was given.
+                $slotBasis = '{0}:{1}:{2}+{3}' -f $heavyBasisTag, $(if ($under.Whole) { [int]$heavyCount.Count } else { $heavyCap }), $heavyCount.Scope, $slotBasis
             }
             $o['SlotCount'] = $slotCount
             $held = ''
