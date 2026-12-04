@@ -4062,9 +4062,19 @@ static int dng_remove_name_of_file(const char * path, unsigned long long id_volu
         int removed = -1;
         if(dng_replace_failure_stage != 16 && dng_replace_failure_stage != 25) /* test seam: fails without effect */
         {
-            FILE_DISPOSITION_INFO disposition;
-            disposition.DeleteFile = TRUE;
-            if(SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) removed = 0;
+            /* POSIX semantics (FileDispositionInfoEx, class 21, flags DELETE | POSIX_SEMANTICS), as DeleteFileW uses:
+             * the name leaves the folder when this handle closes, even while another handle (the writer's own pin)
+             * is open; the older FileDispositionInfo would leave it "delete pending" until every handle closes, and
+             * the take-away's move onto that name would fail. Volumes without it (FAT) take the older call. */
+            ULONG disposition_ex = 0x1u | 0x2u;
+            if(SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21, &disposition_ex, sizeof(disposition_ex)))
+                removed = 0;
+            else
+            {
+                FILE_DISPOSITION_INFO disposition;
+                disposition.DeleteFile = TRUE;
+                if(SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) removed = 0;
+            }
         }
         CloseHandle(h); /* the name goes with the last handle */
         if(removed == 0) return 0;
