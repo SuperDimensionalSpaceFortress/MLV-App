@@ -1073,6 +1073,15 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
     # grade: the hashed result.json the receipt names.
     def grade():
         doc, path = evidence_json("result.json", "resultJsonSha256")
+        # adversary r1 pass 2 A1: every flavor the app reported in this hashed result (the gui_smoke.visual_state line, wherever the
+        # result carries it) must be the derived tone; a contradiction is two flavors, never certified.
+        for where in ("log", "visualQuality"):
+            app = _obj(_obj(doc, where), "visualState").get("look_assist_flavor")
+            if app is not None and app != derived["tone"]:
+                reasons.append(f"capture-tone-ambiguous ({path} {where}.visualState.look_assist_flavor={app!r}, the receipt reports "
+                               f"{derived['tone']!r})")
+                derived["tone"] = None
+                break
         g = _obj(_obj(doc, "visualQuality"), "lookAssist").get("presetGrade")
         if not isinstance(g, str) or not g:
             raise CaptureUnbound(f"{path} carries no visualQuality.lookAssist.presetGrade")
@@ -1129,6 +1138,7 @@ def capture_bound_state(receipt_path, pinned_sha256, listed_path=None, repo=REPO
         if listed != manifest:
             raise CaptureUnbound(f"the staged listing {listed_path} is not the capture's hashed contact-frames manifest ({len(listed)} vs "
                                  f"{len(manifest)} entries, {len(set(listed.items()) ^ set(manifest.items()))} differ)")
+        derived["frames"] = manifest
         return f"{path} (= the staged listing)"
     got = field("frames", frames)
     if got is not None:
@@ -1159,7 +1169,25 @@ def regrade_state(state_path, receipt_path=None, pinned_sha256=None, listed_path
     state = {"agx": derived["agx"], "lut": derived["lut"], "filter": derived["filter"], "tone": derived["tone"], "grade": derived["grade"],
              "source": "capture-bound: " + ("; ".join(f"{k} <- {v}" for k, v in derived["sources"].items()) or "nothing bound"),
              "receipt": derived.get("receipt"), "stateFile": claimed}
-    return not reasons, state, reasons, disagreements
+    return not reasons, state, reasons, disagreements, derived.get("frames")
+
+
+def verify_bound_frames(staged, bound):
+    """Adversary r1 pass 2 A2-A4: the listing the compose actually reads must be the manifest validity was decided on (the same in-memory
+    {name: sha256}), and every manifest entry must be present and hash-verified at read time, each sidecar a strict JSON document. Any
+    failure is REGRADE_INVALID capture-frames-unbound: a valid=true strip certifies exactly the capture's own frames."""
+    if staged.listed != bound:
+        raise Refusal(EXIT_REGRADE_INVALID, "REGRADE_INVALID capture-frames-unbound (the listing read for the compose is not the contact-frames "
+                                            "manifest validity was decided on). Nothing is written.")
+    for name in sorted(bound):
+        try:
+            data = staged.read(name)
+            if name.endswith(".json"):
+                strict_json(data, f"the staged sidecar {name}")
+        except Refusal:
+            raise
+        except Exception as exc:   # missing, unlisted, hash mismatch, duplicate member, unreadable: never certified
+            raise Refusal(EXIT_REGRADE_INVALID, f"REGRADE_INVALID capture-frames-unbound ({name}: {exc}). Nothing is written.") from None
 
 
 def regrade(arr, tables):
@@ -1173,8 +1201,8 @@ def regrade(arr, tables):
 
 def compose_regrade(args):
     require_local(args.out_dir)
-    valid, state, reasons, disagreements = regrade_state(args.cinematic_state, getattr(args, "capture_receipt", None),
-                                                         getattr(args, "capture_receipt_sha256", None), args.cinematic_listed)
+    valid, state, reasons, disagreements, bound_frames = regrade_state(args.cinematic_state, getattr(args, "capture_receipt", None),
+                                                                       getattr(args, "capture_receipt_sha256", None), args.cinematic_listed)
     if args.illustrative and valid:
         # an --illustrative strip is an eyeball aid and is ALWAYS marked invalid, whatever the capture binds (adversary A7)
         valid = False
@@ -1199,6 +1227,8 @@ def compose_regrade(args):
     _load_imaging()
     tables = {v: regrade_tables(table_bytes[v]) for v in versions}
     staged, frames = load_side(args.cinematic_frames, args.cinematic_listed, "Cinematic")
+    if valid:
+        verify_bound_frames(staged, bound_frames)
     by = {f.get("index"): f for f in frames}
     film_staged = film_by = None
     if args.film_frames is not None:

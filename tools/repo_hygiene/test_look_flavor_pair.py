@@ -882,6 +882,37 @@ class CaptureBoundRegradeTests(FlavorRegradeHarness):
         committed = (ROOT / "tools" / "profiling" / "dual-venue" / "look-receipts" / "agx-off.marxml").read_bytes()
         self.assertEqual([module._marxml_stage(committed, t) for t in ("agx", "lutEnabled", "filterEnabled")], [False, False, False])
 
+    def test_p2_a1_a_result_whose_app_flavor_contradicts_the_receipt_is_ambiguous(self) -> None:
+        # adversary r1 pass 2 A1: the hashed result.json's own visual_state flavor must be the receipt's
+        for where in ("log", "visualQuality"):
+            with self.subTest(where=where):
+                doc = {"visualQuality": {"lookAssist": {"presetGrade": "none"}}}
+                doc.setdefault(where, {})["visualState"] = {"look_assist_enabled": 1, "look_assist_flavor": "cinematic"}
+                proc, out = self.regrade(self.capture(result_bytes=json.dumps(doc).encode("utf-8")))
+                self.assertRefused(proc, out, "capture-tone-ambiguous", "look_assist_flavor='cinematic'")
+
+    def test_p2_a3_a_compose_listing_other_than_the_bound_manifest_is_refused(self) -> None:
+        # adversary r1 pass 2 A3: the in-memory listing the compose reads must be the manifest validity was decided on
+        spec = importlib.util.spec_from_file_location("lfd_frames", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        class Staged:
+            def __init__(self, listed, blobs):
+                self.listed, self.blobs = listed, blobs
+
+            def read(self, name):
+                return self.blobs[name]
+        bound = {"frame-00.png": "a" * 64, "frame-00.json": "b" * 64}
+        with self.assertRaises(module.Refusal) as caught:
+            module.verify_bound_frames(Staged(dict(bound, **{"frame-00.png": "c" * 64}), {}), bound)
+        self.assertEqual(caught.exception.code, 18)
+        self.assertIn("capture-frames-unbound", str(caught.exception))
+        # the same listing passes, and a sidecar naming a member twice does not
+        module.verify_bound_frames(Staged(dict(bound), {"frame-00.png": b"x", "frame-00.json": b'{"index": 0}'}), bound)
+        with self.assertRaises(module.Refusal):
+            module.verify_bound_frames(Staged(dict(bound), {"frame-00.png": b"x", "frame-00.json": b'{"index": 0, "index": 1}'}), bound)
+
     def test_green_a_film_tone_ungraded_agx_off_capture_is_valid_and_reaches_the_table_read(self) -> None:
         # GREEN: every field bound and right, so validity passes and the run goes on to read the (missing) tables: 19, not 18.
         state = {"agx": True, "lut": False, "filter": False, "source": "a stale state file"}
@@ -975,6 +1006,33 @@ class FlavorRegradeComposeTests(FlavorRegradeHarness):
         self.assertEqual((m["state"]["tone"], m["state"]["grade"], m["state"]["agx"], m["state"]["lut"], m["state"]["filter"]),
                          ("film", "none", False, False, False))
         self.assertEqual(m["state"]["receipt"]["sha256"], made[0][1])
+
+    def test_p2_a2_a4_a_bound_manifest_frame_missing_or_a_sidecar_naming_a_member_twice_is_refused(self) -> None:
+        # adversary r1 pass 2 A2 (a manifest frame the staging directory lacks) and A4 (a hash-listed sidecar with display_frame twice)
+        def missing_pair(listed):
+            doc = json.loads(listed.read_text(encoding="utf-8"))
+            doc["files"] += [{"name": "frame-01.png", "sha256": "1" * 64}, {"name": "frame-01.json", "sha256": "2" * 64}]
+            listed.write_text(json.dumps(doc), encoding="utf-8")
+            return write_capture(root, listed)
+
+        def duplicate_member(listed):
+            sidecar = listed.parent / "cinematic" / "frame-00.json"
+            sidecar.write_bytes(sidecar.read_bytes().replace(b'"display_frame": 30', b'"display_frame": 30, "display_frame": 70'))
+            doc = json.loads(listed.read_text(encoding="utf-8"))
+            for e in doc["files"]:
+                if e["name"] == "frame-00.json":
+                    e["sha256"] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+            listed.write_text(json.dumps(doc), encoding="utf-8")
+            return write_capture(root, listed)
+        for name, make in (("missing", missing_pair), ("duplicate", duplicate_member)):
+            with self.subTest(name=name):
+                self.runs += 1
+                root = self.tmp / f"capture{self.runs}"
+                proc, out = self.run_regrade({0: tile(86)}, identity_tables(), identity_tables(), state=None, capture=make)
+                self.assertEqual(proc.returncode, 18, proc.stdout + proc.stderr)
+                self.assertIn("capture-frames-unbound", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertFalse((out / "regrade-metrics.json").exists())
 
     def test_a7_illustrative_on_a_bound_capture_is_still_marked_invalid(self) -> None:
         # adversary A7 (r1): --illustrative is an eyeball strip, never evidence, even when the capture binds a valid state
