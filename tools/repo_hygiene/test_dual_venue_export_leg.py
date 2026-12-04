@@ -5941,6 +5941,15 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(got["survivorLate"], "False|70001|survivors|root=1|pids=2", got)
         self.assertEqual(got["inTime"], "True|||root=1|pids=1", got)
 
+    def test_job_r7_an_answer_read_at_exactly_the_bound_confirms_nothing(self) -> None:
+        """r7 fix 3 (adversary A1 on e3b0392f, introduced, major): the job wait judged a list read late only when the stopwatch read MORE than -WaitMs after it, so a read that ended at
+        exactly the bound (14999.9 ms start, 15000.0 ms after) confirmed the kill with no allowance left. The wait has no clock seam (its own stopwatch), so the comparison is pinned in the
+        source: every allowance test in the body is -ge (spent at the bound), as in the r6 guards before each read and in the listing and venue job waits."""
+        text = ARTIFACTS_MODULE.read_text(encoding="utf-8")
+        body = text[text.index("function Wait-AttrCudaProcessJobEmpty"):text.index("function Close-AttrCudaProcessJob")]
+        self.assertIn("$late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs\n", body)
+        self.assertNotIn("-gt $WaitMs", body, "no allowance test in the job wait treats a read at exactly the bound as in time")
+
     def test_pin_r7_no_pin_read_starts_after_the_allowance_is_spent(self) -> None:
         """r7 (adversary A1 on 3ef5fb12, introduced, major): on the listing fallback a pin proof (a refused pid's reopen, a pinned pid's probe: both native reads) started after the shared
         cleanup allowance was spent, because only the post-scan check read the clock. The literal: -WaitMs 4000 on a caller clock at 0; the scan moves the clock to 5000 and returns refused

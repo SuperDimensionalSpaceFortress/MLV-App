@@ -5239,7 +5239,8 @@ function Wait-AttrCudaProcessJobEmpty {
         while ($true) {
             if ($watch.Elapsed.TotalMilliseconds -ge $WaitMs) { return (& $answer $false $left $(if ($left.Count -gt 0) { 'survivors' } else { 'deadline-exceeded' })) }
             $listed = @(try { if ($null -ne $ReadPids) { & $ReadPids } else { [AttrCudaWin32.ProcessJobNative1]::ListedPids($jobHandle) } } catch { 'unreadable' })
-            $late = $watch.Elapsed.TotalMilliseconds -gt $WaitMs
+            # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on e3b0392f): a read that ended at exactly the bound left no allowance, so it is late too (was -gt)
+            $late = $watch.Elapsed.TotalMilliseconds -ge $WaitMs
             $readable = ($listed.Count -gt 0) -and (@($listed | Where-Object { -not ($_ -is [long]) }).Count -eq 0) -and (@($listed | Where-Object { $_ -is [long] -and $_ -eq [int64]$PID }).Count -eq 1)
             if (-not $readable) { return (& $answer $false @() 'job-unreadable') }
             $left = @($listed | Where-Object { $_ -ne [int64]$PID } | Sort-Object)
