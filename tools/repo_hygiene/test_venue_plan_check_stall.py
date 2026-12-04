@@ -173,6 +173,73 @@ class PlanCheckStallTests(unittest.TestCase):
             "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
         self.assertIn("ANSWERED=False ON=[exe a.exe]", out, out)
 
+    # ---- r2 pass 3 (adversary-a9bd88ea.json), each RED on a9bd88ea ----
+
+    def test_r2_p3_a1_a2_once_a_stall_is_latched_the_worker_opens_no_further_file(self) -> None:
+        # A1/A2: the waiter latches the stall (1 s, live) while the worker sleeps 1.5 s after the zip's first 1 MiB read; the worker's next publication sees it and stops:
+        # no exe, dll or manifest is opened after it. RED on a9bd88ea: the worker carried on (and no open was logged there).
+        share = self.stage("latched", zip_mib=3)
+        out = self.run_ps(
+            "$log = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new())\n"
+            "& (Get-Module VenueChain) { param($l) $script:VenueTestArtifactChunkDelayMs = 1500; $script:VenueTestArtifactOpenLog = $l } $log\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1\n"
+            "[Threading.Thread]::Sleep(6000)\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] OPENED=[' + ($log -join ',') + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "] OPENED=[packageZip]", out, out)
+
+    def test_r2_p3_a2_a_caller_descheduled_before_the_launch_does_not_spend_the_progress_deadline(self) -> None:
+        # A2 first schedule: the caller pauses 3 s (past the 2 s deadline) after the progress record exists and before BeginInvoke. The progress clock starts at the launch,
+        # so the healthy hash is STAGED. RED on a9bd88ea: the worker's first stamp recorded the caller's pause as a stall on packageZip and still did the I/O.
+        share = self.stage("prebegin", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreBeginDelayMs = 3000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 2\n"
+            "'STATE=' + $r.state + ' PROBLEM=[' + $r.artifactProblem + '] STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=STAGED PROBLEM=[] STALL=[]", out, out)
+
+    def test_r2_p3_a3_a_prompt_sharing_violation_keeps_its_cause_when_the_waiter_sees_it_late(self) -> None:
+        # A3: the exe is held FileShare.None; its open throws at once; the waiter first looks 3 s later (deadline 1 s). The error is the sharing violation, no stall is
+        # named. RED on a9bd88ea: the throw skipped finished, the aged exe stamp was read as a stall.
+        share = self.stage("sharing", zip_mib=1)
+        exe = share / "cache" / NAMES["exe"]
+        out = self.run_ps(
+            f"$h = [IO.File]::Open('{exe}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)\n"
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 3000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1\n"
+            "$h.Dispose()\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + '] ERR=' + $r.error")
+        self.assertIn("STATE=UNREACHABLE STALL=[] ERR=the cached artifacts could not be hashed: ", out, out)
+        self.assertIn("being used by another process", out, out)
+
+    def test_r2_p3_a4_the_stall_names_the_bytes_read_of_that_file_when_it_stalled(self) -> None:
+        # A4: zip 1 MiB + 17 bytes, 1.5 s after each read (deadline 1 s), the waiter away 6 s: the zip stalled after 1048576 bytes. RED on a9bd88ea: the error printed the
+        # shared counter after later files reset and refilled it.
+        share = self.stage("bytes", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 6000; $script:VenueTestArtifactChunkDelayMs = 1500 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1\n"
+            "'STATE=' + $r.state + ' ERR=' + $r.error")
+        self.assertIn("no progress in 1 s on packageZip " + NAMES["packageZip"] + " after 1048576 bytes of it", out, out)
+
+    def test_r2_p3_a5_an_artifact_found_missing_before_a_later_stall_keeps_its_typed_refusal(self) -> None:
+        # A5: the package zip is absent (MISSING at once), then the exe's reads are 1.5 s apart (deadline 1 s). BUILD_ARTIFACT_MISSING names the zip. RED on a9bd88ea:
+        # UNREACHABLE naming only the exe stall.
+        share = self.stage("missing-then-stall", zip_mib=1)
+        (share / "cache" / NAMES["packageZip"]).unlink()
+        r, _, both = self.call(share, "-TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1", chunk_delay_ms=1500)
+        self.assertEqual(r["state"], "STAGED", both)
+        self.assertTrue(r["artifactProblem"].startswith("BUILD_ARTIFACT_MISSING "), both)
+        self.assertIn("packageZip " + NAMES["packageZip"], r["artifactProblem"], both)
+
+    def test_r2_p3_a8_a_finished_flag_that_is_not_a_real_boolean_is_not_finished(self) -> None:
+        # A8 (minor), its input verbatim: finished='false' (a string), a worker that never stamps and answers at 1.5 s, deadline 1 s. RED on a9bd88ea: answered.
+        out = self.run_ps(
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = 'false' })\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(1500); ''ok''' -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p\n"
+            "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
+        self.assertIn("ANSWERED=False ON=[exe a.exe]", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
