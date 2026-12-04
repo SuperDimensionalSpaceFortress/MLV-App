@@ -362,8 +362,9 @@ _allow("Get-AttrCudaEligibilityVerdict", _LOCAL_BLOCK, ("R3", "& $read", 8))
 # each: 3 $budgetElapsed calls (the $overBudget block, the baseline dispatch guard, the tree dispatch guard) and 9 $overBudget calls (the 8 above and the baseline's post-query check).
 # r5 (sol r4 B3 sibling): 17 $unknown calls = the 16 above plus the typed unknown for a row with no readable pid (unreadable evidence the decode cannot classify).
 # EXPORT-KILL-BASELINE-HANDLE-PIN-1: 18 $unknown calls = the 17 above plus the typed unknown 'baseline-pins-unavailable' (a -Pins set that is $null, not ok or closed).
-# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12): 12 $overBudget calls = the 11 below plus the check inside $inBase before a pin proof (a native read) starts.
-_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 12), ("R3", "& $budgetElapsed", 3))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 on 3ef5fb12; fix 2, A1 on cebea179): 4 $budgetElapsed calls = the 3 above plus the read inside $inBase before a pin proof (a native read)
+# starts, which must be strictly under -BudgetMs (a read at exactly the bound is spent), so it reads $budgetElapsed directly rather than the strict $overBudget.
+_allow("Get-AttrCudaProcessTreeSnapshot", _LOCAL_BLOCK, ("R3", "& $unknown", 18), ("R3", "& $inBase", 2), ("R3", "& $overBudget", 11), ("R3", "& $budgetElapsed", 4))
 # ---- EXPORT-KILL-BASELINE-HANDLE-PIN-1 (sol r4 B1 / adversary A1 on #863): the baseline handle pins ----
 # r2 (the full suite's test_no_allowlist_row_is_stale_or_unexplained): every reason is ONE line of at most 220 characters; the r1 detail moved into these comments.
 # Initialize-AttrCudaProcessPinNative compiles the pin's native half ONCE per process (guarded by the versioned type name): OpenProcess with SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -401,7 +402,9 @@ _allow("Open-AttrCudaProcessBaselinePins",
 # r1 fix (adversary A2 on 989d3956; fix 2 on 6e97ab25): the opener reads the caller's -Clock inside its pure $pinBudgetSpent block, once per pid before it opens and once after the last open, and stops at the caller's absolute -BudgetMs
 _allow("Open-AttrCudaProcessBaselinePins",
        "runs the caller's -Clock block (the elapsed ms of the caller's own clock) inside the body's pure $pinBudgetSpent reader, once per pid before it is opened; a clock read only",
-       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 3))
+       ("R3", "& $Clock", 1), ("R3", "& $pinBudgetSpent", 5))
+# EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A2 on cebea179): 5 $pinBudgetSpent calls = the 3 above plus one before the token's privilege read and one in the native opener between
+# OpenProcess and the creation-time read (each native read starts only while the bound is not spent).
 # r2 (hub ruling 20261203T0148Z, adversary A1 on 6e97ab25): the opener reads ONCE whether this token is SYSTEM or an elevated administrator (cross-session evidence is admitted only when it is not)
 # The opener reads this process's own token identity (WindowsIdentity::GetCurrent) and asks its in-memory principal whether it is in the Administrators role (WindowsPrincipal::new,
 # WindowsBuiltInRole::Administrator, .IsInRole()); a read of the current token only, nothing written, opened or started.

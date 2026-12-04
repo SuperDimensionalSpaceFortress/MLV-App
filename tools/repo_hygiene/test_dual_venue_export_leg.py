@@ -5996,6 +5996,84 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertFalse(sn["ok"], got)
         self.assertEqual(sn["error"], "deadline-exceeded", got)
 
+    def test_pin_r7_fix2_a_clock_at_exactly_the_bound_starts_no_read_and_the_opener_rechecks_between_reads(self) -> None:
+        """r7 fix 2. A1 on cebea179: a clock that reads EXACTLY the bound has no allowance left (4000.0 -gt 4000 is false, so the r7 guard admitted the reopen and the wait could confirm).
+        A2 on cebea179: Open-AttrCudaProcessBaselinePins read the bound once per pid, then ran OpenProcess AND GetProcessTimes; the token path ran the privilege read after the role read
+        with no second check. Each native read now starts only while the bound is not spent: a spent bound after the open leaves the record 'unverified' (no creation-time read), and a
+        spent bound before the privilege read leaves the token unknown ($null)."""
+        got = self.snapshot_and_wait(
+            self.PIN_SEAM + self.SESSION_ROWS +
+            "$global:reopens = 0; $global:fakeMs = 0.0\n"
+            "$ref = { param($Id, $Ticks) [pscustomobject]@{ state = 'refused'; win32Error = 5; probe = $null; reopen = { $global:reopens++; 'denied' }; handle = $null } }\n"
+            "$bl = @{ 600 = [int64[]]@($old.Ticks, 999) }\n"
+            "$pins = Open-AttrCudaProcessBaselinePins -Baseline $bl -OpenPin $ref -Elevated $false\n"
+            "$snap = [pscustomobject]@{ ok = $true; rootProcessId = 100; rootCreationTicks = $t.Ticks; rootSessionId = 1; members = @(); others = @{}; baseline = $bl; pins = $pins }\n"
+            "$w = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs 4000 -Clock { $global:fakeMs } -Scan { $global:fakeMs = 4000.0; @((SRow 600 999 $old 0)) }\n"
+            "$o = [ordered]@{ wait = [ordered]@{ confirmed = $w.confirmed; error = $w.error; pinFailed = $w.pinFailed; reopens = $global:reopens } }\n"
+            "$global:lateProbes = 0; $global:fakeMs = 0.0\n"
+            "$bl2 = @{ 600 = [int64[]]@($old.Ticks, 999); 700 = [int64[]]@($old.AddSeconds(5).Ticks, 600) }\n"
+            "$seam2 = { param($Id, $Ticks) [pscustomobject]@{ state = 'pinned'; win32Error = 0; probe = $(if ($Id -eq 700) { { $global:fakeMs = 4000.0; 'exited' } } else { { if ($global:fakeMs -ge 4000) { $global:lateProbes++ }; 'alive' } }); reopen = $null; handle = $null } }\n"
+            "$pins2 = Open-AttrCudaProcessBaselinePins -Baseline $bl2 -OpenPin $seam2 -Elevated $false\n"
+            "$s2 = & $realSnapshot -RootProcessId 100 -Processes @((SRow 100 4 $t 1), (SRow 600 999 $old 1), (SRow 700 600 $old.AddSeconds(5) 1)) -Baseline $bl2 -Pins $pins2 -BudgetMs 4000 -Clock { $global:fakeMs }\n"
+            "$o['snapshot'] = [ordered]@{ ok = $s2.ok; lateProbes = $global:lateProbes }\n"
+            # A2: the real native opener on this very process; the bound is spent at the third clock read (the first two are the entry check and the per-pid check)
+            # (an unbounded open compiles the native type once; a bounded one never compiles)
+            "$null = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -Elevated $false\n"
+            "$me = Get-Process -Id $PID; $myTicks = $me.StartTime.ToUniversalTime().Ticks\n"
+            "$global:n = 0\n"
+            "$op = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]$PID) = [int64[]]@($myTicks) } -Elevated $false -BudgetMs 4000 -Clock { $global:n++; if ($global:n -ge 3) { 4000.0 } else { 0.0 } }\n"
+            "$o['opener'] = [ordered]@{ ok = $op.ok; error = $op.error; pinned = $op.census['pinned']; mismatch = $op.census['mismatch']; unverified = $op.census['unverified'] }\n"
+            # A2 token path: a kernel-only listing opens nothing; the bound is spent at the second clock read (the one before the privilege read)
+            "$global:n = 0\n"
+            "$tk = Open-AttrCudaProcessBaselinePins -Baseline @{ ([int64]4) = [int64[]]@(1) } -BudgetMs 4000 -Clock { $global:n++; if ($global:n -ge 2) { 4000.0 } else { 0.0 } }\n"
+            "$o['token'] = [ordered]@{ ok = $tk.ok; elevatedIsNull = ($null -eq $tk.elevated) }\n"
+            "$o | ConvertTo-Json -Compress -Depth 6", timeout=180)
+        wt = got["wait"]
+        self.assertEqual(wt["reopens"], 0, f"a clock at exactly the bound starts no reopen: {got}")
+        self.assertFalse(wt["confirmed"], got)
+        self.assertEqual(wt["pinFailed"], {"600": "deadline-exceeded"}, got)
+        self.assertEqual(wt["error"], "scan-ended-past-the-bound", got)
+        self.assertEqual(got["snapshot"]["lateProbes"], 0, f"the snapshot starts no parent probe at exactly the bound: {got}")
+        self.assertFalse(got["snapshot"]["ok"], got)
+        op = got["opener"]
+        self.assertFalse(op["ok"], got)
+        self.assertEqual(op["pinned"] + op["mismatch"], 0, f"no creation-time read starts once the bound is spent after the open: {got}")
+        self.assertEqual(op["unverified"], 1, got)
+        self.assertFalse(got["token"]["ok"], got)
+        self.assertTrue(got["token"]["elevatedIsNull"], f"no privilege read starts once the bound is spent: the token stays unknown: {got}")
+
+    def test_pin_r7_fix2_the_venue_call_dispatches_no_compile_past_its_allowance_and_never_caches_a_not_loaded_pin_set(self) -> None:
+        """r7 fix 2 (VenueChain). A4 on cebea179: a listing that returned after the whole allowance still started the pins' and the job's background compiles before the call's typed
+        not-started refusal. A3 on cebea179: a pin set refused 'native-not-loaded' (the compile still running) was stamped as a fresh 30 s cache, so a later call with the type loaded
+        reused the failed set (an unknown tree on every timeout for 30 s). Neither compile starts past the allowance, and such a set leaves the cache stale (the next call lists and pins again)."""
+        module = DV / "VenueChain.psm1"
+        proc = run_pwsh(["-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$m = Import-Module '{module}' -Force -DisableNameChecking -PassThru\n"
+            "$exe = (Get-Process -Id $PID).Path; $global:fakeMs = 0.0; $global:late = $true\n"
+            "& $m { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; Add-Member -InputObject $c -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalMilliseconds = [double]$global:fakeMs } }; $c }\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, $Pins, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
+            "    if ($BaselineOnly) { if ($global:late) { $global:fakeMs = 5001.0; return $null }; return @{ ([int64]600) = [int64[]]@(1) } }\n"
+            "    $null } }\n"
+            "$cold = $null -eq ('AttrCudaWin32.ProcessPinNative2' -as [type])\n"
+            "$r = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "$o = [ordered]@{ cold = $cold; started = $r.started; pinCompile = (& $m { $null -ne $script:VenuePinNativeCompile }); jobCompile = (& $m { $null -ne $script:VenueBoundedJobCompile }) }\n"
+            # A3: in time, a nonkernel listing; the pin compile is held off (a no-op) so the bounded opener refuses 'native-not-loaded' deterministically
+            "& $m { $script:VenueBaselineClock = $null; function script:Start-VenuePinNativeCompile { } }\n"
+            "$global:late = $false; $global:fakeMs = 0.0\n"
+            "$r2 = Invoke-VenueBoundedProcess -FilePath $exe -ArgumentList @('-NoProfile', '-Command', 'exit 0') -TimeoutSec 5\n"
+            "$o['a3Started'] = $r2.started; $o['a3PinError'] = (& $m { [string]$script:VenueBaselinePins.error }); $o['a3CacheStale'] = (& $m { $null -eq $script:VenueBaselineClock })\n"
+            "$o | ConvertTo-Json -Compress"], timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(got["cold"], got)
+        self.assertFalse(got["started"], f"control: a listing past the allowance starts no child: {got}")
+        self.assertFalse(got["pinCompile"], f"no pin compile is dispatched past the allowance: {got}")
+        self.assertFalse(got["jobCompile"], f"no job compile is dispatched past the allowance: {got}")
+        self.assertTrue(got["a3Started"], got)
+        self.assertIn("native-not-loaded", got["a3PinError"], got)
+        self.assertTrue(got["a3CacheStale"], f"a not-loaded pin set is not kept as a fresh cache: {got}")
+
     def test_job_r4_real_host_an_orphan_stays_listed_and_an_outside_process_never_is(self) -> None:
         """r4, real job, no app and no clip: the harness enters its job, starts a root whose child starts an orphan (its parent exits), and reads the job. The orphan is listed and the kill is
         unconfirmed until it is gone; a process started before the job was entered is never listed, and as a root it is 'root-not-in-job'; Close is idempotent. r5: every process is held as an

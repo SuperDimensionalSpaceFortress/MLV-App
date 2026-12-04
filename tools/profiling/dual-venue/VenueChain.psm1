@@ -2691,10 +2691,11 @@ function Wait-VenueBoundedJobEmpty {
     param([Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs)
     # r3 (adversary A1 on 2670eaa9): the clock is read before EVERY query, so no query is made past -BoundMs, and the wait ends once less than 1 ms is left (Start-Sleep's smallest wait):
     # 2670eaa9 slept Max(1, Floor(left)) = 1 ms with 0.5 ms left and then queried the job past the bound.
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 (adversary A1 sibling on cebea179): a clock that reads exactly -BoundMs has no allowance left: no query starts then, and an answer read at it confirms nothing
     while ($true) {
-        if ([double](& $Clock) -gt $BoundMs) { return $false }
+        if ([double](& $Clock) -ge $BoundMs) { return $false }
         $active = [MlvVenueBoundedJob]::Active($Job)
-        if ($active -eq 0) { return ([double](& $Clock) -le $BoundMs) }
+        if ($active -eq 0) { return ([double](& $Clock) -lt $BoundMs) }
         if ($active -lt 0) { return $false }
         $leftMs = $BoundMs - [double](& $Clock)
         if ($leftMs -lt 1.0) { return $false }
@@ -2736,10 +2737,14 @@ function Invoke-VenueBoundedProcess {
         $script:VenueBaselinePins = $null
         $script:VenueBaseline = $null
         try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
-        Start-VenuePinNativeCompile   # r4: non-blocking; a later call can use it
+        # r4: non-blocking; a later call can use it. r7 (adversary A4 on cebea179): never started once the listing has used the whole allowance (that call starts nothing)
+        if ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) { Start-VenuePinNativeCompile }
         # EXPORT-KILL-BASELINE-HANDLE-PIN-1: the pins open right after the listing, before the root starts (no listing: a not-ok set, so the snapshot is the typed unknown)
         try { $script:VenueBaselinePins = Open-AttrCudaProcessBaselinePins -Baseline $script:VenueBaseline -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaselinePins = $null }
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
+        # r7 (adversary A3 on cebea179): a pin set refused only because the native type was still compiling is not kept as a fresh cache: the next call granted 5 s or more lists and pins
+        # again (with the type then loaded), instead of reusing the failed set for 30 s
+        if ($null -ne $script:VenueBaselinePins -and -not ($script:VenueBaselinePins.ok -eq $true) -and ([string]$script:VenueBaselinePins.error) -like '*native-not-loaded*') { $script:VenueBaselineClock = $null }
     } elseif ($TimeoutSec -lt 5 -and $null -ne $script:VenueBaselineClock -and $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30) {
         # sol r2-b A4 on ac0d5b6d: a short grant refreshes nothing, but it never reuses a listing older than 30 s either (none: an unknown tree on a timeout)
         try { Close-AttrCudaProcessBaselinePins -Pins $script:VenueBaselinePins } catch { }
@@ -2749,7 +2754,8 @@ function Invoke-VenueBoundedProcess {
     # R2-RESIDUE-2 r1 (sol B3 = key3 H5): the typed refusal stays (timedOut), but nothing was launched, so no kill is claimed: started=$false and killConfirmed=$false (callers read started first)
     # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: whether the job proof is usable NOW (r1 fix 1, adversary A2: never waits for the compile, which runs on a background runspace; r2: never
     # imports the runner module either, Test-VenueBoundedJobReady)
-    $jobReady = ($TimeoutSec -ge 5) -and (Test-VenueBoundedJobReady)
+    # r7 (adversary A4 on cebea179): the job compile is not started either once the allowance is spent (the refusal below starts nothing)
+    $jobReady = ($TimeoutSec -ge 5) -and ($censusClock.Elapsed.TotalMilliseconds -lt $TimeoutSec * 1000.0) -and (Test-VenueBoundedJobReady)
     if ($censusClock.Elapsed.TotalMilliseconds -ge $TimeoutSec * 1000.0) { return [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' } }
     # r2 (adversary A1 on 5feffadf): the root is created SUSPENDED, put in its job, and only then resumed (Start-DvGitInJob), so every process of its tree is in the job from its first
     # instruction and the job proves the tree. No child created (Start-DvGitInJob's $null), no native type, or no job: Process.Start and the listing proof, as before. A child that was

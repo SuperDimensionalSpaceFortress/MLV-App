@@ -5315,6 +5315,8 @@ function Open-AttrCudaProcessBaselinePins {
                     $tokenId = [Security.Principal.WindowsIdentity]::GetCurrent()
                     $factSid = [string]$tokenId.User.Value
                     $factAdmin = [bool]([Security.Principal.WindowsPrincipal]::new($tokenId)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                    # r7 fix 2 (adversary A2 on cebea179): the privilege read is a new native read, so it starts only while the bound is not spent (spent: the token stays unknown, $null)
+                    if (& $pinBudgetSpent) { throw [System.InvalidOperationException]::new('deadline-exceeded') }
                     $factPrivs = [AttrCudaWin32.ProcessPinNative2]::Names($tokenId.Token)
                 }
                 # r4 (adversary A3 on b910eede): the names and the SID are compared character by character (a HashSet of strings is ordinal); -cnotcontains and -ceq skip ignorable characters
@@ -5339,6 +5341,9 @@ function Open-AttrCudaProcessBaselinePins {
                 $ft = [int64]0
                 $ftErr = 0
                 $ftOk = $false
+                # r7 fix 2 (adversary A2 on cebea179): the creation-time read is a second native read after the open, so the bound is read again first; spent: no read starts and the record
+                # is 'unverified' with its handle (registered as emitted and disposed by the caller), and the set is then refused 'deadline-exceeded'
+                if (& $pinBudgetSpent) { return [pscustomobject]@{ state = 'unverified'; win32Error = 0; probe = $null; reopen = $reopen; handle = $pinH } }
                 try { $ftOk = [AttrCudaWin32.ProcessPinNative2]::CreationFileTime($pinH, [ref]$ft, [ref]$ftErr) } catch { $ftOk = $false }
                 $probe = { try { $w = [AttrCudaWin32.ProcessPinNative2]::Probe($pinH); if ($w -eq 0x102) { 'alive' } elseif ($w -eq 0) { 'exited' } else { 'unreadable' } } catch { 'unreadable' } }.GetNewClosure()
                 if (-not $ftOk) { return [pscustomobject]@{ state = 'unverified'; win32Error = [int]$ftErr; probe = $probe; reopen = $reopen; handle = $pinH } }
@@ -5504,7 +5509,8 @@ function Get-AttrCudaProcessTreeSnapshot {
     # r5 (sol r4 B2 sibling): a caller clock read that is not ONE finite number (nothing, $null, a string, NaN, two values) is a spent budget (the typed unknown), never 0 ms
     $budgetElapsed = { if ($null -ne $Clock) { $read = @(& $Clock); $v = $(if ($read.Count -eq 1) { $read[0] } else { $null })
             if (-not ($v -is [double] -or $v -is [int] -or $v -is [long] -or $v -is [single] -or $v -is [decimal]) -or [double]::IsNaN([double]$v) -or [double]::IsInfinity([double]$v)) { 1e15 } else { [double]$v } } else { $budgetClock.Elapsed.TotalMilliseconds } }
-    $overBudget = { [bool]($BudgetMs -gt 0 -and (& $budgetElapsed) -gt $BudgetMs) }
+    # EXPORT-KILL-BASELINE-HANDLE-PIN-1 r7 fix 2 (adversary A1 on cebea179, sibling): a clock at exactly the bound has spent it, so the decode is the typed unknown there too (was -gt)
+    $overBudget = { [bool]($BudgetMs -gt 0 -and (& $budgetElapsed) -ge $BudgetMs) }
     if ($BaselineOnly) {
         try {
             # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the cold listing is a scan like the others. A caller that owns a bound passes it (-BudgetMs, -Clock) and the query is dispatched only while its own
@@ -5554,8 +5560,9 @@ function Get-AttrCudaProcessTreeSnapshot {
         $rowSession = @{}
         # r2 pass 3 (adversary A1 on dcbfe1fe): $AsParent ($true on the direct-parent call) asks the pin for continuity, which no refused pid proves
         # r7 (adversary A1 on 3ef5fb12): the pin proof is a native read, so with a bound it starts only while -BudgetMs is not spent (a spent bound is no proof: the row stays a member, and the
-    # next budget check returns the typed unknown); a parent proof never starts after the row's own proof spent the bound
-    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not ($BudgetMs -ne 0 -and (& $overBudget))) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent)).proof)) }
+    # next budget check returns the typed unknown); a parent proof never starts after the row's own proof spent the bound. r7 fix 2 (adversary A1 on cebea179): the clock reading exactly
+    # -BudgetMs is spent too (the read must be strictly under it; a NaN read or budget is spent as well)
+    $inBase = { param($BasePid, $BaseTicks, $BaseParent, $AsParent) ($null -ne $BasePid) -and ($null -ne $BaseTicks) -and ($null -ne $rootTicks) -and $baseTable.ContainsKey([int64]$BasePid) -and ([int64]$baseTable[[int64]$BasePid][0] -eq [int64]$BaseTicks) -and ([int64]$BaseTicks -lt [int64]$rootTicks) -and (($baseTable[[int64]$BasePid].Count -lt 2) -or (($null -ne $BaseParent) -and ([int64]$baseTable[[int64]$BasePid][1] -eq [int64]$BaseParent))) -and ((-not $pinsBound) -or ((-not ($BudgetMs -ne 0 -and -not ((& $budgetElapsed) -lt $BudgetMs))) -and [bool](Test-AttrCudaBaselinePin -Pins $Pins -ProcessId ([int64]$BasePid) -RowSessionId $rowSession[[int64]$BasePid] -ChildSessionId $rootSession -Continuity:([bool]$AsParent)).proof)) }
         # (adversary A3 on 36c22ed2; pass 2 A1 on 9a98b537) the CIM query is dispatched only when what is LEFT of the budget (the budget less the time spent since the first statement) still holds its own
         # timeout: a budget under it (a grant read just before the bound, or time already spent in this call) starts no scan
         if ($BudgetMs -ne 0 -and -not $PSBoundParameters.ContainsKey('Processes') -and (($BudgetMs - (& $budgetElapsed)) -lt ($OperationTimeoutSec * 1000.0))) { return (& $unknown 'deadline-exceeded') }
@@ -5723,7 +5730,8 @@ function Wait-AttrCudaProcessTreeGone {
     $rowSession = @{}
     # r7 (adversary A1 on 3ef5fb12): a pin proof is a native read (a refused pid's reopen, a pinned pid's probe), so the clock is read before EVERY one: once -WaitMs is spent no read starts, the
     # pid is recorded 'deadline-exceeded' in $pinFailed and counts as no proof (the row stays a survivor; the scan already ended past the bound, so nothing is confirmed)
-    $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -gt $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
+    # r7 fix 2 (adversary A1 on cebea179): a clock that reads exactly -WaitMs has no allowance left, so the comparison is -ge (4000.0 -gt 4000 is false and admitted the read)
+    $pinProof = { param($ProofPid, $AsParent) if ((& $elapsedMs) -ge $WaitMs) { $pinFailed[[string][int64]$ProofPid] = 'deadline-exceeded'; return $false }; $pt = Test-AttrCudaBaselinePin -Pins $pinsRaw -ProcessId ([int64]$ProofPid) -RowSessionId $rowSession[[int64]$ProofPid] -ChildSessionId $childSession -Continuity:([bool]$AsParent); if (-not [bool]$pt.proof) { $pinFailed[[string][int64]$ProofPid] = [string]$pt.reason }; [bool]$pt.proof }
     $skewTicks = 20000000L
     try {
         $rootStamp = [int64]$Snapshot.rootCreationTicks
@@ -5853,7 +5861,8 @@ function Wait-AttrCudaProcessTreeGone {
             # r5 (sol r4 B3 on eb70c475): a row with no readable pid whose parent the walk did not reach (absent, unrecorded, or an outsider's number that may have been recycled) was dropped and
             # the kill confirmed. Its ancestry cannot be proved from a row that carries no identity, so it is unreadable evidence wherever it sits: this scan confirms nothing.
             elseif ($noPidParents.Count -gt 0) { $noPidUnder = $noPidParents[0]; $lastError = "unreadable-row row-without-pid parent=$noPidUnder" }
-            if ((& $elapsedMs) -gt $WaitMs) { $lastError = 'scan-ended-past-the-bound'; break }
+            # r7 fix 2 (adversary A1 on cebea179): a scan that ends exactly at the bound has used the whole allowance: it confirms nothing either
+            if ((& $elapsedMs) -ge $WaitMs) { $lastError = 'scan-ended-past-the-bound'; break }
             if ($survivors.Count -eq 0 -and $null -eq $noPidUnder) { return [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null; pinFailed = $pinFailed } }
         } catch { $lastError = "scan-failed: $([string]$_.Exception.Message -replace '\s+', ' ')" }
         # r2 (sol r1 A2): the sleep is read from the exact remaining milliseconds (a double), floored, so it never runs into the scan floor and margin.
