@@ -112,6 +112,32 @@ class PlanCheckStallTests(unittest.TestCase):
         self.assertIn("exe " + NAMES["exe"] + " hashes to", r["artifactProblem"], both)
         self.assertIn("dll " + NAMES["dll"] + " hashes to", r["artifactProblem"], both)
 
+    def run_ps(self, body: str) -> str:
+        ps = f"Import-Module '{MODULE}' -Force -DisableNameChecking\n{body}\nComplete-VenueProcess -ExitCode 0"
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+        return p.stdout + p.stderr
+
+    def test_r1_a1_an_expired_stall_deadline_is_final_even_when_the_worker_answered_by_the_last_look(self) -> None:
+        # adversary-d63c4843.json A1, its input verbatim: the waiter is descheduled 2 s (past the 1 s deadline) and the worker, which never stamps, answered at 1.5 s.
+        # RED on d63c4843: answered=True (the stall was seen, then the answer acted on).
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2000 }\n"
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'packageZip example-pkg.zip'; bytes = [int64]1048576; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p) Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(1500)' -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p\n"
+            "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
+        self.assertIn("ANSWERED=False ON=[packageZip example-pkg.zip]", out, out)
+
+    def test_r1_a1_a_stall_the_worker_moved_past_while_the_waiter_was_away_is_still_seen(self) -> None:
+        # the sibling the finding names: progress stamps overwrote the expired interval before the waiter looked. The real worker reads 1 MiB of package zip, then 1.5 s of
+        # nothing (deadline 1 s), then moves on and finishes; the waiter was descheduled 5 s across all of it. RED on d63c4843: STAGED. Now the worker's own record is sticky.
+        share = self.stage("sticky", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 5000; $script:VenueTestArtifactChunkDelayMs = 1500 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 120 -ArtifactStallSec 1\n"
+            "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
+        self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
