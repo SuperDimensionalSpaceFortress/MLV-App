@@ -1214,7 +1214,8 @@ function Get-VenueStagedBuildManifest {
             # artifacts. No clock: a few-byte read is never NOTIME. An offline -ArtifactProbeScript still sees the three artifacts only.
             if ($null -eq $ArtifactProbeScript) { $items += @{ label = 'manifest'; name = [IO.Path]::GetFileName($path); path = $path; sha = $sha } }
             # VENUE-PLAN-CHECK-HASH-TIMEOUT-1: -ArtifactStallSec is a per-file PROGRESS deadline on top of the hash's end: the worker stamps one shared record each time a file starts and
-            # each time a read returns, and the wait gives up once that record has not moved for -ArtifactStallSec (artifactStall then names the file it stopped on). An offline
+            # each time a read returns, and the wait gives up once that record has not moved for -ArtifactStallSec while the hash is unfinished (artifactStall then names the file it
+            # stopped on; r2, adversary-4b4bf595.json A1: a hash that finished is judged on its result and the worker's own sticky gap record, never on its last stamp's age). An offline
             # -ArtifactProbeScript that never stamps it is held to -ArtifactStallSec from the hash's start. 0 = off: one bound over all files, as before.
             $progress = $null
             if ($ArtifactStallSec -gt 0) {
@@ -1339,7 +1340,9 @@ function Invoke-VenueBoundedRead {
     param([Parameter(Mandatory)][string]$ScriptText, [Parameter(Mandatory)]$Argument, [Parameter(Mandatory)][ValidateRange(1.0, 600.0)][double]$TimeoutSec,
         [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0, [switch]$EndIsBoundEnd, [DateTime]$EndUtc,
         # VENUE-PLAN-CHECK-HASH-TIMEOUT-1: -Progress is a synchronized record the worker stamps (clock, atSec on that clock, file, bytes); with -StallSec > 0 the wait also ends,
-        # unanswered, once atSec has not moved for -StallSec, and .stalledOn names the file. Only the sliced wait watches it, so -Progress needs -Clock or -EndUtc.
+        # unanswered, once atSec has not moved for -StallSec while .finished is unset, and .stalledOn names the file. A worker that sets .finished (after any .stalledOn) is
+        # judged on its result and its own .stalledOn, never on the age of its last stamp (r2, adversary-4b4bf595.json A1). Only the sliced wait watches it, so -Progress
+        # needs -Clock or -EndUtc.
         [hashtable]$Progress = $null, [double]$StallSec = 0)
     $hasUtc = $PSBoundParameters.ContainsKey('EndUtc')
     $watchStall = ($null -ne $Progress -and $StallSec -gt 0)
@@ -1395,10 +1398,16 @@ function Invoke-VenueBoundedRead {
                     $left = [Math]::Min($left, $utcLeft)
                 }
                 # VENUE-PLAN-CHECK-HASH-TIMEOUT-1: the progress deadline, re-read live like the ends above; a worker that has answered by the last look is judged as usual
+                # r2 (adversary-4b4bf595.json A1): the age of the last stamp is a stall ONLY while the worker is unfinished. A worker that said finished is judged on its result
+                # and its own sticky record (stalledOn, which it sets BEFORE finished), never on how long ago its final stamp was: a waiter descheduled past -StallSec after a
+                # healthy hash ended refused a valid plan. Read order matters: the age (clock, then atSec), then finished, then stalledOn, so a worker that finishes between two
+                # reads is seen finished, and one that recorded a gap and then finished is seen stalled. A finished worker adds no stall bound to the slice either (an expired
+                # one would end the wait before its completion is signalled and report "no answer").
                 if ($watchStall) {
                     $stallLeft = $StallSec - ($Progress.clock.Elapsed.TotalSeconds - [double]$Progress.atSec)
-                    if ($Progress.stalledOn -or -not ($stallLeft -gt 0)) { $stalled = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break }
-                    $left = [Math]::Min($left, $stallLeft)
+                    $workerFinished = [bool]$Progress.finished
+                    if ($Progress.stalledOn -or (-not $workerFinished -and -not ($stallLeft -gt 0))) { $stalled = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break }
+                    if (-not $workerFinished) { $left = [Math]::Min($left, $stallLeft) }
                 }
                 # an end already passed still looks once (WaitOne(0), as the single wait did): a worker that HAS answered is then judged by the late-answer checks below, and disposed
                 if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }

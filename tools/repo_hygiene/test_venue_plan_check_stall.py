@@ -138,6 +138,41 @@ class PlanCheckStallTests(unittest.TestCase):
             "'STATE=' + $r.state + ' STALL=[' + $r.artifactStall + ']'")
         self.assertIn("STATE=UNREACHABLE STALL=[packageZip " + NAMES["packageZip"] + "]", out, out)
 
+    def test_r2_a1_a_worker_that_finished_is_judged_on_its_result_not_on_the_age_of_its_last_stamp(self) -> None:
+        # adversary-4b4bf595.json A1, on the waiter: the worker stamps once and says finished at once; the waiter is descheduled after BeginInvoke until 2.5 s, past the
+        # 1 s stall interval. No interval expired while the worker was unfinished, so the answer is acted on. RED on 4b4bf595: ANSWERED=False (the finished stamp was aged).
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2500 }\n"
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = ''; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
+            "$s = 'param($p) $p.file = ''manifest x-build.json''; $p.atSec = $p.clock.Elapsed.TotalSeconds; $p.finished = $true; ''ok'''\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p $s\n"
+            "'ANSWERED=' + $r.answered + ' VALUE=[' + ($r.value -join ',') + '] ON=[' + $r.stalledOn + ']'")
+        self.assertIn("ANSWERED=True VALUE=[ok] ON=[]", out, out)
+
+    def test_r2_a1_the_finding_input_a_healthy_hash_the_waiter_first_sees_after_the_stall_interval_is_staged(self) -> None:
+        # adversary-4b4bf595.json A1 input through the real worker: the healthy fixture, -TimeoutSec 30 -ArtifactTimeoutSec 300; the hash of 1 MiB + a few KiB ends well under
+        # a second, and the waiter is descheduled after BeginInvoke past the stall interval (scaled: -ArtifactStallSec 4, 7 s away, for the finding's 60 s and 61 s).
+        # RED on 4b4bf595: UNREACHABLE with artifactStall naming the manifest (a valid plan refused SHARE_UNREACHABLE at Invoke-VenueLeaseBatch.ps1:1778).
+        share = self.stage("healthy", zip_mib=1)
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 7000 }\n"
+            f"$r = Get-VenueStagedBuildManifest -AgentShare '{share}' -SourceCommit '{SHA}' -VerifyArtifacts -TimeoutSec 30 -ArtifactTimeoutSec 300 -ArtifactStallSec 4\n"
+            "'STATE=' + $r.state + ' PROBLEM=[' + $r.artifactProblem + '] STALL=[' + $r.artifactStall + '] SHA=' + $r.sha256")
+        self.assertIn("STATE=STAGED PROBLEM=[] STALL=[] SHA=" + hashlib.sha256((share / "cache" / MANIFEST).read_bytes()).hexdigest(), out, out)
+
+    def test_r2_a1_a_worker_that_had_a_real_gap_and_then_finished_is_still_stalled(self) -> None:
+        # the control for the fix: finished never clears the worker's own sticky record. It records a 1.5 s gap (deadline 1 s) as stalledOn and THEN says finished;
+        # the waiter, away 2.5 s, still refuses it naming that file. GREEN on 4b4bf595 and after the fix.
+        out = self.run_ps(
+            "& (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 2500 }\n"
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$p = [hashtable]::Synchronized(@{ clock = $clock; atSec = 0.0; file = 'exe a.exe'; bytes = [int64]0; stallSec = 1.0; stalledOn = ''; finished = $false })\n"
+            "$s = 'param($p) $p.stalledOn = ''exe a.exe''; $p.atSec = $p.clock.Elapsed.TotalSeconds; $p.finished = $true; ''ok'''\n"
+            "$r = & (Get-Module VenueChain) { param($c, $p, $s) Invoke-VenueBoundedRead -ScriptText $s -Argument $p -TimeoutSec 10 -Clock $c -EndSec 10 -Progress $p -StallSec 1 } $clock $p $s\n"
+            "'ANSWERED=' + $r.answered + ' ON=[' + $r.stalledOn + ']'")
+        self.assertIn("ANSWERED=False ON=[exe a.exe]", out, out)
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
