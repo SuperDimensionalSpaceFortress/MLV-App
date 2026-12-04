@@ -7181,6 +7181,40 @@ class HubHostOrdinalIdentityTests(unittest.TestCase):
                 self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
                 self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
 
+    def test_red_r7_a_negation_in_the_name_clause_exempts_only_when_it_governs_the_name(self):
+        # Adversary pass 17 A1 on 9d4aa740: "Run playback on idle and never busy PC-MINI3." -- "and" cuts the marker, the name's clause
+        # holds "never", and r6 read any prohibition there as governing the name. A negation of an ADJECTIVE governs nothing. Rows are
+        # generated: every hub host, a negation word, 1-2 adjectives after it (refused), against the governing shapes (allowed).
+        hosts = _config()["hubHosts"]
+        negs = ("never", "not", "no", "no longer", "not at all")
+        adjs = ("busy", "slow", "idle", "quiet", "loaded")
+        rng = random.Random(20261204 + 17)
+        refuse, allow = [], []
+        for h in hosts:
+            for ng in negs:
+                # a connector that CUTS the clause (the r6 cross-clause branch); ", no <adj> <name>" stays one clause, where any
+                # negation exempts, as before this card (named in the PR body)
+                for conn in (" and ", " or ", " and then "):
+                    a = rng.choice(adjs)
+                    row = f"Run playback on {rng.choice(adjs)}{conn}{ng} {a} {h}."
+                    # the gap holds at most four words (the r6 bound); a longer row is outside the marker by design
+                    if len(row.split(" on ", 1)[1].split()) - 1 <= 4:
+                        refuse.append(row)
+            refuse.append(f"Run playback on idle and never busy {h}.")
+            allow += [f"Never run playback on idle and never busy {h}.", f"Do not run playback on the one and only {h}.",
+                      f"Run playback in the chain, not {h}.", f"Run playback in the chain, not my {h}.",
+                      f"Run playback on Bachelor, not the busy {h}.", f"Run playback in the chain and never on the {h}."]
+        self.assertGreater(len(refuse), 12, "the generated set must keep rows inside the four-word gap")
+        texts = refuse + allow
+        body = ("$texts = ConvertFrom-Json -InputObject (@'\n" + json.dumps(texts) + "\n'@)\n"
+                "foreach ($t in $texts) { 'COUNT ' + @(Get-LocalPlaybackPromptFindings -Text $t).Count }\n")
+        for label, exe in self._runtimes():
+            counts = [int(n) for n in self._probe_lines(exe, body, "COUNT ", "neg-r7")]
+            self.assertEqual(len(texts), len(counts), label)
+            with self.subTest(runtime=label):
+                self.assertEqual([], [t for t, n in zip(refuse, counts) if n == 0], f"{label}: let through")
+                self.assertEqual([], [t for t, n in zip(allow, counts[len(refuse):]) if n != 0], f"{label}: over-refused")
+
     def test_red_r6_an_unusable_hub_host_list_is_refused_not_read_as_another_machine(self):
         # Adversary pass 15 A3 (older than this PR): @($null).Count is 1, so a null hubHosts passed the check, matched no host, and
         # Test-HubHost called the hub an ordinary machine. A list that is not a non-empty array of trimmed, non-blank strings throws.

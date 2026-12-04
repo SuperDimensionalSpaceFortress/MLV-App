@@ -1109,7 +1109,26 @@ function Get-LocalPlaybackPromptFindings {
                         $n = Get-ClauseAt -Clauses $clauses -Index $named.Index
                         if (-not [object]::ReferenceEquals($n, $c)) {
                             $lead = $s.Substring($n.Start, [Math]::Max(0, $named.Index - $n.Start))
-                            if (-not ($n.Strong -or $n.Weak -or ($n.Contrast -and $lead -match '^\W*(?:(?:the|this|my|our|your)\W+)?$') -or
+                            # r7 (adversary pass 17 A1 on 9d4aa740): a negation in the name's clause exempts only when it GOVERNS the name:
+                            # inherited from an earlier clause (no negation word between the clause start and the name), or the last
+                            # negation word before the name is followed by at most a locus preposition and a determiner ("not my <name>",
+                            # "never on the <name>"). "on idle and never busy <name>" negates an adjective, not the name, and is refused.
+                            # A prohibition that governs the MARKER (inherited, or its word before the marker, as rule 2 reads it) exempts too.
+                            $nNegGoverns = $false
+                            if ($n.Strong -or $n.Weak) {
+                                $nNegs = @((Get-LintRegex $strongNeg).Matches($lead)) + @((Get-LintRegex $weakNeg).Matches($lead))
+                                if ($nNegs.Count -eq 0) { $nNegGoverns = $true }
+                                else {
+                                    $nLastEnd = ($nNegs | ForEach-Object { $_.Index + $_.Length } | Measure-Object -Maximum).Maximum
+                                    $nNegGoverns = $lead.Substring([int]$nLastEnd) -match '^\W*(?:(?:on|at|in|using)\W+)?(?:(?:the|this|my|our|your)\W+)?$'
+                                }
+                            }
+                            $cNegGoverns = $false
+                            if ($c.Strong) {
+                                $cNegRx = Get-LintRegex $strongNeg
+                                $cNegGoverns = (-not $cNegRx.IsMatch($c.Text)) -or $cNegRx.IsMatch($s.Substring($c.Start, [Math]::Max(0, $m.Index - $c.Start)))
+                            }
+                            if (-not ($nNegGoverns -or $cNegGoverns -or ($n.Contrast -and $lead -match '^\W*(?:(?:the|this|my|our|your)\W+)?$') -or
                                     (Test-VenueExempts -Sentence $s -Clauses $clauses -Clause $c -HostPatterns $hostDefeaters))) { $hit = 'run-playback-on-this-host'; break }
                             continue
                         }
