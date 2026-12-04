@@ -938,3 +938,145 @@ TEST(BatchManager, ShortNamesAndLongPathsAboveAMissingFolderAreOneFolder)
     ASSERT_TRUE(refused);
 }
 #endif
+
+namespace {
+
+void writeFile( const QString &path, const QByteArray &bytes )
+{
+    QDir().mkpath( QFileInfo( path ).absolutePath() );
+    QFile f( path );
+    f.open( QIODevice::WriteOnly );
+    f.write( bytes );
+}
+
+QByteArray readFile( const QString &path )
+{
+    QFile f( path );
+    return f.open( QIODevice::ReadOnly ) ? f.readAll() : QByteArray();
+}
+
+} // namespace
+
+/* INAPP-BATCH-SPLIT-C-GUI-1 r8 (adversary 15437f24 A1, the json's input with a temporary folder for C:/keep): the
+ * valid paused job j is loaded, jobs/j is a folder link to a folder of unrelated files, and Remove is pressed. The
+ * job stays listed (in the window and in queue.json), its row says why, and nothing behind the link is deleted.
+ * Siblings: a refused add whose new id names a linked folder, and a link inside the job's own folder, delete nothing
+ * behind the link either. */
+TEST(BatchManager, RemovingAJobNeverDeletesThroughALink)
+{
+    IsolatedSettings settings;
+    QTemporaryDir root;
+    const QString keep = root.filePath( QStringLiteral("keep") );
+    const QString keepFile = keep + QStringLiteral("/keep.txt");
+    writeFile( keepFile, "keep" );
+    QTemporaryDir store;
+    writeQueue( store.path(),
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"paused\",\"job\":{\"id\":\"j\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}},"
+        "{\"state\":\"paused\",\"job\":{\"id\":\"k\",\"clips\":[{\"path\":\"C:/clips/B\",\"outputName\":\"B\"}],\"output\":\"D:/out2\",\"format\":\"cdng\"}}]}" );
+    ASSERT_TRUE(QDir().mkpath( store.filePath( QStringLiteral("jobs/k") ) ));
+    writeFile( store.filePath( QStringLiteral("jobs/k/clip1.marxml") ), "<receipt/>" );
+    const FolderLink jobFolder( store.filePath( QStringLiteral("jobs/j") ), keep );
+    ASSERT_TRUE(jobFolder.made);
+    const FolderLink inner( store.filePath( QStringLiteral("jobs/k/inner") ), keep );
+    ASSERT_TRUE(inner.made);
+    BatchManager m( store.path() );
+    m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+
+    m.removeJob( QStringLiteral("j") );
+    ASSERT_TRUE(QFileInfo::exists( keepFile ));
+    const QueuedJob *q = findJob( m, QStringLiteral("j") );
+    ASSERT_TRUE(q != nullptr);
+    ASSERT_TRUE(q->message.contains( QStringLiteral("link") ));
+    {
+        BatchJobStore reread( store.path() );
+        ASSERT_TRUE(reread.load( &error ));
+        ASSERT_TRUE(reread.find( QStringLiteral("j") ) != nullptr);
+    }
+
+    /* a link inside the job's own folder: the job goes, its receipt goes, the linked folder's files stay */
+    m.removeJob( QStringLiteral("k") );
+    ASSERT_TRUE(findJob( m, QStringLiteral("k") ) == nullptr);
+    ASSERT_TRUE(!QFileInfo::exists( store.filePath( QStringLiteral("jobs/k/clip1.marxml") ) ));
+    ASSERT_TRUE(QFileInfo::exists( keepFile ));
+
+    /* a refused new job (no destination) whose id names a linked folder */
+    const FolderLink newFolder( store.filePath( QStringLiteral("jobs/n") ), keep );
+    ASSERT_TRUE(newFolder.made);
+    error.clear();
+    ASSERT_TRUE(!m.addJob( cdngJob( QStringLiteral("n"), QStringLiteral("C:/clips/C"), QStringLiteral("C"), QString() ), 0, &error ));
+    ASSERT_TRUE(QFileInfo::exists( keepFile ));
+}
+
+/* r8 (adversary 15437f24 A2, the json's input): queue.json holds an entry this build cannot read (job schema
+ * mlvapp.batch-job/2) with id "hold" and a readable paused CDNG job "hold"; jobs/hold.json is the future document.
+ * The kept entry still owns jobs/hold.json, so the readable one is not listed, whichever comes first, and Resume or a
+ * queue start never writes over the document. A save keeps both entries. */
+TEST(BatchManager, AnUnreadableEntryReservesItsJobId)
+{
+    IsolatedSettings settings;
+    const QByteArray future = "{\"state\":\"paused\",\"job\":{\"schema\":\"mlvapp.batch-job/2\",\"id\":\"hold\",\"clips\":[{\"path\":\"C:/clips/F\"}],\"output\":\"D:/f\"}}";
+    const QByteArray readable = "{\"state\":\"paused\",\"job\":{\"schema\":\"mlvapp.batch-job/1\",\"id\":\"hold\",\"clips\":[{\"path\":\"C:/clips/A\",\"outputName\":\"A\"}],\"output\":\"D:/out\",\"format\":\"cdng\"}}";
+    for( int order = 0; order < 2; ++order )
+    {
+        QTemporaryDir store;
+        writeQueue( store.path(), "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+                                  + ( order == 0 ? future + "," + readable : readable + "," + future ) + "]}" );
+        const QString document = store.filePath( QStringLiteral("jobs/hold.json") );
+        writeFile( document, "future document" );
+        BatchManager m( store.path() );
+        m.pool().setProgram( QDir( store.path() ).filePath( QStringLiteral("no-such-program.exe") ) );
+        QString error;
+        ASSERT_TRUE(m.loadQueue( &error ));
+        ASSERT_EQ(0, m.store().jobs().size());
+        ASSERT_TRUE(m.store().idInUse( QStringLiteral("HOLD") ));
+        m.resumeJob( QStringLiteral("hold") );
+        m.startQueue();
+        ASSERT_TRUE(readFile( document ) == QByteArray( "future document" ));
+        ASSERT_TRUE(m.store().save( &error ));
+        ASSERT_EQ(2, (int)readFile( store.filePath( QStringLiteral("queue.json") ) ).count( "\"hold\"" ));
+    }
+}
+
+/* r8 (adversary 15437f24 A3, the json's input): a dropped 200-frame clip has no estimate (0) and 90 frames on disk.
+ * The child says FILE frames=200 and RESUME credit=90, and the job is paused before its first FRAME. 90 frames are
+ * done and the rest is unknown, so neither the row nor the queue bar may read 100%, before or after the pause, and
+ * not after the queue is read back either. */
+TEST(BatchManager, NoEstimateWithFramesPendingIsNeverComplete)
+{
+    IsolatedSettings settings;
+    QTemporaryDir store;
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    BatchJob job = cdngJob( QStringLiteral("r"), QStringLiteral("C:/clips/A"), QStringLiteral("A"), QStringLiteral("D:/out") );
+    job.resume = true;
+    ASSERT_TRUE(m.addJob( job, 0, &error ));
+    m.store().find( QStringLiteral("r") )->state = QueuedJobState::Running;
+    QJsonObject file = event( "file" );
+    file.insert( QStringLiteral("frames"), 200.0 );
+    QJsonObject resume = event( "resume" );
+    resume.insert( QStringLiteral("credit"), 90.0 );
+    emit m.pool().jobEvent( QStringLiteral("r"), file );
+    emit m.pool().jobEvent( QStringLiteral("r"), resume );
+    auto rowComplete = []( const QueuedJob &q ) { return q.framesTotal > 0 && q.framesDone >= q.framesTotal; };
+    const QueuedJob *q = findJob( m, QStringLiteral("r") );
+    ASSERT_EQ(90, (int)q->framesDone);
+    ASSERT_TRUE(!rowComplete( *q ));
+    ASSERT_TRUE(BatchJobStore::cumulativeFraction( m.store().jobs() ) < 1.0);
+    m.pauseJob( QStringLiteral("r") );
+    emit m.pool().jobFinished( QStringLiteral("r"), -1, true );
+    q = findJob( m, QStringLiteral("r") );
+    ASSERT_TRUE(q->state == QueuedJobState::Paused);
+    ASSERT_EQ(90, (int)q->framesDone);
+    ASSERT_TRUE(!rowComplete( *q ));
+    ASSERT_TRUE(BatchJobStore::cumulativeFraction( m.store().jobs() ) < 1.0);
+    BatchJobStore reread( store.path() );
+    ASSERT_TRUE(reread.load( &error ));
+    ASSERT_EQ(90, (int)reread.at( 0 ).framesDone);
+    ASSERT_TRUE(!rowComplete( reread.at( 0 ) ));
+    ASSERT_TRUE(BatchJobStore::cumulativeFraction( reread.jobs() ) < 1.0);
+}
