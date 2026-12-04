@@ -3657,3 +3657,26 @@ TEST(PlaybackInfoLabel, DfCountR4APressOfTheSliderHandleRestartsTheRunAndASubSte
 
     ASSERT_FALSE(readRepoFile(QStringLiteral("platform/qt/JumpSlider.h")).contains(QStringLiteral("wheelEvent")));
 }
+
+// r4 (adversary a015eea3 A2): a Cut action is a seek under the hub ruling even when the position stays. The four Cut buttons restart
+// the run when they change or delete a cut. The two spin boxes restart it only for the user's own edit (the box has focus), because a
+// clip load sets them too.
+TEST(PlaybackInfoLabel, DfCountR4A2ACutActionRestartsTheRun)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString restartCall = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
+    const QStringList buttons = { QStringLiteral("void MainWindow::on_toolButtonCutIn_clicked(void)"),
+                                  QStringLiteral("void MainWindow::on_toolButtonCutOut_clicked(void)"),
+                                  QStringLiteral("void MainWindow::on_toolButtonCutInDelete_clicked(void)"),
+                                  QStringLiteral("void MainWindow::on_toolButtonCutOutDelete_clicked()") };
+    for ( const QString &button : buttons )
+    {
+        const QString body = functionBody(source, button);
+        ASSERT_EQ(1, static_cast<int>(body.count(restartCall)));
+        ASSERT_TRUE(body.indexOf(restartCall) > body.indexOf(QStringLiteral("->setValue( ")));
+    }
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"))
+                    .contains(QStringLiteral("if( m_fileLoaded && ui->spinBoxCutIn->hasFocus() ) ") + restartCall));
+    ASSERT_TRUE(functionBody(source, QStringLiteral("void MainWindow::on_spinBoxCutOut_valueChanged(int arg1)"))
+                    .contains(QStringLiteral("if( m_fileLoaded && ui->spinBoxCutOut->hasFocus() ) ") + restartCall));
+}
