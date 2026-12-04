@@ -17,6 +17,10 @@
    "sha256": "8b23f65f56ad288435b6ad5c76713b3a6f2ceff6dd9fe9521bf0987606c9f42c",
    "marks": "783a8d d63939 f6fe04 4bcbf9 01cb36 d9e1e9 d10b36 41b805"
   },
+  "SourceFrameAdvanceCounter": {
+   "sha256": "519f19dfd3071a89cf360d7e1572de7f2c1953fb1beb863f80b3471a398356e4",
+   "marks": "caa2b6 99ace3 4f22b9 f2e83a 09da1d c06988 ada6d5 d76f22 dcf579 385af9 47d713 f8ad2f 99d65c d10b36 f08cbb f06fb9 d10b36 35b3c1 571029 de168b 7972b8 99d65c d10b36 c0d8ff 072f8d f1c9f1 a3a952 5d8d17 d10b36 28d3a2 424256 b0b021 d10b36 d10b36 9ae2db 5e6c90 d10b36 d10b36 41b805"
+  },
   "acquire": {
    "sha256": "eb0d290496282ebfe3df0d3edeb5632d8a1c19a777a6dd54f145b5d681bf8e1e",
    "marks": "72a16d d098b9 5ae146 639ba6 ecff00 4ccc8e 3890c3 d10b36 3cd99e 99d65c d10b36 dc09bd d338f6 2e98b1 9030b3 4d7a61 70139d b0330f 24c6e4 658e0d f0a934 6d7538 752744 a68c5d 98dc77 dd745b 544fd5 d10b36 d10b36 d10b36 f53d0d d10d99 ccf996 ead062 72c2a1 05f7c9 d10b36 6c294e 25a1dd 3166f5 d10b36 45d645 3711d5 d10b36 13993f 95a11b d10b36 3df3bc 6db669"
@@ -88,6 +92,10 @@
   "measuredPlayLoopShouldStop": {
    "sha256": "82a99373e982ab76efd59929eb208f9ca55fe4710d0cbe81b1f4152193322e63",
    "marks": "f2610c 89eecd b25ba8 fa8671 caff2c 0b6b27 bf9458 d10b36 edbf7c d10b36"
+  },
+  "mlvappPlaybackUnpacedRequested": {
+   "sha256": "a9cc412f12661d02898da8d4c0f3d8835adbe9accc0aee1ab3bf3955329bb7bb",
+   "marks": "bd4c58 db58bb 5dc3e7 97ef8e d10b36"
   },
   "pacedMeasuredHoldApplies": {
    "sha256": "2119fdff24a9ee46b031d8f25e389a9cc71ae51f82d0c71096c3b22ca7bb8dc1",

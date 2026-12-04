@@ -63,6 +63,7 @@ REGIONS: dict[str, tuple[str, str, str, str]] = {
     "getFramerate": (MAIN, "getFramerate", "", "$"),
     "playbackPaceGuardFps": (MAIN, "playbackPaceGuardFps", "", "$"),
     "bool01": (MAIN, "", "static QString bool01 (", "{}"),
+    "mlvappPlaybackUnpacedRequested": (MAIN, "", "static bool mlvappPlaybackUnpacedRequested (", "{}"),
     **{f"#define {name}": (MAIN, "", f"define {name}", END_OF_DIRECTIVE) for name in REVIEWED_MACROS},
     **{name: (RANGE, "", f"{kind} {name}{tail}", "{}") for kind, tail, names in (
         ("inline bool", " (", ("sourceFrameInsideAdmittedWindow", "pinnedUnpacedHoldReached", "pacedMeasuredHoldApplies", "pacedMeasuredHoldReached",
@@ -72,7 +73,7 @@ REGIONS: dict[str, tuple[str, str, str, str]] = {
                                   "pinnedWindowObservedFrames", "contactSheetInPassTargetSourceFrames")),
         ("inline double", " (", ("pacedMeasuredHoldLanding", "fpsExcludingGrabCost")),
         ("inline PlayStopState", " (", ("evaluatePlayStop",)),
-        ("struct", " {", ("PinnedWindowPresents",))) for name in names},
+        ("struct", " {", ("PinnedWindowPresents", "SourceFrameAdvanceCounter"))) for name in names},
     "kMeasuredPlayMaxFramesInFlight": (RANGE, "", "constexpr int64_t kMeasuredPlayMaxFramesInFlight =", ";"),
     "fpsAfterFirstPresent": ("platform/qt/PlaybackNativePaceGuard.h", "", "inline double fpsAfterFirstPresent (", "{}"),
     "guardPaceFps": ("platform/qt/PlaybackNativePaceGuard.h", "", "inline double guardPaceFps (", "{}"),
