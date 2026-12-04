@@ -190,14 +190,13 @@ if ($failures.Count -eq 0) {
             # (sol c29f8dc1 A3, importer sibling: the report is read ONCE, as bytes, and the hash of those very bytes is kept, so the manifest check below can be bound to the report that was judged and not to
             # whatever is at the path when the file is hashed later)
             $proofReportBytes = [System.IO.File]::ReadAllBytes($jsonEntry.path)
-            $judgedSha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($proofReportBytes))
-            if (-not [string]::Equals($judgedSha256, $jsonEntry.sha256, [StringComparison]::OrdinalIgnoreCase)) {
-                Add-Message $failures "PROOF_REPORT_HASH_MISMATCH: manifest proofReport.json records '$($jsonEntry.sha256)' for '$($jsonEntry.name)', actual $judgedSha256."
+            $proofReportJudgedSha256 = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($proofReportBytes))
+            if (-not [string]::Equals($proofReportJudgedSha256, $jsonEntry.sha256, [StringComparison]::OrdinalIgnoreCase)) {
+                Add-Message $failures "PROOF_REPORT_HASH_MISMATCH: manifest proofReport.json records '$($jsonEntry.sha256)' for '$($jsonEntry.name)', actual $proofReportJudgedSha256."
             }
             else {
                 $proofReportName = $jsonEntry.name
                 $proofReportJsonPath = $jsonEntry.path
-                $proofReportJudgedSha256 = $judgedSha256
                 # r7 (adversary 55acb091 A3, sibling): decoded by its BOM (UTF-8, UTF-16 LE/BE, UTF-32), as the Get-Content this one read replaced did; no BOM reads UTF-8
                 $proofReportRaw = [System.IO.StreamReader]::new([System.IO.MemoryStream]::new($proofReportBytes), [System.Text.UTF8Encoding]::new($false), $true).ReadToEnd().TrimStart([char]0xFEFF)
                 $proofReport = $proofReportRaw | ConvertFrom-Json -Depth 100
