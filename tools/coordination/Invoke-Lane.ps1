@@ -385,27 +385,39 @@ function Resolve-CodexModelTier {
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r2 (adversary A3, sibling of A1 in Promote-CodexPin.ps1): the stamp
     # is read with System.Text.Json. ConvertFrom-Json turns a short enough ISO stamp into a [datetime],
     # and [string] then wrote '12/04/2026 03:29:38' (no zone, no fraction) into the receipt.
-    $fetchedAt = $null
+    # r2b (r2b pass 2 A3): System.Text.Json is the authority for the whole result, not only the stamp.
+    # ConvertFrom-Json unwraps a one-element array and reads "false" as true, so the result must be a
+    # JSON object whose ok is JSON true and whose resolvedModel is a whole gpt-<version>-<tier> slug of
+    # THIS tier (case-sensitive, no trailing newline); anything else is codex-tier-resolution-failed.
+    $fetchedAt = $null; $stjModel = $null; $stjOk = $false
     try {
         $stampDoc = [System.Text.Json.JsonDocument]::Parse($resolverOutputText)
         try {
-            if ($stampDoc.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                foreach ($stampProp in $stampDoc.RootElement.EnumerateObject()) {
-                    if ($stampProp.Name -ne 'fetchedAt') { continue }
-                    $fetchedAt = switch ($stampProp.Value.ValueKind) {
-                        ([System.Text.Json.JsonValueKind]::String) { $stampProp.Value.GetString() }
-                        ([System.Text.Json.JsonValueKind]::Null) { $null }
-                        default { $stampProp.Value.GetRawText() }
-                    }
+            if ($stampDoc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result that is not a JSON object"
+            }
+            foreach ($stampProp in $stampDoc.RootElement.EnumerateObject()) {
+                if ($stampProp.Name -ceq 'ok') { $stjOk = ($stampProp.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::True) }
+                if ($stampProp.Name -ceq 'resolvedModel' -and $stampProp.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $stjModel = $stampProp.Value.GetString() }
+                if ($stampProp.Name -cne 'fetchedAt') { continue }
+                $fetchedAt = switch ($stampProp.Value.ValueKind) {
+                    ([System.Text.Json.JsonValueKind]::String) { $stampProp.Value.GetString() }
+                    ([System.Text.Json.JsonValueKind]::Null) { $null }
+                    default { $stampProp.Value.GetRawText() }
                 }
             }
         } finally { $stampDoc.Dispose() }
     } catch {
+        if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
         throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result System.Text.Json cannot read: $($_.Exception.Message)"
+    }
+    if (-not $stjOk) { throw "codex-tier-resolution-failed: tier '$Tier' produced a resolver result whose ok is not JSON true" }
+    if ($null -eq $stjModel -or $stjModel -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "codex-tier-resolution-failed: tier '$Tier' produced a resolvedModel that is not a gpt-<version>-$Tier slug"
     }
     $clientVersionProp = $resolverParsed.PSObject.Properties['clientVersion']
     return [pscustomobject]@{
-        Model         = [string]$resolverParsed.resolvedModel
+        Model         = $stjModel
         FetchedAt     = $fetchedAt
         ClientVersion = if ($null -ne $clientVersionProp -and $null -ne $clientVersionProp.Value) { [string]$clientVersionProp.Value } else { $null }
     }

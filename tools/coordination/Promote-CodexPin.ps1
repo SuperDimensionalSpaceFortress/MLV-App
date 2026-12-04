@@ -353,6 +353,16 @@ if ($Model) {
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
     $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
+    # r2b (r2b pass 2 A2): a tier is the resolver's tier grammar ([a-z0-9]+, as in its SLUG_RE), at most
+    # 32 characters, and at most 32 tiers, so the one --tiers argument stays far below the CreateProcess
+    # command-line limit and a bad list is a typed exit 18, never a Process.Start throw.
+    $badTiers = @($tierList | Where-Object { $_ -cnotmatch '\A[a-z0-9]{1,32}\z' })
+    if ($badTiers.Count -gt 0 -or $tierList.Count -gt 32) {
+        $shown = if ($badTiers.Count -gt 0) { [string]$badTiers[0] } else { "$($tierList.Count) tiers" }
+        if ($shown.Length -gt 40) { $shown = $shown.Substring(0, 40) + '...' }
+        Add-Step 'model' "FAILED: bad -Tiers ($shown)"
+        Stop-Promotion 18 "-Tiers must be at most 32 names of 1-32 characters [a-z0-9] (first refused: $shown)"
+    }
     # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2 adversary A4, then r2 pass A1-A5): every codex CLI on the
     # machine rewrites the shared cache, so one read per tier could pair a model from one catalogue
     # with the stamp of the next. ONE bounded resolver call (--tiers) reads the catalogue once and
@@ -360,11 +370,17 @@ if ($Model) {
     # a relative -ModelsCache still opened from -WorkDir, and all catalogue I/O under the timeout.
     $resolverArgs = $pyArgs + @($resolver, '--tiers', ($tierList -join ','))
     if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
-    $mr = Invoke-Bounded -Step 'model-tiers' -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
+    # The aggregate step is 'resolve-tiers' so it can never share a name with a 'model-<tier>' step.
+    try { $mr = Invoke-Bounded -Step 'resolve-tiers' -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs }
+    catch { Add-Step 'resolve-tiers' "FAILED: $($_.Exception.Message)"; Stop-Promotion 18 "the tier resolver could not be started: $($_.Exception.Message)" }
     # The result is read with System.Text.Json: ConvertFrom-Json turns a short enough ISO stamp into a
     # [datetime], and [string] then dropped its zone ('12/04/2026 03:25:08' in a real pin). A success
     # needs a JSON true 'ok' AND exit 0; anything else is a typed exit-18 refusal, never a throw.
-    $why = $null; $failedTier = $tierList[0]; $resolvedByTier = [ordered]@{}
+    # r2b pass 2 A1: tier rows are matched case-sensitively (an [ordered] map folds 'SOL' into 'sol'),
+    # a repeated or unrequested row is refused, each model must be a gpt-<version>-<tier> slug of ITS
+    # tier, and the stamp must be non-blank text.
+    $why = $null; $failedTier = $tierList[0]
+    $resolvedByTier = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
     # One property of a JSON object as a string (or $null when it is absent or not a JSON string).
     function Get-JsonText($Element, [string]$Name) {
         if ($Element.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
@@ -392,27 +408,33 @@ if ($Model) {
                 $errText = Get-JsonText $root 'error'
                 $why = if ($errText) { $errText } else { 'unparseable resolver output' }
             } elseif ($mr.exit -ne 0) { $why = "resolver answered ok but exited $($mr.exit) (timedOut=$($mr.timedOut))" }
-            elseif ($null -eq $stampText) { $why = 'resolver result has no fetchedAt text' }
+            elseif ([string]::IsNullOrWhiteSpace($stampText)) { $why = 'resolver result has no fetchedAt text' }
             else {
                 $modelsFetchedAt = $stampText
                 if ($null -ne $tiersEl) {
                     foreach ($entry in $tiersEl.EnumerateArray()) {
                         $t = Get-JsonText $entry 'tier'; $m = Get-JsonText $entry 'resolvedModel'
-                        if ($t -and $m) { $resolvedByTier[$t] = $m }
+                        if ($null -eq $t -or $tierList -cnotcontains $t) { $why = "resolver result names a tier that was not requested ($t)"; break }
+                        $failedTier = $t
+                        if ($resolvedByTier.ContainsKey($t)) { $why = 'resolver result names this tier twice'; break }
+                        if ($null -eq $m -or $m -cnotmatch ('\Agpt-[0-9]+(?:\.[0-9]+)*-' + [regex]::Escape($t) + '\z')) { $why = "resolver result model '$m' is not a gpt-<version>-$t slug"; break }
+                        $resolvedByTier[$t] = $m
                     }
                 }
-                foreach ($tierName in $tierList) {
-                    if (-not $resolvedByTier.Contains($tierName) -or -not $resolvedByTier[$tierName]) { $failedTier = $tierName; $why = 'resolver result names no model for this tier'; break }
+                if ($null -eq $why) {
+                    foreach ($tierName in $tierList) {
+                        if (-not $resolvedByTier.ContainsKey($tierName)) { $failedTier = $tierName; $why = 'resolver result names no model for this tier'; break }
+                    }
                 }
             }
         } finally { $tierDoc.Dispose() }
     } catch { $why = "unparseable resolver output: $($_.Exception.Message)" }
     if ($null -ne $why) {
-        Add-Step 'model-tiers' "FAILED: tier '$failedTier': $why" $mr
-        Add-Step "model-$failedTier" "FAILED: $why"
+        Add-Step 'resolve-tiers' "FAILED: tier '$failedTier': $why" $mr
+        if ($tierList -ccontains $failedTier) { Add-Step "model-$failedTier" "FAILED: $why" }
         Stop-Promotion 18 "tier '$failedTier' did not resolve: $why"
     }
-    Add-Step 'model-tiers' ("OK: " + (($tierList | ForEach-Object { '{0}={1}' -f $_, $resolvedByTier[$_] }) -join ', ')) $mr
+    Add-Step 'resolve-tiers' ("OK: " + (($tierList | ForEach-Object { '{0}={1}' -f $_, $resolvedByTier[$_] }) -join ', ')) $mr
     foreach ($tierName in $tierList) {
         $resolved = $resolvedByTier[$tierName]
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }

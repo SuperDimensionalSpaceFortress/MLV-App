@@ -3379,6 +3379,24 @@ def test_codex_resolver_degenerate_json_without_ok_field_fails_closed_with_typed
     assert q["resolvedModel"]=="unknown"
 
 
+@pytest.mark.parametrize("out", [
+    '[{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol","fetchedAt":"2026-12-04T00:00:00.123456789Z"}]',
+    '{"ok":"false","tier":"luna","resolvedModel":"gpt-6-luna"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6-luna","fetchedAt":"2026-12-04T00:00:00Z"}',
+    '{"ok":true,"tier":"sol","resolvedModel":"gpt-6.2-sol\\n","fetchedAt":"2026-12-04T00:00:00Z"}'])
+def test_codex_resolver_result_the_lane_cannot_trust_fails_closed(fixture_tree, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2b pass 2 A3): ConvertFrom-Json unwrapped a one-element array
+    # and read "false" as true, so the lane ran with a null stamp or another tier's model. The result
+    # must be a JSON object, ok must be JSON true, and resolvedModel a whole gpt-<version>-<tier> slug.
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    (fixture_tree["root"]/"resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    r=run_lane(cmd,env)
+    assert r.returncode!=0,(r.stdout,r.stderr)
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"]=="failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
+    assert q["resolvedModel"]=="unknown"
+
+
 # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 1): a REAL lane launch (an unmodified
 # $CLAUDE_EXE/$CODEX_EXE, i.e. equal to the launcher's own $REAL_CLAUDE_EXE/$REAL_CODEX_EXE
 # twin) must refuse any effort other than 'high'. prepare() always replaces $CLAUDE_EXE/
@@ -4692,7 +4710,7 @@ exit 99
 
 
 def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
-             cwd=None, work_files=None, pin_file=None):
+             cwd=None, work_files=None, pin_file=None, promoter=None):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -4709,7 +4727,7 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
     env = dict(os.environ); env.update(extra_env or {})
     env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE=write_mode,
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
-    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", PIN_VERSION,
            "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work), "-EvidenceDir", str(ev),
            "-WindowsSandbox", "elevated", "-ProbeTimeoutSec", str(probe_timeout)]
     if model:
@@ -4836,7 +4854,7 @@ def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tm
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-ModelsCache", str(cache)])
     assert code == 0, log
     resolver_steps = [s for s in step.values() if any("resolve-codex-tier.py" in str(a) for a in (s.get("argv") or []))]
-    assert [s["name"] for s in resolver_steps] == ["model-tiers"], resolver_steps
+    assert [s["name"] for s in resolver_steps] == ["resolve-tiers"], resolver_steps
     argv = resolver_steps[0]["argv"]
     assert argv[argv.index("--tiers") + 1] == "sol,luna,astra" and argv[argv.index("--cache") + 1] == str(cache), argv
     assert resolver_steps[0]["exit"] == 0 and resolver_steps[0]["timedOut"] is False, resolver_steps[0]
@@ -4847,6 +4865,45 @@ def test_codex_pin_promoter_resolves_every_tier_in_one_bounded_catalogue_read(tm
     assert copies == [] and not (tmp_path / "evidence" / "models-cache.snapshot.json").exists(), copies
     written = json.loads(pin.read_text(encoding="utf-8"))
     assert written["modelsFetchedAt"] == json.loads(cache.read_text(encoding="utf-8"))["fetched_at"]
+
+
+_NOW_STAMP = "2026-12-04T00:00:00.123456789Z"
+
+
+@pytest.mark.parametrize("out", [
+    # a row for 'SOL' (an [ordered] map folded it into sol) carrying a luna model
+    '{"ok":true,"tiers":[{"tier":"SOL","resolvedModel":"gpt-6-luna"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    # a blank stamp
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"}],"fetchedAt":" "}',
+    # another tier's model for sol
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6-luna"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"}],"fetchedAt":"%s"}' % _NOW_STAMP,
+    # a second sol row overwriting the first
+    '{"ok":true,"tiers":[{"tier":"sol","resolvedModel":"gpt-6.2-sol"},{"tier":"luna","resolvedModel":"gpt-6-luna"},'
+    '{"tier":"astra","resolvedModel":"gpt-6.2-astra"},{"tier":"sol","resolvedModel":"gpt-5-sol"}],"fetchedAt":"%s"}' % _NOW_STAMP])
+def test_codex_pin_promoter_refuses_a_tier_result_it_cannot_bind(tmp_path, out):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1 r2b (r2b pass 2 A1): each requested tier must bind, case-sensitively
+    # and once, to a gpt-<version>-<tier> model of ITS tier, with a non-blank catalogue stamp.
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    shutil.copyfile(PROMOTER, copy_dir / PROMOTER.name)
+    (copy_dir / "resolve-codex-tier.py").write_text("import sys\nsys.stdout.write(%r)\n" % out, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / PROMOTER.name)
+    assert code == 18, log
+    assert step["resolve-tiers"]["outcome"].startswith("FAILED"), step["resolve-tiers"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+@pytest.mark.parametrize("tiers", ["SOL", "a" * 33, "sol,lu na", ",".join("t%d" % i for i in range(33))])
+def test_codex_pin_promoter_refuses_a_tier_list_outside_the_resolver_grammar(tmp_path, tiers):
+    # r2b pass 2 A2: the tiers travel as ONE --tiers argument, so the list is bounded (at most 32 names
+    # of [a-z0-9]{1,32}) and refused as a typed exit 18 before any resolver launch, never left to a
+    # Process.Start throw on an over-long command line.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-Tiers", tiers])
+    assert code == 18, log
+    assert step["model"]["outcome"].startswith("FAILED: bad -Tiers"), step["model"]
+    assert "resolve-tiers" not in step and not pin.exists()
 
 
 def test_codex_pin_promoter_reads_a_relative_models_cache_from_the_work_dir(tmp_path):
