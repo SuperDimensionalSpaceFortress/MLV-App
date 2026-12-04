@@ -488,6 +488,15 @@ try {
             [void]$entries.Add((Add-PacketFileEntry -Zip $zip -RelativePath ([string]$heldEntry.Key) -Bytes $heldEntry.Value))
         }
         $sortedEntries = @($entries | Sort-Object relativePath)
+        # r18 (adversary 34750aa4 A1): the manifest names the packet file that carries each of this run's two reports (the entry whose bytes ARE this run's), so the importer never goes by a default name an
+        # old report may have. $null = the report was written outside the run folder and is not in the packet.
+        foreach ($reportPair in @(@($markdownArtifact, $summarizerResult.markdownBytes), @($jsonArtifact, $summarizerResult.jsonBytes))) {
+            $packetName = $null
+            foreach ($heldEntry in $heldBytes.GetEnumerator()) {
+                if ($null -eq $packetName -and [object]::ReferenceEquals($heldEntry.Value, $reportPair[1])) { $packetName = [string]$heldEntry.Key }
+            }
+            Add-Member -InputObject $reportPair[0] -NotePropertyName relativePath -NotePropertyValue $packetName
+        }
 
         $manifest = [ordered]@{
             schema = "mlvapp-local-cuda-proof-packet.v1"

@@ -2636,14 +2636,10 @@ class EnvelopePreemptR1ResidueTests(_Probe):
         match = re.search(r"(?m)^\$speedHashBound = .*$", text)
         self.assertIsNotNone(match)
         line = match.group(0)
-        # sol 5add23cf A9: the spelling of the report's name is compared the way the volume compares names (the importer opened the file by that name), so the line is run with its own comparison
-        comparison = re.search(r"(?m)^\$nameComparison = .*$", text)
-        self.assertIsNotNone(comparison)
-        # (sol 5add23cf A8: the comparison is asked of the volume the opened report sits on, so the line runs beside a real proof-report.json in this test's own temp directory)
-        probe_file = self.tmp / "proof-report.json"
-        probe_file.write_text("{}", encoding="utf-8")
-        line = f"$proofReportJsonPath = '{probe_file}'\n" + comparison.group(0) + "\n" + line
-        case_insensitive_volume = os.name == "nt"
+        # r18 (adversary 34750aa4 A1): the report's name is the one the manifest's proofReport entry gave, compared letter for letter with the listed name (no default name, no volume question)
+        self.assertNotIn('"proof-report.json"', text)
+        self.assertNotIn("$nameComparison", text)
+        line = "$proofReportName = 'proof-report.json'\n" + line
         # sol c29f8dc1 A3 (importer sibling): the hash the manifest check verified (actualSha256) must be the hash of the bytes that were parsed ($proofReportJudgedSha256); a report replaced between the
         # read and the hash verifies a different file than the one judged. HASH_OF_OTHER_BYTES / NOTHING_JUDGED fail on c29f8dc1, which bound the check to the path alone.
         cases = {
@@ -2656,8 +2652,8 @@ class EnvelopePreemptR1ResidueTests(_Probe):
             "FAILED_IMPORT": ("1", "@([pscustomobject]@{ ok = $true; relativePath = 'proof-report.json'; actualSha256 = 'ab12' })", "'AB12'"),
             "HASH_OF_OTHER_BYTES": ("0", "@([pscustomobject]@{ ok = $true; relativePath = 'proof-report.json'; actualSha256 = 'ff00' })", "'AB12'"),
             "NOTHING_JUDGED": ("0", "@([pscustomobject]@{ ok = $true; relativePath = 'proof-report.json'; actualSha256 = 'ab12' })", "$null"),
-            # sol 5add23cf A9: the genuine report of a packet built with -ReportPath ...\Proof-Report.md is listed as Proof-Report.json; a different file never gains the authority
-            "GENUINE_CASE_VARIANT": ("0", "@([pscustomobject]@{ ok = $true; relativePath = 'Proof-Report.json'; actualSha256 = 'ab12' })", "'AB12'"),
+            # sol 5add23cf A9 (the genuine Proof-Report.json) is held end to end by test_r3_sol_5add23cf_a9_...: there the entry names it Proof-Report.json too. Listed in another case than the entry names = another file
+            "CASE_VARIANT": ("0", "@([pscustomobject]@{ ok = $true; relativePath = 'Proof-Report.json'; actualSha256 = 'ab12' })", "'AB12'"),
             "SUFFIXED": ("0", "@([pscustomobject]@{ ok = $true; relativePath = 'proof-report.json.bak'; actualSha256 = 'ab12' })", "'AB12'"),
             "BELOW_A_FOLDER": ("0", "@([pscustomobject]@{ ok = $true; relativePath = 'old/proof-report.json'; actualSha256 = 'ab12' })", "'AB12'"),
         }
@@ -2666,8 +2662,8 @@ class EnvelopePreemptR1ResidueTests(_Probe):
             body += (f"$failures = [System.Collections.Generic.List[string]]::new(); if ({failures} -gt 0) {{ $failures.Add('x') }}\n"
                      f"$fileChecks = {checks}\n$proofReportJudgedSha256 = {judged}\n{line}\nWrite-Host ('{label}=' + $speedHashBound)\n")
         out = dict(item.split("=", 1) for item in self.ok(body).split())
-        self.assertEqual(out, {"VERIFIED": "True", "NO_CHECKS": "False", "OTHER_FILE": "False", "OTHER_CASE": str(case_insensitive_volume), "HASH_WRONG": "False", "FAILED_IMPORT": "False",
-                               "HASH_OF_OTHER_BYTES": "False", "NOTHING_JUDGED": "False", "GENUINE_CASE_VARIANT": str(case_insensitive_volume), "SUFFIXED": "False", "BELOW_A_FOLDER": "False"})
+        self.assertEqual(out, {"VERIFIED": "True", "NO_CHECKS": "False", "OTHER_FILE": "False", "OTHER_CASE": "False", "HASH_WRONG": "False", "FAILED_IMPORT": "False",
+                               "HASH_OF_OTHER_BYTES": "False", "NOTHING_JUDGED": "False", "CASE_VARIANT": "False", "SUFFIXED": "False", "BELOW_A_FOLDER": "False"})
 
     def test_p2_a5_the_packager_launches_its_summarizer_by_a_path_and_a_name_that_exist_on_linux(self) -> None:
         # hosted run 45786756378 (ubuntu shard 3/4): Invoke-ProofSummarizer joined "tools\profiling\summarize-local-cuda-proof.ps1" (one file name on Linux, so "Proof summarizer not
@@ -3725,6 +3721,179 @@ class EnvelopePreemptR1ResidueTests(_Probe):
                      "(Get-FpsPairVerdict -Baseline (Get-FpsArmFromLegRecord $leg) -Candidate 'LIGHT').allowed)\n")
         out = dict(line.split("=", 1) for line in self.ok(body).split())
         self.assertEqual(out, {**{label: "LIGHT|LIGHT|True" for label in good}, **{label: "UNKNOWN|UNKNOWN|False" for label in bad}})
+
+    # ---- r18 (adversary 34750aa4 A1): the importer judges the report the manifest's own proofReport entry names, never another file that has the default name ----
+
+    # A FAKE_SUMMARIZER whose JSON report is the CURRENT proof's failure (the packet under test holds a stale approved report beside it)
+    FAILED_SUMMARIZER = FAKE_SUMMARIZER.replace("status = 'QUOTABLE_PASS'", "status = 'NOT_QUOTABLE'").replace("speed = $true", "speed = $false").replace("[ordered]@{ status = 'PASS' }", "[ordered]@{ status = 'REFUSED' }")
+    STALE_REPORT = {"schema": "mlvapp-local-cuda-proof-report.v1", "status": "QUOTABLE_PASS", "claimAuthority": {"speed": True}, "playbackSpeed": {"status": "PASS"}, "topLevelStatus": "success",
+                    "blockers": [], "warnings": [], "diagnostics": []}
+
+    def _import_raw(self, repo: Path, packet: Path, destination: str, *args: str) -> tuple[int, dict]:
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.IMPORTER), "-RepoRoot", str(repo), "-PacketPath", str(packet),
+                               "-DestinationRoot", str(self.tmp / destination), "-AllowRepoHeadMismatch", *args], capture_output=True, text=True, creationflags=_NO_WINDOW)
+        self.assertTrue(proc.stdout.strip().startswith("{"), proc.stdout + proc.stderr)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def _rewrite_packet(self, source: Path, target: Path, edit=None, replace: dict | None = None, raw_manifest=None) -> Path:
+        # a copy of a packet whose manifest was edited (edit(manifest) in place, or raw_manifest(text) -> text) and whose members were replaced ({name: bytes}; None removes it, a new name is added)
+        import zipfile
+        target.parent.mkdir(parents=True, exist_ok=True)
+        manifest_name = "local-cuda-proof-packet-manifest.json"
+        with zipfile.ZipFile(source) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        manifest = json.loads(members[manifest_name].decode("utf-8-sig"))
+        if edit is not None:
+            edit(manifest)
+        text = json.dumps(manifest)
+        members[manifest_name] = (raw_manifest(text) if raw_manifest is not None else text).encode("utf-8")
+        for name, data in (replace or {}).items():
+            if data is None:
+                members.pop(name)
+            else:
+                members[name] = data
+        with zipfile.ZipFile(target, "w") as archive:
+            for name, data in members.items():
+                archive.writestr(name, data)
+        return target
+
+    @requires_pwsh
+    def test_r18_34750aa4_a1_a_stale_default_report_beside_a_custom_one_is_never_the_imported_authority(self) -> None:
+        # adversary 34750aa4 A1 (input): a run folder with a FAILED current proof and an old approved proof-report.json; packaged with -ReportPath <run>\custom.md and imported -StrictQuotable. The packet
+        # carries (and hash-lists) the stale proof-report.json beside the fresh custom.json, and the importer read the default name: speedHashBound and speedQuotable were true for a failed run.
+        repo, run, _ = self._pkg_fixture()
+        (repo / "tools" / "profiling" / "summarize-local-cuda-proof.ps1").write_text(self.FAILED_SUMMARIZER, encoding="utf-8")
+        (run / "summary.json").write_text(json.dumps({"schema": "mlvapp-local-cuda-playback-dng-smoke.v1", "status": "failed", "dryRun": False, "capturedAtUtc": "2026-12-03T12:00:00Z",
+                                                      "host": {"name": "Dell"}, "failures": ["current proof failed"], "warnings": [], "proof": {}}), encoding="utf-8")
+        (run / "proof-report.json").write_text(json.dumps(self.STALE_REPORT), encoding="utf-8")
+        packet = self.tmp / "out" / "packet.zip"
+        proc = self._package(repo, "-RunRoot", str(run), "-ReportPath", str(run / "custom.md"), "-PacketPath", str(packet))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        manifest = json.loads(proc.stdout)
+        self.assertLessEqual({"custom.json", "proof-report.json"}, {e["relativePath"] for e in manifest["files"]}, "the fixture must carry both reports, or this case proves nothing")
+        code, imported = self._import_raw(repo, packet, "strict", "-StrictQuotable")
+        self.assertEqual((code, imported["status"]), (1, "failed"), imported)
+        self.assertEqual((imported["proofReport"]["status"], imported["proofReport"]["speedQuotable"], imported["proofReport"]["speedHashBound"]), ("NOT_QUOTABLE", False, False), imported["proofReport"])
+        self.assertEqual(Path(imported["proofReport"]["path"]).name, "custom.json")
+        # without -StrictQuotable the same packet imports as a diagnostic one: the CURRENT report, bound, and no speed claim
+        code, imported = self._import_raw(repo, packet, "plain")
+        self.assertEqual((code, imported["proofReport"]["status"], imported["proofReport"]["speedHashBound"], imported["proofReport"]["speedQuotable"]), (0, "NOT_QUOTABLE", True, False), imported)
+
+    @requires_pwsh
+    def test_r18_34750aa4_a1_the_report_is_named_by_the_manifest_entry_under_any_name(self) -> None:
+        # controls: the default name, a custom name, a name in a sub folder and a name equal to a dictionary member all stay quotable for a genuine report, and the default-named twin is not needed
+        repo, run, _ = self._pkg_fixture()
+        for index, relative in enumerate(("proof-report.json", "custom.json", "reports/deep.json", "Keys.json")):
+            with self.subTest(relative):
+                report = (run / relative).with_suffix(".md")
+                packet = self.tmp / "out" / f"named-{index}.zip"
+                proc = self._package(repo, "-RunRoot", str(run), "-ReportPath", str(report), "-PacketPath", str(packet))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                entry = json.loads(proc.stdout)["proofReport"]
+                self.assertEqual((entry["json"]["relativePath"], entry["markdown"]["relativePath"]), (relative, str(Path(relative).with_suffix(".md").as_posix())))
+                code, imported = self._import_raw(repo, packet, f"named-{index}", "-StrictQuotable")
+                self.assertEqual((code, imported["status"], imported["proofReport"]["speedHashBound"], imported["proofReport"]["speedQuotable"], imported["warnings"]), (0, "imported", True, True, []), imported)
+                for made in (run / relative, report):
+                    made.unlink()
+
+    @requires_pwsh
+    def test_r18_34750aa4_a1_a_manifest_whose_report_entry_is_missing_ambiguous_or_unmatched_is_a_typed_refusal(self) -> None:
+        repo, run, _ = self._pkg_fixture()
+        good = self.tmp / "out" / "good.zip"
+        proc = self._package(repo, "-RunRoot", str(run), "-PacketPath", str(good))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        import hashlib
+        stale = json.dumps(self.STALE_REPORT).encode("utf-8")
+
+        def drop_entry(m): m["proofReport"].pop("json")
+        def drop_section(m): m.pop("proofReport")
+        def null_name(m): m["proofReport"]["json"]["relativePath"] = None
+        def list_name(m): m["proofReport"]["json"]["relativePath"] = ["proof-report.json", "summary.json"]
+        def one_item_list_name(m): m["proofReport"]["json"]["relativePath"] = ["proof-report.json"]
+        def two_entries(m): m["proofReport"]["json"] = [m["proofReport"]["json"], dict(m["proofReport"]["json"])]
+        def one_item_entry(m): m["proofReport"]["json"] = [m["proofReport"]["json"]]
+        def one_item_section(m): m["proofReport"] = [m["proofReport"]]
+        def unlisted(m): m["proofReport"]["json"]["relativePath"] = "nowhere.json"
+        def listed_twice(m): m["files"].append(dict(next(e for e in m["files"] if e["relativePath"] == "proof-report.json")))
+        def other_case(m): m["proofReport"]["json"]["relativePath"] = "PROOF-REPORT.json"
+        def climbing(m):
+            m["files"].append({"relativePath": "../outside.json", "length": len(stale), "sha256": hashlib.sha256(stale).hexdigest()})
+            m["proofReport"]["json"].update(relativePath="../outside.json", sha256=hashlib.sha256(stale).hexdigest())
+        def reserved(m):
+            m["files"].append({"relativePath": "import-summary.json", "length": len(stale), "sha256": hashlib.sha256(stale).hexdigest()})
+            m["proofReport"]["json"].update(relativePath="import-summary.json", sha256=hashlib.sha256(stale).hexdigest())
+        def no_hash(m): m["proofReport"]["json"].pop("sha256")
+        def other_hash(m): m["proofReport"]["json"]["sha256"] = "0" * 64
+        def relisted(m):
+            # the files list hashes the swapped bytes, so only the entry's own hash can tell
+            next(e for e in m["files"] if e["relativePath"] == "proof-report.json")["sha256"] = hashlib.sha256(stale).hexdigest()
+
+        cases = {
+            "no-json-entry": (drop_entry, None, None, "PROOF_REPORT_ENTRY_MISSING"),
+            "no-section": (drop_section, None, None, "PROOF_REPORT_ENTRY_MISSING"),
+            "null-name": (null_name, None, None, "PROOF_REPORT_ENTRY_MISSING"),
+            "unlisted-name": (unlisted, None, None, "PROOF_REPORT_ENTRY_MISSING"),
+            "other-case-name": (other_case, None, None, "PROOF_REPORT_ENTRY_MISSING"),
+            "two-names": (list_name, None, None, "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "one-name-in-a-list": (one_item_list_name, None, None, "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "two-entries": (two_entries, None, None, "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "one-entry-in-a-list": (one_item_entry, None, None, "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "one-section-in-a-list": (one_item_section, None, None, "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "listed-twice": (listed_twice, None, None, "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "repeated-key": (None, None, lambda text: text[:-1] + ', "proofReport": ' + json.dumps({"json": {"relativePath": "proof-report.json", "sha256": "0" * 64}}) + "}", "PROOF_REPORT_ENTRY_AMBIGUOUS"),
+            "outside-the-packet": (climbing, None, None, "PROOF_REPORT_ENTRY_OUTSIDE"),
+            "the-import-summary-name": (reserved, {"import-summary.json": stale}, None, "PROOF_REPORT_ENTRY_RESERVED"),
+            "file-absent": (None, {"proof-report.json": None}, None, "PROOF_REPORT_FILE_MISSING"),
+            "no-hash": (no_hash, None, None, "PROOF_REPORT_HASH_MISMATCH"),
+            "other-hash": (other_hash, None, None, "PROOF_REPORT_HASH_MISMATCH"),
+            "bytes-swapped": (None, {"proof-report.json": stale}, None, "PROOF_REPORT_HASH_MISMATCH"),
+            "bytes-swapped-and-relisted": (relisted, {"proof-report.json": stale}, None, "PROOF_REPORT_HASH_MISMATCH"),
+        }
+        for label, (edit, replace, raw, code_name) in cases.items():
+            with self.subTest(label):
+                packet = self._rewrite_packet(good, self.tmp / "bad" / f"{label}.zip", edit, replace, raw)
+                code, imported = self._import_raw(repo, packet, "refused")
+                self.assertEqual((code, imported["status"]), (1, "failed"), imported)
+                self.assertTrue(any(f.startswith(code_name + ":") for f in imported["failures"]), (code_name, imported["failures"]))
+                self.assertIsNone(imported["proofReport"], "a refused report is not judged")
+        # control: the same rewrite with no edit stays quotable, so every refusal above is its own edit's
+        code, imported = self._import_raw(repo, self._rewrite_packet(good, self.tmp / "bad" / "control.zip"), "control", "-StrictQuotable")
+        self.assertEqual((code, imported["proofReport"]["speedQuotable"]), (0, True), imported)
+
+    @requires_pwsh
+    def test_r18_34750aa4_a1_a_report_outside_the_run_folder_never_lets_a_stale_one_in_and_an_older_packet_still_imports(self) -> None:
+        repo, run, _ = self._pkg_fixture()
+        # a report written outside the run folder is not in the packet: its entry has no name, and the stale proof-report.json inside is not taken for it
+        (run / "proof-report.json").write_text(json.dumps(self.STALE_REPORT), encoding="utf-8")
+        packet = self.tmp / "out" / "outside.zip"
+        proc = self._package(repo, "-RunRoot", str(run), "-ReportPath", str(self.tmp / "elsewhere" / "custom.md"), "-PacketPath", str(packet))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNone(json.loads(proc.stdout)["proofReport"]["json"]["relativePath"])
+        code, imported = self._import_raw(repo, packet, "outside", "-StrictQuotable")
+        self.assertEqual((code, imported["status"], imported["proofReport"]), (1, "failed", None), imported)
+        self.assertTrue(any(f.startswith("PROOF_REPORT_ENTRY_MISSING:") for f in imported["failures"]), imported["failures"])
+        # a packet from before the entry had relativePath: the name is the entry's own path below the recorded run root, and its hash still decides
+        (run / "proof-report.json").unlink()
+        good = self.tmp / "out" / "good.zip"
+        proc = self._package(repo, "-RunRoot", str(run), "-PacketPath", str(good))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        def older(m):
+            for kind in ("json", "markdown"):
+                m["proofReport"][kind].pop("relativePath")
+        def older_elsewhere(m):
+            older(m)
+            m["proofReport"]["json"]["path"] = str(self.tmp / "elsewhere" / "proof-report.json")
+        def older_windows(m):
+            # a packet made on Windows, read on any platform
+            older(m)
+            m["outputs"]["runRoot"] = "C:\\Proof\\Run"
+            m["proofReport"]["json"]["path"] = "C:\\Proof\\Run\\proof-report.json"
+            m["proofReport"]["markdown"]["path"] = "C:\\Proof\\Run\\proof-report.md"
+        for label, edit, want in (("older", older, (0, True)), ("older-windows", older_windows, (0, True)), ("older-elsewhere", older_elsewhere, (1, None))):
+            with self.subTest(label):
+                code, imported = self._import_raw(repo, self._rewrite_packet(good, self.tmp / "old" / f"{label}.zip", edit), label)
+                self.assertEqual((code, (imported["proofReport"] or {}).get("speedQuotable")), want, imported)
 
 
 if __name__ == "__main__":
