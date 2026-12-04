@@ -59,7 +59,8 @@ def parts_over_budget(load_millis: list[int]) -> list[int]:
     load_millis = list(load_millis)
     if not all(plan._is_whole(millis) for millis in load_millis):
         raise ValueError(f"part loads must be whole milliseconds: {load_millis!r}")
-    return [part for part, millis in enumerate(load_millis, start=1) if millis > PART_BUDGET_SECONDS * 1000]
+    # int(): an int subclass cannot answer the comparison its own way (pass 5 A4).
+    return [part for part, millis in enumerate(load_millis, start=1) if int(millis) > PART_BUDGET_SECONDS * 1000]
 
 
 def _read_workflow() -> str:
@@ -1133,6 +1134,23 @@ class PartJobStructureTests(unittest.TestCase):
         for bad in ({1: PART_BUDGET_SECONDS * 1000 + 1}, {PART_BUDGET_SECONDS * 1000 + 1}, "1"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parts_over_budget(bad)
+
+        # pass 5 A4: an int subclass answering `>` its own way is still priced by its value.
+        class NeverGreater(int):
+            def __gt__(self, other: object) -> bool:
+                return False
+
+        self.assertEqual(parts_over_budget([NeverGreater(PART_BUDGET_SECONDS * 1000 + 1)]), [1])
+
+    def test_a_comment_inside_a_keyed_block_is_not_a_child(self) -> None:
+        # pass 5 A2: a nine-space comment right under `with:` or `run: |` refused the real job.
+        for anchor in ("        with:\n          name: windows-product-oracles", "        run: |\n          $env:PATH"):
+            key, child = anchor.split("\n", 1)
+            self.assertIn(anchor, self.part_job)
+            with self.subTest(anchor=key):
+                job = self.part_job.replace(anchor, key + "\n         # note\n" + child, 1)
+                self.assertNotEqual(job, self.part_job)
+                self.assertFalse(self._refused(job))
 
     def _upload_step(self) -> str:
         start = self.part_job.index("      - name: Upload pipeline crash forensics\n")

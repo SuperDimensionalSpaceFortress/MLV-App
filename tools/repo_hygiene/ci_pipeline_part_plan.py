@@ -291,6 +291,8 @@ def _direct_children(body: list[str], key_index: int, child_indent: int) -> list
     """
     span = []
     for k in range(key_index + 1, len(body)):
+        if _is_comment(body[k]):
+            continue  # pass 5 A2: a comment at any depth neither ends the span nor sets its depth
         if _indent(body[k]) < child_indent:
             if _indent(body[k]) > _indent(body[key_index]):
                 return []
