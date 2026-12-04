@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <climits>
 #include <cmath>
 #include <string>
 #ifdef _WIN32
@@ -232,6 +233,159 @@ __global__ void k_border_cols(const uint32_t* __restrict raw32,
         interp[x + y*W] = raw32[(x-2) + (y-2)*W];
         native[x + y*W] = raw32[(x-2) + y*W];
     }
+}
+
+/* ===================================================================== *
+ *  STAGE 3 (interp_method 0): AMaZE edge stages, round 1 hybrid         *
+ *  (DUALISO-GPU-AMAZE-RECON-CUDA-1). The CPU runs the AMaZE demosaic    *
+ *  (dualiso.c amaze_plane_stage) and hands the clamped planes over via  *
+ *  igpu_recon_set_amaze_frame; these kernels are amaze_interpolate's    *
+ *  gray / edge-direction / edge-interp, ported verbatim from            *
+ *  tools/gpu/cuda_recon_amaze_parity.cu (0 LSB vs the oracle). The only *
+ *  edits: W/H/stride are kernel args, the dark-row fullres test reads a *
+ *  host-built u8 mask (fullres_curve DOUBLE > 0.8), and k_amaze_interp  *
+ *  covers exactly the CPU's pairwise x loop (x0 even, 2 <= x0 < w-2,    *
+ *  x0 and x0+1), which reaches x = w-2 when w is odd.                   *
+ * ===================================================================== */
+struct AmazeXY { int x, y; };
+struct AmazeDir { AmazeXY ack, a, b, bck; };
+/* edge_directions[] (dualiso.c), y multiplied by s at use. */
+__device__ __constant__ AmazeDir d_amaze_edge[11] = {
+    { {-4,2}, {-2,1}, { 4,-2}, { 6,-3} },
+    { {-3,2}, {-1,1}, { 3,-2}, { 4,-3} },
+    { {-2,2}, {-1,1}, { 2,-2}, { 3,-3} },
+    { {-1,2}, {-1,1}, { 1,-2}, { 2,-3} },
+    { {-1,2}, { 0,1}, { 1,-2}, { 1,-3} },
+    { { 0,2}, { 0,1}, { 0,-2}, { 0,-3} },
+    { { 1,2}, { 0,1}, {-1,-2}, {-1,-3} },
+    { { 1,2}, { 1,1}, {-1,-2}, {-2,-3} },
+    { { 2,2}, { 1,1}, {-2,-2}, {-3,-3} },
+    { { 3,2}, { 1,1}, {-3,-2}, {-4,-3} },
+    { { 4,2}, { 2,1}, {-4,-2}, {-6,-3} },
+};
+#define AMAZE_NDIR 11
+#define AMAZE_D0   (AMAZE_NDIR/2)   /* 5, vertical */
+
+/* gray[x+y*w] = green[sq[y]][x]/2 + red[sq[y]][x]/4 + blue[sq[y]][x]/4, float, left to right,
+ * truncated to uint32 (the planes are clamped to [0, 0xFFFFF], so the sum is >= 0). */
+__global__ void k_amaze_gray(uint32_t* __restrict gray,
+                             const float* __restrict red,
+                             const float* __restrict green,
+                             const float* __restrict blue,
+                             const int* __restrict squeezed,
+                             int W, int H, int stride)
+{
+    int x = blockIdx.x*blockDim.x + threadIdx.x;
+    int y = blockIdx.y*blockDim.y + threadIdx.y;
+    if (x>=W || y>=H) return;
+    size_t p = (size_t)squeezed[y]*(size_t)stride + (size_t)x;
+    float g = __fmul_rn(green[p], 0.5f);
+    float r = __fmul_rn(red[p],   0.25f);
+    float b = __fmul_rn(blue[p],  0.25f);
+    float sum = __fadd_rn(__fadd_rn(g, r), b);
+    gray[(size_t)x + (size_t)y*W] = (uint32_t)sum;
+}
+
+/* edge direction over y in [5,H-5), x in [5,W-5); the rest keeps d0 (the caller fills d0 first).
+ * Gray reads use the CPU's flat index x+dx + (y+dy)*w, which wraps across row ends. */
+__global__ void k_amaze_edgedir(uint8_t* __restrict edge_dir,
+                                const uint32_t* __restrict gray,
+                                const uint32_t* __restrict raw32,
+                                const int* __restrict raw2ev,
+                                const uint8_t* __restrict fullres_mask,
+                                int W, int H)
+{
+    int x = 5 + blockIdx.x*blockDim.x + threadIdx.x;
+    int y = 5 + blockIdx.y*blockDim.y + threadIdx.y;
+    if (x>=W-5 || y>=H-5) return;
+
+    const int s = (d_is_bright[y&3] == d_is_bright[(y+1)&3]) ? -1 : 1;
+    const int bright_row = d_is_bright[y&3];
+    const uint32_t raw = raw32[(size_t)x + (size_t)y*W];
+
+    int e_best = INT_MAX;
+    int d_best = AMAZE_D0;
+    int dmin = 0, dmax = AMAZE_NDIR - 1;
+    const int search_area = 5;
+
+    if (!bright_row) {
+        if (fullres_mask[raw]) { dmin = AMAZE_D0; dmax = AMAZE_D0; }
+    } else if (raw < (unsigned)d_white_darkened) {
+        dmin = AMAZE_D0; dmax = AMAZE_D0;
+    }
+
+    if (dmin == dmax) {
+        d_best = dmin;
+    } else {
+        for (int d=dmin; d<=dmax; d++) {
+            int e = 0;
+            for (int j=-search_area; j<=search_area; j++) {
+                const long long i1 = (long long)(x + d_amaze_edge[d].ack.x + j) + (long long)(y + d_amaze_edge[d].ack.y*s)*W;
+                const long long i2 = (long long)(x + d_amaze_edge[d].a.x   + j) + (long long)(y + d_amaze_edge[d].a.y*s)*W;
+                const long long i3 = (long long)(x + d_amaze_edge[d].b.x   + j) + (long long)(y + d_amaze_edge[d].b.y*s)*W;
+                const long long i4 = (long long)(x + d_amaze_edge[d].bck.x + j) + (long long)(y + d_amaze_edge[d].bck.y*s)*W;
+                const int p1 = raw2ev[gray[i1]];
+                const int p2 = raw2ev[gray[i2]];
+                const int p3 = raw2ev[gray[i3]];
+                const int p4 = raw2ev[gray[i4]];
+                e += iabs_(p1-p2) + iabs_(p2-p3) + iabs_(p3-p4);
+            }
+            e += iabs_(d - AMAZE_D0) * (EV_RESOLUTION/8);
+            if (e < e_best) { e_best = e; d_best = d; }
+        }
+    }
+    edge_dir[(size_t)x + (size_t)y*W] = (uint8_t)d_best;
+}
+
+__device__ static inline int amaze_edge_interp(const float* __restrict plane, int stride,
+                                               const int* __restrict squeezed,
+                                               const int* __restrict raw2ev,
+                                               int dir, int x, int y, int s)
+{
+    const int dxa = d_amaze_edge[dir].a.x;
+    const int dya = d_amaze_edge[dir].a.y * s;
+    const int pa = icoerce((int)plane[(size_t)squeezed[y+dya]*(size_t)stride + (size_t)(x+dxa)], 0, 0xFFFFF);
+    const int dxb = d_amaze_edge[dir].b.x;
+    const int dyb = d_amaze_edge[dir].b.y * s;
+    const int pb = icoerce((int)plane[(size_t)squeezed[y+dyb]*(size_t)stride + (size_t)(x+dxb)], 0, 0xFFFFF);
+    return (raw2ev[pa]*2 + raw2ev[pb]) / 3;
+}
+
+__global__ void k_amaze_interp(uint32_t* __restrict dark, uint32_t* __restrict bright,
+                               const uint32_t* __restrict raw32,
+                               const float* __restrict red,
+                               const float* __restrict green,
+                               const float* __restrict blue,
+                               const int* __restrict squeezed,
+                               const uint8_t* __restrict edge_dir,
+                               const int* __restrict raw2ev,
+                               const int* __restrict ev2raw,
+                               int W, int H, int stride)
+{
+    const int x = blockIdx.x*blockDim.x + threadIdx.x;
+    const int y = blockIdx.y*blockDim.y + threadIdx.y;
+    if (y<2 || y>=H-2) return;
+    const int x0 = x & ~1;                 /* the CPU loop's pair start */
+    if (x0<2 || x0>=W-2 || x>=W) return;
+
+    const int bright_row = d_is_bright[y&3];
+    uint32_t* native = bright_row ? bright : dark;
+    uint32_t* interp = bright_row ? dark   : bright;
+    const int is_rg = (y % 2 == 0);
+    const int s = (d_is_bright[y&3] == d_is_bright[(y+1)&3]) ? -1 : 1;
+
+    const float* plane = is_rg ? ((x%2==0) ? red   : green)
+                               : ((x%2==0) ? green : blue);
+    const int dir = edge_dir[(size_t)x + (size_t)y*W];
+    const int dirp = imin(dir+1, AMAZE_NDIR-1);
+    const int dirm = imax(dir-1, 0);
+
+    const int pi0 = amaze_edge_interp(plane, stride, squeezed, raw2ev, dir,  x, y, s);
+    const int pip = amaze_edge_interp(plane, stride, squeezed, raw2ev, dirp, x, y, s);
+    const int pim = amaze_edge_interp(plane, stride, squeezed, raw2ev, dirm, x, y, s);
+
+    interp[(size_t)x + (size_t)y*W] = ev2raw[(2*pi0+pip+pim)/4];
+    native[(size_t)x + (size_t)y*W] = raw32[(size_t)x + (size_t)y*W];
 }
 
 /* STAGE 5: fullres_reconstruction */
@@ -1146,6 +1300,22 @@ struct igpu_recon_backend {
     uint64_t clip_allocated_bytes;
     uint64_t chroma_tmp_allocated_bytes;
 
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: AMaZE round-1 buffers, allocated lazily by
+     * igpu_recon_set_amaze_frame, freed with the clip buffers. amaze_frame_ready is the
+     * one-shot flag: set by a successful set_amaze_frame, cleared by every run. */
+    float    *d_amaze_red, *d_amaze_green, *d_amaze_blue;
+    int      *d_amaze_squeezed;
+    uint8_t  *d_amaze_mask;
+    uint32_t *d_amaze_gray;
+    uint8_t  *d_amaze_edge;
+    size_t   amaze_plane_cells;      /* capacity of each plane buffer, in floats */
+    int      amaze_stride;
+    int      amaze_rows;
+    int      amaze_mask_valid;
+    uint64_t amaze_mask_generation;
+    int      amaze_frame_ready;
+    uint64_t amaze_allocated_bytes;
+
     /* device LUTs (uploaded once on set_luts) */
     int      *dd_raw2ev, *dd_ev2raw;     /* ev2raw is BASE; origin = +EV2RAW_ORIGIN */
     double   *dd_mix, *dd_frc_f, *dd_frc_d;
@@ -1427,6 +1597,26 @@ static void free_clip_buffers(igpu_recon_backend* b) {
     b->d_chroma_tmp=NULL;
     b->clip_allocated_bytes = 0;
     b->chroma_tmp_allocated_bytes = 0;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1 */
+    if (b->d_amaze_red)      cudaFree(b->d_amaze_red);
+    if (b->d_amaze_green)    cudaFree(b->d_amaze_green);
+    if (b->d_amaze_blue)     cudaFree(b->d_amaze_blue);
+    if (b->d_amaze_squeezed) cudaFree(b->d_amaze_squeezed);
+    if (b->d_amaze_mask)     cudaFree(b->d_amaze_mask);
+    if (b->d_amaze_gray)     cudaFree(b->d_amaze_gray);
+    if (b->d_amaze_edge)     cudaFree(b->d_amaze_edge);
+    b->d_amaze_red=b->d_amaze_green=b->d_amaze_blue=NULL;
+    b->d_amaze_squeezed=NULL;
+    b->d_amaze_mask=NULL;
+    b->d_amaze_gray=NULL;
+    b->d_amaze_edge=NULL;
+    b->amaze_plane_cells = 0;
+    b->amaze_stride = 0;
+    b->amaze_rows = 0;
+    b->amaze_mask_valid = 0;
+    b->amaze_mask_generation = 0;
+    b->amaze_frame_ready = 0;
+    b->amaze_allocated_bytes = 0;
 }
 
 static void reset_preupload_slots(igpu_recon_backend* b, int release_storage)
@@ -1513,6 +1703,18 @@ static void free_retained_device_outputs(igpu_recon_backend* b) {
         b->retained_device_output_height[i] = 0;
     }
     b->retained_device_output_allocated_bytes = 0;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3: the bytes of the LUT buffers that exist now. */
+static uint64_t lut_live_bytes(const igpu_recon_backend* b) {
+    uint64_t s = 0;
+    if (b->dd_raw2ev)  s += (uint64_t)RAW2EV_COUNT * sizeof(int);
+    if (b->dd_ev2raw)  s += (uint64_t)EV2RAW_COUNT * sizeof(int);
+    if (b->dd_mix)     s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->dd_frc_f)   s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->dd_frc_d)   s += (uint64_t)RAW2EV_COUNT * sizeof(double);
+    if (b->df_randn05) s += 1024ull * sizeof(float);
+    return s;
 }
 
 static void free_lut_buffers(igpu_recon_backend* b) {
@@ -1639,7 +1841,10 @@ IGPU_API
 int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
 {
     if (!b || !clip) return -1;
-    if (clip->width <= 0 || clip->height <= 0) return -1;
+    /* r5 (sol r4 B2, DC-09): refuse a clip the STAGE 4 border kernels cannot index (igpu_recon.h:
+     * k_border_toprows reads row 4, k_border_botrows row H-6, k_border_cols column W-5), before
+     * any state changes. 33 x 1 used to pass here and k_border_toprows read raw32[66] of 33 cells. */
+    if (clip->width < IGPU_RECON_MIN_WIDTH || clip->height < IGPU_RECON_MIN_HEIGHT) return -1;
 
     CK(cudaSetDevice(b->device));
     igpu_lt::FrameScope lt_frame(clip->width, clip->height);
@@ -1668,22 +1873,26 @@ int igpu_recon_set_clip(igpu_recon_backend* b, const igpu_recon_clip_t* clip)
     const size_t n = (size_t)b->width * (size_t)b->height;
     if (!same_dims) {
         igpu_lt::SyncScope lt_alloc("set_clip:alloc_buffers");
-        CK(cudaMalloc(&b->d_in,      n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_out,     n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_alias,   n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_aliasaux,n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_over,    n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_overaux, n*sizeof(uint16_t)));
-        CK(cudaMalloc(&b->d_raw32,   n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_dark,    n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_bright,  n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_fullres, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_halfres, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_fullres_smooth, n*sizeof(uint32_t)));
-        CK(cudaMalloc(&b->d_halfres_smooth, n*sizeof(uint32_t)));
-        b->clip_allocated_bytes =
-            (uint64_t)n * (6ull * (uint64_t)sizeof(uint16_t)
-                         + 7ull * (uint64_t)sizeof(uint32_t));
+        /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3 (sibling): each buffer is counted as it
+         * is allocated, so a failed cudaMalloc leaves clip_allocated_bytes equal to what is live.
+         * On success the total is n * (6 * 2 + 7 * 4) bytes, as before. */
+        b->clip_allocated_bytes = 0;
+#define IGPU_CLIP_ALLOC(ptr, bytes) do { CK(cudaMalloc(&(ptr), (bytes))); \
+        b->clip_allocated_bytes += (uint64_t)(bytes); } while (0)
+        IGPU_CLIP_ALLOC(b->d_in,      n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_out,     n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_alias,   n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_aliasaux,n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_over,    n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_overaux, n*sizeof(uint16_t));
+        IGPU_CLIP_ALLOC(b->d_raw32,   n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_dark,    n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_bright,  n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_fullres, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_halfres, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_fullres_smooth, n*sizeof(uint32_t));
+        IGPU_CLIP_ALLOC(b->d_halfres_smooth, n*sizeof(uint32_t));
+#undef IGPU_CLIP_ALLOC
     }
 
     /* push the static per-clip constants to __constant__.
@@ -1732,15 +1941,22 @@ int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
     /* The blocking H2D LUT uploads below (tens of MB) wait for the copies. */
     igpu_lt::SyncScope lt_luts("set_luts:upload");
 
-    /* allocate LUT buffers if not already present */
-    if (!b->dd_raw2ev) CK(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));
-    if (!b->dd_ev2raw) CK(cudaMalloc(&b->dd_ev2raw, (size_t)EV2RAW_COUNT*sizeof(int)));
-    if (!b->dd_mix)    CK(cudaMalloc(&b->dd_mix,    (size_t)RAW2EV_COUNT*sizeof(double)));
-    if (!b->dd_frc_f)  CK(cudaMalloc(&b->dd_frc_f,  (size_t)RAW2EV_COUNT*sizeof(double)));
-    if (!b->dd_frc_d)  CK(cudaMalloc(&b->dd_frc_d,  (size_t)RAW2EV_COUNT*sizeof(double)));
-    b->lut_allocated_bytes =
-        (uint64_t)RAW2EV_COUNT * ((uint64_t)sizeof(int) + 3ull * (uint64_t)sizeof(double))
-      + (uint64_t)EV2RAW_COUNT * (uint64_t)sizeof(int);
+    /* allocate LUT buffers if not already present. DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary A3
+     * (sibling): lut_allocated_bytes is re-derived from the live buffers after EVERY allocation,
+     * a failed one included, so it never omits a buffer that exists. r4: the note sits on its own line
+     * inside the rc != cudaSuccess block, as in CK, so the brace-scoped failure census reads it. */
+#define IGPU_LUT_ALLOC(call) do { const cudaError_t _le = (call); \
+        b->lut_allocated_bytes = lut_live_bytes(b); \
+        if (_le != cudaSuccess) { \
+            IGPU_CUDA_ERROR_NOTE(_le, #call); \
+            fprintf(stderr,"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\n",#call,__FILE__,__LINE__, \
+                    cudaGetErrorString(_le)); return -1; } } while (0)
+    if (!b->dd_raw2ev) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_raw2ev, (size_t)RAW2EV_COUNT*sizeof(int)));
+    if (!b->dd_ev2raw) IGPU_LUT_ALLOC(cudaMalloc(&b->dd_ev2raw, (size_t)EV2RAW_COUNT*sizeof(int)));
+    if (!b->dd_mix)    IGPU_LUT_ALLOC(cudaMalloc(&b->dd_mix,    (size_t)RAW2EV_COUNT*sizeof(double)));
+    if (!b->dd_frc_f)  IGPU_LUT_ALLOC(cudaMalloc(&b->dd_frc_f,  (size_t)RAW2EV_COUNT*sizeof(double)));
+    if (!b->dd_frc_d)  IGPU_LUT_ALLOC(cudaMalloc(&b->dd_frc_d,  (size_t)RAW2EV_COUNT*sizeof(double)));
+    b->lut_allocated_bytes = lut_live_bytes(b);
 
     /* NULL pointer means "unchanged since last set" per the ABI contract. */
     if (luts->raw2ev)
@@ -1759,12 +1975,11 @@ int igpu_recon_set_luts(igpu_recon_backend* b, const igpu_recon_luts_t* luts)
         CK(cudaMemcpy(b->dd_frc_d, luts->fullres_curve, (size_t)RAW2EV_COUNT*sizeof(double), cudaMemcpyHostToDevice));
     }
     if (luts->randn05) {
-        if (!b->df_randn05) CK(cudaMalloc(&b->df_randn05, (size_t)1024*sizeof(float)));
+        if (!b->df_randn05) IGPU_LUT_ALLOC(cudaMalloc(&b->df_randn05, (size_t)1024*sizeof(float)));
         CK(cudaMemcpy(b->df_randn05, luts->randn05, (size_t)1024*sizeof(float), cudaMemcpyHostToDevice));
     }
-    if (b->df_randn05) {
-        b->lut_allocated_bytes += 1024ull * (uint64_t)sizeof(float);
-    }
+#undef IGPU_LUT_ALLOC
+    b->lut_allocated_bytes = lut_live_bytes(b);
 
     b->have_luts = 1;
     return 0;
@@ -1986,12 +2201,34 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
                                    unsigned int gl_texture)
 {
     (void)gl_texture;
-    if (!b || !frame || !in_bayer14) return -1;
+    if (!b) return -1;
+    /* DUALISO-GPU-AMAZE-RECON-CUDA-1: an AMaZE frame serves exactly one run; EVERY run consumes it,
+     * one refused for a NULL frame or input included (r2 adversary A4). */
+    const int amaze_frame_ready = b->amaze_frame_ready;
+    b->amaze_frame_ready = 0;
+    if (!frame || !in_bayer14) return -1;
     if (!b->have_clip || !b->have_luts) {
         fprintf(stderr, "[igpu_recon_cuda] run() before set_clip/set_luts\n");
         return -1;
     }
-    if (frame->interp_method != 1 ||
+    /* r5 (sol r4 B2): the run re-checks the floors itself (igpu_recon.h) before any upload or
+     * launch, so no kernel ever sees a clip set_clip / set_amaze_frame would refuse. */
+    if (b->width < IGPU_RECON_MIN_WIDTH || b->height < IGPU_RECON_MIN_HEIGHT) {
+        fprintf(stderr, "[igpu_recon_cuda] run() on a %dx%d clip (floor %dx%d)\n",
+                b->width, b->height, IGPU_RECON_MIN_WIDTH, IGPU_RECON_MIN_HEIGHT);
+        return -1;
+    }
+    if (frame->interp_method == 0 && !amaze_frame_ready) {
+        fprintf(stderr, "[igpu_recon_cuda] AMaZE run without a fresh igpu_recon_set_amaze_frame\n");
+        return 3;
+    }
+    if (frame->interp_method == 0 &&
+        (b->width < IGPU_RECON_AMAZE_MIN_DIM || b->height < IGPU_RECON_AMAZE_MIN_DIM)) {
+        fprintf(stderr, "[igpu_recon_cuda] AMaZE run on a %dx%d clip (floor %dx%d)\n",
+                b->width, b->height, IGPU_RECON_AMAZE_MIN_DIM, IGPU_RECON_AMAZE_MIN_DIM);
+        return 3;
+    }
+    if ((frame->interp_method != 1 && frame->interp_method != 0) ||
         (frame->use_alias_map != 0 && frame->use_alias_map != 1) ||
         !frame->use_fullres ||
         frame->chroma_smooth_method < 0 ||
@@ -2038,7 +2275,11 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     int white20 = b->white;
     int white_darkened = frame->white_darkened;
     int black_delta20 = frame->black_delta;
-    int dark_noise20 = (int)(frame->dark_noise + 0.5);
+    /* Truncate as the CPU does: every CPU consumer takes the promoted dark noise as an int
+     * parameter (dualiso.c build_alias_map / fullres mix / final blend). Rounding used 3 where
+     * the CPU used 2 for 2.61 (r3, adversary 73fd7925 A1). The host now publishes it truncated;
+     * this keeps a direct-ABI caller with a fractional value (dll_test scalars) on the CPU's value. */
+    int dark_noise20 = (int)frame->dark_noise;
     double corr_ev = fabs(frame->ev_correction);
     double factor = pow(2.0, -corr_ev);
 
@@ -2100,6 +2341,27 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
     IGPU_LT_LAUNCH("k_promote_match", gt, bt, 0,
                    k_promote_match<<<gt,bt>>>(kernel_input, b->d_raw32, W, H));
 
+    if (frame->interp_method == 0) {
+        /* STAGE 3 (AMaZE, DUALISO-GPU-AMAZE-RECON-CUDA-1): gray -> edge direction -> edge interp
+         * over the CPU's planes; d_raw32 is the post-match buffer the CPU edge pass reads.
+         * edge_dir starts at d0 everywhere, as amaze_interpolate's init loop sets it. */
+        const int S = b->amaze_stride;
+        IGPU_LT_LAUNCH("k_amaze_gray", gt, bt, 0,
+                       k_amaze_gray<<<gt,bt>>>(b->d_amaze_gray, b->d_amaze_red, b->d_amaze_green,
+                                               b->d_amaze_blue, b->d_amaze_squeezed, W, H, S));
+        CK(cudaMemset(b->d_amaze_edge, AMAZE_D0, n*sizeof(uint8_t)));
+        if (W > 10 && H > 10) {
+            dim3 ge((W-10+15)/16,(H-10+15)/16);
+            IGPU_LT_LAUNCH("k_amaze_edgedir", ge, bt, 0,
+                           k_amaze_edgedir<<<ge,bt>>>(b->d_amaze_edge, b->d_amaze_gray, b->d_raw32,
+                                                      b->dd_raw2ev, b->d_amaze_mask, W, H));
+        }
+        IGPU_LT_LAUNCH("k_amaze_interp", gt, bt, 0,
+                       k_amaze_interp<<<gt,bt>>>(b->d_dark, b->d_bright, b->d_raw32,
+                                                 b->d_amaze_red, b->d_amaze_green, b->d_amaze_blue,
+                                                 b->d_amaze_squeezed, b->d_amaze_edge,
+                                                 b->dd_raw2ev, dd_ev2raw_origin, W, H, S));
+    } else {
     /* STAGE 3: mean23 over even-x indices */
     {
         int nx = (W-3-2+1)/2 + 1;
@@ -2107,6 +2369,7 @@ static int igpu_recon_run_internal(igpu_recon_backend* b,
         IGPU_LT_LAUNCH("k_mean23", g, bt, 0,
                        k_mean23<<<g,bt>>>(b->d_raw32, b->d_dark, b->d_bright,
                                           b->dd_raw2ev, dd_ev2raw_origin, W, H));
+    }
     }
     /* STAGE 4: border (top, bottom, then cols - scalar order) */
     { dim3 g((W+15)/16,(3+15)/16); IGPU_LT_LAUNCH("k_border_toprows", g, bt, 0, k_border_toprows<<<g,bt>>>(b->d_raw32,b->d_dark,b->d_bright,W,H)); }
@@ -2488,6 +2751,7 @@ int igpu_recon_allocated_bytes(igpu_recon_backend* b, uint64_t* bytes)
     if (!b || !bytes) return -1;
     const uint64_t tracked =
         b->clip_allocated_bytes +
+        b->amaze_allocated_bytes +
         b->lut_allocated_bytes +
         b->retained_device_output_allocated_bytes +
         b->preupload_device_allocated_bytes;
@@ -2517,6 +2781,90 @@ int igpu_recon_set_iso_pattern(igpu_recon_backend* b, const int* is_bright)
         if (is_bright[i] != 0 && is_bright[i] != 1) return -1;
     }
     for (int i = 0; i < 4; i++) b->is_bright[i] = is_bright[i];
+    return 0;
+}
+
+/* DUALISO-GPU-AMAZE-RECON-CUDA-1: the CPU AMaZE planes for the NEXT run only (igpu_recon.h). Copies
+ * synchronously (pageable H2D), so the host buffers are free as soon as this returns. The mask is
+ * re-uploaded only when its generation changes (0 = always). Any failure leaves no frame armed. */
+IGPU_API
+int igpu_recon_set_amaze_frame(igpu_recon_backend* b, const igpu_recon_amaze_frame_t* frame)
+{
+    if (!b) return -1;
+    b->amaze_frame_ready = 0;
+    if (!frame || !b->have_clip || !frame->red || !frame->green || !frame->blue ||
+        !frame->squeezed || !frame->fullres_mask) return -1;
+    const int W = b->width, H = b->height;
+    /* r5 (sol r4 B2): the AMaZE floor (igpu_recon.h), the app prepare's 33 x 33, before any upload. */
+    if (W < IGPU_RECON_AMAZE_MIN_DIM || H < IGPU_RECON_AMAZE_MIN_DIM) return -1;
+    if (frame->plane_rows != H || frame->plane_stride < W + 2) return -1;
+    for (int y = 0; y < H; ++y) {
+        if (frame->squeezed[y] < 0 || frame->squeezed[y] >= frame->plane_rows) return -1;
+    }
+    CK(cudaSetDevice(b->device));
+
+    const size_t n = (size_t)W * (size_t)H;
+    const size_t cells = (size_t)frame->plane_rows * (size_t)frame->plane_stride;
+    /* Each buffer on its own, so a failed allocation leaves the others counted and the next
+     * call allocates only what is still missing. The clip dims cannot change under them:
+     * a set_clip at new dims frees all of these (free_clip_buffers). */
+    if (!b->d_amaze_gray) {
+        CK(cudaMalloc(&b->d_amaze_gray, n*sizeof(uint32_t)));
+        b->amaze_allocated_bytes += (uint64_t)n * sizeof(uint32_t);
+    }
+    if (!b->d_amaze_edge) {
+        CK(cudaMalloc(&b->d_amaze_edge, n*sizeof(uint8_t)));
+        b->amaze_allocated_bytes += (uint64_t)n;
+    }
+    if (!b->d_amaze_squeezed) {
+        CK(cudaMalloc(&b->d_amaze_squeezed, (size_t)H*sizeof(int)));
+        b->amaze_allocated_bytes += (uint64_t)H * sizeof(int);
+    }
+    if (!b->d_amaze_mask) {
+        b->amaze_mask_valid = 0;
+        CK(cudaMalloc(&b->d_amaze_mask, (size_t)RAW2EV_COUNT*sizeof(uint8_t)));
+        b->amaze_allocated_bytes += (uint64_t)RAW2EV_COUNT;
+    }
+    /* r2 adversary A3: each plane buffer is counted the moment it exists and uncounted the moment
+     * it is freed, so a failed cudaMalloc leaves allocated_bytes equal to what is live. A plane is
+     * (re)allocated when missing or smaller than this frame needs; amaze_plane_cells is the size
+     * every live plane has (all three are allocated at the same size). */
+    if (b->amaze_plane_cells < cells) {
+        float** planes[3] = { &b->d_amaze_red, &b->d_amaze_green, &b->d_amaze_blue };
+        for (int i = 0; i < 3; ++i) {
+            if (*planes[i]) {
+                cudaFree(*planes[i]);
+                *planes[i] = NULL;
+                const uint64_t old_bytes = (uint64_t)b->amaze_plane_cells * sizeof(float);
+                b->amaze_allocated_bytes = b->amaze_allocated_bytes >= old_bytes
+                    ? b->amaze_allocated_bytes - old_bytes : 0;
+            }
+        }
+        b->amaze_plane_cells = cells;
+    }
+    {
+        float** planes[3] = { &b->d_amaze_red, &b->d_amaze_green, &b->d_amaze_blue };
+        for (int i = 0; i < 3; ++i) {
+            if (!*planes[i]) {
+                CK(cudaMalloc(planes[i], b->amaze_plane_cells*sizeof(float)));
+                b->amaze_allocated_bytes += (uint64_t)b->amaze_plane_cells * sizeof(float);
+            }
+        }
+    }
+    CK(cudaMemcpy(b->d_amaze_red,   frame->red,   cells*sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b->d_amaze_green, frame->green, cells*sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b->d_amaze_blue,  frame->blue,  cells*sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(b->d_amaze_squeezed, frame->squeezed, (size_t)H*sizeof(int), cudaMemcpyHostToDevice));
+    if (!b->amaze_mask_valid || frame->fullres_mask_generation == 0 ||
+        frame->fullres_mask_generation != b->amaze_mask_generation) {
+        b->amaze_mask_valid = 0;
+        CK(cudaMemcpy(b->d_amaze_mask, frame->fullres_mask, (size_t)RAW2EV_COUNT, cudaMemcpyHostToDevice));
+        b->amaze_mask_generation = frame->fullres_mask_generation;
+        b->amaze_mask_valid = 1;
+    }
+    b->amaze_stride = frame->plane_stride;
+    b->amaze_rows = frame->plane_rows;
+    b->amaze_frame_ready = 1;
     return 0;
 }
 

@@ -4116,11 +4116,6 @@ BatchRenderedVideoOutputPlan batchRenderedVideoOutputPlanFromPaths(
 
     const QFileInfo inputInfo(inputTrimmed);
     const QString baseName = inputInfo.completeBaseName();
-    if( baseName.isEmpty() )
-    {
-        plan.reason = QStringLiteral("input base name is empty");
-        return plan;
-    }
 
     const QString extension = target.extension.startsWith(QLatin1Char('.'))
         ? target.extension
@@ -4132,6 +4127,29 @@ BatchRenderedVideoOutputPlan batchRenderedVideoOutputPlanFromPaths(
     const bool explicitFileOutput =
         !explicitDirectory && !outputInfo.suffix().isEmpty();
     plan.explicitFileOutput = explicitFileOutput;
+
+    /* adversary e9783b1e A1: only an output named after the clip needs the clip's base name; an explicit output file
+     * (a job names its clips' outputs) does not, so a clip file with an empty base name is still exportable there */
+    if( baseName.isEmpty() && !explicitFileOutput )
+    {
+        plan.reason = QStringLiteral("input base name is empty");
+        return plan;
+    }
+
+    /* adversary 4c5834af A3: <stem>.mlvapp-partial-<pid>-<n>.<ext> is the name BatchRunner reserves for a writer's
+     * partial (renderedPartialCandidate). An output under such a name could be published over another writer's
+     * reserved partial, which that writer's ffmpeg (-y) then overwrites and renames away, so the name is refused for
+     * an explicit output file and for an output named after its clip alike. */
+    /* adversary e542ecc0 A2: and the short form <stem>.~<pid>-<n>.<ext> it falls back to near PATH_MAX */
+    static const QRegularExpression reservedPartialToken(
+        QStringLiteral("\\.(mlvapp-partial-|~)[0-9]+-[0-9]+(\\.|$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QString plannedLeaf = explicitFileOutput ? outputInfo.fileName() : baseName + extension;
+    if( reservedPartialToken.match(plannedLeaf).hasMatch() )
+    {
+        plan.reason = QStringLiteral("output name holds the reserved .mlvapp-partial-<pid>-<n> partial-file marker");
+        return plan;
+    }
 
     if( !explicitFileOutput )
     {
